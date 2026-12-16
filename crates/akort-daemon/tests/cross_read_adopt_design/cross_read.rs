@@ -118,12 +118,21 @@ fn create_request(
     }
 }
 
+/// Sends `meta` with `actor`'s own device, so a refusal comes from grant authorization, not a device mismatch.
+fn as_caller(meta: &mut Option<v1::CommandMeta>, actor: &Actor) {
+    if let Some(meta) = meta.as_mut() {
+        meta.device_id = actor.device.clone();
+    }
+}
+
 async fn create(
     daemon: &AkortDaemon,
     actor: &Actor,
     request: &v1::CreateThreadReadGrantRequest,
 ) -> Result<v1::Receipt, tonic::Status> {
-    daemon.submit(actor, request.clone()).await
+    let mut request = request.clone();
+    as_caller(&mut request.meta, actor);
+    daemon.submit(actor, request).await
 }
 
 async fn grant(
@@ -144,10 +153,11 @@ async fn try_revoke(
     actor: &Actor,
     id: &str,
 ) -> Result<v1::Receipt, tonic::Status> {
-    let request = v1::RevokeThreadReadGrantRequest {
+    let mut request = v1::RevokeThreadReadGrantRequest {
         meta: meta(local(), 0),
         grant_id: id.to_owned(),
     };
+    as_caller(&mut request.meta, actor);
     daemon.submit(actor, request).await
 }
 
@@ -155,13 +165,20 @@ async fn revoke(daemon: &AkortDaemon, id: &str) {
     assert_accepted(&try_revoke(daemon, &owner(), id).await.expect("revoke"));
 }
 
+/// Owner-only refusal from command authorization; a device or validation error fails this.
 fn assert_denied(result: Result<v1::Receipt, tonic::Status>, what: &str) {
     match result {
-        Err(status) => assert_eq!(
-            status.code(),
-            tonic::Code::PermissionDenied,
-            "{what}: {status:?}"
-        ),
+        Err(status) => {
+            assert_eq!(
+                status.code(),
+                tonic::Code::PermissionDenied,
+                "{what}: {status:?}"
+            );
+            assert!(
+                !status.message().contains("device"),
+                "{what} failed on the device, not grant authorization: {status:?}"
+            );
+        }
         Ok(receipt) => assert_rejected(&receipt, v1::IssueCode::PermissionDenied),
     }
 }
