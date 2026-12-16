@@ -16,6 +16,7 @@ pub mod paging;
 pub mod plan_engine;
 pub mod process;
 pub mod remote;
+pub mod routing;
 pub mod scheduler;
 pub mod server;
 pub mod staging;
