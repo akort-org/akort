@@ -1,0 +1,14 @@
+{
+  "case_id": "catalog_review_submit",
+  "model": "claude-haiku-5-5",
+  "source": "mock-golden",
+  "text": "akort.review_submit",
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 3743,
+    "output_tokens": 11,
+    "transcript_digest": "107bd3a1bd8bfeea8c5bde59e5c0bc21aa694d70b097116d66416a702ec225c2"
+  }
+}

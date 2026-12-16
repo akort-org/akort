@@ -107,6 +107,7 @@ tables! {
     prs: v1::PullRequest => "prs", |v| ref_id(&v.r#ref), change PullRequest;
     pr_checks: v1::PrCheck => "pr_checks", |v| ref_id(&v.r#ref);
     review_threads: v1::ReviewThread => "review_threads", |v| ref_id(&v.r#ref);
+    guides: v1::GuideEntry => "guides", |v| ref_id(&v.r#ref);
     harnesses: v1::Harness => "harnesses", |v| v.harness_key.clone();
     models: v1::Model => "models", |v| ref_id(&v.r#ref);
     pools: v1::Pool => "pools", |v| v.pool_key.clone();

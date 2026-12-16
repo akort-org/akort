@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use akort_proto::v1;
 
 use super::pool::{LaunchSpec, SessionKey};
+use crate::docs::REPO_BINDING_KIND;
 use crate::state::DaemonState;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -25,9 +26,15 @@ pub enum WorkspaceError {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceResolver {
     dirs: BTreeMap<String, PathBuf>,
+    state_dir: Option<PathBuf>,
 }
 
 impl WorkspaceResolver {
+    pub fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(state_dir.into());
+        self
+    }
+
     /// Canonicalizes every entry and rejects blank or duplicate ids, missing paths and non-directories.
     pub fn new(
         entries: impl IntoIterator<Item = (String, PathBuf)>,
@@ -43,7 +50,10 @@ impl WorkspaceResolver {
             let canonical = canonical_dir(&path).map_err(|reason| invalid(&id, &path, &reason))?;
             dirs.insert(id, canonical);
         }
-        Ok(Self { dirs })
+        Ok(Self {
+            dirs,
+            state_dir: None,
+        })
     }
 
     /// The configured directory, re-verified so a path that moved or stopped being a directory fails closed.
@@ -69,9 +79,41 @@ impl WorkspaceResolver {
         state: &DaemonState,
         agent_id: &str,
     ) -> Result<PathBuf, WorkspaceError> {
-        let id = agent_workspace_id(state, agent_id)
+        let (project_id, workspace) = agent_workspace(state, agent_id)
             .ok_or_else(|| WorkspaceError::NoWorkspace(agent_id.to_owned()))?;
-        self.resolve(&id)
+        if self.dirs.contains_key(&workspace.id) || workspace.kind != REPO_BINDING_KIND {
+            return self.resolve(&workspace.id);
+        }
+        self.resolve_repo_binding(project_id, &workspace.id)
+    }
+
+    /// Honours a `repo_binding` mirror only when it is the project's stored binding, re-fenced by import containment.
+    fn resolve_repo_binding(
+        &self,
+        project_id: &str,
+        root: &str,
+    ) -> Result<PathBuf, WorkspaceError> {
+        let path = Path::new(root);
+        let state_dir = self
+            .state_dir
+            .as_deref()
+            .ok_or_else(|| invalid(root, path, "no daemon state dir to fence a repo binding"))?;
+        let stored = rusqlite::Connection::open_with_flags(
+            state_dir.join(crate::storage::DATABASE_FILE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .and_then(|ledger| crate::docs::bound_root(&ledger, project_id))
+        .map_err(|error| invalid(root, path, &format!("repo binding unreadable: {error}")))?;
+        if stored.as_deref() != Some(path) {
+            return Err(invalid(root, path, "not the project's stored repo binding"));
+        }
+        crate::import::contained_repo(path, state_dir).map_err(|reason| {
+            invalid(
+                root,
+                path,
+                &format!("repo binding is not contained: {reason:?}"),
+            )
+        })
     }
 }
 
@@ -123,13 +165,18 @@ impl LaunchSpecSource for WorkspaceResolver {
 
 /// agent → mission → project → `workspace_ref.id`; `None` when any link is missing or the id is blank.
 pub fn agent_workspace_id(state: &DaemonState, agent_id: &str) -> Option<String> {
+    agent_workspace(state, agent_id).map(|(_, workspace)| workspace.id.clone())
+}
+
+fn agent_workspace<'s>(state: &'s DaemonState, agent_id: &str) -> Option<(&'s str, &'s v1::Ref)> {
     let mission_id = &state.internal.agents.get(agent_id)?.mission_id;
     let project_id = &state.get::<v1::Mission>(mission_id)?.project_id;
     let workspace = state
         .get::<v1::Project>(project_id)?
         .workspace_ref
-        .as_ref()?;
-    (!workspace.id.trim().is_empty()).then(|| workspace.id.clone())
+        .as_ref()
+        .filter(|workspace| !workspace.id.trim().is_empty())?;
+    Some((project_id, workspace))
 }
 
 #[cfg(test)]

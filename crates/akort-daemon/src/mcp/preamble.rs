@@ -457,6 +457,27 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
     }
 }
 
+const RED_FIRST_RULE: &str = "Red-first TDD is the default: write and run a failing test reproducing the exact target invariant before editing production code; never prove test sensitivity afterwards by reverting, mutating or toggling production or shared files; keep fixes minimal.";
+
+fn red_first_rules(role: CanonicalRole) -> Option<[&'static str; 2]> {
+    let tail = match role {
+        CanonicalRole::Lead => {
+            "red_before_green is optional on mark_done: expect it when a reproducing test exists, never on docs-only or no-test lanes."
+        }
+        CanonicalRole::Implementer | CanonicalRole::HighReasoningImplementer => {
+            "Attach red_before_green to mark_done when a reproducing test exists; omit it on docs-only or no-test lanes."
+        }
+        CanonicalRole::Tester => {
+            "Check red_before_green when mark_done carries it; never revert production code to watch a test fail."
+        }
+        CanonicalRole::Reviewer => {
+            "Read the red_before_green evidence instead of re-creating failures."
+        }
+        _ => return None,
+    };
+    Some([RED_FIRST_RULE, tail])
+}
+
 fn adapter_guidance(adapter_key: &str) -> String {
     let desc = harness::descriptor(adapter_key);
     let note = match desc.adapter_key {
@@ -482,11 +503,16 @@ pub fn build_role_instructions(role: CanonicalRole, adapters: &[&str]) -> RoleIn
         true,
     );
 
+    let mut contract = role_contract_rules(role).to_owned();
+    for rule in red_first_rules(role).into_iter().flatten() {
+        contract.push('\n');
+        contract.push_str(rule);
+    }
     push_bounded_sections(
         &mut sections,
         "role_contract",
         &format!("Role Contract ({})", role.as_str()),
-        role_contract_rules(role),
+        &contract,
         true,
     );
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! F165 `red_before_green` evidence on `akort.lane_complete mark_done`; the witness lane replaces `record_red_before_green`.
+//! F165 `red_before_green` evidence on `akort.lane_complete mark_done`.
 
 use akort_proto::v1;
 
@@ -43,12 +43,11 @@ pub(super) fn parse_red_before_green(raw: &Value) -> Result<v1::RedBeforeGreen, 
     Ok(record)
 }
 
-/// Persists the record as the node's `lane_completion_witnesses` row; refuses until the witness lane lands, so evidence is never dropped silently.
-pub(super) async fn record_red_before_green(
-    _daemon: &AkortDaemon,
-    _actor: &Actor,
-    _node_id: &str,
-    _record: &v1::RedBeforeGreen,
-) -> Result<(), McpError> {
-    Err(not_served())
+/// The MarkDone attestation the tool path submits; the daemon persists it with the acceptance, so a rejected MarkDone leaves no row. The head is the green run's SHA; only gRPC callers can supply a diffstat or test counts.
+pub(super) fn attestation_for(record: v1::RedBeforeGreen) -> v1::LaneAttestation {
+    v1::LaneAttestation {
+        head_sha: record.green_at_sha.clone(),
+        red_before_green: Some(record),
+        ..Default::default()
+    }
 }

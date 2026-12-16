@@ -14,7 +14,7 @@ use crate::error::{
 use crate::mission::{bump, control, enum_field, expect_revision, required, revision, target};
 use crate::staging::read_sealed;
 use crate::state::{DaemonState, ReviewBinding, ref_id};
-use crate::storage::{Accepted, Decision, Tx};
+use crate::storage::{self, Accepted, Decision, Tx};
 use crate::telemetry;
 
 pub const UNTRIAGED: &str = "untriaged_follow_up";
@@ -981,18 +981,94 @@ fn completion_rejection(
     ))
 }
 
-pub(crate) fn mark_done(tx: &mut Tx, request: &v1::MarkDoneRequest) -> Decision {
-    // No attestation field is persisted yet, so any supplied evidence is refused, never dropped.
-    if request.attestation.is_some() {
-        return Err(crate::error::unsupported());
+/// Evidence the witness row cannot hold is refused, never dropped.
+fn witnessed_evidence(
+    attestation: Option<&v1::LaneAttestation>,
+) -> Result<Option<(&v1::LaneAttestation, &v1::RedBeforeGreen)>, Rejection> {
+    let Some(attestation) = attestation else {
+        return Ok(None);
+    };
+    let record = attestation
+        .red_before_green
+        .as_ref()
+        .ok_or_else(crate::error::unsupported)?;
+    akort_proto::validate_lane_attestation(attestation).map_err(|_| invalid())?;
+    Ok(Some((attestation, record)))
+}
+
+/// The green run must be the attested completion head, and a linked PR's current head when one exists.
+fn evidence_binds_to_head(
+    state: &DaemonState,
+    node_id: &str,
+    attestation: &v1::LaneAttestation,
+    record: &v1::RedBeforeGreen,
+) -> Result<(), Rejection> {
+    let on_pr_head = lane_pr(state, node_id).is_none_or(|pr| pr.head_sha == attestation.head_sha);
+    if record.green_at_sha == attestation.head_sha && on_pr_head {
+        Ok(())
+    } else {
+        Err(invalid())
     }
+}
+
+/// F165: the lane's next attempt gets its immutable witness row in the accepting transaction.
+fn record_witness(
+    tx: &Tx,
+    node_id: &str,
+    attestation: &v1::LaneAttestation,
+    record: &v1::RedBeforeGreen,
+) -> Result<(), Rejection> {
+    let plan_id = mission_of_node(tx.state(), node_id);
+    let attempt: i64 = tx
+        .sql
+        .query_row(
+            "SELECT COALESCE(MAX(attempt), 0) + 1 FROM lane_completion_witnesses
+             WHERE plan_id = ?1 AND node_id = ?2",
+            [&plan_id, node_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| decide_error(error.into()))?;
+    storage::record_lane_completion_witness(
+        tx.sql,
+        &storage::LaneCompletionWitness {
+            plan_id,
+            node_id: node_id.to_owned(),
+            attempt,
+            test_command: record.test_command.clone(),
+            test_ids: record.test_ids.clone(),
+            red_at_sha: record.red_at_sha.clone(),
+            red_exit_code: i64::from(record.red_exit_code),
+            red_output_digest: record.red_output_digest.clone(),
+            red_excerpt: record.red_excerpt.clone(),
+            green_at_sha: record.green_at_sha.clone(),
+            green_exit_code: i64::from(record.green_exit_code),
+            green_output_digest: record.green_output_digest.clone(),
+            green_excerpt: record.green_excerpt.clone(),
+            head_sha: attestation.head_sha.clone(),
+            diffstat: attestation.diffstat.clone(),
+            tests_passed: i64::try_from(attestation.tests_passed).unwrap_or(i64::MAX),
+            tests_failed: i64::try_from(attestation.tests_failed).unwrap_or(i64::MAX),
+            recorded_at: tx.now.timestamp_millis(),
+        },
+    )
+    .map_err(decide_error)
+}
+
+pub(crate) fn mark_done(tx: &mut Tx, request: &v1::MarkDoneRequest) -> Decision {
+    let evidence = witnessed_evidence(request.attestation.as_ref())?;
     let node_id = node_target(&request.meta)?;
+    if let Some((attestation, record)) = evidence {
+        evidence_binds_to_head(tx.state(), &node_id, attestation, record)?;
+    }
     let mut node = live_node(tx, &node_id)?;
     expect_revision(&request.meta, node.revision)?;
     let blockers =
         mark_done_blockers(tx.state(), tx.sql, tx.env, &node_id).map_err(decide_error)?;
     if let Some(nudged) = completion_rejection(tx, &node, &blockers)? {
         return Ok(nudged);
+    }
+    if let Some((attestation, record)) = evidence {
+        record_witness(tx, &node_id, attestation, record)?;
     }
     let node_meta = tx.internal().nodes.entry(node_id.clone()).or_default();
     node_meta.done = true;

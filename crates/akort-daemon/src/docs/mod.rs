@@ -1119,17 +1119,64 @@ pub fn set_project_repo(tx: &mut Tx, request: &v1::SetProjectRepoRequest) -> Dec
         Ok(false) | Err(_) => return Err(invalid()),
     }
     let canonical = root.to_str().ok_or_else(invalid)?.to_owned();
-    tx.sql
-        .execute(
-            "INSERT INTO project_repo_bindings (project_id, repo_root, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT (project_id) DO UPDATE SET repo_root = excluded.repo_root, updated_at = excluded.updated_at",
-            params![request.project_id, canonical, tx.now.to_rfc3339()],
-        )
-        .map_err(sql_failed)?;
+    bind_repo(tx, &request.project_id, &canonical)?;
     Ok(Accepted::completed(
         0,
         Some(tx.make_ref("project_repo_binding", &request.project_id, 0)),
     ))
+}
+
+#[cfg(unix)]
+pub(crate) use disk::open_root;
+
+/// `workspace_ref.kind` of a project whose workspace is its repo binding; only import creates it.
+pub const REPO_BINDING_KIND: &str = "repo_binding";
+
+/// The one writer of `project_repo_bindings`; a `repo_binding` workspace mirror moves with it in the same tx.
+pub(crate) fn bind_repo(tx: &mut Tx, project_id: &str, root: &str) -> Result<(), Rejection> {
+    tx.sql
+        .execute(
+            "INSERT INTO project_repo_bindings (project_id, repo_root, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (project_id) DO UPDATE SET repo_root = excluded.repo_root, updated_at = excluded.updated_at",
+            params![project_id, root, tx.now.to_rfc3339()],
+        )
+        .map_err(sql_failed)?;
+    let Some(mut project) = tx.get::<v1::Project>(project_id).cloned() else {
+        return Ok(());
+    };
+    if let Some(workspace) = project
+        .workspace_ref
+        .as_mut()
+        .filter(|w| w.kind == REPO_BINDING_KIND && w.id != root)
+    {
+        workspace.id = root.to_owned();
+        if let Some(r) = project.r#ref.as_mut() {
+            r.revision += 1;
+        }
+        tx.put(project);
+    }
+    Ok(())
+}
+
+pub(crate) fn unbind_repo(tx: &Tx, project_id: &str) -> Result<(), Rejection> {
+    tx.sql
+        .execute(
+            "DELETE FROM project_repo_bindings WHERE project_id = ?1",
+            params![project_id],
+        )
+        .map_err(sql_failed)?;
+    Ok(())
+}
+
+/// Any project already bound to `root`.
+pub(crate) fn project_bound_to(sql: &Connection, root: &str) -> Result<Option<String>, Rejection> {
+    sql.query_row(
+        "SELECT project_id FROM project_repo_bindings WHERE repo_root = ?1 ORDER BY project_id LIMIT 1",
+        params![root],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sql_failed)
 }
 
 // ---------------------------------------------------------------- reconcile

@@ -279,6 +279,11 @@ macro_rules! service {
     };
 }
 
+/// Imports a caller may list: every import for the owner, otherwise only the ones its principal created.
+fn import_creator(actor: &Actor) -> Option<String> {
+    (!matches!(actor.kind, ActorKind::Owner)).then(|| actor.principal.clone())
+}
+
 fn empty<T>() -> Vec<(String, T)> {
     Vec::new()
 }
@@ -390,11 +395,35 @@ service! {
         };
     }
     owned {
-        list_imports(ListImportsRequest) -> ListImportsResponse |_s, _r, _env, _actor| (ReadScope::HostAdmin) ["imports".into()] empty::<v1::ImportManifest>();
-        list_import_items(ListImportItemsRequest) -> ListImportItemsResponse |_s, _r, _env, _actor| (ReadScope::HostAdmin) ["import_items".into()] empty::<v1::ImportItem>();
         list_markers(ListMarkersRequest) -> ListMarkersResponse |_s, r, _env, _actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) ["markers".into()] empty::<v1::Marker>();
     }
     custom {
+        async fn list_imports(&self, request: Request<v1::ListImportsRequest>) -> Result<Response<v1::ListImportsResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let r = request.into_inner();
+            let cut = self.daemon.cut();
+            let creator = import_creator(&actor);
+            let owned = self.daemon.read_sql_authorized(&actor, ReadScope::HostAdmin, move |sql| crate::import::list_manifests(sql, creator.as_deref())).await?;
+            let rows = owned.iter().map(|(key, row)| (key.clone(), row)).collect();
+            let (rows, page) = paging::page(&cut, r.window.as_ref(), "imports", rows)?;
+            Ok(Response::new(v1::ListImportsResponse { rows, page: Some(page), at: Some(cut.cursor()) }))
+        }
+
+        async fn list_import_items(&self, request: Request<v1::ListImportItemsRequest>) -> Result<Response<v1::ListImportItemsResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let r = request.into_inner();
+            let manifest = r.manifest_ref.as_ref().filter(|m| m.kind == "imports" && !m.id.is_empty()).map(|m| m.id.clone()).ok_or_else(|| Status::invalid_argument("manifest_ref is required"))?;
+            let cut = self.daemon.cut();
+            let creator = import_creator(&actor);
+            let scope = format!("import_items:{manifest}");
+            let owned = self.daemon.read_sql_authorized(&actor, ReadScope::HostAdmin, move |sql| crate::import::list_items(sql, &manifest, creator.as_deref())).await?;
+            let rows = owned.iter().map(|(key, row)| (key.clone(), row)).collect();
+            let (rows, page) = paging::page(&cut, r.window.as_ref(), &scope, rows)?;
+            Ok(Response::new(v1::ListImportItemsResponse { rows, page: Some(page), at: Some(cut.cursor()) }))
+        }
+
         async fn list_blockers(&self, request: Request<v1::ListBlockersRequest>) -> Result<Response<v1::ListBlockersResponse>, Status> {
             let actor = self.authenticate(&request).await?;
             self.gate(&request, &actor, Rpc::ExistingRead)?;
@@ -758,9 +787,14 @@ service! {
                     && authz::agent_can_see_pr_id(s, actor, &thread.pr_id)
             })
         };
+        list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse |s, r, actor| (ReadScope::PullRequests { pr_id: non_empty_owned(&r.pr_id) }) [format!("guide:{}", r.pr_id)] {
+            by::<v1::GuideEntry>(s, |entry| {
+                (r.pr_id.is_empty() || entry.pr_id == r.pr_id)
+                    && authz::agent_can_see_pr_id(s, actor, &entry.pr_id)
+            })
+        };
     }
     owned {
-        list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse |_s, r, _env, _actor| (ReadScope::PullRequests { pr_id: non_empty_owned(&r.pr_id) }) [format!("guide:{}", r.pr_id)] empty::<v1::GuideEntry>();
         list_changes(ListChangesRequest) -> ListChangesResponse |_s, r, _env, _actor| (ReadScope::PullRequests { pr_id: non_empty_owned(&r.pr_id) }) [format!("changes:{}", r.pr_id)] empty::<v1::ChangedFile>();
         list_hunks(ListHunksRequest) -> ListHunksResponse |_s, r, _env, _actor| (ReadScope::PullRequests { pr_id: None }) [format!("hunks:{}", r.file_id)] empty::<v1::Hunk>();
     }
