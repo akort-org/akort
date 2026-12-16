@@ -345,6 +345,12 @@ pub(crate) mod ledger_scrub {
     }
 }
 
+impl LedgerRedact for String {
+    fn redact(&mut self) {
+        ledger_scrub::field(self);
+    }
+}
+
 impl LedgerRedact for Option<v1::AccountSource> {
     fn redact(&mut self) {
         if let Some(source) = self.as_mut() {
@@ -554,8 +560,8 @@ commands! {
     };
     EscalateRequest => mission::control::escalate, auth |_r, _id| CommandAction::Escalate;
     SetPermissionsRequest => mission::control::set_permissions, auth |_r, _id| CommandAction::SetPermissions;
-    CreateThreadReadGrantRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("CreateThreadReadGrantRequest"), validate admit::create_thread_read_grant;
-    RevokeThreadReadGrantRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("RevokeThreadReadGrantRequest");
+    CreateThreadReadGrantRequest => crate::authz::cross_read::create_thread_read_grant, auth |_r, _id| CommandAction::OwnerOnly("CreateThreadReadGrantRequest"), validate admit::create_thread_read_grant;
+    RevokeThreadReadGrantRequest => crate::authz::cross_read::revoke_thread_read_grant, auth |_r, _id| CommandAction::OwnerOnly("RevokeThreadReadGrantRequest");
 
     SpawnRequest => scheduler::spawn, auth |r, _id| CommandAction::Spawn {
         parent_id: r.parent_id.clone(),
@@ -640,8 +646,8 @@ commands! {
     AdoptAgentRequest => not_served;
     AttachDesignRequest => not_served, redact source, validate admit::attach_design;
     ApproveDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ApproveDesignRequest"), validate admit::approve_design;
-    ReviseDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ReviseDesignRequest"), validate admit::revise_design;
-    WaiveDesignGateRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("WaiveDesignGateRequest"), validate admit::waive_design_gate;
+    ReviseDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ReviseDesignRequest"), redact feedback, validate admit::revise_design;
+    WaiveDesignGateRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("WaiveDesignGateRequest"), redact reason, validate admit::waive_design_gate;
     UpdateScopeRequest => plan_engine::scope::update_scope, auth |r, _id| CommandAction::UpdateScope {
         criteria: r.patch.as_ref().map(|p| p.criteria.clone()).unwrap_or_default(),
     };
@@ -1638,6 +1644,26 @@ impl AkortDaemon {
 mod tests {
     use super::*;
     use crate::clock::ManualClock;
+
+    #[test]
+    fn design_feedback_and_waiver_ledger_bytes_drop_free_text() {
+        let revise = v1::ReviseDesignRequest {
+            artifact_revision: 1,
+            feedback: "token sk-revise-secret".into(),
+            ..Default::default()
+        };
+        let waive = v1::WaiveDesignGateRequest {
+            reason: "token sk-waiver-secret".into(),
+            ..Default::default()
+        };
+        for (bytes, secret) in [
+            (revise.ledger_bytes(), "sk-revise-secret"),
+            (waive.ledger_bytes(), "sk-waiver-secret"),
+        ] {
+            let bytes = bytes.expect("design commands store redacted bytes");
+            assert!(!String::from_utf8_lossy(&bytes).contains(secret));
+        }
+    }
 
     #[test]
     fn mark_done_ledger_bytes_drop_attestation_free_text() {

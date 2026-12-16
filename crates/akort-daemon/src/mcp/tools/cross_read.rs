@@ -4,7 +4,7 @@
 use akort_proto::v1;
 
 use super::*;
-use crate::authz::cross_read::{TranscriptTarget, read_transcript};
+use crate::authz::cross_read::{MIN_TRANSCRIPT_READ_TOKENS, TranscriptTarget, read_transcript};
 
 pub(super) async fn dispatch_read_transcript(
     daemon: &AkortDaemon,
@@ -49,6 +49,14 @@ pub(super) async fn dispatch_read_transcript(
     };
     akort_proto::validate_transcript_read(&bounds)
         .map_err(|error| McpError::InvalidArgument(error.to_string()))?;
+    if bounds
+        .max_tokens
+        .is_some_and(|max| max < MIN_TRANSCRIPT_READ_TOKENS)
+    {
+        return Err(McpError::InvalidArgument(format!(
+            "max_tokens must be at least {MIN_TRANSCRIPT_READ_TOKENS}"
+        )));
+    }
     read_transcript(daemon, actor, target, bounds)
         .await
         .map(|page| (page, false))

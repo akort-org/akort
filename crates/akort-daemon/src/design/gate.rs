@@ -7,7 +7,7 @@ use rusqlite::{OptionalExtension, params};
 use sha2::Digest;
 
 use crate::authz::ActorKind;
-use crate::daemon::{Actor, ledger_scrub};
+use crate::daemon::Actor;
 use crate::error::{Rejection, gate_blocked, invalid, issue, not_found, revision_conflict};
 use crate::state::{DaemonState, DesignBinding, DesignDecision, NodeMeta};
 use crate::storage::Tx;
@@ -26,7 +26,6 @@ pub const UI_GLOBS: &[&str] = &[
     "**/components/**",
 ];
 
-const MAX_DIGEST_BYTES: usize = 128;
 const MAX_WAIVER_REASON_BYTES: usize = 1024;
 
 pub enum DesignSource<'a> {
@@ -65,12 +64,34 @@ fn segment_match(pattern: &str, segment: &str) -> bool {
     }
 }
 
+/// A write-scope entry counts as UI when it matches a UI glob or may be a directory a UI glob matches beneath.
+pub fn scope_may_contain_ui(path: &str) -> bool {
+    is_ui_path(path) || !file_like(path)
+}
+
+/// Every UI glob starts with `**`, so only a path whose last segment carries an extension is known not to hold one.
+fn file_like(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .and_then(|name| name.rfind('.'))
+        .is_some_and(|dot| dot > 0)
+}
+
+/// The node's effective write scope: its locks, its owner's declared files and `extra_paths`.
 fn in_ui_scope(state: &DaemonState, node: &v1::PlanNode, extra_paths: &[String]) -> bool {
-    extra_paths.iter().any(|path| is_ui_path(path))
-        || state
-            .rows::<v1::FileLock>()
-            .values()
-            .any(|lock| lock.holder_lane_id == node.id && is_ui_path(&lock.canonical_path))
+    let declared = state
+        .internal
+        .agents
+        .get(&node.owner)
+        .map(|meta| meta.owned_files.as_slice())
+        .unwrap_or_default();
+    extra_paths
+        .iter()
+        .chain(declared)
+        .any(|path| scope_may_contain_ui(path))
+        || state.rows::<v1::FileLock>().values().any(|lock| {
+            lock.holder_lane_id == node.id && scope_may_contain_ui(&lock.canonical_path)
+        })
 }
 
 fn binding_open(binding: &DesignBinding, node: &v1::PlanNode) -> bool {
@@ -93,6 +114,24 @@ pub fn design_gate_open(state: &DaemonState, node: &v1::PlanNode, extra_paths: &
     }
     bound(state, &node.id).is_some_and(|binding| binding_open(binding, node))
         || !in_ui_scope(state, node, extra_paths)
+}
+
+/// Gates scope added to a RUNNING lane (`GrantFiles`), checked against the pre-grant node before its revision bumps.
+pub fn check_scope_expansion(
+    tx: &Tx,
+    node: &v1::PlanNode,
+    new_paths: &[String],
+) -> Result<(), Rejection> {
+    let running = tx
+        .internal_ref()
+        .nodes
+        .get(&node.id)
+        .is_some_and(|meta| meta.running);
+    if running {
+        check_design_gate(tx, node, new_paths)
+    } else {
+        Ok(())
+    }
 }
 
 fn bound<'a>(state: &'a DaemonState, node_id: &str) -> Option<&'a DesignBinding> {
@@ -209,9 +248,7 @@ pub fn attach_design(
     content_digest: &str,
 ) -> Result<u64, Rejection> {
     let (node, meta) = node_meta(tx, node_id)?;
-    if content_digest.is_empty() || content_digest.len() > MAX_DIGEST_BYTES {
-        return Err(invalid());
-    }
+    akort_proto::validate_sha256("content_digest", content_digest).map_err(|_| invalid())?;
     let (kind, reference) = match source {
         DesignSource::Path(path) if path.ends_with(".akort.design.json") => ("akort_design", path),
         DesignSource::Path(_) => return Err(invalid()),
@@ -248,12 +285,21 @@ pub fn attach_design(
     Ok(revision)
 }
 
+/// The node's structural revision as the owner reviewed it; a decision on any other revision conflicts.
+fn require_reviewed_revision(node: &v1::PlanNode, reviewed: u64) -> Result<(), Rejection> {
+    if node.structural_revision == reviewed {
+        Ok(())
+    } else {
+        Err(revision_conflict(node.structural_revision))
+    }
+}
+
 fn decide(
     tx: &mut Tx,
     decider: &Actor,
     node_id: &str,
     revision: u64,
-    content_digest: Option<&str>,
+    review: Option<(&str, u64)>,
     decision: DesignDecision,
 ) -> Result<(), Rejection> {
     require_owner(decider)?;
@@ -261,8 +307,14 @@ fn decide(
     let Some(binding) = bound(tx.state(), node_id).cloned() else {
         return Err(not_found());
     };
+    if let Some((_, reviewed)) = review {
+        require_reviewed_revision(&node, reviewed)?;
+        if binding.node_revision != reviewed {
+            return Err(revision_conflict(node.structural_revision));
+        }
+    }
     let digest_matches =
-        content_digest.is_none_or(|digest| binding.content_digest.as_deref() == Some(digest));
+        review.is_none_or(|(digest, _)| binding.content_digest.as_deref() == Some(digest));
     if binding.revision != revision
         || binding.decision != DesignDecision::Pending
         || !digest_matches
@@ -287,29 +339,32 @@ fn decide(
     if updated != 1 {
         return Err(revision_conflict(binding.revision));
     }
-    let binding = DesignBinding {
-        decision,
-        node_revision: node.structural_revision,
-        ..binding
-    };
-    bind(tx, node_id, binding);
+    bind(
+        tx,
+        node_id,
+        DesignBinding {
+            decision,
+            ..binding
+        },
+    );
     Ok(())
 }
 
-/// Owner **Approve Design**, bound to `(revision, content_digest)` and the node's current structural revision.
+/// Owner **Approve Design** of `(revision, content_digest)` as reviewed at node structural revision `reviewed_node_revision`.
 pub fn approve_design(
     tx: &mut Tx,
     decider: &Actor,
     node_id: &str,
     revision: u64,
     content_digest: &str,
+    reviewed_node_revision: u64,
 ) -> Result<(), Rejection> {
     decide(
         tx,
         decider,
         node_id,
         revision,
-        Some(content_digest),
+        Some((content_digest, reviewed_node_revision)),
         DesignDecision::Approved,
     )
 }
@@ -324,11 +379,12 @@ pub fn revise_design(
     decide(tx, decider, node_id, revision, None, DesignDecision::Revise)
 }
 
-/// Owner-only skip waiver; stores a digest of `reason`, never its text (F200).
+/// Owner-only skip waiver of the node as reviewed at `reviewed_node_revision`; stores a digest of `reason`, never its text (F200).
 pub fn waive_design_gate(
     tx: &mut Tx,
     decider: &Actor,
     node_id: &str,
+    reviewed_node_revision: u64,
     reason: &str,
 ) -> Result<u64, Rejection> {
     require_owner(decider)?;
@@ -337,6 +393,7 @@ pub fn waive_design_gate(
         return Err(invalid());
     }
     let (node, meta) = node_meta(tx, node_id)?;
+    require_reviewed_revision(&node, reviewed_node_revision)?;
     let revision = next_revision(tx, &meta.mission_id, node_id)?;
     let now = tx.now.timestamp_millis();
     tx.sql
@@ -372,14 +429,4 @@ fn reason_digest(reason: &str) -> String {
         "sha256:{}",
         hex::encode(sha2::Sha256::digest(reason.as_bytes()))
     )
-}
-
-/// F200: drops the waiver's free text before the request reaches the receipt ledger.
-pub fn scrub_waiver_reason(request: &mut v1::WaiveDesignGateRequest) {
-    ledger_scrub::field(&mut request.reason);
-}
-
-/// F200: drops a rejected revision's feedback before the request reaches the receipt ledger.
-pub fn scrub_revise_feedback(request: &mut v1::ReviseDesignRequest) {
-    ledger_scrub::field(&mut request.feedback);
 }

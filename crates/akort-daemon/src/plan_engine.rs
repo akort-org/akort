@@ -452,12 +452,88 @@ pub struct Adoption {
 /// Cap on dirty paths one adoption snapshots; a larger dirty tree fails closed.
 pub const MAX_ADOPT_DIRTY_PATHS: usize = 4096;
 
+/// The caller must be an active writer; an agent caller must coordinate the node within its own mission.
+fn admit_adopter(
+    tx: &Tx,
+    actor: &crate::daemon::Actor,
+    request: &AdoptRequest<'_>,
+) -> Result<(), crate::error::Rejection> {
+    use crate::authz;
+    authz::verify_actor_active_in_tx(tx.sql, tx.state(), actor)
+        .map_err(|_| issue(IssueCode::PermissionDenied))?;
+    let scoped = match &actor.kind {
+        authz::ActorKind::Agent {
+            agent_id,
+            mission_id,
+            ..
+        } => {
+            mission_id == request.mission_id
+                && authz::coordinator_scopes_node(tx.state(), agent_id, mission_id, request.node_id)
+        }
+        authz::ActorKind::Owner | authz::ActorKind::Device => true,
+    };
+    if scoped {
+        Ok(())
+    } else {
+        Err(issue(IssueCode::PermissionDenied))
+    }
+}
+
+/// The node's adoption while its adopter still owns it; an `EditNode` reassignment voids it.
+pub fn current_adoption<'a>(
+    state: &'a DaemonState,
+    node_id: &str,
+) -> Option<&'a crate::state::NodeDesignAdoption> {
+    let owner = &state.get::<v1::PlanNode>(node_id)?.owner;
+    state
+        .internal
+        .node_design_adoption
+        .get(node_id)
+        .filter(|record| {
+            record.adopted_at_sha.is_some() && record.adopted_by.as_ref() == Some(owner)
+        })
+}
+
+/// An admitted retry of a recorded adoption; needs no workspace evidence, so it replays before git runs.
+pub fn replay_adoption(
+    tx: &Tx,
+    actor: &crate::daemon::Actor,
+    request: &AdoptRequest<'_>,
+) -> Result<Option<Adoption>, crate::error::Rejection> {
+    let node = live_node(tx, request.node_id)?;
+    let in_mission = tx
+        .internal_ref()
+        .nodes
+        .get(request.node_id)
+        .is_some_and(|meta| meta.mission_id == request.mission_id);
+    if !in_mission {
+        return Err(not_found());
+    }
+    admit_adopter(tx, actor, request)?;
+    let Some(record) = current_adoption(tx.state(), request.node_id) else {
+        return Ok(None);
+    };
+    if node.owner != request.agent_id {
+        return Err(revision_conflict(node.revision));
+    }
+    Ok(Some(Adoption {
+        node_id: node.id,
+        agent_id: node.owner,
+        adopted_at_sha: record.adopted_at_sha.clone().unwrap_or_default(),
+        dirty_snapshot: record.dirty_snapshot.clone(),
+    }))
+}
+
 /// `AdoptAgent`: binds a running ad-hoc agent or depth-1 lead onto a PENDING/READY node in one tx.
 pub fn adopt_agent(
     tx: &mut Tx,
+    actor: &crate::daemon::Actor,
     request: &AdoptRequest<'_>,
     evidence: &AdoptEvidence,
 ) -> Result<Adoption, crate::error::Rejection> {
+    if let Some(adoption) = replay_adoption(tx, actor, request)? {
+        return Ok(adoption);
+    }
     let mut node = live_node(tx, request.node_id)?;
     let node_meta = tx
         .internal_ref()
@@ -465,26 +541,6 @@ pub fn adopt_agent(
         .get(request.node_id)
         .cloned()
         .ok_or_else(not_found)?;
-    if node_meta.mission_id != request.mission_id {
-        return Err(not_found());
-    }
-    let prior = tx
-        .internal_ref()
-        .node_design_adoption
-        .get(request.node_id)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(adopted_at_sha) = prior.adopted_at_sha {
-        if node.owner != request.agent_id {
-            return Err(revision_conflict(node.revision));
-        }
-        return Ok(Adoption {
-            node_id: node.id,
-            agent_id: node.owner,
-            adopted_at_sha,
-            dirty_snapshot: prior.dirty_snapshot,
-        });
-    }
     let blocked = |tx: &Tx| gate_blocked(tx.make_ref("plan_nodes", &node.id, node.revision), 1);
     if node_meta.done || node_meta.running {
         return Err(blocked(tx));
@@ -499,14 +555,15 @@ pub fn adopt_agent(
         return Err(revision_conflict(node.revision));
     }
     let dirty = adopt_dirty_paths(evidence)?;
-    if let Some(conflict) = adopt_lock_conflicts(tx, &node.id, &node_meta.repo_id, &dirty) {
+    let scope = adopter_scope(tx.state(), request.agent_id, &dirty)?;
+    if let Some(conflict) = adopt_lock_conflicts(tx, &node.id, &node_meta.repo_id, &scope) {
         return Err(conflict.with_guardrail(
             crate::error::GuardrailKind::FileLockConflictPrevented,
             &node_meta.mission_id,
             Some(&node.id),
         ));
     }
-    crate::design::gate::check_design_gate(tx, &node, &dirty)?;
+    crate::design::gate::check_design_gate(tx, &node, &scope)?;
     let dirty_snapshot = if workspace_shared(tx.state(), request.agent_id) {
         dirty
     } else {
@@ -522,6 +579,7 @@ pub fn adopt_agent(
         .entry(node_id.clone())
         .or_default();
     record.adopted_at_sha = Some(evidence.head_sha.clone());
+    record.adopted_by = Some(request.agent_id.to_owned());
     record.dirty_snapshot = dirty_snapshot.clone();
     Ok(Adoption {
         node_id,
@@ -529,6 +587,25 @@ pub fn adopt_agent(
         adopted_at_sha: evidence.head_sha.clone(),
         dirty_snapshot,
     })
+}
+
+/// The adopter's write scope: dirty paths plus its declared `owned_files`, clean or not.
+fn adopter_scope(
+    state: &DaemonState,
+    agent_id: &str,
+    dirty: &[String],
+) -> Result<Vec<String>, crate::error::Rejection> {
+    let declared = state
+        .internal
+        .agents
+        .get(agent_id)
+        .map(|meta| meta.owned_files.as_slice())
+        .unwrap_or_default();
+    let mut scope: BTreeSet<String> = dirty.iter().cloned().collect();
+    for path in declared {
+        scope.insert(canonical_path(path).ok_or_else(invalid)?);
+    }
+    Ok(scope.into_iter().collect())
 }
 
 /// A running, in-mission agent that is not a coordinator; a lead must sit directly under the root.
@@ -563,8 +640,7 @@ fn adoptable_agent(
 }
 
 fn adopt_dirty_paths(evidence: &AdoptEvidence) -> Result<Vec<String>, crate::error::Rejection> {
-    let sha_ok = matches!(evidence.head_sha.len(), 40 | 64)
-        && evidence.head_sha.bytes().all(|b| b.is_ascii_hexdigit());
+    let sha_ok = akort_proto::validate_git_sha("head_sha", &evidence.head_sha).is_ok();
     if !sha_ok || evidence.dirty_paths.len() > MAX_ADOPT_DIRTY_PATHS {
         return Err(invalid());
     }
@@ -576,12 +652,12 @@ fn adopt_dirty_paths(evidence: &AdoptEvidence) -> Result<Vec<String>, crate::err
     Ok(paths.into_iter().collect())
 }
 
-/// A lock held by another lane over the node's own paths or any path dirty in the adopting workspace.
+/// A lock held by another lane over the node's own paths or the adopter's scope.
 fn adopt_lock_conflicts(
     tx: &Tx,
     node_id: &str,
     repo_id: &str,
-    dirty: &[String],
+    scope: &[String],
 ) -> Option<crate::error::Rejection> {
     let locks = tx.rows::<v1::FileLock>();
     let own: Vec<&str> = locks
@@ -595,7 +671,7 @@ fn adopt_lock_conflicts(
         .filter(|lock| {
             own.iter()
                 .copied()
-                .chain(dirty.iter().map(String::as_str))
+                .chain(scope.iter().map(String::as_str))
                 .any(|path| grants::paths_overlap(path, &lock.canonical_path))
         })
         .collect();
@@ -623,50 +699,65 @@ fn workspace_shared(state: &DaemonState, agent_id: &str) -> bool {
     })
 }
 
-/// Reads HEAD and every dirty path (tracked or untracked) of a resolved workspace; never inside a tx.
-pub fn read_adopt_evidence(
-    workspace: &std::path::Path,
+/// Reads HEAD and every dirty path of `worktree` through contained git (timeout, capped output, no fsmonitor); never inside a tx.
+pub async fn read_adopt_evidence(
+    sandbox: &crate::mesh::git::GitSandbox,
+    worktree: &std::path::Path,
+    scratch: &std::path::Path,
+    ro_dir: &std::path::Path,
 ) -> Result<AdoptEvidence, crate::error::Rejection> {
-    let git = |args: &[&str]| -> Result<Vec<u8>, crate::error::Rejection> {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(workspace)
-            .args(args)
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|_| unsupported())?;
-        if output.status.success() {
-            Ok(output.stdout)
-        } else {
-            Err(unsupported())
+    let worktree = std::fs::canonicalize(worktree).map_err(|_| unsupported())?;
+    let (git, _) = crate::mesh::bundle::user_worktree_git(sandbox, &worktree, scratch, ro_dir)
+        .map_err(|_| unsupported())?;
+    let run = |args: &'static [&'static str]| {
+        let git = &git;
+        async move {
+            match git.run(args).await {
+                Ok(output) if output.success() => Ok(output.stdout),
+                _ => Err(unsupported()),
+            }
         }
     };
-    let head = String::from_utf8(git(&["rev-parse", "--verify", "HEAD"])?)
+    let head = run(&["rev-parse", "--verify", "HEAD"]).await?;
+    let status = run(&[
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+    ])
+    .await?;
+    let head = std::str::from_utf8(&head)
         .map_err(|_| unsupported())?
-        .trim()
-        .to_owned();
-    let status = git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+        .trim();
+    Ok(AdoptEvidence {
+        head_sha: head.to_owned(),
+        dirty_paths: parse_adopt_status(&status)?,
+    })
+}
+
+/// Paths from `git status --porcelain=v1 -z`; a rename or copy contributes both its source and destination.
+pub fn parse_adopt_status(status: &[u8]) -> Result<Vec<String>, crate::error::Rejection> {
+    let utf8 = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| unsupported())
+    };
     let mut dirty = BTreeSet::new();
     let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
     while let Some(entry) = entries.next() {
         if entry.len() < 4 {
             return Err(unsupported());
         }
-        let path = std::str::from_utf8(&entry[3..]).map_err(|_| unsupported())?;
-        dirty.insert(path.to_owned());
-        if matches!(entry[0], b'R' | b'C') {
-            entries.next();
+        dirty.insert(utf8(&entry[3..])?);
+        if matches!(entry[0], b'R' | b'C') || matches!(entry[1], b'R' | b'C') {
+            dirty.insert(utf8(entries.next().ok_or_else(unsupported)?)?);
         }
         if dirty.len() > MAX_ADOPT_DIRTY_PATHS {
             return Err(invalid());
         }
     }
-    Ok(AdoptEvidence {
-        head_sha: head,
-        dirty_paths: dirty.into_iter().collect(),
-    })
+    Ok(dirty.into_iter().collect())
 }
 
 pub(crate) fn retry_landing(tx: &mut Tx, request: &v1::RetryLandingRequest) -> Decision {
@@ -1379,4 +1470,76 @@ pub fn read_milestone_range(
         out.push(v1::ArchivedNode::decode(body.as_slice())?);
     }
     Ok(out)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod adopt_evidence_tests {
+    use std::process::Command;
+    use std::sync::Arc;
+
+    use crate::containment::ContainmentPolicy;
+    use crate::mesh::MeshRuntime;
+    use crate::mesh::clock::SystemBootClock;
+    use crate::mesh::git::GitSandbox;
+    use crate::mesh::lane_process;
+
+    fn host_git(repo: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+            .arg(repo)
+            .args(args)
+            .output()
+            .expect("host git");
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout)
+            .expect("utf8")
+            .trim()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner in tests/bundle_security_containment.rs"]
+    async fn adopt_evidence_runs_contained_git_and_keeps_both_rename_paths() {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let root = std::path::PathBuf::from(format!("/tmp/akad-{}", &id[id.len() - 8..]));
+        for dir in ["state", "data/ro", "data/repo", "data/scratch"] {
+            std::fs::create_dir_all(root.join(dir)).expect("dir");
+        }
+        let runtime = MeshRuntime::new(Arc::new(SystemBootClock));
+        let sandbox = GitSandbox::new(
+            ContainmentPolicy::new(),
+            &root.join("state"),
+            lane_process::test_launcher(&runtime),
+            runtime.clock().clone(),
+        )
+        .expect("sandbox");
+        let repo = root.join("data/repo");
+        host_git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("Map.tsx"), "ui\n").expect("tsx");
+        host_git(&repo, &["add", "-A"]);
+        host_git(&repo, &["commit", "-q", "-m", "one"]);
+        let head = host_git(&repo, &["rev-parse", "HEAD"]);
+        host_git(&repo, &["mv", "Map.tsx", "Map.txt"]);
+        std::fs::write(repo.join("new file.txt"), "x").expect("untracked");
+        let read = |worktree: std::path::PathBuf| {
+            let (sandbox, root) = (sandbox.clone(), root.clone());
+            async move {
+                super::read_adopt_evidence(
+                    &sandbox,
+                    &worktree,
+                    &root.join("data/scratch"),
+                    &root.join("data/ro"),
+                )
+                .await
+            }
+        };
+        let evidence = read(repo.clone()).await.expect("evidence");
+        assert_eq!(evidence.head_sha, head);
+        assert_eq!(
+            evidence.dirty_paths,
+            ["Map.tsx", "Map.txt", "new file.txt"].map(String::from)
+        );
+        assert!(read(repo.join("missing")).await.is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

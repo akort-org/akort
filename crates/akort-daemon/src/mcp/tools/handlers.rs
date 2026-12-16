@@ -2485,8 +2485,10 @@ pub(super) mod dispatch_tests {
             let (daemon, owner) = (&daemon, &owner);
             async move { dispatch_mcp_tool(daemon, owner, McpTool::PlanManage, access, &args).await }
         };
-        let routed = call(Access::Full, adopt_args()).await.expect_err("seam");
-        assert_eq!(routed.code(), "UNSUPPORTED");
+        let routed = call(Access::Full, adopt_args())
+            .await
+            .expect_err("unknown agent");
+        assert_eq!(routed.code(), "NOT_FOUND");
         for access in [Access::Subtree, Access::ReadOnly] {
             let denied = call(access, adopt_args()).await.expect_err("full only");
             assert_eq!(denied.code(), "PERMISSION_DENIED", "{access:?}");
@@ -2562,9 +2564,10 @@ pub(super) mod dispatch_tests {
             call(&Actor::owner(), transcript_args(extra.clone()))
                 .await
                 .unwrap_or_else(|err| panic!("owner read {extra}: {}", err.code()));
-            if let Err(err) = call(&lead, transcript_args(extra.clone())).await {
-                assert_eq!(err.code(), "PERMISSION_DENIED", "{extra}");
-            }
+            let err = call(&lead, transcript_args(extra.clone()))
+                .await
+                .expect_err("an inactive lead is denied after bounds pass");
+            assert_eq!(err.code(), "PERMISSION_DENIED", "{extra}");
         }
         let by_thread = json!({ "action": "read_transcript", "thread_id": "thread-x" });
         let err = call(&Actor::owner(), by_thread).await.expect_err("denied");

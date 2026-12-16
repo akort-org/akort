@@ -11,7 +11,9 @@ use akort_daemon::v1::{self, IssueCode};
 use akort_daemon::{Actor, ActorKind, AkortDaemon};
 
 const REPO: &str = "atlas-app";
-const DIGEST: &str = "sha256:design-v1";
+const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const DIGEST_V2: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+const OTHER_DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
 fn sha() -> String {
     "a".repeat(40)
@@ -37,6 +39,73 @@ fn agent(agent_id: &str, role_key: &str) -> Actor {
             pin_generation: 0,
         },
     }
+}
+
+/// An active agent caller with a real token row and pin, so writer admission passes.
+async fn agent_actor(daemon: &AkortDaemon, token: &str, agent: &str, role: &str) -> Actor {
+    let mission = daemon
+        .read(|s| s.internal.agents.get(agent).map(|m| m.mission_id.clone()))
+        .expect("seeded agent");
+    let pin_agent = agent.to_owned();
+    let pin_generation = daemon
+        .host(move |tx| {
+            if let Some(pin) = tx.get::<v1::Pin>(&pin_agent) {
+                return Ok(pin.generation);
+            }
+            let generation = akort_daemon::mcp::auth::next_pin_generation(tx, &pin_agent, 1)?;
+            let pin_ref = tx.make_ref("pins", &pin_agent, generation);
+            tx.put(v1::Pin {
+                r#ref: Some(pin_ref.clone()),
+                agent_id: pin_agent.clone(),
+                generation,
+                ..Default::default()
+            });
+            if let Some(mut row) = tx.get::<v1::Agent>(&pin_agent).cloned() {
+                row.pin_ref = Some(pin_ref);
+                tx.put(row);
+            }
+            Ok(generation)
+        })
+        .await
+        .expect("host")
+        .expect("pin");
+    let owner_epoch = daemon.read(|s| {
+        s.internal
+            .missions
+            .get(&mission)
+            .map_or(1, |m| m.owner_epoch)
+    });
+    let bearer = format!("akort-agent:{token}:a1b2c3d4e5f60718293a4b5c6d7e8f90");
+    let digest = akort_daemon::authz::token_digest_hex(&bearer);
+    let (token_id, agent_id, role_key, mission_id) = (
+        token.to_owned(),
+        agent.to_owned(),
+        role.to_owned(),
+        mission.clone(),
+    );
+    daemon
+        .host(move |tx| {
+            tx.sql
+                .execute(
+                    "INSERT INTO agent_tokens (token_id, agent_id, role_key, mission_id, owner_epoch, pin_generation, secret_digest, revoked)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+                    rusqlite::params![
+                        token_id,
+                        agent_id,
+                        role_key,
+                        mission_id,
+                        owner_epoch as i64,
+                        pin_generation as i64,
+                        digest
+                    ],
+                )
+                .expect("token row");
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("token");
+    Actor::agent(token, agent, role, mission, owner_epoch, pin_generation)
 }
 
 async fn add_node(daemon: &AkortDaemon, id: &str, kind: v1::PlanNodeKind) {
@@ -110,11 +179,22 @@ async fn adopt(
     node_id: &str,
     dirty: &[&str],
 ) -> Result<Adoption, Rejection> {
+    adopt_as(daemon, owner(), agent_id, node_id, dirty).await
+}
+
+async fn adopt_as(
+    daemon: &AkortDaemon,
+    caller: Actor,
+    agent_id: &str,
+    node_id: &str,
+    dirty: &[&str],
+) -> Result<Adoption, Rejection> {
     let (agent_id, node_id) = (agent_id.to_owned(), node_id.to_owned());
     let evidence = evidence(dirty);
     host(daemon, move |tx| {
         plan_engine::adopt_agent(
             tx,
+            &caller,
             &AdoptRequest {
                 agent_id: &agent_id,
                 node_id: &node_id,
@@ -165,7 +245,10 @@ async fn approve(
 ) -> Result<(), Rejection> {
     let (node_id, digest) = (node_id.to_owned(), digest.to_owned());
     host(daemon, move |tx| {
-        gate::approve_design(tx, &decider, &node_id, revision, &digest)
+        let reviewed = tx
+            .get::<v1::PlanNode>(&node_id)
+            .map_or(0, |node| node.structural_revision);
+        gate::approve_design(tx, &decider, &node_id, revision, &digest, reviewed)
     })
     .await
 }
@@ -178,9 +261,37 @@ async fn waive(
 ) -> Result<u64, Rejection> {
     let (node_id, reason) = (node_id.to_owned(), reason.to_owned());
     host(daemon, move |tx| {
-        gate::waive_design_gate(tx, &decider, &node_id, &reason)
+        let reviewed = tx
+            .get::<v1::PlanNode>(&node_id)
+            .map_or(0, |node| node.structural_revision);
+        gate::waive_design_gate(tx, &decider, &node_id, reviewed, &reason)
     })
     .await
+}
+
+fn structural_revision(daemon: &AkortDaemon, node_id: &str) -> u64 {
+    daemon.read(|s| {
+        s.get::<v1::PlanNode>(node_id)
+            .map(|node| node.structural_revision)
+            .expect("node")
+    })
+}
+
+async fn set_declared_files(daemon: &AkortDaemon, agent_id: &str, files: &[&str]) {
+    let (agent_id, files): (String, Vec<String>) = (
+        agent_id.to_owned(),
+        files.iter().map(|f| (*f).to_owned()).collect(),
+    );
+    host(daemon, move |tx| {
+        tx.internal()
+            .agents
+            .entry(agent_id)
+            .or_default()
+            .owned_files = files;
+        Ok(())
+    })
+    .await
+    .expect("declare files");
 }
 
 fn code(rejection: &Rejection) -> Option<IssueCode> {
@@ -322,7 +433,7 @@ async fn unmet_design_gate_blocks_adopt_and_run_ready_until_owner_approval() {
     let revision = attach(&daemon, "ui-a", DIGEST).await;
     assert!(!launchable(&daemon, "ui-a"), "pending artifact: blocked");
     assert!(gate_check(&daemon, "ui-a").await.is_err());
-    let wrong = approve(&daemon, owner(), "ui-a", revision, "sha256:other")
+    let wrong = approve(&daemon, owner(), "ui-a", revision, OTHER_DIGEST)
         .await
         .expect_err("digest mismatch");
     assert_eq!(code(&wrong), Some(IssueCode::RevisionConflict));
@@ -429,7 +540,7 @@ async fn a_newer_pending_revision_supersedes_an_older_approval() {
     approve(&daemon, owner(), "ui-l", revision, DIGEST)
         .await
         .expect("approve");
-    attach(&daemon, "ui-l", "sha256:design-v2").await;
+    attach(&daemon, "ui-l", DIGEST_V2).await;
     assert!(!launchable(&daemon, "ui-l"), "latest revision is pending");
     let old = approve(&daemon, owner(), "ui-l", revision, DIGEST)
         .await
@@ -555,20 +666,209 @@ async fn waiver_and_revise_receipts_keep_no_free_text() {
         !launchable(&daemon, "ui-rv"),
         "a revised design keeps the gate shut"
     );
-    let mut waive_request = v1::WaiveDesignGateRequest {
-        meta: None,
-        reason: "token sk-waiver-secret".into(),
-    };
-    gate::scrub_waiver_reason(&mut waive_request);
-    assert!(!waive_request.reason.contains("sk-waiver-secret"));
-    let mut revise_request = v1::ReviseDesignRequest {
-        meta: None,
-        artifact_revision: 1,
-        feedback: "token sk-revise-secret".into(),
-    };
-    gate::scrub_revise_feedback(&mut revise_request);
-    assert!(!revise_request.feedback.contains("sk-revise-secret"));
     daemon.shutdown();
+}
+
+#[tokio::test]
+async fn a_directory_grant_that_covers_ui_files_needs_a_design() {
+    let dir = TestDir::new("gate-dir-grant");
+    let daemon = open_seeded(&dir, clock());
+    add_node(&daemon, "dir-ui", v1::PlanNodeKind::Lane).await;
+    grant(&daemon, "dir-ui", &["web/src"]).await;
+    assert!(!launchable(&daemon, "dir-ui"), "web/src may hold App.tsx");
+    let blocked = gate_check(&daemon, "dir-ui").await.expect_err("dir grant");
+    assert_eq!(code(&blocked), Some(IssueCode::GateBlocked));
+    add_node(&daemon, "file-rs", v1::PlanNodeKind::Lane).await;
+    grant(&daemon, "file-rs", &["server/src/main.rs"]).await;
+    assert!(
+        launchable(&daemon, "file-rs"),
+        "a non-UI file stays ungated"
+    );
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn a_late_ui_grant_to_a_running_lane_is_gated() {
+    let dir = TestDir::new("gate-late-grant");
+    let daemon = open_seeded(&dir, clock());
+    add_node(&daemon, "late", v1::PlanNodeKind::Lane).await;
+    grant(&daemon, "late", &["server/src/late.rs"]).await;
+    adopt(&daemon, ids::AGENT_QUALITY, "late", &[])
+        .await
+        .expect("non-UI adopt");
+    let check = |paths: Vec<String>| {
+        host(&daemon, move |tx| {
+            let node = tx.get::<v1::PlanNode>("late").cloned().expect("node");
+            gate::check_scope_expansion(tx, &node, &paths)
+        })
+    };
+    check(vec!["server/src/more.rs".into()])
+        .await
+        .expect("non-UI expansion");
+    let blocked = check(vec!["web/src/App.tsx".into()])
+        .await
+        .expect_err("UI expansion");
+    assert_eq!(code(&blocked), Some(IssueCode::GateBlocked));
+    let blocked = check(vec!["web/src".into()])
+        .await
+        .expect_err("UI directory expansion");
+    assert_eq!(code(&blocked), Some(IssueCode::GateBlocked));
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn attach_accepts_only_a_lowercase_sha256_digest() {
+    let dir = TestDir::new("gate-digest");
+    let daemon = open_seeded(&dir, clock());
+    ui_lane(&daemon, "ui-d").await;
+    for bad in [
+        "sha256:design-v1",
+        "x",
+        &DIGEST.to_uppercase(),
+        &DIGEST[1..],
+    ] {
+        let bad = bad.to_owned();
+        let rejected = host(&daemon, move |tx| {
+            gate::attach_design(
+                tx,
+                "ui-d",
+                DesignSource::Path("design/map.akort.design.json"),
+                &bad,
+            )
+        })
+        .await
+        .expect_err("non-sha256 digest");
+        assert_eq!(code(&rejected), Some(IssueCode::InvalidArgument));
+    }
+    attach(&daemon, "ui-d", DIGEST).await;
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn an_approval_reviewed_before_a_node_change_is_rejected() {
+    let dir = TestDir::new("gate-reviewed");
+    let daemon = open_seeded(&dir, clock());
+    ui_lane(&daemon, "ui-v").await;
+    let revision = attach(&daemon, "ui-v", DIGEST).await;
+    let reviewed = structural_revision(&daemon, "ui-v");
+    grant(&daemon, "ui-v", &["web/src/ui-v/Extra.tsx"]).await;
+    let stale = host(&daemon, move |tx| {
+        gate::approve_design(tx, &owner(), "ui-v", revision, DIGEST, reviewed)
+    })
+    .await
+    .expect_err("node changed since review");
+    assert_eq!(code(&stale), Some(IssueCode::RevisionConflict));
+    let current = structural_revision(&daemon, "ui-v");
+    let unseen = host(&daemon, move |tx| {
+        gate::approve_design(tx, &owner(), "ui-v", revision, DIGEST, current)
+    })
+    .await
+    .expect_err("artifact was attached at the old revision");
+    assert_eq!(code(&unseen), Some(IssueCode::RevisionConflict));
+    assert!(!launchable(&daemon, "ui-v"));
+    let stale_waiver = host(&daemon, move |tx| {
+        gate::waive_design_gate(tx, &owner(), "ui-v", reviewed, "copy only")
+    })
+    .await
+    .expect_err("waiver of an old revision");
+    assert_eq!(code(&stale_waiver), Some(IssueCode::RevisionConflict));
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn an_agent_caller_cannot_adopt_outside_its_mission_or_scope() {
+    let dir = TestDir::new("adopt-caller");
+    let daemon = open_seeded(&dir, clock());
+    add_node(&daemon, "adopt-x", v1::PlanNodeKind::Lane).await;
+    let before = snapshot(&daemon, "adopt-x");
+    let client = agent_actor(&daemon, "tok-client", ids::AGENT_CLIENT, "lead").await;
+    let unscoped = adopt_as(&daemon, client, ids::AGENT_QUALITY, "adopt-x", &[])
+        .await
+        .expect_err("caller does not coordinate the node");
+    assert_eq!(code(&unscoped), Some(IssueCode::PermissionDenied));
+    let mut foreign = agent_actor(&daemon, "tok-root", ids::AGENT_COORDINATOR, "coordinator").await;
+    let root = foreign.clone();
+    if let ActorKind::Agent { mission_id, .. } = &mut foreign.kind {
+        *mission_id = "mission-other".into();
+    }
+    let denied = adopt_as(&daemon, foreign, ids::AGENT_QUALITY, "adopt-x", &[])
+        .await
+        .expect_err("cross-mission caller");
+    assert_eq!(code(&denied), Some(IssueCode::PermissionDenied));
+    assert_eq!(snapshot(&daemon, "adopt-x"), before);
+    adopt_as(&daemon, root, ids::AGENT_QUALITY, "adopt-x", &[])
+        .await
+        .expect("the mission root may adopt");
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn declared_files_count_toward_lock_and_gate_checks_even_when_clean() {
+    let dir = TestDir::new("adopt-declared");
+    let daemon = open_seeded(&dir, clock());
+    add_node(&daemon, "holder", v1::PlanNodeKind::Lane).await;
+    grant(&daemon, "holder", &["server/src/held.rs"]).await;
+    add_node(&daemon, "adopt-y", v1::PlanNodeKind::Lane).await;
+    set_declared_files(&daemon, ids::AGENT_QUALITY, &["server/src/held.rs"]).await;
+    let conflict = adopt(&daemon, ids::AGENT_QUALITY, "adopt-y", &[])
+        .await
+        .expect_err("declared file is locked elsewhere");
+    assert_eq!(code(&conflict), Some(IssueCode::GateBlocked));
+    set_declared_files(&daemon, ids::AGENT_QUALITY, &["web/src/App.tsx"]).await;
+    let gated = adopt(&daemon, ids::AGENT_QUALITY, "adopt-y", &[])
+        .await
+        .expect_err("declared UI file");
+    assert_eq!(code(&gated), Some(IssueCode::GateBlocked));
+    assert!(snapshot(&daemon, "adopt-y").2.is_none());
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn a_reassigned_owner_does_not_inherit_the_adoption_sha() {
+    let dir = TestDir::new("adopt-reassign");
+    let daemon = open_seeded(&dir, clock());
+    add_node(&daemon, "adopt-z", v1::PlanNodeKind::Lane).await;
+    adopt(&daemon, ids::AGENT_QUALITY, "adopt-z", &[])
+        .await
+        .expect("adopt");
+    run_client_lead(&daemon).await;
+    host(&daemon, |tx| {
+        let mut node = tx.get::<v1::PlanNode>("adopt-z").cloned().expect("node");
+        node.owner = ids::AGENT_CLIENT.into();
+        tx.put(node);
+        Ok(())
+    })
+    .await
+    .expect("reassign");
+    let inherited = adopt(&daemon, ids::AGENT_CLIENT, "adopt-z", &[]).await;
+    assert!(inherited.is_err(), "{inherited:?}");
+    assert!(daemon.read(|s| plan_engine::current_adoption(s, "adopt-z").is_none()));
+    daemon.shutdown();
+}
+
+#[test]
+fn a_rename_contributes_both_its_source_and_destination() {
+    let status = b"R  notes.txt\0web/src/Map.tsx\0 M a.rs\0?? new file.txt\0";
+    assert_eq!(
+        plan_engine::parse_adopt_status(status).expect("status"),
+        vec![
+            "a.rs".to_owned(),
+            "new file.txt".to_owned(),
+            "notes.txt".to_owned(),
+            "web/src/Map.tsx".to_owned(),
+        ]
+    );
+    assert!(plan_engine::parse_adopt_status(b"R  only-dest.txt\0").is_err());
+}
+
+#[test]
+fn directory_scopes_count_as_ui() {
+    for path in ["web/src", "src/components", "app", ".github"] {
+        assert!(gate::scope_may_contain_ui(path), "{path}");
+    }
+    for path in ["server/src/main.rs", "README.md", "src/build/tsx.rs"] {
+        assert!(!gate::scope_may_contain_ui(path), "{path}");
+    }
 }
 
 #[test]
@@ -585,41 +885,4 @@ fn ui_globs_match_ui_sources_only() {
     for path in ["server/src/main.rs", "README.md", "src/build/tsx.rs"] {
         assert!(!gate::is_ui_path(path), "{path}");
     }
-}
-
-#[test]
-fn adopt_evidence_reads_head_and_dirty_paths_from_git() {
-    let dir = TestDir::new("adopt-evidence");
-    let repo = dir.path();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .current_dir(repo)
-            .output()
-            .expect("git");
-        assert!(out.status.success(), "{args:?}: {out:?}");
-        String::from_utf8(out.stdout).expect("utf8")
-    };
-    git(&["init", "-q"]);
-    std::fs::write(repo.join("a.txt"), "1").expect("write");
-    git(&["add", "a.txt"]);
-    git(&["commit", "-qm", "init"]);
-    let head = git(&["rev-parse", "HEAD"]).trim().to_owned();
-    std::fs::write(repo.join("a.txt"), "2").expect("modify");
-    std::fs::write(repo.join("new file.txt"), "x").expect("untracked");
-    let evidence = plan_engine::read_adopt_evidence(repo).expect("evidence");
-    assert_eq!(evidence.head_sha, head);
-    assert_eq!(
-        evidence.dirty_paths,
-        vec!["a.txt".to_owned(), "new file.txt".to_owned()]
-    );
-    assert!(plan_engine::read_adopt_evidence(&repo.join("missing")).is_err());
 }

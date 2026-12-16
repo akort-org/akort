@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 pub use layout::{Bounds, Inspection, LayerKind, LayerNode, inspect};
 pub use model::{Artboard, Design, FigRef, Frame, Image, Layer, Rect, Stack, Text, Tokens};
-pub use path::{ArtifactPathError, read_artifact, resolve_artifact_path};
+pub use path::{ArtifactPathError, read_artifact, read_artifact_with_hook};
 pub use png::{PngInfo, validate_png_asset};
 pub use svg::render_svg;
 

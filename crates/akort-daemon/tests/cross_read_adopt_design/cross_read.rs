@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use akort_daemon::authz::cross_read::{
+    MIN_TRANSCRIPT_READ_TOKENS, TranscriptTarget, create_thread_read_grant, read_transcript,
+    revoke_thread_read_grant,
+};
+use akort_daemon::error::Rejection;
 use akort_daemon::fixture::ids;
 use akort_daemon::mcp::preamble::estimate_tokens;
 use akort_daemon::mcp::tools::dispatch_builtin_tool;
-use akort_daemon::storage::{ThreadReadGrant, insert_thread_read_grant, revoke_thread_read_grant};
+use akort_daemon::storage::{Accepted, ThreadReadGrant, insert_thread_read_grant};
 use akort_daemon::{Actor, AkortDaemon, v1};
 use serde_json::{Value, json};
 
@@ -12,6 +17,8 @@ use super::common::*;
 const SR_ROOT: &str = "agent-sr-root";
 const AI_ROOT: &str = "agent-ai-root";
 const THREAD_EVENTS: &str = "thread-events";
+const AGENT: v1::ThreadReadGranteeKind = v1::ThreadReadGranteeKind::Agent;
+const PRINCIPAL: v1::ThreadReadGranteeKind = v1::ThreadReadGranteeKind::Principal;
 
 async fn agent_actor(daemon: &AkortDaemon, token: &str, agent: &str, role: &str) -> Actor {
     let mission = daemon
@@ -79,18 +86,12 @@ async fn agent_actor(daemon: &AkortDaemon, token: &str, agent: &str, role: &str)
     Actor::agent(token, agent, role, mission, owner_epoch, pin_generation)
 }
 
-async fn grant(
-    daemon: &AkortDaemon,
-    id: &str,
-    kind: &str,
-    grantee: &str,
-    thread: &str,
-    mission: &str,
-) {
+/// Raw seeding only for rows the public command can never produce, such as a non-canonical mission binding.
+async fn raw_grant(daemon: &AkortDaemon, id: &str, grantee: &str, thread: &str, mission: &str) {
     let row = ThreadReadGrant {
         grant_id: id.to_owned(),
         grantor_principal: "owner".to_owned(),
-        grantee_kind: kind.to_owned(),
+        grantee_kind: "agent".to_owned(),
         grantee_id: grantee.to_owned(),
         target_thread_id: thread.to_owned(),
         target_mission_id: mission.to_owned(),
@@ -106,14 +107,106 @@ async fn grant(
         .expect("grant");
 }
 
-async fn revoke(daemon: &AkortDaemon, id: &str) {
-    let id = id.to_owned();
-    let revoked = daemon
-        .host(move |tx| Ok(revoke_thread_read_grant(tx.sql, &id, "owner", 2).expect("revoke")))
+fn create_request(
+    kind: v1::ThreadReadGranteeKind,
+    grantee: &str,
+    thread: &str,
+) -> v1::CreateThreadReadGrantRequest {
+    v1::CreateThreadReadGrantRequest {
+        meta: meta(local(), 0),
+        thread_id: thread.to_owned(),
+        grantee_id: grantee.to_owned(),
+        grantee_kind: Some(kind as i32),
+    }
+}
+
+async fn create(
+    daemon: &AkortDaemon,
+    request: &v1::CreateThreadReadGrantRequest,
+) -> Result<Accepted, Rejection> {
+    let request = request.clone();
+    daemon
+        .host(move |tx| create_thread_read_grant(tx, &request))
         .await
         .expect("host")
-        .expect("revoke");
-    assert!(revoked);
+}
+
+async fn grant(
+    daemon: &AkortDaemon,
+    kind: v1::ThreadReadGranteeKind,
+    grantee: &str,
+    thread: &str,
+) -> String {
+    let accepted = create(daemon, &create_request(kind, grantee, thread))
+        .await
+        .expect("create grant");
+    accepted.result.expect("grant ref").id
+}
+
+async fn try_revoke(daemon: &AkortDaemon, id: &str) -> Result<Accepted, Rejection> {
+    let request = v1::RevokeThreadReadGrantRequest {
+        meta: meta(local(), 0),
+        grant_id: id.to_owned(),
+    };
+    daemon
+        .host(move |tx| revoke_thread_read_grant(tx, &request))
+        .await
+        .expect("host")
+}
+
+async fn revoke(daemon: &AkortDaemon, id: &str) {
+    try_revoke(daemon, id).await.expect("revoke");
+}
+
+async fn narrow_role(daemon: &AkortDaemon, role_key: &str, allowed: Vec<String>) {
+    let config = akort_daemon::harness::RoleConfigOverride {
+        allowed_builtin_tools: Some(allowed),
+        ..Default::default()
+    };
+    let bytes = serde_json::to_vec(&config).expect("config json");
+    let staged = daemon
+        .submit(
+            &owner(),
+            v1::StageBatchRequest {
+                meta: meta(entity(role_key), 0),
+                batch_id: rid(),
+                purpose: Some(v1::StagePurpose::Config as i32),
+                ordinal: 0,
+                digest: akort_daemon::staging::digest(&bytes),
+                chunk: bytes,
+                final_chunk: true,
+            },
+        )
+        .await
+        .expect("stage config")
+        .result
+        .expect("staged ref");
+    let receipt = daemon
+        .submit(
+            &owner(),
+            v1::UpdateRoleRequest {
+                meta: meta(entity(role_key), 0),
+                config_ref: Some(staged),
+            },
+        )
+        .await
+        .expect("update role");
+    assert_accepted(&receipt);
+}
+
+/// Calls the authorized read directly, as an MCP call admitted just before the role changed would.
+async fn read_after_admission(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    thread: &str,
+) -> Result<Value, tonic::Status> {
+    read_transcript(
+        daemon,
+        actor,
+        TranscriptTarget::Thread(thread.to_owned()),
+        v1::TranscriptReadBounds::default(),
+    )
+    .await
 }
 
 async fn seed_items(daemon: &AkortDaemon, thread: &str, texts: Vec<String>) {
@@ -205,24 +298,15 @@ async fn cross_mission_read_requires_an_active_matching_grant() {
         .await
         .expect_err("no grant");
 
-    grant(
-        &daemon,
-        "g-other",
-        "agent",
-        AI_ROOT,
-        ids::THREAD_MAP_VIEW,
-        ids::MISSION_LIVE,
-    )
-    .await;
+    let other_grantee = grant(&daemon, AGENT, AI_ROOT, ids::THREAD_MAP_VIEW).await;
     let other = read(&daemon, &reader, target.clone())
         .await
         .expect_err("other grantee");
     assert_eq!(other, ungranted);
 
-    grant(
+    raw_grant(
         &daemon,
         "g-wrong-mission",
-        "agent",
         SR_ROOT,
         ids::THREAD_MAP_VIEW,
         ids::MISSION_USAGE,
@@ -234,15 +318,7 @@ async fn cross_mission_read_requires_an_active_matching_grant() {
     assert_eq!(wrong, ungranted);
     revoke(&daemon, "g-wrong-mission").await;
 
-    grant(
-        &daemon,
-        "g-live",
-        "agent",
-        SR_ROOT,
-        ids::THREAD_MAP_VIEW,
-        ids::MISSION_LIVE,
-    )
-    .await;
+    let live = grant(&daemon, AGENT, SR_ROOT, ids::THREAD_MAP_VIEW).await;
     let page = read(&daemon, &reader, target.clone())
         .await
         .expect("granted");
@@ -256,24 +332,17 @@ async fn cross_mission_read_requires_an_active_matching_grant() {
     .await
     .expect_err("a grant covers only its own thread");
 
-    revoke(&daemon, "g-live").await;
+    revoke(&daemon, &live).await;
     let revoked = read(&daemon, &reader, target.clone())
         .await
         .expect_err("revoked");
     assert_eq!(revoked, ungranted);
 
-    grant(
-        &daemon,
-        "g-principal",
-        "principal",
-        SR_ROOT,
-        ids::THREAD_MAP_VIEW,
-        ids::MISSION_LIVE,
-    )
-    .await;
+    grant(&daemon, PRINCIPAL, SR_ROOT, ids::THREAD_MAP_VIEW).await;
     read(&daemon, &reader, target)
         .await
         .expect("principal grant");
+    revoke(&daemon, &other_grantee).await;
     shutdown(daemon);
 }
 
@@ -372,7 +441,7 @@ async fn token_budget_bounds_every_page_and_still_makes_progress() {
     )
     .await;
     let root = agent_actor(&daemon, "tok-root", ids::AGENT_COORDINATOR, "coordinator").await;
-    for max_tokens in [2_000_u64, 120, 1] {
+    for max_tokens in [2_000_u64, 200, u64::from(MIN_TRANSCRIPT_READ_TOKENS)] {
         let mut after = 0;
         let mut seen = Vec::new();
         loop {
@@ -384,9 +453,8 @@ async fn token_budget_bounds_every_page_and_still_makes_progress() {
             .await
             .expect("page");
             let items = page["items"].to_string();
-            let envelope_fits = max_tokens >= 120;
             assert!(
-                !envelope_fits || estimate_tokens(&items) as u64 <= max_tokens,
+                estimate_tokens(&items) as u64 <= max_tokens,
                 "{max_tokens}: {items}"
             );
             let got = ordinals(&page);
@@ -420,5 +488,197 @@ async fn agent_bearers_in_the_transcript_are_redacted() {
     let rendered = page.to_string();
     assert!(!rendered.contains("0123456789abcdef"), "{rendered}");
     assert!(rendered.contains("[redacted]"), "{rendered}");
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_capability_revoked_after_admission_denies_the_read() {
+    let dir = TestDir::new("cross-read-revoked-cap");
+    let daemon = open_seeded(&dir, clock());
+    seed_items(&daemon, THREAD_EVENTS, vec!["event".to_owned()]).await;
+    let reader = agent_actor(&daemon, "tok-sr", SR_ROOT, "coordinator").await;
+    let root = agent_actor(&daemon, "tok-root", ids::AGENT_COORDINATOR, "coordinator").await;
+    grant(&daemon, AGENT, SR_ROOT, ids::THREAD_MAP_VIEW).await;
+    let reads = [
+        (&reader, ids::THREAD_MAP_VIEW),
+        (&root, THREAD_EVENTS),
+        (&root, ids::THREAD_COORDINATOR),
+    ];
+    for (actor, thread) in reads {
+        read_after_admission(&daemon, actor, thread)
+            .await
+            .unwrap_or_else(|error| panic!("{thread} readable before narrowing: {error:?}"));
+    }
+    narrow_role(&daemon, "coordinator", Vec::new()).await;
+    for (actor, thread) in reads {
+        let error = read_after_admission(&daemon, actor, thread)
+            .await
+            .expect_err("subtree_read was removed");
+        assert_eq!(error.code(), tonic::Code::PermissionDenied, "{thread}");
+    }
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn bearers_split_across_rows_are_redacted_on_every_page() {
+    let dir = TestDir::new("cross-read-redact-split");
+    let daemon = open_seeded(&dir, clock());
+    seed_items(
+        &daemon,
+        THREAD_EVENTS,
+        vec![
+            "export TOKEN=akort-agent:tok-leak:0123456789ab".to_owned(),
+            "cdef0123456789abcdef and go".to_owned(),
+            "then akort-ag".to_owned(),
+            "ent:tok-two:fedcba9876543210fedcba9876543210 done".to_owned(),
+        ],
+    )
+    .await;
+    let root = agent_actor(&daemon, "tok-root", ids::AGENT_COORDINATOR, "coordinator").await;
+    let fragments = [
+        "tok-leak",
+        "0123456789ab",
+        "cdef0123",
+        "akort-ag",
+        "ent:tok",
+        "tok-two",
+        "fedcba98",
+    ];
+    let mut pages = vec![
+        read(&daemon, &root, json!({ "thread_id": THREAD_EVENTS }))
+            .await
+            .expect("whole thread"),
+    ];
+    for after in 0..4 {
+        pages.push(
+            read(
+                &daemon,
+                &root,
+                json!({ "thread_id": THREAD_EVENTS, "after_ordinal": after, "max_items": 1 }),
+            )
+            .await
+            .expect("one-row page"),
+        );
+    }
+    pages.push(
+        read(
+            &daemon,
+            &root,
+            json!({ "thread_id": THREAD_EVENTS, "tail": 1 }),
+        )
+        .await
+        .expect("tail page"),
+    );
+    for page in pages {
+        let texts: Vec<&str> = page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["text"].as_str().expect("text"))
+            .collect();
+        let joined = texts.concat();
+        for fragment in fragments {
+            assert!(!joined.contains(fragment), "{fragment} leaked: {texts:?}");
+        }
+        assert!(joined.contains("[redacted]"), "{texts:?}");
+    }
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn budgets_below_the_minimum_are_rejected() {
+    let dir = TestDir::new("cross-read-min-budget");
+    let daemon = open_seeded(&dir, clock());
+    let root = agent_actor(&daemon, "tok-root", ids::AGENT_COORDINATOR, "coordinator").await;
+    for max_tokens in [0, 1, MIN_TRANSCRIPT_READ_TOKENS - 1] {
+        let call = json!({ "action": "read_transcript", "thread_id": THREAD_EVENTS, "max_tokens": max_tokens });
+        let error = dispatch_builtin_tool(&daemon, &root, "akort.subtree_read", call)
+            .await
+            .expect_err("below the minimum budget");
+        assert_eq!(error.code(), "INVALID_ARGUMENT", "{max_tokens}: {error:?}");
+    }
+    read(
+        &daemon,
+        &root,
+        json!({ "thread_id": THREAD_EVENTS, "max_tokens": MIN_TRANSCRIPT_READ_TOKENS }),
+    )
+    .await
+    .expect("the minimum itself is served");
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn owner_creates_and_revokes_grants_through_the_command_path() {
+    let dir = TestDir::new("cross-read-grant-commands");
+    let daemon = open_seeded(&dir, clock());
+    let reader = agent_actor(&daemon, "tok-sr", SR_ROOT, "coordinator").await;
+    let target = json!({ "agent_id": ids::AGENT_MAP_VIEW });
+    read(&daemon, &reader, target.clone())
+        .await
+        .expect_err("no grant yet");
+
+    let request = create_request(AGENT, SR_ROOT, ids::THREAD_MAP_VIEW);
+    let created = create(&daemon, &request).await.expect("create");
+    let replay = create(&daemon, &request).await.expect("replay");
+    assert_eq!(
+        replay.result, created.result,
+        "create is idempotent per request"
+    );
+    let grant_id = created.result.expect("grant ref").id;
+    let other_request = create(
+        &daemon,
+        &create_request(AGENT, SR_ROOT, ids::THREAD_MAP_VIEW),
+    )
+    .await
+    .expect("same binding");
+    assert_eq!(
+        other_request.result.expect("ref").id,
+        grant_id,
+        "one active grant per binding"
+    );
+    let mission = daemon.query_ledger({
+        let grant_id = grant_id.clone();
+        move |sql| {
+            Ok(sql.query_row(
+                "SELECT target_thread_id, target_mission_id FROM thread_read_grants WHERE grant_id = ?1",
+                [grant_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?)
+        }
+    });
+    assert_eq!(
+        mission.await.expect("grant row"),
+        (
+            ids::THREAD_MAP_VIEW.to_owned(),
+            ids::MISSION_LIVE.to_owned()
+        ),
+        "bound to the canonical thread and mission"
+    );
+
+    read(&daemon, &reader, target.clone())
+        .await
+        .expect("granted");
+    revoke(&daemon, &grant_id).await;
+    read(&daemon, &reader, target.clone())
+        .await
+        .expect_err("revoked");
+    try_revoke(&daemon, &grant_id)
+        .await
+        .expect("revoking a revoked grant is idempotent");
+    read(&daemon, &reader, target)
+        .await
+        .expect_err("revocation is final");
+
+    let unknown_thread = create(
+        &daemon,
+        &create_request(AGENT, SR_ROOT, "thread-does-not-exist"),
+    )
+    .await
+    .expect_err("unknown thread");
+    assert_eq!(unknown_thread.code(), Some(v1::IssueCode::NotFound));
+    let unknown_grant = try_revoke(&daemon, "trg-does-not-exist")
+        .await
+        .expect_err("unknown grant");
+    assert_eq!(unknown_grant.code(), Some(v1::IssueCode::NotFound));
     shutdown(daemon);
 }

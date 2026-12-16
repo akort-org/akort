@@ -4,7 +4,7 @@
 use akort_daemon::design::engine::{
     ArtifactPathError, Bounds, DesignError, LayerKind, LayerNode, MAX_ARTBOARDS,
     MAX_ARTIFACT_BYTES, MAX_DEPTH, MAX_LAYERS, MAX_PNG_BYTES, MAX_TEXT_BYTES, MAX_TOKENS_PER_GROUP,
-    artifact_sha256, inspect, parse_design, read_artifact, render_svg, resolve_artifact_path,
+    artifact_sha256, inspect, parse_design, read_artifact, read_artifact_with_hook, render_svg,
     validate_png_asset,
 };
 use serde_json::{Value, json};
@@ -465,17 +465,9 @@ fn write(root: &TestDir, relative: &str, content: &[u8]) {
 }
 
 #[test]
-fn resolve_accepts_a_nested_regular_file_and_reads_it() {
+fn read_artifact_reads_a_nested_regular_file() {
     let root = TestDir::new("design-root");
     write(&root, &format!("ui/login{NATIVE}"), b"{}");
-    let resolved = resolve_artifact_path(root.path(), &format!("ui/login{NATIVE}")).expect("ok");
-    assert_eq!(
-        resolved,
-        root.path()
-            .canonicalize()
-            .expect("canon")
-            .join(format!("ui/login{NATIVE}"))
-    );
     assert_eq!(
         read_artifact(root.path(), &format!("ui/login{NATIVE}")).expect("read"),
         b"{}"
@@ -483,7 +475,7 @@ fn resolve_accepts_a_nested_regular_file_and_reads_it() {
 }
 
 #[test]
-fn resolve_rejects_hostile_relative_paths() {
+fn read_artifact_rejects_hostile_relative_paths() {
     let root = TestDir::new("design-hostile");
     write(&root, &format!("ok{NATIVE}"), b"{}");
     let cases: Vec<(String, ArtifactPathError)> = vec![
@@ -505,30 +497,36 @@ fn resolve_rejects_hostile_relative_paths() {
     ];
     for (relative, expected) in cases {
         assert_eq!(
-            resolve_artifact_path(root.path(), &relative).expect_err(&relative),
+            read_artifact(root.path(), &relative).expect_err(&relative),
             expected,
             "{relative:?}"
         );
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn resolve_reports_missing_and_non_files() {
+fn read_artifact_reports_missing_and_non_files() {
     let root = TestDir::new("design-missing");
     std::fs::create_dir_all(root.path().join(format!("dir{NATIVE}"))).expect("mkdir");
+    write(&root, &format!("file/x{NATIVE}"), b"{}");
     assert_eq!(
-        resolve_artifact_path(root.path(), &format!("nope{NATIVE}")).expect_err("missing"),
+        read_artifact(root.path(), &format!("nope{NATIVE}")).expect_err("missing"),
         ArtifactPathError::NotFound
     );
     assert_eq!(
-        resolve_artifact_path(root.path(), &format!("dir{NATIVE}")).expect_err("dir"),
+        read_artifact(root.path(), &format!("dir{NATIVE}")).expect_err("dir"),
         ArtifactPathError::NotFile
+    );
+    assert_eq!(
+        read_artifact(root.path(), &format!("file/x{NATIVE}/y{NATIVE}")).expect_err("file as dir"),
+        ArtifactPathError::NotFound
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn resolve_rejects_every_symlink_component() {
+fn read_artifact_rejects_every_symlink_component() {
     use std::os::unix::fs::symlink;
 
     let root = TestDir::new("design-symlink-root");
@@ -550,14 +548,62 @@ fn resolve_rejects_every_symlink_component() {
         format!("alias/inside{NATIVE}"),
     ] {
         assert_eq!(
-            resolve_artifact_path(root.path(), &relative).expect_err(&relative),
+            read_artifact(root.path(), &relative).expect_err(&relative),
             ArtifactPathError::Symlink,
             "{relative}"
         );
-        assert!(read_artifact(root.path(), &relative).is_err(), "{relative}");
     }
-    resolve_artifact_path(root.path(), &format!("real/inside{NATIVE}"))
-        .expect("plain path still resolves");
+    read_artifact(root.path(), &format!("real/inside{NATIVE}")).expect("plain path still reads");
+}
+
+#[cfg(target_os = "linux")]
+fn with_deadline<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(run());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("read_artifact blocked instead of returning")
+}
+
+#[cfg(unix)]
+#[test]
+fn read_artifact_rejects_an_intermediate_dir_swapped_for_a_symlink_after_validation() {
+    use std::os::unix::fs::symlink;
+
+    let root = TestDir::new("design-swap-root");
+    let outside = TestDir::new("design-swap-outside");
+    write(&root, &format!("ui/login{NATIVE}"), b"{\"inside\":true}");
+    write(&outside, &format!("login{NATIVE}"), b"{\"secret\":true}");
+    let ui = root.path().join("ui");
+    let target = outside.path().to_path_buf();
+    let result = read_artifact_with_hook(root.path(), &format!("ui/login{NATIVE}"), || {
+        std::fs::remove_dir_all(&ui).expect("rm ui");
+        symlink(&target, &ui).expect("swap ui for symlink");
+    });
+    assert_eq!(result.expect_err("swapped dir"), ArtifactPathError::Symlink);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn read_artifact_rejects_a_final_file_swapped_for_a_fifo_without_blocking() {
+    let root = TestDir::new("design-fifo");
+    write(&root, &format!("pipe{NATIVE}"), b"{}");
+    let path = root.path().join(format!("pipe{NATIVE}"));
+    let root_path = root.path().to_path_buf();
+    let result = with_deadline(move || {
+        read_artifact_with_hook(&root_path, &format!("pipe{NATIVE}"), || {
+            std::fs::remove_file(&path).expect("rm file");
+            nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+        })
+    });
+    assert_eq!(result.expect_err("fifo"), ArtifactPathError::NotFile);
+    let fifo = root.path().join(format!("fifo{NATIVE}"));
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+    let root_path = root.path().to_path_buf();
+    let direct = with_deadline(move || read_artifact(&root_path, &format!("fifo{NATIVE}")));
+    assert_eq!(direct.expect_err("fifo"), ArtifactPathError::NotFile);
+    drop(root);
 }
 
 #[test]

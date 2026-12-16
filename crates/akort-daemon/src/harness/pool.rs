@@ -396,23 +396,39 @@ impl std::fmt::Debug for LaunchSpec {
 
 /// `text` with every agent bearer replaced by `[redacted]`, for any sink that may carry child output.
 pub fn redact_bearers(text: &str) -> std::borrow::Cow<'_, str> {
-    let prefix = crate::authz::AGENT_TOKEN_PREFIX;
-    if !text.contains(prefix) {
+    let mut spans = bearer_spans(text).peekable();
+    if spans.peek().is_none() {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(prefix) {
-        out.push_str(&rest[..at]);
+    let mut copied = 0;
+    for span in spans {
+        out.push_str(&text[copied..span.start]);
         out.push_str("[redacted]");
-        let token = &rest[at + prefix.len()..];
-        let end = token
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == ':'))
-            .unwrap_or(token.len());
-        rest = &token[end..];
+        copied = span.end;
     }
-    out.push_str(rest);
+    out.push_str(&text[copied..]);
     std::borrow::Cow::Owned(out)
+}
+
+/// Whether `c` can continue an agent bearer; the prefix itself is made only of such chars.
+pub fn is_bearer_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == ':'
+}
+
+/// Byte ranges of every agent bearer in `text`, prefix included, in order and non-overlapping.
+pub fn bearer_spans(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let prefix = crate::authz::AGENT_TOKEN_PREFIX;
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let start = from + text[from..].find(prefix)?;
+        let token = start + prefix.len();
+        let end = text[token..]
+            .find(|c: char| !is_bearer_char(c))
+            .map_or(text.len(), |end| token + end);
+        from = end;
+        Some(start..end)
+    })
 }
 
 /// What [`RuntimeAdapter::prepare`] readied before any session RPC.

@@ -541,6 +541,9 @@ pub struct NodeDesignAdoption {
     pub design_bound: Option<DesignBinding>,
     #[serde(default)]
     pub adopted_at_sha: Option<String>,
+    /// The agent that adopted the node; `adopted_at_sha` is valid only while it still owns the node.
+    #[serde(default)]
+    pub adopted_by: Option<String>,
     /// Paths already dirty in a shared workspace at adoption; empty when the workspace is private.
     #[serde(default)]
     pub dirty_snapshot: Vec<String>,
