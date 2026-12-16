@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Track 4B §1: strict model and quota governance over the 0012 approval tables.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 
 use akort_daemon::routing::governance::{
     self, ApprovalChoice, ApprovalRequester, ApprovalScope, ApprovalTuple, ApprovedDispatch,
-    ChainEntry, DispatchKind, ExecutedModelCheck, GovernanceDecision, GovernanceError,
-    GovernanceInput, LiveAccount, NO_REASONING_EFFORT, RejectReason, SpawnBypass,
+    ChainEntry, DispatchKind, ExecutedModelCheck, ExecutedModelMismatch, GovernanceDecision,
+    GovernanceError, GovernanceInput, LiveAccount, NO_REASONING_EFFORT, RejectReason, SpawnBypass,
 };
 use akort_daemon::state::{AccountEndpoint, SecretRef};
 use akort_daemon::storage::migrate_through;
@@ -48,6 +48,7 @@ fn bump_generation(conn: &Connection, account: &str) {
 struct Live {
     eligible: Cell<bool>,
     quota: Cell<Option<u8>>,
+    fingerprint: RefCell<Option<String>>,
 }
 
 impl Live {
@@ -55,6 +56,7 @@ impl Live {
         Self {
             eligible: Cell::new(true),
             quota: Cell::new(Some(80)),
+            fingerprint: RefCell::new(None),
         }
     }
 }
@@ -64,6 +66,7 @@ impl governance::LiveDispatchState for Live {
         LiveAccount {
             eligible: self.eligible.get(),
             remaining_quota_pct: self.quota.get(),
+            endpoint_fingerprint: self.fingerprint.borrow().clone(),
         }
     }
 }
@@ -128,8 +131,10 @@ fn admitted(decision: GovernanceDecision) -> ApprovedDispatch {
 
 /// Evaluates, approves the pending binding as the owner, and returns the admitted grant.
 fn approve(conn: &Connection, input: &GovernanceInput<'_>, live: &Live) -> ApprovedDispatch {
-    let (approval_id, _) = needs(governance::evaluate(conn, input, live, NOW).expect("evaluate"));
-    governance::decide_approval(conn, &approval_id, true, "owner", NOW).expect("approve");
+    let (approval_id, tuple) =
+        needs(governance::evaluate(conn, input, live, NOW).expect("evaluate"));
+    governance::decide_approval(conn, input.role, &approval_id, &tuple, true, "owner", NOW)
+        .expect("approve");
     admitted(governance::evaluate(conn, input, live, NOW).expect("evaluate"))
 }
 
@@ -330,7 +335,16 @@ fn scarce_model_needs_owner_approval_bound_to_the_exact_tuple() {
     let again = needs(governance::evaluate(&conn, &launch, &live, NOW).expect("re-evaluate"));
     assert_eq!(again.0, approval_id, "a pending request is not duplicated");
 
-    governance::decide_approval(&conn, &approval_id, true, "owner", NOW).expect("approve");
+    governance::decide_approval(
+        &conn,
+        "implementer",
+        &approval_id,
+        &tuple,
+        true,
+        "owner",
+        NOW,
+    )
+    .expect("approve");
     let other_effort = route_with_effort(SCARCE, "low");
     assert!(matches!(
         governance::evaluate(
@@ -645,14 +659,140 @@ fn f224_a_denial_does_not_block_a_fresh_request() {
     let live = Live::healthy();
     let route = route(SCARCE, Some("high"));
     let launch = input(DispatchKind::FreshLaunch, &route, ACCOUNT);
-    let (denied, _) = needs(governance::evaluate(&conn, &launch, &live, NOW).expect("evaluate"));
-    governance::decide_approval(&conn, &denied, false, "owner", NOW).expect("deny");
+    let (denied, denied_tuple) =
+        needs(governance::evaluate(&conn, &launch, &live, NOW).expect("evaluate"));
+    governance::decide_approval(
+        &conn,
+        launch.role,
+        &denied,
+        &denied_tuple,
+        false,
+        "owner",
+        NOW,
+    )
+    .expect("deny");
     let (fresh, _) = needs(governance::evaluate(&conn, &launch, &live, NOW).expect("evaluate"));
     assert_ne!(fresh, denied);
     assert!(
-        governance::decide_approval(&conn, &denied, true, "owner", NOW).is_err(),
+        governance::decide_approval(
+            &conn,
+            launch.role,
+            &denied,
+            &denied_tuple,
+            true,
+            "owner",
+            NOW
+        )
+        .is_err(),
         "a decision is final"
     );
+}
+
+#[test]
+fn f224_an_id_paired_with_another_cards_tuple_cannot_approve() {
+    let conn = db();
+    let live = Live::healthy();
+    let high = route(SCARCE, Some("high"));
+    let low = route_with_effort(SCARCE, "low");
+    let high_launch = input(DispatchKind::FreshLaunch, &high, ACCOUNT);
+    let low_launch = input(DispatchKind::FreshLaunch, &low, ACCOUNT);
+    let (high_id, high_tuple) =
+        needs(governance::evaluate(&conn, &high_launch, &live, NOW).expect("evaluate"));
+    let (_, low_tuple) =
+        needs(governance::evaluate(&conn, &low_launch, &live, NOW).expect("evaluate"));
+    assert!(matches!(
+        governance::decide_approval(
+            &conn,
+            "implementer",
+            &high_id,
+            &low_tuple,
+            true,
+            "owner",
+            NOW
+        ),
+        Err(GovernanceError::Stale)
+    ));
+    assert!(matches!(
+        governance::decide_approval(&conn, "reviewer", &high_id, &high_tuple, true, "owner", NOW),
+        Err(GovernanceError::Stale)
+    ));
+    assert!(
+        matches!(
+            governance::evaluate(&conn, &high_launch, &live, NOW).expect("evaluate"),
+            GovernanceDecision::NeedsOwnerApproval { .. }
+        ),
+        "the mismatched decisions changed nothing"
+    );
+    governance::decide_approval(
+        &conn,
+        "implementer",
+        &high_id,
+        &high_tuple,
+        true,
+        "owner",
+        NOW,
+    )
+    .expect("the card's own tuple approves");
+}
+
+fn local_v1_launch<'a>(route: &'a v1::RouteTarget, fingerprint: &'a str) -> GovernanceInput<'a> {
+    let mut launch = input(DispatchKind::FreshLaunch, route, ACCOUNT);
+    launch.adapter_key = governance::LOCAL_V1_ADAPTER;
+    launch.endpoint_fingerprint = Some(fingerprint);
+    launch
+}
+
+#[test]
+fn f222_an_endpoint_round_trip_with_generation_bumps_leaves_the_approval_stale() {
+    let conn = db();
+    let live = Live::healthy();
+    let endpoint = |url: &str| AccountEndpoint {
+        url: url.into(),
+        secret: Some(SecretRef::Env("VLLM_KEY".into())),
+    };
+    let a = governance::endpoint_fingerprint(&endpoint("https://gpu-a.internal/v1"));
+    let b = governance::endpoint_fingerprint(&endpoint("https://gpu-b.internal/v1"));
+    let route = route(SCARCE, None);
+    *live.fingerprint.borrow_mut() = Some(a.clone());
+    let grant = approve(&conn, &local_v1_launch(&route, &a), &live);
+    *live.fingerprint.borrow_mut() = Some(b.clone());
+    bump_generation(&conn, ACCOUNT);
+    *live.fingerprint.borrow_mut() = Some(a.clone());
+    bump_generation(&conn, ACCOUNT);
+    let back = local_v1_launch(&route, &a);
+    assert!(matches!(
+        governance::recheck_before_dispatch(&conn, &back, &live, Some(&grant), NOW),
+        Err(GovernanceError::Stale)
+    ));
+    let (_, fresh) = needs(governance::evaluate(&conn, &back, &live, NOW).expect("evaluate"));
+    assert_eq!(fresh.account_generation(), 3);
+}
+
+#[test]
+fn f222_a_live_endpoint_differing_from_the_tuple_fails_the_recheck() {
+    let conn = db();
+    let live = Live::healthy();
+    let a = governance::endpoint_fingerprint(&AccountEndpoint {
+        url: "https://gpu-a.internal/v1".into(),
+        secret: None,
+    });
+    let route = route(SCARCE, None);
+    let launch = local_v1_launch(&route, &a);
+    *live.fingerprint.borrow_mut() = Some(a.clone());
+    let grant = approve(&conn, &launch, &live);
+    *live.fingerprint.borrow_mut() = Some("moved-endpoint".into());
+    assert!(matches!(
+        governance::recheck_before_dispatch(&conn, &launch, &live, Some(&grant), NOW),
+        Err(GovernanceError::Rejected(RejectReason::EndpointChanged))
+    ));
+    *live.fingerprint.borrow_mut() = None;
+    assert!(
+        governance::recheck_before_dispatch(&conn, &launch, &live, Some(&grant), NOW).is_err(),
+        "an unknown live endpoint fails closed"
+    );
+    *live.fingerprint.borrow_mut() = Some(a.clone());
+    governance::recheck_before_dispatch(&conn, &launch, &live, Some(&grant), NOW)
+        .expect("the endpoint the approval saw");
 }
 
 #[test]
@@ -742,6 +882,23 @@ fn recheck_before_dispatch_consumes_the_approval_exactly_once() {
     );
 }
 
+/// A dispatch step that propagates verification with `?`, as the integrate lane will.
+fn deliver(
+    conn: &Connection,
+    authorized: &GovernanceInput<'_>,
+    executed: &str,
+) -> Result<ExecutedModelCheck, GovernanceError> {
+    let check = governance::verify_executed_model(conn, authorized, executed)?;
+    Ok(check)
+}
+
+fn strict_mismatch(result: Result<ExecutedModelCheck, GovernanceError>) -> ExecutedModelMismatch {
+    match result {
+        Err(GovernanceError::ExecutedModelMismatch(mismatch)) => *mismatch,
+        other => panic!("strict mismatch must fail closed through ?, got {other:?}"),
+    }
+}
+
 #[test]
 fn f223_executed_model_ids_compare_exactly_with_derived_strictness() {
     let conn = db();
@@ -750,14 +907,10 @@ fn f223_executed_model_ids_compare_exactly_with_derived_strictness() {
     let mut reviewer = input(DispatchKind::WarmReviewer, &route, ACCOUNT);
     reviewer.role = "reviewer";
     assert_eq!(
-        governance::verify_executed_model(&conn, &reviewer, SCARCE).expect("verify"),
+        deliver(&conn, &reviewer, SCARCE).expect("verify"),
         ExecutedModelCheck::Matches
     );
-    let ExecutedModelCheck::FailClosed(err) =
-        governance::verify_executed_model(&conn, &reviewer, "gpt-5-mini").expect("verify")
-    else {
-        panic!("reviewers fail closed");
-    };
+    let err = strict_mismatch(deliver(&conn, &reviewer, "gpt-5-mini"));
     assert_eq!(err.role, "reviewer");
     assert_eq!(err.authorized_model, SCARCE);
     assert_eq!(err.executed_model, "gpt-5-mini");
@@ -765,28 +918,16 @@ fn f223_executed_model_ids_compare_exactly_with_derived_strictness() {
     assert_eq!(err.account_id, ACCOUNT);
     assert_eq!(err.reasoning_effort, "high");
     for executed in ["GPT-6.3-ASTRA", " gpt-6.3-astra", ""] {
-        assert!(
-            matches!(
-                governance::verify_executed_model(&conn, &reviewer, executed).expect("verify"),
-                ExecutedModelCheck::FailClosed(_)
-            ),
-            "{executed:?}"
-        );
+        strict_mismatch(deliver(&conn, &reviewer, executed));
     }
     let gated = input(DispatchKind::FreshLaunch, &route, ACCOUNT);
-    assert!(
-        matches!(
-            governance::verify_executed_model(&conn, &gated, "gpt-5-mini").expect("verify"),
-            ExecutedModelCheck::FailClosed(_)
-        ),
-        "a policy-gated model is strict for any role"
-    );
+    strict_mismatch(deliver(&conn, &gated, "gpt-5-mini"));
     let plain_route = route_with_effort("gpt-6.2", "high");
     let plain = input(DispatchKind::FreshLaunch, &plain_route, ACCOUNT);
     let ExecutedModelCheck::Surfaced(surfaced) =
-        governance::verify_executed_model(&conn, &plain, "gpt-5-mini").expect("verify")
+        deliver(&conn, &plain, "gpt-5-mini").expect("a non-strict role proceeds")
     else {
-        panic!("a non-strict role proceeds and surfaces the discrepancy");
+        panic!("a non-strict role surfaces the discrepancy");
     };
     assert_eq!(surfaced.executed_model, "gpt-5-mini");
 }

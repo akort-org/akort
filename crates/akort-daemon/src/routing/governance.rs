@@ -53,6 +53,9 @@ pub enum GovernanceError {
     Stale,
     #[error("dispatch refused: {0:?}")]
     Rejected(RejectReason),
+    /// A strict role or policy-gated model ran something other than its authorized model; the turn must stop.
+    #[error("executed model {} differs from authorized {}", .0.executed_model, .0.authorized_model)]
+    ExecutedModelMismatch(Box<ExecutedModelMismatch>),
     #[error(transparent)]
     Db(#[from] rusqlite::Error),
 }
@@ -278,6 +281,8 @@ pub struct GovernanceInput<'a> {
     pub adapter_key: &'a str,
     pub dispatch_account_key: &'a str,
     /// Required for Local /v1 routes: [`endpoint_fingerprint`] of the endpoint akortd dispatches that account to.
+    /// Contract: any change to that account's stored endpoint (URL or secret ref) MUST bump `account_sources.generation`
+    /// in the same transaction; the generation, not this caller-supplied value, keeps an A→B→A round trip stale.
     pub endpoint_fingerprint: Option<&'a str>,
     pub chain_entry: ChainEntry,
     /// The role's standard primary model, offered as the alternative on the owner card.
@@ -285,14 +290,17 @@ pub struct GovernanceInput<'a> {
 }
 
 /// An account's dispatch facts at the moment of the call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveAccount {
     pub eligible: bool,
     /// `None` when unknown, which fails closed against a quota floor.
     pub remaining_quota_pct: Option<u8>,
+    /// The live [`endpoint_fingerprint`] of a Local /v1 account, `None` for other adapters; must equal the input's.
+    pub endpoint_fingerprint: Option<String>,
 }
 
-/// F221: live quota and eligibility, read inside the caller's Tx when the gate runs, never cached on the input.
+/// F221: live quota, eligibility and endpoint identity, read inside the caller's Tx when the gate runs.
+/// Contract: an endpoint (URL or secret ref) change MUST bump `account_sources.generation` in the same transaction.
 pub trait LiveDispatchState {
     fn account(&self, account_id: &str) -> LiveAccount;
 }
@@ -322,6 +330,8 @@ pub enum RejectReason {
     HardCap,
     FallbackOnly,
     AccountIneligible,
+    /// The live endpoint differs from the one the dispatch was resolved against.
+    EndpointChanged,
     /// Approval needs an enabled `account_sources` row to bind its generation.
     AccountNotRegistered,
 }
@@ -379,6 +389,9 @@ pub fn approval_requirement(
 ) -> Result<bool, RejectReason> {
     if !live.eligible {
         return Err(RejectReason::AccountIneligible);
+    }
+    if live.endpoint_fingerprint.as_deref() != input.endpoint_fingerprint {
+        return Err(RejectReason::EndpointChanged);
     }
     if input.chain_entry
         == (ChainEntry::FallbackOnly {
@@ -707,21 +720,39 @@ pub fn evaluate(
     Err(GovernanceError::Stale)
 }
 
-/// The owner's decision on a pending binding; a binding is decided once and a denial never blocks a later request.
+/// The owner's decision on the card's own pending binding: the id, role and echoed tuple must all match.
+/// A binding is decided once and a denial never blocks a later request.
 pub fn decide_approval(
     sql: &Connection,
+    role: &str,
     approval_id: &str,
+    tuple: &ApprovalTuple,
     approve: bool,
     decided_by: &str,
     now_ms: i64,
 ) -> Result<(), GovernanceError> {
+    let role = exact_id("role", role)?;
     let state = if approve { "approved" } else { "denied" };
     let changed = sql
         .prepare_cached(
             "UPDATE model_approval_bindings SET state = ?2, decided_at_ms = ?3, decided_by = ?4
-             WHERE approval_id = ?1 AND state = 'pending'",
+             WHERE approval_id = ?1 AND state = 'pending' AND role = ?5 AND route_spec = ?6
+               AND selected_model = ?7 AND reasoning_effort = ?8 AND account_id = ?9
+               AND account_generation = ?10 AND policy_revision = ?11",
         )?
-        .execute(params![approval_id, state, now_ms, decided_by])?;
+        .execute(params![
+            approval_id,
+            state,
+            now_ms,
+            decided_by,
+            role,
+            tuple.route_spec,
+            tuple.selected_model,
+            tuple.reasoning_effort,
+            tuple.account_id,
+            db_int(tuple.account_generation),
+            db_int(tuple.policy_revision),
+        ])?;
     if changed == 1 {
         Ok(())
     } else {
@@ -787,16 +818,15 @@ pub struct ExecutedModelMismatch {
     pub account_id: String,
 }
 
+/// A strict mismatch is never a value here: it is `Err(GovernanceError::ExecutedModelMismatch)`, so `?` fails closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutedModelCheck {
     Matches,
     /// A non-strict role proceeds but the discrepancy is still recorded.
     Surfaced(Box<ExecutedModelMismatch>),
-    /// A strict role or policy-gated model: the turn must not continue.
-    FailClosed(Box<ExecutedModelMismatch>),
 }
 
-/// Pure check: exact ids, strict when the role is a reviewer or the policy gates the model.
+/// Pure check: exact ids, strict (an `Err`) when the role is a reviewer or the policy gates the model.
 pub fn executed_model_check(
     authorized: &GovernanceInput<'_>,
     policy: &EffectivePolicy,
@@ -820,11 +850,11 @@ pub fn executed_model_check(
         )?,
         account_id: account_id.to_owned(),
     });
-    Ok(if is_strict_role(role) || policy.gated() {
-        ExecutedModelCheck::FailClosed(mismatch)
+    if is_strict_role(role) || policy.gated() {
+        Err(GovernanceError::ExecutedModelMismatch(mismatch))
     } else {
-        ExecutedModelCheck::Surfaced(mismatch)
-    })
+        Ok(ExecutedModelCheck::Surfaced(mismatch))
+    }
 }
 
 // parked: the caller persists mismatches once guardrail_events.kind (0007) and GuardrailKind admit executed_model_mismatch.
@@ -972,6 +1002,7 @@ mod tests {
     const HEALTHY: LiveAccount = LiveAccount {
         eligible: true,
         remaining_quota_pct: Some(50),
+        endpoint_fingerprint: None,
     };
 
     fn db() -> Connection {
@@ -1128,6 +1159,29 @@ mod tests {
     }
 
     #[test]
+    fn a_live_endpoint_must_equal_the_resolved_one() {
+        let r = route("gpt-6.2", None);
+        let plain = EffectivePolicy::default_for("gpt-6.2");
+        let mut local = input(&r);
+        local.adapter_key = LOCAL_V1_ADAPTER;
+        local.endpoint_fingerprint = Some("fp-a");
+        let live = |fp: Option<&str>| LiveAccount {
+            endpoint_fingerprint: fp.map(str::to_owned),
+            ..HEALTHY
+        };
+        assert_eq!(
+            approval_requirement(&local, &plain, live(Some("fp-a"))),
+            Ok(false)
+        );
+        for moved in [Some("fp-b"), None] {
+            assert_eq!(
+                approval_requirement(&local, &plain, live(moved)),
+                Err(RejectReason::EndpointChanged)
+            );
+        }
+    }
+
+    #[test]
     fn executed_models_compare_exactly_and_strictness_is_derived() {
         let r = route("gpt-6.2", Some("high"));
         let plain = EffectivePolicy::default_for("gpt-6.2");
@@ -1144,7 +1198,7 @@ mod tests {
         reviewer.role = "spec_reviewer";
         assert!(matches!(
             executed_model_check(&reviewer, &plain, " gpt-6.2"),
-            Ok(ExecutedModelCheck::FailClosed(_))
+            Err(GovernanceError::ExecutedModelMismatch(_))
         ));
         let gated = EffectivePolicy {
             require_owner_approval: true,
@@ -1152,7 +1206,7 @@ mod tests {
         };
         assert!(matches!(
             executed_model_check(&implementer, &gated, ""),
-            Ok(ExecutedModelCheck::FailClosed(_))
+            Err(GovernanceError::ExecutedModelMismatch(_))
         ));
     }
 }

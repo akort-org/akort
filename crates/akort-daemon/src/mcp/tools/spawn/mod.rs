@@ -40,6 +40,7 @@ pub(crate) fn reject_reason_rejection(reason: RejectReason) -> Rejection {
     match reason {
         RejectReason::HardCap | RejectReason::AccountIneligible => issue(IssueCode::GateBlocked),
         RejectReason::FallbackOnly => issue(IssueCode::PermissionDenied),
+        RejectReason::EndpointChanged => issue(IssueCode::RevisionConflict),
         RejectReason::AccountNotRegistered => issue(IssueCode::NotFound),
     }
 }
@@ -48,6 +49,7 @@ pub(crate) fn governance_rejection(error: GovernanceError) -> Rejection {
     match error {
         GovernanceError::InvalidTuple(_) => invalid(),
         GovernanceError::Stale => issue(IssueCode::RevisionConflict),
+        GovernanceError::ExecutedModelMismatch(_) => issue(IssueCode::ProviderFailure),
         GovernanceError::Rejected(reason) => reject_reason_rejection(reason),
         GovernanceError::Db(error) => {
             tracing::error!(%error, "model governance read failed");
@@ -137,6 +139,24 @@ mod tests {
                 RejectReason::HardCap
             ))),
             Some(IssueCode::GateBlocked)
+        );
+    }
+
+    #[test]
+    fn a_strict_executed_model_mismatch_maps_to_a_provider_failure() {
+        let mismatch = governance::ExecutedModelMismatch {
+            role: "reviewer".into(),
+            authorized_model: "a".into(),
+            executed_model: "b".into(),
+            reasoning_effort: governance::NO_REASONING_EFFORT.into(),
+            route_spec: "[]".into(),
+            account_id: "acct".into(),
+        };
+        assert_eq!(
+            code(governance_rejection(
+                GovernanceError::ExecutedModelMismatch(Box::new(mismatch))
+            )),
+            Some(IssueCode::ProviderFailure)
         );
     }
 }
