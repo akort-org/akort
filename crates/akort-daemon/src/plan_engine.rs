@@ -199,6 +199,16 @@ pub fn canonical_path(path: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// A grant scope: a canonical file path, or a canonical directory keeping its trailing `/` marker.
+pub fn canonical_scope(path: &str) -> Option<String> {
+    let canonical = canonical_path(path)?;
+    Some(if path.ends_with('/') {
+        canonical + "/"
+    } else {
+        canonical
+    })
+}
+
 pub(super) fn lock_key(repo_id: &str, path: &str) -> String {
     format!("{repo_id}:{path}")
 }

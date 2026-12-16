@@ -64,38 +64,62 @@ fn segment_match(pattern: &str, segment: &str) -> bool {
     }
 }
 
-/// A write-scope entry counts as UI when it matches a UI glob or may be a directory a UI glob matches beneath.
-pub fn scope_may_contain_ui(path: &str) -> bool {
-    is_ui_path(path) || !file_like(path)
+/// A grant scope is UI when it is a file matching a UI glob, or a `/`-marked directory a UI glob can match inside.
+pub fn is_ui_scope(scope: &str) -> bool {
+    match scope.strip_suffix('/') {
+        Some(dir) => {
+            let segments: Vec<&str> = dir.split('/').collect();
+            UI_GLOBS.iter().any(|glob| {
+                let pattern: Vec<&str> = glob.split('/').collect();
+                glob_matches_inside(&pattern, &segments)
+            })
+        }
+        None => is_ui_path(scope),
+    }
 }
 
-/// Every UI glob starts with `**`, so only a path whose last segment carries an extension is known not to hold one.
-fn file_like(path: &str) -> bool {
-    path.rsplit('/')
-        .next()
-        .and_then(|name| name.rfind('.'))
-        .is_some_and(|dot| dot > 0)
+/// True when `pattern` matches some path strictly beneath the directory `dir`.
+fn glob_matches_inside(pattern: &[&str], dir: &[&str]) -> bool {
+    match pattern.split_first() {
+        None => false,
+        Some((&"**", rest)) => {
+            rest.is_empty() || (0..=dir.len()).any(|skip| glob_matches_inside(rest, &dir[skip..]))
+        }
+        Some((segment, rest)) => match dir.split_first() {
+            None => true,
+            Some((head, tail)) => segment_match(segment, head) && glob_matches_inside(rest, tail),
+        },
+    }
 }
 
-/// The node's effective write scope: its locks, its owner's declared files and `extra_paths`.
-fn in_ui_scope(state: &DaemonState, node: &v1::PlanNode, extra_paths: &[String]) -> bool {
+fn locks_in_ui_scope(state: &DaemonState, node: &v1::PlanNode) -> bool {
+    state
+        .rows::<v1::FileLock>()
+        .values()
+        .any(|lock| lock.holder_lane_id == node.id && is_ui_scope(&lock.canonical_path))
+}
+
+/// The node's effective write scope: its lock scopes, plus its owner's declared files and `extra_files`, matched exactly.
+fn in_ui_scope(state: &DaemonState, node: &v1::PlanNode, extra_files: &[String]) -> bool {
     let declared = state
         .internal
         .agents
         .get(&node.owner)
         .map(|meta| meta.owned_files.as_slice())
         .unwrap_or_default();
-    extra_paths
+    extra_files
         .iter()
         .chain(declared)
-        .any(|path| scope_may_contain_ui(path))
-        || state.rows::<v1::FileLock>().values().any(|lock| {
-            lock.holder_lane_id == node.id && scope_may_contain_ui(&lock.canonical_path)
-        })
+        .any(|path| is_ui_path(path))
+        || locks_in_ui_scope(state, node)
 }
 
 fn binding_open(binding: &DesignBinding, node: &v1::PlanNode) -> bool {
-    binding.node_revision == node.structural_revision
+    binding_open_at(binding, node.structural_revision)
+}
+
+fn binding_open_at(binding: &DesignBinding, revision: u64) -> bool {
+    binding.node_revision == revision
         && match binding.decision {
             DesignDecision::Approved => binding.content_digest.is_some(),
             DesignDecision::Waived => true,
@@ -116,22 +140,32 @@ pub fn design_gate_open(state: &DaemonState, node: &v1::PlanNode, extra_paths: &
         || !in_ui_scope(state, node, extra_paths)
 }
 
-/// Gates scope added to a RUNNING lane (`GrantFiles`), checked against the pre-grant node before its revision bumps.
-pub fn check_scope_expansion(
+/// `GrantFiles` on a RUNNING lane: UI-expanding `new_scopes` need a gate open at `resulting_revision`, which only a hotfix or owner waiver gives.
+pub fn check_design_gate_for_grant(
     tx: &Tx,
     node: &v1::PlanNode,
-    new_paths: &[String],
+    new_scopes: &[String],
+    resulting_revision: u64,
 ) -> Result<(), Rejection> {
     let running = tx
         .internal_ref()
         .nodes
         .get(&node.id)
         .is_some_and(|meta| meta.running);
-    if running {
-        check_design_gate(tx, node, new_paths)
-    } else {
-        Ok(())
+    if !running || is_hotfix(node) || !new_scopes.iter().any(|scope| is_ui_scope(scope)) {
+        return Ok(());
     }
+    let open = bound(tx.state(), &node.id).is_some_and(|binding| match binding.decision {
+        DesignDecision::Waived => binding.node_revision == node.structural_revision,
+        _ => binding_open_at(binding, resulting_revision),
+    });
+    if !open {
+        return Err(gate_blocked(
+            tx.make_ref("design_gate", &node.id, node.revision),
+            1,
+        ));
+    }
+    confirm_binding(tx, node)
 }
 
 fn bound<'a>(state: &'a DaemonState, node_id: &str) -> Option<&'a DesignBinding> {
@@ -155,6 +189,12 @@ pub fn check_design_gate(
     if is_hotfix(node) {
         return Ok(());
     }
+    confirm_binding(tx, node)
+}
+
+/// Confirms the mirrored binding against the latest `design_approvals` row; fails closed.
+fn confirm_binding(tx: &Tx, node: &v1::PlanNode) -> Result<(), Rejection> {
+    let blocked = || gate_blocked(tx.make_ref("design_gate", &node.id, node.revision), 1);
     let Some(meta) = tx.internal_ref().nodes.get(&node.id) else {
         return Err(blocked());
     };

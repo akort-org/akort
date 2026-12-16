@@ -124,13 +124,13 @@ async fn add_node(daemon: &AkortDaemon, id: &str, kind: v1::PlanNodeKind) {
         .expect("add node");
 }
 
-async fn grant(daemon: &AkortDaemon, id: &str, paths: &[&str]) {
+async fn try_grant(daemon: &AkortDaemon, id: &str, paths: &[&str]) -> v1::Receipt {
     let version = daemon.read(|s| {
         s.get::<v1::PlanNode>(id)
             .map(|n| n.ownership_version)
             .expect("node")
     });
-    let receipt = daemon
+    daemon
         .submit(
             &owner(),
             v1::GrantFilesRequest {
@@ -142,8 +142,11 @@ async fn grant(daemon: &AkortDaemon, id: &str, paths: &[&str]) {
             },
         )
         .await
-        .expect("grant");
-    assert_accepted(&receipt);
+        .expect("grant")
+}
+
+async fn grant(daemon: &AkortDaemon, id: &str, paths: &[&str]) {
+    assert_accepted(&try_grant(daemon, id, paths).await);
 }
 
 async fn ui_lane(daemon: &AkortDaemon, id: &str) {
@@ -670,25 +673,69 @@ async fn waiver_and_revise_receipts_keep_no_free_text() {
 }
 
 #[tokio::test]
-async fn a_directory_grant_that_covers_ui_files_needs_a_design() {
+async fn only_a_directory_marked_grant_is_a_ui_subtree_scope() {
     let dir = TestDir::new("gate-dir-grant");
     let daemon = open_seeded(&dir, clock());
     add_node(&daemon, "dir-ui", v1::PlanNodeKind::Lane).await;
-    grant(&daemon, "dir-ui", &["web/src"]).await;
-    assert!(!launchable(&daemon, "dir-ui"), "web/src may hold App.tsx");
+    grant(&daemon, "dir-ui", &["web/client.v2/"]).await;
+    assert!(
+        !launchable(&daemon, "dir-ui"),
+        "web/client.v2/ may hold App.tsx"
+    );
     let blocked = gate_check(&daemon, "dir-ui").await.expect_err("dir grant");
     assert_eq!(code(&blocked), Some(IssueCode::GateBlocked));
-    add_node(&daemon, "file-rs", v1::PlanNodeKind::Lane).await;
-    grant(&daemon, "file-rs", &["server/src/main.rs"]).await;
-    assert!(
-        launchable(&daemon, "file-rs"),
-        "a non-UI file stays ungated"
-    );
+    for (id, path) in [
+        ("file-rs", "server/src/main.rs"),
+        ("file-bare", "web/client.v3"),
+        ("file-docker", "Dockerfile"),
+    ] {
+        add_node(&daemon, id, v1::PlanNodeKind::Lane).await;
+        grant(&daemon, id, &[path]).await;
+        assert!(launchable(&daemon, id), "{path} is one non-UI file");
+    }
     daemon.shutdown();
 }
 
 #[tokio::test]
-async fn a_late_ui_grant_to_a_running_lane_is_gated() {
+async fn a_directory_lock_conflicts_with_files_beneath_it() {
+    let dir = TestDir::new("grant-dir-lock");
+    let daemon = open_seeded(&dir, clock());
+    add_node(&daemon, "dir-holder", v1::PlanNodeKind::Lane).await;
+    grant(&daemon, "dir-holder", &["web/src/"]).await;
+    let held = daemon.read(|s| {
+        s.rows::<v1::FileLock>()
+            .values()
+            .any(|lock| lock.holder_lane_id == "dir-holder" && lock.canonical_path == "web/src/")
+    });
+    assert!(held, "the directory marker survives canonicalization");
+    add_node(&daemon, "dir-other", v1::PlanNodeKind::Lane).await;
+    for path in ["web/src/App.tsx", "web/src", "web"] {
+        assert_rejected(
+            &try_grant(&daemon, "dir-other", &[path]).await,
+            IssueCode::GateBlocked,
+        );
+    }
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn adopt_matches_dirty_files_exactly_against_the_ui_globs() {
+    let dir = TestDir::new("adopt-dirty-exact");
+    let daemon = open_seeded(&dir, clock());
+    add_node(&daemon, "docker", v1::PlanNodeKind::Lane).await;
+    adopt(
+        &daemon,
+        ids::AGENT_QUALITY,
+        "docker",
+        &["Dockerfile", "web/client.v2"],
+    )
+    .await
+    .expect("dirty non-UI files");
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn a_ui_grant_to_a_running_lane_needs_an_approval_of_the_new_revision() {
     let dir = TestDir::new("gate-late-grant");
     let daemon = open_seeded(&dir, clock());
     add_node(&daemon, "late", v1::PlanNodeKind::Lane).await;
@@ -696,24 +743,75 @@ async fn a_late_ui_grant_to_a_running_lane_is_gated() {
     adopt(&daemon, ids::AGENT_QUALITY, "late", &[])
         .await
         .expect("non-UI adopt");
-    let check = |paths: Vec<String>| {
-        host(&daemon, move |tx| {
-            let node = tx.get::<v1::PlanNode>("late").cloned().expect("node");
-            gate::check_scope_expansion(tx, &node, &paths)
-        })
-    };
-    check(vec!["server/src/more.rs".into()])
+    grant(&daemon, "late", &["server/src/more.rs"]).await;
+    for path in ["web/src/App.tsx", "web/src/"] {
+        assert_rejected(
+            &try_grant(&daemon, "late", &[path]).await,
+            IssueCode::GateBlocked,
+        );
+    }
+
+    ui_lane(&daemon, "late-ui").await;
+    let revision = attach(&daemon, "late-ui", DIGEST).await;
+    approve(&daemon, owner(), "late-ui", revision, DIGEST)
         .await
-        .expect("non-UI expansion");
-    let blocked = check(vec!["web/src/App.tsx".into()])
+        .expect("approve");
+    run_client_lead(&daemon).await;
+    adopt(&daemon, ids::AGENT_CLIENT, "late-ui", &[])
         .await
-        .expect_err("UI expansion");
-    assert_eq!(code(&blocked), Some(IssueCode::GateBlocked));
-    let blocked = check(vec!["web/src".into()])
-        .await
-        .expect_err("UI directory expansion");
-    assert_eq!(code(&blocked), Some(IssueCode::GateBlocked));
+        .expect("approved adopt");
+    let before = structural_revision(&daemon, "late-ui");
+    assert_rejected(
+        &try_grant(&daemon, "late-ui", &["web/src/late-ui/Extra.tsx"]).await,
+        IssueCode::GateBlocked,
+    );
+    assert_eq!(
+        structural_revision(&daemon, "late-ui"),
+        before,
+        "nothing granted"
+    );
     daemon.shutdown();
+}
+
+#[tokio::test]
+async fn a_waived_or_hotfix_running_lane_may_still_take_ui_grants() {
+    let dir = TestDir::new("gate-late-waived");
+    let daemon = open_seeded(&dir, clock());
+    add_node(&daemon, "waived", v1::PlanNodeKind::Lane).await;
+    waive(&daemon, owner(), "waived", "copy-only change")
+        .await
+        .expect("waive");
+    adopt(&daemon, ids::AGENT_QUALITY, "waived", &[])
+        .await
+        .expect("adopt");
+    grant(&daemon, "waived", &["web/src/Copy.tsx"]).await;
+    add_node(&daemon, "hot", v1::PlanNodeKind::Hotfix).await;
+    run_client_lead(&daemon).await;
+    adopt(&daemon, ids::AGENT_CLIENT, "hot", &[])
+        .await
+        .expect("adopt hotfix");
+    grant(&daemon, "hot", &["web/src/Hot.tsx", "web/hot/"]).await;
+    daemon.shutdown();
+}
+
+#[test]
+fn ui_scopes_split_directories_from_exact_files() {
+    for scope in [
+        "web/client.v2/",
+        "app/",
+        "src/components/",
+        "web/src/App.tsx",
+    ] {
+        assert!(gate::is_ui_scope(scope), "{scope}");
+    }
+    for scope in [
+        "web/client.v2",
+        "Dockerfile",
+        "server/src/main.rs",
+        "src/build/tsx.rs",
+    ] {
+        assert!(!gate::is_ui_scope(scope), "{scope}");
+    }
 }
 
 #[tokio::test]
@@ -859,16 +957,6 @@ fn a_rename_contributes_both_its_source_and_destination() {
         ]
     );
     assert!(plan_engine::parse_adopt_status(b"R  only-dest.txt\0").is_err());
-}
-
-#[test]
-fn directory_scopes_count_as_ui() {
-    for path in ["web/src", "src/components", "app", ".github"] {
-        assert!(gate::scope_may_contain_ui(path), "{path}");
-    }
-    for path in ["server/src/main.rs", "README.md", "src/build/tsx.rs"] {
-        assert!(!gate::scope_may_contain_ui(path), "{path}");
-    }
 }
 
 #[test]

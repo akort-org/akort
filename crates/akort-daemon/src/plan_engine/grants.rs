@@ -7,7 +7,7 @@ use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::{OptionalExtension, params};
 
-use super::{MAX_GRANT_PATHS, canonical_path, live_node, lock_key, node_target, put_node, target};
+use super::{MAX_GRANT_PATHS, canonical_scope, live_node, lock_key, node_target, put_node, target};
 use crate::clock::ts;
 use crate::error::{GuardrailKind, invalid, issue, not_found, revision_conflict};
 use crate::staging::read_sealed;
@@ -57,8 +57,9 @@ fn batch_paths(
     Ok(paths)
 }
 
-/// Canonical paths overlap when equal or one is a directory prefix of the other at a segment boundary.
+/// Canonical scopes overlap when equal or one is a prefix of the other at a segment boundary; conservative for files too.
 pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
     let nested = |outer: &str, inner: &str| {
         inner
             .strip_prefix(outer)
@@ -75,16 +76,16 @@ fn bounded_canonical_path(raw: &str) -> Result<String, crate::error::Rejection> 
     if raw.len() > MAX_GRANT_PATH_BYTES {
         return Err(invalid());
     }
-    let path = canonical_path(raw).ok_or_else(invalid)?;
-    if path.split('/').count() > MAX_GRANT_PATH_SEGMENTS {
+    let path = canonical_scope(raw).ok_or_else(invalid)?;
+    if path.trim_end_matches('/').split('/').count() > MAX_GRANT_PATH_SEGMENTS {
         return Err(invalid());
     }
     Ok(path)
 }
 
 /// Locks in `repo_id` overlapping any of the canonical `paths`, each lock once.
-/// Per path (≤ 64 segments, ≤ 4,096 bytes): one key allocation, ≤ 64 ancestor lookups on borrowed
-/// prefixes of that key, and one descendant range scan: O((d + k) log N) for N locks and k hits.
+/// Per path (≤ 64 segments, ≤ 4,096 bytes): one key allocation, ≤ 2 lookups per ancestor (file and
+/// `/`-marked directory key) on borrowed prefixes of that key, and one descendant range scan: O((d + k) log N) for N locks and k hits.
 fn overlapping_locks<'a>(
     tx: &'a Tx,
     repo_id: &str,
@@ -96,20 +97,23 @@ fn overlapping_locks<'a>(
     let prefix = repo_prefix.len();
     let mut key = String::new();
     for path in paths {
+        let path = path.trim_end_matches('/');
         key.clear();
         key.push_str(&repo_prefix);
         key.push_str(path);
+        key.push('/');
+        let bare = &key[..key.len() - 1];
         let ancestors = path
             .match_indices('/')
-            .map(|(at, _)| &key[..prefix + at])
-            .chain(std::iter::once(key.as_str()))
+            .map(|(at, _)| prefix + at)
+            .chain(std::iter::once(bare.len()))
+            .flat_map(|end| [&key[..end], &key[..=end]])
             .filter_map(|ancestor| locks.get_key_value(ancestor));
         for (lock_id, lock) in ancestors {
             if lock.repo_id == repo_id && paths_overlap(path, &lock.canonical_path) {
                 hits.insert(lock_id, lock);
             }
         }
-        key.push('/');
         let descendants = locks
             .range::<str, _>((Bound::Included(key.as_str()), Bound::Unbounded))
             .take_while(|(lock_id, _)| lock_id.starts_with(key.as_str()));
@@ -203,6 +207,13 @@ pub(crate) fn grant_files(tx: &mut Tx, request: &v1::GrantFilesRequest) -> Decis
     if new_paths.is_empty() {
         return Ok(Accepted::completed(1, Some(grant_ref)));
     }
+    let lane = live_node(tx, &lane_id)?;
+    crate::design::gate::check_design_gate_for_grant(
+        tx,
+        &lane,
+        &new_paths,
+        lane.structural_revision + 1,
+    )?;
     let version = bump_scope(tx, &lane_id)?;
     for path in new_paths {
         let key = lock_key(&request.repo_id, &path);

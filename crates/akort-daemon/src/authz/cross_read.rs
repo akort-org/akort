@@ -54,7 +54,7 @@ pub async fn read_transcript(
             let tx = conn.unchecked_transaction()?;
             let state = state.read();
             let page = authorize_cross_mission_read(&tx, &state, &actor, &target)
-                .map(|thread_id| transcript_page(&state, &thread_id, &bounds));
+                .and_then(|thread_id| transcript_page(&state, &thread_id, &bounds));
             tx.rollback()?;
             Ok(page)
         })
@@ -119,7 +119,7 @@ fn transcript_page(
     state: &DaemonState,
     thread_id: &str,
     bounds: &v1::TranscriptReadBounds,
-) -> Value {
+) -> Result<Value, Status> {
     let mut thread: Vec<&v1::TranscriptItem> = state
         .rows::<v1::TranscriptItem>()
         .values()
@@ -134,24 +134,37 @@ fn transcript_page(
     let max_items = bounds.max_items.unwrap_or(MAX_TRANSCRIPT_READ_ITEMS) as usize;
     let max_tokens = bounds.max_tokens.unwrap_or(MAX_TRANSCRIPT_READ_TOKENS) as usize;
     let end = thread.len().min(start.saturating_add(max_items));
+    let newest = thread.last().map(|item| item.ordinal);
+    let page = |items: Vec<Value>| page_value(thread_id, items, newest);
+    let fits = |items: &[Value]| page_tokens(&page(items.to_vec())) <= max_tokens;
     let texts = redacted_texts(&thread, start..end);
     let mut items: Vec<Value> = Vec::new();
     for (item, text) in thread[start..end].iter().zip(texts) {
         let mut rendered = render_item(item, text);
         items.push(rendered.clone());
-        if page_tokens(&items) <= max_tokens {
+        if fits(&items) {
             continue;
         }
         items.pop();
         if !items.is_empty() {
             break;
         }
-        shrink_to_budget(&mut rendered, max_tokens);
+        shrink_to_budget(&mut rendered, |item| fits(std::slice::from_ref(item)));
+        if !fits(std::slice::from_ref(&rendered)) {
+            return Err(Status::invalid_argument(
+                "max_tokens is too small for one item of this thread",
+            ));
+        }
         items.push(rendered);
         break;
     }
+    Ok(page(items))
+}
+
+/// The exact JSON the MCP serves; `next_after_ordinal` is set while rows newer than the page remain.
+fn page_value(thread_id: &str, items: Vec<Value>, newest: Option<u64>) -> Value {
     let last = items.last().and_then(|item| item["ordinal"].as_u64());
-    let more = last.is_some_and(|last| thread[start..].iter().any(|item| item.ordinal > last));
+    let more = last.zip(newest).is_some_and(|(last, newest)| newest > last);
     json!({
         "thread_id": thread_id,
         "items": items,
@@ -159,33 +172,49 @@ fn transcript_page(
     })
 }
 
+fn page_tokens(page: &Value) -> usize {
+    estimate_tokens(&page.to_string())
+}
+
+/// Cuts a lone oversized item, text first and then its ids, so every page fits its budget and the cursor advances.
+fn shrink_to_budget(item: &mut Value, fits: impl Fn(&Value) -> bool) {
+    item["truncated"] = Value::Bool(true);
+    let text = item
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut keep = text.len();
+    while !fits(item) && keep > 0 {
+        keep /= 2;
+        while !text.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        item["text"] = Value::from(&text[..keep]);
+    }
+    if fits(item) {
+        return;
+    }
+    if let Value::Object(fields) = item {
+        for (key, value) in fields.iter_mut() {
+            if key != "kind" && value.is_string() {
+                *value = Value::from("");
+            }
+        }
+    }
+}
+
+/// The longest bearer `McpTokenAuthority` mints: prefix, hyphenated UUIDv7 token id, `:`, hex HMAC-SHA256.
+pub const MAX_AGENT_BEARER_LEN: usize = super::AGENT_TOKEN_PREFIX.len()
+    + uuid::fmt::Hyphenated::LENGTH
+    + 1
+    + 2 * <<sha2::Sha256 as sha2::digest::OutputSizeUser>::OutputSize as sha2::digest::typenum::Unsigned>::USIZE;
+
 /// The redacted text of each row in `page`, masking bearers that span row or page boundaries.
 fn redacted_texts(thread: &[&v1::TranscriptItem], page: Range<usize>) -> Vec<String> {
-    let splits = |row: &&v1::TranscriptItem| body_text(row).contains(|c| !is_bearer_char(c));
-    let mut first = page.start;
-    while first > 0 {
-        first -= 1;
-        if splits(&thread[first]) {
-            break;
-        }
-    }
-    let mut last = page.end;
-    while last < thread.len() {
-        last += 1;
-        if splits(&thread[last - 1]) {
-            break;
-        }
-    }
-    let mut stream = String::new();
-    let mut rows = Vec::with_capacity(last - first);
-    for row in &thread[first..last] {
-        let at = stream.len();
-        stream.push_str(body_text(row));
-        rows.push(at..stream.len());
-    }
+    let (stream, rows) = bearer_stream(thread, page);
     let spans: Vec<Range<usize>> = bearer_spans(&stream).collect();
-    rows[page.start - first..page.end - first]
-        .iter()
+    rows.iter()
         .map(|row| {
             let mut out = String::with_capacity(row.len());
             let mut copied = row.start;
@@ -203,6 +232,48 @@ fn redacted_texts(thread: &[&v1::TranscriptItem], page: Range<usize>) -> Vec<Str
         .collect()
 }
 
+/// The page's texts between the at most `MAX_AGENT_BEARER_LEN` neighbouring bytes on each side a
+/// bearer crossing the page edge can occupy, and each page row's range in it.
+fn bearer_stream(
+    thread: &[&v1::TranscriptItem],
+    page: Range<usize>,
+) -> (String, Vec<Range<usize>>) {
+    let delimited = |text: &str| text.contains(|c| !is_bearer_char(c));
+    let mut before = Vec::new();
+    let mut need = MAX_AGENT_BEARER_LEN;
+    for row in thread[..page.start].iter().rev() {
+        let text = body_text(row);
+        let taken = &text[text.ceil_char_boundary(text.len().saturating_sub(need))..];
+        before.push(taken);
+        need -= taken.len();
+        if need == 0 || delimited(taken) || taken.len() < text.len() {
+            break;
+        }
+    }
+    let mut after = Vec::new();
+    let mut need = MAX_AGENT_BEARER_LEN;
+    for row in &thread[page.end..] {
+        let text = body_text(row);
+        let taken = &text[..text.floor_char_boundary(need)];
+        after.push(taken);
+        need -= taken.len();
+        if need == 0 || delimited(taken) || taken.len() < text.len() {
+            break;
+        }
+    }
+    let mut stream: String = before.iter().rev().copied().collect();
+    let rows = thread[page]
+        .iter()
+        .map(|row| {
+            let at = stream.len();
+            stream.push_str(body_text(row));
+            at..stream.len()
+        })
+        .collect();
+    stream.extend(after);
+    (stream, rows)
+}
+
 /// The free-text body of a row: the part long outputs are chunked across.
 fn body_text(item: &v1::TranscriptItem) -> &str {
     match &item.body {
@@ -212,38 +283,6 @@ fn body_text(item: &v1::TranscriptItem) -> &str {
         Some(Body::Approval(approval)) => &approval.summary,
         Some(Body::Marker(marker)) => &marker.label,
         Some(Body::Evidence(_) | Body::Handoff(_)) | None => "",
-    }
-}
-
-fn page_tokens(items: &[Value]) -> usize {
-    estimate_tokens(&Value::from(items.to_vec()).to_string())
-}
-
-/// Cuts a lone oversized item, text first and then its ids, so every page fits its budget and the cursor advances.
-fn shrink_to_budget(item: &mut Value, max_tokens: usize) {
-    item["truncated"] = Value::Bool(true);
-    let text = item
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let mut keep = text.len();
-    while page_tokens(std::slice::from_ref(item)) > max_tokens && keep > 0 {
-        keep /= 2;
-        while !text.is_char_boundary(keep) {
-            keep -= 1;
-        }
-        item["text"] = Value::from(&text[..keep]);
-    }
-    if page_tokens(std::slice::from_ref(item)) <= max_tokens {
-        return;
-    }
-    if let Value::Object(fields) = item {
-        for (key, value) in fields.iter_mut() {
-            if key != "kind" && value.is_string() {
-                *value = Value::from("");
-            }
-        }
     }
 }
 
@@ -297,8 +336,8 @@ fn render_item(item: &v1::TranscriptItem, text: String) -> Value {
     Value::Object(out)
 }
 
-/// The smallest `max_tokens` a transcript page accepts: room for any fully shrunk item, so every page fits its budget.
-pub const MIN_TRANSCRIPT_READ_TOKENS: u32 = 128;
+/// The smallest `max_tokens` a transcript page accepts: a page of one fully shrunk item of a minted (`thread-<agent id>`) thread fits it.
+pub const MIN_TRANSCRIPT_READ_TOKENS: u32 = 256;
 
 const GRANT_REF_KIND: &str = "thread_read_grants";
 
@@ -475,20 +514,94 @@ mod tests {
             }),
         ];
         let budget = MIN_TRANSCRIPT_READ_TOKENS as usize;
+        let thread_id = format!("thread-agent-{}", uuid::Uuid::now_v7());
+        let page = |item: &Value| page_value(&thread_id, vec![item.clone()], Some(u64::MAX));
         for body in bodies {
             let item = v1::TranscriptItem {
-                ordinal: u64::MAX,
+                ordinal: u64::MAX - 1,
                 turn_id: long.clone(),
                 body: Some(body),
                 ..Default::default()
             };
             let mut rendered = render_item(&item, body_text(&item).to_owned());
-            shrink_to_budget(&mut rendered, budget);
+            shrink_to_budget(&mut rendered, |item| page_tokens(&page(item)) <= budget);
+            let served = page(&rendered);
             assert!(
-                page_tokens(std::slice::from_ref(&rendered)) <= budget,
-                "{rendered}"
+                page_tokens(&served) <= budget,
+                "{} tokens: {served}",
+                page_tokens(&served)
             );
         }
+    }
+
+    fn text_rows(texts: &[String]) -> Vec<v1::TranscriptItem> {
+        texts
+            .iter()
+            .map(|text| v1::TranscriptItem {
+                body: Some(Body::Text(v1::TextSegment {
+                    text: text.clone(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn read_transcript_max_bearer_len_matches_a_minted_bearer() {
+        let bearer = format!(
+            "{}{}:{}",
+            super::super::AGENT_TOKEN_PREFIX,
+            uuid::Uuid::now_v7(),
+            "ab".repeat(32)
+        );
+        assert!(crate::authz::parse_agent_bearer(&bearer).is_some());
+        assert_eq!(bearer.len(), MAX_AGENT_BEARER_LEN);
+    }
+
+    #[test]
+    fn read_transcript_lookaround_is_bounded_by_the_bearer_length() {
+        let run = "a".repeat(1 << 20);
+        let items = text_rows(&[
+            run.clone(),
+            run.clone(),
+            "page".to_owned(),
+            run.clone(),
+            run,
+        ]);
+        let thread: Vec<&v1::TranscriptItem> = items.iter().collect();
+        let (stream, rows) = bearer_stream(&thread, 2..3);
+        assert_eq!(&stream[rows[0].clone()], "page");
+        assert!(
+            stream.len() <= "page".len() + 2 * MAX_AGENT_BEARER_LEN,
+            "copied {} bytes",
+            stream.len()
+        );
+    }
+
+    #[test]
+    fn read_transcript_masks_a_bearer_reaching_the_lookaround_edge() {
+        let secret = format!(
+            "{}{}:{}",
+            super::super::AGENT_TOKEN_PREFIX,
+            "0198b1c0-0000-7000-8000-000000000000",
+            "cd".repeat(32)
+        );
+        let (head, tail) = secret.split_at(1);
+        let items = text_rows(&[
+            format!("{}{head}", "z".repeat(1 << 16)),
+            tail[..tail.len() - 1].to_owned(),
+            format!("{}{}", &tail[tail.len() - 1..], "q".repeat(1 << 16)),
+        ]);
+        let thread: Vec<&v1::TranscriptItem> = items.iter().collect();
+        for page in [1..2, 2..3, 0..1] {
+            let texts = redacted_texts(&thread, page.clone());
+            assert!(
+                texts.iter().all(|text| !text.contains("cdcd")),
+                "{page:?}: leaked"
+            );
+        }
+        assert_eq!(redacted_texts(&thread, 1..2), ["[redacted]"]);
     }
 
     #[test]

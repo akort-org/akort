@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use akort_daemon::authz::cross_read::{
-    MIN_TRANSCRIPT_READ_TOKENS, TranscriptTarget, create_thread_read_grant, read_transcript,
-    revoke_thread_read_grant,
+    MIN_TRANSCRIPT_READ_TOKENS, TranscriptTarget, read_transcript,
 };
-use akort_daemon::error::Rejection;
 use akort_daemon::fixture::ids;
 use akort_daemon::mcp::preamble::estimate_tokens;
 use akort_daemon::mcp::tools::dispatch_builtin_tool;
-use akort_daemon::storage::{Accepted, ThreadReadGrant, insert_thread_read_grant};
+use akort_daemon::storage::{ThreadReadGrant, insert_thread_read_grant};
 use akort_daemon::{Actor, AkortDaemon, v1};
 use serde_json::{Value, json};
 
@@ -122,13 +120,10 @@ fn create_request(
 
 async fn create(
     daemon: &AkortDaemon,
+    actor: &Actor,
     request: &v1::CreateThreadReadGrantRequest,
-) -> Result<Accepted, Rejection> {
-    let request = request.clone();
-    daemon
-        .host(move |tx| create_thread_read_grant(tx, &request))
-        .await
-        .expect("host")
+) -> Result<v1::Receipt, tonic::Status> {
+    daemon.submit(actor, request.clone()).await
 }
 
 async fn grant(
@@ -137,25 +132,38 @@ async fn grant(
     grantee: &str,
     thread: &str,
 ) -> String {
-    let accepted = create(daemon, &create_request(kind, grantee, thread))
+    let receipt = create(daemon, &owner(), &create_request(kind, grantee, thread))
         .await
         .expect("create grant");
-    accepted.result.expect("grant ref").id
+    assert_accepted(&receipt);
+    receipt.result.expect("grant ref").id
 }
 
-async fn try_revoke(daemon: &AkortDaemon, id: &str) -> Result<Accepted, Rejection> {
+async fn try_revoke(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    id: &str,
+) -> Result<v1::Receipt, tonic::Status> {
     let request = v1::RevokeThreadReadGrantRequest {
         meta: meta(local(), 0),
         grant_id: id.to_owned(),
     };
-    daemon
-        .host(move |tx| revoke_thread_read_grant(tx, &request))
-        .await
-        .expect("host")
+    daemon.submit(actor, request).await
 }
 
 async fn revoke(daemon: &AkortDaemon, id: &str) {
-    try_revoke(daemon, id).await.expect("revoke");
+    assert_accepted(&try_revoke(daemon, &owner(), id).await.expect("revoke"));
+}
+
+fn assert_denied(result: Result<v1::Receipt, tonic::Status>, what: &str) {
+    match result {
+        Err(status) => assert_eq!(
+            status.code(),
+            tonic::Code::PermissionDenied,
+            "{what}: {status:?}"
+        ),
+        Ok(receipt) => assert_rejected(&receipt, v1::IssueCode::PermissionDenied),
+    }
 }
 
 async fn narrow_role(daemon: &AkortDaemon, role_key: &str, allowed: Vec<String>) {
@@ -441,7 +449,7 @@ async fn token_budget_bounds_every_page_and_still_makes_progress() {
     )
     .await;
     let root = agent_actor(&daemon, "tok-root", ids::AGENT_COORDINATOR, "coordinator").await;
-    for max_tokens in [2_000_u64, 200, u64::from(MIN_TRANSCRIPT_READ_TOKENS)] {
+    for max_tokens in [2_000_u64, 512, u64::from(MIN_TRANSCRIPT_READ_TOKENS)] {
         let mut after = 0;
         let mut seen = Vec::new();
         loop {
@@ -452,10 +460,10 @@ async fn token_budget_bounds_every_page_and_still_makes_progress() {
             )
             .await
             .expect("page");
-            let items = page["items"].to_string();
+            let served = serde_json::to_string(&page).expect("serialized page");
             assert!(
-                estimate_tokens(&items) as u64 <= max_tokens,
-                "{max_tokens}: {items}"
+                estimate_tokens(&served) as u64 <= max_tokens,
+                "{max_tokens}: {served}"
             );
             let got = ordinals(&page);
             assert!(!got.is_empty(), "every page makes progress");
@@ -618,8 +626,13 @@ async fn owner_creates_and_revokes_grants_through_the_command_path() {
         .expect_err("no grant yet");
 
     let request = create_request(AGENT, SR_ROOT, ids::THREAD_MAP_VIEW);
-    let created = create(&daemon, &request).await.expect("create");
-    let replay = create(&daemon, &request).await.expect("replay");
+    assert_denied(create(&daemon, &reader, &request).await, "agent create");
+    read(&daemon, &reader, target.clone())
+        .await
+        .expect_err("a refused create grants nothing");
+    let created = create(&daemon, &owner(), &request).await.expect("create");
+    assert_accepted(&created);
+    let replay = create(&daemon, &owner(), &request).await.expect("replay");
     assert_eq!(
         replay.result, created.result,
         "create is idempotent per request"
@@ -627,6 +640,7 @@ async fn owner_creates_and_revokes_grants_through_the_command_path() {
     let grant_id = created.result.expect("grant ref").id;
     let other_request = create(
         &daemon,
+        &owner(),
         &create_request(AGENT, SR_ROOT, ids::THREAD_MAP_VIEW),
     )
     .await
@@ -658,27 +672,33 @@ async fn owner_creates_and_revokes_grants_through_the_command_path() {
     read(&daemon, &reader, target.clone())
         .await
         .expect("granted");
+    assert_denied(
+        try_revoke(&daemon, &reader, &grant_id).await,
+        "agent revoke",
+    );
+    read(&daemon, &reader, target.clone())
+        .await
+        .expect("a refused revoke leaves the grant active");
     revoke(&daemon, &grant_id).await;
     read(&daemon, &reader, target.clone())
         .await
         .expect_err("revoked");
-    try_revoke(&daemon, &grant_id)
-        .await
-        .expect("revoking a revoked grant is idempotent");
+    revoke(&daemon, &grant_id).await;
     read(&daemon, &reader, target)
         .await
         .expect_err("revocation is final");
 
     let unknown_thread = create(
         &daemon,
+        &owner(),
         &create_request(AGENT, SR_ROOT, "thread-does-not-exist"),
     )
     .await
-    .expect_err("unknown thread");
-    assert_eq!(unknown_thread.code(), Some(v1::IssueCode::NotFound));
-    let unknown_grant = try_revoke(&daemon, "trg-does-not-exist")
+    .expect("receipt");
+    assert_rejected(&unknown_thread, v1::IssueCode::NotFound);
+    let unknown_grant = try_revoke(&daemon, &owner(), "trg-does-not-exist")
         .await
-        .expect_err("unknown grant");
-    assert_eq!(unknown_grant.code(), Some(v1::IssueCode::NotFound));
+        .expect("receipt");
+    assert_rejected(&unknown_grant, v1::IssueCode::NotFound);
     shutdown(daemon);
 }
