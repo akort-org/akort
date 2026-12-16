@@ -1287,6 +1287,12 @@ fn os_ro_mounts() -> Vec<Mount> {
             .into_iter()
             .filter_map(host_path_or_symlink),
     );
+    mounts.extend(
+        ["/nix/store", "/run/current-system/sw"]
+            .into_iter()
+            .filter(|entry| Path::new(entry).is_dir())
+            .map(|entry| Mount::RoBind(entry.into())),
+    );
     // Mount only TLS/runtime config from /etc; deliberately omit /etc/resolv.conf.
     mounts.extend(
         [
