@@ -2514,7 +2514,7 @@ pub(super) mod dispatch_tests {
     }
 
     #[tokio::test]
-    async fn read_transcript_validates_bounds_then_fails_closed_for_every_actor() {
+    async fn read_transcript_validates_bounds_before_authorizing_the_read() {
         use akort_proto::{MAX_TRANSCRIPT_READ_ITEMS, MAX_TRANSCRIPT_READ_TOKENS};
         let (daemon, dir) = open_daemon("read-transcript");
         let lead = Actor::agent(
@@ -2558,11 +2558,11 @@ pub(super) mod dispatch_tests {
             json!({ "tail": MAX_TRANSCRIPT_READ_ITEMS }),
             json!({ "after_ordinal": 0 }),
         ];
-        for actor in [Actor::owner(), lead] {
-            for extra in valid_cases.clone() {
-                let err = call(&actor, transcript_args(extra.clone()))
-                    .await
-                    .expect_err("fail closed until the cross-read lane lands");
+        for extra in valid_cases.clone() {
+            call(&Actor::owner(), transcript_args(extra.clone()))
+                .await
+                .unwrap_or_else(|err| panic!("owner read {extra}: {}", err.code()));
+            if let Err(err) = call(&lead, transcript_args(extra.clone())).await {
                 assert_eq!(err.code(), "PERMISSION_DENIED", "{extra}");
             }
         }

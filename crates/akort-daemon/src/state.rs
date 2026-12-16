@@ -533,6 +533,36 @@ pub struct NodeMeta {
     pub approved_ownership_version: Option<u64>,
 }
 
+/// Per-node `DesignGate` mirror and `AdoptAgent` record, keyed like `InternalState::nodes`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDesignAdoption {
+    /// Mirror of the node's latest `design_approvals` row, written in the same tx as the row.
+    #[serde(default)]
+    pub design_bound: Option<DesignBinding>,
+    #[serde(default)]
+    pub adopted_at_sha: Option<String>,
+    /// Paths already dirty in a shared workspace at adoption; empty when the workspace is private.
+    #[serde(default)]
+    pub dirty_snapshot: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DesignDecision {
+    Pending,
+    Approved,
+    Revise,
+    Waived,
+}
+
+/// One design revision and its decision, bound to the node's `structural_revision` when decided.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesignBinding {
+    pub revision: u64,
+    pub content_digest: Option<String>,
+    pub decision: DesignDecision,
+    pub node_revision: u64,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountMeta {
     pub pool_key: String,
@@ -641,6 +671,8 @@ pub struct InternalState {
     pub agent_ordinal: u64,
     pub agents: BTreeMap<String, AgentMeta>,
     pub nodes: BTreeMap<String, NodeMeta>,
+    #[serde(default)]
+    pub node_design_adoption: BTreeMap<String, NodeDesignAdoption>,
     pub accounts: BTreeMap<String, AccountMeta>,
     pub missions: BTreeMap<String, MissionMeta>,
     pub review_slots: BTreeMap<String, u32>,

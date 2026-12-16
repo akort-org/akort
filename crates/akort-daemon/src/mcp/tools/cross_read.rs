@@ -1,22 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! `akort.subtree_read` action `read_transcript`: validated bounds, then the cross-read lane's extension points.
+//! `akort.subtree_read` action `read_transcript`: validated bounds, then one actor-scoped read through `authz::cross_read`, never the unauthenticated `AkortDaemon::read`.
 
 use akort_proto::v1;
 
 use super::*;
-
-pub(super) enum TranscriptTarget<'a> {
-    Agent(&'a str),
-    Thread(&'a str),
-}
-
-impl TranscriptTarget<'_> {
-    fn id(&self) -> &str {
-        match self {
-            Self::Agent(id) | Self::Thread(id) => id,
-        }
-    }
-}
+use crate::authz::cross_read::{TranscriptTarget, read_transcript};
 
 pub(super) async fn dispatch_read_transcript(
     daemon: &AkortDaemon,
@@ -36,8 +24,8 @@ pub(super) async fn dispatch_read_transcript(
         ],
     )?;
     let target = match (opt_str(args, "agent_id")?, opt_str(args, "thread_id")?) {
-        (Some(agent), None) => TranscriptTarget::Agent(agent),
-        (None, Some(thread)) => TranscriptTarget::Thread(thread),
+        (Some(agent), None) => TranscriptTarget::Agent(agent.to_owned()),
+        (None, Some(thread)) => TranscriptTarget::Thread(thread.to_owned()),
         _ => {
             return Err(McpError::InvalidArgument(
                 "exactly one of agent_id and thread_id is required".into(),
@@ -61,27 +49,8 @@ pub(super) async fn dispatch_read_transcript(
     };
     akort_proto::validate_transcript_read(&bounds)
         .map_err(|error| McpError::InvalidArgument(error.to_string()))?;
-    let thread_id = authorize_cross_mission_read(daemon, actor, &target).await?;
-    read_authorized_transcript(daemon, &thread_id, &bounds).await
-}
-
-/// Resolves `target` to its canonical thread id if `actor` may read it, never via the unauthenticated `AkortDaemon::read`; denies until the cross-read lane lands.
-async fn authorize_cross_mission_read(
-    _daemon: &AkortDaemon,
-    _actor: &Actor,
-    target: &TranscriptTarget<'_>,
-) -> Result<String, McpError> {
-    Err(McpError::PermissionDenied(format!(
-        "transcript of {:?} is not readable by this caller",
-        target.id()
-    )))
-}
-
-/// Returns one page and its `next_after_ordinal` for an authorized thread.
-async fn read_authorized_transcript(
-    _daemon: &AkortDaemon,
-    _thread_id: &str,
-    _bounds: &v1::TranscriptReadBounds,
-) -> Result<(Value, bool), McpError> {
-    Err(not_served())
+    read_transcript(daemon, actor, target, bounds)
+        .await
+        .map(|page| (page, false))
+        .map_err(McpError::from)
 }

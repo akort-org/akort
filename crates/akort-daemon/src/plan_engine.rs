@@ -363,6 +363,7 @@ pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNod
                 })
         })
         && contracts::required_outputs_met(state, &node.id)
+        && crate::design::gate::design_gate_open(state, node, &[])
 }
 
 pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision {
@@ -395,6 +396,7 @@ pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision 
                 .as_ref()
                 .is_none_or(|filter| filter.contains(&node.id))
                 && node_launchable(tx.state(), &mission_id, node)
+                && crate::design::gate::check_design_gate(tx, node, &[]).is_ok()
         })
         .cloned()
         .collect();
@@ -425,6 +427,246 @@ pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision 
         .and_then(|m| m.r#ref.clone())
         .or(mission.r#ref);
     Ok(Accepted::intent(launched_count, mission_ref))
+}
+
+pub struct AdoptRequest<'a> {
+    pub agent_id: &'a str,
+    pub node_id: &'a str,
+    pub mission_id: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptEvidence {
+    pub head_sha: String,
+    pub dirty_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Adoption {
+    pub node_id: String,
+    pub agent_id: String,
+    pub adopted_at_sha: String,
+    pub dirty_snapshot: Vec<String>,
+}
+
+/// Cap on dirty paths one adoption snapshots; a larger dirty tree fails closed.
+pub const MAX_ADOPT_DIRTY_PATHS: usize = 4096;
+
+/// `AdoptAgent`: binds a running ad-hoc agent or depth-1 lead onto a PENDING/READY node in one tx.
+pub fn adopt_agent(
+    tx: &mut Tx,
+    request: &AdoptRequest<'_>,
+    evidence: &AdoptEvidence,
+) -> Result<Adoption, crate::error::Rejection> {
+    let mut node = live_node(tx, request.node_id)?;
+    let node_meta = tx
+        .internal_ref()
+        .nodes
+        .get(request.node_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    if node_meta.mission_id != request.mission_id {
+        return Err(not_found());
+    }
+    let prior = tx
+        .internal_ref()
+        .node_design_adoption
+        .get(request.node_id)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(adopted_at_sha) = prior.adopted_at_sha {
+        if node.owner != request.agent_id {
+            return Err(revision_conflict(node.revision));
+        }
+        return Ok(Adoption {
+            node_id: node.id,
+            agent_id: node.owner,
+            adopted_at_sha,
+            dirty_snapshot: prior.dirty_snapshot,
+        });
+    }
+    let blocked = |tx: &Tx| gate_blocked(tx.make_ref("plan_nodes", &node.id, node.revision), 1);
+    if node_meta.done || node_meta.running {
+        return Err(blocked(tx));
+    }
+    adoptable_agent(tx.state(), request)?;
+    let owner_busy = !node.owner.is_empty()
+        && node.owner != request.agent_id
+        && tx
+            .get::<v1::Agent>(&node.owner)
+            .is_some_and(|a| agent_state(a) == Some(v1::AgentState::Running));
+    if owner_busy {
+        return Err(revision_conflict(node.revision));
+    }
+    let dirty = adopt_dirty_paths(evidence)?;
+    if let Some(conflict) = adopt_lock_conflicts(tx, &node.id, &node_meta.repo_id, &dirty) {
+        return Err(conflict.with_guardrail(
+            crate::error::GuardrailKind::FileLockConflictPrevented,
+            &node_meta.mission_id,
+            Some(&node.id),
+        ));
+    }
+    crate::design::gate::check_design_gate(tx, &node, &dirty)?;
+    let dirty_snapshot = if workspace_shared(tx.state(), request.agent_id) {
+        dirty
+    } else {
+        Vec::new()
+    };
+    node.owner = request.agent_id.to_owned();
+    let node_id = node.id.clone();
+    put_node(tx, node);
+    let internal = tx.internal();
+    internal.nodes.entry(node_id.clone()).or_default().running = true;
+    let record = internal
+        .node_design_adoption
+        .entry(node_id.clone())
+        .or_default();
+    record.adopted_at_sha = Some(evidence.head_sha.clone());
+    record.dirty_snapshot = dirty_snapshot.clone();
+    Ok(Adoption {
+        node_id,
+        agent_id: request.agent_id.to_owned(),
+        adopted_at_sha: evidence.head_sha.clone(),
+        dirty_snapshot,
+    })
+}
+
+/// A running, in-mission agent that is not a coordinator; a lead must sit directly under the root.
+fn adoptable_agent(
+    state: &DaemonState,
+    request: &AdoptRequest<'_>,
+) -> Result<(), crate::error::Rejection> {
+    use crate::authz::CanonicalRole;
+    let agent = state
+        .get::<v1::Agent>(request.agent_id)
+        .ok_or_else(not_found)?;
+    if mission_of_agent(state, request.agent_id).as_deref() != Some(request.mission_id) {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    let depth_one = agent
+        .parent_id
+        .as_deref()
+        .and_then(|parent| state.get::<v1::Agent>(parent))
+        .is_some_and(|parent| parent.parent_id.is_none());
+    let eligible = match CanonicalRole::parse(&agent.role_key) {
+        Some(CanonicalRole::Root | CanonicalRole::SubCoordinator) => false,
+        Some(CanonicalRole::Lead) => depth_one,
+        _ => true,
+    };
+    if !eligible {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    if agent_state(agent) != Some(v1::AgentState::Running) {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    Ok(())
+}
+
+fn adopt_dirty_paths(evidence: &AdoptEvidence) -> Result<Vec<String>, crate::error::Rejection> {
+    let sha_ok = matches!(evidence.head_sha.len(), 40 | 64)
+        && evidence.head_sha.bytes().all(|b| b.is_ascii_hexdigit());
+    if !sha_ok || evidence.dirty_paths.len() > MAX_ADOPT_DIRTY_PATHS {
+        return Err(invalid());
+    }
+    let paths: BTreeSet<String> = evidence
+        .dirty_paths
+        .iter()
+        .map(|path| canonical_path(path).ok_or_else(invalid))
+        .collect::<Result<_, _>>()?;
+    Ok(paths.into_iter().collect())
+}
+
+/// A lock held by another lane over the node's own paths or any path dirty in the adopting workspace.
+fn adopt_lock_conflicts(
+    tx: &Tx,
+    node_id: &str,
+    repo_id: &str,
+    dirty: &[String],
+) -> Option<crate::error::Rejection> {
+    let locks = tx.rows::<v1::FileLock>();
+    let own: Vec<&str> = locks
+        .values()
+        .filter(|lock| lock.holder_lane_id == node_id)
+        .map(|lock| lock.canonical_path.as_str())
+        .collect();
+    let conflicts: Vec<&v1::FileLock> = locks
+        .values()
+        .filter(|lock| lock.repo_id == repo_id && lock.holder_lane_id != node_id)
+        .filter(|lock| {
+            own.iter()
+                .copied()
+                .chain(dirty.iter().map(String::as_str))
+                .any(|path| grants::paths_overlap(path, &lock.canonical_path))
+        })
+        .collect();
+    let first = conflicts.first()?;
+    Some(
+        issue(IssueCode::GateBlocked)
+            .with_winner(first.r#ref.clone().unwrap_or_default())
+            .with_count(conflicts.len() as u64),
+    )
+}
+
+/// Shared unless the agent's workspace is resolvable and no other live agent resolves to it.
+fn workspace_shared(state: &DaemonState, agent_id: &str) -> bool {
+    use crate::harness::workspace::agent_workspace_id;
+    let Some(workspace) = agent_workspace_id(state, agent_id) else {
+        return true;
+    };
+    state.rows::<v1::Agent>().iter().any(|(id, agent)| {
+        id != agent_id
+            && !matches!(
+                agent_state(agent),
+                Some(v1::AgentState::Done | v1::AgentState::Failed | v1::AgentState::Stopped)
+            )
+            && agent_workspace_id(state, id).as_deref() == Some(workspace.as_str())
+    })
+}
+
+/// Reads HEAD and every dirty path (tracked or untracked) of a resolved workspace; never inside a tx.
+pub fn read_adopt_evidence(
+    workspace: &std::path::Path,
+) -> Result<AdoptEvidence, crate::error::Rejection> {
+    let git = |args: &[&str]| -> Result<Vec<u8>, crate::error::Rejection> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(args)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|_| unsupported())?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(unsupported())
+        }
+    };
+    let head = String::from_utf8(git(&["rev-parse", "--verify", "HEAD"])?)
+        .map_err(|_| unsupported())?
+        .trim()
+        .to_owned();
+    let status = git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+    let mut dirty = BTreeSet::new();
+    let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
+            return Err(unsupported());
+        }
+        let path = std::str::from_utf8(&entry[3..]).map_err(|_| unsupported())?;
+        dirty.insert(path.to_owned());
+        if matches!(entry[0], b'R' | b'C') {
+            entries.next();
+        }
+        if dirty.len() > MAX_ADOPT_DIRTY_PATHS {
+            return Err(invalid());
+        }
+    }
+    Ok(AdoptEvidence {
+        head_sha: head,
+        dirty_paths: dirty.into_iter().collect(),
+    })
 }
 
 pub(crate) fn retry_landing(tx: &mut Tx, request: &v1::RetryLandingRequest) -> Decision {
@@ -1104,6 +1346,7 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
     for node in &selected {
         tx.remove::<v1::PlanNode>(&node.id);
         tx.internal().nodes.remove(&node.id);
+        tx.internal().node_design_adoption.remove(&node.id);
     }
     let milestone = v1::MilestoneSummary {
         r#ref: Some(tx.make_ref("milestones", &request.milestone_id, 1)),

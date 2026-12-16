@@ -2,6 +2,7 @@ pub mod authz;
 pub mod clock;
 pub mod containment;
 pub mod daemon;
+pub mod design;
 pub mod docs;
 pub mod error;
 pub mod fixture;
