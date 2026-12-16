@@ -23,6 +23,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             protobuf-compiler \
+            libprotobuf-dev \
             bubblewrap \
             libasound2-dev \
             libfontconfig1-dev \
