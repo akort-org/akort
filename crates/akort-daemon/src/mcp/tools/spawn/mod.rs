@@ -7,13 +7,13 @@
 
 use std::collections::BTreeSet;
 
-use akort_proto::v1::IssueCode;
+use akort_proto::v1::{self, IssueCode};
 use serde_json::{Map, Value};
 
 use crate::error::{Rejection, invalid, issue};
 use crate::routing::governance::{self, GovernanceError, RejectReason, SpawnBypass};
 
-/// Refuses agent-supplied model/provider/effort overrides and unadvertised `route_ref` pools.
+/// Raw-args guard before decode: override keys at any depth and any `route_ref` shape not exactly understood.
 pub(crate) fn admit_spawn_args(
     args: &Map<String, Value>,
     advertised_pools: &BTreeSet<String>,
@@ -21,19 +21,25 @@ pub(crate) fn admit_spawn_args(
     governance::check_spawn_args(args, advertised_pools).map_err(bypass_rejection)
 }
 
+/// Typed guard after `opt_ref` decodes `route_ref`, so positional and other wire forms are authorized too.
+pub(crate) fn admit_route_ref(
+    route_ref: Option<&v1::Ref>,
+    advertised_pools: &BTreeSet<String>,
+) -> Result<(), Rejection> {
+    governance::authorize_route_ref(route_ref, advertised_pools).map_err(bypass_rejection)
+}
+
 pub(crate) fn bypass_rejection(bypass: SpawnBypass) -> Rejection {
     match bypass {
-        SpawnBypass::OverrideKey(_) => invalid(),
+        SpawnBypass::OverrideKey(_) | SpawnBypass::UnsupportedRouteRef => invalid(),
         SpawnBypass::UnadvertisedPool(_) => issue(IssueCode::PermissionDenied),
     }
 }
 
 pub(crate) fn reject_reason_rejection(reason: RejectReason) -> Rejection {
     match reason {
-        RejectReason::HardCap => issue(IssueCode::GateBlocked),
-        RejectReason::FallbackOnly | RejectReason::ApprovalDenied => {
-            issue(IssueCode::PermissionDenied)
-        }
+        RejectReason::HardCap | RejectReason::AccountIneligible => issue(IssueCode::GateBlocked),
+        RejectReason::FallbackOnly => issue(IssueCode::PermissionDenied),
         RejectReason::AccountNotRegistered => issue(IssueCode::NotFound),
     }
 }
@@ -84,6 +90,40 @@ mod tests {
             .cloned()
             .unwrap_or_default();
         assert_eq!(admit_spawn_args(&ok, &advertised).map_err(code), Ok(()));
+    }
+
+    #[test]
+    fn the_typed_guard_authorizes_what_the_real_decoder_produces() {
+        let advertised = BTreeSet::from(["pool-a".to_owned()]);
+        for (raw, expected) in [
+            (
+                json!(["pools", "pool-b"]),
+                Some(IssueCode::PermissionDenied),
+            ),
+            (
+                json!(["agents", "pool-a"]),
+                Some(IssueCode::InvalidArgument),
+            ),
+            (json!({ "id": "pool-a" }), Some(IssueCode::InvalidArgument)),
+            (json!(["pool", "pool-a"]), None),
+        ] {
+            let args = json!({ "route_ref": raw.clone() })
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            let decoded = super::super::opt_ref(&args, "route_ref").expect("decodes");
+            assert_eq!(
+                admit_route_ref(decoded.as_ref(), &advertised)
+                    .map_err(code)
+                    .err(),
+                expected.map(Some),
+                "{raw}"
+            );
+            assert!(
+                admit_spawn_args(&args, &advertised).is_err() || expected.is_none(),
+                "raw guard {raw}"
+            );
+        }
     }
 
     #[test]
