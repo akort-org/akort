@@ -774,7 +774,7 @@ async fn a_ui_grant_to_a_running_lane_needs_an_approval_of_the_new_revision() {
 }
 
 #[tokio::test]
-async fn a_waived_or_hotfix_running_lane_may_still_take_ui_grants() {
+async fn a_waiver_does_not_carry_into_a_ui_grant_but_a_hotfix_lane_takes_one() {
     let dir = TestDir::new("gate-late-waived");
     let daemon = open_seeded(&dir, clock());
     add_node(&daemon, "waived", v1::PlanNodeKind::Lane).await;
@@ -784,7 +784,12 @@ async fn a_waived_or_hotfix_running_lane_may_still_take_ui_grants() {
     adopt(&daemon, ids::AGENT_QUALITY, "waived", &[])
         .await
         .expect("adopt");
-    grant(&daemon, "waived", &["web/src/Copy.tsx"]).await;
+    let before = structural_revision(&daemon, "waived");
+    assert_rejected(
+        &try_grant(&daemon, "waived", &["web/src/Copy.tsx"]).await,
+        IssueCode::GateBlocked,
+    );
+    assert_eq!(structural_revision(&daemon, "waived"), before);
     add_node(&daemon, "hot", v1::PlanNodeKind::Hotfix).await;
     run_client_lead(&daemon).await;
     adopt(&daemon, ids::AGENT_CLIENT, "hot", &[])

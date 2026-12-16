@@ -140,7 +140,7 @@ pub fn design_gate_open(state: &DaemonState, node: &v1::PlanNode, extra_paths: &
         || !in_ui_scope(state, node, extra_paths)
 }
 
-/// `GrantFiles` on a RUNNING lane: UI-expanding `new_scopes` need a gate open at `resulting_revision`, which only a hotfix or owner waiver gives.
+/// `GrantFiles` on a RUNNING lane: UI-expanding `new_scopes` need an approval or waiver bound to `resulting_revision`; only a hotfix skips it.
 pub fn check_design_gate_for_grant(
     tx: &Tx,
     node: &v1::PlanNode,
@@ -155,10 +155,8 @@ pub fn check_design_gate_for_grant(
     if !running || is_hotfix(node) || !new_scopes.iter().any(|scope| is_ui_scope(scope)) {
         return Ok(());
     }
-    let open = bound(tx.state(), &node.id).is_some_and(|binding| match binding.decision {
-        DesignDecision::Waived => binding.node_revision == node.structural_revision,
-        _ => binding_open_at(binding, resulting_revision),
-    });
+    let open = bound(tx.state(), &node.id)
+        .is_some_and(|binding| binding_open_at(binding, resulting_revision));
     if !open {
         return Err(gate_blocked(
             tx.make_ref("design_gate", &node.id, node.revision),

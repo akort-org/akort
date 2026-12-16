@@ -782,7 +782,7 @@ async fn grant_conflicts_use_segment_prefix_overlap_in_both_directions() {
 
     // Directory lock first, then a file beneath it.
     assert_accepted(&grant(&daemon, "pre-a", REPO, 0, &["src/a/"], None).await);
-    assert!(daemon.read(|s| s.get::<v1::FileLock>("atlas-app:src/a").is_some()));
+    assert!(daemon.read(|s| s.get::<v1::FileLock>("atlas-app:src/a/").is_some()));
     assert_rejected(
         &grant(&daemon, "pre-b", REPO, 0, &["src/a/b.rs"], None).await,
         IssueCode::GateBlocked,
