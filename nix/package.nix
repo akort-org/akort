@@ -8,6 +8,7 @@
   libicns,
   bubblewrap,
   dbus,
+  sqlite,
   fontconfig,
   freetype,
   libxkbcommon,
@@ -75,7 +76,7 @@ rustPlatform.buildRustPackage {
     libicns
   ];
 
-  buildInputs = lib.optionals isLinux ([ dbus ] ++ runtimeLibs);
+  buildInputs = [ sqlite ] ++ lib.optionals isLinux ([ dbus ] ++ runtimeLibs);
 
   env.PROTOC = lib.getExe protobuf;
 
