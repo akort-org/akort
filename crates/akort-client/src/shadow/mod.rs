@@ -513,6 +513,65 @@ impl Shared {
     }
 }
 
+fn shadow_stub<T>(method: &'static str) -> Result<T, ClientError> {
+    Err(ClientError::IncompatibleProtocol(format!(
+        "{method} unsupported by shadow"
+    )))
+}
+
+macro_rules! impl_shadow_stubs {
+    ($( $method:ident ( $req:ident ) -> $resp:ident ; )*) => {
+        impl Shared {
+            $(
+                pub(crate) fn $method(&self, _request: v1::$req) -> Result<v1::$resp, ClientError> {
+                    shadow_stub(stringify!($method))
+                }
+            )*
+        }
+    };
+}
+
+impl_shadow_stubs! {
+    list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
+    create_thread_read_grant(CreateThreadReadGrantRequest) -> Receipt;
+    revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt;
+    open_wave(OpenWaveRequest) -> Receipt;
+    seal_wave(SealWaveRequest) -> Receipt;
+    notify_watcher_parent(NotifyWatcherParentRequest) -> Receipt;
+    lane_inspect(Target) -> LaneInspection;
+    get_scope(Target) -> LeadScope;
+    check_scope_criteria(Target) -> ScopeCriteriaReport;
+    update_scope(UpdateScopeRequest) -> Receipt;
+    adopt_agent(AdoptAgentRequest) -> Receipt;
+    attach_design(AttachDesignRequest) -> Receipt;
+    get_design_gate(Target) -> DesignGate;
+    approve_design(ApproveDesignRequest) -> Receipt;
+    revise_design(ReviseDesignRequest) -> Receipt;
+    waive_design_gate(WaiveDesignGateRequest) -> Receipt;
+    get_model_approval_policy(GetModelApprovalPolicyRequest) -> ModelApprovalPolicy;
+    set_model_approval_policy(SetModelApprovalPolicyRequest) -> Receipt;
+    approve_model(ApproveModelRequest) -> Receipt;
+    deny_model(DenyModelRequest) -> Receipt;
+    list_account_sources(ListAccountSourcesRequest) -> ListAccountSourcesResponse;
+    add_account_source(AddAccountSourceRequest) -> Receipt;
+    update_account_source(UpdateAccountSourceRequest) -> Receipt;
+    remove_account_source(RemoveAccountSourceRequest) -> Receipt;
+    reorder_account_sources(ReorderAccountSourcesRequest) -> Receipt;
+    declare_resource(DeclareResourceRequest) -> Receipt;
+    list_tab_bindings(ListTabBindingsRequest) -> ListTabBindingsResponse;
+    bind_tab(BindTabRequest) -> Receipt;
+    unbind_tab(UnbindTabRequest) -> Receipt;
+    invoke_browser_tool(BrowserToolRequest) -> BrowserToolResponse;
+    mint_bridge_token(MintBridgeTokenRequest) -> MintBridgeTokenResponse;
+    revoke_bridge_token(RevokeBridgeTokenRequest) -> Receipt;
+    get_update_status(GetUpdateStatusRequest) -> UpdateStatus;
+    check_for_update(CheckForUpdateRequest) -> Receipt;
+    stage_update(StageUpdateRequest) -> Receipt;
+    apply_update(ApplyUpdateRequest) -> Receipt;
+    cancel_update(CancelUpdateRequest) -> Receipt;
+    set_update_policy(SetUpdatePolicyRequest) -> Receipt;
+}
+
 macro_rules! impl_shadow_client {
     ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
         impl AkortClient for ShadowBackend {

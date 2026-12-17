@@ -333,6 +333,22 @@ impl LedgerRedact for String {
     }
 }
 
+impl LedgerRedact for Option<String> {
+    fn redact(&mut self) {
+        if let Some(value) = self.as_mut() {
+            ledger_scrub::field(value);
+        }
+    }
+}
+
+impl LedgerRedact for Option<v1::UpdatePolicy> {
+    fn redact(&mut self) {
+        if let Some(policy) = self.as_mut() {
+            policy.manifest_url.redact();
+        }
+    }
+}
+
 impl LedgerRedact for Option<v1::AccountSource> {
     fn redact(&mut self) {
         if let Some(source) = self.as_mut() {
@@ -694,6 +710,13 @@ commands! {
     ReorderAccountSourcesRequest => crate::routing::accounts::reorder_account_sources, auth |_r, _id| CommandAction::OwnerOnly("ReorderAccountSourcesRequest");
     BindTabRequest => requires_admission, validate admit::bind_tab, admit crate::browser::admit_bind_tab => crate::browser::bind_tab;
     UnbindTabRequest => requires_admission, admit crate::browser::admit_unbind_tab => crate::browser::unbind_tab;
+    RevokeBridgeTokenRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("RevokeBridgeTokenRequest"), admit crate::ipc::admit_revoke_bridge_token => crate::ipc::revoke_bridge_token;
+
+    CheckForUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CheckForUpdateRequest"), redact manifest_url, admit crate::updater::control::admit_check_for_update => crate::updater::control::check_for_update;
+    StageUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("StageUpdateRequest"), admit crate::updater::control::admit_stage_update => crate::updater::control::stage_update;
+    ApplyUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("ApplyUpdateRequest"), admit crate::updater::control::admit_apply_update => crate::updater::control::apply_update;
+    CancelUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CancelUpdateRequest"), admit crate::updater::control::admit_cancel_update => crate::updater::control::cancel_update;
+    SetUpdatePolicyRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("SetUpdatePolicyRequest"), redact policy, admit crate::updater::control::admit_set_update_policy => crate::updater::control::set_update_policy;
 
     BeginPairingRequest => remote::begin_pairing, auth |_r, _id| CommandAction::OwnerOnly("BeginPairingRequest"), canonical identity;
     PairDeviceRequest => remote::pair_device, auth |_r, _id| CommandAction::OwnerOnly("PairDeviceRequest"), canonical identity;
@@ -1521,6 +1544,30 @@ impl AkortDaemon {
         .await
     }
 
+    pub async fn read_update_status(
+        &self,
+        actor: &Actor,
+        request: v1::GetUpdateStatusRequest,
+    ) -> Result<v1::UpdateStatus, Status> {
+        self.read_sql_authorized(actor, authz::ReadScope::OwnerOnly, |_| Ok(()))
+            .await?;
+        crate::updater::control::get_update_status(self, actor, &request)
+            .await
+            .map_err(Status::from)
+    }
+
+    pub async fn mint_bridge_token(
+        &self,
+        actor: &Actor,
+        request: v1::MintBridgeTokenRequest,
+    ) -> Result<v1::MintBridgeTokenResponse, Status> {
+        self.read_sql_authorized(actor, authz::ReadScope::OwnerOnly, |_| Ok(()))
+            .await?;
+        crate::ipc::mint_bridge_token(self, actor, &request)
+            .await
+            .map_err(Status::from)
+    }
+
     pub async fn read_account_sources(
         &self,
         actor: &Actor,
@@ -1842,6 +1889,37 @@ mod tests {
         for secret in ["sk-cmd-secret", "sk-red-secret", "sk-green-secret"] {
             assert!(!text.contains(secret), "{secret} reached the receipt");
         }
+    }
+
+    #[test]
+    fn updater_ledger_bytes_redact_manifest_url_while_idempotency_keeps_it() {
+        let url = "https://user:secret@example.com/release.json?sig=abc";
+        let check = v1::CheckForUpdateRequest {
+            manifest_url: Some(url.into()),
+            ..Default::default()
+        };
+        let policy = v1::SetUpdatePolicyRequest {
+            policy: Some(v1::UpdatePolicy {
+                manifest_url: Some(url.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for ledger in [check.ledger_bytes(), policy.ledger_bytes()] {
+            let bytes = ledger.expect("updater commands store redacted bytes");
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("secret"), "{text}");
+            assert!(!text.contains("sig=abc"), "{text}");
+            assert!(!text.contains("example.com"), "{text}");
+        }
+        assert!(
+            String::from_utf8_lossy(&check.idempotency_bytes()).contains(url),
+            "CheckForUpdate idempotency bytes must keep the original manifest_url"
+        );
+        assert!(
+            String::from_utf8_lossy(&policy.idempotency_bytes()).contains(url),
+            "SetUpdatePolicy idempotency bytes must keep the original manifest_url"
+        );
     }
 
     #[test]
@@ -5088,6 +5166,145 @@ mod tests {
             .await
             .expect_err("agent actor cannot update roles");
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn updater_and_bridge_token_rpcs_are_owner_only() {
+        let dir = TempDir::new("updater-ipc-seam");
+        let daemon = open_seeded(&dir);
+        let device = Actor::device("principal-owner", ids::DEVICE_PHONE);
+        let (agent, _) = auth_agent(
+            &daemon,
+            "tok-updater-seam",
+            ids::AGENT_COORDINATOR,
+            "coordinator",
+            ids::MISSION_LIVE,
+        )
+        .await;
+        let target = v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            ..Default::default()
+        };
+
+        for non_owner in [&device, &agent] {
+            let meta = || cmd_meta(non_owner, target.clone(), 0);
+            assert_eq!(
+                daemon
+                    .read_update_status(
+                        non_owner,
+                        v1::GetUpdateStatusRequest {
+                            target: Some(target.clone()),
+                        },
+                    )
+                    .await
+                    .expect_err("non-owner GetUpdateStatus")
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                daemon
+                    .submit(
+                        non_owner,
+                        v1::CheckForUpdateRequest {
+                            meta: meta(),
+                            manifest_url: None,
+                        },
+                    )
+                    .await
+                    .expect_err("non-owner CheckForUpdate")
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                daemon
+                    .submit(
+                        non_owner,
+                        v1::StageUpdateRequest {
+                            meta: meta(),
+                            version: "1.0.1".into(),
+                        },
+                    )
+                    .await
+                    .expect_err("non-owner StageUpdate")
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                daemon
+                    .submit(
+                        non_owner,
+                        v1::ApplyUpdateRequest {
+                            meta: meta(),
+                            version: "1.0.1".into(),
+                            apply_target: None,
+                            drain_mode: None,
+                            grace_secs: None,
+                        },
+                    )
+                    .await
+                    .expect_err("non-owner ApplyUpdate")
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                daemon
+                    .submit(
+                        non_owner,
+                        v1::CancelUpdateRequest {
+                            meta: meta(),
+                            version: Some("1.0.1".into()),
+                        },
+                    )
+                    .await
+                    .expect_err("non-owner CancelUpdate")
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                daemon
+                    .submit(
+                        non_owner,
+                        v1::SetUpdatePolicyRequest {
+                            meta: meta(),
+                            policy: Some(v1::UpdatePolicy::default()),
+                        },
+                    )
+                    .await
+                    .expect_err("non-owner SetUpdatePolicy")
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                daemon
+                    .mint_bridge_token(
+                        non_owner,
+                        v1::MintBridgeTokenRequest {
+                            meta: meta(),
+                            profile_id: "default".into(),
+                            ttl_secs: None,
+                        },
+                    )
+                    .await
+                    .expect_err("non-owner MintBridgeToken")
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                daemon
+                    .submit(
+                        non_owner,
+                        v1::RevokeBridgeTokenRequest {
+                            meta: meta(),
+                            token_id: "tok-1".into(),
+                        },
+                    )
+                    .await
+                    .expect_err("non-owner RevokeBridgeToken")
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+        }
         daemon.shutdown();
     }
 }

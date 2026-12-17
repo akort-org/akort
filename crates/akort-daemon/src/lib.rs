@@ -12,6 +12,7 @@ pub mod handoff;
 pub mod harness;
 mod host;
 pub mod import;
+pub mod ipc;
 pub mod maintenance;
 pub mod mcp;
 pub mod mesh;
@@ -29,6 +30,7 @@ pub mod state;
 pub mod storage;
 pub mod stream;
 pub mod telemetry;
+pub mod updater;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -66,6 +68,7 @@ pub fn router_with(
     use v1::routing_service_server::RoutingServiceServer;
     use v1::search_service_server::SearchServiceServer;
     use v1::tree_service_server::TreeServiceServer;
+    use v1::update_service_server::UpdateServiceServer;
 
     let service = Arc::new(server::AkortService::new(daemon));
     let mesh = mesh_router(service.clone());
@@ -80,6 +83,7 @@ pub fn router_with(
         .add_service(DocsServiceServer::from_arc(service.clone()))
         .add_service(ArtifactServiceServer::from_arc(service.clone()))
         .add_service(BrowserServiceServer::from_arc(service.clone()))
+        .add_service(UpdateServiceServer::from_arc(service.clone()))
         .add_service(mesh)
         .add_service(EventStreamServiceServer::from_arc(service))
 }

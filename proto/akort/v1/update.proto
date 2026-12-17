@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+syntax = "proto3";
+
+package akort.v1;
+
+import "google/protobuf/timestamp.proto";
+import "akort/v1/common.proto";
+
+// Owner-only 1-click zero-disruption updater.
+service UpdateService {
+  rpc GetUpdateStatus(GetUpdateStatusRequest) returns (UpdateStatus);
+  rpc CheckForUpdate(CheckForUpdateRequest) returns (Receipt);
+  rpc StageUpdate(StageUpdateRequest) returns (Receipt);
+  rpc ApplyUpdate(ApplyUpdateRequest) returns (Receipt);
+  rpc CancelUpdate(CancelUpdateRequest) returns (Receipt);
+  rpc SetUpdatePolicy(SetUpdatePolicyRequest) returns (Receipt);
+}
+
+enum UpdatePhase {
+  UPDATE_PHASE_IDLE = 0;
+  UPDATE_PHASE_CHECKING = 1;
+  UPDATE_PHASE_AVAILABLE = 2;
+  UPDATE_PHASE_STAGING = 3;
+  UPDATE_PHASE_STAGED = 4;
+  UPDATE_PHASE_DRAINING = 5;
+  UPDATE_PHASE_APPLYING = 6;
+  UPDATE_PHASE_ROLLED_BACK = 7;
+  UPDATE_PHASE_FAILED = 8;
+}
+
+enum UpdateApplyTarget {
+  UPDATE_APPLY_TARGET_DESKTOP_ONLY = 0;
+  UPDATE_APPLY_TARGET_DAEMON = 1;
+}
+
+enum UpdateDrainMode {
+  UPDATE_DRAIN_MODE_WAIT_ACTIVE_TURNS = 0;
+  UPDATE_DRAIN_MODE_HIBERNATE_NOW = 1;
+}
+
+enum UpdateChannel {
+  UPDATE_CHANNEL_STABLE = 0;
+  UPDATE_CHANNEL_BETA = 1;
+}
+
+message UpdatePolicy {
+  bool auto_check = 1;
+  bool auto_stage = 2;
+  optional UpdateChannel channel = 3;
+  uint32 drain_grace_secs = 4;
+  optional string manifest_url = 5;
+}
+
+message UpdateCandidate {
+  string version = 1;
+  string source_sha = 2;
+  uint32 min_schema_version = 3;
+  string target = 4;
+  string sha256 = 5;
+  uint64 size_bytes = 6;
+  string changelog = 7;
+  string url = 8;
+}
+
+message UpdateProgress {
+  uint64 downloaded_bytes = 1;
+  uint64 total_bytes = 2;
+}
+
+message GetUpdateStatusRequest {
+  Target target = 1;
+}
+
+message UpdateStatus {
+  string current_version = 1;
+  string current_source_sha = 2;
+  optional UpdatePhase phase = 3;
+  UpdatePolicy policy = 4;
+  UpdateCandidate available = 5;
+  UpdateCandidate staged = 6;
+  UpdateProgress progress = 7;
+  optional string last_error = 8;
+  google.protobuf.Timestamp last_checked_at = 9;
+  optional string active_update_id = 10;
+  optional UpdateApplyTarget pending_target = 11;
+}
+
+message CheckForUpdateRequest {
+  CommandMeta meta = 1;
+  optional string manifest_url = 2;
+}
+
+message StageUpdateRequest {
+  CommandMeta meta = 1;
+  string version = 2;
+}
+
+message ApplyUpdateRequest {
+  CommandMeta meta = 1;
+  string version = 2;
+  optional UpdateApplyTarget apply_target = 3;
+  optional UpdateDrainMode drain_mode = 4;
+  optional uint32 grace_secs = 5;
+}
+
+message CancelUpdateRequest {
+  CommandMeta meta = 1;
+  optional string version = 2;
+}
+
+message SetUpdatePolicyRequest {
+  CommandMeta meta = 1;
+  UpdatePolicy policy = 2;
+}
