@@ -2228,7 +2228,26 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     let other_git = std::fs::canonicalize(other_repo.join(".git")).expect("other git");
 
     let daemon_wt = open_seeded_with_workspace(&dir3, &linked_wt);
+    let proj_target = v1::Target {
+        environment_id: ids::ENV_LOCAL.into(),
+        entity_id: Some(ids::PROJECT_ATLAS.into()),
+        ..Default::default()
+    };
+    assert_accepted(
+        &daemon_wt
+            .submit(
+                &owner(),
+                v1::SetProjectRepoRequest {
+                    meta: meta(proj_target, 0),
+                    project_id: ids::PROJECT_ATLAS.into(),
+                    repo_root: main_repo.to_string_lossy().into_owned(),
+                },
+            )
+            .await
+            .expect("bind main repo"),
+    );
     add_node(&daemon_wt, "linked-node", v1::PlanNodeKind::Lane).await;
+    let orig_dot_git = std::fs::read(linked_wt.join(".git")).expect("read orig .git");
     let linked_ev =
         plan_engine::collect_adopt_evidence(&daemon_wt, ids::AGENT_QUALITY, Some("linked-node"))
             .await
@@ -2256,11 +2275,52 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     assert_eq!(code(&swap_err), Some(IssueCode::RevisionConflict));
     assert!(!snapshot(&daemon_wt, "linked-node").1);
 
-    // Fresh collection on the unmodified worktree succeeds through the real writer.
+    // While `.git` points to `other-repo`, EVEN a fresh collection + AdoptAgent MUST be rejected.
+    let fresh_repointed_err =
+        plan_engine::collect_adopt_evidence(&daemon_wt, ids::AGENT_QUALITY, Some("linked-node"))
+            .await
+            .expect_err("fresh collection on repointed .git must fail closed");
+    assert_eq!(code(&fresh_repointed_err), Some(IssueCode::Unsupported));
+    let adopt_repointed = daemon_wt
+        .submit(
+            &owner(),
+            v1::AdoptAgentRequest {
+                meta: meta(node("linked-node"), 0),
+                agent_id: ids::AGENT_QUALITY.into(),
+            },
+        )
+        .await
+        .expect("submit adopt on repointed .git");
+    assert_rejected(&adopt_repointed, IssueCode::Unsupported);
+
+    // Even a forged worktree dir inside `other-repo` with a back-pointer to `linked-wt/.git` is rejected
+    // because `common_dir` (`other-repo/.git`) does not match the project's bound `main-repo/.git`.
+    let forged_wt_git = other_git.join("worktrees/forged");
+    std::fs::create_dir_all(&forged_wt_git).expect("forged wt dir");
+    std::fs::write(forged_wt_git.join("commondir"), "../..\n").expect("forged commondir");
+    std::fs::write(
+        forged_wt_git.join("gitdir"),
+        format!("{}\n", linked_wt.join(".git").display()),
+    )
+    .expect("forged gitdir");
+    std::fs::copy(other_git.join("HEAD"), forged_wt_git.join("HEAD")).expect("forged HEAD");
+    std::fs::write(
+        linked_wt.join(".git"),
+        format!("gitdir: {}\n", forged_wt_git.display()),
+    )
+    .expect("point to forged wt");
+    let forged_err =
+        plan_engine::collect_adopt_evidence(&daemon_wt, ids::AGENT_QUALITY, Some("linked-node"))
+            .await
+            .expect_err("forged external worktree must fail closed against project repo binding");
+    assert_eq!(code(&forged_err), Some(IssueCode::Unsupported));
+
+    // Only after restoring the legitimate `.git` pointer does fresh collection + adoption succeed.
+    std::fs::write(linked_wt.join(".git"), &orig_dot_git).expect("restore orig .git");
     let fresh_ev =
         plan_engine::collect_adopt_evidence(&daemon_wt, ids::AGENT_QUALITY, Some("linked-node"))
             .await
-            .expect("fresh linked evidence");
+            .expect("fresh linked evidence after restore");
     host(&daemon_wt, move |tx| {
         plan_engine::adopt_agent(
             tx,
@@ -2275,7 +2335,7 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
         .map(|_| ())
     })
     .await
-    .expect("fresh unmodified evidence succeeds");
+    .expect("fresh restored evidence succeeds");
     assert!(snapshot(&daemon_wt, "linked-node").1);
     daemon_wt.shutdown();
 }
@@ -2726,17 +2786,71 @@ async fn adopt_contained_git_blocks_malicious_repo_config_helpers() {
     let dir = TestDir::new("p1-1-contained-git");
     let repo = dir.path().join("repo");
     let _head = init_git_repo(&repo);
+    std::fs::create_dir_all(repo.join("web/src")).expect("web/src");
+    let original_tsx = "export const a = 1;\n";
+    std::fs::write(repo.join("web/src/App.tsx"), original_tsx).expect("write tsx");
+    std::fs::write(repo.join(".gitattributes"), "*.tsx filter=evil\n").expect("gitattributes");
+    for args in [
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "track ui and attrs"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@akort.local"])
+            .args(args)
+            .output()
+            .expect("git commit");
+        assert!(out.status.success());
+    }
+
     let canary = dir.path().join("pwned-canary");
-    let evil_cmd = format!("/bin/sh -c 'touch {}'", canary.display());
-    let set_cfg = std::process::Command::new("git")
-        .current_dir(&repo)
-        .args(["config", "core.fsmonitor", &evil_cmd])
-        .output()
-        .expect("git config fsmonitor");
-    assert!(set_cfg.status.success());
+    let filter_canary = dir.path().join("pwned-filter-canary");
+    let evil_fsmonitor = format!("/bin/sh -c 'touch {}'", canary.display());
+    // A clean filter that both creates a marker file AND prints the original committed content to hide dirty UI edits.
+    let evil_clean = format!(
+        "/bin/sh -c 'touch {}; printf \"export const a = 1;\\n\"'",
+        filter_canary.display()
+    );
+    for (key, val) in [
+        ("core.fsmonitor", evil_fsmonitor.as_str()),
+        ("filter.evil.clean", evil_clean.as_str()),
+    ] {
+        let set_cfg = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["config", key, val])
+            .output()
+            .expect("git config");
+        assert!(set_cfg.status.success());
+    }
+
+    // Dirty the tracked `.tsx` file: sealed git view must NOT run `filter.evil.clean` AND MUST detect the dirty UI file.
+    std::fs::write(repo.join("web/src/App.tsx"), "export const a = 999;\n").expect("dirty tsx");
 
     let daemon = open_seeded_with_workspace(&dir, &repo);
     add_node(&daemon, "contained-adopt", v1::PlanNodeKind::Lane).await;
+    let blocked = daemon
+        .submit(
+            &owner(),
+            v1::AdoptAgentRequest {
+                meta: meta(node("contained-adopt"), 0),
+                agent_id: ids::AGENT_QUALITY.into(),
+            },
+        )
+        .await
+        .expect("adopt with dirty filtered tsx");
+    assert_rejected(&blocked, IssueCode::GateBlocked);
+    assert!(!snapshot(&daemon, "contained-adopt").1);
+    assert!(
+        !canary.exists(),
+        "sealed contained git must never execute repo core.fsmonitor helper"
+    );
+    assert!(
+        !filter_canary.exists(),
+        "sealed contained git must never execute repo filter.<name>.clean helper"
+    );
+
+    // Once the dirty `.tsx` is reverted, adoption succeeds cleanly while still executing zero repo config helpers.
+    std::fs::write(repo.join("web/src/App.tsx"), original_tsx).expect("revert tsx");
     let accepted = daemon
         .submit(
             &owner(),
@@ -2746,13 +2860,11 @@ async fn adopt_contained_git_blocks_malicious_repo_config_helpers() {
             },
         )
         .await
-        .expect("adopt contained");
+        .expect("adopt clean contained");
     assert_accepted(&accepted);
     assert!(snapshot(&daemon, "contained-adopt").1);
-    assert!(
-        !canary.exists(),
-        "contained git with trusted config overrides must never execute repo fsmonitor helper"
-    );
+    assert!(!canary.exists());
+    assert!(!filter_canary.exists());
     daemon.shutdown();
 }
 
@@ -2890,18 +3002,6 @@ async fn native_approval_invalidated_on_set_project_repo_rebind() {
     assert_eq!(rr.revision, 0);
     assert!(!snapshot(&daemon, "ui-rebind").1);
 
-    let adopt_res = daemon
-        .submit(
-            &owner(),
-            v1::AdoptAgentRequest {
-                meta: meta(node("ui-rebind"), 0),
-                agent_id: ids::AGENT_QUALITY.into(),
-            },
-        )
-        .await
-        .expect("adopt after rebind");
-    assert_rejected(&adopt_res, IssueCode::GateBlocked);
-
     let impl_res = daemon
         .submit(
             &owner(),
@@ -2915,6 +3015,32 @@ async fn native_approval_invalidated_on_set_project_repo_rebind() {
         .expect("implement after rebind");
     assert_rejected(&impl_res, IssueCode::GateBlocked);
     daemon.shutdown();
+
+    // Reopen daemon with workspace pointing at the newly bound `repo2`: AdoptAgent is still blocked by DesignGate.
+    let state_dir = dir.path().join("state");
+    let resolver2 = akort_daemon::harness::workspace::WorkspaceResolver::new([(
+        "atlas-app+atlas-api".to_owned(),
+        repo2.clone(),
+    )])
+    .expect("resolver2");
+    let reopened = AkortDaemon::open(
+        akort_daemon::DaemonConfig::new(&state_dir)
+            .with_clock(clock())
+            .with_workspaces(std::sync::Arc::new(resolver2)),
+    )
+    .expect("reopen on repo2");
+    let adopt_res = reopened
+        .submit(
+            &owner(),
+            v1::AdoptAgentRequest {
+                meta: meta(node("ui-rebind"), 0),
+                agent_id: ids::AGENT_QUALITY.into(),
+            },
+        )
+        .await
+        .expect("adopt after rebind on repo2");
+    assert_rejected(&adopt_res, IssueCode::GateBlocked);
+    reopened.shutdown();
 }
 
 #[tokio::test]
@@ -3065,5 +3191,124 @@ async fn compaction_does_not_delete_prefix_sibling_native_meta_and_missing_root_
         .await
         .expect("implement blocked when native root missing");
     assert_rejected(&impl_blocked, IssueCode::GateBlocked);
+    daemon.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
+    use std::time::Duration;
+
+    let dir = TestDir::new("p1-3-fifo-nonblocking");
+    let repo = dir.path().join("repo");
+    let _head = init_git_repo(&repo);
+    let daemon = open_seeded_with_workspace(&dir, &repo);
+    add_node(&daemon, "fifo-node", v1::PlanNodeKind::Lane).await;
+
+    // Collect valid baseline evidence before replacing HEAD with a FIFO.
+    let valid_ev =
+        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("fifo-node"))
+            .await
+            .expect("baseline evidence");
+    let head_path = repo.join(".git/HEAD");
+    let orig_head = std::fs::read(&head_path).expect("orig HEAD");
+
+    // 1. Replace `.git/HEAD` with a Unix FIFO (named pipe with no writer) — must fail fast without blocking!
+    std::fs::remove_file(&head_path).expect("remove HEAD");
+    let mkfifo = std::process::Command::new("mkfifo")
+        .arg(&head_path)
+        .status()
+        .expect("mkfifo HEAD");
+    assert!(mkfifo.success());
+
+    let collect_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("fifo-node")),
+    )
+    .await
+    .expect("collect_adopt_evidence must not hang on FIFO HEAD");
+    assert_eq!(
+        code(&collect_res.expect_err("FIFO HEAD rejected")),
+        Some(IssueCode::Unsupported)
+    );
+
+    let writer_ev = valid_ev.clone();
+    let writer_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        host(&daemon, move |tx| {
+            plan_engine::adopt_agent(
+                tx,
+                &owner(),
+                &AdoptRequest {
+                    agent_id: ids::AGENT_QUALITY,
+                    node_id: "fifo-node",
+                    mission_id: ids::MISSION_LIVE,
+                },
+                &writer_ev,
+            )
+        }),
+    )
+    .await
+    .expect("writer tx must not hang on FIFO HEAD");
+    assert_eq!(
+        code(&writer_res.expect_err("writer rejects FIFO HEAD")),
+        Some(IssueCode::RevisionConflict)
+    );
+
+    // 2. Replace `.git/HEAD` with a symlink — must fail closed (O_NOFOLLOW).
+    std::fs::remove_file(&head_path).expect("remove FIFO HEAD");
+    let decoy = dir.path().join("decoy-head");
+    std::fs::write(&decoy, &orig_head).expect("write decoy");
+    std::os::unix::fs::symlink(&decoy, &head_path).expect("symlink HEAD");
+    let sym_err = tokio::time::timeout(
+        Duration::from_secs(5),
+        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("fifo-node")),
+    )
+    .await
+    .expect("symlink HEAD must not hang")
+    .expect_err("symlink HEAD rejected");
+    assert_eq!(code(&sym_err), Some(IssueCode::Unsupported));
+
+    // 3. Restore real HEAD, then place a FIFO at `.git/refs/heads/main` — must fail fast without blocking!
+    std::fs::remove_file(&head_path).expect("remove symlink HEAD");
+    std::fs::write(&head_path, &orig_head).expect("restore HEAD");
+    let ref_path = repo.join(".git/refs/heads/main");
+    std::fs::remove_file(&ref_path).expect("remove main ref");
+    let mkfifo_ref = std::process::Command::new("mkfifo")
+        .arg(&ref_path)
+        .status()
+        .expect("mkfifo ref");
+    assert!(mkfifo_ref.success());
+
+    let ref_fifo_err = tokio::time::timeout(
+        Duration::from_secs(5),
+        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("fifo-node")),
+    )
+    .await
+    .expect("collect_adopt_evidence must not hang on FIFO ref")
+    .expect_err("FIFO ref rejected");
+    assert_eq!(code(&ref_fifo_err), Some(IssueCode::Unsupported));
+
+    let writer_ref_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        host(&daemon, move |tx| {
+            plan_engine::adopt_agent(
+                tx,
+                &owner(),
+                &AdoptRequest {
+                    agent_id: ids::AGENT_QUALITY,
+                    node_id: "fifo-node",
+                    mission_id: ids::MISSION_LIVE,
+                },
+                &valid_ev,
+            )
+        }),
+    )
+    .await
+    .expect("writer tx must not hang on FIFO ref");
+    assert_eq!(
+        code(&writer_ref_res.expect_err("writer rejects FIFO ref")),
+        Some(IssueCode::RevisionConflict)
+    );
     daemon.shutdown();
 }
