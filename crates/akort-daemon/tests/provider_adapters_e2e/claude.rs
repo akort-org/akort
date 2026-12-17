@@ -275,11 +275,11 @@ fn key() -> SessionKey {
     }
 }
 
-/// The per-turn usage `fake-claude.sh` reports, on the launch's `--model`.
+/// The per-turn usage `fake-claude.sh` reports; the fake omits `model`, so none is reported.
 fn fake_call(intent: &str) -> CallUsage {
     CallUsage {
         call_key: intent.into(),
-        model_key: "claude-haiku-5-5".into(),
+        model_key: "".into(),
         uncached_input_tokens: 100,
         cached_read_tokens: 30,
         cache_write_5m_tokens: 20,
@@ -422,6 +422,12 @@ impl Rig {
 
     async fn deliver(&self, launch: &SessionLaunch, request: &TurnRequest) -> TurnAccepted {
         self.claude.deliver_turn(launch, request).await.unwrap()
+    }
+
+    fn install_script(&self, script: &str) {
+        let binary = self.worktree.parent().unwrap().join("bin/claude");
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
 
@@ -704,7 +710,7 @@ async fn context_tokens_track_the_latest_main_loop_request_not_the_turn_aggregat
         usage.call,
         Some(CallUsage {
             call_key: "intent-m".into(),
-            model_key: "claude-haiku-5-5".into(),
+            model_key: "".into(),
             uncached_input_tokens: 91_000,
             cached_read_tokens: 115_000,
             cache_write_5m_tokens: 2_000,
@@ -1048,4 +1054,105 @@ async fn spawn_refuses_permanently_without_bridge_state_dir_or_binary() {
         ));
     }
     assert!(rig.launches().is_empty());
+}
+
+fn model_script(events: &[&str]) -> String {
+    let mut script = String::from(
+        "#!/bin/sh\nwhile IFS= read -r line; do\ncase \"$line\" in *'\"type\":\"user\"'*) ;; *) continue ;; esac\n",
+    );
+    for event in events {
+        script.push_str(&format!(
+            "printf '%s\\n' '{}'\n",
+            event.replace('\'', "'\\''")
+        ));
+    }
+    script.push_str("done\n");
+    script
+}
+
+async fn model_usage_after_turn(events: &[&str]) -> Vec<CallUsage> {
+    let rig = Rig::new().await;
+    rig.install_script(&model_script(events));
+    let launch = rig
+        .claude
+        .spawn(&key(), &rig.spec, &fresh_binding())
+        .await
+        .unwrap();
+    rig.deliver(&launch, &turn("intent-model", "turn-model", "hello"))
+        .await;
+    rig.recorder.settled("turn-model").await;
+    rig.claude.terminate(&launch).await.unwrap();
+    rig.recorder
+        .take()
+        .into_iter()
+        .filter_map(|seen| match seen {
+            Seen::Usage(id, sample) => {
+                assert_eq!(id, "turn-model");
+                sample.call
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+const MODEL_USAGE: &str = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":1200,"usage":{"input_tokens":100,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":7}}"#;
+
+#[tokio::test]
+async fn executed_model_is_the_provider_reported_init_model_not_the_requested_one() {
+    let calls = model_usage_after_turn(&[
+        r#"{"type":"system","subtype":"init","model":"claude-served"}"#,
+        MODEL_USAGE,
+    ])
+    .await;
+    let calls: Vec<_> = calls
+        .iter()
+        .map(|call| {
+            (
+                call.call_key.as_str(),
+                call.model_key.as_str(),
+                call.output_tokens,
+            )
+        })
+        .collect();
+    assert_eq!(calls, vec![("intent-model", "claude-served", 7)]);
+    assert_ne!(calls[0].1, "claude-haiku-5-5");
+}
+
+#[tokio::test]
+async fn omitted_model_is_reported_empty_never_the_requested_one() {
+    let calls = model_usage_after_turn(&[MODEL_USAGE]).await;
+    let calls: Vec<_> = calls
+        .iter()
+        .map(|call| (call.call_key.as_str(), call.model_key.as_str()))
+        .collect();
+    assert_eq!(calls, vec![("intent-model", "")]);
+    assert_ne!(calls[0].1, "claude-haiku-5-5");
+}
+
+#[tokio::test]
+async fn assistant_model_distinct_from_init_is_also_reported() {
+    let calls = model_usage_after_turn(&[
+        r#"{"type":"system","subtype":"init","model":"claude-served"}"#,
+        r#"{"type":"assistant","message":{"role":"assistant","model":"claude-substituted","content":[{"type":"text","text":"hi"}]}}"#,
+        MODEL_USAGE,
+    ])
+    .await;
+    let calls: Vec<_> = calls
+        .iter()
+        .map(|call| {
+            (
+                call.call_key.as_str(),
+                call.model_key.as_str(),
+                call.output_tokens,
+            )
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            ("intent-model#model-1", "claude-served", 0),
+            ("intent-model", "claude-substituted", 7),
+        ],
+        "both the init and assistant models reach settle, main token sample last"
+    );
 }

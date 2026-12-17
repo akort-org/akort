@@ -2068,7 +2068,10 @@ pub fn commit_update_activation(
     Ok(changed == 1)
 }
 
-/// The spawn a caller resolved server-side; an approval is consumable only for exactly this tuple.
+/// The revision of the built-in default policy; explicit rows start above it so they stale default approvals.
+pub const IMPLICIT_MODEL_POLICY_REVISION: i64 = 1;
+
+/// The spawn a caller resolved server-side; an approval is consumable only for exactly this tuple and requester.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedSpawn<'a> {
     pub role: &'a str,
@@ -2078,25 +2081,40 @@ pub struct ResolvedSpawn<'a> {
     pub account_id: &'a str,
     pub account_generation: i64,
     pub policy_revision: i64,
+    pub requester_mission_id: &'a str,
+    pub requester_agent_id: &'a str,
 }
 
-/// Moves an approval to `used` only when it binds exactly `spawn` and both epochs are still current.
+/// Moves a `once` approval to `used` only when it binds exactly `spawn`, the requester and both epochs are current.
 pub fn consume_model_approval(
     conn: &Connection,
     approval_id: &str,
     spawn: &ResolvedSpawn<'_>,
     now_ms: i64,
 ) -> Result<bool, DaemonError> {
+    if spawn.requester_mission_id.is_empty()
+        || spawn.requester_agent_id.is_empty()
+        || spawn.policy_revision < IMPLICIT_MODEL_POLICY_REVISION
+        || spawn.account_generation < 1
+    {
+        return Ok(false);
+    }
     let changed = conn.execute(
-        "UPDATE model_approval_bindings AS b SET state = 'used', used_at_ms = ?9
-         WHERE b.approval_id = ?1 AND b.state = 'approved'
+        "UPDATE model_approval_bindings AS b SET state = 'used', used_at_ms = ?11
+         WHERE b.approval_id = ?1 AND b.state = 'approved' AND b.scope = 'once'
+           AND b.requester_mission_id = ?9 AND b.requester_agent_id = ?10
+           AND b.requester_mission_id <> '' AND b.requester_agent_id <> ''
            AND b.role = ?2 AND b.route_spec = ?3 AND b.selected_model = ?4
            AND b.reasoning_effort = ?5 AND b.account_id = ?6
            AND b.account_generation = ?7 AND b.policy_revision = ?8
            AND ?7 = (SELECT a.generation FROM account_sources a
                      WHERE a.account_id = ?6 AND a.enabled = 1)
-           AND ?8 = (SELECT p.policy_revision FROM model_approval_policies p
-                     WHERE p.role = ?2 AND p.model = ?4)",
+           AND (
+             (?8 = ?12 AND NOT EXISTS (SELECT 1 FROM model_approval_policies p
+                                       WHERE p.role = ?2 AND p.model = ?4))
+             OR (?8 > ?12 AND ?8 = (SELECT p.policy_revision FROM model_approval_policies p
+                                    WHERE p.role = ?2 AND p.model = ?4))
+           )",
         params![
             approval_id,
             spawn.role,
@@ -2106,10 +2124,75 @@ pub fn consume_model_approval(
             spawn.account_id,
             spawn.account_generation,
             spawn.policy_revision,
+            spawn.requester_mission_id,
+            spawn.requester_agent_id,
             now_ms,
+            IMPLICIT_MODEL_POLICY_REVISION,
         ],
     )?;
     Ok(changed == 1)
+}
+
+/// Verifies an active model approval grant (`mission` or `role` scope) against the exact spawn and live epochs.
+pub fn verify_model_approval_grant(
+    conn: &Connection,
+    grant_id: &str,
+    scope: &str,
+    mission_id: Option<&str>,
+    spawn: &ResolvedSpawn<'_>,
+) -> Result<bool, DaemonError> {
+    if spawn.requester_mission_id.is_empty()
+        || spawn.requester_agent_id.is_empty()
+        || spawn.policy_revision < IMPLICIT_MODEL_POLICY_REVISION
+        || spawn.account_generation < 1
+    {
+        return Ok(false);
+    }
+    let matches_scope = match scope {
+        "mission" => mission_id == Some(spawn.requester_mission_id),
+        "role" => mission_id.is_none(),
+        _ => false,
+    };
+    if !matches_scope {
+        return Ok(false);
+    }
+    let matched = conn
+        .prepare_cached(
+            "SELECT EXISTS (
+               SELECT 1 FROM model_approval_grants AS g
+               WHERE g.grant_id = ?1 AND g.scope = ?2 AND g.revoked_at_ms IS NULL
+                 AND ((?2 = 'mission' AND g.mission_id = ?3)
+                      OR (?2 = 'role' AND g.mission_id IS NULL))
+                 AND g.role = ?4 AND g.route_spec = ?5 AND g.selected_model = ?6
+                 AND g.reasoning_effort = ?7 AND g.account_id = ?8
+                 AND g.account_generation = ?9 AND g.policy_revision = ?10
+                 AND ?9 = (SELECT a.generation FROM account_sources a
+                           WHERE a.account_id = ?8 AND a.enabled = 1)
+                 AND (
+                   (?10 = ?11 AND NOT EXISTS (SELECT 1 FROM model_approval_policies p
+                                              WHERE p.role = ?4 AND p.model = ?6))
+                   OR (?10 > ?11 AND ?10 = (SELECT p.policy_revision FROM model_approval_policies p
+                                            WHERE p.role = ?4 AND p.model = ?6))
+                 )
+             )",
+        )?
+        .query_row(
+            params![
+                grant_id,
+                scope,
+                mission_id,
+                spawn.role,
+                spawn.route_spec,
+                spawn.selected_model,
+                spawn.reasoning_effort,
+                spawn.account_id,
+                spawn.account_generation,
+                spawn.policy_revision,
+                IMPLICIT_MODEL_POLICY_REVISION,
+            ],
+            |row| row.get::<_, bool>(0),
+        )?;
+    Ok(matched)
 }
 
 /// SQL bounds `home_path` portably; absoluteness is platform-specific (drive letters, UNC), so it is checked here.
@@ -4325,13 +4408,17 @@ mod tests {
     }
 
     fn approved_binding(conn: &Connection, id: &str) {
+        approved_binding_at(conn, id, 2);
+    }
+
+    fn approved_binding_at(conn: &Connection, id: &str, policy_revision: i64) {
         conn.execute(
             "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
                reasoning_effort, account_id, account_generation, policy_revision, state,
-               requested_at_ms)
-             VALUES (?1, 'implementer', 'implementer/primary', 'm', 'high', 'acct', 1, 1,
-                     'pending', 1)",
-            params![id],
+               requested_at_ms, requester_mission_id, requester_agent_id)
+             VALUES (?1, 'implementer', 'implementer/primary', 'm', 'high', 'acct', 1, ?2,
+                     'pending', 1, 'mission-1', 'agent-1')",
+            params![id, policy_revision],
         )
         .expect("pending binding");
         conn.execute(
@@ -4349,21 +4436,31 @@ mod tests {
         reasoning_effort: "high",
         account_id: "acct",
         account_generation: 1,
-        policy_revision: 1,
+        policy_revision: 2,
+        requester_mission_id: "mission-1",
+        requester_agent_id: "agent-1",
     };
 
-    fn approval_fixture() -> Connection {
+    fn policy_less_fixture() -> Connection {
         let conn = wave4_db();
         conn.execute_batch(
             "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
                priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms)
              VALUES ('acct', 'claude', 'org-1', 'cliproxy', 0, 'cliproxy', 'https://proxy.test',
-                     'keychain:p', 1, 1);
-             INSERT INTO model_approval_policies (role, model, require_owner_approval,
-               min_remaining_quota_pct, policy_revision, updated_at_ms)
-             VALUES ('implementer', 'm', 1, 20, 1, 1);",
+                     'keychain:p', 1, 1);",
         )
-        .expect("account and policy");
+        .expect("account");
+        conn
+    }
+
+    fn approval_fixture() -> Connection {
+        let conn = policy_less_fixture();
+        conn.execute_batch(
+            "INSERT INTO model_approval_policies (role, model, require_owner_approval,
+               min_remaining_quota_pct, policy_revision, updated_at_ms)
+             VALUES ('implementer', 'm', 1, 20, 2, 1);",
+        )
+        .expect("policy");
         conn
     }
 
@@ -4374,6 +4471,137 @@ mod tests {
         assert!(consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("consume"));
         assert!(!consume_model_approval(&conn, "ap1", &SPAWN, 4).expect("replay"));
         assert!(!consume_model_approval(&conn, "ap-none", &SPAWN, 4).expect("unknown"));
+    }
+
+    #[test]
+    fn the_implicit_default_policy_is_consumable_at_revision_one() {
+        let conn = policy_less_fixture();
+        approved_binding_at(&conn, "ap1", 1);
+        let spawn = ResolvedSpawn {
+            policy_revision: 1,
+            ..SPAWN
+        };
+        assert!(consume_model_approval(&conn, "ap1", &spawn, 3).expect("default policy consumes"));
+        assert!(!consume_model_approval(&conn, "ap1", &spawn, 4).expect("replay"));
+    }
+
+    #[test]
+    fn an_explicit_policy_row_stales_a_revision_one_default_approval() {
+        let conn = policy_less_fixture();
+        approved_binding_at(&conn, "ap1", 1);
+        conn.execute_batch(
+            "INSERT INTO model_approval_policies (role, model, require_owner_approval,
+               min_remaining_quota_pct, policy_revision, updated_at_ms)
+             VALUES ('implementer', 'm', 1, 20, 2, 1);",
+        )
+        .expect("explicit policy");
+        let default = ResolvedSpawn {
+            policy_revision: 1,
+            ..SPAWN
+        };
+        assert!(
+            !consume_model_approval(&conn, "ap1", &default, 3).expect("staled by explicit row")
+        );
+        let explicit = ResolvedSpawn {
+            policy_revision: 2,
+            ..SPAWN
+        };
+        assert!(
+            !consume_model_approval(&conn, "ap1", &explicit, 3).expect("binding still holds rev 1")
+        );
+    }
+
+    #[test]
+    fn a_requester_mismatch_cannot_consume_another_requesters_approval() {
+        let conn = approval_fixture();
+        approved_binding(&conn, "ap1");
+        for spawn in [
+            ResolvedSpawn {
+                requester_mission_id: "mission-2",
+                ..SPAWN
+            },
+            ResolvedSpawn {
+                requester_agent_id: "agent-2",
+                ..SPAWN
+            },
+        ] {
+            assert!(
+                !consume_model_approval(&conn, "ap1", &spawn, 3).expect("requester mismatch"),
+                "{spawn:?}"
+            );
+        }
+        assert!(consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("matching requester"));
+    }
+
+    #[test]
+    fn a_requesterless_legacy_binding_cannot_be_consumed() {
+        let conn = approval_fixture();
+        conn.execute_batch(
+            "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+               reasoning_effort, account_id, account_generation, policy_revision, state,
+               requested_at_ms)
+             VALUES ('legacy', 'implementer', 'implementer/primary', 'm', 'high', 'acct', 1, 2,
+                     'pending', 1);
+             UPDATE model_approval_bindings SET state = 'approved', decided_at_ms = 2,
+               decided_by = 'owner' WHERE approval_id = 'legacy';",
+        )
+        .expect("legacy approved binding");
+        assert!(!consume_model_approval(&conn, "legacy", &SPAWN, 3).expect("requester mismatch"));
+        let empty = ResolvedSpawn {
+            requester_mission_id: "",
+            requester_agent_id: "",
+            ..SPAWN
+        };
+        assert!(!consume_model_approval(&conn, "legacy", &empty, 3).expect("requester-less"));
+        let empty_agent = ResolvedSpawn {
+            requester_agent_id: "",
+            ..SPAWN
+        };
+        assert!(!consume_model_approval(&conn, "legacy", &empty_agent, 3).expect("empty agent"));
+    }
+
+    #[test]
+    fn a_grant_is_verified_only_for_its_scope_requester_and_live_epochs() {
+        let conn = approval_fixture();
+        conn.execute_batch(
+            "INSERT INTO model_approval_grants (grant_id, scope, mission_id, role, route_spec,
+               selected_model, reasoning_effort, account_id, account_generation, policy_revision,
+               granted_by, granted_at_ms)
+             VALUES ('g-mission', 'mission', 'mission-1', 'implementer', 'implementer/primary',
+                     'm', 'high', 'acct', 1, 2, 'owner', 1),
+                    ('g-role', 'role', NULL, 'implementer', 'implementer/primary',
+                     'm', 'high', 'acct', 1, 2, 'owner', 1);",
+        )
+        .expect("grants");
+        assert!(
+            verify_model_approval_grant(&conn, "g-mission", "mission", Some("mission-1"), &SPAWN)
+                .expect("mission grant")
+        );
+        assert!(
+            !verify_model_approval_grant(&conn, "g-mission", "mission", Some("mission-2"), &SPAWN)
+                .expect("other mission")
+        );
+        assert!(
+            !verify_model_approval_grant(&conn, "g-mission", "mission", None, &SPAWN)
+                .expect("scope mismatch")
+        );
+        assert!(
+            verify_model_approval_grant(&conn, "g-role", "role", None, &SPAWN).expect("role grant")
+        );
+        assert!(
+            !verify_model_approval_grant(&conn, "g-role", "role", Some("mission-1"), &SPAWN)
+                .expect("mission id on role grant is invalid")
+        );
+        conn.execute(
+            "UPDATE account_sources SET secret_ref = 'keychain:p2', generation = 2
+             WHERE account_id = 'acct'",
+            [],
+        )
+        .expect("bump generation");
+        assert!(
+            !verify_model_approval_grant(&conn, "g-role", "role", None, &SPAWN)
+                .expect("stale generation")
+        );
     }
 
     #[test]
@@ -4406,7 +4634,7 @@ mod tests {
                 ..SPAWN
             },
             ResolvedSpawn {
-                policy_revision: 2,
+                policy_revision: 3,
                 ..SPAWN
             },
         ];
@@ -4461,7 +4689,7 @@ mod tests {
             "a policy change without a revision bump is refused"
         );
         conn.execute(
-            "UPDATE model_approval_policies SET min_remaining_quota_pct = 5, policy_revision = 2",
+            "UPDATE model_approval_policies SET min_remaining_quota_pct = 5, policy_revision = 3",
             [],
         )
         .expect("bumped change");
@@ -4491,7 +4719,7 @@ mod tests {
             "an account cannot be deleted and recreated at generation 1"
         );
         conn.execute(
-            "UPDATE model_approval_policies SET require_owner_approval = 0, policy_revision = 2",
+            "UPDATE model_approval_policies SET require_owner_approval = 0, policy_revision = 3",
             [],
         )
         .expect("relax by bump");
@@ -4585,13 +4813,13 @@ mod tests {
                      'keychain:p', 1, 1);
              INSERT INTO model_approval_policies (role, model, require_owner_approval,
                min_remaining_quota_pct, policy_revision, updated_at_ms)
-             VALUES ('implementer', 'm', 1, 20, 1, 1);",
+             VALUES ('implementer', 'm', 1, 20, 2, 1);",
         )
         .expect("account and policy");
         approved_binding(&conn, "ap1");
         conn.execute_batch(
             "UPDATE account_sources SET secret_ref = 'keychain:p2', generation = 2;
-             UPDATE model_approval_policies SET min_remaining_quota_pct = 5, policy_revision = 2;",
+             UPDATE model_approval_policies SET min_remaining_quota_pct = 5, policy_revision = 3;",
         )
         .expect("bump both epochs");
         refused_with(
@@ -4615,7 +4843,7 @@ mod tests {
             &conn,
             "REPLACE INTO model_approval_policies (role, model, require_owner_approval,
                min_remaining_quota_pct, policy_revision, updated_at_ms)
-             VALUES ('implementer', 'm', 1, 20, 1, 1)",
+             VALUES ('implementer', 'm', 1, 20, 2, 1)",
             "model_approval_policies rows are never replaced",
         );
         assert!(!consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("stale"));
@@ -5223,7 +5451,15 @@ mod tests {
                      'pending', 1, 'm1', 'a1')",
             "model_approval_bindings rows are never replaced",
         );
-        approved_binding(&conn, "legacy");
+        conn.execute(
+            "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+               reasoning_effort, account_id, account_generation, policy_revision, state,
+               requested_at_ms)
+             VALUES ('legacy', 'implementer', 'implementer/primary', 'm', 'high', 'acct', 1, 1,
+                     'pending', 1)",
+            [],
+        )
+        .expect("legacy requester-less binding");
         let defaults: (String, String, String) = conn
             .query_row(
                 "SELECT requester_mission_id, requester_agent_id, scope FROM model_approval_bindings WHERE approval_id = 'legacy'",

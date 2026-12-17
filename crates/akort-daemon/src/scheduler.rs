@@ -15,11 +15,17 @@ use crate::clock::{digest_hex, from_ts, ts};
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::harness::ROLE_CONFIG_META_PREFIX;
 use crate::mcp::catalog::SLICE_CAP_MAX_FILES;
+use crate::mcp::tools::spawn::{
+    admit_route_ref, advertised_pools_for_spawn, governance_rejection, reject_reason_rejection,
+};
 use crate::mission::{
     bump, enum_field, expect_revision, mission_of_agent, pause_phase, refresh_mission, required,
     revision, set_agent_state, target,
 };
 use crate::plan_engine::review_gates;
+use crate::routing::governance::{
+    self, ApprovalRequester, ChainEntry, DispatchKind, GovernanceDecision, GovernanceInput,
+};
 use crate::staging::{STAGED_BATCH_KIND, read_sealed, target_key};
 use crate::state::{
     AccountMeta, AgentMeta, DaemonState, PendingRouteSwitch, ReviewBinding, account_health,
@@ -121,6 +127,22 @@ pub fn account_admits(state: &DaemonState, account_key: &str, now_ms: i64) -> bo
         .accounts
         .get(account_key)
         .is_none_or(|meta| aimd_admits(meta, now_ms))
+}
+
+/// An already-pinned account keeps dispatching unless inactive, unhealthy, or in retry backoff.
+pub fn account_dispatch_eligible(state: &DaemonState, account_key: &str, now_ms: i64) -> bool {
+    let Some(account) = state.get::<v1::Account>(account_key) else {
+        return false;
+    };
+    if account_status(account) != Some(Status::AccountStatusActive)
+        || !account_health_admits(account)
+    {
+        return false;
+    }
+    state.internal.accounts.get(account_key).is_none_or(|meta| {
+        meta.retry_after_until_ms
+            .is_none_or(|until| now_ms >= until)
+    })
 }
 
 fn used_fraction(state: &DaemonState, account_key: &str) -> f64 {
@@ -825,48 +847,15 @@ pub(crate) fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -
     }
     match apply_timing {
         RouteApplyTiming::NextTurn if mid_turn => {
-            let command_id = tx
-                .request_id
-                .map(str::to_owned)
-                .or_else(|| request.meta.as_ref().map(|m| m.client_request_id.clone()))
-                .unwrap_or_default();
-            let target_bytes = request
-                .meta
-                .as_ref()
-                .and_then(|m| m.target.as_ref())
-                .map(Message::encode_to_vec)
-                .unwrap_or_default();
-            let actor = tx.actor.to_owned();
-            let device_id = (!tx.device.is_empty())
-                .then(|| tx.device.to_owned())
-                .or_else(|| request.meta.as_ref().map(|m| m.device_id.clone()))
-                .unwrap_or_default();
-            let replaced = tx
-                .internal()
-                .agents
-                .entry(request.agent_id.clone())
-                .or_default()
-                .pending_route
-                .replace(PendingRouteSwitch {
-                    route_bytes: target_route.encode_to_vec(),
-                    account_key: request.target_account_key.clone(),
-                    context_policy: context_policy as i32,
-                    requested_generation: cur_gen,
-                    command_id,
-                    actor,
-                    device_id,
-                    target_bytes,
-                });
-            if let Some(previous) = replaced {
-                settle_pending_route_rejected(
-                    tx,
-                    &request.agent_id,
-                    previous,
-                    IssueCode::RevisionConflict,
-                    cur_gen,
-                    existing_pin.as_ref().and_then(|pin| pin.r#ref.clone()),
-                )?;
-            }
+            let pending = set_route_pending(
+                tx,
+                request,
+                &target_route,
+                request.target_account_key.clone(),
+                context_policy,
+                cur_gen,
+            );
+            store_pending_route(tx, &request.agent_id, pending)?;
             Ok(Accepted::intent(
                 cur_gen,
                 existing_pin.and_then(|pin| pin.r#ref),
@@ -876,6 +865,60 @@ pub(crate) fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -
             Err(issue(IssueCode::OwnershipUncertain))
         }
         RouteApplyTiming::NextTurn | RouteApplyTiming::Immediate => {
+            let mission_id = mission_of_agent(tx.state(), &request.agent_id).unwrap_or_default();
+            let standard_primary = resolve_policy(
+                tx.state(),
+                &mission_id,
+                &agent.role_key,
+                &target_route.pool_key,
+            )
+            .and_then(|policy| policy.primary)
+            .map(|route| route.model_key);
+            match evaluate_dispatch_governance(
+                tx,
+                DispatchKind::SetAgentRoute,
+                &mission_id,
+                &request.agent_id,
+                &agent.role_key,
+                &target_route,
+                &account_key,
+                ChainEntry::Standard,
+                standard_primary.as_deref(),
+                false,
+            )? {
+                GovernanceDecision::Admit { .. } => {}
+                GovernanceDecision::Reject(reason) => {
+                    return Err(reject_reason_rejection(reason));
+                }
+                GovernanceDecision::NeedsOwnerApproval {
+                    approval_id, tuple, ..
+                } => {
+                    let pending = set_route_pending(
+                        tx,
+                        request,
+                        &target_route,
+                        Some(account_key.clone()),
+                        context_policy,
+                        cur_gen,
+                    );
+                    store_pending_route(tx, &request.agent_id, pending)?;
+                    emit_model_approval_request(
+                        tx,
+                        &request.agent_id,
+                        &mission_id,
+                        &agent.role_key,
+                        &approval_id,
+                        &tuple,
+                        standard_primary.as_deref().unwrap_or_default(),
+                    );
+                    set_agent_state(tx, &request.agent_id, AgentState::NeedsYou)?;
+                    refresh_mission(tx, &mission_id);
+                    return Ok(Accepted::intent(
+                        cur_gen,
+                        existing_pin.and_then(|pin| pin.r#ref),
+                    ));
+                }
+            }
             use crate::handoff::Source;
             let released = existing_pin
                 .is_none()
@@ -907,6 +950,648 @@ pub(crate) fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -
             Ok(Accepted::completed(next.generation, next.r#ref))
         }
     }
+}
+
+/// F554: a pending switch carrying the `SetAgentRoute` request's own receipt identity, settled when it resolves.
+fn set_route_pending(
+    tx: &Tx,
+    request: &v1::SetAgentRouteRequest,
+    target_route: &v1::RouteTarget,
+    account_key: Option<String>,
+    context_policy: ContextPolicy,
+    requested_generation: u64,
+) -> PendingRouteSwitch {
+    let meta = request.meta.as_ref();
+    PendingRouteSwitch {
+        route_bytes: target_route.encode_to_vec(),
+        account_key,
+        context_policy: context_policy as i32,
+        requested_generation,
+        command_id: tx
+            .request_id
+            .map(str::to_owned)
+            .or_else(|| meta.map(|m| m.client_request_id.clone()))
+            .unwrap_or_default(),
+        actor: tx.actor.to_owned(),
+        device_id: (!tx.device.is_empty())
+            .then(|| tx.device.to_owned())
+            .or_else(|| meta.map(|m| m.device_id.clone()))
+            .unwrap_or_default(),
+        target_bytes: meta
+            .and_then(|m| m.target.as_ref())
+            .map(Message::encode_to_vec)
+            .unwrap_or_default(),
+    }
+}
+
+/// A spawn or reviewer reuse parked on an owner card; it has no `SetAgentRoute` receipt to settle.
+fn parked_dispatch_pending(
+    target_route: &v1::RouteTarget,
+    account_key: &str,
+    requested_generation: u64,
+) -> PendingRouteSwitch {
+    PendingRouteSwitch {
+        route_bytes: target_route.encode_to_vec(),
+        account_key: Some(account_key.to_owned()),
+        context_policy: ContextPolicy::Keep as i32,
+        requested_generation,
+        command_id: String::new(),
+        actor: String::new(),
+        device_id: String::new(),
+        target_bytes: Vec::new(),
+    }
+}
+
+/// `OwnerRequest.route_ref` kind binding a model-approval card to the parked switch it was raised for (id = `command_id`).
+const PARKED_SWITCH_REF_KIND: &str = "parked_switch";
+
+/// Unbinds every model card of `agent_id` from the parked switch, except `keep`; unbound cards address the Owner.
+fn unbind_parked_switch_cards(tx: &mut Tx, agent_id: &str, keep: Option<&str>) {
+    let bound: Vec<v1::OwnerRequest> = tx
+        .rows::<v1::OwnerRequest>()
+        .values()
+        .filter(|request| {
+            request.source_id == agent_id
+                && request
+                    .route_ref
+                    .as_ref()
+                    .is_some_and(|r| r.kind == PARKED_SWITCH_REF_KIND)
+                && keep.is_none_or(|keep| ref_id(&request.r#ref) != keep)
+        })
+        .cloned()
+        .collect();
+    for mut request in bound {
+        request.route_ref = Some(tx.make_ref("environments", tx.env, 1));
+        bump(&mut request.r#ref);
+        tx.put(request);
+    }
+}
+
+/// The model card the agent's parked switch was raised for, with its recorded decision (`None` while still open).
+fn ledger_decision_for_card(sql: &rusqlite::Connection, approval_id: &str) -> Option<bool> {
+    use rusqlite::OptionalExtension as _;
+    let state: String = sql
+        .prepare_cached(
+            "SELECT state FROM model_approval_bindings
+             WHERE approval_id = ?1
+               AND requester_mission_id <> ''
+               AND requester_agent_id <> ''",
+        )
+        .ok()?
+        .query_row(rusqlite::params![approval_id], |row| row.get(0))
+        .optional()
+        .ok()??;
+    match state.as_str() {
+        "approved" => Some(true),
+        "denied" => Some(false),
+        _ => None,
+    }
+}
+
+fn parked_switch_card(tx: &Tx, agent_id: &str) -> Option<(String, Option<bool>)> {
+    let command_id = &tx
+        .internal_ref()
+        .agents
+        .get(agent_id)?
+        .pending_route
+        .as_ref()?
+        .command_id;
+    tx.rows::<v1::OwnerRequest>().values().find_map(|request| {
+        let bound = request.source_id == agent_id
+            && matches!(
+                request.body,
+                Some(v1::owner_request::Body::ModelApproval(_))
+            )
+            && request
+                .route_ref
+                .as_ref()
+                .is_some_and(|r| r.kind == PARKED_SWITCH_REF_KIND && r.id == *command_id);
+        bound.then(|| {
+            let card_id = ref_id(&request.r#ref);
+            // F572: verify the bound card's decision in the SQLite approval ledger, never trusting generic AnswerRequest alone.
+            let decision = request
+                .resolution
+                .as_ref()
+                .and_then(|_| ledger_decision_for_card(tx.sql, &card_id));
+            (card_id, decision)
+        })
+    })
+}
+
+fn store_pending_route(
+    tx: &mut Tx,
+    agent_id: &str,
+    pending: PendingRouteSwitch,
+) -> Result<(), crate::error::Rejection> {
+    unbind_parked_switch_cards(tx, agent_id, None);
+    let replaced = tx
+        .internal()
+        .agents
+        .entry(agent_id.to_owned())
+        .or_default()
+        .pending_route
+        .replace(pending);
+    if let Some(previous) = replaced {
+        let generation = tx.get::<v1::Pin>(agent_id).map_or(0, |pin| pin.generation);
+        let winner = tx
+            .get::<v1::Pin>(agent_id)
+            .and_then(|pin| pin.r#ref.clone());
+        settle_pending_route_rejected(
+            tx,
+            agent_id,
+            previous,
+            IssueCode::RevisionConflict,
+            generation,
+            winner,
+        )?;
+    }
+    Ok(())
+}
+
+/// Enqueues one Send for the agent's parked queue item(s) and clears them; `false` when nothing was parked.
+fn flush_parked_task(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
+    let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
+        return Ok(false);
+    };
+    let mut items: Vec<v1::QueueItem> = tx
+        .rows::<v1::QueueItem>()
+        .values()
+        .filter(|item| item.thread_id == agent.thread_id && item.claim_id.is_none() && !item.held)
+        .cloned()
+        .collect();
+    if items.is_empty() {
+        return Ok(false);
+    }
+    items.sort_by(|a, b| a.order_key.cmp(&b.order_key));
+    let mut texts = Vec::new();
+    let mut ids = Vec::new();
+    for item in &items {
+        if let Some(message) = item.message_ref.as_ref() {
+            let text = if message.kind == STAGED_BATCH_KIND {
+                tx.sql
+                    .query_row(
+                        "SELECT body FROM staged_batches WHERE batch_id = ?1",
+                        params![message.id],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .map(|body| String::from_utf8_lossy(&body).into_owned())
+                    .unwrap_or_else(|| item.text_preview.clone())
+            } else {
+                item.text_preview.clone()
+            };
+            if !text.is_empty() {
+                texts.push(text);
+            }
+        }
+        ids.push(ref_id(&item.r#ref));
+    }
+    if texts.is_empty() {
+        return Ok(false);
+    }
+    let payload_text = texts.join("\n\n");
+    let (turn_id, turn_generation) = tx.internal_ref().agents.get(agent_id).map_or_else(
+        || (format!("turn-{agent_id}-1"), 1),
+        |meta| {
+            let generation = meta.turn_generation + 1;
+            (format!("turn-{agent_id}-{generation}"), generation)
+        },
+    );
+    let command_id = tx.next_id("send");
+    let actor = tx.actor.to_owned();
+    let device_id = if tx.device.is_empty() {
+        String::new()
+    } else {
+        tx.device.to_owned()
+    };
+    let payload = crate::mission::AgentOutboxPayload::Send {
+        agent_id: agent_id.to_owned(),
+        thread_id: agent.thread_id.clone(),
+        turn_id,
+        turn_generation,
+        payload_text,
+        command_id: command_id.clone(),
+        actor: actor.clone(),
+        device_id: device_id.clone(),
+        target_bytes: Vec::new(),
+        result_ref_bytes: Vec::new(),
+        revision: turn_generation,
+    };
+    let bytes = serde_json::to_vec(&payload).map_err(|_| issue(IssueCode::Unsupported))?;
+    let bytes = crate::mission::with_envelope(
+        &bytes,
+        "origin",
+        &crate::harness::session_store::turn_fence(tx, agent_id),
+    )?;
+    tx.enqueue(
+        crate::mission::send_intent_key(agent_id, &actor, &device_id, &command_id),
+        crate::mission::OUTBOX_KIND_SEND,
+        ("agents", agent_id),
+        bytes,
+    );
+    for id in ids {
+        tx.remove::<v1::QueueItem>(&id);
+    }
+    Ok(true)
+}
+
+fn deny_fallback_state(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
+    let has_pin = tx.get::<v1::Pin>(agent_id).is_some();
+    if has_pin {
+        let settled = tx
+            .internal_ref()
+            .agents
+            .get(agent_id)
+            .is_none_or(|meta| meta.turn_settled);
+        let state = if settled {
+            AgentState::Waiting
+        } else {
+            AgentState::Running
+        };
+        set_agent_state(tx, agent_id, state)?;
+    } else {
+        set_agent_state(tx, agent_id, AgentState::Queued)?;
+    }
+    Ok(())
+}
+
+fn resume_approved_pin(
+    tx: &mut Tx,
+    agent_id: &str,
+    pending: &PendingRouteSwitch,
+    agent: &v1::Agent,
+) -> Result<(), crate::error::Rejection> {
+    let target_route = v1::RouteTarget::decode(pending.route_bytes.as_slice())
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let existing_pin = tx.get::<v1::Pin>(agent_id).cloned();
+    let account_key = match pending.account_key.clone().filter(|key| !key.is_empty()) {
+        Some(key) => key,
+        None => resolve_route_account(tx, agent_id, &target_route, None)?,
+    };
+    let was_settled = turn_settled(tx, agent_id);
+    let next = match existing_pin {
+        None => install_pin(
+            tx,
+            agent_id,
+            target_route,
+            &account_key,
+            RouteEventKind::Pinned,
+            None,
+            "launch_approved",
+        )?,
+        Some(pin) if crate::handoff::keeps_pin(&pin, &target_route, &account_key) => pin,
+        Some(pin) => {
+            let context_policy =
+                ContextPolicy::try_from(pending.context_policy).unwrap_or(ContextPolicy::Keep);
+            let exec_env = if agent.execution_environment_id.is_empty() {
+                tx.env.to_owned()
+            } else {
+                agent.execution_environment_id.clone()
+            };
+            let mode = validate_route(&target_route, &exec_env)?;
+            crate::handoff::gate(
+                tx,
+                agent_id,
+                Some(crate::handoff::Source::Installed(&pin)),
+                &target_route,
+                &account_key,
+                context_policy,
+                false,
+            )?;
+            apply_manual_route_switch(
+                tx,
+                agent_id,
+                target_route,
+                &account_key,
+                context_policy,
+                mode,
+                Some(&pin),
+                "manual_switch_approved",
+            )?
+        }
+    };
+    settle_pending_route_completed(tx, agent_id, pending.clone(), &next)?;
+    resume_parked_turn(tx, agent_id, was_settled)
+}
+
+fn turn_settled(tx: &Tx, agent_id: &str) -> bool {
+    tx.internal_ref()
+        .agents
+        .get(agent_id)
+        .is_none_or(|meta| meta.turn_settled)
+}
+
+/// F553: `Running` only while a turn is actually in flight or enqueued; otherwise the agent idles in `Waiting`.
+fn resume_parked_turn(
+    tx: &mut Tx,
+    agent_id: &str,
+    was_settled: bool,
+) -> Result<(), crate::error::Rejection> {
+    let flushed = flush_parked_task(tx, agent_id)?;
+    let started = flushed || !was_settled || crate::handoff::restart_open(tx, agent_id)?;
+    let state = if started {
+        AgentState::Running
+    } else {
+        AgentState::Waiting
+    };
+    set_agent_state(tx, agent_id, state)?;
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.turn_settled = !started;
+    }
+    tx.wake_outbox();
+    Ok(())
+}
+
+fn resume_denied_primary(
+    tx: &mut Tx,
+    agent_id: &str,
+    pending: &PendingRouteSwitch,
+    agent: &v1::Agent,
+    mission_id: &str,
+) -> Result<(), crate::error::Rejection> {
+    let primary = resolve_policy(tx.state(), mission_id, &agent.role_key, "")
+        .and_then(|policy| policy.primary)
+        .or_else(|| policy_primary(tx.state(), agent_id));
+    let Some(primary_route) = primary else {
+        return deny_fallback_state(tx, agent_id);
+    };
+    let author = reviewer_author(tx.state(), agent_id);
+    if cross_family_ok(tx.state(), author.as_deref(), &primary_route).is_err() {
+        return deny_fallback_state(tx, agent_id);
+    }
+    let Some(account_key) = ranked_accounts(tx.state(), &primary_route.pool_key, now_ms(tx))
+        .into_iter()
+        .find(|key| {
+            tx.get::<v1::Account>(key)
+                .is_some_and(|account| account.harness_key == primary_route.harness_key)
+        })
+    else {
+        return deny_fallback_state(tx, agent_id);
+    };
+    let standard_primary = primary_route.model_key.clone();
+    let was_settled = turn_settled(tx, agent_id);
+    match evaluate_dispatch_governance(
+        tx,
+        DispatchKind::FreshLaunch,
+        mission_id,
+        agent_id,
+        &agent.role_key,
+        &primary_route,
+        &account_key,
+        ChainEntry::Standard,
+        Some(&standard_primary),
+        false,
+    )? {
+        GovernanceDecision::Admit { .. } => {}
+        GovernanceDecision::Reject(_) | GovernanceDecision::NeedsOwnerApproval { .. } => {
+            return deny_fallback_state(tx, agent_id);
+        }
+    }
+    let existing_pin = tx.get::<v1::Pin>(agent_id).cloned();
+    match existing_pin {
+        None => {
+            install_pin(
+                tx,
+                agent_id,
+                primary_route,
+                &account_key,
+                RouteEventKind::Pinned,
+                None,
+                "denial_fallback_primary",
+            )?;
+        }
+        Some(pin) if crate::handoff::keeps_pin(&pin, &primary_route, &account_key) => {}
+        Some(pin) => {
+            let context_policy =
+                ContextPolicy::try_from(pending.context_policy).unwrap_or(ContextPolicy::Keep);
+            let exec_env = if agent.execution_environment_id.is_empty() {
+                tx.env.to_owned()
+            } else {
+                agent.execution_environment_id.clone()
+            };
+            let mode = validate_route(&primary_route, &exec_env)?;
+            crate::handoff::gate(
+                tx,
+                agent_id,
+                Some(crate::handoff::Source::Installed(&pin)),
+                &primary_route,
+                &account_key,
+                context_policy,
+                false,
+            )?;
+            apply_manual_route_switch(
+                tx,
+                agent_id,
+                primary_route,
+                &account_key,
+                context_policy,
+                mode,
+                Some(&pin),
+                "denial_fallback_primary",
+            )?;
+        }
+    }
+    resume_parked_turn(tx, agent_id, was_settled)
+}
+
+/// Resumes a model-approval parked operation once the owner card `approval_id` closed the agent's last blocker.
+pub(crate) fn resume_after_model_approval(
+    tx: &mut Tx,
+    agent_id: &str,
+    approval_id: &str,
+) -> Result<(), crate::error::Rejection> {
+    let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
+        return Ok(());
+    };
+    let stopped = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .is_some_and(|meta| meta.explicit_stop)
+        || matches!(
+            agent_state(&agent),
+            Some(AgentState::Stopped | AgentState::Done | AgentState::Failed)
+        );
+    if stopped {
+        // F552: a decision never reopens a stopped spawn; it only retires the parked route.
+        unbind_parked_switch_cards(tx, agent_id, None);
+        let pending = tx
+            .internal()
+            .agents
+            .get_mut(agent_id)
+            .and_then(|meta| meta.pending_route.take());
+        if let Some(pending) = pending {
+            reject_parked_route(tx, agent_id, pending)?;
+        }
+        if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
+            refresh_mission(tx, &mission_id);
+        }
+        return Ok(());
+    }
+    // F571: the last blocker to close may be a superseded card; the parked switch follows its own card's decision.
+    let parked = match parked_switch_card(tx, agent_id) {
+        Some((_, None)) => return Ok(()),
+        Some((card_id, Some(decided))) => {
+            let current = parked_route_for_approval(tx, agent_id, &card_id, decided).is_some();
+            unbind_parked_switch_cards(tx, agent_id, None);
+            tx.internal()
+                .agents
+                .get_mut(agent_id)
+                .and_then(|meta| meta.pending_route.take())
+                .map(|pending| (pending, decided, current))
+        }
+        None => None,
+    };
+    if let Some((pending, approved, current)) = parked {
+        let mission_id = mission_of_agent(tx.state(), agent_id).unwrap_or_default();
+        let current_pin = tx.get::<v1::Pin>(agent_id).cloned();
+        let cur_gen = current_pin.as_ref().map_or(0, |pin| pin.generation);
+        let stale =
+            !current || (!pending.command_id.is_empty() && cur_gen != pending.requested_generation);
+        let result = if stale && !pending.command_id.is_empty() {
+            // F562/F571: the pin or the carded endpoint moved while the switch waited on the owner; it never lands.
+            settle_pending_route_blocked(
+                tx,
+                agent_id,
+                pending,
+                IssueCode::RevisionConflict,
+                cur_gen,
+                current_pin.and_then(|pin| pin.r#ref),
+                None,
+            )
+            .and_then(|()| {
+                if tx.get::<v1::Pin>(agent_id).is_some() {
+                    let was_settled = turn_settled(tx, agent_id);
+                    resume_parked_turn(tx, agent_id, was_settled)
+                } else {
+                    deny_fallback_state(tx, agent_id)
+                }
+            })
+        } else if approved && !stale {
+            resume_approved_pin(tx, agent_id, &pending, &agent)
+        } else if !pending.command_id.is_empty() {
+            reject_parked_route(tx, agent_id, pending).and_then(|()| {
+                if tx.get::<v1::Pin>(agent_id).is_some() {
+                    let was_settled = turn_settled(tx, agent_id);
+                    resume_parked_turn(tx, agent_id, was_settled)
+                } else {
+                    deny_fallback_state(tx, agent_id)
+                }
+            })
+        } else {
+            resume_denied_primary(tx, agent_id, &pending, &agent, &mission_id)
+        };
+        if !mission_id.is_empty() {
+            refresh_mission(tx, &mission_id);
+        }
+        return result;
+    }
+    let needs_you = tx.get::<v1::Agent>(agent_id).is_some_and(|agent| {
+        matches!(
+            agent_state(agent),
+            Some(AgentState::NeedsYou | AgentState::Waiting)
+        )
+    });
+    if needs_you {
+        set_agent_state(tx, agent_id, AgentState::Running)?;
+        crate::mission::waves::enqueue_system_wake(
+            tx,
+            agent_id,
+            &format!("model_approval:{approval_id}"),
+            format!("Your model approval request {approval_id} was decided."),
+            None,
+        )?;
+        tx.wake_outbox();
+        if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
+            refresh_mission(tx, &mission_id);
+        }
+    }
+    Ok(())
+}
+
+/// The agent's parked route when it is the one the owner card `approval_id` was raised for.
+fn parked_route_for_approval(
+    tx: &Tx,
+    agent_id: &str,
+    approval_id: &str,
+    approved: bool,
+) -> Option<PendingRouteSwitch> {
+    let request = tx.get::<v1::OwnerRequest>(approval_id)?;
+    if request.source_id != agent_id {
+        return None;
+    }
+    let Some(v1::owner_request::Body::ModelApproval(body)) = request.body.as_ref() else {
+        return None;
+    };
+    let binding = body.binding.as_ref()?;
+    let role_key = &tx.get::<v1::Agent>(agent_id)?.role_key;
+    if binding.role_key != *role_key {
+        return None;
+    }
+    let pending = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)?
+        .pending_route
+        .clone()?;
+    let route = v1::RouteTarget::decode(pending.route_bytes.as_slice()).ok()?;
+    let account = pending.account_key.as_deref()?;
+    // F566/F571: an approval binds live endpoint, account generation and policy revision; a denial retires even after they moved.
+    let (fingerprint, account_generation, policy_revision) = match approved {
+        true => (
+            dispatch_endpoint_fingerprint(tx.state(), &route, account),
+            governance::account_generation(tx.sql, account)
+                .ok()
+                .flatten()?,
+            governance::load_policy(tx.sql, role_key, &route.model_key)
+                .ok()?
+                .policy_revision,
+        ),
+        false => (
+            carded_endpoint_fingerprint(&binding.route_spec),
+            binding.account_generation,
+            binding.policy_revision,
+        ),
+    };
+    let parked = governance::ApprovalTuple::new(
+        &route,
+        &route.harness_key,
+        account,
+        fingerprint.as_deref(),
+        account_generation,
+        policy_revision,
+    )
+    .ok()?;
+    let carded = governance::ApprovalTuple::from_binding(binding).ok()?;
+    (parked == carded).then_some(pending)
+}
+
+/// The Local /v1 endpoint fingerprint an owner card's `route_spec` was raised for; `None` for any other adapter.
+fn carded_endpoint_fingerprint(route_spec: &str) -> Option<String> {
+    let [adapter, _, _, _, fingerprint] = serde_json::from_str::<[String; 5]>(route_spec).ok()?;
+    (adapter == governance::LOCAL_V1_ADAPTER).then_some(fingerprint)
+}
+
+/// Settles a parked `SetAgentRoute` receipt as `GateBlocked`; parked spawns carry no receipt.
+fn reject_parked_route(
+    tx: &mut Tx,
+    agent_id: &str,
+    pending: PendingRouteSwitch,
+) -> Result<(), crate::error::Rejection> {
+    let pin = tx.get::<v1::Pin>(agent_id);
+    let generation = pin.map_or(0, |pin| pin.generation);
+    let winner = pin.and_then(|pin| pin.r#ref.clone());
+    settle_pending_route_blocked(
+        tx,
+        agent_id,
+        pending,
+        IssueCode::GateBlocked,
+        generation,
+        winner,
+        None,
+    )
 }
 
 pub(crate) fn release_pin(
@@ -1107,29 +1792,137 @@ pub(crate) fn require_configured_custom_role(
         .ok_or_else(not_found)
 }
 
-/// Whether the owner must approve a route's model before an agent may launch on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ModelApproval {
-    Approved,
-    #[allow(dead_code, reason = "returned by the model-governance lane")]
-    AwaitOwner,
-}
-
-/// Extension point for the model-governance lane; every route is approved until that lane lands.
-pub(crate) fn model_approval(
-    _state: &DaemonState,
-    _role_key: &str,
-    _route: &v1::RouteTarget,
-) -> ModelApproval {
-    ModelApproval::Approved
-}
-
-/// A route awaiting the owner is refused until `WaitingOwnerApproval` exists, so no unapproved model runs.
-fn admit_route(approval: ModelApproval) -> Result<(), crate::error::Rejection> {
-    match approval {
-        ModelApproval::Approved => Ok(()),
-        ModelApproval::AwaitOwner => Err(issue(IssueCode::Unsupported)),
+/// Whether a spawn must pass the sibling `DesignGate`: implement always, fanout when UI-scoped or unlisted.
+pub(crate) fn spawn_triggers_design_gate(request: &v1::SpawnRequest) -> bool {
+    match request
+        .action
+        .and_then(|raw| v1::SpawnAction::try_from(raw).ok())
+    {
+        Some(v1::SpawnAction::Implement) => true,
+        Some(v1::SpawnAction::Fanout) => {
+            request.owned_files.is_empty()
+                || request
+                    .owned_files
+                    .iter()
+                    .any(|path| crate::design::gate::is_ui_scope(path))
+        }
+        _ => false,
     }
+}
+
+fn dispatch_endpoint_fingerprint(
+    state: &DaemonState,
+    route: &v1::RouteTarget,
+    account_key: &str,
+) -> Option<String> {
+    if route.harness_key != governance::LOCAL_V1_ADAPTER {
+        return None;
+    }
+    state
+        .internal
+        .accounts
+        .get(account_key)
+        .and_then(|meta| meta.endpoint.as_ref())
+        .or_else(|| state.internal.route_endpoints.get(account_key))
+        .map(governance::endpoint_fingerprint)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_dispatch_governance(
+    tx: &mut Tx,
+    kind: DispatchKind,
+    mission_id: &str,
+    requester_agent_id: &str,
+    role_key: &str,
+    route: &v1::RouteTarget,
+    account_key: &str,
+    chain_entry: ChainEntry,
+    standard_primary_model: Option<&str>,
+    existing_pin: bool,
+) -> Result<GovernanceDecision, crate::error::Rejection> {
+    let now = now_ms(tx);
+    governance::ensure_legacy_account_source(tx.sql, tx.state(), account_key, now)
+        .map_err(governance_rejection)?;
+    let fingerprint = dispatch_endpoint_fingerprint(tx.state(), route, account_key);
+    let input = GovernanceInput {
+        kind,
+        requester: ApprovalRequester {
+            mission_id,
+            agent_id: requester_agent_id,
+        },
+        role: role_key,
+        route,
+        adapter_key: &route.harness_key,
+        dispatch_account_key: account_key,
+        endpoint_fingerprint: fingerprint.as_deref(),
+        chain_entry,
+        standard_primary_model,
+    };
+    if existing_pin {
+        let live = governance::DispatchLiveState {
+            state: tx.state(),
+            now_ms: now,
+        };
+        governance::evaluate(tx.sql, &input, &live, now).map_err(governance_rejection)
+    } else {
+        let live = governance::DaemonLiveState {
+            state: tx.state(),
+            now_ms: now,
+        };
+        governance::evaluate(tx.sql, &input, &live, now).map_err(governance_rejection)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_model_approval_request(
+    tx: &mut Tx,
+    agent_id: &str,
+    mission_id: &str,
+    role_key: &str,
+    approval_id: &str,
+    tuple: &governance::ApprovalTuple,
+    primary_model: &str,
+) {
+    let binding = v1::ModelApprovalBinding {
+        route_spec: tuple.route_spec().to_owned(),
+        selected_model: tuple.selected_model().to_owned(),
+        reasoning_effort: tuple.reasoning_effort().to_owned(),
+        account_id: tuple.account_id().to_owned(),
+        account_generation: tuple.account_generation(),
+        policy_revision: tuple.policy_revision(),
+        role_key: role_key.to_owned(),
+    };
+    unbind_parked_switch_cards(tx, agent_id, Some(approval_id));
+    // F571: the card owns the switch parked with it, so only its own decision ever applies that switch.
+    let route_ref = match tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.pending_route.as_ref())
+    {
+        Some(pending) => tx.make_ref(PARKED_SWITCH_REF_KIND, &pending.command_id, 1),
+        None => tx.make_ref("environments", tx.env, 1),
+    };
+    tx.put(v1::OwnerRequest {
+        r#ref: Some(tx.make_ref("requests", approval_id, 1)),
+        source_id: agent_id.to_owned(),
+        origin: Some(v1::RequestOrigin::OwnerEscalation as i32),
+        route_ref: Some(route_ref),
+        blocking: true,
+        created_at: Some(ts(tx.now)),
+        body: Some(v1::owner_request::Body::ModelApproval(
+            v1::ModelApprovalBody {
+                role_key: role_key.to_owned(),
+                primary_model: primary_model.to_owned(),
+                binding: Some(binding),
+            },
+        )),
+        resolution: None,
+        source_mission_id: Some(mission_id.to_owned()),
+        source_mission_title: None,
+        source_agent_title: None,
+        source_agent_role: Some(role_key.to_owned()),
+    });
 }
 
 pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
@@ -1186,9 +1979,36 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         .or_else(|| parent.stage_ref.clone())
         .unwrap_or_else(|| tx.make_ref("stages", "guided", 1));
     crate::mission::waves::validate_placement(tx, request)?;
-    if request.action == Some(v1::SpawnAction::Implement as i32) {
+    if spawn_triggers_design_gate(request) {
         crate::design::gate::check_design_gate_for_implement(tx, &mission_id, request)?;
     }
+    let is_agent = tx.get::<v1::Agent>(tx.actor).is_some()
+        || tx.device == crate::authz::agent_device_id(tx.actor);
+    let pool_hint = if is_agent {
+        let advertised = advertised_pools_for_spawn(
+            tx.state(),
+            true,
+            &mission_id,
+            &request.role_key,
+            &request.parent_id,
+        );
+        admit_route_ref(request.route_ref.as_ref(), &advertised)?;
+        String::new()
+    } else {
+        if let Some(route_ref) = request.route_ref.as_ref()
+            && (!matches!(route_ref.kind.as_str(), "pool" | "pools")
+                || route_ref.id.is_empty()
+                || route_ref.id.trim() != route_ref.id)
+        {
+            return Err(invalid());
+        }
+        request
+            .route_ref
+            .as_ref()
+            .filter(|r| matches!(r.kind.as_str(), "pool" | "pools"))
+            .map(|r| r.id.clone())
+            .unwrap_or_default()
+    };
     let review = resolve_review(tx, request, &mission_id)?;
     let task = match &review {
         Some((binding, _)) => task.with_review_binding(binding)?,
@@ -1213,16 +2033,10 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
             .map_err(|rejection| family_blocked.get_or_insert(rejection).clone())
             .is_ok()
     };
-    let pool_hint = request
-        .route_ref
-        .as_ref()
-        .filter(|r| matches!(r.kind.as_str(), "pool" | "pools"))
-        .map(|r| r.id.clone())
-        .unwrap_or_default();
     let policy = resolve_policy(tx.state(), &mission_id, &request.role_key, &pool_hint);
     let now = now_ms(tx);
     let exec_env = tx.env.to_owned();
-    let mut chosen: Option<(u64, v1::RouteTarget, String)> = None;
+    let mut chosen: Option<(u64, bool, v1::RouteTarget, String)> = None;
     if let Some(policy) = &policy {
         let active = tx
             .internal_ref()
@@ -1230,21 +2044,33 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
             .get(&policy_id(policy))
             .copied()
             .unwrap_or(0);
+        let mut earlier_unavailable = false;
         for candidate in policy_routes(tx.state(), policy) {
             if candidate.ordinal < active || validate_route(&candidate.route, &exec_env).is_err() {
                 continue;
             }
-            let switch_allowed = candidate.ordinal == 0
-                || candidate.ordinal == active
-                || candidate.trigger.on_macro_quota
+            let triggered = candidate.trigger.on_macro_quota
                 || candidate.trigger.on_provider_outage_after_secs.is_some();
-            if !switch_allowed || !cross_family(tx.state(), &candidate.route) {
+            let switch_allowed = candidate.ordinal == 0 || candidate.ordinal == active || triggered;
+            // F533: a configured trigger alone is not a failover; an earlier entry must have had no account.
+            let failover_eligible = candidate.ordinal > 0
+                && (candidate.ordinal == active || (triggered && earlier_unavailable));
+            if !switch_allowed {
                 continue;
             }
-            if let Some(account) =
-                ranked_accounts(tx.state(), &candidate.route.pool_key, now).first()
-            {
-                chosen = Some((candidate.ordinal, candidate.route.clone(), account.clone()));
+            if !cross_family(tx.state(), &candidate.route) {
+                earlier_unavailable = true;
+                continue;
+            }
+            let ranked = ranked_accounts(tx.state(), &candidate.route.pool_key, now);
+            earlier_unavailable |= ranked.is_empty();
+            if let Some(account) = ranked.first() {
+                chosen = Some((
+                    candidate.ordinal,
+                    failover_eligible,
+                    candidate.route.clone(),
+                    account.clone(),
+                ));
                 break;
             }
         }
@@ -1270,7 +2096,7 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         if cross_family(tx.state(), &route)
             && let Some(account) = ranked_accounts(tx.state(), &pool_hint, now).first()
         {
-            chosen = Some((0, route, account.clone()));
+            chosen = Some((0, false, route, account.clone()));
         }
     } else if let Some(parent_route) = tx
         .get::<v1::Pin>(&request.parent_id)
@@ -1280,7 +2106,7 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         if cross_family(tx.state(), &parent_route)
             && let Some(account) = ranked_accounts(tx.state(), &parent_route.pool_key, now).first()
         {
-            chosen = Some((0, parent_route, account.clone()));
+            chosen = Some((0, false, parent_route, account.clone()));
         }
     } else {
         return Err(invalid());
@@ -1292,12 +2118,51 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         return Err(rejection);
     }
 
-    if let Some((_, route, _)) = &chosen {
-        admit_route(model_approval(tx.state(), &request.role_key, route))?;
-    }
-
     let agent_id = tx.next_id("agent");
-    let state = if chosen.is_some() {
+    let primary_model = policy
+        .as_ref()
+        .and_then(|policy| policy.primary.as_ref())
+        .map(|route| route.model_key.as_str());
+    let dispatch_kind = if policy.is_some() {
+        DispatchKind::FreshLaunch
+    } else if !pool_hint.is_empty() {
+        DispatchKind::CallerPool
+    } else {
+        DispatchKind::InheritedParent
+    };
+    let mut needs_owner: Option<(String, governance::ApprovalTuple)> = None;
+    if let Some((ordinal, failover_eligible, route, account)) = &chosen {
+        let chain_entry = if *ordinal == 0 {
+            ChainEntry::Standard
+        } else {
+            ChainEntry::FallbackOnly {
+                failover_eligible: *failover_eligible,
+            }
+        };
+        match evaluate_dispatch_governance(
+            tx,
+            dispatch_kind,
+            &mission_id,
+            &agent_id,
+            &request.role_key,
+            route,
+            account,
+            chain_entry,
+            primary_model,
+            false,
+        )? {
+            GovernanceDecision::Admit { .. } => {}
+            GovernanceDecision::Reject(reason) => return Err(reject_reason_rejection(reason)),
+            GovernanceDecision::NeedsOwnerApproval {
+                approval_id, tuple, ..
+            } => {
+                needs_owner = Some((approval_id, tuple));
+            }
+        }
+    }
+    let state = if needs_owner.is_some() {
+        AgentState::NeedsYou
+    } else if chosen.is_some() {
         AgentState::Running
     } else {
         AgentState::Queued
@@ -1328,7 +2193,7 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
             policy_id: policy.as_ref().map(policy_id),
             route_ordinal: chosen.as_ref().map(|c| c.0).unwrap_or_default(),
             ordinal,
-            turn_settled: chosen.is_none(),
+            turn_settled: chosen.is_none() || needs_owner.is_some(),
             owned_files: request.owned_files.clone(),
             ..Default::default()
         },
@@ -1344,18 +2209,34 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
     parent.child_count += 1;
     bump(&mut parent.r#ref);
     tx.put(parent);
-    if let Some((_, route, account)) = chosen {
-        install_pin(
+    if let Some((approval_id, tuple)) = needs_owner {
+        if let Some((_, _, route, account)) = &chosen {
+            store_pending_route(tx, &agent_id, parked_dispatch_pending(route, account, 0))?;
+        }
+        emit_model_approval_request(
             tx,
             &agent_id,
-            route,
-            &account,
-            RouteEventKind::Pinned,
-            None,
-            "launch",
-        )?;
+            &mission_id,
+            &request.role_key,
+            &approval_id,
+            &tuple,
+            primary_model.unwrap_or_default(),
+        );
+        deliver_task(tx, &agent_id, &child_target, round, task)?;
+    } else {
+        if let Some((_, _, route, account)) = chosen {
+            install_pin(
+                tx,
+                &agent_id,
+                route,
+                &account,
+                RouteEventKind::Pinned,
+                None,
+                "launch",
+            )?;
+        }
+        deliver_task(tx, &agent_id, &child_target, round, task)?;
     }
-    deliver_task(tx, &agent_id, &child_target, round, task)?;
     refresh_mission(tx, &mission_id);
     Ok(Accepted::intent(1, result))
 }
@@ -1605,6 +2486,62 @@ fn reuse_reviewer(
         .get::<v1::Agent>(reviewer_id)
         .cloned()
         .ok_or_else(not_found)?;
+    if let Some((route, account_key)) = tx.get::<v1::Pin>(reviewer_id).and_then(|pin| {
+        pin.route
+            .clone()
+            .map(|route| (route, pin.account_key.clone()))
+    }) {
+        let mission_id = mission_of_agent(tx.state(), reviewer_id).unwrap_or_default();
+        let standard_primary =
+            resolve_policy(tx.state(), &mission_id, &reviewer.role_key, &route.pool_key)
+                .and_then(|policy| policy.primary)
+                .map(|primary| primary.model_key);
+        match evaluate_dispatch_governance(
+            tx,
+            DispatchKind::WarmReviewer,
+            &mission_id,
+            reviewer_id,
+            &reviewer.role_key,
+            &route,
+            &account_key,
+            ChainEntry::Standard,
+            standard_primary.as_deref(),
+            true,
+        )? {
+            GovernanceDecision::Admit { .. } => {}
+            GovernanceDecision::Reject(reason) => {
+                return Err(reject_reason_rejection(reason));
+            }
+            GovernanceDecision::NeedsOwnerApproval {
+                approval_id, tuple, ..
+            } => {
+                let cur_gen = tx
+                    .get::<v1::Pin>(reviewer_id)
+                    .map_or(0, |pin| pin.generation);
+                store_pending_route(
+                    tx,
+                    reviewer_id,
+                    parked_dispatch_pending(&route, &account_key, cur_gen),
+                )?;
+                let round = binding.round;
+                bind_review_slot(tx, reviewer_id, binding)?;
+                let child = agent_target(tx.env, reviewer_id, &reviewer.thread_id);
+                deliver_task(tx, reviewer_id, &child, round, task)?;
+                emit_model_approval_request(
+                    tx,
+                    reviewer_id,
+                    &mission_id,
+                    &reviewer.role_key,
+                    &approval_id,
+                    &tuple,
+                    standard_primary.as_deref().unwrap_or_default(),
+                );
+                set_agent_state(tx, reviewer_id, AgentState::NeedsYou)?;
+                refresh_mission(tx, &mission_id);
+                return Ok(Accepted::intent(1, reviewer.r#ref));
+            }
+        }
+    }
     let round = binding.round;
     bind_review_slot(tx, reviewer_id, binding)?;
     let child = agent_target(tx.env, reviewer_id, &reviewer.thread_id);
@@ -2689,8 +3626,65 @@ fn settle_turn_boundary(
                     .as_ref()
                     .filter(|pin| crate::handoff::keeps_pin(pin, &target_route, &account_key))
                 {
-                    settle_pending_route_completed(tx, agent_id, pending, pin)?;
-                    return Ok(None);
+                    let mission_id = mission_of_agent(tx.state(), agent_id).unwrap_or_default();
+                    let role_key = tx
+                        .get::<v1::Agent>(agent_id)
+                        .map(|agent| agent.role_key.clone())
+                        .unwrap_or_default();
+                    let standard_primary =
+                        resolve_policy(tx.state(), &mission_id, &role_key, &target_route.pool_key)
+                            .and_then(|policy| policy.primary)
+                            .map(|route| route.model_key);
+                    match evaluate_dispatch_governance(
+                        tx,
+                        DispatchKind::SetAgentRoute,
+                        &mission_id,
+                        agent_id,
+                        &role_key,
+                        &target_route,
+                        &account_key,
+                        ChainEntry::Standard,
+                        standard_primary.as_deref(),
+                        true,
+                    )? {
+                        GovernanceDecision::Admit { .. } => {
+                            settle_pending_route_completed(tx, agent_id, pending, pin)?;
+                            return Ok(None);
+                        }
+                        GovernanceDecision::Reject(_) => {
+                            settle_pending_route_blocked(
+                                tx,
+                                agent_id,
+                                pending,
+                                IssueCode::GateBlocked,
+                                pin_generation,
+                                pin.r#ref.clone(),
+                                None,
+                            )?;
+                            return Ok(None);
+                        }
+                        GovernanceDecision::NeedsOwnerApproval {
+                            approval_id, tuple, ..
+                        } => {
+                            let mut parked = pending;
+                            parked.account_key = Some(account_key.clone());
+                            if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+                                meta.pending_route = Some(parked);
+                            }
+                            emit_model_approval_request(
+                                tx,
+                                agent_id,
+                                &mission_id,
+                                &role_key,
+                                &approval_id,
+                                &tuple,
+                                standard_primary.as_deref().unwrap_or_default(),
+                            );
+                            set_agent_state(tx, agent_id, AgentState::NeedsYou)?;
+                            refresh_mission(tx, &mission_id);
+                            return Ok(None);
+                        }
+                    }
                 }
                 let context_policy =
                     ContextPolicy::try_from(pending.context_policy).unwrap_or(ContextPolicy::Keep);
@@ -2710,6 +3704,62 @@ fn settle_turn_boundary(
                         meta.pending_route = Some(pending);
                     }
                     return Ok(None);
+                }
+                let mission_id = mission_of_agent(tx.state(), agent_id).unwrap_or_default();
+                let role_key = tx
+                    .get::<v1::Agent>(agent_id)
+                    .map(|agent| agent.role_key.clone())
+                    .unwrap_or_default();
+                let standard_primary =
+                    resolve_policy(tx.state(), &mission_id, &role_key, &target_route.pool_key)
+                        .and_then(|policy| policy.primary)
+                        .map(|route| route.model_key);
+                match evaluate_dispatch_governance(
+                    tx,
+                    DispatchKind::SetAgentRoute,
+                    &mission_id,
+                    agent_id,
+                    &role_key,
+                    &target_route,
+                    &account_key,
+                    ChainEntry::Standard,
+                    standard_primary.as_deref(),
+                    existing_pin.is_some(),
+                )? {
+                    GovernanceDecision::Admit { .. } => {}
+                    GovernanceDecision::Reject(_) => {
+                        settle_pending_route_blocked(
+                            tx,
+                            agent_id,
+                            pending,
+                            IssueCode::GateBlocked,
+                            pin_generation,
+                            existing_pin.as_ref().and_then(|pin| pin.r#ref.clone()),
+                            None,
+                        )?;
+                        return Ok(None);
+                    }
+                    GovernanceDecision::NeedsOwnerApproval {
+                        approval_id, tuple, ..
+                    } => {
+                        let mut parked = pending;
+                        parked.account_key = Some(account_key);
+                        if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+                            meta.pending_route = Some(parked);
+                        }
+                        emit_model_approval_request(
+                            tx,
+                            agent_id,
+                            &mission_id,
+                            &role_key,
+                            &approval_id,
+                            &tuple,
+                            standard_primary.as_deref().unwrap_or_default(),
+                        );
+                        set_agent_state(tx, agent_id, AgentState::NeedsYou)?;
+                        refresh_mission(tx, &mission_id);
+                        return Ok(None);
+                    }
                 }
                 let next = apply_manual_route_switch(
                     tx,
@@ -2889,6 +3939,79 @@ pub(crate) fn connect_account(tx: &mut Tx, request: &v1::ConnectAccountRequest) 
     let rev = bump(&mut account.r#ref);
     let result = account.r#ref.clone();
     tx.put(account);
+    let endpoint = tx
+        .internal_ref()
+        .accounts
+        .get(&entity)
+        .and_then(|meta| meta.endpoint.clone());
+    crate::routing::governance::ensure_legacy_account_source(
+        tx.sql,
+        tx.state(),
+        &entity,
+        now_ms(tx),
+    )
+    .map_err(crate::mcp::tools::spawn::governance_rejection)?;
+    if let Some(endpoint) = endpoint {
+        let new_secret = crate::routing::governance::endpoint_secret_ref(&endpoint.secret);
+        let old = tx
+            .sql
+            .prepare_cached(
+                "SELECT source_kind, base_url, secret_ref FROM account_sources WHERE account_id = ?1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row(params![entity], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .optional()
+            })
+            .map_err(|error| {
+                tracing::error!(%error, "connect_account account source read failed");
+                issue(IssueCode::Unsupported)
+            })?;
+        if let Some((old_kind, old_base_url, old_secret_ref)) = old
+            && (old_base_url.as_deref() != Some(endpoint.url.as_str())
+                || old_secret_ref != new_secret)
+        {
+            if old_kind == "local" {
+                tx.sql
+                    .prepare_cached(
+                        "UPDATE account_sources
+                         SET source_kind = 'custom', refresh_owner = 'none', home_path = NULL,
+                             home_dev = NULL, home_ino = NULL, home_chain_pins = NULL,
+                             base_url = ?2, secret_ref = ?3,
+                             generation = generation + 1, updated_at_ms = ?4
+                         WHERE account_id = ?1",
+                    )
+                    .and_then(|mut statement| {
+                        statement.execute(params![entity, endpoint.url, new_secret, now_ms(tx)])
+                    })
+                    .map_err(|error| {
+                        tracing::error!(%error, "connect_account account source update failed");
+                        issue(IssueCode::Unsupported)
+                    })?;
+            } else {
+                tx.sql
+                    .prepare_cached(
+                        "UPDATE account_sources
+                         SET base_url = ?2, secret_ref = ?3,
+                             generation = generation + 1, updated_at_ms = ?4
+                         WHERE account_id = ?1",
+                    )
+                    .and_then(|mut statement| {
+                        statement.execute(params![entity, endpoint.url, new_secret, now_ms(tx)])
+                    })
+                    .map_err(|error| {
+                        tracing::error!(%error, "connect_account account source update failed");
+                        issue(IssueCode::Unsupported)
+                    })?;
+            }
+        }
+    }
     Ok(Accepted::completed(rev, result))
 }
 
@@ -3529,15 +4652,149 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn model_approval_defaults_to_approved_and_a_held_route_fails_closed() {
-        let route = v1::RouteTarget::default();
+    fn spawn_triggers_design_gate_covers_implement_and_ui_scoped_fanout() {
+        let request = |action, owned: &[&str]| v1::SpawnRequest {
+            action: Some(action as i32),
+            owned_files: owned.iter().map(|p| (*p).to_owned()).collect(),
+            ..Default::default()
+        };
+        assert!(spawn_triggers_design_gate(&request(
+            v1::SpawnAction::Implement,
+            &["src/lib.rs"]
+        )));
+        for path in ["src/App.tsx", "src/components/Button.rs", "ui/App.rs"] {
+            assert!(
+                spawn_triggers_design_gate(&request(v1::SpawnAction::Fanout, &[path])),
+                "{path}"
+            );
+        }
+        assert!(spawn_triggers_design_gate(&request(
+            v1::SpawnAction::Fanout,
+            &[]
+        )));
+        assert!(!spawn_triggers_design_gate(&request(
+            v1::SpawnAction::Fanout,
+            &["src/lib.rs", "crates/daemon/src/main.rs"]
+        )));
+        for action in [v1::SpawnAction::Research, v1::SpawnAction::RequestReview] {
+            assert!(!spawn_triggers_design_gate(&request(
+                action,
+                &["src/App.tsx"]
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn scarce_model_spawn_parks_in_needs_you_with_model_approval_request() {
+        let (daemon, dir) = seeded_daemon("scarce-hold");
+        daemon
+            .host(|tx| {
+                tx.put(v1::FallbackPolicy {
+                    r#ref: Some(tx.make_ref("policies", "policy-implementer", 1)),
+                    scope: Some(v1::fallback_policy::Scope::RoleKey("implementer".into())),
+                    primary: Some(v1::RouteTarget {
+                        environment_id: ids::ENV_LOCAL.into(),
+                        harness_key: ids::HARNESS_CLAUDE.into(),
+                        model_key: "gpt-6.3-astra".into(),
+                        pool_key: ids::POOL_CLAUDE.into(),
+                        effort_key: None,
+                        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                    }),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("put scarce policy");
+        let mut request = fresh_spawn("implementer", 1, v1::SpawnAction::Implement);
+        request.task_text = Some("parked task".into());
+        let receipt = submit_spawn(&daemon, request).await;
         assert_eq!(
-            model_approval(&DaemonState::default(), "lead", &route),
-            ModelApproval::Approved
+            phase(&receipt),
+            Some(v1::ReceiptPhase::Accepted),
+            "{receipt:?}"
         );
-        assert!(admit_route(ModelApproval::Approved).is_ok());
-        let held = admit_route(ModelApproval::AwaitOwner).expect_err("held route is refused");
-        assert_eq!(held.issue().code, Some(IssueCode::Unsupported as i32));
+        let child = receipt.result.expect("child ref").id;
+        let (state, has_pin, queued, request) = daemon.read(|state| {
+            let agent = state.get::<v1::Agent>(&child).expect("agent");
+            let request = state
+                .tables
+                .requests
+                .values()
+                .find(|request| request.source_id == child)
+                .cloned();
+            (
+                agent.state,
+                state.get::<v1::Pin>(&child).is_some(),
+                state
+                    .tables
+                    .queue_items
+                    .values()
+                    .filter(|item| item.thread_id == agent.thread_id)
+                    .count(),
+                request,
+            )
+        });
+        assert_eq!(state, Some(v1::AgentState::NeedsYou as i32));
+        assert!(!has_pin, "unapproved route must not be pinned");
+        assert_eq!(
+            queued, 1,
+            "the task is parked, not dropped, before approval"
+        );
+        let pending_outbox: i64 = daemon
+            .query_ledger({
+                let child = child.clone();
+                move |conn| {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM outbox WHERE kind = 'send_agent' AND target_id = ?1",
+                        [child],
+                        |row| row.get(0),
+                    )
+                    .map_err(Into::into)
+                }
+            })
+            .await
+            .expect("pending outbox count");
+        assert_eq!(
+            pending_outbox, 0,
+            "parked task cannot dispatch before approval"
+        );
+        let request = request.expect("owner request");
+        assert!(request.blocking);
+        let Some(v1::owner_request::Body::ModelApproval(body)) = request.body else {
+            panic!("expected ModelApproval body");
+        };
+        assert_eq!(body.role_key, "implementer");
+        let binding = body.binding.expect("binding");
+        assert_eq!(binding.selected_model, "gpt-6.3-astra");
+        assert_eq!(binding.account_id, ids::ACCOUNT_CLAUDE_MAX);
+        let pending: i64 = daemon
+            .query_ledger(move |conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM model_approval_bindings
+                     WHERE state = 'pending' AND requester_agent_id = ?1",
+                    [child],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .expect("pending binding count");
+        assert_eq!(pending, 1);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_approvals_map_to_a_revision_conflict_in_scheduler_tests() {
+        assert_eq!(
+            crate::mcp::tools::spawn::governance_rejection(
+                crate::routing::governance::GovernanceError::Stale
+            )
+            .code(),
+            Some(IssueCode::RevisionConflict)
+        );
     }
 
     #[tokio::test]
@@ -3675,6 +4932,784 @@ pub(crate) mod tests {
             .then(|| receipt.issue.as_ref().and_then(|i| i.code))
             .flatten()
             .and_then(|raw| IssueCode::try_from(raw).ok())
+    }
+
+    const SCARCE_MODEL: &str = "gpt-6.3-astra";
+
+    fn claude_route(model: &str) -> v1::RouteTarget {
+        v1::RouteTarget {
+            environment_id: ids::ENV_LOCAL.into(),
+            harness_key: ids::HARNESS_CLAUDE.into(),
+            model_key: model.into(),
+            pool_key: ids::POOL_CLAUDE.into(),
+            effort_key: None,
+            execution_mode: Some(RouteExecutionMode::LocalExecution as i32),
+        }
+    }
+
+    async fn put_implementer_primary(daemon: &AkortDaemon, model: &'static str) {
+        daemon
+            .host(move |tx| {
+                tx.put(v1::FallbackPolicy {
+                    r#ref: Some(tx.make_ref("policies", "policy-implementer", 1)),
+                    scope: Some(v1::fallback_policy::Scope::RoleKey("implementer".into())),
+                    primary: Some(claude_route(model)),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("policy");
+    }
+
+    async fn spawn_implementer(daemon: &AkortDaemon, task: Option<&str>) -> String {
+        let mut request = fresh_spawn("implementer", 1, v1::SpawnAction::Implement);
+        request.task_text = task.map(str::to_owned);
+        let receipt = submit_spawn(daemon, request).await;
+        assert_ne!(phase(&receipt), Some(v1::ReceiptPhase::Rejected));
+        receipt.result.expect("child").id
+    }
+
+    async fn model_card(daemon: &AkortDaemon, agent: &str) -> (String, v1::ModelApprovalBinding) {
+        daemon.read(|state| {
+            state
+                .rows::<v1::OwnerRequest>()
+                .values()
+                .filter(|request| request.source_id == agent && request.resolution.is_none())
+                .find_map(|request| match request.body.as_ref() {
+                    Some(v1::owner_request::Body::ModelApproval(body)) => {
+                        Some((ref_id(&request.r#ref), body.binding.clone()?))
+                    }
+                    _ => None,
+                })
+                .expect("model approval card")
+        })
+    }
+
+    async fn decide(daemon: &AkortDaemon, agent: &str, approve: bool) -> v1::Receipt {
+        let (request_id, _) = model_card(daemon, agent).await;
+        decide_card(daemon, &request_id, approve).await
+    }
+
+    async fn decide_card(daemon: &AkortDaemon, request_id: &str, approve: bool) -> v1::Receipt {
+        let request_id = request_id.to_owned();
+        let binding = daemon.read(|state| {
+            match state
+                .get::<v1::OwnerRequest>(&request_id)
+                .and_then(|request| request.body.as_ref())
+            {
+                Some(v1::owner_request::Body::ModelApproval(body)) => body.binding.clone(),
+                _ => None,
+            }
+            .expect("model approval binding")
+        });
+        let meta = Some(v1::CommandMeta {
+            client_request_id: uuid::Uuid::now_v7().to_string(),
+            device_id: "desktop-local".into(),
+            target: Some(v1::Target {
+                environment_id: ids::ENV_LOCAL.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let owner = crate::daemon::Actor::owner();
+        if approve {
+            daemon
+                .submit(
+                    &owner,
+                    v1::ApproveModelRequest {
+                        meta,
+                        request_id,
+                        binding: Some(binding),
+                    },
+                )
+                .await
+        } else {
+            daemon
+                .submit(&owner, v1::DenyModelRequest { meta, request_id })
+                .await
+        }
+        .expect("decide model")
+    }
+
+    async fn stored_receipt(daemon: &AkortDaemon, command_id: &str) -> v1::Receipt {
+        let command_id = command_id.to_owned();
+        let bytes: Vec<u8> = daemon
+            .query_ledger(move |conn| {
+                conn.query_row(
+                    "SELECT receipt FROM receipts WHERE client_request_id = ?1",
+                    [command_id],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .expect("receipt row");
+        v1::Receipt::decode(bytes.as_slice()).expect("receipt")
+    }
+
+    async fn send_outbox_count(daemon: &AkortDaemon, agent: &str) -> i64 {
+        let agent = agent.to_owned();
+        daemon
+            .query_ledger(move |conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE kind = 'send_agent' AND state != 'done' AND target_id = ?1",
+                    [agent],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .expect("outbox count")
+    }
+
+    #[tokio::test]
+    async fn f552_a_model_decision_never_reopens_a_stopped_parked_spawn() {
+        for approve in [true, false] {
+            let (daemon, dir) = seeded_daemon("f552-stopped-parked");
+            put_implementer_primary(&daemon, SCARCE_MODEL).await;
+            let child = spawn_implementer(&daemon, Some("parked task")).await;
+            assert!(daemon.read(|s| s.get::<v1::Pin>(&child).is_none()));
+            let stop = daemon
+                .submit(
+                    &crate::daemon::Actor::owner(),
+                    v1::StopAgentRequest {
+                        meta: Some(v1::CommandMeta {
+                            client_request_id: uuid::Uuid::now_v7().to_string(),
+                            device_id: "desktop-local".into(),
+                            target: Some(v1::Target {
+                                environment_id: ids::ENV_LOCAL.into(),
+                                entity_id: Some(child.clone()),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("stop");
+            assert_eq!(phase(&stop), Some(v1::ReceiptPhase::Completed));
+            let decided = decide(&daemon, &child, approve).await;
+            assert_eq!(phase(&decided), Some(v1::ReceiptPhase::Completed));
+            let (agent, meta, pin) = daemon.read(|s| {
+                (
+                    s.get::<v1::Agent>(&child).cloned().expect("agent"),
+                    s.internal.agents.get(&child).cloned().expect("meta"),
+                    s.get::<v1::Pin>(&child).cloned(),
+                )
+            });
+            assert_eq!(agent_state(&agent), Some(AgentState::Stopped), "{approve}");
+            assert!(
+                meta.explicit_stop && meta.pending_route.is_none(),
+                "{approve}"
+            );
+            assert!(pin.is_none(), "no pin is installed for a stopped spawn");
+            assert_eq!(send_outbox_count(&daemon, &child).await, 0);
+            daemon.shutdown();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn f553_f554_decided_route_switch_settles_its_own_receipt_and_leaves_the_agent_idle() {
+        for approve in [true, false] {
+            let (daemon, dir) = seeded_daemon("f554-route-receipt");
+            put_implementer_primary(&daemon, ids::MODEL_CLAUDE_OPUS).await;
+            let child = spawn_implementer(&daemon, None).await;
+            let (turn, pin_generation) = daemon.active_turn(&child).expect("active turn");
+            let turn_generation = daemon.active_turn_generation(&child).expect("turn gen");
+            daemon
+                .turn_boundary(&child, &turn, turn_generation, pin_generation)
+                .await
+                .expect("settle first turn");
+            daemon
+                .host(|tx| {
+                    governance::put_policy(
+                        tx.sql,
+                        "implementer",
+                        "claude-sonnet",
+                        true,
+                        None,
+                        tx.now.timestamp_millis(),
+                    )
+                    .map(|_| ())
+                    .map_err(|_| issue(IssueCode::Unsupported))
+                })
+                .await
+                .expect("host")
+                .expect("gate sonnet");
+            let before = daemon.read(|s| s.get::<v1::Pin>(&child).cloned().expect("pin"));
+            let other_account = if before.account_key == ids::ACCOUNT_CLAUDE_TEAM {
+                ids::ACCOUNT_CLAUDE_MAX
+            } else {
+                ids::ACCOUNT_CLAUDE_TEAM
+            };
+            let command_id = uuid::Uuid::now_v7().to_string();
+            let switched = daemon
+                .submit(
+                    &crate::daemon::Actor::owner(),
+                    v1::SetAgentRouteRequest {
+                        meta: Some(v1::CommandMeta {
+                            client_request_id: command_id.clone(),
+                            device_id: "desktop-local".into(),
+                            target: Some(v1::Target {
+                                environment_id: ids::ENV_LOCAL.into(),
+                                entity_id: Some(child.clone()),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        agent_id: child.clone(),
+                        target_route: Some(claude_route("claude-sonnet")),
+                        context_policy: Some(ContextPolicy::Keep as i32),
+                        apply_timing: Some(RouteApplyTiming::Immediate as i32),
+                        expected_generation: before.generation,
+                        target_account_key: Some(other_account.into()),
+                    },
+                )
+                .await
+                .expect("set route");
+            assert_eq!(phase(&switched), Some(v1::ReceiptPhase::Accepted));
+            let parked = daemon.read(|s| s.internal.agents[&child].pending_route.clone());
+            assert_eq!(
+                parked.map(|pending| pending.command_id),
+                Some(command_id.clone()),
+                "the parked switch keeps its own receipt id"
+            );
+            decide(&daemon, &child, approve).await;
+            let (agent, meta, pin) = daemon.read(|s| {
+                (
+                    s.get::<v1::Agent>(&child).cloned().expect("agent"),
+                    s.internal.agents.get(&child).cloned().expect("meta"),
+                    s.get::<v1::Pin>(&child).cloned().expect("pin"),
+                )
+            });
+            let receipt = stored_receipt(&daemon, &command_id).await;
+            if approve {
+                assert_eq!(
+                    pin.route.as_ref().map(|r| r.model_key.as_str()),
+                    Some("claude-sonnet")
+                );
+                assert_eq!(phase(&receipt), Some(v1::ReceiptPhase::Completed));
+                assert_eq!(receipt.revision, pin.generation);
+            } else {
+                assert_eq!(pin, before, "a denied switch keeps the current pin");
+                assert_eq!(rejected_with(&receipt), Some(IssueCode::GateBlocked));
+            }
+            assert!(meta.pending_route.is_none());
+            assert_eq!(agent_state(&agent), Some(AgentState::Waiting), "{approve}");
+            assert!(meta.turn_settled, "the next Send is not refused as busy");
+            daemon.shutdown();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Parks an Immediate switch to gated `claude-sonnet` behind an owner card; returns (child, pin before, command id).
+    async fn park_gated_route_switch(daemon: &AkortDaemon) -> (String, v1::Pin, String) {
+        put_implementer_primary(daemon, ids::MODEL_CLAUDE_OPUS).await;
+        let child = spawn_implementer(daemon, None).await;
+        let (turn, pin_generation) = daemon.active_turn(&child).expect("active turn");
+        let turn_generation = daemon.active_turn_generation(&child).expect("turn gen");
+        daemon
+            .turn_boundary(&child, &turn, turn_generation, pin_generation)
+            .await
+            .expect("settle first turn");
+        daemon
+            .host(|tx| {
+                governance::put_policy(
+                    tx.sql,
+                    "implementer",
+                    "claude-sonnet",
+                    true,
+                    None,
+                    tx.now.timestamp_millis(),
+                )
+                .map(|_| ())
+                .map_err(|_| issue(IssueCode::Unsupported))
+            })
+            .await
+            .expect("host")
+            .expect("gate sonnet");
+        let before = daemon.read(|s| s.get::<v1::Pin>(&child).cloned().expect("pin"));
+        let command_id = submit_gated_switch(daemon, &child, &before).await;
+        (child, before, command_id)
+    }
+
+    /// Submits an Immediate switch of `child` to gated `claude-sonnet` and asserts it parks; returns its command id.
+    async fn submit_gated_switch(daemon: &AkortDaemon, child: &str, before: &v1::Pin) -> String {
+        let command_id = uuid::Uuid::now_v7().to_string();
+        let switched = daemon
+            .submit(
+                &crate::daemon::Actor::owner(),
+                v1::SetAgentRouteRequest {
+                    meta: Some(v1::CommandMeta {
+                        client_request_id: command_id.clone(),
+                        device_id: "desktop-local".into(),
+                        target: Some(v1::Target {
+                            environment_id: ids::ENV_LOCAL.into(),
+                            entity_id: Some(child.to_owned()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    agent_id: child.to_owned(),
+                    target_route: Some(claude_route("claude-sonnet")),
+                    context_policy: Some(ContextPolicy::Keep as i32),
+                    apply_timing: Some(RouteApplyTiming::Immediate as i32),
+                    expected_generation: before.generation,
+                    target_account_key: Some(before.account_key.clone()),
+                },
+            )
+            .await
+            .expect("set route");
+        assert_eq!(phase(&switched), Some(v1::ReceiptPhase::Accepted));
+        command_id
+    }
+
+    #[tokio::test]
+    async fn f562_a_rollover_while_parked_settles_the_old_switch_as_a_revision_conflict() {
+        let (daemon, dir) = seeded_daemon("f562-gen-fence");
+        let (child, before, command_id) = park_gated_route_switch(&daemon).await;
+        let rolled = daemon
+            .host({
+                let child = child.clone();
+                let before = before.clone();
+                move |tx| {
+                    install_pin(
+                        tx,
+                        &child,
+                        before.route.clone().expect("route"),
+                        &before.account_key,
+                        RouteEventKind::Rollover,
+                        None,
+                        "test_rollover",
+                    )
+                }
+            })
+            .await
+            .expect("host")
+            .expect("rollover");
+        assert_eq!(rolled.generation, before.generation + 1);
+        decide(&daemon, &child, true).await;
+        let (agent, meta, pin) = daemon.read(|s| {
+            (
+                s.get::<v1::Agent>(&child).cloned().expect("agent"),
+                s.internal.agents.get(&child).cloned().expect("meta"),
+                s.get::<v1::Pin>(&child).cloned().expect("pin"),
+            )
+        });
+        assert_eq!(pin, rolled, "the moved pin is preserved");
+        assert_eq!(
+            pin.route.as_ref().map(|r| r.model_key.as_str()),
+            Some(ids::MODEL_CLAUDE_OPUS)
+        );
+        let receipt = stored_receipt(&daemon, &command_id).await;
+        assert_eq!(rejected_with(&receipt), Some(IssueCode::RevisionConflict));
+        assert_eq!(receipt.revision, rolled.generation);
+        assert!(meta.pending_route.is_none());
+        assert_eq!(agent_state(&agent), Some(AgentState::Waiting));
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn f562_a_card_for_a_different_route_spec_or_role_never_matches_the_parked_switch() {
+        let (daemon, dir) = seeded_daemon("f562-exact-binding");
+        let (child, _, _) = park_gated_route_switch(&daemon).await;
+        let (approval_id, binding) = model_card(&daemon, &child).await;
+        let matched = daemon
+            .host({
+                let child = child.clone();
+                move |tx| {
+                    let rebind = |tx: &mut Tx, binding: v1::ModelApprovalBinding| {
+                        let mut request = tx
+                            .get::<v1::OwnerRequest>(&approval_id)
+                            .cloned()
+                            .expect("card");
+                        if let Some(v1::owner_request::Body::ModelApproval(body)) =
+                            request.body.as_mut()
+                        {
+                            body.binding = Some(binding);
+                        }
+                        tx.put(request);
+                        parked_route_for_approval(tx, &child, &approval_id, true).is_some()
+                    };
+                    let exact = rebind(tx, binding.clone());
+                    let mut other_pool = claude_route("claude-sonnet");
+                    other_pool.pool_key = format!("{}-other", other_pool.pool_key);
+                    let foreign = governance::ApprovalTuple::new(
+                        &other_pool,
+                        &other_pool.harness_key,
+                        &binding.account_id,
+                        None,
+                        binding.account_generation,
+                        binding.policy_revision,
+                    )
+                    .expect("tuple");
+                    let pool = rebind(
+                        tx,
+                        v1::ModelApprovalBinding {
+                            route_spec: foreign.route_spec().to_owned(),
+                            ..binding.clone()
+                        },
+                    );
+                    let role = rebind(
+                        tx,
+                        v1::ModelApprovalBinding {
+                            role_key: "reviewer".into(),
+                            ..binding.clone()
+                        },
+                    );
+                    Ok((exact, pool, role))
+                }
+            })
+            .await
+            .expect("host")
+            .expect("match");
+        assert_eq!(matched, (true, false, false));
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Re-parks the gated switch as a Local /v1 one carded at one endpoint, then moves (`Some`) or retires (`None`) it;
+    /// returns whether an approval and a denial would still match the parked switch.
+    async fn park_local_v1_then_move_endpoint(
+        daemon: &AkortDaemon,
+        child: &str,
+        moved_to: Option<&'static str>,
+    ) -> (bool, bool) {
+        let (approval_id, _) = model_card(daemon, child).await;
+        repark_card_as_local_v1(daemon, child, &approval_id, moved_to).await
+    }
+
+    async fn repark_card_as_local_v1(
+        daemon: &AkortDaemon,
+        child: &str,
+        approval_id: &str,
+        moved_to: Option<&'static str>,
+    ) -> (bool, bool) {
+        let child = child.to_owned();
+        let approval_id = approval_id.to_owned();
+        daemon
+            .host(move |tx| {
+                let binding = match tx
+                    .get::<v1::OwnerRequest>(&approval_id)
+                    .and_then(|request| request.body.as_ref())
+                {
+                    Some(v1::owner_request::Body::ModelApproval(body)) => body.binding.clone(),
+                    _ => None,
+                }
+                .expect("binding");
+                const ACCOUNT: &str = "account-local-v1";
+                let endpoint = |url: &str| crate::state::AccountEndpoint {
+                    url: url.into(),
+                    secret: None,
+                };
+                let route = v1::RouteTarget {
+                    harness_key: ids::HARNESS_LOCAL_V1.into(),
+                    pool_key: "pool-local-v1".into(),
+                    ..claude_route("claude-sonnet")
+                };
+                let carded = governance::ApprovalTuple::new(
+                    &route,
+                    governance::LOCAL_V1_ADAPTER,
+                    ACCOUNT,
+                    Some(&governance::endpoint_fingerprint(&endpoint(
+                        "https://gpu-a.internal/v1",
+                    ))),
+                    binding.account_generation,
+                    binding.policy_revision,
+                )
+                .expect("local tuple");
+                let meta = tx.internal().agents.get_mut(&child).expect("meta");
+                let pending = meta.pending_route.as_mut().expect("parked");
+                pending.route_bytes = route.encode_to_vec();
+                pending.account_key = Some(ACCOUNT.into());
+                let mut request = tx
+                    .get::<v1::OwnerRequest>(&approval_id)
+                    .cloned()
+                    .expect("card");
+                if let Some(v1::owner_request::Body::ModelApproval(body)) = request.body.as_mut() {
+                    body.binding = Some(v1::ModelApprovalBinding {
+                        route_spec: carded.route_spec().to_owned(),
+                        account_id: ACCOUNT.into(),
+                        ..binding
+                    });
+                }
+                tx.put(request);
+                // F573: seed an enabled account_sources row at the carded generation so approval mismatch tests the moved endpoint itself.
+                tx.sql
+                    .execute(
+                        "INSERT INTO account_sources (account_id, provider, provider_account_id,
+                           source_kind, priority, enabled, refresh_owner, home_path, base_url,
+                           secret_ref, generation, created_at_ms, updated_at_ms)
+                         VALUES (?1, 'local_v1', 'legacy:account-local-v1', 'custom', 100, 1, 'none',
+                                 NULL, 'https://gpu-a.internal/v1', NULL, ?2, 1, 1)",
+                        params![ACCOUNT, binding.account_generation as i64],
+                    )
+                    .map_err(|_| issue(IssueCode::Unsupported))?;
+                let endpoints = &mut tx.internal().route_endpoints;
+                match moved_to {
+                    Some(url) => endpoints.insert(ACCOUNT.into(), endpoint(url)),
+                    None => endpoints.remove(ACCOUNT),
+                };
+                Ok((
+                    parked_route_for_approval(tx, &child, &approval_id, true).is_some(),
+                    parked_route_for_approval(tx, &child, &approval_id, false).is_some(),
+                ))
+            })
+            .await
+            .expect("host")
+            .expect("re-park")
+    }
+
+    #[tokio::test]
+    async fn f566_a_denial_settles_a_local_v1_switch_after_its_endpoint_moved_or_retired() {
+        for moved_to in [Some("https://gpu-b.internal/v1"), None] {
+            let (daemon, dir) = seeded_daemon("f566-deny-moved");
+            let (child, before, command_id) = park_gated_route_switch(&daemon).await;
+            let matches = park_local_v1_then_move_endpoint(&daemon, &child, moved_to).await;
+            assert_eq!(
+                matches,
+                (false, true),
+                "only a denial outlives the endpoint ({moved_to:?})"
+            );
+            decide(&daemon, &child, false).await;
+            let (meta, pin) = daemon.read(|s| {
+                (
+                    s.internal.agents.get(&child).cloned().expect("meta"),
+                    s.get::<v1::Pin>(&child).cloned().expect("pin"),
+                )
+            });
+            assert!(meta.pending_route.is_none(), "{moved_to:?}");
+            assert_eq!(pin, before, "a denied switch keeps the current pin");
+            let receipt = stored_receipt(&daemon, &command_id).await;
+            assert_eq!(rejected_with(&receipt), Some(IssueCode::GateBlocked));
+            daemon.shutdown();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn f566_a_denial_after_endpoint_change_and_rollover_is_a_revision_conflict() {
+        let (daemon, dir) = seeded_daemon("f566-deny-rollover");
+        let (child, before, command_id) = park_gated_route_switch(&daemon).await;
+        let matches =
+            park_local_v1_then_move_endpoint(&daemon, &child, Some("https://gpu-b.internal/v1"))
+                .await;
+        assert_eq!(matches, (false, true));
+        let rolled = daemon
+            .host({
+                let child = child.clone();
+                let before = before.clone();
+                move |tx| {
+                    install_pin(
+                        tx,
+                        &child,
+                        before.route.clone().expect("route"),
+                        &before.account_key,
+                        RouteEventKind::Rollover,
+                        None,
+                        "test_rollover",
+                    )
+                }
+            })
+            .await
+            .expect("host")
+            .expect("rollover");
+        decide(&daemon, &child, false).await;
+        let (meta, pin) = daemon.read(|s| {
+            (
+                s.internal.agents.get(&child).cloned().expect("meta"),
+                s.get::<v1::Pin>(&child).cloned().expect("pin"),
+            )
+        });
+        assert_eq!(pin, rolled, "the moved pin is preserved");
+        assert!(meta.pending_route.is_none());
+        let receipt = stored_receipt(&daemon, &command_id).await;
+        assert_eq!(rejected_with(&receipt), Some(IssueCode::RevisionConflict));
+        assert_eq!(receipt.revision, rolled.generation);
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Parks switch A, rotates the account source (as a Local /v1 endpoint change does), then re-requests it as switch B.
+    /// Returns (child, pin before, A's command id, card A, B's command id, card B); card A stays open.
+    async fn park_switch_twice_across_rotation(
+        daemon: &AkortDaemon,
+    ) -> (String, v1::Pin, String, String, String, String) {
+        let (child, before, command_a) = park_gated_route_switch(daemon).await;
+        let (card_a, _) = model_card(daemon, &child).await;
+        let account = before.account_key.clone();
+        daemon
+            .host(move |tx| {
+                tx.sql
+                    .execute(
+                        "UPDATE account_sources SET generation = generation + 1 WHERE account_id = ?1",
+                        params![account],
+                    )
+                    .map(|_| ())
+                    .map_err(|_| issue(IssueCode::Unsupported))
+            })
+            .await
+            .expect("host")
+            .expect("rotate source");
+        let command_b = submit_gated_switch(daemon, &child, &before).await;
+        let card_b = daemon.read({
+            let child = child.clone();
+            let card_a = card_a.clone();
+            move |state| {
+                state
+                    .rows::<v1::OwnerRequest>()
+                    .values()
+                    .find(|r| {
+                        r.source_id == child && r.resolution.is_none() && ref_id(&r.r#ref) != card_a
+                    })
+                    .map(|r| ref_id(&r.r#ref))
+                    .expect("card B")
+            }
+        });
+        let receipt_a = stored_receipt(daemon, &command_a).await;
+        assert_eq!(rejected_with(&receipt_a), Some(IssueCode::RevisionConflict));
+        (child, before, command_a, card_a, command_b, card_b)
+    }
+
+    #[tokio::test]
+    async fn f571_denying_a_superseded_card_applies_the_approved_parked_switch() {
+        let (daemon, dir) = seeded_daemon("f571-superseded-card");
+        let (child, before, _, card_a, command_b, card_b) =
+            park_switch_twice_across_rotation(&daemon).await;
+        decide_card(&daemon, &card_b, true).await;
+        let parked = daemon.read(|s| s.internal.agents[&child].pending_route.clone());
+        assert_eq!(
+            parked.map(|pending| pending.command_id),
+            Some(command_b.clone()),
+            "card A still blocks resumption"
+        );
+        decide_card(&daemon, &card_a, false).await;
+        let (agent, meta, pin) = daemon.read(|s| {
+            (
+                s.get::<v1::Agent>(&child).cloned().expect("agent"),
+                s.internal.agents.get(&child).cloned().expect("meta"),
+                s.get::<v1::Pin>(&child).cloned().expect("pin"),
+            )
+        });
+        let receipt = stored_receipt(&daemon, &command_b).await;
+        assert_eq!(phase(&receipt), Some(v1::ReceiptPhase::Completed));
+        assert_eq!(
+            pin.route.as_ref().map(|r| r.model_key.as_str()),
+            Some("claude-sonnet")
+        );
+        assert_eq!(receipt.revision, pin.generation);
+        assert!(pin.generation > before.generation);
+        assert!(meta.pending_route.is_none());
+        let restart = daemon
+            .host({
+                let child = child.clone();
+                move |tx| crate::handoff::restart_open(tx, &child)
+            })
+            .await
+            .expect("host")
+            .expect("restart");
+        assert!(
+            restart,
+            "a same-session model switch enqueues its restart turn"
+        );
+        assert_eq!(agent_state(&agent), Some(AgentState::Running));
+        assert!(!meta.turn_settled);
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn f571_an_approved_switch_whose_endpoint_moved_again_settles_as_a_revision_conflict() {
+        let (daemon, dir) = seeded_daemon("f571-moved-after-approval");
+        let (child, before, _, card_a, command_b, card_b) =
+            park_switch_twice_across_rotation(&daemon).await;
+        decide_card(&daemon, &card_b, true).await;
+        let matches =
+            repark_card_as_local_v1(&daemon, &child, &card_b, Some("https://gpu-c.internal/v1"))
+                .await;
+        assert_eq!(
+            matches,
+            (false, true),
+            "card B no longer binds the live endpoint"
+        );
+        decide_card(&daemon, &card_a, false).await;
+        let (agent, meta, pin) = daemon.read(|s| {
+            (
+                s.get::<v1::Agent>(&child).cloned().expect("agent"),
+                s.internal.agents.get(&child).cloned().expect("meta"),
+                s.get::<v1::Pin>(&child).cloned().expect("pin"),
+            )
+        });
+        assert_eq!(pin, before, "a stale approval never installs");
+        assert!(meta.pending_route.is_none(), "the switch is never stranded");
+        let receipt = stored_receipt(&daemon, &command_b).await;
+        assert_eq!(rejected_with(&receipt), Some(IssueCode::RevisionConflict));
+        assert_eq!(agent_state(&agent), Some(AgentState::Waiting));
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn f572_generic_answer_request_never_installs_an_unapproved_parked_switch() {
+        let (daemon, dir) = seeded_daemon("f572-answer-request-pending");
+        let (child, before, _, card_a, command_b, card_b) =
+            park_switch_twice_across_rotation(&daemon).await;
+        // Generic AnswerRequest resolves card B in projections while leaving model_approval_bindings pending.
+        let answer_receipt = daemon
+            .submit(
+                &crate::daemon::Actor::owner(),
+                v1::AnswerRequestRequest {
+                    meta: Some(v1::CommandMeta {
+                        client_request_id: uuid::Uuid::now_v7().to_string(),
+                        device_id: "desktop-local".into(),
+                        target: Some(v1::Target {
+                            environment_id: ids::ENV_LOCAL.into(),
+                            mission_id: Some(ids::MISSION_LIVE.into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    request_id: card_b.clone(),
+                    answer: Some(v1::RequestAnswer {
+                        answer: Some(v1::request_answer::Answer::Approval(
+                            v1::ApprovalDecision::AllowOnce as i32,
+                        )),
+                    }),
+                },
+            )
+            .await
+            .expect("answer request");
+        assert_eq!(phase(&answer_receipt), Some(v1::ReceiptPhase::Completed));
+        // Denying obsolete card A clears the last blocking OwnerRequest; card B's binding is still pending in SQLite.
+        decide_card(&daemon, &card_a, false).await;
+        let (meta, pin) = daemon.read(|s| {
+            (
+                s.internal.agents.get(&child).cloned().expect("meta"),
+                s.get::<v1::Pin>(&child).cloned().expect("pin"),
+            )
+        });
+        assert_eq!(
+            pin, before,
+            "an unapproved ledger binding must never install a new pin"
+        );
+        assert_eq!(
+            meta.pending_route.map(|p| p.command_id),
+            Some(command_b.clone()),
+            "parked switch remains unapplied while ledger binding is still pending"
+        );
+        let receipt = stored_receipt(&daemon, &command_b).await;
+        assert_eq!(
+            phase(&receipt),
+            Some(v1::ReceiptPhase::Accepted),
+            "switch receipt must not complete without a ledger approval"
+        );
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     async fn staged_batch_count(daemon: &AkortDaemon) -> i64 {

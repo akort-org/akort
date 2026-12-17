@@ -1,3 +1,4 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +18,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 const ACCOUNT: &str = "acct-codex";
+const MOCK_APP_SERVER: &str = include_str!("fixtures/codex/mock-app-server.py");
 
 #[test]
 fn registered_in_production() {
@@ -1510,6 +1512,44 @@ async fn reattached_usage_baseline_kept() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reattached_usage_baseline_kept_without_a_replay() {
     reattach_baseline(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreported_executed_model_is_empty_never_the_requested_model() {
+    let scratch = Scratch::new("cx-unreported-model");
+    let script = scratch.0.join("mock-without-model.py");
+    let temp = scratch.0.join("mock-without-model.tmp");
+    let source = MOCK_APP_SERVER.replacen("\"model\": params.get(\"model\") or \"mock\", ", "", 1);
+    assert_ne!(
+        source, MOCK_APP_SERVER,
+        "mock must report a model by default"
+    );
+    std::fs::write(&temp, source).unwrap();
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&temp, &script).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let adapter = scratch.adapter_with(&recorder, |config| config.binary = script);
+    let a = key("agent-a");
+    let spec = LaunchSpec {
+        model: Some("gpt-6.2".into()),
+        ..scratch.spec()
+    };
+    let binding = SessionBinding::fresh(adapter.prepare(&a, &spec).await.unwrap());
+    let launch = adapter.spawn(&a, &spec, &binding).await.unwrap();
+    binding.check(RuntimeClass::Multiplexed, &launch).unwrap();
+    let running = attempt("model");
+    adapter
+        .deliver_turn(&launch, &turn(&running, "say hi"))
+        .await
+        .unwrap();
+    assert_eq!(recorder.settled("turn-model").await, TurnOutcome::Completed);
+    let uri = launch.control_channel_uri.clone().unwrap();
+    assert_eq!(
+        requests(&uri, "thread/start")[0]["params"]["model"],
+        "gpt-6.2"
+    );
+    let call = usage_call(&recorder, "intent-model");
+    assert_eq!(call.model_key, "", "requested gpt-6.2 is never echoed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

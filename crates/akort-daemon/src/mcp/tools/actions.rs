@@ -312,6 +312,28 @@ pub(super) enum Prepared {
     Ready(Box<v1::SpawnRequest>),
 }
 
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(value) => f.debug_tuple("Rejected").field(value).finish(),
+            Self::Ready(request) => f.debug_tuple("Ready").field(request).finish(),
+        }
+    }
+}
+
+fn admission_error(rejection: crate::error::Rejection) -> McpError {
+    match rejection.code() {
+        Some(v1::IssueCode::PermissionDenied) => {
+            McpError::PermissionDenied("route_ref pool is not advertised for this spawn".into())
+        }
+        Some(v1::IssueCode::InvalidArgument) => {
+            McpError::InvalidArgument("spawn argument or route_ref is not permitted".into())
+        }
+        Some(code) => McpError::from_issue_code(code, "spawn admission refused"),
+        None => McpError::InvalidArgument("spawn argument or route_ref is not permitted".into()),
+    }
+}
+
 /// Validates every input and builds the request without writing; the scheduler stages the task inside the spawn tx.
 pub(super) async fn prepare_spawn(
     daemon: &AkortDaemon,
@@ -320,13 +342,25 @@ pub(super) async fn prepare_spawn(
     args: &Map<String, Value>,
     request_id: &str,
 ) -> Result<Prepared, McpError> {
-    check_keys(kind, args)?;
     let role_key = child_role_key(kind, actor, args)?;
     let parent_id = match (opt_str(args, "parent_id")?, &actor.kind) {
         (Some(explicit), _) if !explicit.is_empty() => explicit.to_owned(),
         (_, ActorKind::Agent { agent_id, .. }) => agent_id.clone(),
         _ => return Err(McpError::InvalidArgument("parent_id is required".into())),
     };
+    let is_agent = matches!(actor.kind, ActorKind::Agent { .. });
+    let mission_id = match opt_str(args, "mission_id")? {
+        Some(explicit) if !explicit.is_empty() => explicit.to_owned(),
+        _ => match &actor.kind {
+            ActorKind::Agent { mission_id, .. } => mission_id.clone(),
+            _ => String::new(),
+        },
+    };
+    check_keys(kind, args)?;
+    let advertised_pools = daemon.read(|state| {
+        spawn::advertised_pools_for_spawn(state, is_agent, &mission_id, &role_key, &parent_id)
+    });
+    spawn::admit_spawn_args(args, &advertised_pools).map_err(admission_error)?;
     if kind == SpawnKind::Tool(McpTool::Implement)
         && let Some(rejection) = check_slice(args, &unique_paths(args, "owned_files")?)?
     {
@@ -357,6 +391,8 @@ pub(super) async fn prepare_spawn(
         args,
         build_meta(request_id, actor, target, 0),
     )?;
+    spawn::admit_route_ref(request.route_ref.as_ref(), &advertised_pools)
+        .map_err(admission_error)?;
     let mut body = task_body(kind, args, &request)?;
     if inherits_scope
         && let Some(header) = daemon
@@ -669,6 +705,124 @@ mod tests {
         )
         .expect("open seeded daemon");
         (daemon, dir)
+    }
+
+    #[tokio::test]
+    async fn f184_f227_admission_rejects_overrides_aliases_and_unadvertised_pools() {
+        use crate::fixture::ids;
+        let (daemon, dir) = open_daemon("admission");
+        let owner = Actor::owner();
+        for raw in [
+            json!({ "parent_id": "p", "routeRef": { "kind": "pool", "id": "claude-pool" }, "question": "q" }),
+            json!({
+                "parent_id": "p",
+                "instances": [{ "route_ref": { "kind": "pool", "id": "claude-pool" } }],
+                "recipe": "r",
+                "question": "q"
+            }),
+        ] {
+            let kind = if raw.get("instances").is_some() {
+                tool(McpTool::Fanout)
+            } else {
+                tool(McpTool::Research)
+            };
+            let err = prepare_spawn(
+                &daemon,
+                &owner,
+                kind,
+                &obj(raw),
+                &akort_proto::new_request_id(),
+            )
+            .await
+            .expect_err("aliased or nested route_ref is refused");
+            assert_eq!(err.code(), "INVALID_ARGUMENT", "{err}");
+        }
+        let unadvertised = json!({
+            "parent_id": "p",
+            "question": "q",
+            "route_ref": { "kind": "pool", "id": "not-a-pool" }
+        });
+        let err = prepare_spawn(
+            &daemon,
+            &owner,
+            tool(McpTool::Research),
+            &obj(unadvertised),
+            &akort_proto::new_request_id(),
+        )
+        .await
+        .expect_err("owner may only name existing pools");
+        assert_eq!(err.code(), "PERMISSION_DENIED", "{err}");
+
+        let lead = Actor::agent(
+            "tok-lead",
+            ids::AGENT_COORDINATOR,
+            "lead",
+            ids::MISSION_LIVE,
+            1,
+            0,
+        );
+        let matching = json!({
+            "question": "q",
+            "route_ref": { "kind": "pool", "id": ids::POOL_CLAUDE }
+        });
+        assert!(matches!(
+            prepare_spawn(
+                &daemon,
+                &lead,
+                tool(McpTool::Research),
+                &obj(matching.clone()),
+                &akort_proto::new_request_id(),
+            )
+            .await,
+            Ok(Prepared::Ready(_))
+        ));
+        let other_pool = json!({
+            "question": "q",
+            "route_ref": { "kind": "pool", "id": ids::POOL_CODEX_ATLAS }
+        });
+        let err = prepare_spawn(
+            &daemon,
+            &lead,
+            tool(McpTool::Research),
+            &obj(other_pool),
+            &akort_proto::new_request_id(),
+        )
+        .await
+        .expect_err("agent may not hint another pool");
+        assert_eq!(err.code(), "PERMISSION_DENIED", "{err}");
+
+        daemon
+            .host(|tx| {
+                tx.put(v1::FallbackPolicy {
+                    r#ref: Some(tx.make_ref("policies", "policy-researcher", 1)),
+                    scope: Some(v1::fallback_policy::Scope::RoleKey("researcher".into())),
+                    primary: Some(v1::RouteTarget {
+                        environment_id: ids::ENV_LOCAL.into(),
+                        harness_key: ids::HARNESS_CLAUDE.into(),
+                        model_key: ids::MODEL_CLAUDE_OPUS.into(),
+                        pool_key: ids::POOL_CLAUDE.into(),
+                        effort_key: None,
+                        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                    }),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("put role policy");
+        let err = prepare_spawn(
+            &daemon,
+            &lead,
+            tool(McpTool::Research),
+            &obj(matching),
+            &akort_proto::new_request_id(),
+        )
+        .await
+        .expect_err("role chain advertises no pool hints");
+        assert_eq!(err.code(), "PERMISSION_DENIED", "{err}");
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
