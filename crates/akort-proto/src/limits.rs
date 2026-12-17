@@ -209,7 +209,7 @@ fn validate_secret_ref(secret_ref: &str) -> Result<(), ConversionError> {
     }
 }
 
-/// An http(s) endpoint with no userinfo, query or fragment, so a pasted credential cannot ride along.
+/// An http(s) endpoint with a plain `host[:port]` authority and no userinfo, query or fragment, so a pasted credential cannot ride in userinfo or the port.
 fn validate_base_url(url: &str) -> Result<(), ConversionError> {
     let host = url
         .strip_prefix("https://")
@@ -231,7 +231,56 @@ fn validate_base_url(url: &str) -> Result<(), ConversionError> {
     if url.len() > MAX_ACCOUNT_BASE_URL_BYTES {
         return Err(invalid("base_url", "longer than 2048 bytes"));
     }
-    Ok(())
+    let authority = host.split('/').next().unwrap_or_default();
+    let valid_port = |port: &str| {
+        (1..=5).contains(&port.len())
+            && !port.starts_with('0')
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok()
+    };
+    let valid_host_name = |host: &str| {
+        let dns = host.strip_suffix('.').unwrap_or(host);
+        !dns.is_empty()
+            && dns.len() <= 253
+            && dns.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    };
+    let valid = match authority.strip_prefix('[') {
+        Some(bracketed) => {
+            let (host, after) = bracketed.split_once(']').ok_or(invalid(
+                "base_url",
+                "the authority must be a plain host[:port]",
+            ))?;
+            let ipv6 = host.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
+                && host.parse::<std::net::Ipv6Addr>().is_ok();
+            let port_ok = match after {
+                "" => true,
+                _ => after.strip_prefix(':').is_some_and(valid_port),
+            };
+            ipv6 && port_ok
+        }
+        None => {
+            let (host, port) = match authority.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            };
+            valid_host_name(host) && port.is_none_or(valid_port)
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid(
+            "base_url",
+            "the authority must be a plain host[:port]",
+        ))
+    }
 }
 
 /// The one account-home rule: an absolute path on the serving host, 1..=4096 bytes with no NUL.

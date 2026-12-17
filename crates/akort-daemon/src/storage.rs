@@ -60,6 +60,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         12,
         include_str!("../migrations/0012_wave4_v1_completion.sql"),
     ),
+    (13, include_str!("../migrations/0013_wave4_hardening.sql")),
 ];
 
 #[derive(Debug, Clone)]
@@ -291,6 +292,15 @@ impl<'a> Tx<'a> {
     }
 
     pub fn emit(&mut self, change: Change) {
+        if self.fatal.is_some() {
+            return;
+        }
+        if let Err(reason) = crate::state::admit_change(&change) {
+            let (kind, id) = change_identity(&change);
+            tracing::warn!(%kind, %id, %reason, "refusing an inadmissible event; the tx aborts");
+            self.fatal = Some(format!("{kind} {id}: {reason}"));
+            return;
+        }
         let scope = event_scope(self.state, &change);
         self.events.push((change, scope));
     }
@@ -996,6 +1006,8 @@ fn flush(
     for (change, scope) in changes {
         cursor += 1;
         let (kind, id) = change_identity(&change);
+        crate::state::admit_change(&change)
+            .map_err(|reason| DaemonError::Invalid(format!("{kind} {id}: {reason}")))?;
         let event_request_id = match &change {
             Change::Receipt(r) if !r.client_request_id.is_empty() => {
                 Some(r.client_request_id.clone())
@@ -4701,5 +4713,1183 @@ mod tests {
         );
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn emitted_transcript_items_over_the_attachment_caps_never_commit_or_stream() {
+        let (dir, store) = savepoint_store("emit-attachment-caps");
+        let mut live = store.events.subscribe();
+        let within = store
+            .run(|w| {
+                w.internal(|tx| {
+                    tx.emit(Change::TranscriptItem(transcript_with_attachments(
+                        "ok",
+                        akort_proto::MAX_ATTACHMENTS_PER_ITEM,
+                    )));
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run");
+        assert!(within.is_ok(), "{within:?}");
+        assert!(live.try_recv().is_ok(), "an admitted emit streams");
+        let head_after_ok = store.head();
+        let events_after_ok = savepoint_outcome(&store).await.1;
+
+        let mut oversized = transcript_with_attachments("big", 1);
+        oversized.attachments[0].name = "n".repeat(akort_proto::MAX_ATTACHMENT_METADATA_BYTES);
+        for item in [
+            transcript_with_attachments("many", akort_proto::MAX_ATTACHMENTS_PER_ITEM + 1),
+            oversized,
+        ] {
+            let id = crate::state::ref_id(&item.r#ref);
+            let refused = store
+                .run(move |w| {
+                    w.internal(move |tx| {
+                        tx.put(agent("alongside"));
+                        tx.emit(Change::TranscriptItem(item));
+                        tx.put(agent("after"));
+                        Ok(())
+                    })
+                })
+                .await
+                .expect("run");
+            assert!(refused.is_err(), "{id} must abort the tx");
+            assert_eq!(store.head(), head_after_ok, "{id} commits nothing");
+            assert!(live.try_recv().is_err(), "{id} never reaches SyncEvents");
+            let (ids, events, _) = savepoint_outcome(&store).await;
+            assert!(
+                ids.is_empty(),
+                "{id} rolls back its sibling writes: {ids:?}"
+            );
+            assert_eq!(events, events_after_ok, "{id} adds nothing to event_log");
+            let state = store.state.read();
+            assert!(!state.tables.agents.contains_key("alongside"));
+            assert!(!state.tables.agents.contains_key("after"));
+        }
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn refused_any(conn: &Connection, sql: &str) {
+        match conn.execute_batch(sql) {
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::ConstraintViolation => {}
+            other => panic!("{sql}\nexpected a constraint refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn guardrail_events_admit_executed_model_mismatch_and_refuse_untyped_ids() {
+        let conn = wave4_db();
+        conn.execute(
+            "INSERT INTO guardrail_events (event_id, mission_id, kind, occurred_at)
+             VALUES ('e1', 'm', ?1, 't')",
+            params![crate::error::GuardrailKind::ExecutedModelMismatch.as_str()],
+        )
+        .expect("executed_model_mismatch is a guardrail kind");
+        refused_with(
+            &conn,
+            "INSERT INTO guardrail_events (event_id, mission_id, kind, occurred_at)
+             VALUES (NULL, 'm', 'stale_sha_blocked', 't')",
+            "NOT NULL constraint failed: guardrail_events.event_id",
+        );
+        refused_with(
+            &conn,
+            "INSERT INTO guardrail_events (event_id, mission_id, kind, occurred_at)
+             VALUES ('e2', 'm', 'lead_direct_work', 't')",
+            "guardrail_events_kind",
+        );
+        refused_any(
+            &conn,
+            "INSERT INTO guardrail_events (event_id, mission_id, kind, occurred_at)
+             VALUES ('', 'm', 'stale_sha_blocked', 't')",
+        );
+        refused_any(
+            &conn,
+            "INSERT INTO guardrail_events (event_id, mission_id, kind, occurred_at)
+             VALUES (X'6533', 'm', 'stale_sha_blocked', 't')",
+        );
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+                   AND name = 'guardrail_events_mission_idx' AND tbl_name = 'guardrail_events'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("index");
+        assert_eq!(index, 1, "the mission index survives the rebuild");
+    }
+
+    #[test]
+    fn guardrail_events_rebuild_keeps_every_row() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        migrate_through(&mut conn, 12).expect("0012");
+        conn.execute_batch(
+            "INSERT INTO guardrail_events (event_id, mission_id, kind, plan_node_id, detail, occurred_at)
+               VALUES ('e1', 'm', 'stale_sha_blocked', 'n', 'd', 't1'),
+                      (NULL, 'm', 'file_lock_conflict_prevented', NULL, NULL, 't2');",
+        )
+        .expect("legacy rows");
+        migrate(&mut conn).expect("0013");
+        let rows: Vec<String> = conn
+            .prepare(
+                "SELECT event_id || '|' || kind || '|' || COALESCE(plan_node_id, '-') || '|'
+                   || COALESCE(detail, '-') || '|' || occurred_at
+                 FROM guardrail_events ORDER BY occurred_at",
+            )
+            .expect("prepare")
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], "e1|stale_sha_blocked|n|d|t1");
+        assert!(
+            rows[1].starts_with("legacy-")
+                && rows[1].ends_with("|file_lock_conflict_prevented|-|-|t2"),
+            "a legacy NULL id gets a durable one: {}",
+            rows[1]
+        );
+    }
+
+    #[test]
+    fn guardrail_events_fallback_ids_never_collide_with_existing_ids() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        migrate_through(&mut conn, 12).expect("0012");
+        conn.execute_batch(
+            "INSERT INTO guardrail_events (rowid, event_id, mission_id, kind, occurred_at)
+               VALUES (1, NULL, 'm', 'stale_sha_blocked', 't1'),
+                      (2, 'legacy-1', 'm', 'stale_sha_blocked', 't2'),
+                      (3, X'6533', 'm', 'stale_sha_blocked', 't3');",
+        )
+        .expect("legacy rows");
+        migrate(&mut conn).expect("0013");
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT event_id, occurred_at FROM guardrail_events ORDER BY occurred_at")
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        assert_eq!(rows.len(), 3, "every row survives: {rows:?}");
+        assert_eq!(rows[1], ("legacy-1".to_owned(), "t2".to_owned()));
+        let ids: std::collections::BTreeSet<&str> =
+            rows.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids.len(), 3, "the ids are distinct: {rows:?}");
+        assert!(rows.iter().all(|(id, _)| !id.is_empty()));
+    }
+
+    #[test]
+    fn guardrail_events_fallback_ids_never_collide_for_negative_rowids() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        migrate_through(&mut conn, 12).expect("0012");
+        conn.execute_batch(
+            "INSERT INTO guardrail_events (rowid, event_id, mission_id, kind, occurred_at)
+               VALUES (-1, NULL, 'm', 'stale_sha_blocked', 't1'),
+                      (2, 'legacy--1', 'm', 'stale_sha_blocked', 't2');",
+        )
+        .expect("legacy rows");
+        migrate(&mut conn).expect("0013");
+        let rows: Vec<(String, String, String)> = conn
+            .prepare(
+                "SELECT event_id, typeof(event_id), occurred_at FROM guardrail_events ORDER BY occurred_at",
+            )
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        assert_eq!(rows.len(), 2, "every row survives: {rows:?}");
+        assert_eq!(rows[1].0, "legacy--1");
+        assert_ne!(rows[0].0, rows[1].0, "the ids are distinct: {rows:?}");
+        assert!(
+            rows.iter()
+                .all(|(id, ty, _)| !id.is_empty() && ty == "text")
+        );
+    }
+
+    #[test]
+    fn a_predecessor_sentinel_rowid_never_blocks_inserts_or_gets_replaced() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        migrate_through(&mut conn, 12).expect("0012");
+        conn.execute_batch(
+            "INSERT INTO design_approvals (rowid, plan_id, node_id, revision, artifact_kind,
+               artifact_ref, content_digest, gate_state, created_at_ms)
+               VALUES (-1, 'p', 'n', 1, 'external_fig', 'figma://f', 'd', 'pending', 1);",
+        )
+        .expect("predecessor row at rowid -1");
+        migrate(&mut conn).expect("0013");
+        conn.execute_batch(
+            "INSERT INTO design_approvals (plan_id, node_id, revision, artifact_kind, artifact_ref,
+               content_digest, gate_state, created_at_ms)
+               VALUES ('p', 'n2', 1, 'external_fig', 'figma://g', 'd', 'pending', 2);",
+        )
+        .expect("an ordinary insert after a predecessor row at rowid -1");
+        let fresh: i64 = conn
+            .query_row(
+                "SELECT rowid FROM design_approvals WHERE node_id = 'n2'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("fresh row");
+        assert_eq!(fresh, 0, "SQLite allocates max(rowid) + 1");
+        refused_with(
+            &conn,
+            "INSERT OR REPLACE INTO design_approvals (rowid, plan_id, node_id, revision, artifact_kind,
+               artifact_ref, content_digest, gate_state, created_at_ms)
+               VALUES (-1, 'p', 'n3', 1, 'external_fig', 'figma://h', 'e', 'pending', 3)",
+            "design_approvals rowid -1 is reserved",
+        );
+        let kept: (String, String, i64) = conn
+            .query_row(
+                "SELECT node_id, artifact_ref, created_at_ms FROM design_approvals WHERE rowid = -1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("the predecessor row survives");
+        assert_eq!(kept, ("n".into(), "figma://f".into(), 1));
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM design_approvals", [], |row| {
+                row.get(0)
+            })
+            .expect("count");
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn epochs_and_revisions_are_integers() {
+        let conn = wave4_db();
+        local_account(&conn, "l1");
+        conn.execute_batch(
+            "UPDATE account_sources SET home_dev = 10, home_ino = 20, home_chain_pins = '[[1,2],[10,20]]'
+             WHERE account_id = 'l1'",
+        )
+        .expect("initial pin");
+        for generation in ["1.5", "'2x'", "X'02'"] {
+            refused_with(
+                &conn,
+                &format!(
+                    "UPDATE account_sources SET generation = {generation}, home_ino = 99,
+                       home_chain_pins = '[[1,2],[10,99]]' WHERE account_id = 'l1'"
+                ),
+                "account_sources generation must be an integer",
+            );
+            refused_with(
+                &conn,
+                &format!(
+                    "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+                       priority, refresh_owner, home_path, generation, created_at_ms, updated_at_ms)
+                     VALUES ('frac', 'codex', 'frac', 'local', 0, 'local_harness', '/s/f', {generation}, 1, 1)"
+                ),
+                "account_sources generation must be an integer",
+            );
+        }
+        conn.execute_batch(
+            "INSERT INTO model_approval_policies (role, model, require_owner_approval, policy_revision, updated_at_ms)
+               VALUES ('r', 'm', 1, 1, 1);",
+        )
+        .expect("policy");
+        refused_with(
+            &conn,
+            "INSERT INTO model_approval_policies (role, model, require_owner_approval, policy_revision, updated_at_ms)
+               VALUES ('r2', 'm', 1, 1.5, 1)",
+            "model_approval_policies policy_revision must be an integer",
+        );
+        refused_with(
+            &conn,
+            "UPDATE model_approval_policies SET policy_revision = 1.5, require_owner_approval = 0
+             WHERE role = 'r'",
+            "model_approval_policies policy_revision must be an integer",
+        );
+        for (generation, revision) in [("1.5", "1"), ("1", "1.5"), ("'1x'", "1")] {
+            refused_with(
+                &conn,
+                &format!(
+                    "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+                       reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms)
+                     VALUES ('ap', 'r', 's', 'm', 'high', 'l1', {generation}, {revision}, 'pending', 1)"
+                ),
+                "model_approval_bindings epochs are integers",
+            );
+            refused_any(
+                &conn,
+                &format!(
+                    "INSERT INTO model_approval_grants (grant_id, scope, role, route_spec, selected_model,
+                       reasoning_effort, account_id, account_generation, policy_revision, granted_by,
+                       granted_at_ms)
+                     VALUES ('g', 'role', 'r', 's', 'm', 'high', 'l1', {generation}, {revision}, 'owner', 1)"
+                ),
+            );
+        }
+        conn.execute_batch(
+            "INSERT INTO model_approval_grants (grant_id, scope, role, route_spec, selected_model,
+               reasoning_effort, account_id, account_generation, policy_revision, granted_by, granted_at_ms)
+             VALUES ('g', 'role', 'r', 's', 'm', 'high', 'l1', 1, 1, 'owner', 1);",
+        )
+        .expect("an integer grant");
+    }
+
+    #[test]
+    fn legacy_leading_zero_ports_normalize_with_a_generation_bump() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        migrate_through(&mut conn, 12).expect("0012");
+        conn.execute_batch(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, enabled, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms)
+             VALUES ('cp', 'claude', 'cp', 'cliproxy', 0, 0, 'cliproxy', 'https://proxy.test:0443/v1', 'keychain:p', 1, 1),
+                    ('v6', 'claude', 'v6', 'custom', 0, 0, 'none', 'https://[::1]:08443', 'vault:g', 1, 1),
+                    ('v6p', 'claude', 'v6p', 'custom', 0, 0, 'none', 'http://[::1]:00080/a/b', 'vault:g', 1, 1),
+                    ('bare', 'claude', 'bare', 'custom', 0, 0, 'none', 'http://bare.test:080', 'vault:g', 1, 1),
+                    ('ok', 'claude', 'ok', 'custom', 0, 0, 'none', 'https://ok.test:443/v1', 'vault:g', 1, 1),
+                    ('zero', 'claude', 'zero', 'custom', 0, 0, 'none', 'https://zero.test:0000/v1', 'vault:g', 1, 1),
+                    ('big', 'claude', 'big', 'custom', 0, 0, 'none', 'https://big.test:065536', 'vault:g', 1, 1),
+                    ('dot', 'claude', 'dot', 'custom', 0, 0, 'none', 'https://proxy.test.:0443/v1', 'vault:g', 1, 1);",
+        )
+        .expect("legacy accounts");
+        migrate(&mut conn).expect("0013");
+        let row = |id: &str| -> (String, i64) {
+            conn.query_row(
+                "SELECT base_url, generation FROM account_sources WHERE account_id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("row")
+        };
+        assert_eq!(row("cp"), ("https://proxy.test:443/v1".into(), 2));
+        assert_eq!(row("v6"), ("https://[::1]:8443".into(), 2));
+        assert_eq!(row("v6p"), ("http://[::1]:80/a/b".into(), 2));
+        assert_eq!(row("bare"), ("http://bare.test:80".into(), 2));
+        assert_eq!(row("ok"), ("https://ok.test:443/v1".into(), 1));
+        assert_eq!(row("zero"), ("https://zero.test:0000/v1".into(), 1));
+        assert_eq!(row("big"), ("https://big.test:065536".into(), 1));
+        assert_eq!(row("dot"), ("https://proxy.test.:443/v1".into(), 2));
+        conn.execute_batch(
+            "UPDATE account_sources SET base_url = base_url, generation = 3 WHERE account_id = 'dot'",
+        )
+        .expect("the normalized absolute host revalidates");
+        let (base_url, generation) = row("cp");
+        akort_proto::validate_account_source(&v1::AccountSource {
+            kind: Some(v1::AccountSourceKind::Cliproxy as i32),
+            harness_key: "claude".into(),
+            upstream_identity: "cp".into(),
+            base_url: Some(base_url),
+            secret_ref: Some("keychain:p".into()),
+            refresh_owner: Some(v1::AccountRefreshOwner::Cliproxy as i32),
+            generation: generation as u64,
+            ..Default::default()
+        })
+        .expect("the normalized source validates");
+        conn.execute_batch(
+            "UPDATE account_sources SET enabled = 1 WHERE account_id IN ('cp', 'v6')",
+        )
+        .expect("the normalized accounts re-enable");
+    }
+
+    #[test]
+    fn wave4_rowids_are_never_replaced_or_rewritten() {
+        let conn = wave4_db();
+        conn.execute_batch(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, enabled, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms)
+               VALUES ('acct', 'claude', 'org-1', 'cliproxy', 0, 0, 'cliproxy', 'https://p.test', 'keychain:p', 1, 1);
+             INSERT INTO design_approvals (plan_id, node_id, revision, artifact_kind, artifact_ref,
+               content_digest, gate_state, created_at_ms)
+               VALUES ('p', 'n', 1, 'external_fig', 'figma://f', 'd', 'pending', 1);
+             INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id,
+               frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms)
+               VALUES ('b1', 'a', 'm', 'p', '1', '0', 'd', 'https://a.test', 'akort_tab_group', 'pending', 1);
+             INSERT INTO rotation_attempts (attempt_id, agent_id, provider, reason, outcome, started_at_ms)
+               VALUES ('r1', 'a', 'claude', 'x', 'pending', 1);
+             INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+               reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms)
+               VALUES ('ap1', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1);",
+        )
+        .expect("rows");
+        let tables = [
+            (
+                "account_sources",
+                "(rowid, account_id, provider, provider_account_id, source_kind, priority, enabled, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms) VALUES ({rowid}, 'acct2', 'claude', 'org-2', 'custom', 0, 0, 'none', 'https://q.test', 'vault:q', 1, 1)",
+            ),
+            (
+                "design_approvals",
+                "(rowid, plan_id, node_id, revision, artifact_kind, artifact_ref, content_digest, gate_state, created_at_ms) VALUES ({rowid}, 'p', 'n2', 1, 'external_fig', 'figma://g', 'd', 'pending', 1)",
+            ),
+            (
+                "browser_tab_policies",
+                "(rowid, binding_id, actor, mission_id, profile_id, tab_id, frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms) VALUES ({rowid}, 'b2', 'a', 'm', 'p', '2', '0', 'd', 'https://a.test', 'akort_tab_group', 'pending', 1)",
+            ),
+            (
+                "rotation_attempts",
+                "(rowid, attempt_id, agent_id, provider, reason, outcome, started_at_ms) VALUES ({rowid}, 'r2', 'a', 'claude', 'x', 'pending', 1)",
+            ),
+            (
+                "model_approval_bindings",
+                "(rowid, approval_id, role, route_spec, selected_model, reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms) VALUES ({rowid}, 'ap2', 'r2', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1)",
+            ),
+        ];
+        for (table, values) in tables {
+            refused_with(
+                &conn,
+                &format!(
+                    "INSERT OR REPLACE INTO {table} {}",
+                    values.replace("{rowid}", "1")
+                ),
+                &format!("{table} rows are never replaced"),
+            );
+            for statement in ["INSERT", "INSERT OR REPLACE"] {
+                refused_with(
+                    &conn,
+                    &format!(
+                        "{statement} INTO {table} {}",
+                        values.replace("{rowid}", "-1")
+                    ),
+                    &format!("{table} rowid -1 is reserved"),
+                );
+            }
+            refused_with(
+                &conn,
+                &format!("UPDATE OR REPLACE {table} SET rowid = 7"),
+                &format!("{table} rowid is immutable"),
+            );
+            conn.execute_batch(&format!(
+                "INSERT INTO {table} {}",
+                values.replace("{rowid}", "0")
+            ))
+            .unwrap_or_else(|e| panic!("{table}: a fresh rowid 0 inserts: {e}"));
+            refused_with(
+                &conn,
+                &format!(
+                    "INSERT OR REPLACE INTO {table} {}",
+                    values.replace("{rowid}", "0")
+                ),
+                &format!("{table} rows are never replaced"),
+            );
+            refused_with(
+                &conn,
+                &format!("UPDATE OR REPLACE {table} SET rowid = 1 WHERE rowid = 0"),
+                &format!("{table} rowid is immutable"),
+            );
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count");
+            assert_eq!(count, 2, "{table} lost no row");
+        }
+    }
+
+    fn request_binding(
+        conn: &Connection,
+        id: &str,
+        mission: &str,
+        agent: &str,
+        scope: &str,
+    ) -> rusqlite::Result<usize> {
+        conn.execute(
+            "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+               reasoning_effort, account_id, account_generation, policy_revision, state,
+               requested_at_ms, requester_mission_id, requester_agent_id, scope)
+             VALUES (?1, 'implementer', 'implementer/primary', 'm', 'high', 'acct', 1, 1,
+                     'pending', 1, ?2, ?3, ?4)",
+            params![id, mission, agent, scope],
+        )
+    }
+
+    #[test]
+    fn once_bindings_are_scoped_to_their_requester() {
+        let (dir, conn) = daemon_configured_db("once-requester");
+        request_binding(&conn, "b1", "m1", "a1", "once").expect("first requester");
+        request_binding(&conn, "b2", "m2", "a2", "once")
+            .expect("a second requester holds its own live binding");
+        assert!(
+            request_binding(&conn, "b3", "m1", "a1", "once").is_err(),
+            "same requester collides"
+        );
+        refused_with(
+            &conn,
+            "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+               reasoning_effort, account_id, account_generation, policy_revision, state,
+               requested_at_ms, requester_mission_id, requester_agent_id)
+             VALUES ('b1', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1, 'm9', 'a9')",
+            "model_approval_bindings rows are never replaced",
+        );
+        refused_with(
+            &conn,
+            "INSERT OR REPLACE INTO model_approval_bindings (approval_id, role, route_spec,
+               selected_model, reasoning_effort, account_id, account_generation, policy_revision,
+               state, requested_at_ms, requester_mission_id, requester_agent_id)
+             VALUES ('b9', 'implementer', 'implementer/primary', 'm', 'high', 'acct', 1, 1,
+                     'pending', 1, 'm1', 'a1')",
+            "model_approval_bindings rows are never replaced",
+        );
+        approved_binding(&conn, "legacy");
+        let defaults: (String, String, String) = conn
+            .query_row(
+                "SELECT requester_mission_id, requester_agent_id, scope FROM model_approval_bindings WHERE approval_id = 'legacy'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("defaults");
+        assert_eq!(defaults, (String::new(), String::new(), "once".into()));
+        conn.execute(
+            "UPDATE model_approval_bindings SET state = 'approved', decided_at_ms = 2,
+               decided_by = 'owner', scope = 'mission' WHERE approval_id = 'b1'",
+            [],
+        )
+        .expect("approval widens scope to the mission");
+        request_binding(&conn, "b4", "m1", "a1", "once")
+            .expect("a widened binding no longer holds the once key");
+
+        for scope in ["mission", "role"] {
+            refused_with(
+                &conn,
+                &format!(
+                    "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+                       reasoning_effort, account_id, account_generation, policy_revision, state,
+                       requested_at_ms, requester_mission_id, requester_agent_id, scope)
+                     VALUES ('w-{scope}', 'implementer', 'implementer/primary', 'm', 'high', 'acct', 1, 1,
+                             'pending', 1, 'm7', 'a7', '{scope}')"
+                ),
+                "an approval binding starts with once scope",
+            );
+        }
+        refused_with(
+            &conn,
+            "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+               reasoning_effort, account_id, account_generation, policy_revision, state,
+               requested_at_ms, scope)
+             VALUES ('w-forever', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1, 'forever')",
+            "model_approval_bindings_scope",
+        );
+        // Reaches the update guard through a pending non-once row, which only a pre-F400 schema could hold.
+        conn.execute_batch("DROP TRIGGER model_approval_bindings_insert_once")
+            .expect("seed the legacy shape");
+        request_binding(&conn, "x1", "m6", "a6", "mission").expect("a mission-scope request");
+        request_binding(&conn, "x2", "m6", "a6", "once")
+            .expect("a once request by the same requester");
+        refused_with(
+            &conn,
+            "UPDATE OR REPLACE model_approval_bindings SET state = 'approved', decided_at_ms = 2,
+               decided_by = 'owner', scope = 'once' WHERE approval_id = 'x1'",
+            "model_approval_bindings rows are never replaced",
+        );
+        let x2: String = conn
+            .query_row(
+                "SELECT state FROM model_approval_bindings WHERE approval_id = 'x2'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("x2 survives");
+        assert_eq!(x2, "pending");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binding_scope_widens_only_on_approval_and_terminal_bindings_are_frozen() {
+        let conn = wave4_db();
+        request_binding(&conn, "p1", "m1", "a1", "once").expect("pending");
+        refused_any(
+            &conn,
+            "UPDATE model_approval_bindings SET scope = 'role' WHERE approval_id = 'p1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE model_approval_bindings SET requester_agent_id = 'a2' WHERE approval_id = 'p1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE model_approval_bindings SET scope = 'galaxy', state = 'approved', decided_at_ms = 2, decided_by = 'o' WHERE approval_id = 'p1'",
+        );
+        conn.execute(
+            "UPDATE model_approval_bindings SET state = 'approved', decided_at_ms = 2,
+               decided_by = 'owner', scope = 'role' WHERE approval_id = 'p1'",
+            [],
+        )
+        .expect("approve as a role grant");
+        refused_any(
+            &conn,
+            "UPDATE model_approval_bindings SET scope = 'once' WHERE approval_id = 'p1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE model_approval_bindings SET decided_by = 'mallory' WHERE approval_id = 'p1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE model_approval_bindings SET decided_at_ms = 9 WHERE approval_id = 'p1'",
+        );
+        conn.execute(
+            "UPDATE model_approval_bindings SET state = 'used', used_at_ms = 3 WHERE approval_id = 'p1'",
+            [],
+        )
+        .expect("use it");
+        refused_any(
+            &conn,
+            "UPDATE model_approval_bindings SET used_at_ms = 4 WHERE approval_id = 'p1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE model_approval_bindings SET scope = 'mission' WHERE approval_id = 'p1'",
+        );
+
+        request_binding(&conn, "d1", "m2", "a2", "once").expect("pending");
+        conn.execute(
+            "UPDATE model_approval_bindings SET state = 'denied', decided_at_ms = 2, decided_by = 'owner' WHERE approval_id = 'd1'",
+            [],
+        )
+        .expect("deny");
+        refused_any(
+            &conn,
+            "UPDATE model_approval_bindings SET decided_by = 'other' WHERE approval_id = 'd1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE model_approval_bindings SET decided_at_ms = 5 WHERE approval_id = 'd1'",
+        );
+        for id in ["p1", "d1"] {
+            refused_with(
+                &conn,
+                &format!("DELETE FROM model_approval_bindings WHERE approval_id = '{id}'"),
+                "model_approval_bindings rows are never deleted",
+            );
+        }
+    }
+
+    fn grant_sql(id: &str, scope: &str, mission: &str) -> String {
+        format!(
+            "INSERT INTO model_approval_grants (grant_id, scope, mission_id, role, route_spec,
+               selected_model, reasoning_effort, account_id, account_generation, policy_revision,
+               granted_by, granted_at_ms)
+             VALUES ('{id}', '{scope}', {mission}, 'implementer', 'implementer/primary', 'm', 'high',
+                     'acct', 1, 1, 'owner', 1)"
+        )
+    }
+
+    #[test]
+    fn model_approval_grants_bind_scope_and_revoke_once() {
+        let (dir, conn) = daemon_configured_db("approval-grants");
+        conn.execute_batch(&grant_sql("g1", "mission", "'m1'"))
+            .expect("mission grant");
+        conn.execute_batch(&grant_sql("g2", "mission", "'m2'"))
+            .expect("another mission");
+        conn.execute_batch(&grant_sql("g3", "role", "NULL"))
+            .expect("role grant");
+        refused_any(&conn, &grant_sql("g4", "mission", "NULL"));
+        refused_any(&conn, &grant_sql("g4", "role", "'m1'"));
+        refused_any(&conn, &grant_sql("g4", "mission", "''"));
+        refused_any(&conn, &grant_sql("g4", "galaxy", "NULL"));
+        refused_with(
+            &conn,
+            &grant_sql("", "role", "NULL").replace("'m', 'high'", "'m-empty-id', 'high'"),
+            "model_approval_grants_text",
+        );
+        refused_with(
+            &conn,
+            &grant_sql("g4", "role", "NULL")
+                .replace("'owner'", "''")
+                .replace("'m', 'high'", "'m-empty-grantor', 'high'"),
+            "model_approval_grants_text",
+        );
+        assert!(
+            conn.prepare("SELECT rowid FROM model_approval_grants")
+                .is_err(),
+            "model_approval_grants has no implicit rowid to replace"
+        );
+        refused_with(
+            &conn,
+            &grant_sql("g4", "mission", "'m1'"),
+            "model_approval_grants rows are never replaced",
+        );
+        refused_with(
+            &conn,
+            &grant_sql("g4", "role", "NULL"),
+            "model_approval_grants rows are never replaced",
+        );
+        refused_with(
+            &conn,
+            &grant_sql("g1", "mission", "'m9'").replace("INSERT", "INSERT OR REPLACE"),
+            "model_approval_grants rows are never replaced",
+        );
+        refused_any(
+            &conn,
+            &grant_sql("g5", "mission", "'m5'")
+                .replace(
+                    "granted_at_ms)",
+                    "granted_at_ms, revoked_at_ms, revoked_by)",
+                )
+                .replace("'owner', 1)", "'owner', 1, 2, 'owner')"),
+        );
+        refused_any(
+            &conn,
+            "UPDATE model_approval_grants SET revoked_at_ms = 2 WHERE grant_id = 'g1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE model_approval_grants SET revoked_by = '', revoked_at_ms = 2 WHERE grant_id = 'g1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE model_approval_grants SET account_generation = 2 WHERE grant_id = 'g1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE model_approval_grants SET mission_id = 'm7' WHERE grant_id = 'g1'",
+        );
+        conn.execute_batch("UPDATE model_approval_grants SET revoked_at_ms = 2, revoked_by = 'owner' WHERE grant_id = 'g1'")
+            .expect("revoke");
+        refused_any(
+            &conn,
+            "UPDATE model_approval_grants SET revoked_at_ms = NULL, revoked_by = NULL WHERE grant_id = 'g1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE model_approval_grants SET revoked_at_ms = 3 WHERE grant_id = 'g1'",
+        );
+        conn.execute_batch(&grant_sql("g6", "mission", "'m1'"))
+            .expect("re-grant after revocation");
+        for id in ["g1", "g3"] {
+            refused_with(
+                &conn,
+                &format!("DELETE FROM model_approval_grants WHERE grant_id = '{id}'"),
+                "model_approval_grants rows are never deleted",
+            );
+        }
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn local_account(conn: &Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, refresh_owner, home_path, created_at_ms, updated_at_ms)
+             VALUES (?1, 'codex', ?1, 'local', 0, 'local_harness', '/s/a', 1, 1)",
+            params![id],
+        )
+        .expect("local account");
+    }
+
+    #[test]
+    fn local_account_homes_pin_once_and_repin_only_with_a_generation_bump() {
+        let conn = wave4_db();
+        local_account(&conn, "l1");
+        conn.execute_batch(
+            "UPDATE account_sources SET home_dev = 10, home_ino = 20, home_chain_pins = '[[1,2],[10,20]]'
+             WHERE account_id = 'l1'",
+        )
+        .expect("initial pin needs no bump");
+        refused_with(
+            &conn,
+            "UPDATE account_sources SET home_ino = 21 WHERE account_id = 'l1'",
+            "an account binding change must bump its generation",
+        );
+        refused_with(
+            &conn,
+            "UPDATE account_sources SET home_chain_pins = '[[3,4],[10,20]]' WHERE account_id = 'l1'",
+            "an account binding change must bump its generation",
+        );
+        refused_with(
+            &conn,
+            "UPDATE account_sources SET home_ino = 21, generation = 2 WHERE account_id = 'l1'",
+            "a home pin is a complete",
+        );
+        conn.execute_batch(
+            "UPDATE account_sources SET home_ino = 21, home_chain_pins = '[[1,2],[10,21]]',
+               generation = 2 WHERE account_id = 'l1'",
+        )
+        .expect("a re-pin with a bump");
+        refused_any(
+            &conn,
+            "UPDATE account_sources SET home_dev = NULL, home_ino = NULL, generation = 3 WHERE account_id = 'l1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE account_sources SET home_chain_pins = NULL, generation = 3 WHERE account_id = 'l1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE account_sources SET home_dev = 11, home_ino = NULL, generation = 3 WHERE account_id = 'l1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE account_sources SET home_dev = 'x', generation = 3 WHERE account_id = 'l1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE account_sources SET home_chain_pins = '{}', generation = 3 WHERE account_id = 'l1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE account_sources SET home_chain_pins = CAST('[]' AS BLOB), generation = 3 WHERE account_id = 'l1'",
+        );
+
+        local_account(&conn, "l2");
+        refused_any(
+            &conn,
+            "UPDATE account_sources SET home_dev = 1 WHERE account_id = 'l2'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE account_sources SET home_ino = 1 WHERE account_id = 'l2'",
+        );
+        conn.execute(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, refresh_owner, home_path, home_dev, home_ino, home_chain_pins,
+               created_at_ms, updated_at_ms)
+             VALUES ('l3', 'codex', 'l3', 'local', 0, 'local_harness', '/s/b', 1, 2, '[[1,2]]', 1, 1)",
+            [],
+        )
+        .expect("a local account inserted pinned");
+        for (i, (dev, ino, pins, reason)) in [
+            ("10", "20", "NULL"),
+            ("NULL", "NULL", "'[[1,2],[10,20]]'"),
+            ("10", "NULL", "'[[10,20]]'"),
+            ("10", "20", "'[]'"),
+            ("10", "20", "'[[1,\"2\"],[10,20]]'"),
+            ("10", "20", "'[[1,2,3],[10,20]]'"),
+            ("10", "20", "'[1,[10,20]]'"),
+            ("10", "20", "'[[1],[10,20]]'"),
+            ("10", "20", "'[[1.5,2],[10,20]]'"),
+            ("10", "20", "'[[1,2],[99,99]]'"),
+            ("10", "20", "'[[10,20],[1,2]]'"),
+            ("'x'", "20", "'[[10,20]]'"),
+        ]
+        .into_iter()
+        .map(|(dev, ino, pins)| (dev, ino, pins, "a home pin is a complete"))
+        .chain(
+            ["CAST('[[10,20]]' AS BLOB)", "'nope'", "'{\"a\":[10,20]}'"]
+                .map(|pins| ("10", "20", pins, "account_sources_home_chain_pins")),
+        )
+        .enumerate()
+        {
+            let insert = format!(
+                "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+                   priority, refresh_owner, home_path, home_dev, home_ino, home_chain_pins,
+                   created_at_ms, updated_at_ms)
+                 VALUES ('bad-pin-{i}', 'codex', 'bad-pin-{i}', 'local', 0, 'local_harness', '/s/x',
+                         {dev}, {ino}, {pins}, 1, 1)"
+            );
+            refused_with(&conn, &insert, reason);
+            local_account(&conn, &format!("unpinned-{i}"));
+            refused_with(
+                &conn,
+                &format!(
+                    "UPDATE account_sources SET home_dev = {dev}, home_ino = {ino}, home_chain_pins = {pins}
+                     WHERE account_id = 'unpinned-{i}'"
+                ),
+                reason,
+            );
+        }
+        refused_any(
+            &conn,
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, refresh_owner, home_path, home_dev, created_at_ms, updated_at_ms)
+             VALUES ('l4', 'codex', 'l4', 'local', 0, 'local_harness', '/s/c', 1, 1, 1)",
+        );
+        for pins in [
+            "home_dev, home_ino) VALUES ('c1', 'claude', 'c1', 'cliproxy', 0, 'cliproxy', 'https://p.test', 'keychain:p', 1, 1, 1, 2)",
+            "home_chain_pins) VALUES ('c1', 'claude', 'c1', 'cliproxy', 0, 'cliproxy', 'https://p.test', 'keychain:p', 1, 1, '[]')",
+            "home_dev, home_ino, home_chain_pins) VALUES ('c1', 'claude', 'c1', 'cliproxy', 0, 'cliproxy', 'https://p.test', 'keychain:p', 1, 1, 1, 2, '[[1,2]]')",
+        ] {
+            refused_any(
+                &conn,
+                &format!(
+                    "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+                       priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms, {pins}"
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn account_base_urls_carry_a_plain_authority() {
+        let conn = wave4_db();
+        let insert = |id: &str, url: &str| {
+            conn.execute(
+                "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+                   priority, enabled, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'claude', ?1, 'custom', 0, 0, 'none', ?2, 'vault:g', 1, 1)",
+                params![id, url],
+            )
+        };
+        for (i, url) in [
+            "https://proxy.test",
+            "http://127.0.0.1:8000/v1",
+            "https://[::1]:8443/v1",
+            "https://[::1]",
+            "https://h/some/path",
+            "https://gw.test:65535/v1",
+            "https://gw-1.test:1",
+            "https://[2001:db8::1]",
+            "https://[::]:80",
+            "https://[1::]",
+            "https://[::1:2:3:4:5:6:7]",
+            "https://[1:2:3:4:5:6:7::]",
+            "https://[1:2:3:4:5:6::7]",
+            "https://[1:2:3:4:5:6:7:8]",
+            "https://[fe80::abcd]",
+            &format!("https://{}.test", "a".repeat(63)),
+            "https://example.test./v1",
+            "https://proxy.test.:443/v1",
+        ]
+        .iter()
+        .enumerate()
+        {
+            insert(&format!("ok{i}"), url).unwrap_or_else(|e| panic!("{url}: {e}"));
+        }
+        for (i, url) in [
+            "https://host:sk-ant-api03-secret",
+            "https://host:",
+            "https://host:0",
+            "https://host:080",
+            "https://host:65536",
+            "https://host:123456",
+            "https:///v1",
+            "https://:443",
+            "https://[::1",
+            "https://[::1]x",
+            "https://[::1]:",
+            "https://[]:80",
+            "https://[zz::1]",
+            "https://a b.test",
+            "https://a.test/\tx",
+            "https://a.test/\u{85}x",
+            "https://h_x.test",
+            "https://h\u{e9}.test",
+            "https://[:::]",
+            "https://[:]",
+            "https://[1::2::3]",
+            "https://[1:2]",
+            "https://[1:2:3:4:5:6:7::8]",
+            "https://[::1:2:3:4:5:6:7:8]",
+            "https://[1:2:3:4:5:6:7:8:9]",
+            "https://[:1:2:3:4:5:6:7]",
+            "https://[1:2:3:4:5:6:7:]",
+            "https://[12345::1]",
+            "https://example..test",
+            "https://.example.test",
+            "https://./v1",
+            "https://.:443/v1",
+            "https://example.test../v1",
+            "https://.example.test./v1",
+            "https://-bad.test",
+            "https://bad-.test",
+            "https://a.-b.test",
+            &format!("https://{}.test", "a".repeat(64)),
+            &format!("https://{}ab", "a.".repeat(126)),
+        ]
+        .iter()
+        .enumerate()
+        {
+            match insert(&format!("bad{i}"), url) {
+                Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+                    if message.contains("account_sources_base_url") => {}
+                other => panic!("{url:?} must be refused, got {other:?}"),
+            }
+        }
+        refused_any(
+            &conn,
+            "UPDATE account_sources SET base_url = 'https://host:sk-raw', generation = 2 WHERE account_id = 'ok0'",
+        );
+        conn.execute_batch(
+            "UPDATE account_sources SET base_url = 'https://other.test:8443', generation = 2 WHERE account_id = 'ok0'",
+        )
+        .expect("a plain authority change with a bump");
+    }
+
+    #[test]
+    fn wave4_history_is_never_deleted_or_rewritten() {
+        let conn = wave4_db();
+        conn.execute_batch(
+            "INSERT INTO design_approvals (plan_id, node_id, revision, artifact_kind, artifact_ref,
+               content_digest, gate_state, created_at_ms)
+               VALUES ('p', 'n', 1, 'external_fig', 'figma://f', 'd', 'pending', 1);
+             INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id,
+               frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms)
+               VALUES ('b1', 'a', 'm', 'p', '1', '0', 'd', 'https://a.test', 'akort_tab_group', 'pending', 1);
+             INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id, reason, outcome, started_at_ms)
+               VALUES ('r1', 'a', 'claude', 'x', 'cooldown', 'pending', 1);",
+        )
+        .expect("rows");
+        refused_any(
+            &conn,
+            "UPDATE design_approvals SET gate_state = 'waived', approver = 'o', decided_at_ms = 2,
+               waiver_reason = 'skip' WHERE node_id = 'n'",
+        );
+        refused_any(&conn, "DELETE FROM design_approvals");
+        refused_any(
+            &conn,
+            "UPDATE design_approvals SET gate_state = 'approved', approver = '', decided_at_ms = 2 WHERE node_id = 'n'",
+        );
+        for (plan, node, approver) in [
+            ("''", "'n2'", "NULL"),
+            ("'p'", "''", "NULL"),
+            ("'p'", "X'6e33'", "NULL"),
+        ] {
+            refused_any(
+                &conn,
+                &format!(
+                    "INSERT INTO design_approvals (plan_id, node_id, revision, artifact_kind, artifact_ref,
+                       content_digest, gate_state, approver, created_at_ms)
+                     VALUES ({plan}, {node}, 1, 'external_fig', 'figma://f', 'd', 'pending', {approver}, 1)"
+                ),
+            );
+        }
+        refused_any(
+            &conn,
+            "INSERT INTO design_approvals (plan_id, node_id, revision, gate_state, approver,
+               decided_at_ms, waiver_reason, created_at_ms)
+             VALUES ('p', 'w', 1, 'waived', '', 1, 'backend only', 1)",
+        );
+        conn.execute_batch("UPDATE design_approvals SET gate_state = 'revise', approver = 'o', decided_at_ms = 2 WHERE node_id = 'n'")
+            .expect("pending -> revise");
+
+        conn.execute_batch("UPDATE browser_tab_policies SET revoked_at_ms = 2")
+            .expect("revoke");
+        refused_any(&conn, "DELETE FROM browser_tab_policies");
+        for at in 0..8 {
+            let mut values = [
+                "'b9'",
+                "'a'",
+                "'m'",
+                "'p'",
+                "'9'",
+                "'0'",
+                "'d'",
+                "'https://a.test'",
+            ];
+            values[at] = "''";
+            refused_any(
+                &conn,
+                &format!(
+                    "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id,
+                       frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms)
+                     VALUES ({}, 'akort_tab_group', 'pending', 1)",
+                    values.join(", ")
+                ),
+            );
+        }
+
+        refused_any(
+            &conn,
+            "UPDATE rotation_attempts SET outcome = 'switched', finished_at_ms = 2 WHERE attempt_id = 'r1'",
+        );
+        refused_any(
+            &conn,
+            "UPDATE rotation_attempts SET to_account_id = '' WHERE attempt_id = 'r1'",
+        );
+        conn.execute_batch("UPDATE rotation_attempts SET outcome = 'failed', finished_at_ms = 2 WHERE attempt_id = 'r1'")
+            .expect("finish without a target");
+        refused_any(&conn, "DELETE FROM rotation_attempts");
+        for (attempt, agent, provider, from, to) in [
+            ("''", "'a'", "'claude'", "NULL", "NULL"),
+            ("'r2'", "''", "'claude'", "NULL", "NULL"),
+            ("'r2'", "'a'", "''", "NULL", "NULL"),
+            ("'r2'", "'a'", "'claude'", "''", "NULL"),
+            ("'r2'", "'a'", "'claude'", "NULL", "''"),
+            ("X'7232'", "'a'", "'claude'", "NULL", "NULL"),
+        ] {
+            refused_any(
+                &conn,
+                &format!(
+                    "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id,
+                       to_account_id, reason, outcome, started_at_ms)
+                     VALUES ({attempt}, {agent}, {provider}, {from}, {to}, 'x', 'pending', 1)"
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn wave4_text_keys_and_test_ids_refuse_blobs_and_empties() {
+        let conn = wave4_db();
+        for key in ["''", "X'6731'"] {
+            refused_any(
+                &conn,
+                &format!(
+                    "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id,
+                       target_thread_id, target_mission_id, created_at_ms) VALUES ({key}, 'o', 'agent', 'a', 't', 'm', 1)"
+                ),
+            );
+            refused_any(
+                &conn,
+                &format!(
+                    "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+                       priority, refresh_owner, home_path, created_at_ms, updated_at_ms)
+                     VALUES ({key}, 'codex', 'k', 'local', 0, 'local_harness', '/s/k', 1, 1)"
+                ),
+            );
+            refused_any(
+                &conn,
+                &format!(
+                    "INSERT INTO model_approval_policies (role, model, require_owner_approval, policy_revision, updated_at_ms)
+                     VALUES ({key}, 'm', 1, 1, 1)"
+                ),
+            );
+            refused_any(
+                &conn,
+                &format!(
+                    "INSERT INTO model_approval_policies (role, model, require_owner_approval, policy_revision, updated_at_ms)
+                     VALUES ('r', {key}, 1, 1, 1)"
+                ),
+            );
+            refused_any(
+                &conn,
+                &format!(
+                    "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+                       reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms)
+                     VALUES ({key}, 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1)"
+                ),
+            );
+            refused_any(
+                &conn,
+                &format!(
+                    "INSERT INTO update_activations (update_id, listed_at_ms) VALUES ({key}, 1)"
+                ),
+            );
+            refused_any(
+                &conn,
+                &format!(
+                    "INSERT INTO import_sessions (import_id, actor, source_kind, source_path, state,
+                       created_at_ms, updated_at_ms) VALUES ({key}, 'o', 'repo', '/r', 'previewed', 1, 1)"
+                ),
+            );
+        }
+        conn.execute_batch(
+            "INSERT INTO update_activations (update_id, listed_at_ms) VALUES ('u1', 1)",
+        )
+        .expect("activation");
+        refused_any(
+            &conn,
+            "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u1', '', 1)",
+        );
+        refused_any(
+            &conn,
+            "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u1', X'61', 1)",
+        );
+        refused_any(
+            &conn,
+            "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+               reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms,
+               requester_mission_id) VALUES ('ap', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1, X'6d')",
+        );
+
+        let sha = "a".repeat(40);
+        let witness = |plan: &str, node: &str, test_ids: &str| {
+            format!(
+                "INSERT INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids,
+                   red_at_sha, red_exit_code, red_output_digest, red_excerpt, green_at_sha, green_exit_code,
+                   green_output_digest, green_excerpt, head_sha, diffstat, tests_passed, tests_failed, recorded_at)
+                 VALUES ({plan}, {node}, 1, 'c', {test_ids}, '{sha}', 1, 'd', '', '{sha}', 0, 'd', '', '{sha}', '', 1, 0, 1)"
+            )
+        };
+        refused_any(&conn, &witness("'p'", "'n'", "CAST('[\"t\"]' AS BLOB)"));
+        refused_any(&conn, &witness("'p'", "'n'", "jsonb('[\"t\"]')"));
+        refused_any(&conn, &witness("''", "'n'", "'[]'"));
+        refused_any(&conn, &witness("'p'", "''", "'[]'"));
+        refused_any(&conn, &witness("X'70'", "'n'", "'[]'"));
+        conn.execute_batch(&witness("'p'", "'n'", "'[\"t\"]'"))
+            .expect("a text witness");
     }
 }

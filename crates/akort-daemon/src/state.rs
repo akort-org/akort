@@ -83,6 +83,14 @@ macro_rules! tables {
                 Ok(())
             }
         }
+
+        /// Wire limits every emitted change must meet, so no path into the ledger or SyncEvents skips `Entity::admit`.
+        pub(crate) fn admit_change(change: &Change) -> Result<(), String> {
+            match change {
+                $($(Change::$variant(v) => v.admit(),)?)*
+                Change::Receipt(_) | Change::Deleted(_) | Change::Invalidated(_) => Ok(()),
+            }
+        }
     };
 }
 
