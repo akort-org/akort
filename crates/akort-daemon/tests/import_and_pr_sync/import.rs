@@ -2495,28 +2495,30 @@ async fn session_import_quoted_yaml_punctuation_and_json_whitespace_before_delim
         .into_inner()
         .rows;
     assert_eq!(j_rows.len(), 2);
-    let j_combined: String = j_rows
-        .iter()
-        .filter_map(|row| match row.body.as_ref() {
-            Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        !j_combined.contains("123456"),
-        "123456 leaked: {j_combined}"
+    let j_first = match j_rows[0].body.as_ref() {
+        Some(v1::transcript_item::Body::Text(seg)) => seg.text.as_str(),
+        other => panic!("expected text segment: {other:?}"),
+    };
+    let j_first_val: serde_json::Value =
+        serde_json::from_str(j_first).expect("scrubbed JSON row 0 must remain valid JSON");
+    assert_eq!(j_first_val["password"], "[redacted]");
+    assert_eq!(
+        j_first_val["visible"], "keep-me",
+        "whitespace before `,` must not eat adjacent JSON field (F492): {j_first}"
     );
-    assert!(
-        !j_combined.contains("654321"),
-        "654321 leaked: {j_combined}"
-    );
-    assert!(
-        j_combined.contains("\"visible\": \"keep-me\""),
-        "whitespace before `,` must not eat adjacent JSON field (F492): {j_combined}"
-    );
+    assert!(!j_first.contains("123456"), "123456 leaked: {j_first}");
 
-    // 4. Malformed unquoted non-primitive inside a JSON object fails closed.
+    let j_second = match j_rows[1].body.as_ref() {
+        Some(v1::transcript_item::Body::Text(seg)) => seg.text.as_str(),
+        other => panic!("expected text segment: {other:?}"),
+    };
+    let j_second_val: serde_json::Value =
+        serde_json::from_str(j_second).expect("scrubbed JSON row 1 must remain valid JSON");
+    assert_eq!(j_second_val["password"], "[redacted]");
+    assert!(!j_second.contains("654321"), "654321 leaked: {j_second}");
+
+    // 4. Malformed unquoted non-primitive inside `{ ... }` fails `serde_json` and falls back to
+    //    full-line YAML scrubbing so neither `bare-secret` nor any trailing token leaks.
     let malformed_json = source.path().join("malformed-json-unquoted.jsonl");
     std::fs::write(
         &malformed_json,
@@ -2551,15 +2553,125 @@ async fn session_import_quoted_yaml_punctuation_and_json_whitespace_before_delim
     };
     assert!(
         !m_seg.text.contains("bare-secret"),
-        "malformed unquoted value should still be redacted in storage: {}",
+        "malformed unquoted value must be redacted in storage: {}",
         m_seg.text
     );
-    let m_scope =
-        akort_daemon::import::parse_imported_author(&m_seg.author_id).expect("import scope");
     assert!(
-        !m_scope.scrubbed,
-        "malformed unquoted token inside JSON object must fail closed"
+        !m_seg.text.contains("\"other\""),
+        "malformed JSON fallback must scrub the full line through EOL: {}",
+        m_seg.text
     );
+
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn session_import_json_ast_handles_braces_in_comments_and_strings() {
+    let (_dir, daemon) = seeded("import-scrub-json-ast");
+    let source = TestDir::new("import-scrub-json-ast-src");
+    let service = AkortService::new(daemon.clone());
+
+    // 1. A `{` inside a YAML `#` comment must NOT trick a quoted YAML key into JSON delimiter
+    //    mode: the full YAML plain scalar must be redacted with zero tail leakage.
+    let comment_brace = source.path().join("comment-brace-yaml.jsonl");
+    std::fs::write(
+        &comment_brace,
+        "{\"role\":\"user\",\"content\":\"# {\\n\\\"password\\\": comment-yaml-secret, \\\"other\\\": comment-tail-leak\"}\n",
+    )
+    .expect("write comment brace");
+    let cid =
+        import_id(&preview_as(&daemon, &owner(), "session", &canonical(&comment_brace)).await);
+    assert_accepted(&stage(&daemon, &cid).await);
+    let c_thread = commit(&daemon, &cid)
+        .await
+        .result
+        .expect("comment brace thread");
+    let c_rows = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&c_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner sees scrubbed YAML after comment brace")
+        .into_inner()
+        .rows;
+    assert_eq!(c_rows.len(), 1);
+    let c_text = match c_rows[0].body.as_ref() {
+        Some(v1::transcript_item::Body::Text(seg)) => seg.text.as_str(),
+        other => panic!("expected text segment: {other:?}"),
+    };
+    for secret in ["comment-yaml-secret", "comment-tail-leak"] {
+        assert!(
+            !c_text.contains(secret),
+            "brace inside YAML comment caused {secret:?} to leak: {c_text}"
+        );
+    }
+
+    // 2. A `}` inside a valid JSON string value must NOT break JSON mode (both with and without
+    //    whitespace before `,`), preserving `"note"` and `"visible"` intact while scrubbing
+    //    `"password"`.
+    let string_brace = source.path().join("json-string-brace.jsonl");
+    std::fs::write(
+        &string_brace,
+        concat!(
+            "{\"role\":\"user\",\"content\":\"{\\\"note\\\": \\\"contains } brace\\\", \\\"password\\\": 123456 , \\\"visible\\\": \\\"keep-me\\\"}\"}\n",
+            "{\"role\":\"assistant\",\"content\":\"{\\\"note\\\": \\\"another } brace\\\", \\\"password\\\": 654321,\\\"visible\\\": \\\"keep-tight\\\"}\"}\n",
+        ),
+    )
+    .expect("write json string brace");
+    let sid = import_id(&preview_as(&daemon, &owner(), "session", &canonical(&string_brace)).await);
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &sid,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    let s_thread = commit(&daemon, &sid)
+        .await
+        .result
+        .expect("string brace thread");
+    let s_rows = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&s_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner sees scrubbed JSON with braces inside string values")
+        .into_inner()
+        .rows;
+    assert_eq!(s_rows.len(), 2);
+
+    let first_text = match s_rows[0].body.as_ref() {
+        Some(v1::transcript_item::Body::Text(seg)) => seg.text.as_str(),
+        other => panic!("expected text segment: {other:?}"),
+    };
+    let first_val: serde_json::Value =
+        serde_json::from_str(first_text).expect("scrubbed first row must be valid JSON");
+    assert_eq!(first_val["note"], "contains } brace");
+    assert_eq!(first_val["password"], "[redacted]");
+    assert_eq!(first_val["visible"], "keep-me");
+    assert!(!first_text.contains("123456"), "{first_text}");
+
+    let second_text = match s_rows[1].body.as_ref() {
+        Some(v1::transcript_item::Body::Text(seg)) => seg.text.as_str(),
+        other => panic!("expected text segment: {other:?}"),
+    };
+    let second_val: serde_json::Value =
+        serde_json::from_str(second_text).expect("scrubbed second row must be valid JSON");
+    assert_eq!(second_val["note"], "another } brace");
+    assert_eq!(second_val["password"], "[redacted]");
+    assert_eq!(second_val["visible"], "keep-tight");
+    assert!(!second_text.contains("654321"), "{second_text}");
 
     shutdown(daemon);
 }
