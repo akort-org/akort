@@ -173,6 +173,11 @@ impl SemVer {
                     )));
                 }
                 if seg.bytes().all(|b| b.is_ascii_digit()) {
+                    if seg.len() > 1 && seg.starts_with('0') {
+                        return Err(DaemonError::Invalid(format!(
+                            "leading zero in numeric pre-release identifier: {raw:?}"
+                        )));
+                    }
                     pre.push(PreIdent::Numeric(seg.to_owned()));
                 } else {
                     pre.push(PreIdent::AlphaNum(seg.to_owned()));
@@ -539,10 +544,16 @@ pub fn verify_manifest_with(
             manifest.min_schema_version, options.current_schema_version
         )));
     }
-    if manifest.targets.is_empty() {
-        return Err(DaemonError::QuarantineRejected(
-            "manifest targets map cannot be empty".into(),
-        ));
+    if manifest.targets.len() != KNOWN_TARGETS.len()
+        || !KNOWN_TARGETS
+            .iter()
+            .all(|known| manifest.targets.contains_key(*known))
+    {
+        return Err(DaemonError::QuarantineRejected(format!(
+            "manifest targets must contain exactly {:?}, got {:?}",
+            KNOWN_TARGETS,
+            manifest.targets.keys().collect::<Vec<_>>()
+        )));
     }
     let max_size = options.max_artifact_bytes.min(MAX_ARTIFACT_SIZE_BYTES);
     for (target_name, artifact) in &manifest.targets {
@@ -832,10 +843,22 @@ mod tests {
     }
 
     #[test]
-    fn unprovisioned_embedded_key_fails_closed() {
-        assert!(RELEASE_SIGNING_PUBLIC_KEY_B64URL.is_empty());
+    fn empty_or_placeholder_key_fails_closed() {
         assert!(matches!(
-            verify_manifest_json(b"{}"),
+            parse_verifying_key(""),
+            Err(DaemonError::QuarantineRejected(_))
+        ));
+        let empty_opts = ManifestVerifyOptions {
+            public_key_b64url: "",
+            current_version: "1.0.0",
+            current_schema_version: 1,
+            target: "linux-x86_64",
+            allow_http_loopback: false,
+            allow_same_version: false,
+            max_artifact_bytes: MAX_ARTIFACT_SIZE_BYTES,
+        };
+        assert!(matches!(
+            verify_manifest_with(b"{}", &empty_opts),
             Err(DaemonError::QuarantineRejected(_))
         ));
         assert!(parse_verifying_key("REPLACE_WITH_KEY").is_err());
@@ -945,5 +968,8 @@ mod tests {
             SemVer::parse("1.0.0+build.2").unwrap()
         );
         assert!(SemVer::parse("01.0.0").is_err());
+        assert!(SemVer::parse("1.0.0-01").is_err());
+        assert!(SemVer::parse("1.0.0-alpha.01").is_err());
+        assert!(SemVer::parse("1.0.0-0a").is_ok());
     }
 }

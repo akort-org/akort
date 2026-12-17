@@ -29,7 +29,9 @@ pub const ARTIFACT_FILE_NAME: &str = "artifact.bin";
 pub const PARTIAL_FILE_NAME: &str = "artifact.part";
 pub const METADATA_FILE_NAME: &str = "staged.json";
 pub const MAX_STAGE_SIZE_BYTES: u64 = MAX_ARTIFACT_SIZE_BYTES;
+pub const MAX_METADATA_BYTES: u64 = 512 * 1024;
 pub const MAX_REDIRECTS: usize = 5;
+const MAX_RANGE_REQUESTS: usize = 64;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -258,114 +260,142 @@ pub async fn stage_candidate(
     emit_progress(progress, offset, expected_size);
 
     let client = build_http_client(policy.allow_http_loopback, &policy.extra_root_certs_der);
-    let response = {
-        let resp = send_with_redirects(
-            &client,
-            &verified.artifact.url,
-            (offset > 0).then_some(offset),
-            policy.allow_http_loopback,
-            policy.request_timeout,
-            cancel.as_deref_mut(),
-        )
-        .await?;
-        if offset > 0 && resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            offset = 0;
-            hasher = Sha256::new();
-            emit_progress(progress, 0, expected_size);
-            send_with_redirects(
+    let mut written = offset;
+
+    for range_attempt in 0..MAX_RANGE_REQUESTS {
+        if written == expected_size {
+            break;
+        }
+        let response = {
+            let resp = send_with_redirects(
                 &client,
                 &verified.artifact.url,
-                None,
+                (written > 0).then_some(written),
                 policy.allow_http_loopback,
                 policy.request_timeout,
                 cancel.as_deref_mut(),
             )
-            .await?
-        } else {
-            resp
-        }
-    };
+            .await?;
+            if written > 0 && resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                written = 0;
+                hasher = Sha256::new();
+                emit_progress(progress, 0, expected_size);
+                send_with_redirects(
+                    &client,
+                    &verified.artifact.url,
+                    None,
+                    policy.allow_http_loopback,
+                    policy.request_timeout,
+                    cancel.as_deref_mut(),
+                )
+                .await?
+            } else {
+                resp
+            }
+        };
 
-    let status = response.status();
-    let mut file = match (offset > 0, status) {
-        (true, StatusCode::PARTIAL_CONTENT) => {
-            validate_content_range(response.headers(), offset, expected_size)?;
-            if let Some(len) = parse_content_length(response.headers())? {
-                let remaining = expected_size - offset;
-                if len != remaining {
+        let status = response.status();
+        let (mut file, target_end_exclusive) = match (written > 0, status) {
+            (true, StatusCode::PARTIAL_CONTENT) => {
+                let range_end_inclusive =
+                    validate_content_range(response.headers(), written, expected_size)?;
+                let expected_chunk_len = range_end_inclusive - written + 1;
+                if let Some(len) = parse_content_length(response.headers())?
+                    && len != expected_chunk_len
+                {
                     return Err(DaemonError::QuarantineRejected(format!(
-                        "partial response Content-Length {len} does not match remaining {remaining}"
+                        "partial response Content-Length {len} does not match Content-Range length {expected_chunk_len}"
                     )));
                 }
+                let mut f = open_part_for_resume(&part_path).await?;
+                f.set_len(written).await?;
+                f.seek(std::io::SeekFrom::Start(written)).await?;
+                (f, range_end_inclusive + 1)
             }
-            let mut f = open_part_for_resume(&part_path).await?;
-            f.set_len(offset).await?;
-            f.seek(std::io::SeekFrom::Start(offset)).await?;
-            f
-        }
-        (true, StatusCode::OK) => {
-            // Server ignored Range and returned the complete artifact; restart from byte 0.
-            validate_full_content_length(response.headers(), expected_size, effective_max)?;
-            offset = 0;
-            hasher = Sha256::new();
-            emit_progress(progress, 0, expected_size);
-            open_part_fresh(&part_path).await?
-        }
-        (false, StatusCode::OK) => {
-            validate_full_content_length(response.headers(), expected_size, effective_max)?;
-            open_part_fresh(&part_path).await?
-        }
-        (_, other) => {
-            return Err(DaemonError::QuarantineRejected(format!(
-                "update download failed with HTTP {}",
-                other.as_u16()
-            )));
-        }
-    };
+            (true, StatusCode::OK) => {
+                // Server ignored Range and returned the complete artifact; restart from byte 0.
+                validate_full_content_length(response.headers(), expected_size, effective_max)?;
+                written = 0;
+                hasher = Sha256::new();
+                emit_progress(progress, 0, expected_size);
+                (open_part_fresh(&part_path).await?, expected_size)
+            }
+            (false, StatusCode::OK) => {
+                validate_full_content_length(response.headers(), expected_size, effective_max)?;
+                (open_part_fresh(&part_path).await?, expected_size)
+            }
+            (_, other) => {
+                return Err(DaemonError::QuarantineRejected(format!(
+                    "update download failed with HTTP {}",
+                    other.as_u16()
+                )));
+            }
+        };
 
-    let mut written = offset;
-    let mut body = response.into_body();
-    loop {
-        let frame_res =
-            next_frame_with_cancel(&mut body, policy.chunk_timeout, cancel.as_deref_mut()).await;
-        match frame_res {
-            Ok(Some(frame)) => {
-                if let Some(chunk) = frame.data_ref() {
-                    let Some(next_written) = written.checked_add(chunk.len() as u64) else {
-                        drop(file);
-                        let _ = tokio::fs::remove_file(&part_path).await;
-                        return Err(DaemonError::QuarantineRejected(
-                            "update download size overflow".into(),
-                        ));
-                    };
-                    if next_written > expected_size || next_written > effective_max {
-                        drop(file);
-                        let _ = tokio::fs::remove_file(&part_path).await;
-                        return Err(DaemonError::QuarantineRejected(format!(
-                            "update download exceeded declared/max cap ({expected_size} / {effective_max} bytes)"
-                        )));
+        let start_of_segment = written;
+        let mut body = response.into_body();
+        loop {
+            let frame_res =
+                next_frame_with_cancel(&mut body, policy.chunk_timeout, cancel.as_deref_mut())
+                    .await;
+            match frame_res {
+                Ok(Some(frame)) => {
+                    if let Some(chunk) = frame.data_ref() {
+                        let Some(next_written) = written.checked_add(chunk.len() as u64) else {
+                            drop(file);
+                            let _ = tokio::fs::remove_file(&part_path).await;
+                            return Err(DaemonError::QuarantineRejected(
+                                "update download size overflow".into(),
+                            ));
+                        };
+                        if next_written > target_end_exclusive
+                            || next_written > expected_size
+                            || next_written > effective_max
+                        {
+                            drop(file);
+                            let _ = tokio::fs::remove_file(&part_path).await;
+                            return Err(DaemonError::QuarantineRejected(format!(
+                                "update download exceeded declared/max cap ({expected_size} / {effective_max} bytes)"
+                            )));
+                        }
+                        file.write_all(chunk).await?;
+                        hasher.update(chunk);
+                        written = next_written;
+                        emit_progress(progress, written, expected_size);
                     }
-                    file.write_all(chunk).await?;
-                    hasher.update(chunk);
-                    written = next_written;
-                    emit_progress(progress, written, expected_size);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    let _ = file.flush().await;
+                    let _ = file.sync_data().await;
+                    return Err(err);
                 }
             }
-            Ok(None) => break,
-            Err(err) => {
-                // Flush & sync valid prefix bytes so transient interruptions remain resumable.
-                let _ = file.flush().await;
-                let _ = file.sync_data().await;
-                return Err(err);
-            }
+        }
+
+        file.flush().await?;
+        if written < target_end_exclusive {
+            // Preserve valid partial prefix for resumable retry; never promote to artifact.bin.
+            file.sync_data().await?;
+            return Err(DaemonError::QuarantineRejected(format!(
+                "truncated update download: received {written} of {expected_size} bytes"
+            )));
+        }
+        file.sync_all().await?;
+        drop(file);
+
+        if written == expected_size {
+            break;
+        }
+        if written == start_of_segment || range_attempt + 1 == MAX_RANGE_REQUESTS {
+            return Err(DaemonError::QuarantineRejected(format!(
+                "truncated update download after bounded range responses: received {written} of {expected_size} bytes"
+            )));
         }
     }
 
-    file.flush().await?;
     if written < expected_size {
-        // Preserve valid partial prefix for resumable retry; never promote to artifact.bin.
-        file.sync_data().await?;
         return Err(DaemonError::QuarantineRejected(format!(
             "truncated update download: received {written} of {expected_size} bytes"
         )));
@@ -373,16 +403,12 @@ pub async fn stage_candidate(
 
     let actual_sha256 = hex::encode(hasher.finalize());
     if !constant_time_eq_hex(&actual_sha256, &verified.artifact.sha256) {
-        drop(file);
         let _ = tokio::fs::remove_file(&part_path).await;
         return Err(DaemonError::QuarantineRejected(format!(
             "update artifact sha256 mismatch: expected {}, got {actual_sha256}",
             verified.artifact.sha256
         )));
     }
-
-    file.sync_all().await?;
-    drop(file);
 
     commit_part_to_staged(
         &version_dir,
@@ -419,11 +445,16 @@ pub async fn verify_staged_update(
     reject_if_symlink(&meta_path)?;
     reject_if_symlink(&final_path)?;
 
-    let raw_meta = tokio::fs::read(&meta_path).await.map_err(|_| {
-        DaemonError::QuarantineRejected(format!(
-            "staged update metadata missing for version {version}"
-        ))
-    })?;
+    let raw_meta = read_file_bounded_nofollow(&meta_path, MAX_METADATA_BYTES)
+        .await
+        .map_err(|err| match err {
+            DaemonError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                DaemonError::QuarantineRejected(format!(
+                    "staged update metadata missing for version {version}"
+                ))
+            }
+            other => other,
+        })?;
     let mut staged: StagedUpdate = serde_json::from_slice(&raw_meta).map_err(|err| {
         DaemonError::QuarantineRejected(format!("corrupt staged.json for {version}: {err}"))
     })?;
@@ -512,15 +543,25 @@ pub(crate) fn atomic_write_secure_file(target: &Path, bytes: &[u8]) -> Result<()
         opts.mode(0o600);
     }
     let mut file = opts.open(&tmp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let write_res: Result<(), DaemonError> = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
     drop(file);
-    std::fs::rename(&tmp, target)?;
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     fsync_dir(parent)?;
     Ok(())
 }
@@ -535,7 +576,7 @@ async fn commit_part_to_staged(
     progress: Option<&watch::Sender<StageProgress>>,
 ) -> Result<StagedUpdate, DaemonError> {
     // Ensure the partial file is durably synced before atomic rename (also covers pre-existing complete .part).
-    let f = tokio::fs::File::open(part_path).await?;
+    let f = open_readonly_nofollow(part_path).await?;
     f.sync_all().await?;
     drop(f);
 
@@ -588,7 +629,7 @@ async fn inspect_partial_file(
         let _ = tokio::fs::remove_file(part_path).await;
         return Ok((0, Sha256::new()));
     }
-    let mut file = tokio::fs::File::open(part_path).await?;
+    let mut file = open_readonly_nofollow(part_path).await?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; HASH_READ_BUF_BYTES];
     let mut hashed = 0u64;
@@ -608,8 +649,49 @@ async fn inspect_partial_file(
     Ok((hashed, hasher))
 }
 
+pub(crate) async fn read_file_bounded_nofollow(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, DaemonError> {
+    let file = open_readonly_nofollow(path).await?;
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
+        return Err(DaemonError::QuarantineRejected(format!(
+            "updater metadata path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(DaemonError::QuarantineRejected(format!(
+            "updater metadata file exceeds {max_bytes} byte cap: {}",
+            path.display()
+        )));
+    }
+    let mut out = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut out).await?;
+    if out.len() as u64 > max_bytes {
+        return Err(DaemonError::QuarantineRejected(format!(
+            "updater metadata file exceeded {max_bytes} byte cap during read: {}",
+            path.display()
+        )));
+    }
+    Ok(out)
+}
+
+async fn open_readonly_nofollow(path: &Path) -> Result<tokio::fs::File, DaemonError> {
+    reject_if_symlink(path)?;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    Ok(opts.open(path).await?)
+}
+
 async fn hash_file_streaming(path: &Path) -> Result<(u64, String), DaemonError> {
-    let mut file = tokio::fs::File::open(path).await?;
+    let mut file = open_readonly_nofollow(path).await?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; HASH_READ_BUF_BYTES];
     let mut total = 0u64;
@@ -625,11 +707,13 @@ async fn hash_file_streaming(path: &Path) -> Result<(u64, String), DaemonError> 
 }
 
 async fn open_part_fresh(path: &Path) -> Result<tokio::fs::File, DaemonError> {
+    reject_if_symlink(path)?;
     let mut opts = tokio::fs::OpenOptions::new();
     opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
     {
         opts.mode(0o600);
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
     let file = opts.open(path).await?;
     #[cfg(unix)]
@@ -642,11 +726,13 @@ async fn open_part_fresh(path: &Path) -> Result<tokio::fs::File, DaemonError> {
 }
 
 async fn open_part_for_resume(path: &Path) -> Result<tokio::fs::File, DaemonError> {
+    reject_if_symlink(path)?;
     let mut opts = tokio::fs::OpenOptions::new();
     opts.write(true);
     #[cfg(unix)]
     {
         opts.mode(0o600);
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
     Ok(opts.open(path).await?)
 }
@@ -797,13 +883,37 @@ fn resolve_redirect(base: &Uri, location: &str) -> Result<String, DaemonError> {
     let authority = base
         .authority()
         .ok_or_else(|| DaemonError::Invalid("redirect base missing authority".into()))?;
-    if location.starts_with('/') {
-        Ok(format!("{scheme}://{authority}{location}"))
-    } else {
-        Err(DaemonError::QuarantineRejected(format!(
-            "unsupported relative redirect location: {location:?}"
-        )))
+    if let Some(rest) = location.strip_prefix("//") {
+        return Ok(format!("{scheme}://{rest}"));
     }
+    if location.starts_with('/') {
+        return Ok(format!("{scheme}://{authority}{location}"));
+    }
+    // Resolve relative path against base directory (RFC 3986 §5.2.3).
+    let (rel_path, rel_query) = match location.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (location, None),
+    };
+    let base_dir = match base.path().rfind('/') {
+        Some(idx) => &base.path()[..=idx],
+        None => "/",
+    };
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in base_dir.split('/').chain(rel_path.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut resolved = format!("{scheme}://{authority}/{}", segments.join("/"));
+    if let Some(query) = rel_query {
+        resolved.push('?');
+        resolved.push_str(query);
+    }
+    Ok(resolved)
 }
 
 fn parse_content_length(headers: &http::HeaderMap) -> Result<Option<u64>, DaemonError> {
@@ -843,7 +953,7 @@ fn validate_content_range(
     headers: &http::HeaderMap,
     expected_start: u64,
     expected_total: u64,
-) -> Result<(), DaemonError> {
+) -> Result<u64, DaemonError> {
     let raw = headers
         .get(header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
@@ -870,15 +980,15 @@ fn validate_content_range(
     let total: u64 = total_part.parse().map_err(|_| {
         DaemonError::QuarantineRejected(format!("invalid Content-Range total: {raw:?}"))
     })?;
-    let expected_end = expected_total
+    let max_end = expected_total
         .checked_sub(1)
         .ok_or_else(|| DaemonError::QuarantineRejected("empty expected artifact size".into()))?;
-    if start != expected_start || end != expected_end || total != expected_total {
+    if start != expected_start || end < start || end > max_end || total != expected_total {
         return Err(DaemonError::QuarantineRejected(format!(
-            "Content-Range {raw:?} does not match expected bytes {expected_start}-{expected_end}/{expected_total}"
+            "Content-Range {raw:?} does not match expected start {expected_start}..={max_end}/{expected_total}"
         )));
     }
-    Ok(())
+    Ok(end)
 }
 
 fn constant_time_eq_hex(a: &str, b: &str) -> bool {
@@ -899,15 +1009,20 @@ fn emit_progress(
 }
 
 pub(crate) fn ensure_secure_dir(path: &Path) -> Result<(), DaemonError> {
-    if path.exists() {
+    let created = if path.exists() {
         reject_if_symlink(path)?;
+        false
     } else {
         std::fs::create_dir_all(path)?;
-    }
+        true
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    if created && let Some(parent) = path.parent() {
+        fsync_dir(parent)?;
     }
     Ok(())
 }
@@ -948,7 +1063,12 @@ mod tests {
             header::CONTENT_RANGE,
             HeaderValue::from_static("bytes 100-199/200"),
         );
-        assert!(validate_content_range(&headers, 100, 200).is_ok());
+        assert_eq!(validate_content_range(&headers, 100, 200).unwrap(), 199);
+        headers.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 100-149/200"),
+        );
+        assert_eq!(validate_content_range(&headers, 100, 200).unwrap(), 149);
         assert!(validate_content_range(&headers, 99, 200).is_err());
         assert!(validate_content_range(&headers, 100, 201).is_err());
 
@@ -957,5 +1077,17 @@ mod tests {
             HeaderValue::from_static("bytes 100-199/*"),
         );
         assert!(validate_content_range(&headers, 100, 200).is_err());
+
+        let base: Uri = "https://releases.akort.dev/v1/sub/akort.tar.gz"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            resolve_redirect(&base, "../cdn/akort.tar.gz").unwrap(),
+            "https://releases.akort.dev/v1/cdn/akort.tar.gz"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "mirror.tar.gz?token=1").unwrap(),
+            "https://releases.akort.dev/v1/sub/mirror.tar.gz?token=1"
+        );
     }
 }

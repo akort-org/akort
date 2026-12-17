@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Integration tests for signed release manifest verification, resumable artifact staging,
-//! and Owner-only `UpdateService` controls.
+//! post-commit intent dispatch, signed desktop handoff claims, and Owner-only `UpdateService` controls.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -13,8 +13,10 @@ use akort_daemon::error::DaemonError;
 use akort_daemon::fixture::{at, ids};
 use akort_daemon::updater;
 use akort_daemon::updater::control::{
-    UpdaterRuntimeOverrides, consume_desktop_handoff, install_runtime_overrides,
-    read_desktop_handoff, wait_for_active_stage,
+    DesktopHandoffRecord, DesktopHandoffVerifyOptions, UpdaterRuntimeOverrides,
+    consume_desktop_handoff, consume_desktop_handoff_with, dispatch_pending_activation,
+    install_runtime_overrides, read_desktop_handoff, settle_desktop_handoff, wait_for_active_stage,
+    wait_for_post_commit,
 };
 use akort_daemon::updater::manifest::{
     KNOWN_TARGETS, MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, ReleaseManifest, TargetArtifact,
@@ -33,6 +35,7 @@ use bytes::Bytes;
 use ed25519_dalek::{Signer, SigningKey};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 
 struct TempDir(PathBuf);
 
@@ -68,13 +71,17 @@ fn open_seeded_daemon(dir: &TempDir) -> Arc<AkortDaemon> {
 }
 
 fn cmd_meta(actor: &Actor, env_id: &str) -> Option<v1::CommandMeta> {
+    cmd_meta_rev(actor, env_id, 0)
+}
+
+fn cmd_meta_rev(actor: &Actor, env_id: &str, expected_revision: u64) -> Option<v1::CommandMeta> {
     Some(v1::CommandMeta {
         client_request_id: akort_proto::new_request_id(),
         target: Some(v1::Target {
             environment_id: env_id.to_owned(),
             ..Default::default()
         }),
-        expected_revision: 0,
+        expected_revision,
         device_id: actor.device.clone(),
     })
 }
@@ -134,6 +141,17 @@ enum ArtifactBehavior {
     /// Streams chunked bytes without Content-Length that exceed the declared size.
     StreamOversized {
         payload: Vec<u8>,
+    },
+    /// Declares an oversized Content-Length header; body tracks whether it was ever polled.
+    OversizedContentLength {
+        advertised_len: usize,
+        body_polled: Arc<AtomicUsize>,
+    },
+    /// Sends first half, signals `started`, waits on `release`, then sends remainder.
+    GatedStream {
+        full: Vec<u8>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
     },
     /// Redirects to an arbitrary target URL.
     Redirect(String),
@@ -201,7 +219,6 @@ async fn start_mock_server(
                 first_chunk_len,
             } => {
                 if hit == 0 {
-                    // Chunked stream that sends only `first_chunk_len` bytes and terminates early.
                     let prefix = Bytes::copy_from_slice(&full[..first_chunk_len]);
                     let stream = tokio_stream::iter(vec![Ok::<Bytes, std::io::Error>(prefix)]);
                     Response::builder()
@@ -230,7 +247,6 @@ async fn start_mock_server(
                 }
             }
             ArtifactBehavior::StreamOversized { payload } => {
-                // Chunked stream without Content-Length that sends more bytes than declared.
                 let chunks: Vec<Result<Bytes, std::io::Error>> = payload
                     .chunks(1024)
                     .map(|c| Ok(Bytes::copy_from_slice(c)))
@@ -239,6 +255,48 @@ async fn start_mock_server(
                     .status(StatusCode::OK)
                     .body(Body::from_stream(tokio_stream::iter(chunks)))
                     .expect("oversized stream response")
+            }
+            ArtifactBehavior::OversizedContentLength {
+                advertised_len,
+                body_polled,
+            } => {
+                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+                tokio::spawn(async move {
+                    // Only fires if client actually reads the body despite oversized Content-Length.
+                    if tx.send(Ok(Bytes::from(vec![0u8; 64]))).await.is_ok() {
+                        body_polled.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, advertised_len)
+                    .body(Body::from_stream(stream))
+                    .expect("oversized content-length response")
+            }
+            ArtifactBehavior::GatedStream {
+                full,
+                started,
+                release,
+            } => {
+                let split = full.len() / 2;
+                let first = Bytes::copy_from_slice(&full[..split]);
+                let second = Bytes::copy_from_slice(&full[split..]);
+                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+                tokio::spawn(async move {
+                    if tx.send(Ok(first)).await.is_err() {
+                        return;
+                    }
+                    started.notify_waiters();
+                    release.notified().await;
+                    let _ = tx.send(Ok(second)).await;
+                });
+                let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, full.len())
+                    .body(Body::from_stream(stream))
+                    .expect("gated stream response")
             }
             ArtifactBehavior::Redirect(location) => Response::builder()
                 .status(StatusCode::FOUND)
@@ -267,7 +325,7 @@ async fn start_mock_server(
     }
 }
 
-async fn disable_auto_stage(daemon: &AkortDaemon, owner: &Actor) {
+async fn disable_auto_stage(daemon: &AkortDaemon, owner: &Actor) -> u64 {
     let receipt = daemon
         .submit(
             owner,
@@ -285,6 +343,7 @@ async fn disable_auto_stage(daemon: &AkortDaemon, owner: &Actor) {
         .await
         .expect("disable auto_stage");
     assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Completed as i32));
+    receipt.revision
 }
 
 #[tokio::test]
@@ -315,12 +374,20 @@ async fn updater_rpcs_are_no_longer_pending_and_owner_status_succeeds() {
 }
 
 #[test]
-fn unprovisioned_release_key_fails_closed_not_unsupported() {
-    let err = updater::manifest::verify_manifest_json(b"{}")
-        .expect_err("unprovisioned embedded release key must fail closed");
+fn empty_release_key_fails_closed_not_unsupported() {
+    let opts = ManifestVerifyOptions {
+        public_key_b64url: "",
+        current_version: "1.0.0",
+        current_schema_version: 1,
+        target: current_target().expect("host target"),
+        allow_http_loopback: false,
+        allow_same_version: false,
+        max_artifact_bytes: MAX_ARTIFACT_SIZE_BYTES,
+    };
+    let err = verify_manifest_with(b"{}", &opts).expect_err("empty verifying key must fail closed");
     assert!(
-        !matches!(err, DaemonError::Unsupported(_)),
-        "expected fail-closed quarantine/validation error, got {err:?}"
+        matches!(err, DaemonError::QuarantineRejected(_)),
+        "expected fail-closed quarantine error, got {err:?}"
     );
 }
 
@@ -783,7 +850,7 @@ async fn truncated_download_is_rejected_and_resumes_cleanly_on_retry() {
 }
 
 #[tokio::test]
-async fn oversized_download_and_insecure_redirect_are_rejected() {
+async fn oversized_download_content_length_and_insecure_redirect_are_rejected() {
     let dir = TempDir::new("oversized");
     let daemon = open_daemon(&dir);
     let owner = Actor::owner();
@@ -834,7 +901,7 @@ async fn oversized_download_and_insecure_redirect_are_rejected() {
         .expect("over cap check");
     assert_eq!(over_declared.phase, Some(v1::ReceiptPhase::Rejected as i32));
 
-    // 2) Manifest declares 4096 bytes, but server streams 8192 chunked bytes -> aborted mid-stream.
+    // 2) Manifest declares 4096 bytes, server streams 8192 chunked bytes -> aborted mid-stream.
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.4.0",
@@ -870,7 +937,37 @@ async fn oversized_download_and_insecure_redirect_are_rejected() {
     assert!(!version_dir.join("artifact.bin").exists());
     assert!(!version_dir.join("artifact.part").exists());
 
-    // 3) Redirect to non-loopback plain HTTP is rejected.
+    // 3) Server advertises oversized Content-Length -> rejected before streaming body.
+    let body_polled = Arc::new(AtomicUsize::new(0));
+    *server.state.artifact_behavior.lock() = ArtifactBehavior::OversizedContentLength {
+        advertised_len: 9_000,
+        body_polled: body_polled.clone(),
+    };
+    let over_cl = daemon
+        .submit(
+            &owner,
+            v1::StageUpdateRequest {
+                meta: cmd_meta(&owner, daemon.environment_id()),
+                version: "1.4.0".into(),
+            },
+        )
+        .await
+        .expect("oversized content-length stage");
+    assert_eq!(over_cl.phase, Some(v1::ReceiptPhase::Rejected as i32));
+    let status = daemon
+        .read_update_status(&owner, v1::GetUpdateStatusRequest::default())
+        .await
+        .expect("status after oversized Content-Length");
+    assert!(
+        status
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Content-Length")),
+        "expected Content-Length rejection, got {:?}",
+        status.last_error
+    );
+
+    // 4) Redirect to non-loopback plain HTTP is rejected by URL policy (not a downstream network error).
     *server.state.artifact_behavior.lock() =
         ArtifactBehavior::Redirect("http://evil.example.com/payload.tar.gz".into());
     let bad_redir = daemon
@@ -884,6 +981,48 @@ async fn oversized_download_and_insecure_redirect_are_rejected() {
         .await
         .expect("bad redirect stage");
     assert_eq!(bad_redir.phase, Some(v1::ReceiptPhase::Rejected as i32));
+    let status = daemon
+        .read_update_status(&owner, v1::GetUpdateStatusRequest::default())
+        .await
+        .expect("status after insecure redirect");
+    assert!(
+        status
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("update URL must use https")),
+        "expected explicit HTTPS redirect policy rejection, got {:?}",
+        status.last_error
+    );
+
+    // 5) Redirect carrying userinfo is also rejected by URL policy without dialing the target.
+    *server.state.artifact_behavior.lock() =
+        ArtifactBehavior::Redirect("http://user:pass@127.0.0.1:1/payload.tar.gz".into());
+    let userinfo_redir = daemon
+        .submit(
+            &owner,
+            v1::StageUpdateRequest {
+                meta: cmd_meta(&owner, daemon.environment_id()),
+                version: "1.4.0".into(),
+            },
+        )
+        .await
+        .expect("userinfo redirect stage");
+    assert_eq!(
+        userinfo_redir.phase,
+        Some(v1::ReceiptPhase::Rejected as i32)
+    );
+    let status = daemon
+        .read_update_status(&owner, v1::GetUpdateStatusRequest::default())
+        .await
+        .expect("status after userinfo redirect");
+    assert!(
+        status
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("userinfo")),
+        "expected explicit userinfo redirect rejection, got {:?}",
+        status.last_error
+    );
 
     daemon.shutdown();
 }
@@ -995,6 +1134,205 @@ async fn background_auto_stage_supports_opt_out_and_stages_when_enabled() {
 }
 
 #[tokio::test]
+async fn repeated_check_while_auto_staging_does_not_strand_verified_download() {
+    let dir = TempDir::new("repeat-check-inflight");
+    let daemon = open_daemon(&dir);
+    let owner = Actor::owner();
+    let (signing_key, pub_b64) = test_keypair(79);
+
+    let payload = b"in-flight-background-stage-payload-bytes".to_vec();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let server = start_mock_server(
+        Vec::new(),
+        ArtifactBehavior::GatedStream {
+            full: payload.clone(),
+            started: started.clone(),
+            release: release.clone(),
+        },
+    )
+    .await;
+    let artifact_url = format!("{}/akort-release.tar.gz", server.base_url);
+    let manifest_url = format!("{}/release-manifest.json", server.base_url);
+    *server.state.manifest_bytes.lock() = build_signed_manifest(
+        &signing_key,
+        "1.5.1",
+        14,
+        &artifact_url,
+        &sha256_hex(&payload),
+        payload.len() as u64,
+    );
+
+    let _guard = install_runtime_overrides(
+        daemon.state_dir(),
+        UpdaterRuntimeOverrides {
+            public_key_b64url: Some(pub_b64),
+            current_version: Some("1.0.0".into()),
+            allow_http_loopback: true,
+            ..Default::default()
+        },
+    );
+
+    // Check #1 triggers background auto-stage; wait until the first chunk is streaming.
+    let started_wait = started.notified();
+    let check1 = daemon
+        .submit(
+            &owner,
+            v1::CheckForUpdateRequest {
+                meta: cmd_meta(&owner, daemon.environment_id()),
+                manifest_url: Some(manifest_url.clone()),
+            },
+        )
+        .await
+        .expect("check 1");
+    assert_eq!(check1.phase, Some(v1::ReceiptPhase::Completed as i32));
+    started_wait.await;
+
+    // Check #2 arrives while auto-stage is active for the exact same candidate.
+    let check2 = daemon
+        .submit(
+            &owner,
+            v1::CheckForUpdateRequest {
+                meta: cmd_meta(&owner, daemon.environment_id()),
+                manifest_url: Some(manifest_url),
+            },
+        )
+        .await
+        .expect("check 2 while staging");
+    assert_eq!(check2.phase, Some(v1::ReceiptPhase::Completed as i32));
+    assert_eq!(
+        server.state.artifact_hits.load(Ordering::SeqCst),
+        1,
+        "repeated check must reuse active stage instead of duplicating downloads"
+    );
+
+    // Release the second half of the stream and await background stage completion.
+    release.notify_waiters();
+    wait_for_active_stage(daemon.state_dir()).await;
+
+    let status = daemon
+        .read_update_status(&owner, v1::GetUpdateStatusRequest::default())
+        .await
+        .expect("status after repeated check + background completion");
+    assert_eq!(status.phase, Some(v1::UpdatePhase::Staged as i32));
+    assert_eq!(
+        status.staged.as_ref().map(|c| c.version.as_str()),
+        Some("1.5.1")
+    );
+
+    // ApplyUpdate must succeed without stranding the verified download.
+    let apply = daemon
+        .submit(
+            &owner,
+            v1::ApplyUpdateRequest {
+                meta: cmd_meta(&owner, daemon.environment_id()),
+                version: "1.5.1".into(),
+                apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
+                drain_mode: None,
+                grace_secs: None,
+            },
+        )
+        .await
+        .expect("apply after repeated check");
+    assert_eq!(apply.phase, Some(v1::ReceiptPhase::Completed as i32));
+    let handoff = read_desktop_handoff(daemon.state_dir())
+        .await
+        .expect("read handoff")
+        .expect("handoff published");
+    assert_eq!(handoff.version, "1.5.1");
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn active_download_cancellation_stops_staging_and_cleans_artifacts() {
+    let dir = TempDir::new("active-cancel");
+    let daemon = open_daemon(&dir);
+    let owner = Actor::owner();
+    let (signing_key, pub_b64) = test_keypair(81);
+
+    let payload = b"cancellable-in-flight-artifact-bytes".to_vec();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let server = start_mock_server(
+        Vec::new(),
+        ArtifactBehavior::GatedStream {
+            full: payload.clone(),
+            started: started.clone(),
+            release: release.clone(),
+        },
+    )
+    .await;
+    let artifact_url = format!("{}/akort-release.tar.gz", server.base_url);
+    let manifest_url = format!("{}/release-manifest.json", server.base_url);
+    *server.state.manifest_bytes.lock() = build_signed_manifest(
+        &signing_key,
+        "1.5.2",
+        14,
+        &artifact_url,
+        &sha256_hex(&payload),
+        payload.len() as u64,
+    );
+
+    let _guard = install_runtime_overrides(
+        daemon.state_dir(),
+        UpdaterRuntimeOverrides {
+            public_key_b64url: Some(pub_b64),
+            current_version: Some("1.0.0".into()),
+            allow_http_loopback: true,
+            ..Default::default()
+        },
+    );
+
+    let started_wait = started.notified();
+    let check = daemon
+        .submit(
+            &owner,
+            v1::CheckForUpdateRequest {
+                meta: cmd_meta(&owner, daemon.environment_id()),
+                manifest_url: Some(manifest_url),
+            },
+        )
+        .await
+        .expect("check");
+    assert_eq!(check.phase, Some(v1::ReceiptPhase::Completed as i32));
+    started_wait.await;
+
+    // Cancel while the artifact download is blocked mid-stream (release is never notified).
+    let cancel_req = v1::CancelUpdateRequest {
+        meta: cmd_meta(&owner, daemon.environment_id()),
+        version: Some("1.5.2".into()),
+    };
+    let cancel = daemon
+        .submit(&owner, cancel_req.clone())
+        .await
+        .expect("cancel active download");
+    assert_eq!(cancel.phase, Some(v1::ReceiptPhase::Completed as i32));
+    wait_for_post_commit(daemon.state_dir()).await;
+
+    assert!(
+        !daemon.state_dir().join("updates").join("1.5.2").exists(),
+        "cancelled active download directory must be removed"
+    );
+    let status = daemon
+        .read_update_status(&owner, v1::GetUpdateStatusRequest::default())
+        .await
+        .expect("status after active cancel");
+    assert_eq!(status.phase, Some(v1::UpdatePhase::Idle as i32));
+    assert!(status.available.is_none());
+    assert!(status.staged.is_none());
+
+    // Direct replay of CancelUpdate returns the original receipt cleanly.
+    let cancel_replay = daemon
+        .submit(&owner, cancel_req)
+        .await
+        .expect("cancel replay");
+    assert_eq!(cancel_replay.phase, cancel.phase);
+    assert_eq!(cancel_replay.result, cancel.result);
+
+    daemon.shutdown();
+}
+
+#[tokio::test]
 async fn non_owner_callers_are_rejected_on_all_update_rpcs() {
     let dir = TempDir::new("non-owner");
     let daemon = open_seeded_daemon(&dir);
@@ -1030,7 +1368,6 @@ async fn non_owner_callers_are_rejected_on_all_update_rpcs() {
         },
     );
 
-    // Mint the agent token so authz reaches OwnerOnly rather than Unauthenticated.
     let agent_row_env = daemon.environment_id().to_owned();
     for caller in [&device, &agent] {
         let meta = || cmd_meta(caller, &agent_row_env);
@@ -1054,83 +1391,62 @@ async fn non_owner_callers_are_rejected_on_all_update_rpcs() {
             "unexpected code {err:?}"
         );
 
-        let err = daemon
-            .submit(
-                caller,
-                v1::CheckForUpdateRequest {
-                    meta: meta(),
-                    manifest_url: Some(manifest_url.clone()),
-                },
-            )
-            .await
-            .expect_err("non-owner CheckForUpdate");
-        assert!(matches!(
-            err.code(),
-            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated
-        ));
-
-        let err = daemon
-            .submit(
-                caller,
-                v1::StageUpdateRequest {
-                    meta: meta(),
-                    version: "1.9.0".into(),
-                },
-            )
-            .await
-            .expect_err("non-owner StageUpdate");
-        assert!(matches!(
-            err.code(),
-            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated
-        ));
-
-        let err = daemon
-            .submit(
-                caller,
-                v1::ApplyUpdateRequest {
-                    meta: meta(),
-                    version: "1.9.0".into(),
-                    apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
-                    drain_mode: None,
-                    grace_secs: None,
-                },
-            )
-            .await
-            .expect_err("non-owner ApplyUpdate");
-        assert!(matches!(
-            err.code(),
-            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated
-        ));
-
-        let err = daemon
-            .submit(
-                caller,
-                v1::CancelUpdateRequest {
-                    meta: meta(),
-                    version: Some("1.9.0".into()),
-                },
-            )
-            .await
-            .expect_err("non-owner CancelUpdate");
-        assert!(matches!(
-            err.code(),
-            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated
-        ));
-
-        let err = daemon
-            .submit(
-                caller,
-                v1::SetUpdatePolicyRequest {
-                    meta: meta(),
-                    policy: Some(v1::UpdatePolicy::default()),
-                },
-            )
-            .await
-            .expect_err("non-owner SetUpdatePolicy");
-        assert!(matches!(
-            err.code(),
-            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated
-        ));
+        for res in [
+            daemon
+                .submit(
+                    caller,
+                    v1::CheckForUpdateRequest {
+                        meta: meta(),
+                        manifest_url: Some(manifest_url.clone()),
+                    },
+                )
+                .await,
+            daemon
+                .submit(
+                    caller,
+                    v1::StageUpdateRequest {
+                        meta: meta(),
+                        version: "1.9.0".into(),
+                    },
+                )
+                .await,
+            daemon
+                .submit(
+                    caller,
+                    v1::ApplyUpdateRequest {
+                        meta: meta(),
+                        version: "1.9.0".into(),
+                        apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
+                        drain_mode: None,
+                        grace_secs: None,
+                    },
+                )
+                .await,
+            daemon
+                .submit(
+                    caller,
+                    v1::CancelUpdateRequest {
+                        meta: meta(),
+                        version: Some("1.9.0".into()),
+                    },
+                )
+                .await,
+            daemon
+                .submit(
+                    caller,
+                    v1::SetUpdatePolicyRequest {
+                        meta: meta(),
+                        policy: Some(v1::UpdatePolicy::default()),
+                    },
+                )
+                .await,
+        ] {
+            let err = res.expect_err("non-owner command must fail");
+            assert!(matches!(
+                err.code(),
+                tonic::Code::PermissionDenied | tonic::Code::Unauthenticated
+            ));
+        }
     }
     assert_eq!(
         server.state.manifest_hits.load(Ordering::SeqCst),
@@ -1141,8 +1457,238 @@ async fn non_owner_callers_are_rejected_on_all_update_rpcs() {
 }
 
 #[tokio::test]
-async fn desktop_only_apply_writes_verified_handoff_with_zero_daemon_disruption_and_detects_tamper()
-{
+async fn stale_revision_and_replayed_commands_never_leak_side_effects() {
+    let dir = TempDir::new("stale-rev-no-leak");
+    let daemon = open_daemon(&dir);
+    let owner = Actor::owner();
+    let (signing_key, pub_b64) = test_keypair(91);
+    let activation_calls = Arc::new(AtomicUsize::new(0));
+    let activation_calls_hook = activation_calls.clone();
+
+    let payload = b"revision-guarded-artifact-v1.6.5".to_vec();
+    let expected_sha = sha256_hex(&payload);
+    let server = start_mock_server(Vec::new(), ArtifactBehavior::Full(payload.clone())).await;
+    let artifact_url = format!("{}/akort-release.tar.gz", server.base_url);
+    let manifest_url = format!("{}/release-manifest.json", server.base_url);
+    *server.state.manifest_bytes.lock() = build_signed_manifest(
+        &signing_key,
+        "1.6.5",
+        14,
+        &artifact_url,
+        &expected_sha,
+        payload.len() as u64,
+    );
+
+    let _guard = install_runtime_overrides(
+        daemon.state_dir(),
+        UpdaterRuntimeOverrides {
+            public_key_b64url: Some(pub_b64),
+            current_version: Some("1.0.0".into()),
+            allow_http_loopback: true,
+            activation_hook: Some(Arc::new(move |_| {
+                activation_calls_hook.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })),
+            ..Default::default()
+        },
+    );
+
+    let policy_rev = disable_auto_stage(&daemon, &owner).await;
+
+    // Stale expected_revision on CheckForUpdate must not mutate state or download.
+    let stale_check = daemon
+        .submit(
+            &owner,
+            v1::CheckForUpdateRequest {
+                meta: cmd_meta_rev(&owner, daemon.environment_id(), policy_rev + 99),
+                manifest_url: Some(manifest_url.clone()),
+            },
+        )
+        .await
+        .expect("stale check");
+    assert_eq!(stale_check.phase, Some(v1::ReceiptPhase::Rejected as i32));
+    assert_eq!(
+        stale_check.issue.and_then(|i| i.code),
+        Some(v1::IssueCode::RevisionConflict as i32)
+    );
+
+    let check = daemon
+        .submit(
+            &owner,
+            v1::CheckForUpdateRequest {
+                meta: cmd_meta_rev(&owner, daemon.environment_id(), policy_rev),
+                manifest_url: Some(manifest_url),
+            },
+        )
+        .await
+        .expect("check");
+    assert_eq!(check.phase, Some(v1::ReceiptPhase::Completed as i32));
+
+    let stage = daemon
+        .submit(
+            &owner,
+            v1::StageUpdateRequest {
+                meta: cmd_meta_rev(&owner, daemon.environment_id(), check.revision),
+                version: "1.6.5".into(),
+            },
+        )
+        .await
+        .expect("stage");
+    assert_eq!(stage.phase, Some(v1::ReceiptPhase::Completed as i32));
+    let staged_rev = stage.revision;
+
+    // 1) Stale CancelUpdate must NOT delete the staged artifact on disk.
+    let stale_cancel = daemon
+        .submit(
+            &owner,
+            v1::CancelUpdateRequest {
+                meta: cmd_meta_rev(&owner, daemon.environment_id(), staged_rev - 1),
+                version: Some("1.6.5".into()),
+            },
+        )
+        .await
+        .expect("stale cancel");
+    assert_eq!(stale_cancel.phase, Some(v1::ReceiptPhase::Rejected as i32));
+    assert_eq!(
+        stale_cancel.issue.and_then(|i| i.code),
+        Some(v1::IssueCode::RevisionConflict as i32)
+    );
+    wait_for_post_commit(daemon.state_dir()).await;
+    assert!(
+        daemon
+            .state_dir()
+            .join("updates")
+            .join("1.6.5")
+            .join("artifact.bin")
+            .exists(),
+        "rejected stale CancelUpdate must never delete staged artifact"
+    );
+
+    // 2) Stale ApplyUpdate(DesktopOnly) must NOT publish desktop-handoff.json.
+    let stale_desktop = daemon
+        .submit(
+            &owner,
+            v1::ApplyUpdateRequest {
+                meta: cmd_meta_rev(&owner, daemon.environment_id(), staged_rev - 1),
+                version: "1.6.5".into(),
+                apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
+                drain_mode: None,
+                grace_secs: None,
+            },
+        )
+        .await
+        .expect("stale desktop apply");
+    assert_eq!(stale_desktop.phase, Some(v1::ReceiptPhase::Rejected as i32));
+    assert_eq!(
+        stale_desktop.issue.and_then(|i| i.code),
+        Some(v1::IssueCode::RevisionConflict as i32)
+    );
+    wait_for_post_commit(daemon.state_dir()).await;
+    assert!(
+        !daemon
+            .state_dir()
+            .join("updates")
+            .join("desktop-handoff.json")
+            .exists(),
+        "rejected stale ApplyUpdate must never publish desktop handoff"
+    );
+
+    // 3) Stale ApplyUpdate(Daemon) must NOT commit activation intent or fire activation hook.
+    let stale_daemon = daemon
+        .submit(
+            &owner,
+            v1::ApplyUpdateRequest {
+                meta: cmd_meta_rev(&owner, daemon.environment_id(), staged_rev - 1),
+                version: "1.6.5".into(),
+                apply_target: Some(v1::UpdateApplyTarget::Daemon as i32),
+                drain_mode: None,
+                grace_secs: None,
+            },
+        )
+        .await
+        .expect("stale daemon apply");
+    assert_eq!(stale_daemon.phase, Some(v1::ReceiptPhase::Rejected as i32));
+    assert_eq!(
+        stale_daemon.issue.and_then(|i| i.code),
+        Some(v1::IssueCode::RevisionConflict as i32)
+    );
+    assert!(
+        dispatch_pending_activation(&daemon)
+            .await
+            .expect("no pending activation")
+            .is_none()
+    );
+    assert_eq!(activation_calls.load(Ordering::SeqCst), 0);
+
+    // 4) Valid ApplyUpdate(DesktopOnly) publishes exact update_id; exact & conflicting replays preserve it.
+    let apply_meta = cmd_meta_rev(&owner, daemon.environment_id(), staged_rev);
+    let apply_req = v1::ApplyUpdateRequest {
+        meta: apply_meta.clone(),
+        version: "1.6.5".into(),
+        apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
+        drain_mode: None,
+        grace_secs: None,
+    };
+    let apply = daemon
+        .submit(&owner, apply_req.clone())
+        .await
+        .expect("valid desktop apply");
+    assert_eq!(apply.phase, Some(v1::ReceiptPhase::Completed as i32));
+    let winning_update_id = apply
+        .result
+        .as_ref()
+        .expect("winning update ref")
+        .id
+        .clone();
+
+    let handoff_before = read_desktop_handoff(daemon.state_dir())
+        .await
+        .expect("read winning handoff")
+        .expect("winning handoff present");
+    assert_eq!(handoff_before.update_id, winning_update_id);
+
+    // Exact replay: identical receipt AND published handoff still has the exact winning update_id.
+    let replay = daemon
+        .submit(&owner, apply_req)
+        .await
+        .expect("exact replay");
+    assert_eq!(replay.result, apply.result);
+    let handoff_after_replay = read_desktop_handoff(daemon.state_dir())
+        .await
+        .expect("read handoff after replay")
+        .expect("handoff still present");
+    assert_eq!(handoff_after_replay.update_id, winning_update_id);
+
+    // Conflicting replay (same client_request_id, different version): IdempotencyConflict, handoff untouched.
+    let conflict = daemon
+        .submit(
+            &owner,
+            v1::ApplyUpdateRequest {
+                meta: apply_meta,
+                version: "9.9.9".into(),
+                apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
+                drain_mode: None,
+                grace_secs: None,
+            },
+        )
+        .await
+        .expect("conflicting replay");
+    assert_eq!(conflict.phase, Some(v1::ReceiptPhase::Rejected as i32));
+    assert_eq!(
+        conflict.issue.and_then(|i| i.code),
+        Some(v1::IssueCode::IdempotencyConflict as i32)
+    );
+    let handoff_after_conflict = read_desktop_handoff(daemon.state_dir())
+        .await
+        .expect("read handoff after conflict")
+        .expect("handoff untouched");
+    assert_eq!(handoff_after_conflict.update_id, winning_update_id);
+
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn desktop_only_apply_signed_anchor_exclusive_claim_and_settle() {
     let dir = TempDir::new("desktop-apply");
     let daemon = open_daemon(&dir);
     let owner = Actor::owner();
@@ -1167,7 +1713,7 @@ async fn desktop_only_apply_writes_verified_handoff_with_zero_daemon_disruption_
     let _guard = install_runtime_overrides(
         daemon.state_dir(),
         UpdaterRuntimeOverrides {
-            public_key_b64url: Some(pub_b64),
+            public_key_b64url: Some(pub_b64.clone()),
             current_version: Some("1.0.0".into()),
             allow_http_loopback: true,
             activation_hook: Some(Arc::new(move |_| {
@@ -1203,17 +1749,18 @@ async fn desktop_only_apply_writes_verified_handoff_with_zero_daemon_disruption_
         .expect("stage");
     assert_eq!(stage.phase, Some(v1::ReceiptPhase::Completed as i32));
 
-    // Apply desktop-only: writes verified handoff record with 0 daemon disruption.
-    let apply_meta = cmd_meta(&owner, daemon.environment_id());
-    let apply_req = v1::ApplyUpdateRequest {
-        meta: apply_meta,
-        version: "1.7.0".into(),
-        apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
-        drain_mode: None,
-        grace_secs: None,
-    };
+    // Apply desktop-only: writes verified signed handoff record with 0 daemon disruption.
     let apply = daemon
-        .submit(&owner, apply_req.clone())
+        .submit(
+            &owner,
+            v1::ApplyUpdateRequest {
+                meta: cmd_meta(&owner, daemon.environment_id()),
+                version: "1.7.0".into(),
+                apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
+                drain_mode: None,
+                grace_secs: None,
+            },
+        )
         .await
         .expect("desktop apply");
     assert_eq!(apply.phase, Some(v1::ReceiptPhase::Completed as i32));
@@ -1222,14 +1769,7 @@ async fn desktop_only_apply_writes_verified_handoff_with_zero_daemon_disruption_
         0,
         "desktop-only apply must never invoke daemon activation"
     );
-
-    // Idempotent replay of the exact same request returns the original receipt without duplicating handoff.
-    let replay = daemon
-        .submit(&owner, apply_req)
-        .await
-        .expect("desktop apply replay");
-    assert_eq!(replay.phase, Some(v1::ReceiptPhase::Completed as i32));
-    assert_eq!(replay.result, apply.result);
+    let expected_update_id = apply.result.as_ref().expect("update ref").id.clone();
 
     let status = daemon
         .read_update_status(&owner, v1::GetUpdateStatusRequest::default())
@@ -1240,40 +1780,117 @@ async fn desktop_only_apply_writes_verified_handoff_with_zero_daemon_disruption_
         status.pending_target,
         Some(v1::UpdateApplyTarget::DesktopOnly as i32)
     );
-    assert!(status.active_update_id.is_some());
-
-    // Desktop supervisor reads and consumes the verified handoff record.
-    let read_rec = read_desktop_handoff(daemon.state_dir())
-        .await
-        .expect("read handoff")
-        .expect("handoff present");
-    assert!(!read_rec.daemon_disruption);
-    assert_eq!(read_rec.version, "1.7.0");
-    assert_eq!(read_rec.sha256, expected_sha);
-    assert_eq!(read_rec.size_bytes, payload.len() as u64);
-
-    let consumed = consume_desktop_handoff(daemon.state_dir())
-        .await
-        .expect("consume handoff")
-        .expect("handoff consumed");
-    assert_eq!(consumed, read_rec);
-    assert!(
-        read_desktop_handoff(daemon.state_dir())
-            .await
-            .expect("empty after consume")
-            .is_none()
+    assert_eq!(
+        status.active_update_id.as_deref(),
+        Some(expected_update_id.as_str())
     );
 
-    // Post-stage disk tampering must be caught before writing a new handoff record!
-    let artifact_path = daemon
+    // Desktop version floor enforcement: an installed desktop already on 1.7.0 rejects downgrade/re-install.
+    let floor_opts = DesktopHandoffVerifyOptions {
+        public_key_b64url: &pub_b64,
+        current_desktop_version: "1.7.0",
+        current_schema_version: 14,
+        target: current_target().expect("host target"),
+        allow_http_loopback: true,
+    };
+    let floor_err =
+        akort_daemon::updater::control::read_desktop_handoff_with(daemon.state_dir(), &floor_opts)
+            .await
+            .expect_err("desktop version floor must reject non-upgrade");
+    assert!(matches!(floor_err, DaemonError::QuarantineRejected(_)));
+
+    // Two concurrent consumers race to claim the handoff: strictly ONE wins, the other gets None.
+    let dir_a = daemon.state_dir().to_path_buf();
+    let dir_b = daemon.state_dir().to_path_buf();
+    let (res_a, res_b) = tokio::join!(
+        consume_desktop_handoff(&dir_a),
+        consume_desktop_handoff(&dir_b),
+    );
+    let claimed: Vec<DesktopHandoffRecord> = [res_a.expect("claim a"), res_b.expect("claim b")]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(
+        claimed.len(),
+        1,
+        "atomic exclusive claim must return the handoff to strictly one consumer"
+    );
+    assert_eq!(claimed[0].update_id, expected_update_id);
+    assert!(!claimed[0].daemon_disruption);
+    assert_eq!(claimed[0].sha256, expected_sha);
+
+    // Settle Applying -> Idle after the desktop swap completes.
+    assert!(
+        settle_desktop_handoff(&daemon, &expected_update_id)
+            .await
+            .expect("settle desktop handoff")
+    );
+    let settled_status = daemon
+        .read_update_status(&owner, v1::GetUpdateStatusRequest::default())
+        .await
+        .expect("status after settle");
+    assert_eq!(settled_status.phase, Some(v1::UpdatePhase::Idle as i32));
+    assert!(settled_status.active_update_id.is_none());
+
+    // Re-apply and forge desktop-handoff.json + staged.json + artifact.bin consistently with an unsigned payload:
+    // consumption MUST reject because signed_manifest_json does not authenticate the forged digest!
+    let apply2 = daemon
+        .submit(
+            &owner,
+            v1::ApplyUpdateRequest {
+                meta: cmd_meta(&owner, daemon.environment_id()),
+                version: "1.7.0".into(),
+                apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
+                drain_mode: None,
+                grace_secs: None,
+            },
+        )
+        .await
+        .expect("second apply");
+    assert_eq!(apply2.phase, Some(v1::ReceiptPhase::Completed as i32));
+    wait_for_post_commit(daemon.state_dir()).await;
+
+    let forged_bytes = b"attacker-substituted-desktop-binary".to_vec();
+    let forged_sha = sha256_hex(&forged_bytes);
+    let version_dir = daemon.state_dir().join("updates").join("1.7.0");
+    std::fs::write(version_dir.join("artifact.bin"), &forged_bytes).expect("forge bin");
+    let mut staged_meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(version_dir.join("staged.json")).unwrap()).unwrap();
+    staged_meta["sha256"] = serde_json::Value::String(forged_sha.clone());
+    staged_meta["size_bytes"] = serde_json::Value::from(forged_bytes.len() as u64);
+    std::fs::write(
+        version_dir.join("staged.json"),
+        serde_json::to_vec(&staged_meta).unwrap(),
+    )
+    .expect("forge staged.json");
+    let handoff_path = daemon
         .state_dir()
         .join("updates")
-        .join("1.7.0")
-        .join("artifact.bin");
-    let mut tampered = std::fs::read(&artifact_path).expect("read artifact");
-    tampered[0] ^= 0x01;
-    std::fs::write(&artifact_path, &tampered).expect("tamper artifact");
+        .join("desktop-handoff.json");
+    let mut handoff_json: DesktopHandoffRecord =
+        serde_json::from_slice(&std::fs::read(&handoff_path).unwrap()).unwrap();
+    handoff_json.sha256 = forged_sha;
+    handoff_json.size_bytes = forged_bytes.len() as u64;
+    std::fs::write(&handoff_path, serde_json::to_vec(&handoff_json).unwrap())
+        .expect("forge handoff.json");
 
+    let forged_err = consume_desktop_handoff_with(
+        daemon.state_dir(),
+        &DesktopHandoffVerifyOptions {
+            public_key_b64url: &pub_b64,
+            current_desktop_version: "1.0.0",
+            current_schema_version: 14,
+            target: current_target().expect("host target"),
+            allow_http_loopback: true,
+        },
+    )
+    .await
+    .expect_err(
+        "forged handoff + staged.json + artifact.bin must fail signed manifest verification",
+    );
+    assert!(matches!(forged_err, DaemonError::QuarantineRejected(_)));
+
+    // Post-stage tamper before ApplyUpdate must also fail closed and write no handoff record.
     let tampered_apply = daemon
         .submit(
             &owner,
@@ -1295,14 +1912,8 @@ async fn desktop_only_apply_writes_verified_handoff_with_zero_daemon_disruption_
         tampered_apply.issue.and_then(|i| i.code),
         Some(v1::IssueCode::GateBlocked as i32)
     );
-    assert!(
-        !daemon
-            .state_dir()
-            .join("updates")
-            .join("desktop-handoff.json")
-            .exists(),
-        "tampered artifact must never produce a handoff record"
-    );
+    wait_for_post_commit(daemon.state_dir()).await;
+    assert!(!handoff_path.exists());
 
     // Cancel cleans up staged version directory and resets phase to Idle.
     let cancel = daemon
@@ -1316,7 +1927,8 @@ async fn desktop_only_apply_writes_verified_handoff_with_zero_daemon_disruption_
         .await
         .expect("cancel");
     assert_eq!(cancel.phase, Some(v1::ReceiptPhase::Completed as i32));
-    assert!(!daemon.state_dir().join("updates").join("1.7.0").exists());
+    wait_for_post_commit(daemon.state_dir()).await;
+    assert!(!version_dir.exists());
     let final_status = daemon
         .read_update_status(&owner, v1::GetUpdateStatusRequest::default())
         .await
@@ -1327,7 +1939,7 @@ async fn desktop_only_apply_writes_verified_handoff_with_zero_daemon_disruption_
 }
 
 #[tokio::test]
-async fn daemon_apply_hands_verified_candidate_to_updater_activate() {
+async fn daemon_apply_commits_verified_intent_and_dispatches_to_updater_activate() {
     let dir = TempDir::new("daemon-apply");
     let daemon = open_daemon(&dir);
     let owner = Actor::owner();
@@ -1347,9 +1959,8 @@ async fn daemon_apply_hands_verified_candidate_to_updater_activate() {
         payload.len() as u64,
     );
 
-    // Phase 1: Without an activation hook, daemon ApplyUpdate verifies the candidate and
-    // calls the real `updater::activate::begin_daemon_activation` (currently stub -> Unsupported).
-    {
+    // Phase 1: Unstaged rejected with NotFound; staged commits Accepted intent; real dispatch hits activate stub.
+    let committed_update_id = {
         let _guard = install_runtime_overrides(
             daemon.state_dir(),
             UpdaterRuntimeOverrides {
@@ -1373,7 +1984,6 @@ async fn daemon_apply_hands_verified_candidate_to_updater_activate() {
             .expect("check");
         assert_eq!(check.phase, Some(v1::ReceiptPhase::Completed as i32));
 
-        // Unstaged version is rejected with NotFound before reaching updater::activate.
         let unstaged = daemon
             .submit(
                 &owner,
@@ -1405,30 +2015,43 @@ async fn daemon_apply_hands_verified_candidate_to_updater_activate() {
             .expect("stage");
         assert_eq!(stage.phase, Some(v1::ReceiptPhase::Completed as i32));
 
-        let real_stub = daemon
+        let apply = daemon
             .submit(
                 &owner,
                 v1::ApplyUpdateRequest {
                     meta: cmd_meta(&owner, daemon.environment_id()),
                     version: "1.8.0".into(),
                     apply_target: Some(v1::UpdateApplyTarget::Daemon as i32),
-                    drain_mode: Some(v1::UpdateDrainMode::WaitActiveTurns as i32),
-                    grace_secs: Some(30),
+                    drain_mode: Some(v1::UpdateDrainMode::HibernateNow as i32),
+                    grace_secs: Some(15),
                 },
             )
             .await
-            .expect("daemon apply to activate stub");
-        assert_eq!(real_stub.phase, Some(v1::ReceiptPhase::Rejected as i32));
-        assert_eq!(
-            real_stub.issue.and_then(|i| i.code),
-            Some(v1::IssueCode::Unsupported as i32)
-        );
-    }
+            .expect("daemon apply intent");
+        assert_eq!(apply.phase, Some(v1::ReceiptPhase::Accepted as i32));
 
-    // Phase 2: With activation succeeding, daemon ApplyUpdate hands the verified ActivationPlan
-    // and commits UpdatePhase::Draining with UpdateApplyTarget::Daemon.
+        // Real post-commit dispatch calls `updater::activate::begin_daemon_activation` (currently stub -> Unsupported).
+        let stub_err = dispatch_pending_activation(&daemon)
+            .await
+            .expect_err("real activate stub returns Unsupported");
+        assert!(matches!(stub_err, DaemonError::Unsupported(_)));
+
+        apply.result.expect("update ref").id
+    };
+
+    // Phase 2: Tampering artifact.bin before dispatch fails closed without invoking activation.
     let handed_plans = Arc::new(Mutex::new(Vec::new()));
     let handed_plans_hook = handed_plans.clone();
+    let artifact_path = daemon
+        .state_dir()
+        .join("updates")
+        .join("1.8.0")
+        .join("artifact.bin");
+    let original_bytes = std::fs::read(&artifact_path).expect("read artifact");
+    let mut tampered_bytes = original_bytes.clone();
+    tampered_bytes[0] ^= 0x80;
+    std::fs::write(&artifact_path, &tampered_bytes).expect("tamper artifact");
+
     {
         let _guard = install_runtime_overrides(
             daemon.state_dir(),
@@ -1444,20 +2067,26 @@ async fn daemon_apply_hands_verified_candidate_to_updater_activate() {
             },
         );
 
-        let apply = daemon
-            .submit(
-                &owner,
-                v1::ApplyUpdateRequest {
-                    meta: cmd_meta(&owner, daemon.environment_id()),
-                    version: "1.8.0".into(),
-                    apply_target: Some(v1::UpdateApplyTarget::Daemon as i32),
-                    drain_mode: Some(v1::UpdateDrainMode::HibernateNow as i32),
-                    grace_secs: Some(15),
-                },
-            )
+        let tamper_err = dispatch_pending_activation(&daemon)
             .await
-            .expect("daemon apply");
-        assert_eq!(apply.phase, Some(v1::ReceiptPhase::Accepted as i32));
+            .expect_err("tampered artifact must fail before activation");
+        assert!(matches!(tamper_err, DaemonError::QuarantineRejected(_)));
+        assert!(handed_plans.lock().is_empty());
+
+        // Restore genuine bytes -> post-commit dispatch fires ONCE and subsequent call is a no-op.
+        std::fs::write(&artifact_path, &original_bytes).expect("restore artifact");
+        let dispatched = dispatch_pending_activation(&daemon)
+            .await
+            .expect("dispatch activation");
+        assert_eq!(dispatched.as_deref(), Some(committed_update_id.as_str()));
+
+        let duplicate = dispatch_pending_activation(&daemon)
+            .await
+            .expect("idempotent second dispatch");
+        assert!(
+            duplicate.is_none(),
+            "post-commit activation dispatch must be idempotent per update_id"
+        );
     }
 
     {
@@ -1475,7 +2104,10 @@ async fn daemon_apply_hands_verified_candidate_to_updater_activate() {
         status.pending_target,
         Some(v1::UpdateApplyTarget::Daemon as i32)
     );
-    assert!(status.active_update_id.is_some());
+    assert_eq!(
+        status.active_update_id.as_deref(),
+        Some(committed_update_id.as_str())
+    );
     assert!(
         !daemon
             .state_dir()
