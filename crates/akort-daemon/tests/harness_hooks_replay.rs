@@ -83,6 +83,23 @@ async fn rig(label: &str) -> Rig {
         agent.state = Some(v1::AgentState::Waiting as i32);
         tx.put(agent);
         store::put_live_pin(tx, &seeded);
+        // F520: the dispatch gate needs a complete route identity and a healthy account.
+        let mut pin = tx.get::<v1::Pin>(&seeded.agent_id).cloned().expect("pin");
+        if let Some(route) = pin.route.as_mut() {
+            route.model_key = "claude-sonnet".into();
+            route.pool_key = "claude-pool".into();
+        }
+        tx.put(pin);
+        if tx.get::<v1::Account>(&seeded.account_key).is_none() {
+            tx.put(v1::Account {
+                r#ref: Some(tx.make_ref("accounts", &seeded.account_key, 1)),
+                harness_key: seeded.harness_key.clone(),
+                label: seeded.account_key.clone(),
+                status: Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+                health: Some(v1::AccountHealth::Healthy as i32),
+                ..Default::default()
+            });
+        }
         store::put_handle(
             tx,
             &SessionHandle {

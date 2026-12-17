@@ -655,7 +655,13 @@ commands! {
         selection: r.selection.clone(),
         selection_ref: r.selection_ref.clone(),
     };
-    AdoptAgentRequest => requires_admission, admit crate::design::gate::admit_adopt_agent => crate::design::gate::adopt_agent_command;
+    AdoptAgentRequest => requires_admission, auth |r, _id| CommandAction::PlanEdit {
+        patch_ref: Some(v1::Ref {
+            kind: "owner".into(),
+            id: r.agent_id.clone(),
+            ..Default::default()
+        }),
+    }, admit crate::design::gate::admit_adopt_agent => crate::design::gate::adopt_agent_command;
     AttachDesignRequest => requires_admission, redact source, validate admit::attach_design, admit crate::design::gate::admit_attach_design => crate::design::gate::attach_design_command;
     ApproveDesignRequest => crate::design::gate::approve_design_command, auth |_r, _id| CommandAction::OwnerOnly("ApproveDesignRequest"), validate admit::approve_design;
     ReviseDesignRequest => crate::design::gate::revise_design_command, auth |_r, _id| CommandAction::OwnerOnly("ReviseDesignRequest"), redact feedback, validate admit::revise_design;
@@ -763,6 +769,41 @@ impl Command for v1::SetAccountStatusRequest {
     }
 }
 
+/// The read viewer for `actor`, resolving an agent's effective role class and allowlist from `sql`.
+fn read_viewer<'a>(sql: &rusqlite::Connection, actor: &'a Actor) -> authz::Viewer<'a> {
+    let (role, allow) = match &actor.kind {
+        ActorKind::Agent { role_key, .. } => (
+            authz::effective_role_class(sql, role_key),
+            authz::role_allowlist(sql, role_key),
+        ),
+        _ => (None, None),
+    };
+    authz::Viewer::new(actor, role, allow)
+}
+
+/// Normalizes `target`'s node selector (`node_id` / `entity_id`, which must agree) in place and
+/// returns the `ReadScope::Plan` bound to exactly that selector, so authz and query never diverge.
+pub(crate) fn canonical_plan_read_scope(target: &mut v1::Target) -> Result<ReadScope, Status> {
+    let node = target.node_id.as_deref().filter(|id| !id.is_empty());
+    let entity = target.entity_id.as_deref().filter(|id| !id.is_empty());
+    let node_id = match (node, entity) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(Status::invalid_argument(
+                "target.node_id and target.entity_id disagree",
+            ));
+        }
+        (Some(id), _) | (_, Some(id)) => Some(id.to_owned()),
+        (None, None) => None,
+    };
+    target.mission_id = target.mission_id.take().filter(|id| !id.is_empty());
+    target.node_id.clone_from(&node_id);
+    target.entity_id.clone_from(&node_id);
+    Ok(ReadScope::Plan {
+        mission_id: target.mission_id.clone(),
+        node_id,
+    })
+}
+
 pub struct AkortDaemon {
     pub(crate) store: Store,
     pub(crate) clock: Arc<dyn Clock>,
@@ -789,6 +830,7 @@ pub struct AkortDaemon {
     mesh: mesh::MeshRuntime,
     mesh_work_root: Option<PathBuf>,
     workspaces: Option<Arc<crate::harness::workspace::WorkspaceResolver>>,
+    verify: plan_engine::verify::VerifyConfig,
 }
 
 /// Contained git refuses sandbox paths that overlap the state dir, so the work root never may.
@@ -1053,6 +1095,7 @@ impl AkortDaemon {
             mesh,
             mesh_work_root,
             workspaces: config.workspaces,
+            verify: config.verify,
         }))
     }
 
@@ -1403,6 +1446,10 @@ impl AkortDaemon {
         &self.store.process_effects_notify
     }
 
+    pub fn verify_config(&self) -> &plan_engine::verify::VerifyConfig {
+        &self.verify
+    }
+
     pub(crate) fn cut(&self) -> ReadCut {
         ReadCut {
             env: self.store.env.clone(),
@@ -1482,14 +1529,7 @@ impl AkortDaemon {
                 let tx = conn.unchecked_transaction()?;
                 let state = state_arc.read();
                 let result = authz::verify_actor_active_in_tx(&tx, &state, &actor).and_then(|()| {
-                    let (role, allow) = match &actor.kind {
-                        ActorKind::Agent { role_key, .. } => (
-                            authz::effective_role_class(&tx, role_key),
-                            authz::role_allowlist(&tx, role_key),
-                        ),
-                        _ => (None, None),
-                    };
-                    let viewer = authz::Viewer::new(&actor, role, allow);
+                    let viewer = read_viewer(&tx, &actor);
                     authz::authorize_read(&state, &viewer, &scope)?;
                     read(&state, &tx).map_err(Status::from)
                 });
@@ -1504,18 +1544,36 @@ impl AkortDaemon {
         actor: &Actor,
         request: v1::ListThreadReadGrantsRequest,
     ) -> Result<v1::ListThreadReadGrantsResponse, Status> {
-        let scope = ReadScope::Thread {
-            thread_id: request
-                .window
-                .as_ref()
-                .and_then(|window| window.target.as_ref())
-                .and_then(|target| target.entity_id.clone()),
-        };
-        let actor_for_read = actor.clone();
-        self.read_state_and_sql_authorized(actor, scope, move |_state, sql| {
-            crate::authz::cross_read::list_thread_read_grants(sql, &actor_for_read, &request)
-        })
-        .await
+        crate::authz::cross_read::normalize_grant_thread_selector(&request)
+            .map_err(Status::from)?;
+        let state_arc = self.store.state.clone();
+        let actor = actor.clone();
+        self.store
+            .read_sql(move |conn| {
+                let tx = conn.unchecked_transaction()?;
+                // Pin the WAL snapshot and authorize under the projection lock, then scan grants without it.
+                let authorized = {
+                    let state = state_arc.read();
+                    crate::authz::cross_read::read_cut_from_sql(&tx)
+                        .map_err(Status::from)
+                        .and_then(|_| authz::verify_actor_active_in_tx(&tx, &state, &actor))
+                        .and_then(|()| {
+                            let viewer = read_viewer(&tx, &actor);
+                            authz::authorize_read(
+                                &state,
+                                &viewer,
+                                &ReadScope::Thread { thread_id: None },
+                            )
+                        })
+                };
+                let result = authorized.and_then(|()| {
+                    crate::authz::cross_read::list_thread_read_grants(&tx, &actor, &request)
+                        .map_err(Status::from)
+                });
+                tx.rollback()?;
+                Ok(result)
+            })
+            .await?
     }
 
     pub async fn read_design_gate(
@@ -1523,10 +1581,14 @@ impl AkortDaemon {
         actor: &Actor,
         target: v1::Target,
     ) -> Result<v1::DesignGate, Status> {
-        let scope = ReadScope::Plan {
-            mission_id: target.mission_id.clone(),
-            node_id: target.entity_id.clone(),
-        };
+        // Same selector rule as `get_design_gate`: `entity_id` is required and must agree with `node_id`.
+        if target.entity_id.as_deref().is_none_or(str::is_empty) {
+            return Err(Status::invalid_argument(
+                "target.entity_id is required for DesignGate reads",
+            ));
+        }
+        let target = crate::design::gate::canonical_design_gate_target(&target)?;
+        let scope = crate::design::gate::design_gate_read_scope(&target)?;
         self.read_state_and_sql_authorized(actor, scope, move |state, sql| {
             crate::design::gate::get_design_gate(state, sql, &target)
         })
@@ -1582,19 +1644,18 @@ impl AkortDaemon {
     pub async fn read_tab_bindings(
         &self,
         actor: &Actor,
-        request: v1::ListTabBindingsRequest,
+        mut request: v1::ListTabBindingsRequest,
     ) -> Result<v1::ListTabBindingsResponse, Status> {
-        let scope = ReadScope::Plan {
-            mission_id: request
-                .window
-                .as_ref()
-                .and_then(|window| window.target.as_ref())
-                .and_then(|target| target.mission_id.clone()),
-            node_id: request
-                .window
-                .as_ref()
-                .and_then(|window| window.target.as_ref())
-                .and_then(|target| target.entity_id.clone()),
+        let scope = match request
+            .window
+            .as_mut()
+            .and_then(|window| window.target.as_mut())
+        {
+            Some(target) => canonical_plan_read_scope(target)?,
+            None => ReadScope::Plan {
+                mission_id: None,
+                node_id: None,
+            },
         };
         let actor_for_read = actor.clone();
         self.read_state_and_sql_authorized(actor, scope, move |_state, sql| {
@@ -1603,12 +1664,24 @@ impl AkortDaemon {
         .await
     }
 
+    /// `fetch_artifact_with_verify_config` binds `ReadScope::Artifacts` to the validated `artifact_id` and `target.mission_id`.
     pub async fn read_artifact(
         &self,
         actor: &Actor,
         request: &v1::FetchArtifactRequest,
     ) -> Result<crate::artifacts::ArtifactChunkStream, Status> {
-        crate::artifacts::fetch_artifact(self, actor, request).await
+        crate::artifacts::fetch_artifact_with_verify_config(self, actor, request, &self.verify)
+            .await
+    }
+
+    pub async fn invoke_browser_tool(
+        &self,
+        actor: &Actor,
+        mut request: v1::BrowserToolRequest,
+    ) -> Result<v1::BrowserToolResponse, Status> {
+        let scope = canonical_plan_read_scope(request.target.get_or_insert_default())?;
+        self.read_authorized(actor, scope, |_| ()).await?;
+        crate::browser::invoke_browser_tool(self, actor, request).await
     }
 
     pub async fn submit<C: Command>(
@@ -1644,6 +1717,8 @@ impl AkortDaemon {
             ));
         }
         let action = request.auth_action(&identity);
+        let replay_request_id = identity.request_id.clone();
+        let replay_request_bytes = request.idempotency_bytes();
         let peer_command = mesh::policy::PeerCommand::extract(actor, ctx, &request);
         let fresh_peer_command = peer_command.clone();
         let actor_for_guard = actor.clone();
@@ -1654,7 +1729,7 @@ impl AkortDaemon {
             device: actor.device.clone(),
             request_id: identity.request_id,
             target: Some(identity.target),
-            request: request.idempotency_bytes(),
+            request: replay_request_bytes.clone(),
             redacted_request: request.ledger_bytes(),
         };
         let authorize: Arc<AuthorizeCheck> = Arc::new(move |sql, state| {
@@ -1664,12 +1739,17 @@ impl AkortDaemon {
                 return Ok(());
             }
             authz::verify_actor_active_in_tx(sql, state, &actor_for_guard)?;
-            authz::authorize_command_with_sql(
+            authz::authorize_command_with_replay(
                 Some(sql),
                 state,
                 &actor_for_guard,
                 &action,
                 &target_for_guard,
+                Some(authz::ReplayContext {
+                    method: C::METHOD,
+                    client_request_id: &replay_request_id,
+                    request_bytes: &replay_request_bytes,
+                }),
             )?;
             // Runs inside the writer's IMMEDIATE tx before replay: retryable, never recorded.
             if let ActorKind::Agent { agent_id, .. } = &actor_for_guard.kind
@@ -5189,6 +5269,152 @@ mod tests {
             .await
             .expect_err("agent actor cannot update roles");
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        daemon.shutdown();
+    }
+
+    #[test]
+    fn canonical_plan_read_scope_binds_one_node_selector() {
+        let mut agreeing = v1::Target {
+            mission_id: Some(String::new()),
+            node_id: Some(ids::NODE_MAP_VIEW.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            canonical_plan_read_scope(&mut agreeing).expect("node_id only"),
+            ReadScope::Plan {
+                mission_id: None,
+                node_id: Some(ids::NODE_MAP_VIEW.into()),
+            }
+        );
+        assert_eq!(agreeing.entity_id.as_deref(), Some(ids::NODE_MAP_VIEW));
+        let mut conflicting = v1::Target {
+            node_id: Some(ids::NODE_MAP_VIEW.into()),
+            entity_id: Some(ids::NODE_ROUTE_REPLAY.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            canonical_plan_read_scope(&mut conflicting)
+                .expect_err("node_id vs entity_id")
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    #[tokio::test]
+    async fn wave4_reads_bind_scope_to_the_normalized_selector() {
+        let dir = TempDir::new("wave4-read-selectors");
+        let daemon = open_seeded(&dir);
+        let owner = Actor::owner();
+        let (agent, _) = auth_agent(
+            &daemon,
+            "tok-wave4-selectors",
+            ids::AGENT_COORDINATOR,
+            "coordinator",
+            ids::MISSION_LIVE,
+        )
+        .await;
+        let gate_target = |mission: &str, node: Option<&str>, entity: Option<&str>| v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            mission_id: Some(mission.into()),
+            node_id: node.map(Into::into),
+            entity_id: entity.map(Into::into),
+            ..Default::default()
+        };
+
+        for actor in [&owner, &agent] {
+            let disagree = gate_target(
+                ids::MISSION_LIVE,
+                Some(ids::NODE_MAP_VIEW),
+                Some(ids::NODE_ROUTE_REPLAY),
+            );
+            assert_eq!(
+                daemon
+                    .read_design_gate(actor, disagree)
+                    .await
+                    .expect_err("design gate node_id vs entity_id")
+                    .code(),
+                tonic::Code::InvalidArgument
+            );
+            let grants = v1::ListThreadReadGrantsRequest {
+                window: Some(v1::Window {
+                    target: Some(v1::Target {
+                        thread_id: Some(ids::THREAD_COORDINATOR.into()),
+                        entity_id: Some(ids::THREAD_MAP_VIEW.into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            };
+            assert_eq!(
+                daemon
+                    .read_thread_read_grants(actor, grants)
+                    .await
+                    .expect_err("grants thread_id vs entity_id")
+                    .code(),
+                tonic::Code::InvalidArgument
+            );
+            let tabs = v1::ListTabBindingsRequest {
+                window: Some(v1::Window {
+                    target: Some(gate_target(
+                        ids::MISSION_LIVE,
+                        Some(ids::NODE_MAP_VIEW),
+                        Some(ids::NODE_ROUTE_REPLAY),
+                    )),
+                    ..Default::default()
+                }),
+            };
+            assert_eq!(
+                daemon
+                    .read_tab_bindings(actor, tabs)
+                    .await
+                    .expect_err("tab bindings node_id vs entity_id")
+                    .code(),
+                tonic::Code::InvalidArgument
+            );
+        }
+
+        let foreign_mission = gate_target(ids::MISSION_SEARCH, None, Some(ids::NODE_MAP_VIEW));
+        assert_eq!(
+            daemon
+                .read_design_gate(&agent, foreign_mission.clone())
+                .await
+                .expect_err("agent cannot authorize a foreign mission")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .read_design_gate(&owner, foreign_mission)
+                .await
+                .expect_err("node outside the named mission")
+                .code(),
+            tonic::Code::FailedPrecondition,
+            "get_design_gate rejects a node outside target.mission_id as Rejected(NotFound)"
+        );
+        assert_eq!(
+            daemon
+                .read_design_gate(
+                    &agent,
+                    gate_target(ids::MISSION_LIVE, Some(ids::NODE_MAP_VIEW), None)
+                )
+                .await
+                .expect_err("node_id-only selector is refused like get_design_gate")
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        let canonical = gate_target(
+            ids::MISSION_LIVE,
+            Some(ids::NODE_MAP_VIEW),
+            Some(ids::NODE_MAP_VIEW),
+        );
+        let gate = daemon
+            .read_design_gate(&agent, canonical)
+            .await
+            .expect("agreeing selector reads the same node it authorized");
+        let resolved = gate.target.expect("gate target");
+        assert_eq!(resolved.node_id.as_deref(), Some(ids::NODE_MAP_VIEW));
+        assert_eq!(resolved.entity_id.as_deref(), Some(ids::NODE_MAP_VIEW));
+
         daemon.shutdown();
     }
 

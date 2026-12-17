@@ -1392,7 +1392,8 @@ mod stop_and_steer {
     };
     use akort_daemon::process::{Liveness, ProcessHost, ProcfsHost};
     use akort_daemon::state::{
-        AccountMeta, ActiveAttempt, AgentMeta, AttemptKey, AttemptKind, AttemptPhase, DaemonState,
+        AccountEndpoint, AccountMeta, ActiveAttempt, AgentMeta, AttemptKey, AttemptKind,
+        AttemptPhase, DaemonState,
     };
     use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
     use parking_lot::Mutex;
@@ -1693,6 +1694,11 @@ mod stop_and_steer {
                     pool_key: "pool".into(),
                     aimd_window: 8,
                     aimd_capacity: 8,
+                    // The dispatch gate fingerprints a local-v1 account's endpoint and refuses without one.
+                    endpoint: (harness == "local-v1").then(|| AccountEndpoint {
+                        url: "http://127.0.0.1:9".into(),
+                        secret: None,
+                    }),
                     ..Default::default()
                 },
             );

@@ -266,6 +266,14 @@ fn claim_next(tx: &mut Tx) -> Result<Option<Claim>, Rejection> {
                         && lock.ownership_version <= attestation.scope_grant_version
                 })
                 .filter_map(|lock| canonical_scope(&lock.canonical_path))
+                // Paths dirty at adoption predate the lane's work, so they are exempt as exact files.
+                .chain(
+                    bound
+                        .binding
+                        .adopted_dirty
+                        .iter()
+                        .filter_map(|path| canonical_path(path)),
+                )
                 .collect(),
         );
         let spec = AttemptSpec {
@@ -2331,5 +2339,163 @@ mod tests {
             Some("OUT_OF_SCOPE:web/client.v2/App.tsx")
         );
         daemon_unmarked.shutdown();
+    }
+
+    /// Records a live adoption of the lane by `owner` at `sha` with its stamp, as `AdoptAgent` does.
+    async fn adopt(daemon: &AkortDaemon, owner: &str, sha: &str, dirty: &[&str]) {
+        let (owner, sha) = (owner.to_owned(), sha.to_owned());
+        let dirty: Vec<String> = dirty.iter().map(|path| (*path).to_owned()).collect();
+        let live = daemon
+            .host(move |tx| {
+                let mut node = tx.get::<v1::PlanNode>(LANE).cloned().expect("lane");
+                node.owner = owner.clone();
+                tx.put(node);
+                tx.internal().node_design_adoption.insert(
+                    LANE.into(),
+                    crate::state::NodeDesignAdoption {
+                        adopted_at_sha: Some(sha),
+                        adopted_by: Some(owner),
+                        dirty_snapshot: dirty,
+                        ..Default::default()
+                    },
+                );
+                tx.sql
+                    .execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1:')",
+                        params![format!("adopt.owner_epoch.{LANE}")],
+                    )
+                    .map_err(sql_error)?;
+                crate::plan_engine::has_live_adoption_with_stamp(
+                    tx.state(),
+                    tx.sql,
+                    "mission-verify",
+                    LANE,
+                )
+            })
+            .await
+            .expect("host")
+            .expect("adopt");
+        assert!(live, "the seeded adoption must be live with a valid stamp");
+    }
+
+    #[tokio::test]
+    async fn a_baseline_disagreeing_with_the_adoption_sha_is_rejected() {
+        let root = TempDir::new("adopt-baseline");
+        let (repo, base, head) = rename_repo(&root.0);
+        let daemon = verify_daemon(&root.0, &repo, None).await;
+        adopt(&daemon, "agent-adopter", &base, &[]).await;
+        let request = verify_request(&daemon, &head, &head);
+        let decided = daemon
+            .host(move |tx| plan_verify_lane(tx, &request).map(drop))
+            .await
+            .expect("host");
+        assert_eq!(
+            decided.expect_err("un-adopted baseline").code(),
+            Some(v1::IssueCode::InvalidArgument)
+        );
+        let attempt = verify(&daemon, &base, &head).await;
+        let row = daemon
+            .host(move |tx| Ok(attempt_row(tx, &attempt)?.expect("row").binding))
+            .await
+            .expect("host")
+            .expect("binding");
+        assert_eq!(row.adopted_at_sha.as_deref(), Some(base.as_str()));
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn paths_dirty_at_adoption_are_not_out_of_scope_but_new_unowned_paths_are() {
+        let root = TempDir::new("adopt-dirty");
+        let repo = root.0.join("repo");
+        fs::create_dir_all(&repo).expect("repo dir");
+        sh_git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "one\n").expect("write");
+        fs::write(repo.join("notes.txt"), "draft\n").expect("write");
+        let base = commit_all(&repo, "base");
+        fs::write(repo.join("a.txt"), "ONE\n").expect("write");
+        fs::write(repo.join("notes.txt"), "draft two\n").expect("write");
+        let head = commit_all(&repo, "own work plus preexisting notes");
+        fs::write(repo.join("c.txt"), "new\n").expect("write");
+        let wider = commit_all(&repo, "new unowned path");
+
+        let unadopted_root = TempDir::new("adopt-dirty-none");
+        let unadopted = verify_daemon(&unadopted_root.0, &repo, None).await;
+        verify(&unadopted, &base, &head).await;
+        let outcome = run_one(&unadopted, &config(&unadopted_root.0), StopAt::Settled)
+            .await
+            .expect("run")
+            .expect("claimed");
+        assert_eq!(outcome.reason.as_deref(), Some("OUT_OF_SCOPE:notes.txt"));
+        unadopted.shutdown();
+
+        let daemon = verify_daemon(&root.0, &repo, None).await;
+        let config = config(&root.0);
+        adopt(&daemon, "agent-adopter", &base, &["./notes.txt"]).await;
+        verify(&daemon, &base, &head).await;
+        let outcome = run_one(&daemon, &config, StopAt::Settled)
+            .await
+            .expect("run")
+            .expect("claimed");
+        assert!(
+            outcome.passed,
+            "preexisting dirty path is exempt: {outcome:?}"
+        );
+
+        verify(&daemon, &base, &wider).await;
+        let outcome = run_one(&daemon, &config, StopAt::Settled)
+            .await
+            .expect("run")
+            .expect("claimed");
+        assert_eq!(outcome.reason.as_deref(), Some("OUT_OF_SCOPE:c.txt"));
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_reassignment_or_readoption_after_verify_stales_the_attempt() {
+        let root = TempDir::new("adopt-stale");
+        let (repo, base, head) = rename_repo(&root.0);
+        let daemon = verify_daemon(&root.0, &repo, None).await;
+        let config = config(&root.0);
+        adopt(&daemon, "agent-adopter", &base, &[]).await;
+
+        let reassigned = verify(&daemon, &base, &head).await;
+        daemon
+            .host(|tx| {
+                let mut node = tx.get::<v1::PlanNode>(LANE).cloned().expect("lane");
+                node.owner = "agent-other".into();
+                tx.put(node);
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("reassign");
+        let settled = daemon
+            .host(move |tx| settle_attempt(tx, LANE, &reassigned, true))
+            .await
+            .expect("host");
+        assert_eq!(
+            settled.expect_err("reassigned").code(),
+            Some(v1::IssueCode::StaleTurn)
+        );
+        assert!(
+            run_one(&daemon, &config, StopAt::Settled)
+                .await
+                .expect("run")
+                .is_none(),
+            "claim retires the stale intent"
+        );
+
+        adopt(&daemon, "agent-adopter", &base, &[]).await;
+        let readopted = verify(&daemon, &base, &head).await;
+        adopt(&daemon, "agent-adopter", &head, &[]).await;
+        let settled = daemon
+            .host(move |tx| settle_attempt(tx, LANE, &readopted, true))
+            .await
+            .expect("host");
+        assert_eq!(
+            settled.expect_err("re-adopted").code(),
+            Some(v1::IssueCode::StaleTurn)
+        );
+        daemon.shutdown();
     }
 }

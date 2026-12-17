@@ -16,9 +16,9 @@ use serde_json::{Map, Value, json};
 use tonic::Status;
 
 use super::{
-    ActorKind, BuiltInTool, ReadScope, Viewer, authorize_read, canonical_agent_mission,
-    canonical_thread_agent, effective_role_class, is_direct_child, is_direct_scope_role,
-    role_allowlist, verify_actor_active_in_tx,
+    ActorKind, BuiltInTool, ReadScope, Viewer, agent_can_see_thread, authorize_read,
+    canonical_agent_mission, canonical_thread_agent, effective_role_class, is_direct_child,
+    is_direct_scope_role, is_imported_thread, role_allowlist, verify_actor_active_in_tx,
 };
 use crate::DaemonError;
 use crate::clock::fnv64;
@@ -217,6 +217,9 @@ fn authorize_cross_mission_read_with_work(
         ..
     } = &actor.kind
     else {
+        if let Some(result) = imported_read(state, &Viewer::new(actor, None, None), target) {
+            return (result, work);
+        }
         let found = resolve_target_counted(state, target, &mut work);
         return (
             found.map(|(thread_id, _)| thread_id).ok_or_else(denied),
@@ -235,6 +238,9 @@ fn authorize_cross_mission_read_with_work(
     // Re-read in this snapshot: an `UpdateRole` that lands after MCP admission must still deny.
     if !viewer.has(BuiltInTool::SubtreeRead) {
         return (Err(denied()), work);
+    }
+    if let Some(result) = imported_read(state, &viewer, target) {
+        return (result, work);
     }
     let resolved = resolve_target_counted(state, target, &mut work);
     let candidate_owner = resolved
@@ -283,6 +289,22 @@ fn authorize_cross_mission_read_with_work(
         .flatten()
         .any(|grant| grant.target_mission_id == target_mission);
     (granted.then_some(thread_id).ok_or_else(denied), work)
+}
+
+/// Imported session threads have no owning agent; their scrubbed import scope decides visibility.
+fn imported_read(
+    state: &DaemonState,
+    viewer: &Viewer<'_>,
+    target: &TranscriptTarget,
+) -> Option<Result<String, Status>> {
+    let TranscriptTarget::Thread(tid) = target else {
+        return None;
+    };
+    is_imported_thread(tid).then(|| {
+        agent_can_see_thread(state, viewer, tid)
+            .then(|| tid.clone())
+            .ok_or_else(denied)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1886,7 +1908,7 @@ fn ts_from_ms(ms: i64) -> prost_types::Timestamp {
     prost_types::Timestamp { seconds, nanos }
 }
 
-fn read_cut_from_sql(sql: &rusqlite::Connection) -> Result<ReadCut, DaemonError> {
+pub(crate) fn read_cut_from_sql(sql: &rusqlite::Connection) -> Result<ReadCut, DaemonError> {
     use rusqlite::OptionalExtension;
     let Some((env, epoch)): Option<(String, String)> = sql
         .query_row(
@@ -1957,6 +1979,27 @@ pub fn list_thread_read_grants(
     list_thread_read_grants_with_stats(sql, actor, request).map(|(response, _)| response)
 }
 
+/// Single normalization of `window.target.thread_id` / `entity_id` into one thread selector.
+pub(crate) fn normalize_grant_thread_selector(
+    request: &akort_proto::v1::ListThreadReadGrantsRequest,
+) -> Result<Option<&str>, DaemonError> {
+    let target = request.window.as_ref().and_then(|w| w.target.as_ref());
+    match (
+        target
+            .and_then(|t| t.thread_id.as_deref())
+            .filter(|id| !id.is_empty()),
+        target
+            .and_then(|t| t.entity_id.as_deref())
+            .filter(|id| !id.is_empty()),
+    ) {
+        (Some(tid), Some(eid)) if tid != eid => Err(DaemonError::Invalid(
+            "window.target.thread_id and window.target.entity_id disagree".into(),
+        )),
+        (Some(tid), _) | (None, Some(tid)) => Ok(Some(tid)),
+        (None, None) => Ok(None),
+    }
+}
+
 fn list_thread_read_grants_with_stats(
     sql: &rusqlite::Connection,
     actor: &crate::daemon::Actor,
@@ -1991,22 +2034,7 @@ fn list_thread_read_grants_with_stats(
     };
 
     let target = window.and_then(|w| w.target.as_ref());
-    let target_thread = match (
-        target
-            .and_then(|t| t.thread_id.as_deref())
-            .filter(|id| !id.is_empty()),
-        target
-            .and_then(|t| t.entity_id.as_deref())
-            .filter(|id| !id.is_empty()),
-    ) {
-        (Some(tid), Some(eid)) if tid != eid => {
-            return Err(DaemonError::Invalid(
-                "window.target.thread_id and window.target.entity_id disagree".into(),
-            ));
-        }
-        (Some(tid), _) | (None, Some(tid)) => Some(tid),
-        (None, None) => None,
-    };
+    let target_thread = normalize_grant_thread_selector(request)?;
     let target_mission = target
         .and_then(|t| t.mission_id.as_deref())
         .filter(|id| !id.is_empty());
@@ -3290,5 +3318,280 @@ mod tests {
         })
         .expect("detached")
         .expect("ok");
+    }
+
+    fn imported_item(id: &str, thread: &str, ordinal: u64, author: String) -> v1::TranscriptItem {
+        v1::TranscriptItem {
+            r#ref: Some(v1::Ref {
+                kind: "transcript".into(),
+                id: id.to_owned(),
+                revision: 1,
+                environment_id: "env".into(),
+            }),
+            thread_id: thread.to_owned(),
+            turn_id: "turn-import".into(),
+            ordinal,
+            body: Some(Body::Text(v1::TextSegment {
+                author_id: author,
+                text: format!("imported row {ordinal}"),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn import_author(import_id: &str, creator: &str, mission: &str, scrubbed: bool) -> String {
+        crate::import::encode_imported_author(&crate::import::ImportedThreadScope {
+            import_id: import_id.into(),
+            creator: creator.into(),
+            mission_id: Some(mission.into()),
+            scrubbed,
+        })
+    }
+
+    #[test]
+    fn imported_thread_targets_authorize_by_scrubbed_import_scope() {
+        let mut state = DaemonState::default();
+        let agents = [
+            ("agent-lead-a", "lead", "mission-a"),
+            ("agent-impl-a", "implementer", "mission-a"),
+            ("agent-lead-b", "lead", "mission-b"),
+        ];
+        for (id, role, mission) in agents {
+            state.tables.agents.insert(
+                id.to_owned(),
+                v1::Agent {
+                    r#ref: Some(v1::Ref {
+                        kind: "agents".into(),
+                        id: id.to_owned(),
+                        revision: 1,
+                        environment_id: "env".into(),
+                    }),
+                    thread_id: format!("thread-{id}"),
+                    role_key: role.into(),
+                    ..Default::default()
+                },
+            );
+            state.internal.agents.insert(
+                id.to_owned(),
+                crate::state::AgentMeta {
+                    mission_id: mission.to_owned(),
+                    turn_id: "turn-1".into(),
+                    turn_generation: 1,
+                    ..Default::default()
+                },
+            );
+            state.tables.pins.insert(
+                id.to_owned(),
+                v1::Pin {
+                    agent_id: id.to_owned(),
+                    generation: 1,
+                    ..Default::default()
+                },
+            );
+            state.internal.missions.insert(
+                mission.to_owned(),
+                crate::state::MissionMeta {
+                    owner_epoch: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut put = |item: v1::TranscriptItem| {
+            state.tables.transcript.insert(ref_id(&item.r#ref), item);
+        };
+        put(imported_item(
+            "ti-i1-1",
+            "import-i1",
+            1,
+            import_author("i1", "dev-p", "mission-a", true),
+        ));
+        put(imported_item(
+            "ti-i1-2",
+            "import-i1",
+            2,
+            import_author("i1", "dev-p", "mission-a", true),
+        ));
+        put(imported_item(
+            "ti-raw-1",
+            "import-raw",
+            1,
+            import_author("raw", "dev-p", "mission-a", false),
+        ));
+        put(imported_item(
+            "ti-mix-1",
+            "import-mix",
+            1,
+            import_author("mix", "dev-p", "mission-a", true),
+        ));
+        put(imported_item(
+            "ti-mix-2",
+            "import-mix",
+            2,
+            import_author("mix", "dev-q", "mission-a", true),
+        ));
+
+        let owner = Actor::owner();
+        let creator = Actor::device("dev-p", "device-p");
+        let stranger = Actor::device("dev-q", "device-q");
+        let lead_a = Actor::agent(
+            "tok-agent-lead-a",
+            "agent-lead-a",
+            "lead",
+            "mission-a",
+            1,
+            1,
+        );
+        let impl_a = Actor::agent(
+            "tok-agent-impl-a",
+            "agent-impl-a",
+            "implementer",
+            "mission-a",
+            1,
+            1,
+        );
+        let lead_b = Actor::agent(
+            "tok-agent-lead-b",
+            "agent-lead-b",
+            "lead",
+            "mission-b",
+            1,
+            1,
+        );
+        let i1 = TranscriptTarget::Thread("import-i1".into());
+
+        crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            for (id, role, mission) in agents {
+                tx.sql
+                    .execute(
+                        "INSERT INTO agent_tokens (token_id, agent_id, role_key, mission_id, owner_epoch, pin_generation, secret_digest, revoked)
+                         VALUES (?1, ?2, ?3, ?4, 1, 1, 'deadbeef', 0)",
+                        rusqlite::params![format!("tok-{id}"), id, role, mission],
+                    )
+                    .expect("seed token");
+            }
+            let read = |actor: &Actor, target: &TranscriptTarget| {
+                authorize_cross_mission_read(tx.sql, tx.state(), actor, target)
+            };
+            for actor in [&owner, &creator, &lead_a] {
+                assert_eq!(read(actor, &i1).expect("visible import"), "import-i1", "{actor:?}");
+            }
+            for actor in [&stranger, &impl_a, &lead_b] {
+                assert_eq!(
+                    read(actor, &i1).expect_err("hidden import").code(),
+                    tonic::Code::PermissionDenied,
+                    "{actor:?}"
+                );
+            }
+            for thread in ["import-raw", "import-mix", "import-missing"] {
+                let target = TranscriptTarget::Thread(thread.into());
+                for actor in [&owner, &creator, &stranger, &lead_a, &impl_a, &lead_b] {
+                    assert_eq!(
+                        read(actor, &target).expect_err("fail closed").code(),
+                        tonic::Code::PermissionDenied,
+                        "{thread} {actor:?}"
+                    );
+                }
+            }
+            Ok(())
+        })
+        .expect("detached")
+        .expect("ok");
+    }
+
+    #[tokio::test]
+    async fn read_transcript_page_serves_imported_thread_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "akort-cross-read-import-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let daemon = AkortDaemon::open(crate::DaemonConfig::new(&dir)).expect("open daemon");
+        daemon
+            .host(|tx| {
+                for ordinal in 1..=3 {
+                    let id = format!("ti-i1-{ordinal}");
+                    let mut item = imported_item(
+                        &id,
+                        "import-i1",
+                        ordinal,
+                        import_author("i1", "dev-p", "mission-a", true),
+                    );
+                    item.r#ref = Some(tx.make_ref("transcript", &id, 1));
+                    tx.put(item);
+                }
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed");
+        let page = |actor: Actor| {
+            let daemon = daemon.clone();
+            async move {
+                read_transcript_page(
+                    &daemon,
+                    &actor,
+                    TranscriptTarget::Thread("import-i1".into()),
+                    v1::TranscriptReadBounds::default(),
+                )
+                .await
+            }
+        };
+        for actor in [Actor::owner(), Actor::device("dev-p", "device-p")] {
+            let got = page(actor).await.expect("imported page");
+            assert_eq!(got.thread_id, "import-i1");
+            assert_eq!(
+                got.rows.iter().map(|row| row.ordinal).collect::<Vec<_>>(),
+                [1, 2, 3]
+            );
+            assert_eq!(body_text(&got.rows[0]), "imported row 1");
+        }
+        assert_eq!(
+            page(Actor::device("dev-q", "device-q"))
+                .await
+                .expect_err("stranger denied")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_grant_thread_selector_merges_thread_and_entity_ids() {
+        let request =
+            |thread: Option<&str>, entity: Option<&str>| v1::ListThreadReadGrantsRequest {
+                window: Some(v1::Window {
+                    target: Some(v1::Target {
+                        thread_id: thread.map(str::to_owned),
+                        entity_id: entity.map(str::to_owned),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            };
+        let norm = |req: &v1::ListThreadReadGrantsRequest| {
+            normalize_grant_thread_selector(req).map(|id| id.map(str::to_owned))
+        };
+        assert_eq!(
+            norm(&v1::ListThreadReadGrantsRequest::default()).unwrap(),
+            None
+        );
+        assert_eq!(norm(&request(Some(""), Some(""))).unwrap(), None);
+        assert_eq!(
+            norm(&request(Some("t1"), None)).unwrap().as_deref(),
+            Some("t1")
+        );
+        assert_eq!(
+            norm(&request(Some(""), Some("t2"))).unwrap().as_deref(),
+            Some("t2")
+        );
+        assert_eq!(
+            norm(&request(Some("t3"), Some("t3"))).unwrap().as_deref(),
+            Some("t3")
+        );
+        assert!(matches!(
+            norm(&request(Some("t1"), Some("t2"))),
+            Err(DaemonError::Invalid(msg)) if msg.contains("disagree")
+        ));
     }
 }

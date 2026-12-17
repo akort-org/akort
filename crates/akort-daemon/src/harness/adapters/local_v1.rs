@@ -1680,8 +1680,9 @@ mod tests {
         };
         let log = Arc::new(UsageLog::default());
         let (_cancel, cancel) = oneshot::channel();
+        let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
         let task = TurnTask {
-            session: Session::new(&key, SampleSession::default(), None),
+            session: Session::new(&key, SampleSession::default(), String::new(), None),
             observer: Some(log.clone()),
             attempt: TurnAttempt {
                 intent_key: "intent-1".into(),
@@ -1692,6 +1693,7 @@ mod tests {
             response: None,
             idle_timeout: Duration::from_secs(1),
             cancel,
+            _done: TurnDoneGuard(done_tx),
         };
         task.settle(stream, Vec::new(), TurnOutcome::Completed, None)
             .await;

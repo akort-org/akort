@@ -195,9 +195,9 @@ type Script = Arc<Mutex<VecDeque<(u64, u64)>>>;
 async fn completions(State(script): State<Script>) -> Response {
     let (prompt, completion) = script.lock().pop_front().expect("scripted turn");
     let body = [
-        json!({"choices":[{"index":0,"delta":{"content":"ok"}}]}),
-        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-        json!({"choices":[],"usage":{"prompt_tokens":prompt,"completion_tokens":completion,"prompt_tokens_details":{"cached_tokens":prompt / 4}}}),
+        json!({"model":"test-model","choices":[{"index":0,"delta":{"content":"ok"}}]}),
+        json!({"model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        json!({"model":"test-model","choices":[],"usage":{"prompt_tokens":prompt,"completion_tokens":completion,"prompt_tokens_details":{"cached_tokens":prompt / 4}}}),
     ]
     .iter()
     .map(|chunk| format!("data: {chunk}\n\n"))
@@ -434,7 +434,7 @@ async fn turn_usage_records_a_usage_call_with_identity_and_ordinal() {
                 row.model_key.as_str()
             ),
             ("local-v1", "acct-hooks", "test-model"),
-            "harness, account and model come from the session"
+            "harness and account come from the session, model from what the server reported (F560)"
         );
     }
     assert_eq!(rows[0].tokens, (750, 250, 40), "uncached, cached, output");

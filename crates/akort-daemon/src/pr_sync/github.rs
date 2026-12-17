@@ -340,7 +340,10 @@ pub async fn provision_token(
     vault
         .put(&super::token_key(GITHUB), record.as_bytes())
         .await
-        .map_err(|error| format!("github forge token not stored: {error}"))?;
+        .map_err(|_| {
+            "github forge token not stored: credential vault write failed (detail not shown)"
+                .to_owned()
+        })?;
     tracing::info!(
         forge = GITHUB,
         source = source_kind,

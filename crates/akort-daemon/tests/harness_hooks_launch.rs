@@ -161,10 +161,27 @@ async fn rig_of(
 }
 
 impl Rig {
+    /// Pins `a1` with the complete route identity the dispatch gate requires and a healthy account.
     async fn pin(&self) {
         let key = self.key.clone();
         store::write(&self.daemon, move |tx| {
             store::put_live_pin(tx, &key);
+            let mut pin = tx.get::<v1::Pin>(&key.agent_id).cloned().expect("pin");
+            if let Some(route) = pin.route.as_mut() {
+                route.model_key = "claude-sonnet".into();
+                route.pool_key = "claude-pool".into();
+            }
+            tx.put(pin);
+            if tx.get::<v1::Account>(&key.account_key).is_none() {
+                tx.put(v1::Account {
+                    r#ref: Some(tx.make_ref("accounts", &key.account_key, 1)),
+                    harness_key: key.harness_key.clone(),
+                    label: key.account_key.clone(),
+                    status: Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+                    health: Some(v1::AccountHealth::Healthy as i32),
+                    ..Default::default()
+                });
+            }
             Ok(())
         })
         .await

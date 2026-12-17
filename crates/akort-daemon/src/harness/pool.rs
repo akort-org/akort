@@ -1824,7 +1824,7 @@ mod tests {
         assert_eq!(resumed.external_session_id, launch.external_session_id);
         assert_eq!(
             adapter.terminate(&launch).await,
-            Ok(TerminateOutcome::NotRunning)
+            Ok(TerminateOutcome::Unbound)
         );
     }
 

@@ -599,15 +599,25 @@ fn validate_artifact_chunk(
     state: &mut ArtifactStreamState,
 ) -> Result<v1::ArtifactChunk, ClientError> {
     if state.final_seen {
-        return Err(artifact_protocol_error("artifact chunk arrived after final_chunk"));
+        return Err(artifact_protocol_error(
+            "artifact chunk arrived after final_chunk",
+        ));
     }
     akort_proto::validate_sha256("chunk.sha256", &chunk.sha256)
         .map_err(|error| artifact_protocol_error(format!("invalid chunk sha256: {error}")))?;
     if !expected_sha256.is_empty() && chunk.sha256 != expected_sha256 {
-        return Err(artifact_protocol_error("artifact chunk sha256 differs from expected_sha256"));
+        return Err(artifact_protocol_error(
+            "artifact chunk sha256 differs from expected_sha256",
+        ));
     }
-    if state.sha256.as_deref().is_some_and(|sha| sha != chunk.sha256) {
-        return Err(artifact_protocol_error("artifact chunk sha256 changed mid-stream"));
+    if state
+        .sha256
+        .as_deref()
+        .is_some_and(|sha| sha != chunk.sha256)
+    {
+        return Err(artifact_protocol_error(
+            "artifact chunk sha256 changed mid-stream",
+        ));
     }
     if chunk.data.len() > max_chunk_bytes {
         return Err(artifact_protocol_error(format!(
@@ -625,7 +635,9 @@ fn validate_artifact_chunk(
         .total_bytes
         .is_some_and(|total| total != chunk.total_bytes)
     {
-        return Err(artifact_protocol_error("artifact total_bytes changed mid-stream"));
+        return Err(artifact_protocol_error(
+            "artifact total_bytes changed mid-stream",
+        ));
     }
     if chunk.offset != state.expected_offset {
         return Err(artifact_protocol_error(format!(
@@ -692,15 +704,69 @@ const SHA256_INITIAL_STATE: [u32; 8] = [
 ];
 
 const SHA256_K: [u32; 64] = [
-    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-    0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-    0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-    0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-    0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-    0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-    0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-    0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
     0xc671_78f2,
 ];
 
@@ -858,8 +924,7 @@ impl Stream for VerifiedArtifactStream {
                         let hasher = std::mem::replace(&mut self.hasher, Sha256Hasher::new());
                         let actual = hex_lower(&hasher.finalize());
                         if actual != final_chunk.sha256
-                            || (!self.expected_sha256.is_empty()
-                                && actual != self.expected_sha256)
+                            || (!self.expected_sha256.is_empty() && actual != self.expected_sha256)
                         {
                             return Poll::Ready(Some(Err(artifact_protocol_error(format!(
                                 "artifact sha256 mismatch: declared {}, computed {actual}",
@@ -1164,12 +1229,7 @@ impl GrpcTransport {
                 )))
             });
         }
-        self.fetch_artifact_stream_impl(
-            request,
-            retained_prefix,
-            max_chunk_bytes,
-            max_total_bytes,
-        )
+        self.fetch_artifact_stream_impl(request, retained_prefix, max_chunk_bytes, max_total_bytes)
     }
 
     fn fetch_artifact_stream_impl(
@@ -1210,17 +1270,14 @@ impl GrpcTransport {
             let response = match stub.fetch_artifact(req).await {
                 Ok(response) => response,
                 Err(status)
-                    if status.code() == tonic::Code::Unauthenticated
-                        && retry_payload.is_some() =>
+                    if status.code() == tonic::Code::Unauthenticated && retry_payload.is_some() =>
                 {
                     let auth_ref = auth.as_ref().expect("retry_payload implies auth");
                     let reloaded = auth_ref.reload_from_disk().unwrap_or(false);
                     if reloaded || auth_ref.generation() != sent_gen {
                         let payload = retry_payload.expect("checked is_some");
                         let (retry_req, _) = attach_auth(Some(auth_ref), payload)?;
-                        stub.fetch_artifact(retry_req)
-                            .await
-                            .map_err(status_error)?
+                        stub.fetch_artifact(retry_req).await.map_err(status_error)?
                     } else {
                         return Err(status_error(status));
                     }
@@ -1769,7 +1826,8 @@ mod tests {
 
         #[tokio::test]
         async fn fetch_artifact_sends_auth_headers_and_retries_once_after_token_reload() {
-            let dir = std::env::temp_dir().join(format!("akort-artifact-auth-{}", uuid::Uuid::now_v7()));
+            let dir =
+                std::env::temp_dir().join(format!("akort-artifact-auth-{}", uuid::Uuid::now_v7()));
             std::fs::create_dir_all(&dir).unwrap();
             let token_path = dir.join(SESSION_TOKEN_FILE);
             std::fs::write(&token_path, "old-token").unwrap();
@@ -1792,8 +1850,7 @@ mod tests {
                 }
             });
             let server = ArtifactTestServer::start(fake.clone()).await;
-            let auth =
-                GrpcAuth::from_token_file(&token_path, "owner-user", "device-1").unwrap();
+            let auth = GrpcAuth::from_token_file(&token_path, "owner-user", "device-1").unwrap();
             let transport = server.transport(Some(auth)).await;
             std::fs::write(&token_path, "new-token").unwrap();
 
@@ -1826,7 +1883,8 @@ mod tests {
 
         #[tokio::test]
         async fn fetch_artifact_retries_at_most_once() {
-            let dir = std::env::temp_dir().join(format!("akort-artifact-auth-{}", uuid::Uuid::now_v7()));
+            let dir =
+                std::env::temp_dir().join(format!("akort-artifact-auth-{}", uuid::Uuid::now_v7()));
             std::fs::create_dir_all(&dir).unwrap();
             let token_path = dir.join(SESSION_TOKEN_FILE);
             std::fs::write(&token_path, "old-token").unwrap();
@@ -1926,13 +1984,7 @@ mod tests {
         async fn fetch_artifact_bytes_rejects_digest_mismatch_for_whole_fetch() {
             let payload = b"tampered payload bytes";
             let declared_sha = sha256_hex(b"the real payload bytes");
-            let chunks = vec![chunk(
-                0,
-                payload,
-                true,
-                payload.len() as u64,
-                &declared_sha,
-            )];
+            let chunks = vec![chunk(0, payload, true, payload.len() as u64, &declared_sha)];
             let fake = FakeArtifact::new(move |_| Reply::Chunks(chunks.clone()));
             let server = ArtifactTestServer::start(fake).await;
             let transport = server.transport(None).await;
@@ -1976,7 +2028,11 @@ mod tests {
                     .unwrap(),
             )
             .await;
-            assert_eq!(items.len(), 1, "oversize declared total terminates the stream");
+            assert_eq!(
+                items.len(),
+                1,
+                "oversize declared total terminates the stream"
+            );
             assert_incompatible_after(&items, "exceeds cap 9");
             server.shutdown().await;
         }
@@ -2019,14 +2075,9 @@ mod tests {
                 received_bytes: 7,
                 final_seen: false,
             };
-            let error = validate_artifact_chunk(
-                chunk(0, b"hi", true, 2, &sha),
-                "",
-                8,
-                8,
-                &mut state,
-            )
-            .unwrap_err();
+            let error =
+                validate_artifact_chunk(chunk(0, b"hi", true, 2, &sha), "", 8, 8, &mut state)
+                    .unwrap_err();
             assert!(
                 matches!(&error, ClientError::IncompatibleProtocol(message) if message.contains("received 9 bytes")),
                 "{error:?}"
@@ -2038,8 +2089,13 @@ mod tests {
             let whole = b"abcd";
             let whole_sha = sha256_hex(whole);
             let other_sha = sha256_hex(b"other");
-            type ArtifactViolationCase<'a> =
-                (String, Vec<v1::ArtifactChunk>, usize, &'a str, Option<String>);
+            type ArtifactViolationCase<'a> = (
+                String,
+                Vec<v1::ArtifactChunk>,
+                usize,
+                &'a str,
+                Option<String>,
+            );
             let cases: Vec<ArtifactViolationCase<'_>> = vec![
                 (
                     "expected_sha256 mismatch".into(),
@@ -2147,7 +2203,11 @@ mod tests {
             let transport = server.transport(None).await;
 
             let items = drain(transport.fetch_artifact(Default::default()).await.unwrap()).await;
-            assert_eq!(items.len(), 1, "final chunk must not be released: {items:?}");
+            assert_eq!(
+                items.len(),
+                1,
+                "final chunk must not be released: {items:?}"
+            );
             assert_incompatible_after(&items, "sha256 mismatch");
 
             let result = transport
@@ -2162,7 +2222,7 @@ mod tests {
 
         #[tokio::test]
         async fn trailing_chunk_and_trailing_status_after_final_chunk_fail_closed_without_releasing_final()
-        {
+         {
             let payload = b"abcd";
             let sha = sha256_hex(payload);
             let cases: Vec<(&str, Reply)> = vec![
@@ -2192,9 +2252,13 @@ mod tests {
                 });
                 let server = ArtifactTestServer::start(fake).await;
                 let transport = server.transport(None).await;
-                let items = drain(transport.fetch_artifact(Default::default()).await.unwrap()).await;
+                let items =
+                    drain(transport.fetch_artifact(Default::default()).await.unwrap()).await;
                 assert_eq!(items.len(), 1, "{name}: no final chunk released: {items:?}");
-                assert!(items[0].is_err(), "{name}: expected error only, got {items:?}");
+                assert!(
+                    items[0].is_err(),
+                    "{name}: expected error only, got {items:?}"
+                );
                 if name == "trailing chunk" {
                     assert_incompatible_after(&items, "after final_chunk");
                 } else {
@@ -2315,7 +2379,11 @@ mod tests {
                     .unwrap(),
             )
             .await;
-            assert_eq!(items.len(), 1, "corrupted prefix must not release final chunk: {items:?}");
+            assert_eq!(
+                items.len(),
+                1,
+                "corrupted prefix must not release final chunk: {items:?}"
+            );
             assert_incompatible_after(&items, "sha256 mismatch");
 
             let mut corrupted_tail_data = tail.to_vec();
@@ -2342,7 +2410,11 @@ mod tests {
                     .unwrap(),
             )
             .await;
-            assert_eq!(items.len(), 1, "corrupted tail must not release final chunk: {items:?}");
+            assert_eq!(
+                items.len(),
+                1,
+                "corrupted tail must not release final chunk: {items:?}"
+            );
             assert_incompatible_after(&items, "sha256 mismatch");
 
             bad_server.shutdown().await;
@@ -2382,13 +2454,7 @@ mod tests {
         async fn tonic_decoder_limit_rejects_oversize_wire_message() {
             let payload = vec![7u8; 2048];
             let sha = sha256_hex(&payload);
-            let chunks = vec![chunk(
-                0,
-                &payload,
-                true,
-                payload.len() as u64,
-                &sha,
-            )];
+            let chunks = vec![chunk(0, &payload, true, payload.len() as u64, &sha)];
             let fake = FakeArtifact::new(move |_| Reply::Chunks(chunks.clone()));
             let server = ArtifactTestServer::start(fake).await;
             let transport = server.transport(None).await;

@@ -159,7 +159,7 @@ async fn credential_status_in_vault(
             },
             None => ForgeCredentialStatus::NotProvisioned,
         },
-        Err(error) => ForgeCredentialStatus::VaultError(error.to_string()),
+        Err(_) => ForgeCredentialStatus::VaultError("credential vault read failed".into()),
     }
 }
 
@@ -811,8 +811,11 @@ impl PrSync {
                 token
             }
             Ok(None) => None,
-            Err(error) => {
-                tracing::warn!(%error, "forge credential unavailable");
+            Err(_) => {
+                tracing::warn!(
+                    forge = GITHUB,
+                    "forge credential unavailable: vault read failed"
+                );
                 None
             }
         }
@@ -1077,6 +1080,56 @@ mod tests {
         }
     }
 
+    /// A vault whose every read fails with a distinctive backend error.
+    struct GetFails(MemoryVault);
+
+    const BACKEND_DETAIL: &str = "secret-keychain-backend-detail";
+
+    impl SecretVault for GetFails {
+        fn put<'a>(
+            &'a self,
+            key: &'a str,
+            secret: &'a [u8],
+        ) -> crate::Io<'a, Result<(), DaemonError>> {
+            self.0.put(key, secret)
+        }
+        fn get<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> crate::Io<'a, Result<Option<Zeroizing<Vec<u8>>>, DaemonError>> {
+            Box::pin(async { Err(DaemonError::Invalid(BACKEND_DETAIL.into())) })
+        }
+        fn delete<'a>(&'a self, key: &'a str) -> crate::Io<'a, Result<(), DaemonError>> {
+            self.0.delete(key)
+        }
+    }
+
+    struct NoForge;
+
+    impl ForgeClient for NoForge {
+        fn pull_request<'a>(
+            &'a self,
+            _: &'a ForgeToken,
+            _: &'a str,
+            _: u64,
+        ) -> crate::Io<'a, Result<ForgePr, ForgeError>> {
+            Box::pin(async { Err(ForgeError::Unauthorized) })
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     fn github(secret: SecretRef) -> BTreeMap<String, SecretRef> {
         BTreeMap::from([(GITHUB.to_owned(), secret)])
     }
@@ -1207,6 +1260,7 @@ mod tests {
                 .await
                 .expect_err("put fails");
             assert!(!error.contains(TOKEN), "{error}");
+            assert!(!error.contains("write refused"), "{error}");
             let stored = vault.0.get(&token_key(GITHUB)).await.unwrap();
             assert_eq!(
                 stored.as_deref().map(|b| &b[..]),
@@ -1214,6 +1268,52 @@ mod tests {
                 "{prior:?}"
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_vault_read_never_echoes_the_backend_detail() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let scratch = Scratch::new("get-fails");
+        let vault = Arc::new(GetFails(MemoryVault::new()));
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(scratch.0.join("state")).with_credentials(CredentialConfig {
+                vault: Some(vault.clone()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+        for status in [
+            forge_credential_status(&daemon, GITHUB).await,
+            github::credential_status(&daemon).await,
+            PrSync::new(Arc::new(NoForge), vault.clone())
+                .credential_status()
+                .await,
+        ] {
+            let ForgeCredentialStatus::VaultError(message) = status else {
+                panic!("expected VaultError, got {status:?}");
+            };
+            assert!(!message.contains(BACKEND_DETAIL), "{message}");
+        }
+
+        let sync = PrSync::new(Arc::new(NoForge), vault);
+        assert!(sync.token().await.is_none());
+
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("forge credential unavailable: vault read failed"),
+            "{logs}"
+        );
+        assert!(!logs.contains(BACKEND_DETAIL), "{logs}");
     }
 
     #[tokio::test]

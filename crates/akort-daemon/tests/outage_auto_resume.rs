@@ -27,8 +27,8 @@ use akort_daemon::mission::{
 };
 use akort_daemon::process::ProcfsHost;
 use akort_daemon::state::{
-    ActiveAttempt, AgentHold, AgentMeta, AttemptKind, AttemptPhase, DaemonState, HoldReason,
-    PendingRouteSwitch,
+    AccountEndpoint, ActiveAttempt, AgentHold, AgentMeta, AttemptKind, AttemptPhase, DaemonState,
+    HoldReason, PendingRouteSwitch,
 };
 use akort_daemon::{AkortDaemon, Io, v1};
 use axum::Router;
@@ -805,6 +805,14 @@ async fn held_rig(label: &str, class: RuntimeClass) -> HeldRig {
                 ..Default::default()
             });
             tx.internal()
+                .accounts
+                .entry(ACCOUNT.into())
+                .or_default()
+                .endpoint = Some(AccountEndpoint {
+                url: "http://127.0.0.1:9".into(),
+                secret: None,
+            });
+            tx.internal()
                 .agents
                 .get_mut(&wake_agent)
                 .expect("meta")
@@ -1385,7 +1393,16 @@ async fn drop_hold_restore_auto_resume() {
                 r#ref: Some(tx.make_ref("accounts", ACCOUNT, 1)),
                 harness_key: HARNESS.into(),
                 status: Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+                health: Some(v1::AccountHealth::Healthy as i32),
                 ..Default::default()
+            });
+            tx.internal()
+                .accounts
+                .entry(ACCOUNT.into())
+                .or_default()
+                .endpoint = Some(AccountEndpoint {
+                url: base.clone(),
+                secret: None,
             });
             seed_running(tx, 0);
             let meta = tx.internal().agents.get_mut(&seed_agent).expect("meta");
@@ -1848,6 +1865,14 @@ async fn an_ordinary_repin_keeps_the_stale_fence() {
             .entry("acct-oa-2".into())
             .or_default()
             .pool_key = POOL.into();
+        tx.internal()
+            .accounts
+            .entry("acct-oa-2".into())
+            .or_default()
+            .endpoint = Some(AccountEndpoint {
+            url: "http://127.0.0.1:9".into(),
+            secret: None,
+        });
         Ok(())
     })
     .await
