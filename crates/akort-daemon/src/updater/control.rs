@@ -1,107 +1,2594 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Owner-only `UpdateService` control handlers, durable state persistence in SQLite `meta`,
+//! post-commit intent dispatch, candidate-identity background auto-staging, cryptographically
+//! verified desktop handoff claims, and daemon activation handoff to `updater::activate`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
 use akort_proto::v1;
+use akort_proto::v1::IssueCode;
+use parking_lot::{Mutex, RwLock};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{oneshot, watch};
 
 use crate::daemon::{Actor, AkortDaemon};
-use crate::error::{DaemonError, unsupported};
-use crate::storage::{Decision, Tx};
+use crate::error::{DaemonError, Rejection, invalid, issue, not_found, revision_conflict};
+use crate::state::DaemonState;
+use crate::storage::{self, Accepted, DATABASE_FILE, Decision, Tx};
+use crate::updater::activate::{ActivationPlan, begin_daemon_activation};
+use crate::updater::manifest::{
+    MAX_ARTIFACT_SIZE_BYTES, MAX_MANIFEST_BYTES, ManifestVerifyOptions,
+    RELEASE_SIGNING_PUBLIC_KEY_B64URL, ReleaseManifest, TargetArtifact, VerifiedManifest,
+    current_target, parse_verifying_key, validate_safe_version, validate_update_url,
+    verify_manifest_with,
+};
+use crate::updater::stage::{
+    ARTIFACT_FILE_NAME, DEFAULT_CHUNK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, MAX_METADATA_BYTES,
+    METADATA_FILE_NAME, PARTIAL_FILE_NAME, StageOutcome, StagePolicy, StageProgress, StagedUpdate,
+    UPDATES_DIR_NAME, atomic_write_secure_file, ensure_secure_dir, fetch_bytes_capped, fsync_dir,
+    read_file_bounded_nofollow, read_file_bounded_nofollow_sync, reject_if_symlink,
+    remove_staged_version, stage_background_if_enabled, stage_candidate, verify_staged_update,
+    verify_staged_update_sync,
+};
 
-/// Updater RPCs intentionally left unimplemented until `w4c-updater-download` lands.
-pub const PENDING_RPCS: &[&str] = &[
-    "GetUpdateStatus",
-    "CheckForUpdate",
-    "StageUpdate",
-    "ApplyUpdate",
-    "CancelUpdate",
-    "SetUpdatePolicy",
-];
+/// All `UpdateService` RPCs are implemented; none remain pending.
+pub const PENDING_RPCS: &[&str] = &[];
 
-pub(crate) struct AdmittedUpdateOp;
+pub const DESKTOP_HANDOFF_FILE: &str = "desktop-handoff.json";
+const DESKTOP_HANDOFF_LOCK_FILE: &str = ".desktop-handoff.lock";
+const DESKTOP_HANDOFF_CONSUMED_FILE: &str = ".desktop-handoff.consumed";
+const DESKTOP_HANDOFF_CLAIM_PREFIX: &str = ".desktop-handoff.claim.";
+const MAX_CONSUMED_HANDOFF_IDS: usize = 64;
+pub const DESKTOP_HANDOFF_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_STABLE_MANIFEST_URL: &str =
+    "https://github.com/akort-org/akort/releases/latest/download/release-manifest.json";
+pub const DEFAULT_BETA_MANIFEST_URL: &str =
+    "https://github.com/akort-org/akort/releases/download/beta/release-manifest.json";
+pub const DEFAULT_DRAIN_GRACE_SECS: u32 = 60;
+pub const MAX_DRAIN_GRACE_SECS: u32 = 3600;
+
+const UPDATER_STATE_META_KEY: &str = "updater.state.v1";
+const UPDATE_REF_KIND: &str = "update";
+const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Verified handoff record written post-commit on desktop-only `ApplyUpdate` and exclusively
+/// claimed by the desktop supervisor with zero daemon disruption.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopHandoffRecord {
+    pub schema_version: u32,
+    pub update_id: String,
+    pub version: String,
+    pub source_sha: String,
+    pub min_schema_version: u32,
+    pub target: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub artifact_path: PathBuf,
+    pub requested_at_ms: i64,
+    pub daemon_disruption: bool,
+    /// Original Ed25519-signed `release-manifest.json` anchoring consumption to the release key.
+    pub signed_manifest_json: String,
+}
+
+/// Durable committed daemon activation intent (carrying verified artifact identity and owner drain settings).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDaemonActivation {
+    pub update_id: String,
+    pub version: String,
+    pub source_sha: String,
+    pub min_schema_version: u32,
+    pub target: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub drain_mode: i32,
+    pub grace_secs: u32,
+    pub requested_at_ms: i64,
+    pub signed_manifest_json: String,
+}
+
+/// Verification inputs for authenticating a desktop handoff record against the release key
+/// and the installed desktop's version floor.
+#[derive(Debug, Clone)]
+pub struct DesktopHandoffVerifyOptions<'a> {
+    pub public_key_b64url: &'a str,
+    pub current_desktop_version: &'a str,
+    pub current_schema_version: u32,
+    pub target: &'a str,
+    pub allow_http_loopback: bool,
+}
+
+/// Optional per-`state_dir` runtime overrides for deterministic verification tests.
+pub type ActivationHook = Arc<dyn Fn(ActivationPlan) -> Result<(), DaemonError> + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct UpdaterRuntimeOverrides {
+    pub public_key_b64url: Option<String>,
+    pub current_version: Option<String>,
+    pub current_source_sha: Option<String>,
+    pub current_target: Option<String>,
+    pub allow_http_loopback: bool,
+    pub extra_root_certs_der: Vec<Vec<u8>>,
+    pub max_stage_bytes: Option<u64>,
+    pub activation_hook: Option<ActivationHook>,
+}
+
+/// RAII guard that removes installed [`UpdaterRuntimeOverrides`] for `state_dir` on drop.
+pub struct UpdaterOverrideGuard {
+    key: PathBuf,
+}
+
+impl Drop for UpdaterOverrideGuard {
+    fn drop(&mut self) {
+        let map = registry().lock();
+        if let Some(rt) = map.get(&self.key) {
+            rt.inner.lock().overrides = None;
+        }
+    }
+}
+
+/// Installs runtime overrides scoped strictly to `state_dir` until the returned guard drops.
+pub fn install_runtime_overrides(
+    state_dir: &Path,
+    overrides: UpdaterRuntimeOverrides,
+) -> UpdaterOverrideGuard {
+    let key = runtime_key(state_dir);
+    let rt = runtime_for_key(&key);
+    rt.inner.lock().overrides = Some(overrides);
+    UpdaterOverrideGuard { key }
+}
+
+/// Waits for all committed post-commit dispatches (handoff publish, cancel cleanup, background arm)
+/// for `state_dir` to finish.
+pub async fn wait_for_post_commit(state_dir: &Path) {
+    loop {
+        let waiters: Vec<watch::Receiver<bool>> = {
+            let rt = runtime_for(state_dir);
+            let guard = rt.inner.lock();
+            guard.pending_dispatches.values().cloned().collect()
+        };
+        if waiters.is_empty() {
+            return;
+        }
+        for mut rx in waiters {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Waits for any post-commit dispatch and any active staging task for `state_dir` to finish.
+pub async fn wait_for_active_stage(state_dir: &Path) {
+    wait_for_post_commit(state_dir).await;
+    let done_rx = {
+        let rt = runtime_for(state_dir);
+        let guard = rt.inner.lock();
+        guard.active_stage.as_ref().map(|s| s.done_rx.clone())
+    };
+    if let Some(mut rx) = done_rx {
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Reads and cryptographically verifies the pending desktop-only update handoff record
+/// against the release verifying key and installed desktop version floor, recovering from the
+/// committed SQLite intent if a prior publication or claim was interrupted.
+pub async fn read_desktop_handoff_with(
+    state_dir: &Path,
+    options: &DesktopHandoffVerifyOptions<'_>,
+) -> Result<Option<DesktopHandoffRecord>, DaemonError> {
+    wait_for_post_commit(state_dir).await;
+    let state_dir = state_dir.to_path_buf();
+    let pubkey = options.public_key_b64url.to_owned();
+    let current_desktop_version = options.current_desktop_version.to_owned();
+    let current_schema_version = options.current_schema_version;
+    let target = options.target.to_owned();
+    let allow_http_loopback = options.allow_http_loopback;
+
+    tokio::task::spawn_blocking(move || {
+        let updates_dir = state_dir.join(UPDATES_DIR_NAME);
+        let db_path = state_dir.join(DATABASE_FILE);
+        if !updates_dir.exists() && !db_path.exists() {
+            return Ok(None);
+        }
+        reject_if_symlink(&updates_dir)?;
+        let _lock = acquire_desktop_handoff_lock(&state_dir)?;
+        recover_pending_desktop_handoff_locked(&state_dir, &db_path)?;
+
+        let path = desktop_handoff_path(&state_dir);
+        reject_if_symlink(&path)?;
+        let raw = match read_file_bounded_nofollow_sync(&path, MAX_METADATA_BYTES) {
+            Ok(bytes) => bytes,
+            Err(DaemonError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let record: DesktopHandoffRecord = serde_json::from_slice(&raw).map_err(|err| {
+            DaemonError::QuarantineRejected(format!("corrupt desktop handoff record: {err}"))
+        })?;
+        let opts = DesktopHandoffVerifyOptions {
+            public_key_b64url: &pubkey,
+            current_desktop_version: &current_desktop_version,
+            current_schema_version,
+            target: &target,
+            allow_http_loopback,
+        };
+        verify_desktop_handoff_record_sync(&state_dir, &record, &opts)?;
+        Ok(Some(record))
+    })
+    .await
+    .map_err(|err| DaemonError::Invalid(format!("desktop handoff read task failed: {err}")))?
+}
+
+/// Convenience wrapper for [`read_desktop_handoff_with`] using the embedded key / runtime overrides.
+pub async fn read_desktop_handoff(
+    state_dir: &Path,
+) -> Result<Option<DesktopHandoffRecord>, DaemonError> {
+    let overrides = effective_overrides(state_dir);
+    let target = current_target_for(&overrides)?;
+    let pubkey = overrides
+        .public_key_b64url
+        .as_deref()
+        .unwrap_or(RELEASE_SIGNING_PUBLIC_KEY_B64URL);
+    let opts = DesktopHandoffVerifyOptions {
+        public_key_b64url: pubkey,
+        current_desktop_version: current_version_for(&overrides),
+        current_schema_version: 1,
+        target: &target,
+        allow_http_loopback: overrides.allow_http_loopback,
+    };
+    read_desktop_handoff_with(state_dir, &opts).await
+}
+
+/// Atomically claims and cryptographically verifies the pending desktop-only update handoff
+/// record under a cross-process lock + exclusive rename so concurrent consumers never double-consume,
+/// interrupted publications or claims recover from SQLite, and consumed IDs are never resurrected.
+pub async fn consume_desktop_handoff_with(
+    state_dir: &Path,
+    options: &DesktopHandoffVerifyOptions<'_>,
+) -> Result<Option<DesktopHandoffRecord>, DaemonError> {
+    wait_for_post_commit(state_dir).await;
+    let state_dir = state_dir.to_path_buf();
+    let pubkey = options.public_key_b64url.to_owned();
+    let current_desktop_version = options.current_desktop_version.to_owned();
+    let current_schema_version = options.current_schema_version;
+    let target = options.target.to_owned();
+    let allow_http_loopback = options.allow_http_loopback;
+
+    tokio::task::spawn_blocking(move || {
+        let updates_dir = state_dir.join(UPDATES_DIR_NAME);
+        let db_path = state_dir.join(DATABASE_FILE);
+        if !updates_dir.exists() && !db_path.exists() {
+            return Ok(None);
+        }
+        reject_if_symlink(&updates_dir)?;
+        let _lock = acquire_desktop_handoff_lock(&state_dir)?;
+        recover_pending_desktop_handoff_locked(&state_dir, &db_path)?;
+
+        let handoff_path = desktop_handoff_path(&state_dir);
+        reject_if_symlink(&handoff_path)?;
+
+        let claim_path = updates_dir.join(format!(
+            "{DESKTOP_HANDOFF_CLAIM_PREFIX}{}",
+            uuid::Uuid::now_v7()
+        ));
+        match std::fs::rename(&handoff_path, &claim_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+        fsync_dir(&updates_dir)?;
+
+        let opts = DesktopHandoffVerifyOptions {
+            public_key_b64url: &pubkey,
+            current_desktop_version: &current_desktop_version,
+            current_schema_version,
+            target: &target,
+            allow_http_loopback,
+        };
+        let verified = (|| {
+            let raw = read_file_bounded_nofollow_sync(&claim_path, MAX_METADATA_BYTES)?;
+            let record: DesktopHandoffRecord = serde_json::from_slice(&raw).map_err(|err| {
+                DaemonError::QuarantineRejected(format!("corrupt desktop handoff record: {err}"))
+            })?;
+            verify_desktop_handoff_record_sync(&state_dir, &record, &opts)?;
+            record_consumed_handoff_id_locked(&state_dir, &record.update_id)?;
+            Ok::<DesktopHandoffRecord, DaemonError>(record)
+        })();
+
+        let _ = std::fs::remove_file(&claim_path);
+        let _ = fsync_dir(&updates_dir);
+        verified.map(Some)
+    })
+    .await
+    .map_err(|err| DaemonError::Invalid(format!("desktop handoff consume task failed: {err}")))?
+}
+
+fn acquire_desktop_handoff_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
+    let updates_dir = state_dir.join(UPDATES_DIR_NAME);
+    ensure_secure_dir(&updates_dir)?;
+    let lock_path = updates_dir.join(DESKTOP_HANDOFF_LOCK_FILE);
+    reject_if_symlink(&lock_path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let file = opts.open(&lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn read_consumed_handoff_ids_locked(state_dir: &Path) -> Result<Vec<String>, DaemonError> {
+    let path = state_dir
+        .join(UPDATES_DIR_NAME)
+        .join(DESKTOP_HANDOFF_CONSUMED_FILE);
+    match read_file_bounded_nofollow_sync(&path, MAX_METADATA_BYTES) {
+        Ok(raw) => Ok(serde_json::from_slice::<Vec<String>>(&raw).unwrap_or_default()),
+        Err(DaemonError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+fn record_consumed_handoff_id_locked(state_dir: &Path, update_id: &str) -> Result<(), DaemonError> {
+    let mut ids = read_consumed_handoff_ids_locked(state_dir)?;
+    if !ids.iter().any(|existing| existing == update_id) {
+        ids.push(update_id.to_owned());
+        if ids.len() > MAX_CONSUMED_HANDOFF_IDS {
+            let drain = ids.len() - MAX_CONSUMED_HANDOFF_IDS;
+            ids.drain(..drain);
+        }
+    }
+    let encoded = serde_json::to_vec(&ids)?;
+    let path = state_dir
+        .join(UPDATES_DIR_NAME)
+        .join(DESKTOP_HANDOFF_CONSUMED_FILE);
+    atomic_write_secure_file(&path, &encoded)
+}
+
+fn cleanup_orphaned_claim_files_locked(updates_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(updates_dir) else {
+        return;
+    };
+    let mut removed = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|s| s.starts_with(DESKTOP_HANDOFF_CLAIM_PREFIX))
+        {
+            let _ = std::fs::remove_file(entry.path());
+            removed = true;
+        }
+    }
+    if removed {
+        let _ = fsync_dir(updates_dir);
+    }
+}
+
+/// Reconciles `$STATE_DIR/updates/desktop-handoff.json` against the committed SQLite intent:
+/// cleans up orphaned claims, removes stale files when no handoff is pending or the pending
+/// `update_id` was already consumed, replaces superseded `update_id` files, and materializes
+/// missing handoffs while leaving same-`update_id` files intact for tamper verification.
+fn recover_pending_desktop_handoff_locked(
+    state_dir: &Path,
+    db_path: &Path,
+) -> Result<bool, DaemonError> {
+    let updates_dir = state_dir.join(UPDATES_DIR_NAME);
+    cleanup_orphaned_claim_files_locked(&updates_dir);
+
+    if !db_path.is_file() {
+        return Ok(false);
+    }
+    let Ok(committed) = read_committed_state_from_path(db_path) else {
+        return Ok(false);
+    };
+
+    let handoff_path = desktop_handoff_path(state_dir);
+    let Some(record) = committed.pending_desktop_handoff else {
+        if handoff_path.exists() {
+            reject_if_symlink(&handoff_path)?;
+            if let Err(err) = std::fs::remove_file(&handoff_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
+            fsync_dir(&updates_dir)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    };
+
+    let consumed = read_consumed_handoff_ids_locked(state_dir)?;
+    if consumed.iter().any(|id| id == &record.update_id) {
+        if handoff_path.exists() {
+            reject_if_symlink(&handoff_path)?;
+            let _ = std::fs::remove_file(&handoff_path);
+            let _ = fsync_dir(&updates_dir);
+        }
+        return Ok(false);
+    }
+
+    if handoff_path.exists() {
+        let Ok(raw) = read_file_bounded_nofollow_sync(&handoff_path, MAX_METADATA_BYTES) else {
+            return Ok(false);
+        };
+        let Ok(existing) = serde_json::from_slice::<DesktopHandoffRecord>(&raw) else {
+            return Ok(false);
+        };
+        if existing.update_id == record.update_id {
+            return Ok(false);
+        }
+    }
+
+    let encoded = serde_json::to_vec_pretty(&record)?;
+    atomic_write_secure_file(&handoff_path, &encoded)?;
+    Ok(true)
+}
+
+/// Convenience wrapper for [`consume_desktop_handoff_with`] using the embedded key / runtime overrides.
+pub async fn consume_desktop_handoff(
+    state_dir: &Path,
+) -> Result<Option<DesktopHandoffRecord>, DaemonError> {
+    let overrides = effective_overrides(state_dir);
+    let target = current_target_for(&overrides)?;
+    let pubkey = overrides
+        .public_key_b64url
+        .as_deref()
+        .unwrap_or(RELEASE_SIGNING_PUBLIC_KEY_B64URL);
+    let opts = DesktopHandoffVerifyOptions {
+        public_key_b64url: pubkey,
+        current_desktop_version: current_version_for(&overrides),
+        current_schema_version: 1,
+        target: &target,
+        allow_http_loopback: overrides.allow_http_loopback,
+    };
+    consume_desktop_handoff_with(state_dir, &opts).await
+}
+
+/// Settles `UpdatePhase::Applying` back to `Idle` once the desktop supervisor finishes swapping
+/// the UI binary for `update_id`.
+pub async fn settle_desktop_handoff(
+    daemon: &AkortDaemon,
+    update_id: &str,
+) -> Result<bool, DaemonError> {
+    let update_id = update_id.to_owned();
+    let state_dir = daemon.state_dir().to_path_buf();
+    let settled = daemon
+        .host(move |tx| {
+            let mut state =
+                read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
+            if state.active_update_id.as_deref() != Some(update_id.as_str())
+                || state.pending_target != Some(v1::UpdateApplyTarget::DesktopOnly as i32)
+            {
+                return Ok(false);
+            }
+            state.phase = v1::UpdatePhase::Idle as i32;
+            state.active_update_id = None;
+            state.pending_target = None;
+            state.pending_desktop_handoff = None;
+            state.last_error = None;
+            state.revision += 1;
+            write_persisted_state(tx.sql, &state)?;
+            clear_error_overlay(&state_dir);
+            Ok(true)
+        })
+        .await
+        .map_err(|status| DaemonError::Invalid(status.message().to_owned()))?
+        .map_err(DaemonError::from)?;
+    Ok(settled)
+}
+
+/// Idempotently dispatches a committed daemon activation intent to `updater::activate::begin_daemon_activation`
+/// after re-verifying both the signed manifest and the on-disk artifact digest.
+pub async fn dispatch_pending_activation(
+    daemon: &AkortDaemon,
+) -> Result<Option<String>, DaemonError> {
+    let state_dir = daemon.state_dir().to_path_buf();
+    wait_for_post_commit(&state_dir).await;
+
+    let (persisted, schema_version) = daemon
+        .store
+        .read_sql(|sql| {
+            Ok((
+                read_persisted_state(sql)?,
+                read_current_schema_version(sql)?,
+            ))
+        })
+        .await?;
+
+    let Some(pending) = persisted.pending_daemon_activation else {
+        return Ok(None);
+    };
+    if persisted.pending_target != Some(v1::UpdateApplyTarget::Daemon as i32) {
+        return Ok(None);
+    }
+
+    // Reserve this update_id so duplicate calls never invoke `begin_daemon_activation` twice.
+    {
+        let rt = runtime_for(&state_dir);
+        let mut guard = rt.inner.lock();
+        if !guard
+            .dispatched_activations
+            .insert(pending.update_id.clone())
+        {
+            return Ok(None);
+        }
+    }
+
+    let overrides = effective_overrides(&state_dir);
+    let target = current_target_for(&overrides)?;
+    let pubkey = overrides
+        .public_key_b64url
+        .as_deref()
+        .unwrap_or(RELEASE_SIGNING_PUBLIC_KEY_B64URL);
+
+    let verify_result: Result<StagedUpdate, DaemonError> = async {
+        let verify_opts = ManifestVerifyOptions {
+            public_key_b64url: pubkey,
+            current_version: current_version_for(&overrides),
+            current_schema_version: schema_version,
+            target: &target,
+            allow_http_loopback: overrides.allow_http_loopback,
+            allow_same_version: false,
+            max_artifact_bytes: overrides.max_stage_bytes.unwrap_or(MAX_ARTIFACT_SIZE_BYTES),
+        };
+        let verified = verify_manifest_with(pending.signed_manifest_json.as_bytes(), &verify_opts)?;
+        if verified.manifest.version != pending.version
+            || verified.manifest.source_sha != pending.source_sha
+            || verified.manifest.min_schema_version != pending.min_schema_version
+            || verified.target != pending.target
+            || verified.artifact.sha256 != pending.sha256
+            || verified.artifact.size_bytes != pending.size_bytes
+        {
+            return Err(DaemonError::QuarantineRejected(
+                "pending daemon activation does not match signed manifest".into(),
+            ));
+        }
+        verify_staged_update(
+            &state_dir,
+            &verified.manifest.version,
+            &verified.artifact.sha256,
+            verified.artifact.size_bytes,
+        )
+        .await
+    }
+    .await;
+
+    let staged = match verify_result {
+        Ok(staged) => staged,
+        Err(err) => {
+            runtime_for(&state_dir)
+                .inner
+                .lock()
+                .dispatched_activations
+                .remove(&pending.update_id);
+            record_runtime_error(&state_dir, persisted.revision, err.to_string());
+            return Err(err);
+        }
+    };
+
+    let plan = ActivationPlan {
+        version: staged.version,
+    };
+    let dispatch_res = match overrides.activation_hook {
+        Some(hook) => hook(plan),
+        None => begin_daemon_activation(daemon, plan).await,
+    };
+    match dispatch_res {
+        Ok(()) => Ok(Some(pending.update_id)),
+        Err(err) => {
+            runtime_for(&state_dir)
+                .inner
+                .lock()
+                .dispatched_activations
+                .remove(&pending.update_id);
+            record_runtime_error(&state_dir, persisted.revision, err.to_string());
+            Err(err)
+        }
+    }
+}
+
+fn verify_desktop_handoff_record_sync(
+    state_dir: &Path,
+    record: &DesktopHandoffRecord,
+    options: &DesktopHandoffVerifyOptions<'_>,
+) -> Result<(), DaemonError> {
+    if record.schema_version != DESKTOP_HANDOFF_SCHEMA_VERSION || record.daemon_disruption {
+        return Err(DaemonError::QuarantineRejected(
+            "invalid desktop handoff record schema or disruption flag".into(),
+        ));
+    }
+    let manifest_opts = ManifestVerifyOptions {
+        public_key_b64url: options.public_key_b64url,
+        current_version: options.current_desktop_version,
+        current_schema_version: options.current_schema_version,
+        target: options.target,
+        allow_http_loopback: options.allow_http_loopback,
+        allow_same_version: false,
+        max_artifact_bytes: MAX_ARTIFACT_SIZE_BYTES,
+    };
+    let verified = verify_manifest_with(record.signed_manifest_json.as_bytes(), &manifest_opts)?;
+    if record.version != verified.manifest.version
+        || record.source_sha != verified.manifest.source_sha
+        || record.min_schema_version != verified.manifest.min_schema_version
+        || record.target != verified.target
+        || record.sha256 != verified.artifact.sha256
+        || record.size_bytes != verified.artifact.size_bytes
+    {
+        return Err(DaemonError::QuarantineRejected(
+            "desktop handoff record fields diverge from signed release manifest".into(),
+        ));
+    }
+    // Verify the artifact on disk strictly against the signed manifest's digest and size.
+    let staged = verify_staged_update_sync(
+        state_dir,
+        &verified.manifest.version,
+        &verified.artifact.sha256,
+        verified.artifact.size_bytes,
+    )?;
+    if staged.source_sha != verified.manifest.source_sha
+        || staged.target != verified.target
+        || staged.min_schema_version != verified.manifest.min_schema_version
+        || staged.artifact_path != record.artifact_path
+    {
+        return Err(DaemonError::QuarantineRejected(
+            "desktop handoff record does not match verified staged artifact".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn desktop_handoff_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(UPDATES_DIR_NAME).join(DESKTOP_HANDOFF_FILE)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CandidateIdentity {
+    version: String,
+    source_sha: String,
+    min_schema_version: u32,
+    target: String,
+    sha256: String,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedPolicy {
+    auto_check: bool,
+    auto_stage: bool,
+    channel: i32,
+    drain_grace_secs: u32,
+    manifest_url: Option<String>,
+}
+
+impl Default for PersistedPolicy {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            auto_stage: true,
+            channel: v1::UpdateChannel::Stable as i32,
+            drain_grace_secs: DEFAULT_DRAIN_GRACE_SECS,
+            manifest_url: None,
+        }
+    }
+}
+
+impl PersistedPolicy {
+    fn to_proto(&self) -> v1::UpdatePolicy {
+        v1::UpdatePolicy {
+            auto_check: self.auto_check,
+            auto_stage: self.auto_stage,
+            channel: Some(self.channel),
+            drain_grace_secs: self.drain_grace_secs,
+            manifest_url: self.manifest_url.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedCandidate {
+    version: String,
+    source_sha: String,
+    min_schema_version: u32,
+    target: String,
+    sha256: String,
+    size_bytes: u64,
+    changelog: String,
+    url: String,
+    #[serde(default)]
+    signed_manifest_json: String,
+}
+
+impl PersistedCandidate {
+    fn from_verified(verified: &VerifiedManifest, signed_manifest_json: String) -> Self {
+        Self {
+            version: verified.manifest.version.clone(),
+            source_sha: verified.manifest.source_sha.clone(),
+            min_schema_version: verified.manifest.min_schema_version,
+            target: verified.target.clone(),
+            sha256: verified.artifact.sha256.clone(),
+            size_bytes: verified.artifact.size_bytes,
+            changelog: verified.manifest.changelog.clone(),
+            url: verified.artifact.url.clone(),
+            signed_manifest_json,
+        }
+    }
+
+    fn identity(&self) -> CandidateIdentity {
+        CandidateIdentity {
+            version: self.version.clone(),
+            source_sha: self.source_sha.clone(),
+            min_schema_version: self.min_schema_version,
+            target: self.target.clone(),
+            sha256: self.sha256.clone(),
+            size_bytes: self.size_bytes,
+        }
+    }
+
+    fn to_verified(&self) -> VerifiedManifest {
+        let mut targets = std::collections::BTreeMap::new();
+        let artifact = TargetArtifact {
+            url: self.url.clone(),
+            sha256: self.sha256.clone(),
+            size_bytes: self.size_bytes,
+        };
+        targets.insert(self.target.clone(), artifact.clone());
+        VerifiedManifest {
+            manifest: ReleaseManifest {
+                version: self.version.clone(),
+                source_sha: self.source_sha.clone(),
+                min_schema_version: self.min_schema_version,
+                targets,
+                changelog: self.changelog.clone(),
+                ed25519_sig: None,
+            },
+            target: self.target.clone(),
+            artifact,
+            is_newer: true,
+        }
+    }
+
+    fn to_proto(&self) -> v1::UpdateCandidate {
+        v1::UpdateCandidate {
+            version: self.version.clone(),
+            source_sha: self.source_sha.clone(),
+            min_schema_version: self.min_schema_version,
+            target: self.target.clone(),
+            sha256: self.sha256.clone(),
+            size_bytes: self.size_bytes,
+            changelog: self.changelog.clone(),
+            url: self.url.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct PersistedProgress {
+    downloaded_bytes: u64,
+    total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedUpdateState {
+    revision: u64,
+    #[serde(default)]
+    cancel_epoch: u64,
+    policy: PersistedPolicy,
+    phase: i32,
+    available: Option<PersistedCandidate>,
+    staged: Option<PersistedCandidate>,
+    progress: Option<PersistedProgress>,
+    last_error: Option<String>,
+    last_checked_at_ms: Option<i64>,
+    active_update_id: Option<String>,
+    pending_target: Option<i32>,
+    #[serde(default)]
+    pending_desktop_handoff: Option<DesktopHandoffRecord>,
+    #[serde(default)]
+    pending_daemon_activation: Option<PendingDaemonActivation>,
+}
+
+impl Default for PersistedUpdateState {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            cancel_epoch: 0,
+            policy: PersistedPolicy::default(),
+            phase: v1::UpdatePhase::Idle as i32,
+            available: None,
+            staged: None,
+            progress: None,
+            last_error: None,
+            last_checked_at_ms: None,
+            active_update_id: None,
+            pending_target: None,
+            pending_desktop_handoff: None,
+            pending_daemon_activation: None,
+        }
+    }
+}
+
+struct ActiveStageHandle {
+    id: u64,
+    identity: CandidateIdentity,
+    cancel_epoch: u64,
+    progress_rx: watch::Receiver<StageProgress>,
+    cancel_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
+}
+
+#[derive(Debug, Clone)]
+struct CompletedBackgroundStage {
+    identity: CandidateIdentity,
+    cancel_epoch: u64,
+    outcome: Result<PersistedCandidate, String>,
+}
+
+#[derive(Default)]
+struct RuntimeInner {
+    next_stage_id: u64,
+    next_dispatch_id: u64,
+    active_stage: Option<ActiveStageHandle>,
+    completed_background: Option<CompletedBackgroundStage>,
+    pending_dispatches: HashMap<u64, watch::Receiver<bool>>,
+    dispatched_activations: HashSet<String>,
+    last_error_overlay: Option<(u64, String)>,
+    overrides: Option<UpdaterRuntimeOverrides>,
+}
+
+struct UpdaterRuntime {
+    inner: Mutex<RuntimeInner>,
+}
+
+struct ActiveStageGuard {
+    runtime: Arc<UpdaterRuntime>,
+    id: u64,
+    done_tx: watch::Sender<bool>,
+}
+
+impl Drop for ActiveStageGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.runtime.inner.lock();
+            if guard.active_stage.as_ref().is_some_and(|s| s.id == self.id) {
+                guard.active_stage = None;
+            }
+        }
+        let _ = self.done_tx.send(true);
+    }
+}
+
+struct PendingDispatchGuard {
+    runtime: Arc<UpdaterRuntime>,
+    id: u64,
+    done_tx: watch::Sender<bool>,
+}
+
+impl Drop for PendingDispatchGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.runtime.inner.lock();
+            guard.pending_dispatches.remove(&self.id);
+        }
+        let _ = self.done_tx.send(true);
+    }
+}
+
+fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<UpdaterRuntime>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<UpdaterRuntime>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn runtime_key(state_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf())
+}
+
+fn runtime_for_key(key: &Path) -> Arc<UpdaterRuntime> {
+    let mut map = registry().lock();
+    map.entry(key.to_path_buf())
+        .or_insert_with(|| {
+            Arc::new(UpdaterRuntime {
+                inner: Mutex::new(RuntimeInner::default()),
+            })
+        })
+        .clone()
+}
+
+fn runtime_for(state_dir: &Path) -> Arc<UpdaterRuntime> {
+    runtime_for_key(&runtime_key(state_dir))
+}
+
+fn effective_overrides(state_dir: &Path) -> UpdaterRuntimeOverrides {
+    runtime_for(state_dir)
+        .inner
+        .lock()
+        .overrides
+        .clone()
+        .unwrap_or_default()
+}
+
+fn record_runtime_error(state_dir: &Path, base_revision: u64, message: impl Into<String>) {
+    runtime_for(state_dir).inner.lock().last_error_overlay = Some((base_revision, message.into()));
+}
+
+fn clear_error_overlay(state_dir: &Path) {
+    runtime_for(state_dir).inner.lock().last_error_overlay = None;
+}
+
+fn clear_runtime_stage_state(state_dir: &Path) {
+    let rt = runtime_for(state_dir);
+    let mut guard = rt.inner.lock();
+    guard.last_error_overlay = None;
+    guard.completed_background = None;
+}
+
+fn read_persisted_state(sql: &Connection) -> Result<PersistedUpdateState, DaemonError> {
+    match storage::read_meta(sql, UPDATER_STATE_META_KEY)? {
+        Some(raw) => serde_json::from_str(&raw).map_err(DaemonError::from),
+        None => Ok(PersistedUpdateState::default()),
+    }
+}
+
+fn read_committed_state_from_path(db_path: &Path) -> Result<PersistedUpdateState, DaemonError> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    read_persisted_state(&conn)
+}
+
+fn write_persisted_state(sql: &Connection, state: &PersistedUpdateState) -> Result<(), Rejection> {
+    let encoded = serde_json::to_string(state).map_err(|_| issue(IssueCode::GateBlocked))?;
+    storage::set_meta(sql, UPDATER_STATE_META_KEY, &encoded)
+        .map_err(|_| issue(IssueCode::GateBlocked))
+}
+
+fn read_current_schema_version(sql: &Connection) -> Result<u32, DaemonError> {
+    let version: i64 = sql.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    if version < 1 {
+        return Err(DaemonError::QuarantineRejected(
+            "schema_migrations has no applied schema version".into(),
+        ));
+    }
+    u32::try_from(version)
+        .map_err(|_| DaemonError::Invalid("schema_migrations version overflow".into()))
+}
+
+/// Device-scoped replay pre-check matching `storage.rs::replay_receipt` so replayed calls
+/// skip redundant network I/O before entering the writer transaction.
+async fn is_replayed_request(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    meta: Option<&v1::CommandMeta>,
+) -> bool {
+    let Some(request_id) = meta.map(|m| m.client_request_id.clone()) else {
+        return false;
+    };
+    if request_id.is_empty() {
+        return false;
+    }
+    let principal = actor.principal.clone();
+    let device = actor.device.clone();
+    let env = daemon.environment_id().to_owned();
+    daemon
+        .store
+        .read_sql(move |sql| {
+            let unknown_prov: Option<i64> = sql
+                .query_row(
+                    "SELECT 1 FROM receipts
+                     WHERE actor = ?1 AND environment_id = ?2 AND client_request_id = ?3
+                       AND provenance_unknown = 1
+                     LIMIT 1",
+                    params![principal, env, request_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if unknown_prov.is_some() {
+                return Ok(true);
+            }
+            let exists: Option<i64> = sql
+                .query_row(
+                    "SELECT 1 FROM receipts
+                     WHERE actor = ?1 AND device_id = ?2 AND environment_id = ?3 AND client_request_id = ?4",
+                    params![principal, device, env, request_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(exists.is_some())
+        })
+        .await
+        .unwrap_or(false)
+}
+
+fn check_expected_revision(meta: Option<&v1::CommandMeta>, current: u64) -> Result<(), Rejection> {
+    let expected = meta.map_or(0, |m| m.expected_revision);
+    if expected != 0 && expected != current {
+        return Err(revision_conflict(current));
+    }
+    Ok(())
+}
+
+fn update_ref(env: &str, id: &str, revision: u64) -> v1::Ref {
+    v1::Ref {
+        kind: UPDATE_REF_KIND.to_owned(),
+        id: id.to_owned(),
+        revision,
+        environment_id: env.to_owned(),
+    }
+}
+
+fn ms_to_timestamp(ms: i64) -> prost_types::Timestamp {
+    prost_types::Timestamp {
+        seconds: ms.div_euclid(1_000),
+        nanos: (ms.rem_euclid(1_000) * 1_000_000) as i32,
+    }
+}
+
+fn current_version_for(overrides: &UpdaterRuntimeOverrides) -> &str {
+    overrides
+        .current_version
+        .as_deref()
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+fn current_source_sha_for(overrides: &UpdaterRuntimeOverrides) -> &str {
+    overrides
+        .current_source_sha
+        .as_deref()
+        .unwrap_or_else(|| option_env!("AKORT_SOURCE_SHA").unwrap_or(""))
+}
+
+fn current_target_for(overrides: &UpdaterRuntimeOverrides) -> Result<String, DaemonError> {
+    match &overrides.current_target {
+        Some(target) => Ok(target.clone()),
+        None => current_target().map(str::to_owned),
+    }
+}
+
+fn stage_policy_for(
+    overrides: &UpdaterRuntimeOverrides,
+    background_auto_stage: bool,
+) -> StagePolicy {
+    StagePolicy {
+        max_bytes: overrides
+            .max_stage_bytes
+            .unwrap_or(MAX_ARTIFACT_SIZE_BYTES)
+            .min(MAX_ARTIFACT_SIZE_BYTES),
+        allow_http_loopback: overrides.allow_http_loopback,
+        extra_root_certs_der: overrides.extra_root_certs_der.clone(),
+        request_timeout: DEFAULT_REQUEST_TIMEOUT,
+        chunk_timeout: DEFAULT_CHUNK_TIMEOUT,
+        background_auto_stage,
+    }
+}
+
+type StageLease = (
+    ActiveStageGuard,
+    watch::Sender<StageProgress>,
+    watch::Receiver<bool>,
+);
+
+fn try_begin_stage(
+    state_dir: &Path,
+    identity: CandidateIdentity,
+    cancel_epoch: u64,
+) -> Result<StageLease, Option<watch::Receiver<bool>>> {
+    let rt = runtime_for(state_dir);
+    let mut guard = rt.inner.lock();
+    if let Some(existing) = guard.active_stage.as_ref() {
+        if existing.identity == identity && existing.cancel_epoch == cancel_epoch {
+            return Err(Some(existing.done_rx.clone()));
+        }
+        return Err(None);
+    }
+    guard.next_stage_id += 1;
+    let id = guard.next_stage_id;
+    let (progress_tx, progress_rx) = watch::channel(StageProgress {
+        downloaded_bytes: 0,
+        total_bytes: identity.size_bytes,
+    });
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (done_tx, done_rx) = watch::channel(false);
+    guard.active_stage = Some(ActiveStageHandle {
+        id,
+        identity,
+        cancel_epoch,
+        progress_rx,
+        cancel_tx,
+        done_rx,
+    });
+    drop(guard);
+    Ok((
+        ActiveStageGuard {
+            runtime: rt,
+            id,
+            done_tx,
+        },
+        progress_tx,
+        cancel_rx,
+    ))
+}
+
+async fn cancel_active_stage(state_dir: &Path, target_version: Option<&str>) -> Option<String> {
+    let active = {
+        let rt = runtime_for(state_dir);
+        let guard = rt.inner.lock();
+        guard.active_stage.as_ref().and_then(|s| {
+            if target_version.is_none_or(|v| v == s.identity.version) {
+                Some((
+                    s.identity.version.clone(),
+                    s.cancel_tx.clone(),
+                    s.done_rx.clone(),
+                ))
+            } else {
+                None
+            }
+        })
+    };
+    let (version, cancel_tx, mut done_rx) = active?;
+    let _ = cancel_tx.send(true);
+    let _ = tokio::time::timeout(CANCEL_WAIT_TIMEOUT, async {
+        while !*done_rx.borrow() {
+            if done_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    Some(version)
+}
+
+/// Post-commit job dispatched strictly after `writer.command_checked` releases `store.state`'s
+/// write lock (after `sql.commit()`) AND a read-only SQLite probe confirms the committed state.
+enum PostCommitJob {
+    PublishDesktopHandoff {
+        committed_rev: u64,
+        record: DesktopHandoffRecord,
+    },
+    CleanupCancel {
+        committed_rev: u64,
+        target_version: Option<String>,
+        versions_to_clean: Vec<String>,
+    },
+    StartBackgroundStage {
+        committed_rev: u64,
+        cancel_epoch: u64,
+        verified: Box<VerifiedManifest>,
+        candidate: PersistedCandidate,
+        overrides: UpdaterRuntimeOverrides,
+    },
+}
+
+struct PostCommitArm {
+    state_dir: PathBuf,
+    tx: oneshot::Sender<(PostCommitJob, PendingDispatchGuard)>,
+}
+
+impl PostCommitArm {
+    fn arm(self, job: PostCommitJob) {
+        let rt = runtime_for(&self.state_dir);
+        let (done_tx, done_rx) = watch::channel(false);
+        let id = {
+            let mut guard = rt.inner.lock();
+            guard.next_dispatch_id += 1;
+            let id = guard.next_dispatch_id;
+            guard.pending_dispatches.insert(id, done_rx);
+            id
+        };
+        let dispatch_guard = PendingDispatchGuard {
+            runtime: rt,
+            id,
+            done_tx,
+        };
+        let _ = self.tx.send((job, dispatch_guard));
+    }
+}
+
+fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommitArm {
+    let (tx, rx) = oneshot::channel::<(PostCommitJob, PendingDispatchGuard)>();
+    let state_dir = daemon.state_dir().to_path_buf();
+    let db_path = daemon.store.path.clone();
+    let state_lock: Arc<RwLock<DaemonState>> = daemon.store.state.clone();
+    let clock = daemon.clock.clone();
+    let mut shutdown_rx = daemon.shutdown_tx.subscribe();
+
+    tokio::spawn(async move {
+        // If replay short-circuits or `decide` returns Err, `tx` drops without sending.
+        let Ok((job, dispatch_guard)) = rx.await else {
+            return;
+        };
+        let _dispatch_guard = dispatch_guard;
+        if *shutdown_rx.borrow() {
+            return;
+        }
+
+        // Acquiring `state_lock.read()` waits until `writer.command_checked` drops its write lock
+        // strictly after `sql.commit()` (or rollback), then reads committed state from SQLite.
+        let db_path_for_read = db_path.clone();
+        let committed_res = tokio::task::spawn_blocking(move || {
+            let _barrier = state_lock.read();
+            drop(_barrier);
+            read_committed_state_from_path(&db_path_for_read)
+        })
+        .await;
+
+        let committed = match committed_res {
+            Ok(Ok(committed)) => committed,
+            Ok(Err(err)) => {
+                if let PostCommitJob::PublishDesktopHandoff { committed_rev, .. } = &job {
+                    record_runtime_error(
+                        &state_dir,
+                        *committed_rev,
+                        format!(
+                            "post-commit desktop handoff read failed (will recover on read/claim): {err}"
+                        ),
+                    );
+                }
+                return;
+            }
+            Err(_) => return,
+        };
+
+        match job {
+            PostCommitJob::PublishDesktopHandoff {
+                committed_rev,
+                record,
+            } => {
+                if committed.revision < committed_rev {
+                    return;
+                }
+                let still_pending = committed
+                    .pending_desktop_handoff
+                    .as_ref()
+                    .is_some_and(|h| h.update_id == record.update_id);
+                if !still_pending {
+                    return;
+                }
+                let publish_dir = state_dir.clone();
+                let publish_res =
+                    tokio::task::spawn_blocking(move || -> Result<(), DaemonError> {
+                        let _lock = acquire_desktop_handoff_lock(&publish_dir)?;
+                        let consumed = read_consumed_handoff_ids_locked(&publish_dir)?;
+                        if consumed.iter().any(|id| id == &record.update_id) {
+                            return Ok(());
+                        }
+                        let encoded = serde_json::to_vec_pretty(&record)?;
+                        atomic_write_secure_file(&desktop_handoff_path(&publish_dir), &encoded)
+                    })
+                    .await;
+                if let Ok(Err(err)) = publish_res {
+                    record_runtime_error(
+                        &state_dir,
+                        committed_rev,
+                        format!("desktop handoff publish failed (recoverable): {err}"),
+                    );
+                }
+            }
+            PostCommitJob::CleanupCancel {
+                committed_rev,
+                target_version,
+                versions_to_clean,
+            } => {
+                if committed.revision < committed_rev {
+                    return;
+                }
+                let active_cancelled =
+                    cancel_active_stage(&state_dir, target_version.as_deref()).await;
+                let mut all_versions = versions_to_clean;
+                if let Some(v) = active_cancelled {
+                    all_versions.push(v);
+                }
+                all_versions.sort();
+                all_versions.dedup();
+                for version in &all_versions {
+                    let still_active = committed
+                        .available
+                        .as_ref()
+                        .is_some_and(|c| c.version == *version)
+                        || committed
+                            .staged
+                            .as_ref()
+                            .is_some_and(|c| c.version == *version);
+                    if !still_active {
+                        let _ = remove_staged_version(&state_dir, version);
+                    }
+                }
+
+                let handoff_path = desktop_handoff_path(&state_dir);
+                if handoff_path.exists()
+                    && let Ok(raw) =
+                        read_file_bounded_nofollow(&handoff_path, MAX_METADATA_BYTES).await
+                    && let Ok(rec) = serde_json::from_slice::<DesktopHandoffRecord>(&raw)
+                {
+                    let matches_committed_handoff = committed
+                        .pending_desktop_handoff
+                        .as_ref()
+                        .is_some_and(|h| h.update_id == rec.update_id);
+                    let matches_cancel_target = target_version
+                        .as_deref()
+                        .is_none_or(|ver| rec.version == ver);
+                    if !matches_committed_handoff && matches_cancel_target {
+                        let _ = std::fs::remove_file(&handoff_path);
+                    }
+                }
+            }
+            PostCommitJob::StartBackgroundStage {
+                committed_rev,
+                cancel_epoch,
+                verified,
+                candidate,
+                overrides,
+            } => {
+                if committed.revision < committed_rev || committed.cancel_epoch != cancel_epoch {
+                    return;
+                }
+                let identity = candidate.identity();
+                let still_wanted = committed.policy.auto_stage
+                    && committed.phase == v1::UpdatePhase::Staging as i32
+                    && committed
+                        .available
+                        .as_ref()
+                        .is_some_and(|a| a.identity() == identity);
+                if !still_wanted {
+                    return;
+                }
+                let Ok((stage_guard, progress_tx, mut cancel_rx)) =
+                    try_begin_stage(&state_dir, identity.clone(), cancel_epoch)
+                else {
+                    return;
+                };
+                // Release the post-commit dispatch guard once staging is registered so callers
+                // waiting only on post-commit dispatch don't block on the full download, while
+                // `wait_for_active_stage` observes `stage_guard`.
+                drop(_dispatch_guard);
+
+                let stage_policy = stage_policy_for(&overrides, true);
+                let _stage_guard = stage_guard;
+                if *shutdown_rx.borrow() || *cancel_rx.borrow() {
+                    return;
+                }
+                let now_ms = clock.now().timestamp_millis();
+                let outcome = tokio::select! {
+                    res = stage_background_if_enabled(
+                        &state_dir,
+                        &verified,
+                        &stage_policy,
+                        now_ms,
+                        Some(&progress_tx),
+                        Some(&mut cancel_rx),
+                    ) => res,
+                    _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                };
+                if *cancel_rx.borrow() || *shutdown_rx.borrow() {
+                    return;
+                }
+                let recorded = match outcome {
+                    Ok(StageOutcome::Staged(_)) => Some(Ok(candidate)),
+                    Ok(StageOutcome::OptedOut) => None,
+                    Err(err) => Some(Err(err.to_string())),
+                };
+                if let Some(outcome) = recorded {
+                    runtime_for(&state_dir).inner.lock().completed_background =
+                        Some(CompletedBackgroundStage {
+                            identity,
+                            cancel_epoch,
+                            outcome,
+                        });
+                }
+            }
+        }
+    });
+
+    PostCommitArm {
+        state_dir: daemon.state_dir().to_path_buf(),
+        tx,
+    }
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+pub(crate) struct AdmittedUpdateOp(AdmittedUpdateOpKind);
+
+enum AdmittedUpdateOpKind {
+    Replay,
+    Rejected(Rejection),
+    CheckUpToDate {
+        state_dir: PathBuf,
+    },
+    CheckAvailable {
+        state_dir: PathBuf,
+        verified: Box<VerifiedManifest>,
+        candidate: PersistedCandidate,
+        overrides: UpdaterRuntimeOverrides,
+        already_staged: bool,
+        post_commit: PostCommitArm,
+    },
+    StageCompleted {
+        state_dir: PathBuf,
+        candidate: PersistedCandidate,
+        size_bytes: u64,
+        cancel_epoch: u64,
+    },
+    ApplyDesktopReady {
+        state_dir: PathBuf,
+        candidate: PersistedCandidate,
+        artifact_path: PathBuf,
+        post_commit: PostCommitArm,
+    },
+    ApplyDaemonReady {
+        state_dir: PathBuf,
+        candidate: PersistedCandidate,
+        drain_mode: i32,
+        grace_secs: u32,
+    },
+    CancelReady {
+        state_dir: PathBuf,
+        cancelled_version: Option<String>,
+        post_commit: PostCommitArm,
+    },
+    PolicyUpdated {
+        state_dir: PathBuf,
+        policy: PersistedPolicy,
+    },
+}
 
 pub async fn get_update_status(
-    _daemon: &AkortDaemon,
+    daemon: &AkortDaemon,
     _actor: &Actor,
-    _request: &v1::GetUpdateStatusRequest,
+    request: &v1::GetUpdateStatusRequest,
 ) -> Result<v1::UpdateStatus, DaemonError> {
-    Err(DaemonError::Unsupported("GetUpdateStatus".into()))
+    if let Some(target) = request.target.as_ref()
+        && !target.environment_id.is_empty()
+        && target.environment_id != daemon.environment_id()
+    {
+        return Err(DaemonError::Invalid(format!(
+            "target environment_id {:?} does not match daemon environment {:?}",
+            target.environment_id,
+            daemon.environment_id()
+        )));
+    }
+
+    let state_dir = daemon.state_dir().to_path_buf();
+    wait_for_post_commit(&state_dir).await;
+
+    let persisted = daemon.store.read_sql(read_persisted_state).await?;
+    if persisted.pending_desktop_handoff.is_some() || desktop_handoff_path(&state_dir).exists() {
+        let recover_dir = state_dir.clone();
+        let recover_db = daemon.store.path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(_lock) = acquire_desktop_handoff_lock(&recover_dir) {
+                let _ = recover_pending_desktop_handoff_locked(&recover_dir, &recover_db);
+            }
+        })
+        .await;
+    }
+    let overrides = effective_overrides(&state_dir);
+
+    let avail_identity = persisted
+        .available
+        .as_ref()
+        .map(PersistedCandidate::identity);
+
+    let (active_progress, completed_bg, error_overlay) = {
+        let rt = runtime_for(&state_dir);
+        let guard = rt.inner.lock();
+        let progress = guard.active_stage.as_ref().and_then(|s| {
+            let matches = avail_identity.as_ref().is_none_or(|id| *id == s.identity)
+                && s.cancel_epoch == persisted.cancel_epoch;
+            matches.then(|| *s.progress_rx.borrow())
+        });
+        let completed = guard
+            .completed_background
+            .as_ref()
+            .filter(|bg| {
+                bg.cancel_epoch == persisted.cancel_epoch
+                    && avail_identity.as_ref().is_some_and(|id| *id == bg.identity)
+            })
+            .cloned();
+        let overlay = guard
+            .last_error_overlay
+            .as_ref()
+            .filter(|(rev, _)| *rev == persisted.revision)
+            .map(|(_, msg)| msg.clone());
+        (progress, completed, overlay)
+    };
+
+    let mut staged = persisted.staged.clone();
+    let mut last_error = persisted.last_error.or(error_overlay);
+    let (phase, progress) = if let Some(live) = active_progress {
+        (
+            v1::UpdatePhase::Staging as i32,
+            Some(v1::UpdateProgress {
+                downloaded_bytes: live.downloaded_bytes,
+                total_bytes: live.total_bytes,
+            }),
+        )
+    } else if persisted.phase == v1::UpdatePhase::Staging as i32
+        && let Some(bg) = completed_bg
+    {
+        match bg.outcome {
+            Ok(candidate) => {
+                let total = candidate.size_bytes;
+                staged = Some(candidate);
+                last_error = None;
+                (
+                    v1::UpdatePhase::Staged as i32,
+                    Some(v1::UpdateProgress {
+                        downloaded_bytes: total,
+                        total_bytes: total,
+                    }),
+                )
+            }
+            Err(err) => {
+                last_error = Some(err);
+                (v1::UpdatePhase::Failed as i32, None)
+            }
+        }
+    } else if persisted.phase == v1::UpdatePhase::Staging as i32
+        && let Some(avail) = persisted.available.as_ref()
+    {
+        // Restart reconciliation: inspect staged metadata or resumable partial progress on disk.
+        let version_dir = state_dir.join(UPDATES_DIR_NAME).join(&avail.version);
+        let meta_path = version_dir.join(METADATA_FILE_NAME);
+        let bin_path = version_dir.join(ARTIFACT_FILE_NAME);
+        let part_path = version_dir.join(PARTIAL_FILE_NAME);
+        let meta_matches = read_file_bounded_nofollow(&meta_path, MAX_METADATA_BYTES)
+            .await
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<StagedUpdate>(&raw).ok())
+            .is_some_and(|m| {
+                m.version == avail.version
+                    && m.sha256 == avail.sha256
+                    && m.size_bytes == avail.size_bytes
+                    && m.source_sha == avail.source_sha
+                    && m.target == avail.target
+            })
+            && std::fs::symlink_metadata(&bin_path)
+                .ok()
+                .is_some_and(|m| m.file_type().is_file() && m.len() == avail.size_bytes);
+        if meta_matches {
+            staged = Some(avail.clone());
+            (
+                v1::UpdatePhase::Staged as i32,
+                Some(v1::UpdateProgress {
+                    downloaded_bytes: avail.size_bytes,
+                    total_bytes: avail.size_bytes,
+                }),
+            )
+        } else if let Ok(part_meta) = std::fs::symlink_metadata(&part_path)
+            && part_meta.file_type().is_file()
+            && part_meta.len() > 0
+            && part_meta.len() <= avail.size_bytes
+        {
+            (
+                v1::UpdatePhase::Available as i32,
+                Some(v1::UpdateProgress {
+                    downloaded_bytes: part_meta.len(),
+                    total_bytes: avail.size_bytes,
+                }),
+            )
+        } else {
+            (v1::UpdatePhase::Available as i32, None)
+        }
+    } else {
+        (
+            persisted.phase,
+            persisted.progress.map(|p| v1::UpdateProgress {
+                downloaded_bytes: p.downloaded_bytes,
+                total_bytes: p.total_bytes,
+            }),
+        )
+    };
+
+    Ok(v1::UpdateStatus {
+        current_version: current_version_for(&overrides).to_owned(),
+        current_source_sha: current_source_sha_for(&overrides).to_owned(),
+        phase: Some(phase),
+        policy: Some(persisted.policy.to_proto()),
+        available: persisted
+            .available
+            .as_ref()
+            .map(PersistedCandidate::to_proto),
+        staged: staged.as_ref().map(PersistedCandidate::to_proto),
+        progress,
+        last_error,
+        last_checked_at: persisted.last_checked_at_ms.map(ms_to_timestamp),
+        active_update_id: persisted.active_update_id,
+        pending_target: persisted.pending_target,
+    })
 }
 
 pub(crate) async fn admit_check_for_update(
-    _daemon: &AkortDaemon,
-    _actor: &Actor,
-    _request: &v1::CheckForUpdateRequest,
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    request: &v1::CheckForUpdateRequest,
 ) -> AdmittedUpdateOp {
-    AdmittedUpdateOp
+    if is_replayed_request(daemon, actor, request.meta.as_ref()).await {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Replay);
+    }
+
+    let state_dir = daemon.state_dir().to_path_buf();
+    wait_for_post_commit(&state_dir).await;
+
+    let (persisted, schema_version) = match daemon
+        .store
+        .read_sql(|sql| {
+            Ok((
+                read_persisted_state(sql)?,
+                read_current_schema_version(sql)?,
+            ))
+        })
+        .await
+    {
+        Ok(pair) => pair,
+        Err(_) => {
+            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                IssueCode::GateBlocked,
+            )));
+        }
+    };
+
+    if let Err(rej) = check_expected_revision(request.meta.as_ref(), persisted.revision) {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rej));
+    }
+
+    let overrides = effective_overrides(&state_dir);
+    let pubkey = overrides
+        .public_key_b64url
+        .as_deref()
+        .unwrap_or(RELEASE_SIGNING_PUBLIC_KEY_B64URL);
+    if let Err(err) = parse_verifying_key(pubkey) {
+        record_runtime_error(&state_dir, persisted.revision, err.to_string());
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+            IssueCode::GateBlocked,
+        )));
+    }
+
+    let url = match request
+        .manifest_url
+        .as_deref()
+        .or(persisted.policy.manifest_url.as_deref())
+    {
+        Some(custom) => custom.to_owned(),
+        None => match v1::UpdateChannel::try_from(persisted.policy.channel) {
+            Ok(v1::UpdateChannel::Beta) => DEFAULT_BETA_MANIFEST_URL.to_owned(),
+            _ => DEFAULT_STABLE_MANIFEST_URL.to_owned(),
+        },
+    };
+
+    if let Err(err) = validate_update_url(&url, overrides.allow_http_loopback) {
+        record_runtime_error(&state_dir, persisted.revision, err.to_string());
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid()));
+    }
+
+    let target = match current_target_for(&overrides) {
+        Ok(t) => t,
+        Err(err) => {
+            record_runtime_error(&state_dir, persisted.revision, err.to_string());
+            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                IssueCode::GateBlocked,
+            )));
+        }
+    };
+
+    let raw = match fetch_bytes_capped(
+        &url,
+        MAX_MANIFEST_BYTES,
+        overrides.allow_http_loopback,
+        &overrides.extra_root_certs_der,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            record_runtime_error(&state_dir, persisted.revision, err.to_string());
+            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                IssueCode::ProviderFailure,
+            )));
+        }
+    };
+
+    let signed_manifest_json = match String::from_utf8(raw.clone()) {
+        Ok(text) => text,
+        Err(_) => {
+            record_runtime_error(
+                &state_dir,
+                persisted.revision,
+                "release manifest is not valid UTF-8",
+            );
+            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                IssueCode::GateBlocked,
+            )));
+        }
+    };
+
+    let verify_opts = ManifestVerifyOptions {
+        public_key_b64url: pubkey,
+        current_version: current_version_for(&overrides),
+        current_schema_version: schema_version,
+        target: &target,
+        allow_http_loopback: overrides.allow_http_loopback,
+        allow_same_version: true,
+        max_artifact_bytes: overrides.max_stage_bytes.unwrap_or(MAX_ARTIFACT_SIZE_BYTES),
+    };
+    let verified = match verify_manifest_with(&raw, &verify_opts) {
+        Ok(v) => v,
+        Err(err) => {
+            record_runtime_error(&state_dir, persisted.revision, err.to_string());
+            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                IssueCode::GateBlocked,
+            )));
+        }
+    };
+
+    if !verified.is_newer {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::CheckUpToDate { state_dir });
+    }
+
+    let candidate = PersistedCandidate::from_verified(&verified, signed_manifest_json);
+    let already_staged = verify_staged_update(
+        &state_dir,
+        &candidate.version,
+        &candidate.sha256,
+        candidate.size_bytes,
+    )
+    .await
+    .is_ok_and(|s| {
+        s.source_sha == candidate.source_sha
+            && s.target == candidate.target
+            && s.min_schema_version == candidate.min_schema_version
+    });
+
+    let post_commit = prepare_post_commit_dispatcher(daemon);
+    AdmittedUpdateOp(AdmittedUpdateOpKind::CheckAvailable {
+        state_dir,
+        verified: Box::new(verified),
+        candidate,
+        overrides,
+        already_staged,
+        post_commit,
+    })
 }
 
 pub(crate) fn check_for_update(
-    _tx: &mut Tx,
-    _request: &v1::CheckForUpdateRequest,
-    _admitted: AdmittedUpdateOp,
+    tx: &mut Tx,
+    request: &v1::CheckForUpdateRequest,
+    admitted: AdmittedUpdateOp,
 ) -> Decision {
-    Err(unsupported())
+    let mut state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
+    check_expected_revision(request.meta.as_ref(), state.revision)?;
+
+    match admitted.0 {
+        AdmittedUpdateOpKind::Rejected(rej) => Err(rej),
+        AdmittedUpdateOpKind::Replay => Err(revision_conflict(state.revision)),
+        AdmittedUpdateOpKind::CheckUpToDate { state_dir } => {
+            state.phase = v1::UpdatePhase::Idle as i32;
+            state.available = None;
+            state.last_error = None;
+            state.last_checked_at_ms = Some(tx.now.timestamp_millis());
+            state.revision += 1;
+            write_persisted_state(tx.sql, &state)?;
+            clear_error_overlay(&state_dir);
+            Ok(Accepted::completed(
+                state.revision,
+                Some(update_ref(tx.env, "current", state.revision)),
+            ))
+        }
+        AdmittedUpdateOpKind::CheckAvailable {
+            state_dir,
+            verified,
+            candidate,
+            overrides,
+            already_staged,
+            post_commit,
+        } => {
+            let version = candidate.version.clone();
+            let identity = candidate.identity();
+            let cancel_epoch = state.cancel_epoch;
+
+            // Preserve matching in-flight or already-completed background staging across repeated checks.
+            let (same_stage_active, same_bg_completed) = {
+                let rt = runtime_for(&state_dir);
+                let guard = rt.inner.lock();
+                let active = guard
+                    .active_stage
+                    .as_ref()
+                    .is_some_and(|s| s.identity == identity && s.cancel_epoch == cancel_epoch);
+                let completed = guard.completed_background.as_ref().is_some_and(|bg| {
+                    bg.identity == identity && bg.cancel_epoch == cancel_epoch && bg.outcome.is_ok()
+                });
+                (active, completed)
+            };
+
+            state.available = Some(candidate.clone());
+            state.last_error = None;
+            state.last_checked_at_ms = Some(tx.now.timestamp_millis());
+
+            let should_arm_background = if already_staged || same_bg_completed {
+                state.phase = v1::UpdatePhase::Staged as i32;
+                state.staged = Some(candidate.clone());
+                state.progress = Some(PersistedProgress {
+                    downloaded_bytes: candidate.size_bytes,
+                    total_bytes: candidate.size_bytes,
+                });
+                false
+            } else if same_stage_active {
+                state.phase = v1::UpdatePhase::Staging as i32;
+                false
+            } else if state.policy.auto_stage {
+                state.phase = v1::UpdatePhase::Staging as i32;
+                state.progress = Some(PersistedProgress {
+                    downloaded_bytes: 0,
+                    total_bytes: candidate.size_bytes,
+                });
+                true
+            } else {
+                state.phase = v1::UpdatePhase::Available as i32;
+                state.progress = None;
+                false
+            };
+
+            state.revision += 1;
+            write_persisted_state(tx.sql, &state)?;
+            clear_error_overlay(&state_dir);
+
+            if should_arm_background {
+                post_commit.arm(PostCommitJob::StartBackgroundStage {
+                    committed_rev: state.revision,
+                    cancel_epoch,
+                    verified,
+                    candidate,
+                    overrides,
+                });
+            }
+
+            Ok(Accepted::completed(
+                state.revision,
+                Some(update_ref(tx.env, &version, state.revision)),
+            ))
+        }
+        _ => Err(invalid()),
+    }
 }
 
 pub(crate) async fn admit_stage_update(
-    _daemon: &AkortDaemon,
-    _actor: &Actor,
-    _request: &v1::StageUpdateRequest,
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    request: &v1::StageUpdateRequest,
 ) -> AdmittedUpdateOp {
-    AdmittedUpdateOp
+    if is_replayed_request(daemon, actor, request.meta.as_ref()).await {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Replay);
+    }
+    if validate_safe_version(&request.version).is_err() {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid()));
+    }
+
+    let state_dir = daemon.state_dir().to_path_buf();
+    wait_for_post_commit(&state_dir).await;
+
+    let (persisted, schema_version) = match daemon
+        .store
+        .read_sql(|sql| {
+            Ok((
+                read_persisted_state(sql)?,
+                read_current_schema_version(sql)?,
+            ))
+        })
+        .await
+    {
+        Ok(pair) => pair,
+        Err(_) => {
+            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                IssueCode::GateBlocked,
+            )));
+        }
+    };
+
+    if let Err(rej) = check_expected_revision(request.meta.as_ref(), persisted.revision) {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rej));
+    }
+
+    let Some(candidate) = persisted
+        .available
+        .as_ref()
+        .filter(|c| c.version == request.version)
+        .or_else(|| {
+            persisted
+                .staged
+                .as_ref()
+                .filter(|c| c.version == request.version)
+        })
+        .cloned()
+    else {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(not_found()));
+    };
+
+    let overrides = effective_overrides(&state_dir);
+    if let Err(err) = recheck_candidate_policy(&candidate, &overrides, schema_version) {
+        record_runtime_error(&state_dir, persisted.revision, err.to_string());
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+            IssueCode::GateBlocked,
+        )));
+    }
+
+    let identity = candidate.identity();
+    let cancel_epoch = persisted.cancel_epoch;
+
+    // If a background auto-stage is already running for this exact candidate, join it rather than duplicating.
+    let (stage_guard, progress_tx, mut cancel_rx) =
+        match try_begin_stage(&state_dir, identity.clone(), cancel_epoch) {
+            Ok(handles) => handles,
+            Err(Some(mut done_rx)) => {
+                while !*done_rx.borrow() {
+                    if done_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                wait_for_post_commit(&state_dir).await;
+                // Re-check persisted cancel_epoch and candidate before reusing or reacquiring the lease.
+                let refreshed = match daemon.store.read_sql(read_persisted_state).await {
+                    Ok(st) => st,
+                    Err(_) => {
+                        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                            IssueCode::GateBlocked,
+                        )));
+                    }
+                };
+                let still_live = refreshed.cancel_epoch == cancel_epoch
+                    && (refreshed
+                        .available
+                        .as_ref()
+                        .is_some_and(|c| c.identity() == identity)
+                        || refreshed
+                            .staged
+                            .as_ref()
+                            .is_some_and(|c| c.identity() == identity));
+                if !still_live {
+                    return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(not_found()));
+                }
+                if verify_staged_update(
+                    &state_dir,
+                    &candidate.version,
+                    &candidate.sha256,
+                    candidate.size_bytes,
+                )
+                .await
+                .is_ok()
+                {
+                    return AdmittedUpdateOp(AdmittedUpdateOpKind::StageCompleted {
+                        state_dir,
+                        size_bytes: candidate.size_bytes,
+                        candidate,
+                        cancel_epoch,
+                    });
+                }
+                match try_begin_stage(&state_dir, identity, cancel_epoch) {
+                    Ok(handles) => handles,
+                    Err(_) => {
+                        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                            IssueCode::GateBlocked,
+                        )));
+                    }
+                }
+            }
+            Err(None) => {
+                return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                    IssueCode::GateBlocked,
+                )));
+            }
+        };
+
+    let _guard = stage_guard;
+    let verified = candidate.to_verified();
+    let stage_policy = stage_policy_for(&overrides, true);
+    let now_ms = daemon.clock.now().timestamp_millis();
+
+    match stage_candidate(
+        &state_dir,
+        &verified,
+        &stage_policy,
+        now_ms,
+        Some(&progress_tx),
+        Some(&mut cancel_rx),
+    )
+    .await
+    {
+        Ok(staged) => AdmittedUpdateOp(AdmittedUpdateOpKind::StageCompleted {
+            state_dir,
+            size_bytes: staged.size_bytes,
+            candidate,
+            cancel_epoch,
+        }),
+        Err(err) => {
+            record_runtime_error(&state_dir, persisted.revision, err.to_string());
+            AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                IssueCode::GateBlocked,
+            )))
+        }
+    }
 }
 
 pub(crate) fn stage_update(
-    _tx: &mut Tx,
-    _request: &v1::StageUpdateRequest,
-    _admitted: AdmittedUpdateOp,
+    tx: &mut Tx,
+    request: &v1::StageUpdateRequest,
+    admitted: AdmittedUpdateOp,
 ) -> Decision {
-    Err(unsupported())
+    let mut state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
+    check_expected_revision(request.meta.as_ref(), state.revision)?;
+
+    match admitted.0 {
+        AdmittedUpdateOpKind::Rejected(rej) => Err(rej),
+        AdmittedUpdateOpKind::Replay => Err(revision_conflict(state.revision)),
+        AdmittedUpdateOpKind::StageCompleted {
+            state_dir,
+            candidate,
+            size_bytes,
+            cancel_epoch,
+        } => {
+            let identity = candidate.identity();
+            let still_live = state.cancel_epoch == cancel_epoch
+                && (state
+                    .available
+                    .as_ref()
+                    .is_some_and(|c| c.identity() == identity)
+                    || state
+                        .staged
+                        .as_ref()
+                        .is_some_and(|c| c.identity() == identity));
+            if !still_live {
+                return Err(not_found());
+            }
+            let version = candidate.version.clone();
+            state.phase = v1::UpdatePhase::Staged as i32;
+            state.staged = Some(candidate);
+            state.progress = Some(PersistedProgress {
+                downloaded_bytes: size_bytes,
+                total_bytes: size_bytes,
+            });
+            state.last_error = None;
+            state.revision += 1;
+            write_persisted_state(tx.sql, &state)?;
+            clear_error_overlay(&state_dir);
+            Ok(Accepted::completed(
+                state.revision,
+                Some(update_ref(tx.env, &version, state.revision)),
+            ))
+        }
+        _ => Err(invalid()),
+    }
 }
 
 pub(crate) async fn admit_apply_update(
-    _daemon: &AkortDaemon,
-    _actor: &Actor,
-    _request: &v1::ApplyUpdateRequest,
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    request: &v1::ApplyUpdateRequest,
 ) -> AdmittedUpdateOp {
-    AdmittedUpdateOp
+    if is_replayed_request(daemon, actor, request.meta.as_ref()).await {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Replay);
+    }
+    if validate_safe_version(&request.version).is_err() {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid()));
+    }
+
+    let apply_target = match request.apply_target {
+        None => v1::UpdateApplyTarget::DesktopOnly,
+        Some(raw) => match v1::UpdateApplyTarget::try_from(raw) {
+            Ok(target) => target,
+            Err(_) => return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid())),
+        },
+    };
+    let drain_mode = match request.drain_mode {
+        None => v1::UpdateDrainMode::WaitActiveTurns as i32,
+        Some(raw_drain) => match v1::UpdateDrainMode::try_from(raw_drain) {
+            Ok(mode) => mode as i32,
+            Err(_) => return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid())),
+        },
+    };
+    if let Some(grace) = request.grace_secs
+        && grace > MAX_DRAIN_GRACE_SECS
+    {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid()));
+    }
+
+    let state_dir = daemon.state_dir().to_path_buf();
+    wait_for_post_commit(&state_dir).await;
+
+    let (persisted, schema_version) = match daemon
+        .store
+        .read_sql(|sql| {
+            Ok((
+                read_persisted_state(sql)?,
+                read_current_schema_version(sql)?,
+            ))
+        })
+        .await
+    {
+        Ok(pair) => pair,
+        Err(_) => {
+            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                IssueCode::GateBlocked,
+            )));
+        }
+    };
+
+    if let Err(rej) = check_expected_revision(request.meta.as_ref(), persisted.revision) {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rej));
+    }
+
+    // Match persisted `staged`, or an `available` candidate whose background stage already completed.
+    let Some(staged_candidate) = persisted
+        .staged
+        .as_ref()
+        .filter(|c| c.version == request.version)
+        .or_else(|| {
+            persisted
+                .available
+                .as_ref()
+                .filter(|c| c.version == request.version)
+                .filter(|c| {
+                    let rt = runtime_for(&state_dir);
+                    let guard = rt.inner.lock();
+                    let bg_ok = guard.completed_background.as_ref().is_some_and(|bg| {
+                        bg.identity == c.identity()
+                            && bg.cancel_epoch == persisted.cancel_epoch
+                            && bg.outcome.is_ok()
+                    });
+                    bg_ok || persisted.phase == v1::UpdatePhase::Staging as i32
+                })
+        })
+        .cloned()
+    else {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(not_found()));
+    };
+
+    let overrides = effective_overrides(&state_dir);
+    if let Err(err) = recheck_candidate_policy(&staged_candidate, &overrides, schema_version) {
+        record_runtime_error(&state_dir, persisted.revision, err.to_string());
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+            IssueCode::GateBlocked,
+        )));
+    }
+
+    // Re-verify both the signed manifest and the on-disk staged binary before committing intent.
+    let verified_staged: StagedUpdate = match verify_staged_update(
+        &state_dir,
+        &staged_candidate.version,
+        &staged_candidate.sha256,
+        staged_candidate.size_bytes,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            record_runtime_error(&state_dir, persisted.revision, err.to_string());
+            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                IssueCode::GateBlocked,
+            )));
+        }
+    };
+
+    let grace_secs = request
+        .grace_secs
+        .unwrap_or(persisted.policy.drain_grace_secs);
+
+    // Zero disk writes or activation calls here; side effects dispatch strictly after SQLite commit.
+    match apply_target {
+        v1::UpdateApplyTarget::DesktopOnly => {
+            let post_commit = prepare_post_commit_dispatcher(daemon);
+            AdmittedUpdateOp(AdmittedUpdateOpKind::ApplyDesktopReady {
+                state_dir,
+                candidate: staged_candidate,
+                artifact_path: verified_staged.artifact_path,
+                post_commit,
+            })
+        }
+        v1::UpdateApplyTarget::Daemon => AdmittedUpdateOp(AdmittedUpdateOpKind::ApplyDaemonReady {
+            state_dir,
+            candidate: staged_candidate,
+            drain_mode,
+            grace_secs,
+        }),
+    }
 }
 
 pub(crate) fn apply_update(
-    _tx: &mut Tx,
-    _request: &v1::ApplyUpdateRequest,
-    _admitted: AdmittedUpdateOp,
+    tx: &mut Tx,
+    request: &v1::ApplyUpdateRequest,
+    admitted: AdmittedUpdateOp,
 ) -> Decision {
-    Err(unsupported())
+    let mut state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
+    check_expected_revision(request.meta.as_ref(), state.revision)?;
+
+    match admitted.0 {
+        AdmittedUpdateOpKind::Rejected(rej) => Err(rej),
+        AdmittedUpdateOpKind::Replay => Err(revision_conflict(state.revision)),
+        AdmittedUpdateOpKind::ApplyDesktopReady {
+            state_dir,
+            candidate,
+            artifact_path,
+            post_commit,
+        } => {
+            let version_matches = state
+                .staged
+                .as_ref()
+                .is_some_and(|c| c.identity() == candidate.identity())
+                || state
+                    .available
+                    .as_ref()
+                    .is_some_and(|c| c.identity() == candidate.identity());
+            if !version_matches {
+                return Err(not_found());
+            }
+            let update_id = format!("upd-{}", uuid::Uuid::now_v7());
+            let record = DesktopHandoffRecord {
+                schema_version: DESKTOP_HANDOFF_SCHEMA_VERSION,
+                update_id: update_id.clone(),
+                version: candidate.version.clone(),
+                source_sha: candidate.source_sha.clone(),
+                min_schema_version: candidate.min_schema_version,
+                target: candidate.target.clone(),
+                sha256: candidate.sha256.clone(),
+                size_bytes: candidate.size_bytes,
+                artifact_path,
+                requested_at_ms: tx.now.timestamp_millis(),
+                daemon_disruption: false,
+                signed_manifest_json: candidate.signed_manifest_json.clone(),
+            };
+            state.staged = Some(candidate);
+            state.phase = v1::UpdatePhase::Applying as i32;
+            state.active_update_id = Some(update_id.clone());
+            state.pending_target = Some(v1::UpdateApplyTarget::DesktopOnly as i32);
+            state.pending_desktop_handoff = Some(record.clone());
+            state.pending_daemon_activation = None;
+            state.last_error = None;
+            state.revision += 1;
+            write_persisted_state(tx.sql, &state)?;
+            clear_error_overlay(&state_dir);
+
+            post_commit.arm(PostCommitJob::PublishDesktopHandoff {
+                committed_rev: state.revision,
+                record,
+            });
+            Ok(Accepted::intent(
+                state.revision,
+                Some(update_ref(tx.env, &update_id, state.revision)),
+            ))
+        }
+        AdmittedUpdateOpKind::ApplyDaemonReady {
+            state_dir,
+            candidate,
+            drain_mode,
+            grace_secs,
+        } => {
+            let version_matches = state
+                .staged
+                .as_ref()
+                .is_some_and(|c| c.identity() == candidate.identity())
+                || state
+                    .available
+                    .as_ref()
+                    .is_some_and(|c| c.identity() == candidate.identity());
+            if !version_matches {
+                return Err(not_found());
+            }
+            let update_id = format!("upd-{}", uuid::Uuid::now_v7());
+            let pending = PendingDaemonActivation {
+                update_id: update_id.clone(),
+                version: candidate.version.clone(),
+                source_sha: candidate.source_sha.clone(),
+                min_schema_version: candidate.min_schema_version,
+                target: candidate.target.clone(),
+                sha256: candidate.sha256.clone(),
+                size_bytes: candidate.size_bytes,
+                drain_mode,
+                grace_secs,
+                requested_at_ms: tx.now.timestamp_millis(),
+                signed_manifest_json: candidate.signed_manifest_json.clone(),
+            };
+            state.staged = Some(candidate);
+            state.phase = v1::UpdatePhase::Draining as i32;
+            state.active_update_id = Some(update_id.clone());
+            state.pending_target = Some(v1::UpdateApplyTarget::Daemon as i32);
+            state.pending_desktop_handoff = None;
+            state.pending_daemon_activation = Some(pending);
+            state.last_error = None;
+            state.revision += 1;
+            write_persisted_state(tx.sql, &state)?;
+            clear_error_overlay(&state_dir);
+            Ok(Accepted::intent(
+                state.revision,
+                Some(update_ref(tx.env, &update_id, state.revision)),
+            ))
+        }
+        _ => Err(invalid()),
+    }
 }
 
 pub(crate) async fn admit_cancel_update(
-    _daemon: &AkortDaemon,
-    _actor: &Actor,
-    _request: &v1::CancelUpdateRequest,
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    request: &v1::CancelUpdateRequest,
 ) -> AdmittedUpdateOp {
-    AdmittedUpdateOp
+    if is_replayed_request(daemon, actor, request.meta.as_ref()).await {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Replay);
+    }
+    if let Some(version) = request.version.as_deref()
+        && validate_safe_version(version).is_err()
+    {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid()));
+    }
+
+    // Zero cancellations or deletions here; cleanup dispatches strictly after SQLite commit.
+    let state_dir = daemon.state_dir().to_path_buf();
+    let post_commit = prepare_post_commit_dispatcher(daemon);
+    AdmittedUpdateOp(AdmittedUpdateOpKind::CancelReady {
+        state_dir,
+        cancelled_version: request.version.clone(),
+        post_commit,
+    })
 }
 
 pub(crate) fn cancel_update(
-    _tx: &mut Tx,
-    _request: &v1::CancelUpdateRequest,
-    _admitted: AdmittedUpdateOp,
+    tx: &mut Tx,
+    request: &v1::CancelUpdateRequest,
+    admitted: AdmittedUpdateOp,
 ) -> Decision {
-    Err(unsupported())
+    let mut state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
+    check_expected_revision(request.meta.as_ref(), state.revision)?;
+
+    match admitted.0 {
+        AdmittedUpdateOpKind::Rejected(rej) => Err(rej),
+        AdmittedUpdateOpKind::Replay => Err(revision_conflict(state.revision)),
+        AdmittedUpdateOpKind::CancelReady {
+            state_dir,
+            cancelled_version,
+            post_commit,
+        } => {
+            let active_version = {
+                let rt = runtime_for(&state_dir);
+                let guard = rt.inner.lock();
+                guard
+                    .active_stage
+                    .as_ref()
+                    .map(|s| s.identity.version.clone())
+            };
+
+            if let Some(requested) = cancelled_version.as_deref() {
+                let matches_state = active_version.as_deref() == Some(requested)
+                    || state
+                        .staged
+                        .as_ref()
+                        .is_some_and(|c| c.version == requested)
+                    || state
+                        .available
+                        .as_ref()
+                        .is_some_and(|c| c.version == requested)
+                    || state
+                        .pending_desktop_handoff
+                        .as_ref()
+                        .is_some_and(|h| h.version == requested);
+                if !matches_state {
+                    return Err(not_found());
+                }
+            }
+
+            let mut versions_to_clean = Vec::new();
+            match cancelled_version.as_deref() {
+                None => {
+                    if let Some(v) = active_version {
+                        versions_to_clean.push(v);
+                    }
+                    if let Some(c) = state.available.take() {
+                        versions_to_clean.push(c.version);
+                    }
+                    if let Some(c) = state.staged.take() {
+                        versions_to_clean.push(c.version);
+                    }
+                    state.pending_desktop_handoff = None;
+                    state.pending_daemon_activation = None;
+                }
+                Some(ver) => {
+                    versions_to_clean.push(ver.to_owned());
+                    if state.available.as_ref().is_some_and(|c| c.version == ver) {
+                        state.available = None;
+                    }
+                    if state.staged.as_ref().is_some_and(|c| c.version == ver) {
+                        state.staged = None;
+                    }
+                    if state
+                        .pending_desktop_handoff
+                        .as_ref()
+                        .is_some_and(|h| h.version == ver)
+                    {
+                        state.pending_desktop_handoff = None;
+                    }
+                    if state
+                        .pending_daemon_activation
+                        .as_ref()
+                        .is_some_and(|a| a.version == ver)
+                    {
+                        state.pending_daemon_activation = None;
+                    }
+                }
+            }
+            versions_to_clean.sort();
+            versions_to_clean.dedup();
+
+            state.phase = v1::UpdatePhase::Idle as i32;
+            state.progress = None;
+            state.active_update_id = None;
+            state.pending_target = None;
+            state.last_error = None;
+            state.cancel_epoch += 1;
+            state.revision += 1;
+            write_persisted_state(tx.sql, &state)?;
+            clear_runtime_stage_state(&state_dir);
+
+            post_commit.arm(PostCommitJob::CleanupCancel {
+                committed_rev: state.revision,
+                target_version: cancelled_version.clone(),
+                versions_to_clean,
+            });
+
+            let id = cancelled_version.as_deref().unwrap_or("active");
+            Ok(Accepted::completed(
+                state.revision,
+                Some(update_ref(tx.env, id, state.revision)),
+            ))
+        }
+        _ => Err(invalid()),
+    }
 }
 
 pub(crate) async fn admit_set_update_policy(
-    _daemon: &AkortDaemon,
-    _actor: &Actor,
-    _request: &v1::SetUpdatePolicyRequest,
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    request: &v1::SetUpdatePolicyRequest,
 ) -> AdmittedUpdateOp {
-    AdmittedUpdateOp
+    if is_replayed_request(daemon, actor, request.meta.as_ref()).await {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Replay);
+    }
+    let Some(policy) = request.policy.as_ref() else {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid()));
+    };
+    let channel = match policy.channel {
+        None => v1::UpdateChannel::Stable as i32,
+        Some(raw) => match v1::UpdateChannel::try_from(raw) {
+            Ok(ch) => ch as i32,
+            Err(_) => return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid())),
+        },
+    };
+    if policy.drain_grace_secs > MAX_DRAIN_GRACE_SECS {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid()));
+    }
+    let state_dir = daemon.state_dir().to_path_buf();
+    let overrides = effective_overrides(&state_dir);
+    if let Some(url) = policy.manifest_url.as_deref()
+        && validate_update_url(url, overrides.allow_http_loopback).is_err()
+    {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid()));
+    }
+
+    AdmittedUpdateOp(AdmittedUpdateOpKind::PolicyUpdated {
+        state_dir,
+        policy: PersistedPolicy {
+            auto_check: policy.auto_check,
+            auto_stage: policy.auto_stage,
+            channel,
+            drain_grace_secs: policy.drain_grace_secs,
+            manifest_url: policy.manifest_url.clone(),
+        },
+    })
 }
 
 pub(crate) fn set_update_policy(
-    _tx: &mut Tx,
-    _request: &v1::SetUpdatePolicyRequest,
-    _admitted: AdmittedUpdateOp,
+    tx: &mut Tx,
+    request: &v1::SetUpdatePolicyRequest,
+    admitted: AdmittedUpdateOp,
 ) -> Decision {
-    Err(unsupported())
+    let mut state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
+    check_expected_revision(request.meta.as_ref(), state.revision)?;
+
+    match admitted.0 {
+        AdmittedUpdateOpKind::Rejected(rej) => Err(rej),
+        AdmittedUpdateOpKind::Replay => Err(revision_conflict(state.revision)),
+        AdmittedUpdateOpKind::PolicyUpdated { state_dir, policy } => {
+            state.policy = policy;
+            state.revision += 1;
+            write_persisted_state(tx.sql, &state)?;
+            clear_error_overlay(&state_dir);
+            Ok(Accepted::completed(
+                state.revision,
+                Some(update_ref(tx.env, "policy", state.revision)),
+            ))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn recheck_candidate_policy(
+    candidate: &PersistedCandidate,
+    overrides: &UpdaterRuntimeOverrides,
+    schema_version: u32,
+) -> Result<(), DaemonError> {
+    let cand_ver = validate_safe_version(&candidate.version)?;
+    let curr_ver = validate_safe_version(current_version_for(overrides))?;
+    if cand_ver <= curr_ver {
+        return Err(DaemonError::QuarantineRejected(format!(
+            "downgrade or non-upgrade rejected: {} <= {}",
+            candidate.version,
+            current_version_for(overrides)
+        )));
+    }
+    if candidate.min_schema_version < schema_version {
+        return Err(DaemonError::QuarantineRejected(format!(
+            "candidate min_schema_version {} is below current schema version {schema_version}",
+            candidate.min_schema_version
+        )));
+    }
+    let expected_target = current_target_for(overrides)?;
+    if candidate.target != expected_target {
+        return Err(DaemonError::QuarantineRejected(format!(
+            "candidate target {} does not match host target {expected_target}",
+            candidate.target
+        )));
+    }
+    validate_update_url(&candidate.url, overrides.allow_http_loopback)?;
+    let pubkey = overrides
+        .public_key_b64url
+        .as_deref()
+        .unwrap_or(RELEASE_SIGNING_PUBLIC_KEY_B64URL);
+    let verify_opts = ManifestVerifyOptions {
+        public_key_b64url: pubkey,
+        current_version: current_version_for(overrides),
+        current_schema_version: schema_version,
+        target: &expected_target,
+        allow_http_loopback: overrides.allow_http_loopback,
+        allow_same_version: false,
+        max_artifact_bytes: overrides.max_stage_bytes.unwrap_or(MAX_ARTIFACT_SIZE_BYTES),
+    };
+    let verified = verify_manifest_with(candidate.signed_manifest_json.as_bytes(), &verify_opts)?;
+    if verified.manifest.version != candidate.version
+        || verified.manifest.source_sha != candidate.source_sha
+        || verified.manifest.min_schema_version != candidate.min_schema_version
+        || verified.target != candidate.target
+        || verified.artifact.sha256 != candidate.sha256
+        || verified.artifact.size_bytes != candidate.size_bytes
+    {
+        return Err(DaemonError::QuarantineRejected(
+            "persisted update candidate diverges from its signed manifest".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -150,121 +2637,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn updater_rpcs_are_pending_stubs() {
-        let dir = TempDir::new("stubs");
+    async fn updater_rpcs_are_wired_and_fail_closed_without_stubs() {
+        let dir = TempDir::new("wired");
         let daemon = open(&dir);
         let owner = Actor::owner();
         let target = v1::Target {
             environment_id: daemon.environment_id().to_owned(),
             ..Default::default()
         };
-        assert_eq!(
-            PENDING_RPCS,
-            &[
-                "GetUpdateStatus",
-                "CheckForUpdate",
-                "StageUpdate",
-                "ApplyUpdate",
-                "CancelUpdate",
-                "SetUpdatePolicy",
-            ]
+        assert!(PENDING_RPCS.is_empty());
+
+        // Explicitly bind an empty verifying key so F430 provisioning never breaks this test.
+        let _guard = install_runtime_overrides(
+            daemon.state_dir(),
+            UpdaterRuntimeOverrides {
+                public_key_b64url: Some(String::new()),
+                ..Default::default()
+            },
         );
-        assert_eq!(
-            daemon
-                .read_update_status(
-                    &owner,
-                    v1::GetUpdateStatusRequest {
-                        target: Some(target.clone()),
-                    },
-                )
-                .await
-                .expect_err("owner GetUpdateStatus stub")
-                .code(),
-            tonic::Code::Unimplemented
-        );
+
+        let status = daemon
+            .read_update_status(
+                &owner,
+                v1::GetUpdateStatusRequest {
+                    target: Some(target.clone()),
+                },
+            )
+            .await
+            .expect("owner GetUpdateStatus");
+        assert_eq!(status.phase, Some(v1::UpdatePhase::Idle as i32));
+        assert_eq!(status.current_version, env!("CARGO_PKG_VERSION"));
+
         let meta = || cmd_meta(&owner, target.clone());
-        let pending: Vec<(&str, v1::Receipt)> = vec![
-            (
-                "CheckForUpdate",
-                daemon
-                    .submit(
-                        &owner,
-                        v1::CheckForUpdateRequest {
-                            meta: meta(),
-                            manifest_url: None,
-                        },
-                    )
-                    .await
-                    .expect("CheckForUpdate receipt"),
-            ),
-            (
-                "StageUpdate",
-                daemon
-                    .submit(
-                        &owner,
-                        v1::StageUpdateRequest {
-                            meta: meta(),
-                            version: "1.0.1".into(),
-                        },
-                    )
-                    .await
-                    .expect("StageUpdate receipt"),
-            ),
-            (
-                "ApplyUpdate",
-                daemon
-                    .submit(
-                        &owner,
-                        v1::ApplyUpdateRequest {
-                            meta: meta(),
-                            version: "1.0.1".into(),
-                            apply_target: None,
-                            drain_mode: None,
-                            grace_secs: None,
-                        },
-                    )
-                    .await
-                    .expect("ApplyUpdate receipt"),
-            ),
-            (
-                "CancelUpdate",
-                daemon
-                    .submit(
-                        &owner,
-                        v1::CancelUpdateRequest {
-                            meta: meta(),
-                            version: Some("1.0.1".into()),
-                        },
-                    )
-                    .await
-                    .expect("CancelUpdate receipt"),
-            ),
-            (
-                "SetUpdatePolicy",
-                daemon
-                    .submit(
-                        &owner,
-                        v1::SetUpdatePolicyRequest {
-                            meta: meta(),
-                            policy: Some(v1::UpdatePolicy::default()),
-                        },
-                    )
-                    .await
-                    .expect("SetUpdatePolicy receipt"),
-            ),
-        ];
-        for (name, receipt) in pending {
-            assert_eq!(
-                receipt.phase,
-                Some(v1::ReceiptPhase::Rejected as i32),
-                "{name}: {receipt:?}"
-            );
-            assert_eq!(
-                receipt.issue.and_then(|issue| issue.code),
-                Some(v1::IssueCode::Unsupported as i32),
-                "{name}"
-            );
-        }
+        // CheckForUpdate fails closed on unprovisioned release key (GateBlocked, never Unsupported).
+        let check = daemon
+            .submit(
+                &owner,
+                v1::CheckForUpdateRequest {
+                    meta: meta(),
+                    manifest_url: None,
+                },
+            )
+            .await
+            .expect("CheckForUpdate receipt");
+        assert_eq!(check.phase, Some(v1::ReceiptPhase::Rejected as i32));
+        assert_eq!(
+            check.issue.and_then(|i| i.code),
+            Some(v1::IssueCode::GateBlocked as i32)
+        );
+
+        // SetUpdatePolicy rejects non-HTTPS manifest URLs and accepts valid HTTPS policy.
+        let bad_policy = daemon
+            .submit(
+                &owner,
+                v1::SetUpdatePolicyRequest {
+                    meta: meta(),
+                    policy: Some(v1::UpdatePolicy {
+                        manifest_url: Some("http://insecure.example/manifest.json".into()),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("bad policy receipt");
+        assert_eq!(
+            bad_policy.issue.and_then(|i| i.code),
+            Some(v1::IssueCode::InvalidArgument as i32)
+        );
+
+        let good_policy = daemon
+            .submit(
+                &owner,
+                v1::SetUpdatePolicyRequest {
+                    meta: meta(),
+                    policy: Some(v1::UpdatePolicy {
+                        auto_check: true,
+                        auto_stage: false,
+                        channel: Some(v1::UpdateChannel::Stable as i32),
+                        drain_grace_secs: 90,
+                        manifest_url: Some(
+                            "https://releases.akort.dev/release-manifest.json".into(),
+                        ),
+                    }),
+                },
+            )
+            .await
+            .expect("good policy receipt");
+        assert_eq!(good_policy.phase, Some(v1::ReceiptPhase::Completed as i32));
+
+        let cancel = daemon
+            .submit(
+                &owner,
+                v1::CancelUpdateRequest {
+                    meta: meta(),
+                    version: None,
+                },
+            )
+            .await
+            .expect("CancelUpdate receipt");
+        assert_eq!(cancel.phase, Some(v1::ReceiptPhase::Completed as i32));
+
         daemon.shutdown();
     }
 }
