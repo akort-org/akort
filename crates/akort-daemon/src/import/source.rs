@@ -607,20 +607,6 @@ fn starts_unquoted_mapping_key(bytes: &[u8], pos: usize) -> bool {
     k < bytes.len() && bytes[k] == b':'
 }
 
-/// True when the line containing `pos` starts with `#` (after optional horizontal whitespace),
-/// such as a YAML or shell comment line `# {`.
-fn is_in_hash_comment_line(bytes: &[u8], pos: usize) -> bool {
-    let line_start = bytes[..pos]
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |nl| nl + 1);
-    let first_non_ws = bytes[line_start..pos]
-        .iter()
-        .position(|&b| !matches!(b, b' ' | b'\t'))
-        .map(|off| line_start + off);
-    matches!(first_non_ws, Some(idx) if bytes[idx] == b'#')
-}
-
 /// Recursively scrubs a parsed RFC 8259 JSON value. Sensitive object keys have any non-null,
 /// non-bool, non-empty value replaced with `"[redacted]"`; non-sensitive string values are
 /// scrubbed through `scrub_session_text` so embedded credentials cannot hide inside JSON strings.
@@ -749,13 +735,23 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut fully_scrubbed = true;
+    let mut in_hash_comment = false;
+    let mut saw_unparsed_json_open = false;
     let mut i = 0;
 
     while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            in_hash_comment = false;
+        } else if bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            in_hash_comment = true;
+        }
+
         // 0. Valid RFC 8259 JSON object: parse with `serde_json` and scrub the AST recursively so
         //    braces inside strings, spaced delimiters, multiline formatting, and nested values are
-        //    handled without heuristic delimiter scanning.
-        if bytes[i] == b'{' && !is_in_hash_comment_line(bytes, i) {
+        //    handled without heuristic delimiter scanning. Any `{` outside a `#` comment that
+        //    fails to parse as a valid JSON object marks `saw_unparsed_json_open` so sensitive
+        //    keys inside malformed/truncated JSON still redact and fail closed.
+        if bytes[i] == b'{' && !in_hash_comment {
             let mut stream =
                 serde_json::Deserializer::from_str(&text[i..]).into_iter::<serde_json::Value>();
             if let Some(Ok(mut val)) = stream.next() {
@@ -772,6 +768,7 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
                     fully_scrubbed = false;
                 }
             }
+            saw_unparsed_json_open = true;
         }
 
         // 1. Quoted key outside a valid JSON object (YAML / partial JSON): pure YAML/text rules.
@@ -785,6 +782,9 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
                     j += 1;
                 }
                 if j < bytes.len() && bytes[j] == b':' && is_sensitive_key_name(key) {
+                    if saw_unparsed_json_open {
+                        fully_scrubbed = false;
+                    }
                     let key_indent = line_indent_at(bytes, i);
                     let mut same_line_start = j + 1;
                     while same_line_start < bytes.len()
@@ -937,6 +937,12 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
             }
             let key = &text[i..key_end];
             if is_sensitive_key_name(key) && key_end < bytes.len() {
+                if saw_unparsed_json_open
+                    && (matches!(bytes[key_end], b'=' | b':')
+                        || (key.starts_with("--") && matches!(bytes[key_end], b' ' | b'\t')))
+                {
+                    fully_scrubbed = false;
+                }
                 // 2a. `KEY=value` or `--api-key=value`
                 if bytes[key_end] == b'=' {
                     let val_start = key_end + 1;

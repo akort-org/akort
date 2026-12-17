@@ -2517,8 +2517,8 @@ async fn session_import_quoted_yaml_punctuation_and_json_whitespace_before_delim
     assert_eq!(j_second_val["password"], "[redacted]");
     assert!(!j_second.contains("654321"), "654321 leaked: {j_second}");
 
-    // 4. Malformed unquoted non-primitive inside `{ ... }` fails `serde_json` and falls back to
-    //    full-line YAML scrubbing so neither `bare-secret` nor any trailing token leaks.
+    // 4. Malformed unquoted non-primitive inside `{ ... }` fails `serde_json`, still redacts the
+    //    line in storage, AND fails closed so it stays hidden from transcript visibility.
     let malformed_json = source.path().join("malformed-json-unquoted.jsonl");
     std::fs::write(
         &malformed_json,
@@ -2560,6 +2560,44 @@ async fn session_import_quoted_yaml_punctuation_and_json_whitespace_before_delim
         !m_seg.text.contains("\"other\""),
         "malformed JSON fallback must scrub the full line through EOL: {}",
         m_seg.text
+    );
+    let m_scope =
+        akort_daemon::import::parse_imported_author(&m_seg.author_id).expect("import scope");
+    assert!(
+        !m_scope.scrubbed,
+        "malformed JSON object with sensitive key must fail closed with scrubbed=false"
+    );
+    let m_direct = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&m_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("direct list_transcript")
+        .into_inner()
+        .rows;
+    assert!(
+        m_direct.is_empty(),
+        "malformed JSON import must stay hidden on direct transcript read"
+    );
+    let m_host_wide = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(None),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("host-wide list_transcript")
+        .into_inner()
+        .rows;
+    assert!(
+        m_host_wide.iter().all(|item| item.thread_id != m_thread.id),
+        "malformed JSON import must stay hidden from host-wide transcript visibility"
     );
 
     shutdown(daemon);
