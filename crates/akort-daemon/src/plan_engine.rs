@@ -179,6 +179,10 @@ pub(crate) fn edit_node(tx: &mut Tx, request: &v1::EditNodeRequest) -> Decision 
     if structure(&node) != before {
         node.structural_revision += 1;
     }
+    let owner_or_worktree_changed = node.owner != before.0 || node.worktree_ref != before.2;
+    if owner_or_worktree_changed {
+        clear_adoption_baseline(tx, &node_id)?;
+    }
     let result = Some(tx.make_ref("plan_nodes", &node_id, node.revision + 1));
     let rev = put_node(tx, node);
     Ok(Accepted::completed(rev, result))
@@ -351,11 +355,20 @@ pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNod
     if node_meta.mission_id != mission_id || node_meta.done || node_meta.running {
         return false;
     }
-    let owner_running = !node.owner.is_empty()
-        && state
+    let owner_busy = !node.owner.is_empty()
+        && (state
             .get::<v1::Agent>(&node.owner)
-            .is_some_and(|a| agent_state(a) == Some(v1::AgentState::Running));
-    if owner_running {
+            .is_some_and(|a| agent_state(a) == Some(v1::AgentState::Running))
+            || state.rows::<v1::PlanNode>().values().any(|other| {
+                other.id != node.id
+                    && other.owner == node.owner
+                    && state
+                        .internal
+                        .nodes
+                        .get(&other.id)
+                        .is_some_and(|m| m.running && !m.done)
+            }));
+    if owner_busy {
         return false;
     }
     state
@@ -411,13 +424,18 @@ pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision 
         })
         .cloned()
         .collect();
-    let launched_count = ready.len() as u64;
+    let mut launched_count = 0u64;
+    let mut launched_owners: BTreeSet<String> = BTreeSet::new();
     let mut woke_agent = false;
     for node in ready {
         let node_id = node.id.clone();
         let owner = node.owner.clone();
+        if !owner.is_empty() && !launched_owners.insert(owner.clone()) {
+            continue;
+        }
         tx.internal().nodes.entry(node_id).or_default().running = true;
         put_node(tx, node);
+        launched_count += 1;
         if !owner.is_empty()
             && tx.get::<v1::Agent>(&owner).is_some_and(|a| {
                 matches!(
@@ -450,6 +468,16 @@ pub struct AdoptRequest<'a> {
 pub struct AdoptEvidence {
     pub head_sha: String,
     pub dirty_paths: Vec<String>,
+    /// Canonical `workspace_ref.id` from which git evidence was read; verified in the adopt writer tx.
+    pub workspace_id: Option<String>,
+    /// Canonical worktree directory read before the tx; rechecked against `project_repo_bindings` when bound.
+    pub workspace_path: Option<std::path::PathBuf>,
+    /// Exact canonical `.git` directory of the worktree (no parent-repo discovery).
+    pub git_dir: Option<std::path::PathBuf>,
+    /// SHA-256 fingerprint of the worktree + git HEAD/index captured around git collection; rechecked in writer tx.
+    pub snapshot_fingerprint: Option<String>,
+    /// Target `PlanNode.revision` observed before git collection; catches concurrent node edits.
+    pub observed_node_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,8 +490,41 @@ pub struct Adoption {
 
 /// Cap on dirty paths one adoption snapshots; a larger dirty tree fails closed.
 pub const MAX_ADOPT_DIRTY_PATHS: usize = 4096;
+const ADOPT_OWNER_EPOCH_META_PREFIX: &str = "adopt.owner_epoch.";
+const ADOPT_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_ADOPT_GIT_STDOUT_BYTES: usize = 4 << 20;
 
-/// The caller must be an active writer; an agent caller must coordinate the node within its own mission.
+fn adopt_epoch_key(node_id: &str) -> String {
+    format!("{ADOPT_OWNER_EPOCH_META_PREFIX}{node_id}")
+}
+
+fn mission_owner_stamp(state: &DaemonState, mission_id: &str) -> String {
+    let (epoch, env) = state
+        .internal
+        .missions
+        .get(mission_id)
+        .map_or((0, ""), |meta| {
+            (meta.owner_epoch, meta.owner_environment_id.as_str())
+        });
+    format!("{epoch}:{env}")
+}
+
+fn clear_adoption_baseline(tx: &mut Tx, node_id: &str) -> Result<(), crate::error::Rejection> {
+    if let Some(record) = tx.internal().node_design_adoption.get_mut(node_id) {
+        record.adopted_at_sha = None;
+        record.adopted_by = None;
+        record.dirty_snapshot.clear();
+    }
+    tx.sql
+        .execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![adopt_epoch_key(node_id)],
+        )
+        .map_err(|_| unsupported())?;
+    Ok(())
+}
+
+/// The caller must be an active writer with `PlanEdit` capability over the node and target agent.
 fn admit_adopter(
     tx: &Tx,
     actor: &crate::daemon::Actor,
@@ -472,22 +533,27 @@ fn admit_adopter(
     use crate::authz;
     authz::verify_actor_active_in_tx(tx.sql, tx.state(), actor)
         .map_err(|_| issue(IssueCode::PermissionDenied))?;
-    let scoped = match &actor.kind {
-        authz::ActorKind::Agent {
-            agent_id,
-            mission_id,
-            ..
-        } => {
-            mission_id == request.mission_id
-                && authz::coordinator_scopes_node(tx.state(), agent_id, mission_id, request.node_id)
-        }
-        authz::ActorKind::Owner | authz::ActorKind::Device => true,
-    };
-    if scoped {
-        Ok(())
-    } else {
-        Err(issue(IssueCode::PermissionDenied))
+    if let authz::ActorKind::Agent { mission_id, .. } = &actor.kind
+        && mission_id != request.mission_id
+    {
+        return Err(issue(IssueCode::PermissionDenied));
     }
+    let target = v1::Target {
+        environment_id: tx.env.to_owned(),
+        mission_id: Some(request.mission_id.to_owned()),
+        node_id: Some(request.node_id.to_owned()),
+        ..Default::default()
+    };
+    let action = authz::CommandAction::PlanEdit {
+        patch_ref: Some(v1::Ref {
+            kind: "owner".into(),
+            id: request.agent_id.to_owned(),
+            ..Default::default()
+        }),
+    };
+    authz::authorize_command_with_sql(Some(tx.sql), tx.state(), actor, &action, &target)
+        .map_err(|_| issue(IssueCode::PermissionDenied))?;
+    Ok(())
 }
 
 /// The node's adoption while its adopter still owns it; an `EditNode` reassignment voids it.
@@ -503,6 +569,45 @@ pub fn current_adoption<'a>(
         .filter(|record| {
             record.adopted_at_sha.is_some() && record.adopted_by.as_ref() == Some(owner)
         })
+}
+
+pub(crate) fn read_adoption_stamp(
+    sql: &rusqlite::Connection,
+    node_id: &str,
+) -> Result<Option<String>, crate::error::Rejection> {
+    sql.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        params![adopt_epoch_key(node_id)],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|_| unsupported())
+}
+
+pub(crate) fn adoption_stamp_valid(
+    state: &DaemonState,
+    mission_id: &str,
+    node_id: &str,
+    recorded: Option<&str>,
+) -> bool {
+    current_adoption(state, node_id).is_some()
+        && recorded == Some(mission_owner_stamp(state, mission_id).as_str())
+}
+
+/// Unified check across admission and writer tx: live adoption record exists AND its SQL owner-epoch stamp matches current mission ownership (missing stamp fails closed).
+pub(crate) fn has_live_adoption_with_stamp(
+    state: &DaemonState,
+    sql: &rusqlite::Connection,
+    mission_id: &str,
+    node_id: &str,
+) -> Result<bool, crate::error::Rejection> {
+    let recorded = read_adoption_stamp(sql, node_id)?;
+    Ok(adoption_stamp_valid(
+        state,
+        mission_id,
+        node_id,
+        recorded.as_deref(),
+    ))
 }
 
 /// An admitted retry of a recorded adoption; needs no workspace evidence, so it replays before git runs.
@@ -521,6 +626,9 @@ pub fn replay_adoption(
         return Err(not_found());
     }
     admit_adopter(tx, actor, request)?;
+    if !has_live_adoption_with_stamp(tx.state(), tx.sql, request.mission_id, request.node_id)? {
+        return Ok(None);
+    }
     let Some(record) = current_adoption(tx.state(), request.node_id) else {
         return Ok(None);
     };
@@ -533,6 +641,64 @@ pub fn replay_adoption(
         adopted_at_sha: record.adopted_at_sha.clone().unwrap_or_default(),
         dirty_snapshot: record.dirty_snapshot.clone(),
     }))
+}
+
+fn verify_adopt_workspace_in_tx(
+    tx: &Tx,
+    request: &AdoptRequest<'_>,
+    node: &v1::PlanNode,
+    evidence: &AdoptEvidence,
+) -> Result<(), crate::error::Rejection> {
+    if tx
+        .internal_ref()
+        .missions
+        .get(request.mission_id)
+        .is_some_and(|meta| {
+            !meta.owner_environment_id.is_empty() && meta.owner_environment_id != tx.env
+        })
+    {
+        return Err(issue(IssueCode::OwnershipUncertain));
+    }
+    if evidence
+        .observed_node_revision
+        .is_some_and(|rev| rev != node.revision)
+    {
+        return Err(revision_conflict(node.revision));
+    }
+    let current_ws = crate::harness::workspace::agent_workspace_id(tx.state(), request.agent_id);
+    let Some(current_ws) = current_ws else {
+        return Err(revision_conflict(node.revision));
+    };
+    if evidence.workspace_id.as_deref() != Some(current_ws.as_str()) {
+        return Err(revision_conflict(node.revision));
+    }
+    if let Some(mission) = tx.get::<v1::Mission>(request.mission_id)
+        && let Some(project) = tx.get::<v1::Project>(&mission.project_id)
+        && project
+            .workspace_ref
+            .as_ref()
+            .is_some_and(|ws| ws.kind == crate::docs::REPO_BINDING_KIND)
+    {
+        let bound =
+            crate::docs::bound_root(tx.sql, &mission.project_id).map_err(|_| unsupported())?;
+        if bound.is_none() || evidence.workspace_path.as_deref() != bound.as_deref() {
+            return Err(revision_conflict(node.revision));
+        }
+    }
+    if let Some(expected_fp) = evidence.snapshot_fingerprint.as_deref() {
+        let (Some(wt), Some(gd)) = (
+            evidence.workspace_path.as_deref(),
+            evidence.git_dir.as_deref(),
+        ) else {
+            return Err(revision_conflict(node.revision));
+        };
+        let current_fp =
+            workspace_snapshot_fingerprint(wt, gd).map_err(|_| revision_conflict(node.revision))?;
+        if current_fp != expected_fp {
+            return Err(revision_conflict(node.revision));
+        }
+    }
+    Ok(())
 }
 
 /// `AdoptAgent`: binds a running ad-hoc agent or depth-1 lead onto a PENDING/READY node in one tx.
@@ -557,6 +723,7 @@ pub fn adopt_agent(
         return Err(blocked(tx));
     }
     adoptable_agent(tx.state(), request)?;
+    verify_adopt_workspace_in_tx(tx, request, &node, evidence)?;
     let owner_busy = !node.owner.is_empty()
         && node.owner != request.agent_id
         && tx
@@ -580,6 +747,7 @@ pub fn adopt_agent(
     } else {
         Vec::new()
     };
+    let owner_stamp = mission_owner_stamp(tx.state(), request.mission_id);
     node.owner = request.agent_id.to_owned();
     let node_id = node.id.clone();
     put_node(tx, node);
@@ -592,6 +760,12 @@ pub fn adopt_agent(
     record.adopted_at_sha = Some(evidence.head_sha.clone());
     record.adopted_by = Some(request.agent_id.to_owned());
     record.dirty_snapshot = dirty_snapshot.clone();
+    tx.sql
+        .execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![adopt_epoch_key(&node_id), owner_stamp],
+        )
+        .map_err(|_| unsupported())?;
     Ok(Adoption {
         node_id,
         agent_id: request.agent_id.to_owned(),
@@ -614,12 +788,12 @@ fn adopter_scope(
         .unwrap_or_default();
     let mut scope: BTreeSet<String> = dirty.iter().cloned().collect();
     for path in declared {
-        scope.insert(canonical_path(path).ok_or_else(invalid)?);
+        scope.insert(canonical_scope(path).ok_or_else(invalid)?);
     }
     Ok(scope.into_iter().collect())
 }
 
-/// A running, in-mission agent that is not a coordinator; a lead must sit directly under the root.
+/// A running, in-mission ad-hoc agent or depth-1 lead; never a coordinator, watcher, reviewer, wave member, or agent already owning a live lane.
 fn adoptable_agent(
     state: &DaemonState,
     request: &AdoptRequest<'_>,
@@ -636,16 +810,45 @@ fn adoptable_agent(
         .as_deref()
         .and_then(|parent| state.get::<v1::Agent>(parent))
         .is_some_and(|parent| parent.parent_id.is_none());
+    let owns_any_live_node = state.rows::<v1::PlanNode>().values().any(|other| {
+        other.owner == request.agent_id
+            && !state.internal.nodes.get(&other.id).is_some_and(|m| m.done)
+    });
+    let owns_other_running_node = state.rows::<v1::PlanNode>().values().any(|other| {
+        other.id != request.node_id
+            && other.owner == request.agent_id
+            && state
+                .internal
+                .nodes
+                .get(&other.id)
+                .is_some_and(|m| m.running && !m.done)
+    });
+    let in_wave = agent.wave_id.as_deref().is_some_and(|w| !w.is_empty());
+    let review_bound = state
+        .internal
+        .agents
+        .get(request.agent_id)
+        .is_some_and(|meta| meta.review_binding.is_some());
+    let ad_hoc = agent.parent_id.is_some() && !in_wave && !review_bound && !owns_any_live_node;
     let eligible = match CanonicalRole::parse(&agent.role_key) {
-        Some(CanonicalRole::Root | CanonicalRole::SubCoordinator) => false,
+        Some(
+            CanonicalRole::Root
+            | CanonicalRole::SubCoordinator
+            | CanonicalRole::Watcher
+            | CanonicalRole::Reviewer
+            | CanonicalRole::SpecReviewer,
+        ) => false,
         Some(CanonicalRole::Lead) => depth_one,
-        _ => true,
+        _ => ad_hoc,
     };
     if !eligible {
         return Err(issue(IssueCode::PermissionDenied));
     }
     if agent_state(agent) != Some(v1::AgentState::Running) {
         return Err(issue(IssueCode::GateBlocked));
+    }
+    if owns_other_running_node {
+        return Err(revision_conflict(0));
     }
     Ok(())
 }
@@ -718,8 +921,10 @@ pub async fn read_adopt_evidence(
     ro_dir: &std::path::Path,
 ) -> Result<AdoptEvidence, crate::error::Rejection> {
     let worktree = std::fs::canonicalize(worktree).map_err(|_| unsupported())?;
-    let (git, _) = crate::mesh::bundle::user_worktree_git(sandbox, &worktree, scratch, ro_dir)
-        .map_err(|_| unsupported())?;
+    let (git, git_dir) =
+        crate::mesh::bundle::user_worktree_git(sandbox, &worktree, scratch, ro_dir)
+            .map_err(|_| unsupported())?;
+    let fp_before = workspace_snapshot_fingerprint(&worktree, &git_dir).ok();
     let run = |args: &'static [&'static str]| {
         let git = &git;
         async move {
@@ -741,9 +946,351 @@ pub async fn read_adopt_evidence(
     let head = std::str::from_utf8(&head)
         .map_err(|_| unsupported())?
         .trim();
+    let fp_after = workspace_snapshot_fingerprint(&worktree, &git_dir).ok();
+    if fp_before.is_some() && fp_before != fp_after {
+        return Err(revision_conflict(0));
+    }
     Ok(AdoptEvidence {
         head_sha: head.to_owned(),
         dirty_paths: parse_adopt_status(&status)?,
+        workspace_id: None,
+        workspace_path: Some(worktree),
+        git_dir: Some(git_dir),
+        snapshot_fingerprint: fp_after,
+        observed_node_revision: None,
+    })
+}
+
+const MAX_FINGERPRINT_ENTRIES: usize = 65_536;
+
+/// Strictly resolves `worktree/.git` (directory or `gitdir:` linked worktree file); never walks up to parent repos.
+fn resolve_exact_git_dir(
+    worktree: &std::path::Path,
+) -> Result<std::path::PathBuf, crate::error::Rejection> {
+    let dot_git = worktree.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).map_err(|_| unsupported())?;
+    if meta.is_dir() {
+        return std::fs::canonicalize(&dot_git).map_err(|_| unsupported());
+    }
+    if meta.is_file() {
+        let text = std::fs::read_to_string(&dot_git).map_err(|_| unsupported())?;
+        let raw = text
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .ok_or_else(unsupported)?;
+        let candidate = std::path::Path::new(raw);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            worktree.join(candidate)
+        };
+        let canon = std::fs::canonicalize(&resolved).map_err(|_| unsupported())?;
+        if canon.is_dir() {
+            return Ok(canon);
+        }
+    }
+    Err(unsupported())
+}
+
+fn hash_metadata(hasher: &mut sha2::Sha256, meta: &std::fs::Metadata) {
+    use sha2::Digest;
+    let kind: u8 = if meta.file_type().is_symlink() {
+        1
+    } else if meta.is_dir() {
+        2
+    } else if meta.is_file() {
+        3
+    } else {
+        4
+    };
+    hasher.update([kind]);
+    hasher.update(meta.len().to_le_bytes());
+    if let Ok(modified) = meta.modified()
+        && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+    {
+        hasher.update(dur.as_secs().to_le_bytes());
+        hasher.update(dur.subsec_nanos().to_le_bytes());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        hasher.update(meta.dev().to_le_bytes());
+        hasher.update(meta.ino().to_le_bytes());
+        hasher.update(meta.mode().to_le_bytes());
+    }
+}
+
+/// Fenced workspace fingerprint over canonical paths, `.git` HEAD/ref/index, and sorted worktree entries (skipping `.git`).
+fn workspace_snapshot_fingerprint(
+    worktree: &std::path::Path,
+    git_dir: &std::path::Path,
+) -> Result<String, crate::error::Rejection> {
+    use sha2::Digest;
+    let canon_wt = std::fs::canonicalize(worktree).map_err(|_| unsupported())?;
+    let canon_gd = std::fs::canonicalize(git_dir).map_err(|_| unsupported())?;
+    if canon_wt != worktree || canon_gd != git_dir {
+        return Err(unsupported());
+    }
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"akort-adopt-fp-v1\0");
+    hasher.update(canon_wt.as_os_str().as_encoded_bytes());
+    hasher.update([0]);
+    hasher.update(canon_gd.as_os_str().as_encoded_bytes());
+    hasher.update([0]);
+    let wt_meta = std::fs::symlink_metadata(&canon_wt).map_err(|_| unsupported())?;
+    hash_metadata(&mut hasher, &wt_meta);
+
+    // Hash HEAD, its symbolic ref target (or packed-refs), and index metadata.
+    let head_path = canon_gd.join("HEAD");
+    let head_bytes = std::fs::read(&head_path).map_err(|_| unsupported())?;
+    hasher.update(b"HEAD\0");
+    hasher.update(&head_bytes);
+    if let Ok(head_str) = std::str::from_utf8(&head_bytes)
+        && let Some(symref) = head_str.trim().strip_prefix("ref:")
+    {
+        let symref = symref.trim();
+        let common_dir = std::fs::read_to_string(canon_gd.join("commondir"))
+            .ok()
+            .and_then(|c| std::fs::canonicalize(canon_gd.join(c.trim())).ok())
+            .unwrap_or_else(|| canon_gd.clone());
+        if let Ok(ref_bytes) = std::fs::read(common_dir.join(symref)) {
+            hasher.update(b"SYMREF\0");
+            hasher.update(&ref_bytes);
+        }
+        if let Ok(packed_meta) = std::fs::symlink_metadata(common_dir.join("packed-refs")) {
+            hasher.update(b"PACKED\0");
+            hash_metadata(&mut hasher, &packed_meta);
+        }
+    }
+    if let Ok(index_meta) = std::fs::symlink_metadata(canon_gd.join("index")) {
+        hasher.update(b"INDEX\0");
+        hash_metadata(&mut hasher, &index_meta);
+    }
+
+    let mut stack = vec![canon_wt.clone()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<(std::ffi::OsString, std::path::PathBuf)> = Vec::new();
+        for entry in std::fs::read_dir(&dir).map_err(|_| unsupported())? {
+            let entry = entry.map_err(|_| unsupported())?;
+            let name = entry.file_name();
+            if dir == canon_wt && name == ".git" {
+                continue;
+            }
+            entries.push((name, entry.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, path) in entries {
+            visited += 1;
+            if visited > MAX_FINGERPRINT_ENTRIES {
+                return Err(invalid());
+            }
+            let rel = path.strip_prefix(&canon_wt).map_err(|_| unsupported())?;
+            let meta = std::fs::symlink_metadata(&path).map_err(|_| unsupported())?;
+            hasher.update(b"E\0");
+            hasher.update(rel.as_os_str().as_encoded_bytes());
+            hasher.update([0]);
+            hash_metadata(&mut hasher, &meta);
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+struct AdoptTempHome(std::path::PathBuf);
+
+impl AdoptTempHome {
+    fn new() -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("akort-adopt-home-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for AdoptTempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn resolve_git_binary() -> Option<std::path::PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("git");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    [
+        "/usr/bin/git",
+        "/usr/local/bin/git",
+        "/opt/homebrew/bin/git",
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from)
+    .find(|p| p.is_file())
+}
+
+/// Runs a read-only git command with scrubbed env, isolated `HOME`, pinned git root (`GIT_DIR`/`GIT_WORK_TREE`),
+/// bounded stdout, and a deadline that terminates the child process on expiry.
+async fn run_pinned_adopt_git(
+    worktree: &std::path::Path,
+    git_dir: &std::path::Path,
+    args: &[&str],
+) -> Result<Vec<u8>, crate::error::Rejection> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let home = AdoptTempHome::new().map_err(|_| unsupported())?;
+    let git_bin = resolve_git_binary().ok_or_else(unsupported)?;
+    let mut cmd = tokio::process::Command::new(git_bin);
+    cmd.env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_DIR", git_dir)
+        .env("GIT_WORK_TREE", worktree)
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env("LC_ALL", "C");
+    if let Some(parent) = worktree.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    cmd.arg("-C")
+        .arg(worktree)
+        .args([
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.commitGraph=false",
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "status.submoduleSummary=false",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.attributesFile=/dev/null",
+        ])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|_| unsupported())?;
+    let stdout_pipe = child.stdout.take().ok_or_else(unsupported)?;
+    let read_and_wait = async {
+        let mut stdout = Vec::new();
+        let mut limited = stdout_pipe.take((MAX_ADOPT_GIT_STDOUT_BYTES + 1) as u64);
+        limited
+            .read_to_end(&mut stdout)
+            .await
+            .map_err(|_| unsupported())?;
+        if stdout.len() > MAX_ADOPT_GIT_STDOUT_BYTES {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(invalid());
+        }
+        let status = child.wait().await.map_err(|_| unsupported())?;
+        if !status.success() {
+            return Err(unsupported());
+        }
+        Ok(stdout)
+    };
+    match tokio::time::timeout(ADOPT_GIT_TIMEOUT, read_and_wait).await {
+        Ok(result) => result,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(unsupported())
+        }
+    }
+}
+
+/// Resolves `agent_id`'s workspace off the writer lock and reads pinned, scrubbed, deadline-bounded git evidence.
+pub(crate) async fn collect_adopt_evidence(
+    daemon: &crate::daemon::AkortDaemon,
+    agent_id: &str,
+    node_id: Option<&str>,
+) -> Result<AdoptEvidence, crate::error::Rejection> {
+    let Some(workspaces) = daemon.workspaces().cloned() else {
+        return Err(unsupported());
+    };
+    let (workspace_id, worktree, observed_node_revision) = daemon.read(|state| {
+        let Some(ws_id) = crate::harness::workspace::agent_workspace_id(state, agent_id) else {
+            return Err(unsupported());
+        };
+        let path = workspaces
+            .resolve_agent(state, agent_id)
+            .map_err(|_| unsupported())?;
+        let node_rev = node_id.and_then(|id| state.get::<v1::PlanNode>(id).map(|n| n.revision));
+        Ok((ws_id, path, node_rev))
+    })?;
+    let worktree = std::fs::canonicalize(&worktree).map_err(|_| unsupported())?;
+    let git_dir = resolve_exact_git_dir(&worktree)?;
+    let fp_before = workspace_snapshot_fingerprint(&worktree, &git_dir)?;
+
+    let toplevel =
+        run_pinned_adopt_git(&worktree, &git_dir, &["rev-parse", "--show-toplevel"]).await?;
+    let toplevel_str = std::str::from_utf8(&toplevel)
+        .map_err(|_| unsupported())?
+        .trim();
+    if std::fs::canonicalize(toplevel_str).ok().as_deref() != Some(worktree.as_path()) {
+        return Err(unsupported());
+    }
+
+    let head =
+        run_pinned_adopt_git(&worktree, &git_dir, &["rev-parse", "--verify", "HEAD"]).await?;
+    let head = std::str::from_utf8(&head)
+        .map_err(|_| unsupported())?
+        .trim()
+        .to_owned();
+    if akort_proto::validate_git_sha("head_sha", &head).is_err() {
+        return Err(unsupported());
+    }
+
+    let status = run_pinned_adopt_git(
+        &worktree,
+        &git_dir,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ],
+    )
+    .await?;
+    let dirty_paths = parse_adopt_status(&status)?;
+
+    let fp_after = workspace_snapshot_fingerprint(&worktree, &git_dir)?;
+    if fp_before != fp_after {
+        return Err(revision_conflict(observed_node_revision.unwrap_or(0)));
+    }
+    Ok(AdoptEvidence {
+        head_sha: head,
+        dirty_paths,
+        workspace_id: Some(workspace_id),
+        workspace_path: Some(worktree),
+        git_dir: Some(git_dir),
+        snapshot_fingerprint: Some(fp_after),
+        observed_node_revision,
     })
 }
 
@@ -1415,9 +1962,23 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
         }
     }
     for node in &selected {
+        let node_mission = tx
+            .internal_ref()
+            .nodes
+            .get(&node.id)
+            .map(|m| m.mission_id.clone());
         tx.remove::<v1::PlanNode>(&node.id);
         tx.internal().nodes.remove(&node.id);
         tx.internal().node_design_adoption.remove(&node.id);
+        tx.sql
+            .execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![adopt_epoch_key(&node.id)],
+            )
+            .map_err(|_| unsupported())?;
+        if let Some(plan_id) = node_mission {
+            crate::design::gate::cleanup_compacted_node_meta(tx, &plan_id, &node.id)?;
+        }
     }
     let milestone = v1::MilestoneSummary {
         r#ref: Some(tx.make_ref("milestones", &request.milestone_id, 1)),
