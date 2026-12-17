@@ -6,8 +6,9 @@ use akort_proto::v1::IssueCode;
 use akort_proto::v1::transcript_item::Body;
 use akort_proto::v1::transcript_read_bounds::Start;
 use akort_proto::{MAX_TRANSCRIPT_READ_ITEMS, MAX_TRANSCRIPT_READ_TOKENS};
+use prost::Message;
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
 
 use serde::Serialize;
@@ -15,17 +16,18 @@ use serde_json::{Map, Value, json};
 use tonic::Status;
 
 use super::{
-    ActorKind, BuiltInTool, ReadScope, Viewer, agent_can_see_thread, authorize_read,
+    ActorKind, BuiltInTool, ReadScope, Viewer, agent_can_see_agent, authorize_read,
     canonical_agent_mission, canonical_thread_agent, effective_role_class, role_allowlist,
     verify_actor_active_in_tx,
 };
 use crate::DaemonError;
+use crate::clock::fnv64;
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{Rejection, invalid, issue, not_found, unsupported};
 use crate::harness::pool::{bearer_spans, is_bearer_char, redact_bearers};
 use crate::mcp::preamble::estimate_tokens;
-use crate::paging::ReadCut;
-use crate::state::DaemonState;
+use crate::paging::{DEFAULT_PAGE_SIZE, MAX_PAGE_BYTES, MAX_PAGE_SIZE, ReadCut};
+use crate::state::{DaemonState, ref_id};
 use crate::storage::{
     Accepted, Decision, ThreadReadGrant, Tx, active_thread_read_grant, insert_thread_read_grant,
     revoke_thread_read_grant as revoke_grant_row,
@@ -35,6 +37,24 @@ use crate::storage::{
 pub enum TranscriptTarget {
     Agent(String),
     Thread(String),
+}
+
+/// One bounded, bearer-redacted transcript page plus its coherent read cursor, shared by MCP
+/// `read_transcript` and the gRPC `ListTranscript(bounds)` adapter (`F235`).
+#[derive(Debug, Clone)]
+pub struct BoundedTranscriptPage {
+    pub thread_id: String,
+    /// Canonical `v1::TranscriptItem` rows sized to `bounds`, preserving each row's `ref`,
+    /// `thread_id`, `wave_id`, `ordinal`, and `occurred_at` with bearers redacted and any lone
+    /// oversized item truncated to match the budgeted MCP payload.
+    pub rows: Vec<v1::TranscriptItem>,
+    /// The rendered MCP JSON payload (`items`, `next_after_ordinal`, `thread_id`), sized to
+    /// `bounds.max_tokens` before MCP gateway `next_step`/envelope wrapping.
+    pub mcp_payload: Value,
+    /// Set while rows newer than the returned page exist; resume with `bounds.after_ordinal`.
+    pub next_after_ordinal: Option<u64>,
+    /// Committed cursor pinned alongside authorization in the same WAL read snapshot.
+    pub at: v1::Cursor,
 }
 
 /// The one refusal for unknown and unauthorized targets alike, so a denial never reveals existence.
@@ -56,49 +76,110 @@ pub fn validate_transcript_bounds(bounds: &v1::TranscriptReadBounds) -> Result<(
     Ok(())
 }
 
-/// Authorizes and reads one bounded page in a single snapshot: the projection read lock and SQLite
-/// read transaction cover only authorization and bounded window selection; redaction, JSON
-/// rendering, token budgeting, and truncation run after both are released.
+/// Authorizes and reads one bounded page in a single WAL snapshot, returning both canonical
+/// redacted `v1::TranscriptItem` rows + read cursor (`at`) and the sized MCP JSON payload.
+///
+/// The shared `DaemonState` read lock is held ONLY to pin the SQLite WAL snapshot (`read_cut_from_sql`)
+/// and authorize the caller (`authorize_cross_mission_read`), then released immediately before any
+/// transcript row is read from SQLite `entities`. Redaction, JSON rendering, token budgeting, and
+/// truncation run after both the read lock and SQLite transaction are released.
 ///
 /// `bounds.max_tokens` (from [`MIN_TRANSCRIPT_READ_TOKENS`] up to `MAX_TRANSCRIPT_READ_TOKENS`)
-/// budgets the entire serialized JSON response (`estimate_tokens`), including:
-/// - Top-level envelope fields: `items`, `next_after_ordinal`, `thread_id`.
-/// - Per-item fields: `ordinal`, `turn_id`, `kind`, optional `text` (`text`, `tool`, `spawn`,
-///   `approval`, `marker`), optional `truncated: true`, and kind-specific string metadata
+/// budgets the serialized transcript payload JSON (`estimate_tokens`), including:
+/// - Transcript payload envelope fields: `items`, `next_after_ordinal`, `thread_id`.
+/// - Per-item rendered fields: `ordinal`, `turn_id`, `kind`, optional `text` (`text`, `tool`,
+///   `spawn`, `approval`, `marker`), optional `truncated: true`, and kind-specific string metadata
 ///   (`author_id`, `tool_key`, `child_agent_id`, `role_key`, `request_id`, `marker_id`, `ref_id`,
 ///   `from_account_key`, `to_account_key`).
 ///
 /// Unrendered proto fields (`ref`, `wave_id`, `occurred_at`, `attachments`, `continuation_ref`,
-/// `author_role`, `author_label`) are omitted from the payload and do not count toward `max_tokens`.
+/// `author_role`, `author_label`) are omitted from the MCP payload and do not count toward
+/// `max_tokens`. Outer MCP gateway additions (`next_step`, spill metadata, JSON-RPC /
+/// `CallToolResult` envelope) are applied after sizing and are outside `max_tokens`.
+pub async fn read_transcript_page(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    target: TranscriptTarget,
+    bounds: v1::TranscriptReadBounds,
+) -> Result<BoundedTranscriptPage, Status> {
+    validate_transcript_bounds(&bounds).map_err(Status::invalid_argument)?;
+    let state = daemon.store.state.clone();
+    let actor = actor.clone();
+    let (cut, window) = daemon
+        .store
+        .read_sql(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            // Pin the SQLite WAL snapshot while `state.read()` blocks writer commits, authorize,
+            // and drop `state` immediately so zero transcript rows are scanned under the read lock.
+            let pinned = {
+                let state_guard = state.read();
+                let cut = read_cut_from_sql(&tx)?;
+                authorize_cross_mission_read(&tx, &state_guard, &actor, &target)
+                    .map(|thread_id| (cut, thread_id))
+            };
+            let result = match pinned {
+                Ok((cut, thread_id)) => {
+                    let window = select_transcript_window_sql(&tx, &thread_id, &bounds)?;
+                    Ok((cut, window))
+                }
+                Err(status) => Err(status),
+            };
+            tx.rollback()?;
+            Ok(result)
+        })
+        .await??;
+    render_transcript_page(&window, &bounds, cut)
+}
+
+/// MCP convenience wrapper over [`read_transcript_page`] returning the budgeted JSON payload.
 pub async fn read_transcript(
     daemon: &AkortDaemon,
     actor: &Actor,
     target: TranscriptTarget,
     bounds: v1::TranscriptReadBounds,
 ) -> Result<Value, Status> {
-    validate_transcript_bounds(&bounds).map_err(Status::invalid_argument)?;
-    let state = daemon.store.state.clone();
-    let actor = actor.clone();
-    let snapshot = daemon
-        .store
-        .read_sql(move |conn| {
-            let tx = conn.unchecked_transaction()?;
-            let state = state.read();
-            let selected = authorize_cross_mission_read(&tx, &state, &actor, &target)
-                .map(|thread_id| select_transcript_window(&state, &thread_id, &bounds));
-            drop(state);
-            tx.rollback()?;
-            Ok(selected)
-        })
-        .await??;
-    render_transcript_window(&snapshot, &bounds)
+    Ok(read_transcript_page(daemon, actor, target, bounds)
+        .await?
+        .mcp_payload)
+}
+
+const DUMMY_TARGET_AGENT: &str = "__akort_unknown_agent__";
+const DUMMY_TARGET_THREAD: &str = "__akort_unknown_thread__";
+
+fn resolve_target_counted<'a>(
+    state: &'a DaemonState,
+    target: &'a TranscriptTarget,
+) -> (Option<(String, &'a str)>, usize) {
+    match target {
+        TranscriptTarget::Agent(agent_id) => {
+            let found = state
+                .get::<v1::Agent>(agent_id)
+                .filter(|agent| !agent.thread_id.is_empty())
+                .map(|agent| (agent.thread_id.clone(), agent_id.as_str()));
+            (found, 0)
+        }
+        TranscriptTarget::Thread(thread_id) => {
+            // Full scan without early return so agent-table position never leaks existence.
+            let mut owner = None;
+            let mut visited = 0usize;
+            for (id, agent) in &state.tables.agents {
+                visited += 1;
+                if owner.is_none() && agent.thread_id == *thread_id {
+                    owner = Some(id.as_str());
+                }
+            }
+            (owner.map(|owner| (thread_id.clone(), owner)), visited)
+        }
+    }
 }
 
 /// Resolves `target` to its canonical thread id if `actor` may read it.
 ///
-/// For agent callers, capability lookup precedes target resolution, thread lookup scans all agents
-/// without short-circuiting, and unknown-target denials run the same visibility and SQLite grant
-/// queries as unauthorized existing targets so denials cannot leak existence through timing.
+/// For agent callers, caller-only token/fence/capability checks run before target resolution,
+/// `Thread` target resolution scans all agents once without short-circuiting, same-mission
+/// visibility uses O(log N) `agent_can_see_agent` (never repeating `canonical_thread_agent`), and
+/// unknown-target denials execute the same visibility and SQLite grant lookups using dummy target
+/// identifiers so denials cannot leak target existence through timing.
 pub fn authorize_cross_mission_read(
     conn: &rusqlite::Connection,
     state: &DaemonState,
@@ -106,24 +187,6 @@ pub fn authorize_cross_mission_read(
     target: &TranscriptTarget,
 ) -> Result<String, Status> {
     verify_actor_active_in_tx(conn, state, actor).map_err(|_| denied())?;
-    let resolve_target = || -> Option<(String, &str)> {
-        match target {
-            TranscriptTarget::Agent(agent_id) => state
-                .get::<v1::Agent>(agent_id)
-                .filter(|agent| !agent.thread_id.is_empty())
-                .map(|agent| (agent.thread_id.clone(), agent_id.as_str())),
-            TranscriptTarget::Thread(thread_id) => {
-                // Full scan without early return so table position cannot leak existence.
-                let mut owner = None;
-                for (id, agent) in &state.tables.agents {
-                    if owner.is_none() && agent.thread_id == *thread_id {
-                        owner = Some(id.as_str());
-                    }
-                }
-                owner.map(|owner| (thread_id.clone(), owner))
-            }
-        }
-    };
     let ActorKind::Agent {
         agent_id,
         role_key,
@@ -131,39 +194,38 @@ pub fn authorize_cross_mission_read(
         ..
     } = &actor.kind
     else {
-        let (thread_id, _) = resolve_target().ok_or_else(denied)?;
-        return Ok(thread_id);
+        let (found, _) = resolve_target_counted(state, target);
+        return found.map(|(thread_id, _)| thread_id).ok_or_else(denied);
     };
     let viewer = Viewer::new(
         actor,
         effective_role_class(conn, role_key),
         role_allowlist(conn, role_key),
     );
+    // Caller-only fence verification (thread_id: None never invokes canonical_thread_agent).
+    authorize_read(state, &viewer, &ReadScope::Thread { thread_id: None }).map_err(|_| denied())?;
     // Re-read in this snapshot: an `UpdateRole` that lands after MCP admission must still deny.
     if !viewer.has(BuiltInTool::SubtreeRead) {
         return Err(denied());
     }
-    let resolved = resolve_target().and_then(|(thread_id, owner)| {
-        canonical_agent_mission(state, owner).map(|target_mission| (thread_id, target_mission))
-    });
-    let probe_thread = resolved.as_ref().map_or_else(
-        || match target {
-            TranscriptTarget::Agent(id) | TranscriptTarget::Thread(id) => id.as_str(),
-        },
-        |(thread_id, _)| thread_id.as_str(),
-    );
-    let scope = ReadScope::Thread {
-        thread_id: Some(probe_thread.to_owned()),
-    };
-    let read_ok = authorize_read(state, &viewer, &scope).is_ok();
-    let thread_ok = agent_can_see_thread(state, &viewer, probe_thread);
-    let same_mission_visible = read_ok && thread_ok;
-    // Always run both SQL grant lookups so unknown, same-mission, and cross-mission denials
-    // execute identical SQL work.
+    let (resolved, _) = resolve_target_counted(state, target);
+    let candidate_owner = resolved
+        .as_ref()
+        .map_or(DUMMY_TARGET_AGENT, |(_, owner)| *owner);
+    let probe_thread = resolved
+        .as_ref()
+        .map_or(DUMMY_TARGET_THREAD, |(thread_id, _)| thread_id.as_str());
+    let target_mission = canonical_agent_mission(state, candidate_owner);
+    let same_mission_visible = agent_can_see_agent(state, &viewer, candidate_owner);
+    // Always execute both SQL grant lookups so unknown, same-mission, and cross-mission denials
+    // perform identical SQL work.
     let agent_grant = active_thread_read_grant(conn, "agent", agent_id, probe_thread)?;
     let principal_grant =
         active_thread_read_grant(conn, "principal", &actor.principal, probe_thread)?;
-    let Some((thread_id, target_mission)) = resolved else {
+    let Some((thread_id, _)) = resolved else {
+        return Err(denied());
+    };
+    let Some(target_mission) = target_mission else {
         return Err(denied());
     };
     if target_mission == mission_id {
@@ -176,263 +238,227 @@ pub fn authorize_cross_mission_read(
     granted.then_some(thread_id).ok_or_else(denied)
 }
 
-#[derive(Clone, Copy)]
-struct Keyed<'a> {
-    key: (u64, usize),
-    item: &'a v1::TranscriptItem,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AttemptKey {
+    attempt_key: String,
+    turn_id: String,
+    author_id: String,
 }
 
-impl PartialEq for Keyed<'_> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AdjacentKey {
+    turn_id: String,
+    author_id: String,
+    author_role: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RowClass {
+    /// Streamed agent output from `harness::transcript::write_in_tx` (`transcript-{attempt}-{seq}`):
+    /// consecutive `seq` values of the same attempt stay linked across intervening events from
+    /// other sources, and break only on a non-Text row of the same attempt (such as `Output::Tool`).
+    Attempt { key: AttemptKey, seq: u64 },
+    /// Legacy/synthetic `Body::Text` rows without attempt provenance (excluding system and owner
+    /// notices): only immediately adjacent matching rows join.
+    Adjacent(AdjacentKey),
+    /// Independent row (`System` notice, `Owner` message, `Tool`, `Spawn`, `Approval`, `Marker`,
+    /// `Evidence`, `Handoff`, or `None`): always redacted strictly standalone.
+    Independent,
+}
+
+fn parse_attempt_ref(id: &str) -> Option<(&str, u64)> {
+    let rest = id.strip_prefix("transcript-")?;
+    let (attempt_key, seq_str) = rest.rsplit_once('-')?;
+    if attempt_key.is_empty() || seq_str.is_empty() {
+        return None;
+    }
+    let seq = seq_str.parse::<u64>().ok().filter(|n| *n >= 1)?;
+    Some((attempt_key, seq))
+}
+
+fn classify_row(item: &v1::TranscriptItem) -> RowClass {
+    let Some(Body::Text(seg)) = &item.body else {
+        return RowClass::Independent;
+    };
+    let system_role = v1::TranscriptSpeakerRole::TranscriptSpeakerSystem as i32;
+    let owner_role = v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32;
+    let agent_role = v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32;
+    if matches!(seg.author_role, Some(r) if r == system_role || r == owner_role) {
+        return RowClass::Independent;
+    }
+    if seg.author_role == Some(agent_role) {
+        let id = ref_id(&item.r#ref);
+        if let Some((attempt_key, seq)) = parse_attempt_ref(&id) {
+            return RowClass::Attempt {
+                key: AttemptKey {
+                    attempt_key: attempt_key.to_owned(),
+                    turn_id: item.turn_id.clone(),
+                    author_id: seg.author_id.clone(),
+                },
+                seq,
+            };
+        }
+    }
+    RowClass::Adjacent(AdjacentKey {
+        turn_id: item.turn_id.clone(),
+        author_id: seg.author_id.clone(),
+        author_role: seg.author_role,
+    })
+}
+
+#[derive(Clone)]
+struct KeyedBlob {
+    key: (u64, usize),
+    blob: Vec<u8>,
+}
+
+impl PartialEq for KeyedBlob {
     fn eq(&self, other: &Self) -> bool {
         self.key == other.key
     }
 }
 
-impl Eq for Keyed<'_> {}
+impl Eq for KeyedBlob {}
 
-impl PartialOrd for Keyed<'_> {
+impl PartialOrd for KeyedBlob {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for Keyed<'_> {
+impl Ord for KeyedBlob {
     fn cmp(&self, other: &Self) -> Ordering {
         self.key.cmp(&other.key)
     }
 }
 
-#[derive(Debug, Clone)]
-enum SnapshotBody {
-    Text {
-        author_id: String,
-        author_role: Option<i32>,
-        text: String,
-    },
-    Tool {
-        tool_key: String,
-        summary: String,
-    },
-    Spawn {
-        child_agent_id: String,
-        role_key: String,
-        title: String,
-    },
-    Approval {
-        request_id: String,
-        summary: String,
-    },
-    Marker {
-        marker_id: String,
-        label: String,
-    },
-    Evidence {
-        ref_id: String,
-    },
-    Handoff {
-        from_account_key: String,
-        to_account_key: String,
-    },
-    Empty,
-}
-
-#[derive(Debug, Clone)]
-struct SnapshotRow {
-    ordinal: u64,
-    turn_id: String,
-    body: SnapshotBody,
-}
-
-impl SnapshotRow {
-    fn from_item(item: &v1::TranscriptItem) -> Self {
-        let body = match &item.body {
-            Some(Body::Text(text)) => SnapshotBody::Text {
-                author_id: text.author_id.clone(),
-                author_role: text.author_role,
-                text: text.text.clone(),
-            },
-            Some(Body::Tool(tool)) => SnapshotBody::Tool {
-                tool_key: tool.tool_key.clone(),
-                summary: tool.summary.clone(),
-            },
-            Some(Body::Spawn(spawn)) => SnapshotBody::Spawn {
-                child_agent_id: spawn.child_agent_id.clone(),
-                role_key: spawn.role_key.clone(),
-                title: spawn.title.clone(),
-            },
-            Some(Body::Approval(approval)) => SnapshotBody::Approval {
-                request_id: approval.request_id.clone(),
-                summary: approval.summary.clone(),
-            },
-            Some(Body::Marker(marker)) => SnapshotBody::Marker {
-                marker_id: marker.marker_id.clone(),
-                label: marker.label.clone(),
-            },
-            Some(Body::Evidence(evidence)) => SnapshotBody::Evidence {
-                ref_id: evidence.id.clone(),
-            },
-            Some(Body::Handoff(handoff)) => SnapshotBody::Handoff {
-                from_account_key: handoff.from_account_key.clone(),
-                to_account_key: handoff.to_account_key.clone(),
-            },
-            None => SnapshotBody::Empty,
-        };
-        Self {
-            ordinal: item.ordinal,
-            turn_id: item.turn_id.clone(),
-            body,
+fn peek_text_segment_is_empty(mut buf: &[u8]) -> Option<bool> {
+    use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+    let mut non_empty = false;
+    while !buf.is_empty() {
+        let (tag, wire_type) = decode_key(&mut buf).ok()?;
+        if tag == 2 && wire_type == WireType::LengthDelimited {
+            let len = decode_varint(&mut buf).ok()? as usize;
+            let _ = buf.get(..len)?;
+            buf = &buf[len..];
+            if len > 0 {
+                non_empty = true;
+            }
+        } else {
+            skip_field(wire_type, tag, &mut buf, DecodeContext::default()).ok()?;
         }
     }
+    Some(!non_empty)
+}
 
-    fn body_text(&self) -> &str {
-        match &self.body {
-            SnapshotBody::Text { text, .. } => text,
-            SnapshotBody::Tool { summary, .. } => summary,
-            SnapshotBody::Spawn { title, .. } => title,
-            SnapshotBody::Approval { summary, .. } => summary,
-            SnapshotBody::Marker { label, .. } => label,
-            SnapshotBody::Evidence { .. } | SnapshotBody::Handoff { .. } | SnapshotBody::Empty => {
-                ""
+/// Fast zero-allocation protobuf header peek for `v1::TranscriptItem`: extracts `thread_id` (tag 2),
+/// `ordinal` (tag 5), and whether the row is an empty `Body::Text` segment (tag 7 with empty text)
+/// without decoding `body` strings or `attachments`.
+fn peek_transcript_header(mut buf: &[u8]) -> Option<(&str, u64, bool)> {
+    use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+    let mut thread_id: &str = "";
+    let mut ordinal: u64 = 0;
+    let mut is_empty_text = false;
+    while !buf.is_empty() {
+        let (tag, wire_type) = decode_key(&mut buf).ok()?;
+        match (tag, wire_type) {
+            (2, WireType::LengthDelimited) => {
+                let len = decode_varint(&mut buf).ok()? as usize;
+                let bytes = buf.get(..len)?;
+                buf = &buf[len..];
+                thread_id = std::str::from_utf8(bytes).ok()?;
+            }
+            (5, WireType::Varint) => {
+                ordinal = decode_varint(&mut buf).ok()?;
+            }
+            (7, WireType::LengthDelimited) => {
+                let len = decode_varint(&mut buf).ok()? as usize;
+                let bytes = buf.get(..len)?;
+                buf = &buf[len..];
+                is_empty_text = peek_text_segment_is_empty(bytes)?;
+            }
+            _ => {
+                skip_field(wire_type, tag, &mut buf, DecodeContext::default()).ok()?;
             }
         }
     }
+    Some((thread_id, ordinal, is_empty_text))
+}
 
-    fn text_stream_key(&self) -> Option<(&str, &str, Option<i32>)> {
-        match &self.body {
-            SnapshotBody::Text {
-                author_id,
-                author_role,
-                ..
-            } => Some((self.turn_id.as_str(), author_id.as_str(), *author_role)),
-            _ => None,
-        }
+fn push_smallest_evict(
+    heap: &mut BinaryHeap<KeyedBlob>,
+    cap: usize,
+    entry: KeyedBlob,
+) -> Option<KeyedBlob> {
+    if cap == 0 {
+        return Some(entry);
     }
+    if heap.len() < cap {
+        heap.push(entry);
+        None
+    } else if let Some(top) = heap.peek()
+        && entry.key < top.key
+    {
+        let evicted = heap.pop();
+        heap.push(entry);
+        evicted
+    } else {
+        Some(entry)
+    }
+}
+
+fn push_largest_evict(
+    heap: &mut BinaryHeap<Reverse<KeyedBlob>>,
+    cap: usize,
+    entry: KeyedBlob,
+) -> Option<KeyedBlob> {
+    if cap == 0 {
+        return Some(entry);
+    }
+    if heap.len() < cap {
+        heap.push(Reverse(entry));
+        None
+    } else if let Some(Reverse(top)) = heap.peek()
+        && entry.key > top.key
+    {
+        let evicted = heap.pop().map(|Reverse(k)| k);
+        heap.push(Reverse(entry));
+        evicted
+    } else {
+        Some(entry)
+    }
+}
+
+#[derive(Debug, Default)]
+struct RedactionGroup {
+    before: String,
+    members: Vec<usize>,
+    after: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SelectStats {
+    entities_visited: usize,
+    rows_decoded: usize,
+    attempt_lookups: usize,
+    scan_vm_steps: i64,
 }
 
 struct TranscriptWindow {
     thread_id: String,
-    before_text: String,
-    rows: Vec<SnapshotRow>,
-    after_text: String,
+    rows: Vec<v1::TranscriptItem>,
+    groups: Vec<RedactionGroup>,
     newest: Option<u64>,
 }
 
-/// Only consecutive `Body::Text` rows from the same turn and speaker form one chunked text stream.
-fn text_stream_key(item: &v1::TranscriptItem) -> Option<(&str, &str, Option<i32>)> {
-    match &item.body {
-        Some(Body::Text(text)) => Some((
-            item.turn_id.as_str(),
-            text.author_id.as_str(),
-            text.author_role,
-        )),
-        _ => None,
-    }
-}
-
-fn same_text_stream(a: &v1::TranscriptItem, b: &v1::TranscriptItem) -> bool {
-    matches!(
-        (text_stream_key(a), text_stream_key(b)),
-        (Some(ka), Some(kb)) if ka == kb
-    )
-}
-
-fn same_snapshot_stream(a: &SnapshotRow, b: &SnapshotRow) -> bool {
-    matches!(
-        (a.text_stream_key(), b.text_stream_key()),
-        (Some(ka), Some(kb)) if ka == kb
-    )
-}
-
-fn edge_needs_before(page: &[Keyed<'_>]) -> bool {
-    let Some(first) = page.first() else {
-        return false;
-    };
-    if text_stream_key(first.item).is_none() {
-        return false;
-    }
-    for row in page {
-        if !same_text_stream(first.item, row.item) {
-            return false;
-        }
-        let text = body_text(row.item);
-        if text.is_empty() {
-            continue;
-        }
-        return text.chars().next().is_some_and(is_bearer_char);
-    }
-    false
-}
-
-fn edge_needs_after(page: &[Keyed<'_>]) -> bool {
-    let Some(last) = page.last() else {
-        return false;
-    };
-    if text_stream_key(last.item).is_none() {
-        return false;
-    }
-    for row in page.iter().rev() {
-        if !same_text_stream(last.item, row.item) {
-            return false;
-        }
-        let text = body_text(row.item);
-        if text.is_empty() {
-            continue;
-        }
-        return text.chars().next_back().is_some_and(is_bearer_char);
-    }
-    false
-}
-
-fn push_smallest<'a>(heap: &mut BinaryHeap<Keyed<'a>>, cap: usize, entry: Keyed<'a>) -> bool {
-    if cap == 0 {
-        return true;
-    }
-    if heap.len() < cap {
-        heap.push(entry);
-        false
-    } else if let Some(top) = heap.peek()
-        && entry.key < top.key
-    {
-        heap.pop();
-        heap.push(entry);
-        true
-    } else {
-        true
-    }
-}
-
-fn push_largest<'a>(
-    heap: &mut BinaryHeap<Reverse<Keyed<'a>>>,
-    cap: usize,
-    entry: Keyed<'a>,
-) -> bool {
-    if cap == 0 {
-        return true;
-    }
-    if heap.len() < cap {
-        heap.push(Reverse(entry));
-        false
-    } else if let Some(Reverse(top)) = heap.peek()
-        && entry.key > top.key
-    {
-        heap.pop();
-        heap.push(Reverse(entry));
-        true
-    } else {
-        true
-    }
-}
-
-fn collect_before_lookaround(rows: &[&v1::TranscriptItem], anchor: &v1::TranscriptItem) -> String {
-    if text_stream_key(anchor).is_none() {
-        return String::new();
-    }
+fn collect_adjacent_before(rows: &[v1::TranscriptItem], anchor_key: &AdjacentKey) -> String {
     let delimited = |text: &str| text.contains(|c| !is_bearer_char(c));
     let mut pieces = Vec::new();
     let mut need = MAX_AGENT_BEARER_LEN;
     for row in rows.iter().rev() {
-        if !same_text_stream(row, anchor) {
-            break;
+        match classify_row(row) {
+            RowClass::Adjacent(ref key) if key == anchor_key => {}
+            _ => break,
         }
         let text = body_text(row);
         if text.is_empty() {
@@ -451,16 +477,14 @@ fn collect_before_lookaround(rows: &[&v1::TranscriptItem], anchor: &v1::Transcri
     pieces.iter().rev().copied().collect()
 }
 
-fn collect_after_lookaround(rows: &[&v1::TranscriptItem], anchor: &v1::TranscriptItem) -> String {
-    if text_stream_key(anchor).is_none() {
-        return String::new();
-    }
+fn collect_adjacent_after(rows: &[v1::TranscriptItem], anchor_key: &AdjacentKey) -> String {
     let delimited = |text: &str| text.contains(|c| !is_bearer_char(c));
     let mut pieces = Vec::new();
     let mut need = MAX_AGENT_BEARER_LEN;
     for row in rows {
-        if !same_text_stream(anchor, row) {
-            break;
+        match classify_row(row) {
+            RowClass::Adjacent(ref key) if key == anchor_key => {}
+            _ => break,
         }
         let text = body_text(row);
         if text.is_empty() {
@@ -479,196 +503,705 @@ fn collect_after_lookaround(rows: &[&v1::TranscriptItem], anchor: &v1::Transcrip
     pieces.into_iter().collect()
 }
 
-/// Selects at most `max_items` page rows and bounded edge lookaround under the read lock, keeping
-/// memory and sorting `O(max_items + MAX_AGENT_BEARER_LEN)` regardless of thread length.
-fn select_transcript_window(
-    state: &DaemonState,
+fn group_needs_before(rows: &[v1::TranscriptItem], members: &[usize]) -> bool {
+    for &idx in members {
+        let text = body_text(&rows[idx]);
+        if text.is_empty() {
+            continue;
+        }
+        return text.chars().next().is_some_and(is_bearer_char);
+    }
+    false
+}
+
+fn group_needs_after(rows: &[v1::TranscriptItem], members: &[usize]) -> bool {
+    for &idx in members.iter().rev() {
+        let text = body_text(&rows[idx]);
+        if text.is_empty() {
+            continue;
+        }
+        return text.chars().next_back().is_some_and(is_bearer_char);
+    }
+    false
+}
+
+fn lookup_attempt_before(
+    point_stmt: &mut rusqlite::Statement<'_>,
+    thread_id: &str,
+    key: &AttemptKey,
+    first_seq: u64,
+    stats: &mut SelectStats,
+) -> Result<String, DaemonError> {
+    use rusqlite::OptionalExtension;
+    let delimited = |text: &str| text.contains(|c| !is_bearer_char(c));
+    let mut pieces: Vec<String> = Vec::new();
+    let mut need = MAX_AGENT_BEARER_LEN;
+    for seq in (1..first_seq).rev() {
+        let id = format!("transcript-{}-{seq}", key.attempt_key);
+        stats.attempt_lookups += 1;
+        let Some(blob): Option<Vec<u8>> =
+            point_stmt.query_row([&id], |row| row.get(0)).optional()?
+        else {
+            break;
+        };
+        let item = v1::TranscriptItem::decode(blob.as_slice())?;
+        if item.thread_id != thread_id {
+            break;
+        }
+        match classify_row(&item) {
+            RowClass::Attempt {
+                key: ref found_key,
+                seq: found_seq,
+            } if found_key == key && found_seq == seq => {}
+            _ => break,
+        }
+        let text = body_text(&item);
+        if text.is_empty() {
+            continue;
+        }
+        let taken = &text[text.ceil_char_boundary(text.len().saturating_sub(need))..];
+        if taken.is_empty() {
+            break;
+        }
+        pieces.push(taken.to_owned());
+        need -= taken.len();
+        if need == 0 || delimited(taken) || taken.len() < text.len() {
+            break;
+        }
+    }
+    let mut out = String::new();
+    for piece in pieces.into_iter().rev() {
+        out.push_str(&piece);
+    }
+    Ok(out)
+}
+
+fn lookup_attempt_after(
+    point_stmt: &mut rusqlite::Statement<'_>,
+    thread_id: &str,
+    key: &AttemptKey,
+    last_seq: u64,
+    stats: &mut SelectStats,
+) -> Result<String, DaemonError> {
+    use rusqlite::OptionalExtension;
+    let delimited = |text: &str| text.contains(|c| !is_bearer_char(c));
+    let mut out = String::new();
+    let mut need = MAX_AGENT_BEARER_LEN;
+    let mut seq = last_seq;
+    while let Some(next_seq) = seq.checked_add(1) {
+        seq = next_seq;
+        let id = format!("transcript-{}-{seq}", key.attempt_key);
+        stats.attempt_lookups += 1;
+        let Some(blob): Option<Vec<u8>> =
+            point_stmt.query_row([&id], |row| row.get(0)).optional()?
+        else {
+            break;
+        };
+        let item = v1::TranscriptItem::decode(blob.as_slice())?;
+        if item.thread_id != thread_id {
+            break;
+        }
+        match classify_row(&item) {
+            RowClass::Attempt {
+                key: ref found_key,
+                seq: found_seq,
+            } if found_key == key && found_seq == seq => {}
+            _ => break,
+        }
+        let text = body_text(&item);
+        if text.is_empty() {
+            continue;
+        }
+        let taken = &text[..text.floor_char_boundary(need)];
+        if taken.is_empty() {
+            break;
+        }
+        out.push_str(taken);
+        need -= taken.len();
+        if need == 0 || delimited(taken) || taken.len() < text.len() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+struct AttemptGroupMeta {
+    group_idx: usize,
+    key: AttemptKey,
+    first_seq: u64,
+    last_seq: u64,
+}
+
+fn build_redaction_groups(
+    rows: &[v1::TranscriptItem],
+    adjacent_before: &[v1::TranscriptItem],
+    adjacent_after: &[v1::TranscriptItem],
+) -> (Vec<RedactionGroup>, Vec<AttemptGroupMeta>) {
+    let mut groups: Vec<RedactionGroup> = Vec::new();
+    let mut attempt_groups: Vec<AttemptGroupMeta> = Vec::new();
+    let mut open_attempts: HashMap<AttemptKey, usize> = HashMap::new();
+    let mut prev_adjacent: Option<(AdjacentKey, usize)> = None;
+
+    for (idx, row) in rows.iter().enumerate() {
+        match classify_row(row) {
+            RowClass::Attempt { key, seq } => {
+                prev_adjacent = None;
+                let merged = open_attempts.get(&key).copied().filter(|&meta_idx| {
+                    attempt_groups[meta_idx].last_seq.checked_add(1) == Some(seq)
+                });
+                if let Some(meta_idx) = merged {
+                    let meta = &mut attempt_groups[meta_idx];
+                    meta.last_seq = seq;
+                    groups[meta.group_idx].members.push(idx);
+                } else {
+                    let group_idx = groups.len();
+                    groups.push(RedactionGroup {
+                        before: String::new(),
+                        members: vec![idx],
+                        after: String::new(),
+                    });
+                    let meta_idx = attempt_groups.len();
+                    attempt_groups.push(AttemptGroupMeta {
+                        group_idx,
+                        key: key.clone(),
+                        first_seq: seq,
+                        last_seq: seq,
+                    });
+                    open_attempts.insert(key, meta_idx);
+                }
+            }
+            RowClass::Adjacent(key) => {
+                if let Some((prev_key, group_idx)) = &prev_adjacent
+                    && *prev_key == key
+                {
+                    groups[*group_idx].members.push(idx);
+                } else {
+                    let group_idx = groups.len();
+                    groups.push(RedactionGroup {
+                        before: String::new(),
+                        members: vec![idx],
+                        after: String::new(),
+                    });
+                    prev_adjacent = Some((key, group_idx));
+                }
+            }
+            RowClass::Independent => {
+                prev_adjacent = None;
+                groups.push(RedactionGroup {
+                    before: String::new(),
+                    members: vec![idx],
+                    after: String::new(),
+                });
+            }
+        }
+    }
+
+    // Attach bounded adjacent lookaround only if the leading/trailing row is an `Adjacent` group.
+    if let Some(first_row) = rows.first()
+        && let RowClass::Adjacent(ref key) = classify_row(first_row)
+        && let Some(group) = groups.iter_mut().find(|g| g.members.first() == Some(&0))
+        && group_needs_before(rows, &group.members)
+    {
+        group.before = collect_adjacent_before(adjacent_before, key);
+    }
+    let last_idx = rows.len().saturating_sub(1);
+    if let Some(last_row) = rows.last()
+        && let RowClass::Adjacent(ref key) = classify_row(last_row)
+        && let Some(group) = groups
+            .iter_mut()
+            .find(|g| g.members.last() == Some(&last_idx))
+        && group_needs_after(rows, &group.members)
+    {
+        group.after = collect_adjacent_after(adjacent_after, key);
+    }
+
+    (groups, attempt_groups)
+}
+
+/// Selects at most `max_items` page rows and bounded edge lookaround from the pinned SQLite WAL
+/// snapshot (after `state.read()` is already released), in ONE scan over `entities WHERE kind = 'transcript'`
+/// using zero-allocation header peeking + bounded heaps, plus O(log N) PK point lookups for
+/// `harness::transcript` attempt continuations.
+fn select_transcript_window_sql(
+    sql: &rusqlite::Connection,
     thread_id: &str,
     bounds: &v1::TranscriptReadBounds,
-) -> TranscriptWindow {
+) -> Result<TranscriptWindow, DaemonError> {
+    select_transcript_window_sql_with_stats(sql, thread_id, bounds).map(|(window, _)| window)
+}
+
+fn select_transcript_window_sql_with_stats(
+    sql: &rusqlite::Connection,
+    thread_id: &str,
+    bounds: &v1::TranscriptReadBounds,
+) -> Result<(TranscriptWindow, SelectStats), DaemonError> {
     let max_items = bounds.max_items.unwrap_or(MAX_TRANSCRIPT_READ_ITEMS) as usize;
+    let mut stats = SelectStats::default();
     let mut newest: Option<u64> = None;
-    let mut has_before = false;
-    let mut has_after = false;
-    let mut page: Vec<Keyed<'_>>;
-    let mut tail_after: Option<Vec<&v1::TranscriptItem>> = None;
+
+    let mut page_blobs: Vec<KeyedBlob>;
+    let mut before_heap: BinaryHeap<Reverse<KeyedBlob>> = BinaryHeap::new();
+    let mut after_heap: BinaryHeap<KeyedBlob> = BinaryHeap::new();
+    let mut tail_after_blobs: Option<Vec<KeyedBlob>> = None;
+
+    let mut stmt = sql.prepare_cached(
+        "SELECT id, body FROM entities WHERE kind = 'transcript' ORDER BY id ASC",
+    )?;
+    stmt.reset_status(rusqlite::StatementStatus::VmStep);
 
     match bounds.start {
         Some(Start::Tail(tail)) => {
             let tail_len = tail as usize;
-            let mut heap: BinaryHeap<Reverse<Keyed<'_>>> = BinaryHeap::with_capacity(tail_len);
-            let mut total = 0usize;
-            for (idx, item) in state.rows::<v1::TranscriptItem>().values().enumerate() {
-                if item.thread_id != thread_id {
+            let mut tail_heap: BinaryHeap<Reverse<KeyedBlob>> = BinaryHeap::with_capacity(tail_len);
+            let mut rows = stmt.query([])?;
+            let mut idx = 0usize;
+            while let Some(row) = rows.next()? {
+                stats.entities_visited += 1;
+                let cur_idx = idx;
+                idx += 1;
+                let blob = row.get_ref(1)?.as_bytes().map_err(|_| {
+                    DaemonError::Invalid("transcript entity body must be BLOB".into())
+                })?;
+                let Some((row_thread, ordinal, empty_text)) = peek_transcript_header(blob) else {
+                    continue;
+                };
+                if row_thread != thread_id {
                     continue;
                 }
-                total += 1;
-                newest = Some(newest.map_or(item.ordinal, |n| n.max(item.ordinal)));
-                push_largest(
-                    &mut heap,
-                    tail_len,
-                    Keyed {
-                        key: (item.ordinal, idx),
-                        item,
-                    },
-                );
+                newest = Some(newest.map_or(ordinal, |n| n.max(ordinal)));
+                let key = (ordinal, cur_idx);
+                let enters_tail = tail_heap.len() < tail_len
+                    || tail_heap.peek().is_some_and(|Reverse(top)| key > top.key);
+                if enters_tail {
+                    if let Some(evicted) = push_largest_evict(
+                        &mut tail_heap,
+                        tail_len,
+                        KeyedBlob {
+                            key,
+                            blob: blob.to_vec(),
+                        },
+                    ) && !peek_transcript_header(&evicted.blob).is_some_and(|(_, _, e)| e)
+                    {
+                        push_largest_evict(&mut before_heap, MAX_AGENT_BEARER_LEN, evicted);
+                    }
+                } else if !empty_text {
+                    let enters_before = before_heap.len() < MAX_AGENT_BEARER_LEN
+                        || before_heap.peek().is_some_and(|Reverse(top)| key > top.key);
+                    if enters_before {
+                        push_largest_evict(
+                            &mut before_heap,
+                            MAX_AGENT_BEARER_LEN,
+                            KeyedBlob {
+                                key,
+                                blob: blob.to_vec(),
+                            },
+                        );
+                    }
+                }
             }
-            has_before = total > tail_len;
-            let mut tail_items: Vec<Keyed<'_>> = heap.into_iter().map(|Reverse(k)| k).collect();
+            let mut tail_items: Vec<KeyedBlob> =
+                tail_heap.into_iter().map(|Reverse(k)| k).collect();
             tail_items.sort_unstable_by_key(|k| k.key);
             if tail_items.len() > max_items {
-                let extra = tail_items.split_off(max_items);
-                tail_after = Some(extra.into_iter().map(|k| k.item).collect());
+                tail_after_blobs = Some(tail_items.split_off(max_items));
             } else {
-                tail_after = Some(Vec::new());
+                tail_after_blobs = Some(Vec::new());
             }
-            page = tail_items;
+            page_blobs = tail_items;
         }
         Some(Start::AfterOrdinal(after)) => {
-            let mut heap: BinaryHeap<Keyed<'_>> = BinaryHeap::with_capacity(max_items);
-            for (idx, item) in state.rows::<v1::TranscriptItem>().values().enumerate() {
-                if item.thread_id != thread_id {
+            let mut page_heap: BinaryHeap<KeyedBlob> = BinaryHeap::with_capacity(max_items);
+            let mut rows = stmt.query([])?;
+            let mut idx = 0usize;
+            while let Some(row) = rows.next()? {
+                stats.entities_visited += 1;
+                let cur_idx = idx;
+                idx += 1;
+                let blob = row.get_ref(1)?.as_bytes().map_err(|_| {
+                    DaemonError::Invalid("transcript entity body must be BLOB".into())
+                })?;
+                let Some((row_thread, ordinal, empty_text)) = peek_transcript_header(blob) else {
+                    continue;
+                };
+                if row_thread != thread_id {
                     continue;
                 }
-                newest = Some(newest.map_or(item.ordinal, |n| n.max(item.ordinal)));
-                if item.ordinal <= after {
-                    has_before = true;
+                newest = Some(newest.map_or(ordinal, |n| n.max(ordinal)));
+                let key = (ordinal, cur_idx);
+                if ordinal <= after {
+                    if !empty_text {
+                        let enters_before = before_heap.len() < MAX_AGENT_BEARER_LEN
+                            || before_heap.peek().is_some_and(|Reverse(top)| key > top.key);
+                        if enters_before {
+                            push_largest_evict(
+                                &mut before_heap,
+                                MAX_AGENT_BEARER_LEN,
+                                KeyedBlob {
+                                    key,
+                                    blob: blob.to_vec(),
+                                },
+                            );
+                        }
+                    }
                     continue;
                 }
-                if push_smallest(
-                    &mut heap,
-                    max_items,
-                    Keyed {
-                        key: (item.ordinal, idx),
-                        item,
-                    },
-                ) {
-                    has_after = true;
+                let enters_page = page_heap.len() < max_items
+                    || page_heap.peek().is_some_and(|top| key < top.key);
+                if enters_page {
+                    if let Some(evicted) = push_smallest_evict(
+                        &mut page_heap,
+                        max_items,
+                        KeyedBlob {
+                            key,
+                            blob: blob.to_vec(),
+                        },
+                    ) && !peek_transcript_header(&evicted.blob).is_some_and(|(_, _, e)| e)
+                    {
+                        push_smallest_evict(&mut after_heap, MAX_AGENT_BEARER_LEN, evicted);
+                    }
+                } else if !empty_text {
+                    let enters_after = after_heap.len() < MAX_AGENT_BEARER_LEN
+                        || after_heap.peek().is_some_and(|top| key < top.key);
+                    if enters_after {
+                        push_smallest_evict(
+                            &mut after_heap,
+                            MAX_AGENT_BEARER_LEN,
+                            KeyedBlob {
+                                key,
+                                blob: blob.to_vec(),
+                            },
+                        );
+                    }
                 }
             }
-            page = heap.into_vec();
-            page.sort_unstable_by_key(|k| k.key);
+            page_blobs = page_heap.into_vec();
+            page_blobs.sort_unstable_by_key(|k| k.key);
         }
         None => {
-            let mut heap: BinaryHeap<Keyed<'_>> = BinaryHeap::with_capacity(max_items);
-            for (idx, item) in state.rows::<v1::TranscriptItem>().values().enumerate() {
-                if item.thread_id != thread_id {
+            let mut page_heap: BinaryHeap<KeyedBlob> = BinaryHeap::with_capacity(max_items);
+            let mut rows = stmt.query([])?;
+            let mut idx = 0usize;
+            while let Some(row) = rows.next()? {
+                stats.entities_visited += 1;
+                let cur_idx = idx;
+                idx += 1;
+                let blob = row.get_ref(1)?.as_bytes().map_err(|_| {
+                    DaemonError::Invalid("transcript entity body must be BLOB".into())
+                })?;
+                let Some((row_thread, ordinal, empty_text)) = peek_transcript_header(blob) else {
+                    continue;
+                };
+                if row_thread != thread_id {
                     continue;
                 }
-                newest = Some(newest.map_or(item.ordinal, |n| n.max(item.ordinal)));
-                if push_smallest(
-                    &mut heap,
-                    max_items,
-                    Keyed {
-                        key: (item.ordinal, idx),
-                        item,
-                    },
-                ) {
-                    has_after = true;
+                newest = Some(newest.map_or(ordinal, |n| n.max(ordinal)));
+                let key = (ordinal, cur_idx);
+                let enters_page = page_heap.len() < max_items
+                    || page_heap.peek().is_some_and(|top| key < top.key);
+                if enters_page {
+                    if let Some(evicted) = push_smallest_evict(
+                        &mut page_heap,
+                        max_items,
+                        KeyedBlob {
+                            key,
+                            blob: blob.to_vec(),
+                        },
+                    ) && !peek_transcript_header(&evicted.blob).is_some_and(|(_, _, e)| e)
+                    {
+                        push_smallest_evict(&mut after_heap, MAX_AGENT_BEARER_LEN, evicted);
+                    }
+                } else if !empty_text {
+                    let enters_after = after_heap.len() < MAX_AGENT_BEARER_LEN
+                        || after_heap.peek().is_some_and(|top| key < top.key);
+                    if enters_after {
+                        push_smallest_evict(
+                            &mut after_heap,
+                            MAX_AGENT_BEARER_LEN,
+                            KeyedBlob {
+                                key,
+                                blob: blob.to_vec(),
+                            },
+                        );
+                    }
                 }
             }
-            page = heap.into_vec();
-            page.sort_unstable_by_key(|k| k.key);
+            page_blobs = page_heap.into_vec();
+            page_blobs.sort_unstable_by_key(|k| k.key);
         }
     }
+    stats.scan_vm_steps = i64::from(stmt.get_status(rusqlite::StatementStatus::VmStep));
+    drop(stmt);
 
-    if page.is_empty() {
-        return TranscriptWindow {
-            thread_id: thread_id.to_owned(),
-            before_text: String::new(),
-            rows: Vec::new(),
-            after_text: String::new(),
-            newest,
+    let decode_blob =
+        |blob: &[u8], stats: &mut SelectStats| -> Result<v1::TranscriptItem, DaemonError> {
+            stats.rows_decoded += 1;
+            Ok(v1::TranscriptItem::decode(blob)?)
         };
+
+    let mut rows: Vec<v1::TranscriptItem> = Vec::with_capacity(page_blobs.len());
+    for entry in &page_blobs {
+        rows.push(decode_blob(&entry.blob, &mut stats)?);
+    }
+    if rows.is_empty() {
+        return Ok((
+            TranscriptWindow {
+                thread_id: thread_id.to_owned(),
+                rows: Vec::new(),
+                groups: Vec::new(),
+                newest,
+            },
+            stats,
+        ));
     }
 
-    let first = page[0];
-    let last = *page.last().expect("non-empty page");
-    let need_before = has_before && edge_needs_before(&page);
-    let mut after_text = match &tail_after {
-        Some(extra) => collect_after_lookaround(extra, last.item),
-        None => String::new(),
+    // Only decode bounded adjacent lookaround rows when the leading/trailing row is an `Adjacent`
+    // row (Attempt rows use O(log N) PK lookups and Independent rows need zero lookaround).
+    let adjacent_before = if rows
+        .first()
+        .is_some_and(|r| matches!(classify_row(r), RowClass::Adjacent(_)))
+    {
+        let mut blobs: Vec<KeyedBlob> = before_heap.into_iter().map(|Reverse(k)| k).collect();
+        blobs.sort_unstable_by_key(|k| k.key);
+        let mut decoded = Vec::with_capacity(blobs.len());
+        for entry in &blobs {
+            decoded.push(decode_blob(&entry.blob, &mut stats)?);
+        }
+        decoded
+    } else {
+        Vec::new()
     };
-    let need_after_scan = tail_after.is_none() && has_after && edge_needs_after(&page);
-    let mut before_text = String::new();
 
-    if need_before || need_after_scan {
-        let mut barrier_before: Option<(u64, usize)> = None;
-        let mut before_heap: BinaryHeap<Reverse<Keyed<'_>>> = BinaryHeap::new();
-        let mut barrier_after: Option<(u64, usize)> = None;
-        let mut after_heap: BinaryHeap<Keyed<'_>> = BinaryHeap::new();
-
-        for (idx, item) in state.rows::<v1::TranscriptItem>().values().enumerate() {
-            if item.thread_id != thread_id {
-                continue;
+    let adjacent_after = if rows
+        .last()
+        .is_some_and(|r| matches!(classify_row(r), RowClass::Adjacent(_)))
+    {
+        let blobs: Vec<KeyedBlob> = match tail_after_blobs {
+            Some(extra) => extra,
+            None => {
+                let mut items = after_heap.into_vec();
+                items.sort_unstable_by_key(|k| k.key);
+                items
             }
-            let key = (item.ordinal, idx);
-            if need_before && key < first.key {
-                if !same_text_stream(item, first.item) {
-                    barrier_before = Some(barrier_before.map_or(key, |b| b.max(key)));
-                } else if !body_text(item).is_empty() {
-                    push_largest(&mut before_heap, MAX_AGENT_BEARER_LEN, Keyed { key, item });
-                }
-            } else if need_after_scan && key > last.key {
-                if !same_text_stream(last.item, item) {
-                    barrier_after = Some(barrier_after.map_or(key, |b| b.min(key)));
-                } else if !body_text(item).is_empty() {
-                    push_smallest(&mut after_heap, MAX_AGENT_BEARER_LEN, Keyed { key, item });
-                }
-            }
+        };
+        let mut decoded = Vec::with_capacity(blobs.len());
+        for entry in &blobs {
+            decoded.push(decode_blob(&entry.blob, &mut stats)?);
         }
+        decoded
+    } else {
+        Vec::new()
+    };
 
-        if need_before {
-            let mut before_items: Vec<Keyed<'_>> = before_heap
-                .into_iter()
-                .map(|Reverse(k)| k)
-                .filter(|k| barrier_before.is_none_or(|barrier| k.key > barrier))
-                .collect();
-            before_items.sort_unstable_by_key(|k| k.key);
-            let refs: Vec<&v1::TranscriptItem> = before_items.into_iter().map(|k| k.item).collect();
-            before_text = collect_before_lookaround(&refs, first.item);
-        }
-        if need_after_scan {
-            let mut after_items: Vec<Keyed<'_>> = after_heap
-                .into_iter()
-                .filter(|k| barrier_after.is_none_or(|barrier| k.key < barrier))
-                .collect();
-            after_items.sort_unstable_by_key(|k| k.key);
-            let refs: Vec<&v1::TranscriptItem> = after_items.into_iter().map(|k| k.item).collect();
-            after_text = collect_after_lookaround(&refs, last.item);
+    let (mut groups, attempt_groups) =
+        build_redaction_groups(&rows, &adjacent_before, &adjacent_after);
+
+    if !attempt_groups.is_empty() {
+        let mut point_stmt =
+            sql.prepare_cached("SELECT body FROM entities WHERE kind = 'transcript' AND id = ?1")?;
+        for meta in attempt_groups {
+            let group = &mut groups[meta.group_idx];
+            if meta.first_seq > 1 && group_needs_before(&rows, &group.members) {
+                group.before = lookup_attempt_before(
+                    &mut point_stmt,
+                    thread_id,
+                    &meta.key,
+                    meta.first_seq,
+                    &mut stats,
+                )?;
+            }
+            if group_needs_after(&rows, &group.members) {
+                group.after = lookup_attempt_after(
+                    &mut point_stmt,
+                    thread_id,
+                    &meta.key,
+                    meta.last_seq,
+                    &mut stats,
+                )?;
+            }
         }
     }
 
-    let rows = page
-        .into_iter()
-        .map(|entry| SnapshotRow::from_item(entry.item))
-        .collect();
-    TranscriptWindow {
-        thread_id: thread_id.to_owned(),
-        before_text,
-        rows,
-        after_text,
-        newest,
+    Ok((
+        TranscriptWindow {
+            thread_id: thread_id.to_owned(),
+            rows,
+            groups,
+            newest,
+        },
+        stats,
+    ))
+}
+
+fn redact_window_groups(rows: &[v1::TranscriptItem], groups: &[RedactionGroup]) -> Vec<String> {
+    let mut out = vec![String::new(); rows.len()];
+    for group in groups {
+        if group.members.len() == 1 && group.before.is_empty() && group.after.is_empty() {
+            let idx = group.members[0];
+            let text = body_text(&rows[idx]);
+            out[idx] = if text.is_empty() {
+                String::new()
+            } else {
+                redact_bearers(text).into_owned()
+            };
+            continue;
+        }
+        let capacity = group.before.len()
+            + group.after.len()
+            + group
+                .members
+                .iter()
+                .map(|&idx| body_text(&rows[idx]).len())
+                .sum::<usize>();
+        let mut stream = String::with_capacity(capacity);
+        stream.push_str(&group.before);
+        let mut ranges = Vec::with_capacity(group.members.len());
+        for &idx in &group.members {
+            let at = stream.len();
+            stream.push_str(body_text(&rows[idx]));
+            ranges.push(at..stream.len());
+        }
+        stream.push_str(&group.after);
+        let redacted = redact_stream_ranges(&stream, &ranges);
+        for (&idx, text) in group.members.iter().zip(redacted) {
+            out[idx] = text;
+        }
+    }
+    out
+}
+
+fn apply_redaction_to_item(item: &v1::TranscriptItem, redacted_text: &str) -> v1::TranscriptItem {
+    let mut out = item.clone();
+    out.turn_id = redact_bearers(&item.turn_id).into_owned();
+    out.wave_id = redact_bearers(&item.wave_id).into_owned();
+    for att in &mut out.attachments {
+        att.name = redact_bearers(&att.name).into_owned();
+    }
+    if let Some(body) = out.body.as_mut() {
+        match body {
+            Body::Text(text) => {
+                text.author_id = redact_bearers(&text.author_id).into_owned();
+                if let Some(label) = text.author_label.as_mut() {
+                    *label = redact_bearers(label).into_owned();
+                }
+                text.text = redacted_text.to_owned();
+            }
+            Body::Tool(tool) => {
+                tool.tool_key = redact_bearers(&tool.tool_key).into_owned();
+                tool.summary = redacted_text.to_owned();
+            }
+            Body::Spawn(spawn) => {
+                spawn.child_agent_id = redact_bearers(&spawn.child_agent_id).into_owned();
+                spawn.role_key = redact_bearers(&spawn.role_key).into_owned();
+                spawn.title = redacted_text.to_owned();
+            }
+            Body::Approval(approval) => {
+                approval.request_id = redact_bearers(&approval.request_id).into_owned();
+                approval.summary = redacted_text.to_owned();
+            }
+            Body::Marker(marker) => {
+                marker.marker_id = redact_bearers(&marker.marker_id).into_owned();
+                marker.label = redacted_text.to_owned();
+            }
+            Body::Evidence(evidence) => {
+                evidence.id = redact_bearers(&evidence.id).into_owned();
+            }
+            Body::Handoff(handoff) => {
+                handoff.from_account_key = redact_bearers(&handoff.from_account_key).into_owned();
+                handoff.to_account_key = redact_bearers(&handoff.to_account_key).into_owned();
+            }
+        }
+    }
+    out
+}
+
+fn sync_shrunk_value_into_item(item: &mut v1::TranscriptItem, rendered: &Value) {
+    let str_field = |key: &str| rendered.get(key).and_then(Value::as_str);
+    if let Some(turn_id) = str_field("turn_id") {
+        item.turn_id = turn_id.to_owned();
+    }
+    if let Some(body) = item.body.as_mut() {
+        match body {
+            Body::Text(text) => {
+                if let Some(v) = str_field("author_id") {
+                    text.author_id = v.to_owned();
+                }
+                if let Some(v) = str_field("text") {
+                    text.text = v.to_owned();
+                }
+            }
+            Body::Tool(tool) => {
+                if let Some(v) = str_field("tool_key") {
+                    tool.tool_key = v.to_owned();
+                }
+                if let Some(v) = str_field("text") {
+                    tool.summary = v.to_owned();
+                }
+            }
+            Body::Spawn(spawn) => {
+                if let Some(v) = str_field("child_agent_id") {
+                    spawn.child_agent_id = v.to_owned();
+                }
+                if let Some(v) = str_field("role_key") {
+                    spawn.role_key = v.to_owned();
+                }
+                if let Some(v) = str_field("text") {
+                    spawn.title = v.to_owned();
+                }
+            }
+            Body::Approval(approval) => {
+                if let Some(v) = str_field("request_id") {
+                    approval.request_id = v.to_owned();
+                }
+                if let Some(v) = str_field("text") {
+                    approval.summary = v.to_owned();
+                }
+            }
+            Body::Marker(marker) => {
+                if let Some(v) = str_field("marker_id") {
+                    marker.marker_id = v.to_owned();
+                }
+                if let Some(v) = str_field("text") {
+                    marker.label = v.to_owned();
+                }
+            }
+            Body::Evidence(evidence) => {
+                if let Some(v) = str_field("ref_id") {
+                    evidence.id = v.to_owned();
+                }
+            }
+            Body::Handoff(handoff) => {
+                if let Some(v) = str_field("from_account_key") {
+                    handoff.from_account_key = v.to_owned();
+                }
+                if let Some(v) = str_field("to_account_key") {
+                    handoff.to_account_key = v.to_owned();
+                }
+            }
+        }
     }
 }
 
-fn render_transcript_window(
+fn render_transcript_page(
     window: &TranscriptWindow,
     bounds: &v1::TranscriptReadBounds,
-) -> Result<Value, Status> {
+    cut: ReadCut,
+) -> Result<BoundedTranscriptPage, Status> {
     let max_tokens = bounds.max_tokens.unwrap_or(MAX_TRANSCRIPT_READ_TOKENS) as usize;
     let fits =
         |items: &[Value]| page_tokens_for(&window.thread_id, items, window.newest) <= max_tokens;
-    let texts = redact_window_texts(&window.before_text, &window.rows, &window.after_text);
-    let mut items: Vec<Value> = Vec::with_capacity(window.rows.len());
+    let texts = redact_window_groups(&window.rows, &window.groups);
+    let mut json_items: Vec<Value> = Vec::with_capacity(window.rows.len());
+    let mut typed_items: Vec<v1::TranscriptItem> = Vec::with_capacity(window.rows.len());
     for (row, text) in window.rows.iter().zip(texts) {
-        let rendered = render_snapshot_row(row, text);
-        items.push(rendered);
-        if fits(&items) {
+        let mut typed = apply_redaction_to_item(row, &text);
+        let rendered = render_item(&typed, text);
+        json_items.push(rendered);
+        if fits(&json_items) {
+            typed_items.push(typed);
             continue;
         }
-        let mut rendered = items.pop().expect("just pushed");
-        if !items.is_empty() {
+        let mut rendered = json_items.pop().expect("just pushed");
+        if !json_items.is_empty() {
             break;
         }
         shrink_to_budget(&mut rendered, |item| fits(std::slice::from_ref(item)));
@@ -677,10 +1210,20 @@ fn render_transcript_window(
                 "max_tokens is too small for one item of this thread",
             ));
         }
-        items.push(rendered);
+        sync_shrunk_value_into_item(&mut typed, &rendered);
+        json_items.push(rendered);
+        typed_items.push(typed);
         break;
     }
-    Ok(page_value(&window.thread_id, items, window.newest))
+    let next_after_ordinal = page_next_after(&json_items, window.newest);
+    let mcp_payload = page_value(&window.thread_id, json_items, window.newest);
+    Ok(BoundedTranscriptPage {
+        thread_id: window.thread_id.clone(),
+        rows: typed_items,
+        mcp_payload,
+        next_after_ordinal,
+        at: cut.cursor(),
+    })
 }
 
 fn page_next_after(items: &[Value], newest: Option<u64>) -> Option<u64> {
@@ -689,10 +1232,12 @@ fn page_next_after(items: &[Value], newest: Option<u64>) -> Option<u64> {
     last.filter(|_| more)
 }
 
-/// The exact JSON the MCP serves; `next_after_ordinal` is set while rows newer than the page remain.
+/// The exact transcript payload JSON the MCP action serves; `next_after_ordinal` is set while rows
+/// newer than the page remain.
 ///
 /// All fields emitted here (`items`, `next_after_ordinal`, `thread_id`) and every field on each
-/// element of `items` count toward `max_tokens`.
+/// element of `items` count toward `max_tokens`. Outer MCP gateway fields (`next_step`, spill
+/// metadata, `CallToolResult` / JSON-RPC envelope) are added after sizing.
 fn page_value(thread_id: &str, items: Vec<Value>, newest: Option<u64>) -> Value {
     let next = page_next_after(&items, newest);
     json!({
@@ -703,7 +1248,7 @@ fn page_value(thread_id: &str, items: Vec<Value>, newest: Option<u64>) -> Value 
 }
 
 /// Borrowed mirror of [`page_value`] with identical alphabetical key order so budget checks avoid
-/// cloning `items` while matching the serialized MCP JSON byte-for-byte.
+/// cloning `items` while matching the serialized MCP payload JSON byte-for-byte.
 #[derive(Serialize)]
 struct PageView<'a> {
     items: &'a [Value],
@@ -784,41 +1329,117 @@ fn redact_stream_ranges(stream: &str, rows: &[Range<usize>]) -> Vec<String> {
         .collect()
 }
 
-fn redact_window_texts(before: &str, rows: &[SnapshotRow], after: &str) -> Vec<String> {
-    if rows.is_empty() {
-        return Vec::new();
-    }
-    let mut stream = String::with_capacity(
-        before.len() + after.len() + rows.iter().map(|r| r.body_text().len() + 1).sum::<usize>(),
-    );
-    stream.push_str(before);
-    let mut ranges = Vec::with_capacity(rows.len());
-    for (idx, row) in rows.iter().enumerate() {
-        if idx > 0 && !same_snapshot_stream(&rows[idx - 1], row) {
-            stream.push('\0');
-        }
-        let at = stream.len();
-        stream.push_str(row.body_text());
-        ranges.push(at..stream.len());
-    }
-    stream.push_str(after);
-    redact_stream_ranges(&stream, &ranges)
-}
-
-/// The redacted text of each row in `page`, masking bearers that span same-stream row or page
-/// boundaries while keeping independent rows delimited.
+/// The redacted text of each row in `page`, using provenance grouping so resumed attempt output
+/// segments remain linked across intervening non-attempt events while independent rows (system
+/// notices, owner messages, tools, markers, evidence, other turns/authors) never cross-redact.
 #[cfg(test)]
 fn redacted_texts(thread: &[&v1::TranscriptItem], page: Range<usize>) -> Vec<String> {
     if page.is_empty() {
         return Vec::new();
     }
-    let (stream, rows) = bearer_stream(thread, page);
-    redact_stream_ranges(&stream, &rows)
+    let page_owned: Vec<v1::TranscriptItem> = thread[page.clone()]
+        .iter()
+        .map(|item| (*item).clone())
+        .collect();
+    let before_owned: Vec<v1::TranscriptItem> = thread[..page.start]
+        .iter()
+        .map(|item| (*item).clone())
+        .collect();
+    let after_owned: Vec<v1::TranscriptItem> = thread[page.end..]
+        .iter()
+        .map(|item| (*item).clone())
+        .collect();
+    let (mut groups, attempt_groups) =
+        build_redaction_groups(&page_owned, &before_owned, &after_owned);
+    for meta in attempt_groups {
+        let group = &mut groups[meta.group_idx];
+        if meta.first_seq > 1 && group_needs_before(&page_owned, &group.members) {
+            let mut pieces: Vec<&str> = Vec::new();
+            let mut need = MAX_AGENT_BEARER_LEN;
+            let mut expected = meta.first_seq - 1;
+            for row in thread[..page.start].iter().rev() {
+                let id = ref_id(&row.r#ref);
+                if let Some((attempt, seq)) = parse_attempt_ref(&id)
+                    && attempt == meta.key.attempt_key
+                {
+                    if seq != expected {
+                        break;
+                    }
+                    match classify_row(row) {
+                        RowClass::Attempt {
+                            key: ref found_key,
+                            seq: found_seq,
+                        } if found_key == &meta.key && found_seq == seq => {}
+                        _ => break,
+                    }
+                    let text = body_text(row);
+                    if !text.is_empty() {
+                        let taken =
+                            &text[text.ceil_char_boundary(text.len().saturating_sub(need))..];
+                        if taken.is_empty() {
+                            break;
+                        }
+                        pieces.push(taken);
+                        need -= taken.len();
+                        if need == 0
+                            || taken.contains(|c| !is_bearer_char(c))
+                            || taken.len() < text.len()
+                        {
+                            break;
+                        }
+                    }
+                    if expected <= 1 {
+                        break;
+                    }
+                    expected -= 1;
+                }
+            }
+            group.before = pieces.into_iter().rev().collect();
+        }
+        if group_needs_after(&page_owned, &group.members) {
+            let mut out = String::new();
+            let mut need = MAX_AGENT_BEARER_LEN;
+            let mut expected = meta.last_seq + 1;
+            for row in &thread[page.end..] {
+                let id = ref_id(&row.r#ref);
+                if let Some((attempt, seq)) = parse_attempt_ref(&id)
+                    && attempt == meta.key.attempt_key
+                {
+                    if seq != expected {
+                        break;
+                    }
+                    match classify_row(row) {
+                        RowClass::Attempt {
+                            key: ref found_key,
+                            seq: found_seq,
+                        } if found_key == &meta.key && found_seq == seq => {}
+                        _ => break,
+                    }
+                    let text = body_text(row);
+                    if !text.is_empty() {
+                        let taken = &text[..text.floor_char_boundary(need)];
+                        if taken.is_empty() {
+                            break;
+                        }
+                        out.push_str(taken);
+                        need -= taken.len();
+                        if need == 0
+                            || taken.contains(|c| !is_bearer_char(c))
+                            || taken.len() < text.len()
+                        {
+                            break;
+                        }
+                    }
+                    expected += 1;
+                }
+            }
+            group.after = out;
+        }
+    }
+    redact_window_groups(&page_owned, &groups)
 }
 
-/// The page's texts between the at most `MAX_AGENT_BEARER_LEN` neighbouring bytes on each side a
-/// bearer crossing the page edge can occupy, and each page row's range in it. Independent rows are
-/// separated by `\0` so a bearer never bleeds across non-continuation rows.
+/// Test helper exposing the bounded lookaround stream for consecutive adjacent text rows.
 #[cfg(test)]
 fn bearer_stream(
     thread: &[&v1::TranscriptItem],
@@ -827,16 +1448,34 @@ fn bearer_stream(
     if page.is_empty() {
         return (String::new(), Vec::new());
     }
-    let first = thread[page.start];
-    let last = thread[page.end - 1];
-    let before = collect_before_lookaround(&thread[..page.start], first);
-    let after = collect_after_lookaround(&thread[page.end..], last);
+    let before_owned: Vec<v1::TranscriptItem> = thread[..page.start]
+        .iter()
+        .map(|item| (*item).clone())
+        .collect();
+    let after_owned: Vec<v1::TranscriptItem> = thread[page.end..]
+        .iter()
+        .map(|item| (*item).clone())
+        .collect();
+    let before = match classify_row(thread[page.start]) {
+        RowClass::Adjacent(ref key) => collect_adjacent_before(&before_owned, key),
+        _ => String::new(),
+    };
+    let after = match classify_row(thread[page.end - 1]) {
+        RowClass::Adjacent(ref key) => collect_adjacent_after(&after_owned, key),
+        _ => String::new(),
+    };
     let mut stream = before;
     let slice = &thread[page];
     let mut rows = Vec::with_capacity(slice.len());
     for (idx, row) in slice.iter().enumerate() {
-        if idx > 0 && !same_text_stream(slice[idx - 1], row) {
-            stream.push('\0');
+        if idx > 0 {
+            let same = matches!(
+                (classify_row(slice[idx - 1]), classify_row(row)),
+                (RowClass::Adjacent(a), RowClass::Adjacent(b)) if a == b
+            );
+            if !same {
+                stream.push('\0');
+            }
         }
         let at = stream.len();
         stream.push_str(body_text(row));
@@ -846,8 +1485,7 @@ fn bearer_stream(
     (stream, rows)
 }
 
-/// The free-text body of a row: `Body::Text` may be chunked across consecutive rows of the same
-/// turn and speaker; other kinds carry independent single-row text.
+/// The free-text body of a row.
 fn body_text(item: &v1::TranscriptItem) -> &str {
     match &item.body {
         Some(Body::Text(text)) => &text.text,
@@ -859,71 +1497,59 @@ fn body_text(item: &v1::TranscriptItem) -> &str {
     }
 }
 
-fn render_snapshot_row(row: &SnapshotRow, text: String) -> Value {
+fn render_item(item: &v1::TranscriptItem, text: String) -> Value {
     let mut out = Map::new();
-    out.insert("ordinal".into(), row.ordinal.into());
+    out.insert("ordinal".into(), item.ordinal.into());
     out.insert(
         "turn_id".into(),
-        redact_bearers(&row.turn_id).into_owned().into(),
+        redact_bearers(&item.turn_id).into_owned().into(),
     );
     let mut field = |key: &str, value: &str| {
         out.insert(key.into(), redact_bearers(value).into_owned().into());
     };
-    let (kind, has_text) = match &row.body {
-        SnapshotBody::Text { author_id, .. } => {
-            field("author_id", author_id);
-            ("text", true)
+    let kind = match &item.body {
+        Some(Body::Text(text)) => {
+            field("author_id", &text.author_id);
+            "text"
         }
-        SnapshotBody::Tool { tool_key, .. } => {
-            field("tool_key", tool_key);
-            ("tool", true)
+        Some(Body::Tool(tool)) => {
+            field("tool_key", &tool.tool_key);
+            "tool"
         }
-        SnapshotBody::Spawn {
-            child_agent_id,
-            role_key,
-            ..
-        } => {
-            field("child_agent_id", child_agent_id);
-            field("role_key", role_key);
-            ("spawn", true)
+        Some(Body::Spawn(spawn)) => {
+            field("child_agent_id", &spawn.child_agent_id);
+            field("role_key", &spawn.role_key);
+            "spawn"
         }
-        SnapshotBody::Approval { request_id, .. } => {
-            field("request_id", request_id);
-            ("approval", true)
+        Some(Body::Approval(approval)) => {
+            field("request_id", &approval.request_id);
+            "approval"
         }
-        SnapshotBody::Marker { marker_id, .. } => {
-            field("marker_id", marker_id);
-            ("marker", true)
+        Some(Body::Marker(marker)) => {
+            field("marker_id", &marker.marker_id);
+            "marker"
         }
-        SnapshotBody::Evidence { ref_id } => {
-            field("ref_id", ref_id);
-            ("evidence", false)
+        Some(Body::Evidence(evidence)) => {
+            field("ref_id", &evidence.id);
+            "evidence"
         }
-        SnapshotBody::Handoff {
-            from_account_key,
-            to_account_key,
-        } => {
-            field("from_account_key", from_account_key);
-            field("to_account_key", to_account_key);
-            ("handoff", false)
+        Some(Body::Handoff(handoff)) => {
+            field("from_account_key", &handoff.from_account_key);
+            field("to_account_key", &handoff.to_account_key);
+            "handoff"
         }
-        SnapshotBody::Empty => ("empty", false),
+        None => "empty",
     };
     out.insert("kind".into(), kind.into());
-    if has_text {
+    if !matches!(item.body, Some(Body::Evidence(_) | Body::Handoff(_)) | None) {
         out.insert("text".into(), text.into());
     }
     Value::Object(out)
 }
 
-#[cfg(test)]
-fn render_item(item: &v1::TranscriptItem, text: String) -> Value {
-    render_snapshot_row(&SnapshotRow::from_item(item), text)
-}
-
 /// The smallest `max_tokens` a transcript page accepts: a page of one fully shrunk item of a minted
-/// (`thread-<agent id>`) thread fits it, counting the entire serialized JSON response envelope and
-/// rendered item fields (see [`read_transcript`]).
+/// (`thread-<agent id>`) thread fits it, counting the transcript payload envelope and rendered item
+/// fields (see [`read_transcript_page`]).
 pub const MIN_TRANSCRIPT_READ_TOKENS: u32 = 256;
 
 const GRANT_REF_KIND: &str = "thread_read_grants";
@@ -1027,27 +1653,28 @@ fn thread_read_grant(
     grant_id: &str,
 ) -> Result<Option<StoredGrant>, DaemonError> {
     use rusqlite::OptionalExtension;
-    Ok(conn.query_row(
-        "SELECT grantor_principal, grantee_kind, grantee_id, target_thread_id, target_mission_id,
-                created_at_ms, revoked_at_ms IS NOT NULL
-         FROM thread_read_grants WHERE grant_id = ?1",
-        [grant_id],
-        |row| {
-            Ok(StoredGrant {
-                grant: ThreadReadGrant {
-                    grant_id: grant_id.to_owned(),
-                    grantor_principal: row.get(0)?,
-                    grantee_kind: row.get(1)?,
-                    grantee_id: row.get(2)?,
-                    target_thread_id: row.get(3)?,
-                    target_mission_id: row.get(4)?,
-                    created_at_ms: row.get(5)?,
-                },
-                revoked: row.get(6)?,
-            })
-        },
-    )
-    .optional()?)
+    Ok(conn
+        .query_row(
+            "SELECT grantor_principal, grantee_kind, grantee_id, target_thread_id, target_mission_id,
+                    created_at_ms, revoked_at_ms IS NOT NULL
+             FROM thread_read_grants WHERE grant_id = ?1",
+            [grant_id],
+            |row| {
+                Ok(StoredGrant {
+                    grant: ThreadReadGrant {
+                        grant_id: grant_id.to_owned(),
+                        grantor_principal: row.get(0)?,
+                        grantee_kind: row.get(1)?,
+                        grantee_id: row.get(2)?,
+                        target_thread_id: row.get(3)?,
+                        target_mission_id: row.get(4)?,
+                        created_at_ms: row.get(5)?,
+                    },
+                    revoked: row.get(6)?,
+                })
+            },
+        )
+        .optional()?)
 }
 
 /// The grant's ref: revision 1 while active, 2 once revoked.
@@ -1102,36 +1729,268 @@ fn paging_status_to_daemon_error(status: Status) -> DaemonError {
     }
 }
 
-fn query_thread_read_grants(
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
+#[derive(Debug, Default)]
+struct GrantQueryStats {
+    rows_fetched: usize,
+    vm_steps: i64,
+}
+
+/// Lists `thread_read_grants` rows using SQLite keyset pagination (`LIMIT page_size + 1`):
+/// - Owner (and paired owner devices) see all grants.
+/// - Agents see only grants naming their `agent_id` (`grantee_kind = 'agent'`) or `principal`
+///   (`grantee_kind = 'principal'`).
+/// - Normalizes `window.target.thread_id` and `window.target.entity_id` into one thread selector
+///   (rejecting conflicting values) while keeping the caller's grantee filter intact.
+pub fn list_thread_read_grants(
     sql: &rusqlite::Connection,
-    env: &str,
-    agent_filter: Option<(&str, &str)>,
-    target_thread: Option<&str>,
-    target_mission: Option<&str>,
-) -> Result<Vec<(String, v1::ThreadReadGrant)>, DaemonError> {
-    let (agent_id, principal) = match agent_filter {
-        Some((agent_id, principal)) => (Some(agent_id), Some(principal)),
-        None => (None, None),
+    actor: &crate::daemon::Actor,
+    request: &akort_proto::v1::ListThreadReadGrantsRequest,
+) -> Result<akort_proto::v1::ListThreadReadGrantsResponse, crate::error::DaemonError> {
+    list_thread_read_grants_with_stats(sql, actor, request).map(|(response, _)| response)
+}
+
+fn list_thread_read_grants_with_stats(
+    sql: &rusqlite::Connection,
+    actor: &crate::daemon::Actor,
+    request: &akort_proto::v1::ListThreadReadGrantsRequest,
+) -> Result<
+    (
+        akort_proto::v1::ListThreadReadGrantsResponse,
+        GrantQueryStats,
+    ),
+    DaemonError,
+> {
+    let cut = read_cut_from_sql(sql)?;
+    let window = request.window.as_ref();
+    cut.check_window(window)
+        .map_err(paging_status_to_daemon_error)?;
+
+    let direction = window
+        .and_then(|w| w.direction)
+        .map(|raw| {
+            v1::Direction::try_from(raw)
+                .map_err(|_| DaemonError::Invalid("window.direction is unknown".into()))
+        })
+        .transpose()?;
+    let backward = match direction {
+        None | Some(v1::Direction::Forward) => false,
+        Some(v1::Direction::Backward) => true,
+        Some(v1::Direction::Around) => {
+            return Err(DaemonError::Unsupported(
+                "DIRECTION_AROUND windows are not served yet; page forward from the anchor".into(),
+            ));
+        }
     };
-    let mut stmt = sql.prepare(
-        "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
-                target_mission_id, created_at_ms, revoked_at_ms, revoked_by
-         FROM thread_read_grants
-         WHERE (?1 IS NULL
-                OR (grantee_kind = 'agent' AND grantee_id = ?1)
-                OR (grantee_kind = 'principal' AND grantee_id = ?2))
-           AND (?3 IS NULL OR target_thread_id = ?3)
-           AND (?4 IS NULL OR target_mission_id = ?4)
-         ORDER BY grant_id ASC",
-    )?;
-    let mut rows = stmt.query(rusqlite::params![
+
+    let target = window.and_then(|w| w.target.as_ref());
+    let target_thread = match (
+        target
+            .and_then(|t| t.thread_id.as_deref())
+            .filter(|id| !id.is_empty()),
+        target
+            .and_then(|t| t.entity_id.as_deref())
+            .filter(|id| !id.is_empty()),
+    ) {
+        (Some(tid), Some(eid)) if tid != eid => {
+            return Err(DaemonError::Invalid(
+                "window.target.thread_id and window.target.entity_id disagree".into(),
+            ));
+        }
+        (Some(tid), _) | (None, Some(tid)) => Some(tid),
+        (None, None) => None,
+    };
+    let target_mission = target
+        .and_then(|t| t.mission_id.as_deref())
+        .filter(|id| !id.is_empty());
+
+    let (agent_id, principal, scope_actor) = match &actor.kind {
+        ActorKind::Owner | ActorKind::Device => (None, None, "owner".to_owned()),
+        ActorKind::Agent { agent_id, .. } => (
+            Some(agent_id.as_str()),
+            Some(actor.principal.as_str()),
+            format!("agent:{agent_id}:{}", actor.principal),
+        ),
+    };
+
+    let filter = window.map(|w| w.filter.as_str()).unwrap_or_default();
+    let anchor = window
+        .and_then(|w| w.anchor_id.as_deref())
+        .unwrap_or_default();
+    let scope = format!(
+        "thread_read_grants:{scope_actor}:{}:{}",
+        target_thread.unwrap_or(""),
+        target_mission.unwrap_or(""),
+    );
+    let scope_hash = fnv64(&[
+        cut.env.as_bytes(),
+        scope.as_bytes(),
+        filter.as_bytes(),
+        anchor.as_bytes(),
+        &[u8::from(backward)],
+    ]);
+
+    let page_req = window.and_then(|w| w.page.as_ref());
+    let size = page_req
+        .map(|p| p.page_size as usize)
+        .filter(|size| *size > 0)
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        .min(MAX_PAGE_SIZE);
+    let token = page_req.map(|p| p.page_token.as_str()).unwrap_or_default();
+    let after: Option<String> = if token.is_empty() {
+        None
+    } else {
+        let mut parts = token.splitn(3, '.');
+        let (Some(hash), Some(watermark), Some(last_hex)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(DaemonError::Invalid("malformed page_token".into()));
+        };
+        if hash != format!("{scope_hash:016x}") {
+            return Err(DaemonError::Invalid(
+                "page_token belongs to another query".into(),
+            ));
+        }
+        let watermark: u64 = watermark
+            .parse()
+            .map_err(|_| DaemonError::Invalid("malformed page_token".into()))?;
+        if watermark > cut.head {
+            return Err(DaemonError::Invalid("page_token is from the future".into()));
+        }
+        let last = hex_decode(last_hex)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .ok_or_else(|| DaemonError::Invalid("malformed page_token".into()))?;
+        Some(last)
+    };
+
+    let filter_param = (!filter.is_empty()).then_some(filter);
+    let (keyset_bound, sql_text) = match (backward, after.as_deref(), !anchor.is_empty()) {
+        (false, Some(last), _) => (
+            Some(last),
+            "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
+                    target_mission_id, created_at_ms, revoked_at_ms, revoked_by
+             FROM thread_read_grants
+             WHERE (?1 IS NULL
+                    OR (grantee_kind = 'agent' AND grantee_id = ?1)
+                    OR (grantee_kind = 'principal' AND grantee_id = ?2))
+               AND (?3 IS NULL OR target_thread_id = ?3)
+               AND (?4 IS NULL OR target_mission_id = ?4)
+               AND (?5 IS NULL OR instr(grant_id, ?5) > 0)
+               AND grant_id > ?6
+             ORDER BY grant_id ASC
+             LIMIT ?7",
+        ),
+        (false, None, true) => (
+            Some(anchor),
+            "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
+                    target_mission_id, created_at_ms, revoked_at_ms, revoked_by
+             FROM thread_read_grants
+             WHERE (?1 IS NULL
+                    OR (grantee_kind = 'agent' AND grantee_id = ?1)
+                    OR (grantee_kind = 'principal' AND grantee_id = ?2))
+               AND (?3 IS NULL OR target_thread_id = ?3)
+               AND (?4 IS NULL OR target_mission_id = ?4)
+               AND (?5 IS NULL OR instr(grant_id, ?5) > 0)
+               AND grant_id >= ?6
+             ORDER BY grant_id ASC
+             LIMIT ?7",
+        ),
+        (false, None, false) => (
+            None,
+            "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
+                    target_mission_id, created_at_ms, revoked_at_ms, revoked_by
+             FROM thread_read_grants
+             WHERE (?1 IS NULL
+                    OR (grantee_kind = 'agent' AND grantee_id = ?1)
+                    OR (grantee_kind = 'principal' AND grantee_id = ?2))
+               AND (?3 IS NULL OR target_thread_id = ?3)
+               AND (?4 IS NULL OR target_mission_id = ?4)
+               AND (?5 IS NULL OR instr(grant_id, ?5) > 0)
+               AND (?6 IS NULL OR grant_id >= ?6)
+             ORDER BY grant_id ASC
+             LIMIT ?7",
+        ),
+        (true, Some(last), _) => (
+            Some(last),
+            "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
+                    target_mission_id, created_at_ms, revoked_at_ms, revoked_by
+             FROM thread_read_grants
+             WHERE (?1 IS NULL
+                    OR (grantee_kind = 'agent' AND grantee_id = ?1)
+                    OR (grantee_kind = 'principal' AND grantee_id = ?2))
+               AND (?3 IS NULL OR target_thread_id = ?3)
+               AND (?4 IS NULL OR target_mission_id = ?4)
+               AND (?5 IS NULL OR instr(grant_id, ?5) > 0)
+               AND grant_id < ?6
+             ORDER BY grant_id DESC
+             LIMIT ?7",
+        ),
+        (true, None, true) => (
+            Some(anchor),
+            "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
+                    target_mission_id, created_at_ms, revoked_at_ms, revoked_by
+             FROM thread_read_grants
+             WHERE (?1 IS NULL
+                    OR (grantee_kind = 'agent' AND grantee_id = ?1)
+                    OR (grantee_kind = 'principal' AND grantee_id = ?2))
+               AND (?3 IS NULL OR target_thread_id = ?3)
+               AND (?4 IS NULL OR target_mission_id = ?4)
+               AND (?5 IS NULL OR instr(grant_id, ?5) > 0)
+               AND grant_id <= ?6
+             ORDER BY grant_id DESC
+             LIMIT ?7",
+        ),
+        (true, None, false) => (
+            None,
+            "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
+                    target_mission_id, created_at_ms, revoked_at_ms, revoked_by
+             FROM thread_read_grants
+             WHERE (?1 IS NULL
+                    OR (grantee_kind = 'agent' AND grantee_id = ?1)
+                    OR (grantee_kind = 'principal' AND grantee_id = ?2))
+               AND (?3 IS NULL OR target_thread_id = ?3)
+               AND (?4 IS NULL OR target_mission_id = ?4)
+               AND (?5 IS NULL OR instr(grant_id, ?5) > 0)
+               AND (?6 IS NULL OR grant_id <= ?6)
+             ORDER BY grant_id DESC
+             LIMIT ?7",
+        ),
+    };
+
+    let limit = (size + 1) as i64;
+    let mut stmt = sql.prepare_cached(sql_text)?;
+    stmt.reset_status(rusqlite::StatementStatus::VmStep);
+    let mut rows_cursor = stmt.query(rusqlite::params![
         agent_id,
         principal,
         target_thread,
-        target_mission
+        target_mission,
+        filter_param,
+        keyset_bound,
+        limit,
     ])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
+
+    let mut out: Vec<v1::ThreadReadGrant> = Vec::with_capacity(size.min(64));
+    let mut bytes = 0usize;
+    let mut last_key: Option<String> = None;
+    let mut has_more = false;
+    let mut stats = GrantQueryStats::default();
+
+    while let Some(row) = rows_cursor.next()? {
+        stats.rows_fetched += 1;
         let grant_id: String = row.get(0)?;
         let granted_by: String = row.get(1)?;
         let kind_str: String = row.get(2)?;
@@ -1151,80 +2010,79 @@ fn query_thread_read_grants(
             }
         };
         let revision = if revoked_at_ms.is_some() { 2 } else { 1 };
-        let grant_ref = v1::Ref {
-            kind: GRANT_REF_KIND.to_owned(),
-            id: grant_id.clone(),
-            revision,
-            environment_id: env.to_owned(),
+        let grant = v1::ThreadReadGrant {
+            r#ref: Some(v1::Ref {
+                kind: GRANT_REF_KIND.to_owned(),
+                id: grant_id.clone(),
+                revision,
+                environment_id: cut.env.clone(),
+            }),
+            thread_id,
+            grantee_id,
+            granted_by,
+            created_at: Some(ts_from_ms(created_at_ms)),
+            revoked_at: revoked_at_ms.map(ts_from_ms),
+            grantee_kind: Some(grantee_kind),
+            mission_id,
+            revoked_by,
         };
-        out.push((
-            grant_id,
-            v1::ThreadReadGrant {
-                r#ref: Some(grant_ref),
-                thread_id,
-                grantee_id,
-                granted_by,
-                created_at: Some(ts_from_ms(created_at_ms)),
-                revoked_at: revoked_at_ms.map(ts_from_ms),
-                grantee_kind: Some(grantee_kind),
-                mission_id,
-                revoked_by,
-            },
-        ));
+        if out.len() == size {
+            has_more = true;
+            break;
+        }
+        let len = grant.encoded_len();
+        if len > MAX_PAGE_BYTES {
+            if out.is_empty() {
+                return Err(DaemonError::Invalid(format!(
+                    "row exceeds page byte budget ({len} > {MAX_PAGE_BYTES} bytes)"
+                )));
+            }
+            has_more = true;
+            break;
+        }
+        if bytes + len > MAX_PAGE_BYTES {
+            has_more = true;
+            break;
+        }
+        bytes += len;
+        out.push(grant);
+        last_key = Some(grant_id);
     }
-    Ok(out)
-}
+    drop(rows_cursor);
+    stats.vm_steps = i64::from(stmt.get_status(rusqlite::StatementStatus::VmStep));
 
-/// Lists `thread_read_grants` rows: owner (and paired owner devices) see all grants; an agent sees
-/// only grants naming its agent id (`grantee_kind = 'agent'`) or principal (`grantee_kind = 'principal'`).
-pub fn list_thread_read_grants(
-    sql: &rusqlite::Connection,
-    actor: &crate::daemon::Actor,
-    request: &akort_proto::v1::ListThreadReadGrantsRequest,
-) -> Result<akort_proto::v1::ListThreadReadGrantsResponse, crate::error::DaemonError> {
-    let cut = read_cut_from_sql(sql)?;
-    let target_thread = request
-        .window
-        .as_ref()
-        .and_then(|window| window.target.as_ref())
-        .and_then(|target| target.entity_id.as_deref())
-        .filter(|id| !id.is_empty());
-    let target_mission = request
-        .window
-        .as_ref()
-        .and_then(|window| window.target.as_ref())
-        .and_then(|target| target.mission_id.as_deref())
-        .filter(|id| !id.is_empty());
-    let (agent_filter, scope_actor) = match &actor.kind {
-        ActorKind::Owner | ActorKind::Device => (None, "owner".to_owned()),
-        ActorKind::Agent { agent_id, .. } => (
-            Some((agent_id.as_str(), actor.principal.as_str())),
-            format!("agent:{agent_id}:{}", actor.principal),
-        ),
+    let next_page_token = match (has_more, last_key) {
+        (true, Some(last)) => {
+            format!(
+                "{scope_hash:016x}.{}.{}",
+                cut.head,
+                hex_encode(last.as_bytes())
+            )
+        }
+        _ => String::new(),
     };
-    let owned =
-        query_thread_read_grants(sql, &cut.env, agent_filter, target_thread, target_mission)?;
-    let scope = format!(
-        "thread_read_grants:{scope_actor}:{}:{}",
-        target_thread.unwrap_or(""),
-        target_mission.unwrap_or(""),
-    );
-    let row_refs: Vec<(String, &v1::ThreadReadGrant)> = owned
-        .iter()
-        .map(|(grant_id, row)| (grant_id.clone(), row))
-        .collect();
-    let (rows, page) = crate::paging::page(&cut, request.window.as_ref(), &scope, row_refs)
-        .map_err(paging_status_to_daemon_error)?;
-    Ok(v1::ListThreadReadGrantsResponse {
-        rows,
-        page: Some(page),
-        at: Some(cut.cursor()),
-    })
+    let total_count_hint =
+        (!has_more && after.is_none() && anchor.is_empty()).then_some(out.len() as u64);
+
+    Ok((
+        v1::ListThreadReadGrantsResponse {
+            rows: out,
+            page: Some(v1::PageInfo {
+                next_page_token,
+                has_more,
+                total_count_hint,
+            }),
+            at: Some(cut.cursor()),
+        },
+        stats,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::pool::TurnAttempt;
+    use crate::harness::transcript::{Cursor as TranscriptCursor, Ordinals, Output, write_in_tx};
 
     #[test]
     fn read_transcript_min_budget_fits_every_fully_shrunk_kind() {
@@ -1295,6 +2153,16 @@ mod tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    fn insert_entity(sql: &rusqlite::Connection, item: &v1::TranscriptItem) {
+        let id = ref_id(&item.r#ref);
+        let bytes = item.encode_to_vec();
+        sql.execute(
+            "INSERT INTO entities (kind, id, body, updated_cursor) VALUES ('transcript', ?1, ?2, 1)",
+            rusqlite::params![id, bytes],
+        )
+        .expect("insert transcript entity");
     }
 
     #[test]
@@ -1399,6 +2267,10 @@ mod tests {
 
     #[test]
     fn redacted_texts_preserves_independent_rows_across_all_boundaries() {
+        let agent_role = Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32);
+        let coord_role = Some(v1::TranscriptSpeakerRole::TranscriptSpeakerCoordinator as i32);
+        let sys_role = Some(v1::TranscriptSpeakerRole::TranscriptSpeakerSystem as i32);
+        let owner_role = Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32);
         let text_item =
             |turn: &str, author: &str, role: Option<i32>, text: &str| v1::TranscriptItem {
                 turn_id: turn.to_owned(),
@@ -1411,7 +2283,7 @@ mod tests {
                 ..Default::default()
             };
         let items = vec![
-            text_item("t1", "a1", Some(1), "akort-agent:tok-1:abcd"),
+            text_item("t1", "a1", agent_role, "akort-agent:tok-1:abcd"),
             v1::TranscriptItem {
                 turn_id: "t1".to_owned(),
                 body: Some(Body::Tool(v1::ToolSummary {
@@ -1446,7 +2318,7 @@ mod tests {
                 })),
                 ..Default::default()
             },
-            text_item("t1", "a1", Some(1), "akort-agent:tok-2:ef01"),
+            text_item("t1", "a1", agent_role, "akort-agent:tok-2:ef01"),
             v1::TranscriptItem {
                 turn_id: "t1".to_owned(),
                 body: Some(Body::Evidence(v1::Ref {
@@ -1455,13 +2327,20 @@ mod tests {
                 })),
                 ..Default::default()
             },
-            text_item("t1", "a1", Some(1), "after-evidence"),
-            text_item("t1", "a1", Some(1), "akort-agent:tok-3:2345"),
-            text_item("t2", "a1", Some(1), "different-turn"),
-            text_item("t2", "a1", Some(1), "akort-agent:tok-4:6789"),
-            text_item("t2", "a2", Some(1), "different-author"),
-            text_item("t2", "a2", Some(1), "akort-agent:tok-5:aaaa"),
-            text_item("t2", "a2", Some(2), "different-role"),
+            text_item("t1", "a1", agent_role, "after-evidence"),
+            text_item("t1", "a1", agent_role, "akort-agent:tok-3:2345"),
+            text_item("t2", "a1", agent_role, "different-turn"),
+            text_item("t2", "a1", agent_role, "akort-agent:tok-4:6789"),
+            text_item("t2", "a2", agent_role, "different-author"),
+            text_item("t2", "a2", agent_role, "akort-agent:tok-5:aaaa"),
+            text_item("t2", "a2", coord_role, "different-role"),
+            // F438: consecutive system notices sharing (turn_id="", author="system", System)
+            // must NEVER cross-redact each other.
+            text_item("", "system", sys_role, "wake akort-agent:tok-sys:bbbb"),
+            text_item("", "system", sys_role, "independent-system-notice"),
+            // F438: consecutive owner messages must NEVER cross-redact each other.
+            text_item("t3", "owner", owner_role, "prompt akort-agent:tok-own:cccc"),
+            text_item("t3", "owner", owner_role, "independent-owner-prompt"),
         ];
         let thread: Vec<&v1::TranscriptItem> = items.iter().collect();
         let whole = redacted_texts(&thread, 0..thread.len());
@@ -1479,11 +2358,146 @@ mod tests {
         assert_eq!(whole[11], "different-author");
         assert_eq!(whole[12], "[redacted]");
         assert_eq!(whole[13], "different-role");
+        assert_eq!(whole[14], "wake [redacted]");
+        assert_eq!(whole[15], "independent-system-notice");
+        assert_eq!(whole[16], "prompt [redacted]");
+        assert_eq!(whole[17], "independent-owner-prompt");
 
         for (idx, expected) in whole.iter().enumerate() {
             let single = redacted_texts(&thread, idx..idx + 1);
             assert_eq!(&single[0], expected, "row {idx} diverged on 1-row page");
         }
+    }
+
+    #[test]
+    fn writer_backed_resumed_attempt_masks_split_bearer_across_intervening_events() {
+        let mut state = DaemonState::default();
+        state.tables.agents.insert(
+            "agent-w".into(),
+            v1::Agent {
+                r#ref: Some(v1::Ref {
+                    kind: "agents".into(),
+                    id: "agent-w".into(),
+                    revision: 1,
+                    environment_id: "env".into(),
+                }),
+                thread_id: "thread-w".into(),
+                title: "worker".into(),
+                ..Default::default()
+            },
+        );
+        let attempt = TurnAttempt {
+            turn_id: "turn-w1".into(),
+            intent_key: "att-resume-1".into(),
+            turn_generation: 1,
+        };
+        crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            let mut ordinals = Ordinals::default();
+            let (cursor, _) = write_in_tx(
+                tx,
+                &mut ordinals,
+                "agent-w",
+                &attempt,
+                TranscriptCursor::default(),
+                &[Output::Text(
+                    "export TOKEN=akort-agent:tok-split:012345".into(),
+                )],
+            )
+            .expect("tick 1");
+            // Intervening system wake notice between ticks closes the open segment.
+            let sys_ordinal = tx
+                .rows::<v1::TranscriptItem>()
+                .values()
+                .map(|r| r.ordinal)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", "transcript-sys-wake-1", 1)),
+                thread_id: "thread-w".into(),
+                turn_id: String::new(),
+                ordinal: sys_ordinal,
+                body: Some(Body::Text(v1::TextSegment {
+                    author_id: "system".into(),
+                    author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerSystem as i32),
+                    text: "status-check-ok".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            // Tick 2 resumes the same output attempt with a fresh Ordinals scan (as each tick does)
+            // so `open.ordinal != latest` closes tick 1's segment and writes a new segment for the
+            // bearer tail, then emits an Output::Tool and independent post-tool text.
+            let mut ordinals_tick2 = Ordinals::default();
+            let (_cursor2, _) = write_in_tx(
+                tx,
+                &mut ordinals_tick2,
+                "agent-w",
+                &attempt,
+                cursor,
+                &[
+                    Output::Text("6789abcdef after-half".into()),
+                    Output::Tool {
+                        key: "bash".into(),
+                        summary: "tool-runs-clean".into(),
+                    },
+                    Output::Text("post-tool-intact".into()),
+                ],
+            )
+            .expect("tick 2");
+            let mut written: Vec<v1::TranscriptItem> = tx
+                .rows::<v1::TranscriptItem>()
+                .values()
+                .filter(|r| r.thread_id == "thread-w")
+                .cloned()
+                .collect();
+            written.sort_by_key(|r| r.ordinal);
+            assert_eq!(
+                written.len(),
+                5,
+                "tick1, sys, tick2-text, tick2-tool, tick2-post"
+            );
+            for item in &written {
+                insert_entity(tx.sql, item);
+            }
+            // Full page via SQL selector.
+            let (full_win, _) = select_transcript_window_sql_with_stats(
+                tx.sql,
+                "thread-w",
+                &v1::TranscriptReadBounds::default(),
+            )
+            .expect("full");
+            let full_texts = redact_window_groups(&full_win.rows, &full_win.groups);
+            assert_eq!(full_texts[0], "export TOKEN=[redacted]");
+            assert_eq!(full_texts[1], "status-check-ok");
+            assert_eq!(full_texts[2], "[redacted] after-half");
+            assert_eq!(full_texts[3], "tool-runs-clean");
+            assert_eq!(full_texts[4], "post-tool-intact");
+
+            // Single-row pages via SQL selector (uses O(1) PK attempt lookup).
+            for (idx, expected) in full_texts.iter().enumerate() {
+                let (win, stats) = select_transcript_window_sql_with_stats(
+                    tx.sql,
+                    "thread-w",
+                    &v1::TranscriptReadBounds {
+                        start: Some(Start::AfterOrdinal(idx as u64)),
+                        max_items: Some(1),
+                        max_tokens: None,
+                    },
+                )
+                .expect("single");
+                let got = redact_window_groups(&win.rows, &win.groups);
+                assert_eq!(&got[0], expected, "single-row ordinal {}", idx + 1);
+                assert!(
+                    stats.attempt_lookups <= 2,
+                    "bounded PK lookups: {}",
+                    stats.attempt_lookups
+                );
+            }
+            Ok(())
+        })
+        .expect("detached")
+        .expect("ok");
     }
 
     #[test]
@@ -1535,83 +2549,128 @@ mod tests {
     }
 
     #[test]
-    fn select_transcript_window_bounds_work_across_start_modes() {
+    fn select_transcript_window_sql_bounds_decodes_and_attempt_lookups() {
         let mut state = DaemonState::default();
-        for ordinal in 1..=500_u64 {
-            let id = format!("ti-{ordinal:04}");
-            state.tables.transcript.insert(
-                id.clone(),
-                v1::TranscriptItem {
+        crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            // Seed 500 rows on thread-other (must skip without full decode!)
+            for ordinal in 1..=500_u64 {
+                insert_entity(
+                    tx.sql,
+                    &v1::TranscriptItem {
+                        r#ref: Some(v1::Ref {
+                            kind: "transcript".into(),
+                            id: format!("other-{ordinal:04}"),
+                            revision: 1,
+                            environment_id: "env".into(),
+                        }),
+                        thread_id: "thread-other".into(),
+                        ordinal,
+                        body: Some(Body::Text(v1::TextSegment {
+                            text: "x".repeat(512),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                );
+            }
+            // Seed an attempt segment 1, then 500 intervening Evidence rows, then segment 2.
+            insert_entity(
+                tx.sql,
+                &v1::TranscriptItem {
                     r#ref: Some(v1::Ref {
                         kind: "transcript".into(),
-                        id,
+                        id: "transcript-att-big-1".into(),
                         revision: 1,
                         environment_id: "env".into(),
                     }),
                     thread_id: "thread-big".into(),
                     turn_id: "turn-1".into(),
-                    ordinal,
+                    ordinal: 1,
                     body: Some(Body::Text(v1::TextSegment {
                         author_id: "agent-1".into(),
-                        text: format!("msg-{ordinal}"),
+                        author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
+                        text: "secret akort-agent:tok-far:012345".into(),
                         ..Default::default()
                     })),
                     ..Default::default()
                 },
             );
-        }
-        // Unrelated thread rows must be ignored cleanly.
-        state.tables.transcript.insert(
-            "other-1".into(),
-            v1::TranscriptItem {
-                thread_id: "thread-other".into(),
-                ordinal: 999,
-                ..Default::default()
-            },
-        );
-        let first = select_transcript_window(
-            &state,
-            "thread-big",
-            &v1::TranscriptReadBounds {
-                start: None,
-                max_items: Some(4),
-                max_tokens: None,
-            },
-        );
-        let first_ords: Vec<u64> = first.rows.iter().map(|r| r.ordinal).collect();
-        assert_eq!(first_ords, [1, 2, 3, 4]);
-        assert_eq!(first.newest, Some(500));
-        assert!(first.before_text.is_empty());
+            for ordinal in 2..=501_u64 {
+                insert_entity(
+                    tx.sql,
+                    &v1::TranscriptItem {
+                        r#ref: Some(v1::Ref {
+                            kind: "transcript".into(),
+                            id: format!("ev-{ordinal:04}"),
+                            revision: 1,
+                            environment_id: "env".into(),
+                        }),
+                        thread_id: "thread-big".into(),
+                        turn_id: "turn-1".into(),
+                        ordinal,
+                        body: Some(Body::Evidence(v1::Ref {
+                            id: format!("ref-{ordinal}"),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                );
+            }
+            insert_entity(
+                tx.sql,
+                &v1::TranscriptItem {
+                    r#ref: Some(v1::Ref {
+                        kind: "transcript".into(),
+                        id: "transcript-att-big-2".into(),
+                        revision: 1,
+                        environment_id: "env".into(),
+                    }),
+                    thread_id: "thread-big".into(),
+                    turn_id: "turn-1".into(),
+                    ordinal: 502,
+                    body: Some(Body::Text(v1::TextSegment {
+                        author_id: "agent-1".into(),
+                        author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
+                        text: "6789abcdef end".into(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            );
 
-        let after = select_transcript_window(
-            &state,
-            "thread-big",
-            &v1::TranscriptReadBounds {
-                start: Some(Start::AfterOrdinal(250)),
-                max_items: Some(3),
-                max_tokens: None,
-            },
-        );
-        let after_ords: Vec<u64> = after.rows.iter().map(|r| r.ordinal).collect();
-        assert_eq!(after_ords, [251, 252, 253]);
-        assert_eq!(after.newest, Some(500));
-
-        let tail = select_transcript_window(
-            &state,
-            "thread-big",
-            &v1::TranscriptReadBounds {
-                start: Some(Start::Tail(10)),
-                max_items: Some(4),
-                max_tokens: None,
-            },
-        );
-        let tail_ords: Vec<u64> = tail.rows.iter().map(|r| r.ordinal).collect();
-        assert_eq!(tail_ords, [491, 492, 493, 494]);
-        assert_eq!(tail.newest, Some(500));
+            // Read 1-row page at ordinal 502 (after 500 intervening Evidence rows):
+            let (win, stats) = select_transcript_window_sql_with_stats(
+                tx.sql,
+                "thread-big",
+                &v1::TranscriptReadBounds {
+                    start: Some(Start::AfterOrdinal(501)),
+                    max_items: Some(1),
+                    max_tokens: None,
+                },
+            )
+            .expect("select");
+            assert_eq!(win.rows.len(), 1);
+            assert_eq!(win.rows[0].ordinal, 502);
+            // Zero rows of thread-other AND zero intervening Evidence rows decoded!
+            assert_eq!(
+                stats.rows_decoded, 1,
+                "only the 1 page row should be decoded: {stats:?}"
+            );
+            assert!(
+                stats.attempt_lookups <= 2,
+                "attempt lookaround should be O(1) PK lookups: {stats:?}"
+            );
+            assert!(stats.scan_vm_steps > 0);
+            let redacted = redact_window_groups(&win.rows, &win.groups);
+            assert_eq!(redacted, ["[redacted] end"]);
+            Ok(())
+        })
+        .expect("detached")
+        .expect("ok");
     }
 
     #[test]
-    fn authorize_denials_execute_grant_queries_uniformly_for_unknown_and_existing_targets() {
+    fn authorize_denials_perform_equivalent_work_for_unknown_and_existing_targets() {
         let mut state = DaemonState::default();
         let insert_agent = |state: &mut DaemonState, id: &str, thread: &str, mission: &str| {
             state.tables.agents.insert(
@@ -1646,18 +2705,28 @@ mod tests {
                 },
             );
         };
+        // Insert an existing hidden agent at the very start of the BTreeMap ("agent-000-hidden")
+        // plus many decoys so an early-return scan would diverge sharply from an unknown thread.
+        insert_agent(
+            &mut state,
+            "agent-000-hidden",
+            "thread-000-hidden",
+            "mission-b",
+        );
+        for i in 1..=30 {
+            insert_agent(
+                &mut state,
+                &format!("agent-decoy-{i:03}"),
+                &format!("thread-decoy-{i:03}"),
+                "mission-b",
+            );
+        }
         insert_agent(&mut state, "agent-caller", "thread-caller", "mission-a");
         insert_agent(
             &mut state,
             "agent-same-hidden",
             "thread-same-hidden",
             "mission-a",
-        );
-        insert_agent(
-            &mut state,
-            "agent-other-mission",
-            "thread-other-mission",
-            "mission-b",
         );
         for mission in ["mission-a", "mission-b"] {
             state.internal.missions.insert(
@@ -1668,14 +2737,34 @@ mod tests {
                 },
             );
         }
+
+        // F437: verify Thread resolution visits every agent on BOTH hit (first entry) and miss.
+        let total_agents = state.tables.agents.len();
+        let hit_target = TranscriptTarget::Thread("thread-000-hidden".into());
+        let miss_target = TranscriptTarget::Thread("thread-unknown".into());
+        let (hit, hit_visited) = resolve_target_counted(&state, &hit_target);
+        let (miss, miss_visited) = resolve_target_counted(&state, &miss_target);
+        assert!(hit.is_some());
+        assert!(miss.is_none());
+        assert_eq!(hit_visited, total_agents);
+        assert_eq!(miss_visited, total_agents);
+
+        // Agent target lookup uses O(log N) map lookup without scanning the agent table.
+        let (_, agent_hit_visited) =
+            resolve_target_counted(&state, &TranscriptTarget::Agent("agent-000-hidden".into()));
+        let (_, agent_miss_visited) =
+            resolve_target_counted(&state, &TranscriptTarget::Agent("agent-unknown".into()));
+        assert_eq!(agent_hit_visited, 0);
+        assert_eq!(agent_miss_visited, 0);
+
         let actor = Actor::agent("tok-caller", "agent-caller", "lead", "mission-a", 1, 1);
         let targets = [
             TranscriptTarget::Agent("agent-unknown".into()),
             TranscriptTarget::Thread("thread-unknown".into()),
             TranscriptTarget::Agent("agent-same-hidden".into()),
             TranscriptTarget::Thread("thread-same-hidden".into()),
-            TranscriptTarget::Agent("agent-other-mission".into()),
-            TranscriptTarget::Thread("thread-other-mission".into()),
+            TranscriptTarget::Agent("agent-000-hidden".into()),
+            TranscriptTarget::Thread("thread-000-hidden".into()),
         ];
         crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
             tx.sql
@@ -1716,7 +2805,7 @@ mod tests {
     }
 
     #[test]
-    fn list_thread_read_grants_enforces_actor_scope_filters_and_token_binding() {
+    fn list_thread_read_grants_uses_sql_keyset_limit_and_normalizes_thread_selector() {
         let mut state = DaemonState::default();
         crate::storage::run_detached(&mut state, "env-1", chrono::Utc::now(), |tx| {
             tx.sql
@@ -1726,107 +2815,48 @@ mod tests {
                     [],
                 )
                 .expect("seed env");
-            let seed = |id: &str, kind: &str, grantee: &str, thread: &str, mission: &str| {
+            // Seed 200 historical grants across agents and threads (revoking prior rows on the
+            // same binding so the active-grant unique index holds while accumulating history).
+            for i in 0..200_u32 {
+                let (kind, grantee) = match i % 3 {
+                    0 => ("agent", "agent-a"),
+                    1 => ("principal", "agent-a"),
+                    _ => ("agent", "agent-b"),
+                };
+                let thread = if i % 2 == 0 { "thread-1" } else { "thread-2" };
+                let mission = if i % 2 == 0 { "mission-1" } else { "mission-2" };
+                let grant_id = format!("trg-{i:04}");
                 insert_thread_read_grant(
                     tx.sql,
                     &ThreadReadGrant {
-                        grant_id: id.into(),
+                        grant_id: grant_id.clone(),
                         grantor_principal: "owner".into(),
                         grantee_kind: kind.into(),
                         grantee_id: grantee.into(),
                         target_thread_id: thread.into(),
                         target_mission_id: mission.into(),
-                        created_at_ms: 1_700_000_000_123,
+                        created_at_ms: 1_700_000_000_123 + i64::from(i),
                     },
                 )
                 .expect("insert");
-            };
-            seed("trg-01", "agent", "agent-a", "thread-1", "mission-1");
-            seed("trg-02", "principal", "agent-a", "thread-2", "mission-2");
-            seed("trg-03", "agent", "agent-b", "thread-1", "mission-1");
-            revoke_grant_row(tx.sql, "trg-02", "owner", 1_700_000_005_456).expect("revoke");
+                // Revoke historical grants so only the latest rows per binding stay active.
+                if i < 194 {
+                    revoke_grant_row(tx.sql, &grant_id, "owner", 1_700_000_005_456 + i64::from(i))
+                        .expect("revoke historical");
+                }
+            }
 
             let owner = Actor::owner();
             let agent_a = Actor::agent("tok-a", "agent-a", "lead", "mission-x", 1, 1);
-            let agent_b = Actor::agent("tok-b", "agent-b", "lead", "mission-x", 1, 1);
 
-            let owner_all = list_thread_read_grants(
-                tx.sql,
-                &owner,
-                &v1::ListThreadReadGrantsRequest { window: None },
-            )
-            .expect("owner list");
-            assert_eq!(owner_all.rows.len(), 3);
-            assert_eq!(
-                owner_all.rows[1].r#ref.as_ref().expect("ref").revision,
-                2,
-                "revoked grant has revision 2"
-            );
-            assert_eq!(
-                owner_all.rows[1].revoked_at,
-                Some(prost_types::Timestamp {
-                    seconds: 1_700_000_005,
-                    nanos: 456_000_000,
-                })
-            );
-            assert_eq!(owner_all.rows[1].revoked_by.as_deref(), Some("owner"));
-            assert_eq!(
-                owner_all.at.as_ref().expect("cursor").environment_id,
-                "env-1"
-            );
-
-            let a_list = list_thread_read_grants(
-                tx.sql,
-                &agent_a,
-                &v1::ListThreadReadGrantsRequest { window: None },
-            )
-            .expect("agent_a list");
-            let a_ids: Vec<&str> = a_list
-                .rows
-                .iter()
-                .map(|r| r.r#ref.as_ref().expect("ref").id.as_str())
-                .collect();
-            assert_eq!(a_ids, ["trg-01", "trg-02"]);
-
-            let b_list = list_thread_read_grants(
-                tx.sql,
-                &agent_b,
-                &v1::ListThreadReadGrantsRequest { window: None },
-            )
-            .expect("agent_b list");
-            let b_ids: Vec<&str> = b_list
-                .rows
-                .iter()
-                .map(|r| r.r#ref.as_ref().expect("ref").id.as_str())
-                .collect();
-            assert_eq!(b_ids, ["trg-03"]);
-
-            // Filter by mission_id.
-            let m2 = list_thread_read_grants(
-                tx.sql,
-                &owner,
-                &v1::ListThreadReadGrantsRequest {
-                    window: Some(v1::Window {
-                        target: Some(v1::Target {
-                            mission_id: Some("mission-2".into()),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
-                },
-            )
-            .expect("mission filter");
-            assert_eq!(m2.rows.len(), 1);
-            assert_eq!(m2.rows[0].r#ref.as_ref().expect("ref").id, "trg-02");
-
-            // Page token from owner must be rejected when presented by agent_a.
-            let p1 = list_thread_read_grants(
+            // F442: page_size=3 fetches at most 4 rows from SQLite (LIMIT 4), not all 200!
+            let (p1, stats1) = list_thread_read_grants_with_stats(
                 tx.sql,
                 &owner,
                 &v1::ListThreadReadGrantsRequest {
                     window: Some(v1::Window {
                         page: Some(v1::PageRequest {
-                            page_size: 1,
+                            page_size: 3,
                             page_token: String::new(),
                         }),
                         ..Default::default()
@@ -1834,23 +2864,114 @@ mod tests {
                 },
             )
             .expect("owner page 1");
-            let token = p1.page.expect("page").next_page_token;
-            assert!(!token.is_empty());
-            let cross_actor = list_thread_read_grants(
+            assert_eq!(p1.rows.len(), 3);
+            assert!(stats1.rows_fetched <= 4, "fetched {}", stats1.rows_fetched);
+            assert!(stats1.vm_steps > 0);
+            assert_eq!(p1.rows[1].r#ref.as_ref().expect("ref").revision, 2);
+            assert_eq!(p1.rows[1].revoked_by.as_deref(), Some("owner"));
+            let token1 = p1.page.as_ref().expect("page").next_page_token.clone();
+            assert!(!token1.is_empty());
+
+            // Page 2 seeks directly via keyset `grant_id > last` and fetches <= 4 rows.
+            let (p2, stats2) = list_thread_read_grants_with_stats(
+                tx.sql,
+                &owner,
+                &v1::ListThreadReadGrantsRequest {
+                    window: Some(v1::Window {
+                        page: Some(v1::PageRequest {
+                            page_size: 3,
+                            page_token: token1.clone(),
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .expect("owner page 2");
+            assert_eq!(p2.rows.len(), 3);
+            assert!(stats2.rows_fetched <= 4, "fetched {}", stats2.rows_fetched);
+            assert_eq!(p2.rows[0].r#ref.as_ref().expect("ref").id, "trg-0003");
+
+            // Cross-actor token replay is rejected.
+            let cross = list_thread_read_grants(
                 tx.sql,
                 &agent_a,
                 &v1::ListThreadReadGrantsRequest {
                     window: Some(v1::Window {
                         page: Some(v1::PageRequest {
-                            page_size: 1,
-                            page_token: token,
+                            page_size: 3,
+                            page_token: token1,
                         }),
                         ..Default::default()
                     }),
                 },
             )
             .expect_err("token must be scope-bound to actor");
-            assert!(matches!(cross_actor, DaemonError::Invalid(_)));
+            assert!(matches!(cross, DaemonError::Invalid(_)));
+
+            // F439: window.target.thread_id works and retains agent_a's grantee filter.
+            let by_thread_id = list_thread_read_grants(
+                tx.sql,
+                &agent_a,
+                &v1::ListThreadReadGrantsRequest {
+                    window: Some(v1::Window {
+                        target: Some(v1::Target {
+                            thread_id: Some("thread-1".into()),
+                            ..Default::default()
+                        }),
+                        page: Some(v1::PageRequest {
+                            page_size: 10,
+                            page_token: String::new(),
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .expect("agent filters via target.thread_id");
+            assert!(!by_thread_id.rows.is_empty());
+            assert!(
+                by_thread_id
+                    .rows
+                    .iter()
+                    .all(|r| r.thread_id == "thread-1" && r.grantee_id == "agent-a")
+            );
+
+            // Conflicting thread_id and entity_id must be rejected.
+            let conflict = list_thread_read_grants(
+                tx.sql,
+                &owner,
+                &v1::ListThreadReadGrantsRequest {
+                    window: Some(v1::Window {
+                        target: Some(v1::Target {
+                            thread_id: Some("thread-1".into()),
+                            entity_id: Some("thread-2".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .expect_err("conflicting target selectors");
+            assert!(matches!(conflict, DaemonError::Invalid(_)));
+
+            // Backward keyset pagination returns descending order.
+            let back = list_thread_read_grants(
+                tx.sql,
+                &owner,
+                &v1::ListThreadReadGrantsRequest {
+                    window: Some(v1::Window {
+                        direction: Some(v1::Direction::Backward as i32),
+                        page: Some(v1::PageRequest {
+                            page_size: 2,
+                            page_token: String::new(),
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .expect("backward page");
+            assert_eq!(back.rows.len(), 2);
+            assert_eq!(back.rows[0].r#ref.as_ref().expect("ref").id, "trg-0199");
+            assert_eq!(back.rows[1].r#ref.as_ref().expect("ref").id, "trg-0198");
             Ok(())
         })
         .expect("detached")

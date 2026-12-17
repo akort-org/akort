@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use akort_daemon::authz::cross_read::{
-    MIN_TRANSCRIPT_READ_TOKENS, TranscriptTarget, read_transcript,
+    MIN_TRANSCRIPT_READ_TOKENS, TranscriptTarget, read_transcript, read_transcript_page,
 };
 use akort_daemon::fixture::ids;
 use akort_daemon::mcp::preamble::estimate_tokens;
@@ -1210,5 +1210,183 @@ async fn list_thread_read_grants_scopes_by_actor_and_paginates() {
         .map(|row| row.r#ref.as_ref().expect("ref").id.as_str())
         .collect();
     assert_eq!(combined, expected_all);
+
+    // F439: an agent filtering its own grants on a foreign thread via `window.target.thread_id`
+    // succeeds and still sees ONLY grants naming it (never AI_ROOT's grant on the same thread).
+    let sr_foreign_thread = daemon
+        .read_thread_read_grants(
+            &sr,
+            v1::ListThreadReadGrantsRequest {
+                window: Some(v1::Window {
+                    target: Some(v1::Target {
+                        thread_id: Some(ids::THREAD_MAP_VIEW.to_owned()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("agent lists its own grants by window.target.thread_id");
+    let sr_foreign_ids: Vec<&str> = sr_foreign_thread
+        .rows
+        .iter()
+        .map(|row| row.r#ref.as_ref().expect("ref").id.as_str())
+        .collect();
+    assert_eq!(sr_foreign_ids, vec![g1.as_str()]);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn writer_backed_resumed_attempt_and_system_notices_redact_accurately() {
+    use akort_daemon::harness::pool::TurnAttempt;
+    use akort_daemon::harness::transcript::{
+        Cursor as TranscriptCursor, Ordinals, Output, write_in_tx,
+    };
+    use v1::transcript_item::Body;
+
+    let dir = TestDir::new("cross-read-f438-writer");
+    let daemon = open_seeded(&dir, clock());
+    let attempt = TurnAttempt {
+        turn_id: "turn-writer-1".into(),
+        intent_key: "att-live-1".into(),
+        turn_generation: 1,
+    };
+    daemon
+        .host(move |tx| {
+            let mut ordinals = Ordinals::default();
+            let (cursor, _) = write_in_tx(
+                tx,
+                &mut ordinals,
+                ids::AGENT_EVENTS,
+                &attempt,
+                TranscriptCursor::default(),
+                &[Output::Text(
+                    "export TOKEN=akort-agent:tok-writer:012345".into(),
+                )],
+            )
+            .expect("tick 1");
+            // Two consecutive system notices land between ticks (closing the open segment).
+            let next_ord = tx
+                .rows::<v1::TranscriptItem>()
+                .values()
+                .filter(|r| r.thread_id == THREAD_EVENTS)
+                .map(|r| r.ordinal)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", "transcript-sys-1", 1)),
+                thread_id: THREAD_EVENTS.into(),
+                turn_id: String::new(),
+                ordinal: next_ord,
+                body: Some(Body::Text(v1::TextSegment {
+                    author_id: "system".into(),
+                    author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerSystem as i32),
+                    text: "wake akort-agent:tok-sys:aaaa1111".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", "transcript-sys-2", 1)),
+                thread_id: THREAD_EVENTS.into(),
+                turn_id: String::new(),
+                ordinal: next_ord + 1,
+                body: Some(Body::Text(v1::TextSegment {
+                    author_id: "system".into(),
+                    author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerSystem as i32),
+                    text: "second-system-notice-intact".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            // Tick 2 resumes the same attempt with a fresh Ordinals scan (as each tick does) so
+            // the intervening system notices close tick 1's segment and tick 2 opens a new segment
+            // for the bearer tail, then emits a tool and post-tool text.
+            let mut ordinals_tick2 = Ordinals::default();
+            let _ = write_in_tx(
+                tx,
+                &mut ordinals_tick2,
+                ids::AGENT_EVENTS,
+                &attempt,
+                cursor,
+                &[
+                    Output::Text("6789abcdef resumed-tail".into()),
+                    Output::Tool {
+                        key: "cargo".into(),
+                        summary: "cargo-test-summary".into(),
+                    },
+                    Output::Text("after-tool-intact".into()),
+                ],
+            )
+            .expect("tick 2");
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("seeded");
+
+    let root = agent_actor(&daemon, "tok-root", ids::AGENT_COORDINATOR, "coordinator").await;
+    let whole = read(&daemon, &root, json!({ "thread_id": THREAD_EVENTS }))
+        .await
+        .expect("full page");
+    let items = whole["items"].as_array().expect("items");
+    assert_eq!(items.len(), 6);
+    assert_eq!(items[0]["text"], "export TOKEN=[redacted]");
+    assert_eq!(items[1]["text"], "wake [redacted]");
+    assert_eq!(items[2]["text"], "second-system-notice-intact");
+    assert_eq!(items[3]["text"], "[redacted] resumed-tail");
+    assert_eq!(items[4]["text"], "cargo-test-summary");
+    assert_eq!(items[5]["text"], "after-tool-intact");
+
+    // Verify 1-row pages match full-page redaction for every single row (resumed attempt + system notices).
+    for (idx, expected_item) in items.iter().enumerate() {
+        let ordinal = expected_item["ordinal"].as_u64().expect("ordinal");
+        let single = read(
+            &daemon,
+            &root,
+            json!({ "thread_id": THREAD_EVENTS, "after_ordinal": ordinal - 1, "max_items": 1 }),
+        )
+        .await
+        .expect("1-row page");
+        assert_eq!(
+            single["items"][0]["text"], expected_item["text"],
+            "1-row page diverged at index {idx}"
+        );
+    }
+
+    // F441: verify `read_transcript_page` returns typed redacted `v1::TranscriptItem` rows + coherent cursor.
+    let typed = read_transcript_page(
+        &daemon,
+        &root,
+        TranscriptTarget::Thread(THREAD_EVENTS.to_owned()),
+        v1::TranscriptReadBounds {
+            start: None,
+            max_items: Some(4),
+            max_tokens: None,
+        },
+    )
+    .await
+    .expect("typed page");
+    assert_eq!(typed.thread_id, THREAD_EVENTS);
+    assert_eq!(typed.rows.len(), 4);
+    assert_eq!(typed.next_after_ordinal, Some(typed.rows[3].ordinal));
+    assert!(!typed.at.environment_id.is_empty());
+    assert!(!typed.at.stream_epoch.is_empty());
+    assert!(typed.at.cursor > 0);
+    for row in &typed.rows {
+        let r = row.r#ref.as_ref().expect("ref preserved");
+        assert_eq!(r.kind, "transcript");
+        assert!(!r.id.is_empty());
+    }
+    let Some(Body::Text(seg0)) = &typed.rows[0].body else {
+        panic!("expected text body");
+    };
+    assert_eq!(seg0.text, "export TOKEN=[redacted]");
+    let Some(Body::Text(seg3)) = &typed.rows[3].body else {
+        panic!("expected text body");
+    };
+    assert_eq!(seg3.text, "[redacted] resumed-tail");
     shutdown(daemon);
 }

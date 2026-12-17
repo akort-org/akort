@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! `akort.subtree_read` action `read_transcript`: validated bounds, then one actor-scoped read through `authz::cross_read`, never the unauthenticated `AkortDaemon::read`.
 //!
-//! `max_tokens` budgets the full serialized JSON response returned by this tool (measured with
-//! `estimate_tokens`), not only `items[*].text`. Counted fields are the top-level envelope
-//! (`items`, `next_after_ordinal`, `thread_id`) plus every rendered item field (`ordinal`,
-//! `turn_id`, `kind`, optional `text`, optional `truncated`, and kind-specific string metadata:
-//! `author_id`, `tool_key`, `child_agent_id`, `role_key`, `request_id`, `marker_id`, `ref_id`,
-//! `from_account_key`, `to_account_key`). Omitted proto fields (`ref`, `wave_id`, `occurred_at`,
-//! `attachments`, `continuation_ref`, `author_role`, `author_label`) are not rendered and do not
-//! count toward `max_tokens`.
+//! `max_tokens` budgets the serialized transcript payload JSON returned by `read_transcript`
+//! (measured with `estimate_tokens`), not only `items[*].text`. Counted fields are the transcript
+//! payload object (`items`, `next_after_ordinal`, `thread_id`) plus every rendered item field
+//! (`ordinal`, `turn_id`, `kind`, optional `text`, optional `truncated`, and kind-specific string
+//! metadata: `author_id`, `tool_key`, `child_agent_id`, `role_key`, `request_id`, `marker_id`,
+//! `ref_id`, `from_account_key`, `to_account_key`). Omitted proto fields (`ref`, `wave_id`,
+//! `occurred_at`, `attachments`, `continuation_ref`, `author_role`, `author_label`) are not
+//! rendered and do not count toward `max_tokens`.
+//!
+//! Note: `max_tokens` caps only this transcript payload. After sizing, the MCP dispatch and gateway
+//! layers may attach `next_step` guidance (or spill metadata) and wrap the result in the MCP
+//! `CallToolResult` / JSON-RPC envelope; those outer additions are outside `max_tokens`.
 
 use akort_proto::v1;
 
