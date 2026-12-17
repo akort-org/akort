@@ -43,6 +43,27 @@ pub enum ConversionError {
     },
 }
 
+/// Validates a Local /v1 configuration supplied by the operator.
+pub fn validate_local_v1_config(config: &v1::LocalV1ProviderConfig) -> Result<(), &'static str> {
+    let address = config
+        .endpoint
+        .strip_prefix("http://")
+        .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
+        .filter(|address| address.ip().is_loopback() && address.port() != 0);
+    if address.is_none() {
+        return Err("Use an HTTP loopback IP address with an explicit port and no path.");
+    }
+    if config.model.is_empty()
+        || config.model.len() > 128
+        || config
+            .model
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("Enter a model ID up to 128 bytes without whitespace.");
+    }
+    Ok(())
+}
 mod limits;
 pub use limits::*;
 

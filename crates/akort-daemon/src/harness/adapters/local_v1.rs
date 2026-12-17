@@ -56,9 +56,12 @@ const PROBE_ROUNDS: usize = 2;
 
 /// Resolution of a route's [`SecretRef`]; `file:` goes through one descriptor and fails closed.
 pub mod secret_ref {
+    #[cfg(unix)]
     use std::io::Read;
 
-    use zeroize::{Zeroize, Zeroizing};
+    #[cfg(unix)]
+    use zeroize::Zeroize;
+    use zeroize::Zeroizing;
 
     use super::SecretRef;
 
@@ -283,6 +286,20 @@ impl Default for LocalV1Config {
 
 type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
+pub(crate) fn configured_key_endpoint_is_approved(endpoint: &str) -> bool {
+    std::env::var("AKORT_LOCAL_V1_API_KEY_ENDPOINT")
+        .ok()
+        .as_deref()
+        == Some(endpoint)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ConfiguredLocalV1 {
+    endpoint: String,
+    model: String,
+    use_daemon_api_key: bool,
+}
+
 /// A rustls client config over the webpki roots plus `extra_der`; the error names the first unusable extra root.
 // rustls deprecates the ring provider constructor only for lacking post-quantum groups, which ring cannot offer.
 #[allow(deprecated)]
@@ -401,6 +418,7 @@ struct Session {
     /// The binding the session was last opened under; a turn keeps the one it was delivered under.
     identity: Mutex<SampleSession>,
     model: Option<String>,
+    configured: Option<ConfiguredLocalV1>,
     started: Instant,
     state: tokio::sync::Mutex<SessionState>,
     uncertain: Mutex<UncertainIntents>,
@@ -452,12 +470,18 @@ enum PostFailure {
 }
 
 impl Session {
-    fn new(key: &SessionKey, identity: SampleSession, model: Option<String>) -> Arc<Self> {
+    fn new(
+        key: &SessionKey,
+        identity: SampleSession,
+        model: Option<String>,
+        configured: Option<ConfiguredLocalV1>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             agent_id: key.agent_id.clone(),
             account_key: key.account_key.clone(),
             identity: Mutex::new(identity),
             model,
+            configured,
             started: Instant::now(),
             state: tokio::sync::Mutex::new(SessionState {
                 transcript: Vec::new(),
@@ -499,6 +523,29 @@ pub struct LocalOpenAiV1 {
 }
 
 impl LocalOpenAiV1 {
+    fn configured_route(&self, configured: &ConfiguredLocalV1) -> Result<Route, PoolError> {
+        if let Some(error) = &self.tls_error {
+            return Err(PoolError::LaunchRefused(format!("local-v1 {error}")));
+        }
+        if configured.use_daemon_api_key
+            && !configured_key_endpoint_is_approved(&configured.endpoint)
+        {
+            return Err(PoolError::LaunchRefused(
+                "local-v1 endpoint is not approved for the daemon API key".into(),
+            ));
+        }
+        let refused = |error| PoolError::LaunchRefused(format!("local-v1 {error}"));
+        Ok(Route {
+            completions: route_uri(&configured.endpoint, "chat/completions").map_err(&refused)?,
+            models: route_uri(&configured.endpoint, "models").map_err(&refused)?,
+            epoch: 0,
+            auth: if configured.use_daemon_api_key {
+                RouteAuth::Config(ApiKeySource::Env("AKORT_LOCAL_V1_API_KEY".into()))
+            } else {
+                RouteAuth::Anonymous
+            },
+        })
+    }
     pub fn new(config: LocalV1Config) -> Self {
         let (tls, tls_error) = tls_client_config(&config.extra_root_certs_der);
         let connector = HttpsConnectorBuilder::new()
@@ -586,21 +633,79 @@ impl LocalOpenAiV1 {
         binding: &SessionBinding,
         keep_existing: bool,
     ) -> Result<SessionLaunch, PoolError> {
-        self.route(&key.account_key)?
+        let configured = if spec.env.contains_key("AKORT_INTERNAL_LOCAL_V1_ENDPOINT") {
+            let provider = akort_proto::v1::LocalV1ProviderConfig {
+                endpoint: spec
+                    .env
+                    .get("AKORT_INTERNAL_LOCAL_V1_ENDPOINT")
+                    .cloned()
+                    .unwrap_or_default(),
+                model: spec
+                    .env
+                    .get("AKORT_INTERNAL_LOCAL_V1_MODEL")
+                    .cloned()
+                    .unwrap_or_default(),
+                use_daemon_api_key: spec
+                    .env
+                    .get("AKORT_INTERNAL_LOCAL_V1_USE_KEY")
+                    .is_some_and(|v| v == "true"),
+            };
+            akort_proto::validate_local_v1_config(&provider)
+                .map_err(|e| PoolError::LaunchRefused(e.into()))?;
+            if spec
+                .model
+                .as_deref()
+                .is_some_and(|model| model != provider.model)
+            {
+                return Err(PoolError::LaunchRefused(
+                    "local-v1 route model differs from configured model".into(),
+                ));
+            }
+            Some(ConfiguredLocalV1 {
+                endpoint: provider.endpoint,
+                model: provider.model,
+                use_daemon_api_key: provider.use_daemon_api_key,
+            })
+        } else {
+            None
+        };
+        let route = if let Some(configured) = &configured {
+            self.configured_route(configured)?
+        } else {
+            self.route(&key.account_key)?
+        };
+        let bearer = route
             .auth
             .bearer()
             .await
             .map_err(PoolError::LaunchRefused)?;
+        if configured.as_ref().is_some_and(|c| c.use_daemon_api_key) && bearer.is_none() {
+            return Err(PoolError::LaunchRefused(
+                "local-v1 daemon API key is empty".into(),
+            ));
+        }
         let launch = in_process_launch(external_session_id, binding);
         binding.check(RuntimeClass::InProcess, &launch)?;
         let identity = key.sample_session(binding.session_gen);
         let mut sessions = self.sessions.lock();
         match sessions.get(&launch.external_session_id) {
-            Some(kept) if keep_existing => *kept.identity.lock() = identity,
+            Some(kept) if keep_existing => {
+                if kept.configured != configured || kept.model != spec.model {
+                    return Err(PoolError::LaunchRefused(
+                        "local-v1 session configuration changed".into(),
+                    ));
+                }
+                *kept.identity.lock() = identity;
+            }
+            None if keep_existing && configured.is_some() => {
+                return Err(PoolError::LaunchRefused(
+                    "local-v1 session endpoint identity cannot be verified after restart".into(),
+                ));
+            }
             _ => {
                 sessions.insert(
                     launch.external_session_id.clone(),
-                    Session::new(key, identity, spec.model.clone()),
+                    Session::new(key, identity, spec.model.clone(), configured),
                 );
             }
         }
@@ -1231,7 +1336,11 @@ impl RuntimeAdapter for LocalOpenAiV1 {
         Box::pin(async move {
             let attempt = &turn.attempt;
             let session = self.session(&launch.external_session_id)?;
-            let route = self.route(&session.account_key)?;
+            let route = if let Some(configured) = &session.configured {
+                self.configured_route(configured)?
+            } else {
+                self.route(&session.account_key)?
+            };
             let mut state = session.state.lock().await;
             if let Some((_, accepted)) = state
                 .accepted
@@ -1253,15 +1362,22 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                 )));
             }
             let mut pending = state.transcript.clone();
+            if session.configured.is_some() && pending.is_empty() && turn.replay.is_some() {
+                return Err(PoolError::TurnRejected(
+                    "local-v1 replay endpoint identity cannot be verified".into(),
+                ));
+            }
             answer_dangling_tool_calls(&mut pending);
             if let Some(replay) = &turn.replay {
                 pending.extend(replay_messages(replay));
             }
             pending.push(json!({ "role": "user", "content": turn.text }));
-            let model = session
-                .model
-                .clone()
-                .unwrap_or_else(|| self.config.model.clone());
+            let model = session.model.clone().unwrap_or_else(|| {
+                session
+                    .configured
+                    .as_ref()
+                    .map_or_else(|| self.config.model.clone(), |c| c.model.clone())
+            });
             let body = serde_json::to_vec(&json!({
                 "model": &model,
                 "messages": pending,

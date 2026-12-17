@@ -461,7 +461,19 @@ fn source(kind: v1::AccountSourceKind, owner: v1::AccountRefreshOwner) -> v1::Ac
 fn account_sources_mirror_the_pool_checks() {
     use v1::{AccountRefreshOwner as Owner, AccountSourceKind as Kind};
     let mut local = source(Kind::Local, Owner::LocalHarness);
-    local.home_path = Some("/state/accounts/claude/acct-1".into());
+    #[cfg(unix)]
+    {
+        local.home_path = Some("/state/accounts/claude/acct-1".into());
+    }
+    #[cfg(windows)]
+    {
+        local.home_path = Some(
+            std::env::temp_dir()
+                .join("account")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
     assert_eq!(validate_account_source(&local), Ok(()));
     let mut cliproxy = source(Kind::Cliproxy, Owner::Cliproxy);
     cliproxy.base_url = Some("https://proxy.example.test".into());
@@ -748,7 +760,19 @@ fn account_sources_mirror_the_0012_url_home_and_provider_checks() {
         home.home_path = Some(bad);
         assert_eq!(account_field_error(&home), Some("home_path"));
     }
-    local.home_path = Some(format!("/{}", "h".repeat(MAX_ACCOUNT_HOME_PATH_BYTES - 1)));
+    #[cfg(unix)]
+    {
+        local.home_path = Some(format!("/{}", "h".repeat(MAX_ACCOUNT_HOME_PATH_BYTES - 1)));
+    }
+    #[cfg(windows)]
+    {
+        let root = std::env::temp_dir().to_string_lossy().into_owned();
+        let prefix = format!("{root}\\");
+        local.home_path = Some(format!(
+            "{prefix}{}",
+            "h".repeat(MAX_ACCOUNT_HOME_PATH_BYTES - prefix.len())
+        ));
+    }
     assert_eq!(account_field_error(&local), None);
 
     let mut long_identity = custom.clone();

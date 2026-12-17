@@ -122,6 +122,15 @@ message Harness {
   bool permission_reviewed = 7;
   uint64 model_count = 8;
   uint64 account_count = 9;
+  LocalV1ProviderConfig local_v1_config = 10;
+}
+
+// Loopback HTTP endpoint and model for the daemon-owned Local /v1 adapter.
+message LocalV1ProviderConfig {
+  string endpoint = 1;
+  string model = 2;
+  // References the daemon's approved endpoint and environment credential. Never carries a key.
+  bool use_daemon_api_key = 3;
 }
 
 message Model {
@@ -441,6 +450,8 @@ message ListMcpServersResponse {
 message RegisterHarnessRequest {
   CommandMeta meta = 1;
   Ref config_ref = 2;
+  // Creates or updates the Local /v1 harness at the expected revision.
+  LocalV1ProviderConfig local_v1_config = 3;
 }
 
 message DiscoverModelsRequest {

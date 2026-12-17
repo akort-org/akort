@@ -10,6 +10,7 @@ use akort_client::shadow::atlas::{
     MODEL_QWEN, POOL_ANTIGRAVITY, POOL_CLAUDE, POOL_CODEX_ATLAS, POOL_STUDIO_GPU,
 };
 use akort_client::{DelegationEfficiency, ScenarioInput, StoreSnapshot};
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, EntityId, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px, relative,
@@ -170,6 +171,12 @@ struct RoutingUiState {
     roi_drawer_open: bool,
     roi_fingerprint_cache: Option<(String, u64, RoiFingerprint)>,
     usage_breakdown_cache: Option<(String, RoiFingerprint, UsageBreakdown)>,
+    local_v1_initialized: bool,
+    local_v1_base_revision: u64,
+    local_v1_saving: bool,
+    local_v1_use_daemon_key: bool,
+    local_v1_inputs_initialized: bool,
+    local_v1_input_entities: Option<(EntityId, EntityId)>,
 }
 
 impl Default for RoutingUiState {
@@ -212,6 +219,12 @@ impl Default for RoutingUiState {
             roi_drawer_open: false,
             roi_fingerprint_cache: None,
             usage_breakdown_cache: None,
+            local_v1_initialized: false,
+            local_v1_base_revision: 0,
+            local_v1_saving: false,
+            local_v1_use_daemon_key: false,
+            local_v1_inputs_initialized: false,
+            local_v1_input_entities: None,
         }
     }
 }
@@ -554,6 +567,7 @@ pub fn render_routing(
         RoutingTab::Roles => render_roles(session, bump, cx),
         RoutingTab::Usage => render_usage(session, bump, cx),
         RoutingTab::Mcp => render_mcp(bump, cx),
+        RoutingTab::LocalV1 => render_local_v1(session, bump, cx),
     };
 
     let mut body = div().flex().flex_row().flex_1().min_h_0().w_full();
@@ -627,13 +641,14 @@ fn disabled_icon_button(
 }
 
 fn render_header(tab: RoutingTab, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
-    let tabs: [(RoutingTab, &'static str); 6] = [
+    let tabs: [(RoutingTab, &'static str); 7] = [
         (RoutingTab::Pools, "Account pools"),
         (RoutingTab::Matrix, "Capabilities"),
         (RoutingTab::Roles, "Roles & guidelines"),
         (RoutingTab::Usage, "Usage"),
         (RoutingTab::Mcp, "MCP servers"),
         (RoutingTab::Registry, "Registry"),
+        (RoutingTab::LocalV1, "Local /v1"),
     ];
 
     div()
@@ -961,6 +976,254 @@ fn render_master_list(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
                         })),
                 ),
         )
+}
+
+fn render_local_v1(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let configured = session
+        .snapshot
+        .harnesses
+        .get(HARNESS_LOCAL_V1)
+        .and_then(|harness| harness.local_v1_config.clone());
+    let current_revision = session
+        .snapshot
+        .harnesses
+        .get(HARNESS_LOCAL_V1)
+        .and_then(|harness| harness.r#ref.as_ref())
+        .map_or(0, |reference| reference.revision);
+    let (endpoint_value, model_value) = configured
+        .as_ref()
+        .map(|config| (config.endpoint.clone(), config.model.clone()))
+        .unwrap_or_default();
+    let (endpoint, model, use_daemon_key, base_revision, saving) = {
+        let mut state = ui_state().lock();
+        if !state.local_v1_initialized {
+            state.local_v1_use_daemon_key = configured
+                .as_ref()
+                .is_some_and(|config| config.use_daemon_api_key);
+            state.local_v1_initialized = true;
+            state.local_v1_base_revision = current_revision;
+        }
+        (
+            endpoint_value,
+            model_value,
+            state.local_v1_use_daemon_key,
+            state.local_v1_base_revision,
+            state.local_v1_saving,
+        )
+    };
+    let mut endpoint_config = TextInputConfig::single_line("http://127.0.0.1:8000");
+    endpoint_config.font_size = theme::size::CHROME + bump;
+    endpoint_config.line_height = theme::size::CHROME + bump + 6.0;
+    let endpoint_input = text_input::input_for("routing-local-v1-endpoint", endpoint_config, cx);
+    let mut model_config = TextInputConfig::single_line("e.g. Qwen/Qwen3-8B");
+    model_config.font_size = theme::size::CHROME + bump;
+    model_config.line_height = theme::size::CHROME + bump + 6.0;
+    let model_input = text_input::input_for("routing-local-v1-model", model_config, cx);
+    let (initialize_inputs, subscribe_inputs) = {
+        let mut state = ui_state().lock();
+        let initialize = !state.local_v1_inputs_initialized;
+        state.local_v1_inputs_initialized = true;
+        let entities = (endpoint_input.entity_id(), model_input.entity_id());
+        let subscribe = state.local_v1_input_entities != Some(entities);
+        if subscribe {
+            state.local_v1_input_entities = Some(entities);
+        }
+        (initialize, subscribe)
+    };
+    if initialize_inputs {
+        endpoint_input.update(cx, |input, cx| input.set_text(endpoint, cx));
+        model_input.update(cx, |input, cx| input.set_text(model, cx));
+    }
+    if subscribe_inputs {
+        for input in [endpoint_input.clone(), model_input.clone()] {
+            cx.subscribe(&input, |_session, _input, event: &TextInputEvent, cx| {
+                if matches!(event, TextInputEvent::Change(_)) {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+    }
+    let endpoint = endpoint_input.read(cx).text().to_owned();
+    let model = model_input.read(cx).text().to_owned();
+    let configured_summary = configured.as_ref().map(|config| {
+        format!(
+            "Saved revision {current_revision}  ·  {}  ·  {}",
+            config.endpoint, config.model
+        )
+    });
+    let input_row = |label: &'static str, input: gpui::Entity<crate::text_input::TextInput>| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(components::text(
+                theme::size::CHROME_SMALL + bump,
+                theme::BODY,
+                label,
+            ))
+            .child(
+                div()
+                    .h(px(36.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .bg(theme::NAV)
+                    .border_1()
+                    .border_color(theme::CARD_EDGE)
+                    .rounded(px(6.0))
+                    .child(input),
+            )
+    };
+    div()
+        .id("routing-local-v1-config")
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        .p(px(24.0))
+        .max_w(px(760.0))
+        .child(
+            components::text(20.0 + bump, theme::INK, "Local OpenAI-compatible provider")
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(components::text(
+            theme::size::CHROME + bump,
+            theme::MUTED,
+            "Configure a loopback /v1 endpoint. The daemon owns requests and credentials.",
+        ))
+        .child(input_row("Endpoint", endpoint_input))
+        .child(input_row("Model ID", model_input))
+        .child(
+            div()
+                .id("local-v1-daemon-key-toggle")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .h(px(32.0))
+                .cursor_pointer()
+                .child(components::icon(
+                    if use_daemon_key {
+                        "square-check"
+                    } else {
+                        "square"
+                    },
+                    16.0,
+                    if use_daemon_key {
+                        theme::ACCENT
+                    } else {
+                        theme::MUTED
+                    },
+                ))
+                .child(components::text(
+                    theme::size::CHROME + bump,
+                    theme::BODY,
+                    "Reference AKORT_LOCAL_V1_API_KEY managed by the daemon",
+                ))
+                .on_click(cx.listener(|_session, _: &ClickEvent, _, cx| {
+                    let mut state = ui_state().lock();
+                    state.local_v1_use_daemon_key = !state.local_v1_use_daemon_key;
+                    cx.notify();
+                })),
+        )
+        .children(configured_summary.map(|summary| {
+            components::text(theme::size::CHROME_SMALL + bump, theme::MUTED, summary)
+        }))
+        .children(session.last_error.as_ref().map(|error| {
+            components::text(
+                theme::size::CHROME_SMALL + bump,
+                theme::DANGER,
+                error.clone(),
+            )
+        }))
+        .when(current_revision > base_revision && !saving, |form| {
+            form.child(
+                components::secondary_button("local-v1-reload", "Reload saved provider").on_click(
+                    cx.listener(|session, _: &ClickEvent, _, cx| {
+                        let mut state = ui_state().lock();
+                        state.local_v1_initialized = false;
+                        state.local_v1_inputs_initialized = false;
+                        session.last_error = None;
+                        cx.notify();
+                    }),
+                ),
+            )
+        })
+        .child(
+            components::primary_button(
+                "local-v1-save",
+                if saving { "Saving…" } else { "Save provider" },
+            )
+            .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
+                if ui_state().lock().local_v1_saving {
+                    return;
+                }
+                if endpoint.trim().is_empty() || model.trim().is_empty() {
+                    session.last_error = Some("Enter an endpoint and model ID.".to_owned());
+                    cx.notify();
+                    return;
+                }
+                session.last_error = None;
+                session.status_notice = Some("Saving Local /v1 provider…".to_owned());
+                let config = v1::LocalV1ProviderConfig {
+                    endpoint: endpoint.clone(),
+                    model: model.clone(),
+                    use_daemon_api_key: use_daemon_key,
+                };
+                ui_state().lock().local_v1_saving = true;
+                cx.notify();
+                let task = session
+                    .rt
+                    .spawn(session.store.configure_local_v1_at(config, base_revision));
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    this.update(cx, |session, cx| {
+                        let mut state = ui_state().lock();
+                        state.local_v1_saving = false;
+                        match result {
+                            Ok(Ok(receipt)) => match crate::session::classify_receipt(
+                                "Save Local /v1 provider",
+                                &receipt,
+                            ) {
+                                crate::session::ReceiptOutcome::Accepted => {
+                                    session.status_notice =
+                                        Some("Local /v1 change accepted.".to_owned());
+                                }
+                                crate::session::ReceiptOutcome::Completed => {
+                                    state.local_v1_base_revision = receipt.revision;
+                                    session.last_error = None;
+                                    session.status_notice =
+                                        Some("Local /v1 provider saved.".to_owned());
+                                }
+                                crate::session::ReceiptOutcome::Rejected(message)
+                                | crate::session::ReceiptOutcome::Failed(message) => {
+                                    session.status_notice = None;
+                                    session.last_error = Some(message);
+                                }
+                            },
+                            Ok(Err(error)) => {
+                                session.status_notice = None;
+                                session.last_error =
+                                    Some(format!("Save Local /v1 provider: {error}"));
+                            }
+                            Err(error) => {
+                                session.status_notice = None;
+                                session.last_error =
+                                    Some(format!("Save Local /v1 provider: {error}"));
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            })),
+        )
+        .into_any_element()
 }
 
 fn lifecycle_badge(

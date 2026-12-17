@@ -666,7 +666,13 @@ commands! {
     ApprovePrRequest => plan_engine::approve_pr;
     WithdrawMergeRequest => not_served;
 
-    RegisterHarnessRequest => harness::register_harness;
+    RegisterHarnessRequest => harness::register_harness, auth |r, _id| {
+        if r.local_v1_config.is_some() {
+            CommandAction::OwnerOnly("ConfigureLocalV1")
+        } else {
+            CommandAction::OwnerOrDeviceOnly("RegisterHarnessRequest")
+        }
+    };
     DiscoverModelsRequest => harness::discover_models;
     ConnectAccountRequest => scheduler::connect_account;
     SetFallbackPolicyRequest => scheduler::set_fallback_policy;

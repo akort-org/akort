@@ -1,13 +1,17 @@
 //! Per-agent sockets under `agent-sockets/<agent_id>/`: the gateway's `mcp.sock` and, when enabled, the `egress.sock` proxy sandboxed runtimes reach the network through.
 
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(unix)]
 use tokio::sync::watch;
+#[cfg(unix)]
 use tokio::task::JoinHandle;
 
 use super::CapabilitySupport;
+#[cfg(unix)]
 use super::adapters::claude::EGRESS_SOCKET_FILE;
 use super::pool::{
     CancelOutcome, PoolError, Prepared, ProbeOutcome, ReattachRefused, Reattached, RuntimeAdapter,
@@ -15,13 +19,16 @@ use super::pool::{
     TurnAttempt, TurnReconcile, TurnRequest,
 };
 use crate::Io;
-use crate::containment::egress::{
-    EgressPolicy, EgressProxyHandle, SystemDnsResolver, spawn_egress_proxy,
-};
+use crate::containment::egress::EgressPolicy;
+#[cfg(unix)]
+use crate::containment::egress::{EgressProxyHandle, SystemDnsResolver, spawn_egress_proxy};
 use crate::harness::pool::LaunchSpec;
-use crate::mcp::gateway::{McpGateway, bind_agent_mcp_uds, serve_mcp_uds_with_shutdown};
+use crate::mcp::gateway::McpGateway;
+#[cfg(unix)]
+use crate::mcp::gateway::{bind_agent_mcp_uds, serve_mcp_uds_with_shutdown};
 
 /// One agent's live listeners.
+#[cfg(unix)]
 struct Served {
     mcp: JoinHandle<()>,
     egress: Option<EgressProxyHandle>,
@@ -29,11 +36,16 @@ struct Served {
 
 /// Per-agent listeners, bound on an agent's first launch and kept for the daemon's lifetime (a relaunch reuses them).
 pub struct AgentSockets {
+    #[cfg(unix)]
     state_dir: PathBuf,
+    #[cfg(unix)]
     gateway: Arc<McpGateway>,
     /// `Some` serves `egress.sock` under this policy; `None` leaves sessions offline.
+    #[cfg(unix)]
     egress: Option<EgressPolicy>,
+    #[cfg(unix)]
     served: tokio::sync::Mutex<HashMap<String, Served>>,
+    #[cfg(unix)]
     stop: watch::Sender<bool>,
 }
 
@@ -43,16 +55,24 @@ impl AgentSockets {
         gateway: Arc<McpGateway>,
         egress: Option<EgressPolicy>,
     ) -> Arc<Self> {
+        #[cfg(not(unix))]
+        let _ = (state_dir, gateway, egress);
         Arc::new(Self {
+            #[cfg(unix)]
             state_dir,
+            #[cfg(unix)]
             gateway,
+            #[cfg(unix)]
             egress,
+            #[cfg(unix)]
             served: tokio::sync::Mutex::new(HashMap::new()),
+            #[cfg(unix)]
             stop: watch::Sender::new(false),
         })
     }
 
     /// Binds and serves `agent_id`'s sockets unless its live listeners already do; idempotent.
+    #[cfg(unix)]
     pub async fn ensure(&self, agent_id: &str) -> Result<(), PoolError> {
         let mut served = self.served.lock().await;
         if *self.stop.borrow() {
@@ -102,6 +122,7 @@ impl AgentSockets {
     }
 
     /// Stops every listener, waits for them, and removes their socket files.
+    #[cfg(unix)]
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
         let served: Vec<(String, Served)> = self.served.lock().await.drain().collect();
@@ -115,6 +136,14 @@ impl AgentSockets {
             }
         }
     }
+
+    #[cfg(not(unix))]
+    pub async fn ensure(&self, _agent_id: &str) -> Result<(), PoolError> {
+        Err(PoolError::Unsupported("per-agent MCP socket transport"))
+    }
+
+    #[cfg(not(unix))]
+    pub async fn shutdown(&self) {}
 }
 
 /// Wraps an adapter whose sessions need the agent's sockets: `prepare` (before every spawn and resume) ensures them.
@@ -265,7 +294,7 @@ impl RuntimeAdapter for WithAgentSockets {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 

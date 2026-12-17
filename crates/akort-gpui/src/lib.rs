@@ -6,6 +6,7 @@ pub mod assets;
 pub mod brand;
 pub mod components;
 pub mod layout;
+pub mod local_history;
 pub mod perf;
 pub mod session;
 pub mod text_input;

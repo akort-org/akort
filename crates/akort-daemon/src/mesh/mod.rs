@@ -9,9 +9,11 @@ pub mod dispatch;
 #[cfg(any(test, feature = "mesh-test-hooks"))]
 pub mod failpoint;
 pub mod forward;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod git;
 pub mod host_keys;
 pub mod interlock;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod lane_process;
 pub mod pairing;
 pub mod peer_lane;
@@ -25,6 +27,7 @@ pub mod remote_command;
 pub mod service;
 pub mod transport;
 pub mod vault;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod worktree_pool;
 
 use std::collections::HashMap;

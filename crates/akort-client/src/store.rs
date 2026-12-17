@@ -163,6 +163,7 @@ pub struct StoreSnapshot {
     pub environment_id: String,
     pub connection: ConnectionState,
     pub interests: Arc<Vec<InterestStatus>>,
+    pub projects: Arc<BTreeMap<String, v1::Project>>,
     pub missions: Arc<BTreeMap<String, v1::Mission>>,
     pub agents: Arc<BTreeMap<String, v1::Agent>>,
     pub waves: Arc<BTreeMap<String, v1::Wave>>,
@@ -1120,6 +1121,7 @@ impl StoreSnapshot {
         }
         match r.kind.as_str() {
             "agent" | "agents" => remove(&mut self.agents, &r.id),
+            "project" | "projects" => remove(&mut self.projects, &r.id),
             "mission" | "missions" => remove(&mut self.missions, &r.id),
             "wave" | "waves" => remove(&mut self.waves, &r.id),
             "queue_item" | "queue" => remove(&mut self.queue, &r.id),
@@ -1272,6 +1274,7 @@ impl StoreSnapshot {
 enum Loaded {
     Change(Change),
     Policy(v1::FallbackPolicy),
+    Project(v1::Project),
     Harness(v1::Harness),
     Model(v1::Model),
     Pool(v1::Pool),
@@ -1324,6 +1327,26 @@ impl State {
                 }
             }
         }
+    }
+
+    fn apply_catalog_events(&mut self, interest_id: &str, events: Vec<v1::Event>) -> bool {
+        let collection = self.table.spec(interest_id).map(|spec| spec.collection);
+        let mut refresh = false;
+        for event in events {
+            if let Some(Change::Invalidated(reference)) = event.change.as_ref() {
+                refresh |= match reference.kind.as_str() {
+                    "harness" | "harnesses" if reference.id == "local-v1" => {
+                        matches!(collection, Some(Collection::All | Collection::Routing))
+                    }
+                    "project" | "projects" => {
+                        matches!(collection, Some(Collection::All | Collection::Missions))
+                    }
+                    _ => false,
+                };
+            }
+            self.apply_event(event);
+        }
+        refresh
     }
 
     fn apply_event(&mut self, event: v1::Event) {
@@ -2093,6 +2116,36 @@ impl AkortStore {
         })
     }
 
+    pub fn configure_local_v1(&self, config: v1::LocalV1ProviderConfig) -> Rpc<v1::Receipt> {
+        const HARNESS_KEY: &str = "local-v1";
+        let revision = self
+            .snapshot()
+            .harnesses
+            .get(HARNESS_KEY)
+            .and_then(|harness| harness.r#ref.as_ref())
+            .map_or(0, |reference| reference.revision);
+        self.configure_local_v1_at(config, revision)
+    }
+
+    pub fn configure_local_v1_at(
+        &self,
+        config: v1::LocalV1ProviderConfig,
+        revision: u64,
+    ) -> Rpc<v1::Receipt> {
+        if let Err(message) = akort_proto::validate_local_v1_config(&config) {
+            return Box::pin(async move { Err(ClientError::InvalidArgument(message.into())) });
+        }
+        let target = v1::Target {
+            entity_id: Some("local-v1".into()),
+            ..self.target()
+        };
+        self.submit(Command::RegisterHarness(v1::RegisterHarnessRequest {
+            meta: self.meta(target, revision),
+            config_ref: None,
+            local_v1_config: Some(config),
+        }))
+    }
+
     pub fn connect_account(
         &self,
         harness_key: &str,
@@ -2757,24 +2810,24 @@ impl Inner {
                 cursor,
                 events,
             } => {
-                {
+                let refresh = {
                     let mut state = self.state.lock();
                     if !state.table.is_current(&interest_id, generation) {
                         return;
                     }
-                    for event in events {
-                        state.apply_event(event);
-                    }
+                    let refresh = state.apply_catalog_events(&interest_id, events);
                     self.publish(&mut state);
-                }
-                self.commit_cursor(&interest_id, generation, cursor).await;
+                    refresh
+                };
+                self.commit_cursor(&interest_id, generation, cursor, refresh)
+                    .await;
             }
             SyncAction::Send(frame) => self.send(*frame),
         }
     }
 
     /// Persists the applied cursor, then acknowledges if the generation is still current.
-    async fn commit_cursor(&self, interest_id: &str, generation: u64, cursor: u64) {
+    async fn commit_cursor(&self, interest_id: &str, generation: u64, cursor: u64, refresh: bool) {
         let epoch = self
             .state
             .lock()
@@ -2791,14 +2844,19 @@ impl Inner {
         if self.storage.commit(batch).await.is_err() {
             return;
         }
-        let ack = {
+        let (ack, snapshot) = {
             let mut state = self.state.lock();
             let ack = state.table.committed(interest_id, generation, cursor);
+            let snapshot = if refresh && state.table.is_current(interest_id, generation) {
+                state.table.rebase(interest_id)
+            } else {
+                None
+            };
             self.publish(&mut state);
-            ack
+            (ack, snapshot)
         };
-        if let Some(ack) = ack {
-            self.send(ack);
+        for frame in ack.into_iter().chain(snapshot) {
+            self.send(frame);
         }
     }
 
@@ -2817,7 +2875,7 @@ impl Inner {
                 return;
             }
         };
-        let cursor = {
+        let (cursor, refresh) = {
             let mut state = self.state.lock();
             let (rows, at) = loaded;
             if let Some(epoch) = at.as_ref().map(|c| c.stream_epoch.clone()) {
@@ -2833,6 +2891,12 @@ impl Inner {
                     Loaded::Change(change) => {
                         let State { view, seen, .. } = &mut *state;
                         view.apply_change_with_seen(change, seen);
+                    }
+                    Loaded::Project(project) => {
+                        let (id, rev) = (rid(&project.r#ref).to_owned(), rrev(&project.r#ref));
+                        upsert(&mut state.view.projects, &id, rev, project, |x| {
+                            rrev(&x.r#ref)
+                        });
                     }
                     Loaded::Policy(policy) => {
                         let (id, rev) = (rid(&policy.r#ref).to_owned(), rrev(&policy.r#ref));
@@ -2896,13 +2960,12 @@ impl Inner {
                     }
                 }
             }
-            for event in events {
-                state.apply_event(event);
-            }
+            let refresh = state.apply_catalog_events(&interest_id, events);
             self.publish(&mut state);
-            cursor
+            (cursor, refresh)
         };
-        self.commit_cursor(&interest_id, generation, cursor).await;
+        self.commit_cursor(&interest_id, generation, cursor, refresh)
+            .await;
     }
 
     async fn fetch(
@@ -2952,6 +3015,10 @@ impl Inner {
         for collection in collections {
             match collection {
                 Collection::Missions => {
+                    let projects = client
+                        .list_projects(v1::ListProjectsRequest { window: fwd() })
+                        .await?;
+                    rows.extend(projects.rows.into_iter().map(Loaded::Project));
                     let r = client
                         .list_missions(v1::ListMissionsRequest { window: fwd() })
                         .await?;

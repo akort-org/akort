@@ -4,16 +4,19 @@
 //! names an abstract unix socket carrying both the ready ack and the gate byte: std cannot hand extra
 //! fds to a child without `unsafe`, and the daemon admits only the peer whose `SO_PEERCRED` pid is the shim.
 
+use crate::os_fd::OwnedFd;
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::io::{Read, Write};
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::io::AsyncReadExt;
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
 
@@ -21,9 +24,10 @@ use tokio::process::Child;
 use super::failpoint::Point;
 use super::{BootClock, MeshRuntime, ProcIdentity, ProcState};
 use crate::Io;
+#[cfg(unix)]
+use crate::containment::{ContainedChild, ContainmentMode};
 use crate::containment::{
-    ContainedChild, ContainmentError, ContainmentMode, ContainmentPolicy, PendingLaunch, SpawnIo,
-    WorkerSandboxSpec, spawn_contained,
+    ContainmentError, ContainmentPolicy, PendingLaunch, SpawnIo, WorkerSandboxSpec, spawn_contained,
 };
 use crate::error::DaemonError;
 
@@ -119,6 +123,7 @@ impl CgroupRoot {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn setup() -> Result<Self, DaemonError> {
         let own = own_cgroup()?;
         let root = match own.file_name() {
@@ -145,6 +150,20 @@ impl CgroupRoot {
         enable_controllers(&runs, None)?;
         Ok(Self { root, runs })
     }
+
+    #[cfg(not(target_os = "linux"))]
+    fn setup() -> Result<Self, DaemonError> {
+        Err(containment("lane containment requires Linux"))
+    }
+}
+
+#[cfg(unix)]
+fn is_ebusy(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(rustix::io::Errno::BUSY.raw_os_error())
+}
+#[cfg(not(unix))]
+fn is_ebusy(_error: &std::io::Error) -> bool {
+    false
 }
 
 fn own_cgroup() -> Result<PathBuf, DaemonError> {
@@ -219,7 +238,7 @@ fn enable_controllers(cgroup: &Path, evacuate_to: Option<(&Path, i32)>) -> Resul
         }
         match std::fs::write(cgroup.join("cgroup.subtree_control"), &wanted) {
             Ok(()) => return Ok(()),
-            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::BUSY.raw_os_error()) => {
+            Err(error) if is_ebusy(&error) => {
                 last_error = Some(error);
             }
             Err(error) => return Err(error.into()),
@@ -427,6 +446,7 @@ trait GateStream {
     fn writable(&self) -> impl std::future::Future<Output = std::io::Result<()>>;
 }
 
+#[cfg(unix)]
 impl GateStream for UnixStream {
     fn try_write(&self, buf: &[u8]) -> std::io::Result<usize> {
         UnixStream::try_write(self, buf)
@@ -530,6 +550,7 @@ impl LaneLauncher {
     }
 
     /// S7 steps 1-4: `spawning`, cgroup, shim ack, `gated`, `running` under its [`GatePermit`], gate byte, bwrap ready.
+    #[cfg(unix)]
     pub async fn launch(
         &self,
         ledger: &dyn ProcLedger,
@@ -713,6 +734,18 @@ impl LaneLauncher {
         })
     }
 
+    #[cfg(not(unix))]
+    pub async fn launch(
+        &self,
+        _ledger: &dyn ProcLedger,
+        _run_id: &str,
+        _limits: &RunLimits,
+        _spawn: ShimSpawn,
+    ) -> Result<Launched, DaemonError> {
+        Err(containment("lane containment requires Linux"))
+    }
+
+    #[cfg(unix)]
     async fn await_ready(
         &self,
         listener: &UnixListener,
@@ -910,9 +943,7 @@ impl LaneLauncher {
             } else {
                 // The kernel refuses rmdir of a populated cgroup, so a run that joined since the read stays.
                 match std::fs::remove_dir(&cgroup.path) {
-                    Err(error)
-                        if error.raw_os_error() == Some(rustix::io::Errno::BUSY.raw_os_error()) =>
-                    {
+                    Err(error) if is_ebusy(&error) => {
                         populated.push(cgroup.path);
                     }
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -989,6 +1020,7 @@ fn shim_run(args: impl Iterator<Item = String>, stdout: Option<std::fs::File>) -
     }
 }
 
+#[cfg(unix)]
 fn shim(
     mut args: impl Iterator<Item = String>,
     stdout: Option<std::fs::File>,
@@ -1034,18 +1066,27 @@ fn shim(
     Err(format!("exec {program}: {error}"))
 }
 
-#[cfg(any(test, feature = "mesh-test-hooks"))]
+#[cfg(not(unix))]
+fn shim(
+    _args: impl Iterator<Item = String>,
+    _stdout: Option<std::fs::File>,
+) -> Result<std::convert::Infallible, String> {
+    Err("lane containment requires Linux".into())
+}
+
+#[cfg(all(unix, any(test, feature = "mesh-test-hooks")))]
 fn hold_before_join(stream: &mut std::os::unix::net::UnixStream) -> Result<(), String> {
     stream.write_all(b"H").map_err(|e| e.to_string())?;
     let _ = stream.read(&mut [0u8; 1]);
     Err("held before cgroup join; gate closed".into())
 }
 
-#[cfg(not(any(test, feature = "mesh-test-hooks")))]
+#[cfg(all(unix, not(any(test, feature = "mesh-test-hooks"))))]
 fn hold_before_join(_stream: &mut std::os::unix::net::UnixStream) -> Result<(), String> {
     Err("hold flag requires mesh-test-hooks".into())
 }
 
+#[cfg(unix)]
 fn set_rlimit(resource: rustix::process::Resource, value: &str) -> Result<(), String> {
     if value == "-" {
         return Ok(());
@@ -1149,8 +1190,9 @@ mod sys {
 
 #[cfg(not(target_os = "linux"))]
 mod sys {
+    use crate::os_fd::OwnedFd;
     use std::io;
-    use std::os::fd::OwnedFd;
+    #[cfg(unix)]
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
 
@@ -1163,10 +1205,12 @@ mod sys {
         )
     }
 
+    #[cfg(unix)]
     pub(super) fn bind_gate(_name: &str) -> io::Result<UnixListener> {
         Err(unsupported())
     }
 
+    #[cfg(unix)]
     pub(super) fn connect_gate(_name: &str) -> io::Result<UnixStream> {
         Err(unsupported())
     }

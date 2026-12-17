@@ -3,12 +3,14 @@ use std::path::PathBuf;
 use akort_client::BackendMode;
 use akort_gpui::session::VIEW_STEMS;
 
-pub const USAGE: &str = "usage: akort-desktop [--backend shadow|unix:///path/to/akortd.sock|grpc://loopback:port|grpcs://host:port|coord+wss://relay/path] [--token-file <path>] [--dev] [--size WxH] [--view <stem>] [--screenshot <path.png>]\n\ngrpcs:// and coord+wss:// reach a paired host only: they need the pins and device identity pairing stores, and fail closed without them.";
+pub const USAGE: &str = "usage: akort-desktop [--backend shadow|unix:///path/to/akortd.sock|grpc://loopback:port|grpcs://host:port|coord+wss://relay/path] [--token-file <path>] [--t3-history <absolute-bridge.cjs>] [--t3-thread <id>] [--dev] [--size WxH] [--view <stem>] [--screenshot <path.png>]\n\ngrpcs:// and coord+wss:// reach a paired host only: they need the pins and device identity pairing stores, and fail closed without them.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     pub backend: BackendMode,
     pub token_file: Option<PathBuf>,
+    pub t3_history: Option<PathBuf>,
+    pub t3_thread: Option<String>,
     pub dev: bool,
     pub size: (u32, u32),
     pub view: Option<String>,
@@ -16,10 +18,12 @@ pub struct Args {
 }
 
 /// Resolves the default local daemon state directory: `$AKORT_STATE_DIR`, else `$XDG_STATE_HOME/akort`, else `$HOME/.local/state/akort`.
+#[cfg(unix)]
 pub fn default_state_dir() -> PathBuf {
     resolve_state_dir(|key| std::env::var(key).ok())
 }
 
+#[cfg(any(unix, test))]
 fn resolve_state_dir(get_env: impl Fn(&str) -> Option<String>) -> PathBuf {
     if let Some(dir) = get_env("AKORT_STATE_DIR").filter(|s| !s.trim().is_empty()) {
         return PathBuf::from(dir);
@@ -52,6 +56,8 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut parsed = Args {
         backend: default_backend(),
         token_file: None,
+        t3_history: None,
+        t3_thread: None,
         dev: false,
         size: (1440, 900),
         view: None,
@@ -65,6 +71,23 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     BackendMode::parse(&value("--backend")?).map_err(|e| e.to_string())?;
             }
             "--token-file" => parsed.token_file = Some(PathBuf::from(value("--token-file")?)),
+            "--t3-history" => {
+                let path = PathBuf::from(value("--t3-history")?);
+                if !path.is_absolute()
+                    || !path.is_file()
+                    || path.extension().and_then(|e| e.to_str()) != Some("cjs")
+                {
+                    return Err("--t3-history must name an existing absolute .cjs file".to_owned());
+                }
+                parsed.t3_history = Some(path);
+            }
+            "--t3-thread" => {
+                let id = value("--t3-thread")?;
+                if id.trim().is_empty() || id.len() > 4096 || id.chars().any(char::is_control) {
+                    return Err("--t3-thread needs a valid thread ID".to_owned());
+                }
+                parsed.t3_thread = Some(id);
+            }
             "--dev" => parsed.dev = true,
             "--size" => parsed.size = parse_size(&value("--size")?)?,
             "--view" => {
@@ -84,6 +107,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("unknown argument `{other}`")),
         }
+    }
+    if parsed.t3_thread.is_some() && parsed.t3_history.is_none() {
+        return Err("--t3-thread requires --t3-history".to_owned());
     }
     Ok(parsed)
 }

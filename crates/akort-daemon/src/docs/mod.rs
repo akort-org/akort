@@ -1995,6 +1995,7 @@ mod tests {
         bind(&daemon, PROJECT_ATLAS, &root).await.expect("bind");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn path_escapes_are_rejected() {
         let dir = TempDir::new("escape");
@@ -2779,6 +2780,7 @@ mod tests {
         assert!(row(&daemon, PROJECT_ATLAS, &rel).await.is_none());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn symlinked_parent_binds_canonical_root_and_later_ancestor_swap_is_refused() {
         let dir = TempDir::new("ancestor");

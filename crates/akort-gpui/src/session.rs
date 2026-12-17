@@ -82,6 +82,7 @@ pub enum RoutingTab {
     Roles,
     Usage,
     Mcp,
+    LocalV1,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

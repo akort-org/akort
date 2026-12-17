@@ -2590,6 +2590,7 @@ async fn registering_an_eighteenth_harness_is_an_ordinary_mutation() {
         .register_harness(v1::RegisterHarnessRequest {
             meta: meta(target(), 0),
             config_ref: Some(config),
+            local_v1_config: None,
         })
         .await
         .unwrap();

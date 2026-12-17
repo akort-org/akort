@@ -16,7 +16,7 @@ use akort_daemon::harness::pool::{AdapterConfigs, RuntimeAdapter};
 use akort_daemon::mesh::coord_tunnel::{CoordConfig, WakePrivacy};
 use akort_daemon::process::cgroup::{CgroupFs, ScopeFs, Undelegated};
 use akort_daemon::state::{AccountEndpoint, SecretRef};
-use akort_daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon::{Actor, AkortDaemon, DaemonConfig, v1};
 use base64::Engine;
 
 const POOL_SHUTDOWN: Duration = Duration::from_secs(5);
@@ -26,7 +26,7 @@ const BRIDGE_BINARY: &str = "akort-mcp-bridge";
 #[cfg(feature = "dev-insecure-plaintext")]
 const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--listen-tls 0.0.0.0:50443] [--seed-atlas] \
 [--environment-id <id>] [--environment-name <name>] [--allow-uncontained-local-workers] \
-[--workspace <id>=<dir>]... [--mcp-bridge <cmd> [--mcp-bridge-arg <arg>]...] \
+[--workspace <id>=<dir>]... [--local-chat-workspace <dir>] [--mcp-bridge <cmd> [--mcp-bridge-arg <arg>]...] \
 [--adapter-bin <adapter>=<path>]... \
 [--route-endpoint <account_key>=<https-url>[;secret=env:NAME|file:/abs]]... \
 [--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
@@ -36,7 +36,7 @@ const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] 
 #[cfg(not(feature = "dev-insecure-plaintext"))]
 const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--listen-tls 0.0.0.0:50443] [--seed-atlas] \
 [--environment-id <id>] [--environment-name <name>] [--allow-uncontained-local-workers] \
-[--workspace <id>=<dir>]... [--mcp-bridge <cmd> [--mcp-bridge-arg <arg>]...] \
+[--workspace <id>=<dir>]... [--local-chat-workspace <dir>] [--mcp-bridge <cmd> [--mcp-bridge-arg <arg>]...] \
 [--adapter-bin <adapter>=<path>]... \
 [--route-endpoint <account_key>=<https-url>[;secret=env:NAME|file:/abs]]... \
 [--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
@@ -45,6 +45,7 @@ const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] 
 
 /// Path-list (`:`-separated on unix) of `<id>=<dir>` entries, merged with `--workspace`.
 const WORKSPACES_ENV: &str = "AKORT_WORKSPACES";
+const LOCAL_CHAT_WORKSPACE: &str = "Local Chat";
 /// Command Claude sessions run as their stdio MCP server; overridden by `--mcp-bridge`.
 const MCP_BRIDGE_ENV: &str = "AKORT_MCP_BRIDGE";
 /// Mode 2 relay URL; `--coord-url` overrides it.
@@ -55,6 +56,7 @@ struct Args {
     listen_tls: Option<SocketAddr>,
     state_dir: PathBuf,
     seed_atlas: bool,
+    local_chat_workspace: Option<PathBuf>,
     environment_id: Option<String>,
     environment_name: Option<String>,
     allow_uncontained_local_workers: bool,
@@ -358,6 +360,7 @@ fn parse(
     let mut listen_tls: Option<SocketAddr> = None;
     let mut state_dir = None;
     let mut seed_atlas = false;
+    let mut local_chat_workspace = None;
     let mut environment_id = None;
     let mut environment_name = None;
     let mut allow_uncontained_local_workers = false;
@@ -415,6 +418,9 @@ fn parse(
             }
             "--state-dir" => state_dir = Some(PathBuf::from(value("--state-dir")?)),
             "--seed-atlas" => seed_atlas = true,
+            "--local-chat-workspace" => {
+                local_chat_workspace = Some(PathBuf::from(value("--local-chat-workspace")?));
+            }
             "--mesh-lanes" => mesh_lanes = true,
             "--mesh-work-root" => mesh_work_root = Some(PathBuf::from(value("--mesh-work-root")?)),
             "--allow-uncontained-local-workers" => allow_uncontained_local_workers = true,
@@ -502,6 +508,7 @@ fn parse(
         listen_tls,
         state_dir: state_dir.ok_or_else(|| format!("--state-dir is required\n{USAGE}"))?,
         seed_atlas,
+        local_chat_workspace,
         environment_id,
         environment_name,
         allow_uncontained_local_workers,
@@ -519,6 +526,49 @@ fn parse(
     })
 }
 
+async fn ensure_local_chat_project(daemon: &AkortDaemon) -> Result<(), String> {
+    let exists = daemon.read(|state| {
+        state.rows::<v1::Project>().values().any(|project| {
+            project
+                .workspace_ref
+                .as_ref()
+                .is_some_and(|reference| reference.id == LOCAL_CHAT_WORKSPACE)
+        })
+    });
+    if exists {
+        return Ok(());
+    }
+    let environment_id = daemon.environment_id().to_owned();
+    let owner = Actor::owner();
+    let receipt = daemon
+        .submit(
+            &owner,
+            v1::CreateProjectRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: uuid::Uuid::now_v7().to_string(),
+                    device_id: owner.device.clone(),
+                    target: Some(v1::Target {
+                        environment_id: environment_id.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                workspace_ref: Some(v1::Ref {
+                    kind: "workspaces".into(),
+                    id: LOCAL_CHAT_WORKSPACE.into(),
+                    environment_id,
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if receipt.phase != Some(v1::ReceiptPhase::Completed as i32) {
+        return Err("daemon rejected project creation".into());
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("__lane-shim") {
@@ -531,7 +581,7 @@ async fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
-    let (args, adapter_configs) =
+    let (mut args, adapter_configs) =
         match parse(std::env::args().skip(1), |name| std::env::var_os(name))
             .and_then(|mut args| {
                 if args.mcp_bridge.is_none() {
@@ -554,6 +604,10 @@ async fn main() -> ExitCode {
         tracing::warn!(
             "no --mcp-bridge / {MCP_BRIDGE_ENV} and no {BRIDGE_BINARY} next to akortd: claude sessions refuse to launch"
         );
+    }
+    if let Some(directory) = args.local_chat_workspace.clone() {
+        args.workspaces
+            .push((LOCAL_CHAT_WORKSPACE.into(), directory));
     }
     let workspaces =
         match akort_daemon::harness::workspace::WorkspaceResolver::new(args.workspaces.clone()) {
@@ -601,6 +655,13 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if args.local_chat_workspace.is_some()
+        && let Err(error) = ensure_local_chat_project(&daemon).await
+    {
+        eprintln!("akortd: could not initialize the Local Chat project: {error}");
+        daemon.shutdown();
+        return ExitCode::FAILURE;
+    }
     let _mesh_lanes = if args.mesh_lanes {
         use akort_daemon::mesh::dispatch::{MeshLanesConfig, boot_mesh_lanes};
         match boot_mesh_lanes(&daemon, MeshLanesConfig::production()).await {

@@ -2,6 +2,7 @@ pub mod advisories;
 pub mod auth;
 pub mod catalog;
 pub mod gateway;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod pool;
 pub mod preamble;
 pub mod tools;

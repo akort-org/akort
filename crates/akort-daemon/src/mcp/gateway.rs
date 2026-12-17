@@ -1,7 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+#[cfg(any(unix, test))]
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +29,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::authz::ActorKind;
+#[cfg(unix)]
 use crate::containment::ensure_agent_socket_dir;
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::DaemonError;

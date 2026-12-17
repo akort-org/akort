@@ -246,6 +246,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "raw-window-handle",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -2,8 +2,8 @@
 //! `mkdir`, launch reservations and the `cgroup.kill` → unpopulated → `rmdir` loop that lets a revocation auto-release.
 //! One [`ScopeFs`] over the current delegated root is the only authority that opens, joins or removes a scope.
 
+use crate::os_fd::OwnedFd;
 use std::future::Future;
-use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::pin::Pin;
 

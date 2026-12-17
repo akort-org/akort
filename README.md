@@ -49,6 +49,31 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+### Windows desktop with the local daemon
+
+Build both native binaries from PowerShell with the MSVC build tools and `protoc` available.
+
+```powershell
+cargo build --locked -p akort-daemon -p akort-desktop
+$state = Join-Path $env:LOCALAPPDATA 'Akort\state'
+$workspace = Join-Path $env:LOCALAPPDATA 'Akort\workspace'
+New-Item -ItemType Directory -Path $workspace -Force | Out-Null
+& .\target\debug\akortd.exe --state-dir $state --listen 127.0.0.1:50051 --local-chat-workspace $workspace
+```
+
+Keep this daemon running. In a second PowerShell window, connect the desktop using its owner token file.
+
+```powershell
+$state = Join-Path $env:LOCALAPPDATA 'Akort\state'
+.\scripts\Launch-AkortWindows.cmd .\target\debug\akort-desktop.exe $state
+```
+
+Open **Routing & Accounts → Local /v1**. Save the HTTP loopback address with its port (for example, `http://127.0.0.1:8000`) and the model ID served by your OpenAI-compatible endpoint. Open **New thread**, choose the **Local Chat** project and your model, open the thread without a draft, then send from the Coordinator composer. Configuration applies to new sessions. Existing running conversations keep their original endpoint. If the daemon loses a configured session and cannot verify the endpoint for replay, its transcript remains available and a new thread can start with the current configuration.
+
+For an endpoint that requires authentication, provision `AKORT_LOCAL_V1_API_KEY` and `AKORT_LOCAL_V1_API_KEY_ENDPOINT` in the daemon environment before starting it. Set the endpoint reference to the exact saved origin and enable **Reference AKORT_LOCAL_V1_API_KEY** in the desktop. The desktop stores the reference choice and the daemon supplies the key only to the approved loopback endpoint.
+
+The Windows daemon uses authenticated loopback TCP. Codex app-server, ACP FIFO hosts, and Claude's per-agent MCP socket transport currently require Unix. Windows worker containment remains fail-closed by default. To open the simulated demo explicitly, run `akort-desktop.exe --backend shadow`.
+
 ### Standalone Coordination Server (`apps/coordination-server`)
 ```bash
 cd apps/coordination-server

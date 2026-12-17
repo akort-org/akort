@@ -113,9 +113,28 @@ impl LaunchSpecSource for WorkspaceResolver {
             .and_then(|pin| pin.route.as_ref())
             .map(|route| route.model_key.clone())
             .filter(|model| !model.trim().is_empty());
+        let mut env = BTreeMap::new();
+        if key.harness_key == "local-v1"
+            && let Some(config) = state
+                .get::<v1::Harness>("local-v1")
+                .and_then(|h| h.local_v1_config.as_ref())
+        {
+            akort_proto::validate_local_v1_config(config)
+                .map_err(|reason| invalid("local-v1", Path::new(""), reason))?;
+            env.insert(
+                "AKORT_INTERNAL_LOCAL_V1_ENDPOINT".into(),
+                config.endpoint.clone(),
+            );
+            env.insert("AKORT_INTERNAL_LOCAL_V1_MODEL".into(), config.model.clone());
+            env.insert(
+                "AKORT_INTERNAL_LOCAL_V1_USE_KEY".into(),
+                config.use_daemon_api_key.to_string(),
+            );
+        }
         Ok(LaunchSpec {
             cwd: self.resolve_agent(state, &key.agent_id)?,
             model,
+            env,
             ..LaunchSpec::default()
         })
     }

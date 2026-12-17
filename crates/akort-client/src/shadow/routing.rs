@@ -1036,6 +1036,9 @@ impl Shared {
 
     pub(crate) fn register_harness(&self, req: v1::RegisterHarnessRequest) -> R<v1::Receipt> {
         self.command("register_harness", &req, req.meta.as_ref(), |w, ctx| {
+            if let Some(config) = req.local_v1_config.as_ref() {
+                return configure_local_v1(w, ctx, config, req.config_ref.is_none());
+            }
             let body = w.body_of_scoped(&req.config_ref, v1::StagePurpose::Config, &ctx.target)?;
             let mut harness = v1::Harness::decode(body.as_slice())
                 .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
@@ -1516,6 +1519,84 @@ fn set_status(w: &mut World, req: &v1::SetAccountStatusRequest) -> Outcome {
     } else {
         Committed::completed(r)
     })
+}
+
+fn configure_local_v1(
+    w: &mut World,
+    ctx: &super::Ctx,
+    config: &v1::LocalV1ProviderConfig,
+    typed_only: bool,
+) -> Outcome {
+    const KEY: &str = "local-v1";
+    if !typed_only
+        || ctx.target.entity_id.as_deref() != Some(KEY)
+        || akort_proto::validate_local_v1_config(config).is_err()
+    {
+        return Err(issue(v1::IssueCode::InvalidArgument));
+    }
+    let previous = w.harnesses.get(KEY);
+    let revision = previous
+        .and_then(|h| h.r#ref.as_ref())
+        .map_or(0, |r| r.revision);
+    if revision != ctx.expected_revision {
+        return Err(revision_conflict(revision));
+    }
+    let reference = w.r("harness", KEY, revision + 1);
+    w.harnesses.insert(
+        KEY.into(),
+        v1::Harness {
+            r#ref: Some(reference.clone()),
+            harness_key: KEY.into(),
+            label: "Local /v1".into(),
+            adapter_key: KEY.into(),
+            connection: Some(v1::HarnessConnection::Connected as i32),
+            model_count: 1,
+            account_count: 1,
+            local_v1_config: Some(config.clone()),
+            ..Default::default()
+        },
+    );
+    let id = format!("{KEY}/{}", config.model);
+    w.models
+        .retain(|_, model| model.harness_key != KEY || model.model_key == config.model);
+    let model_ref = w.r("model", &id, revision + 1);
+    w.models.insert(
+        id,
+        v1::Model {
+            r#ref: Some(model_ref.clone()),
+            harness_key: KEY.into(),
+            model_key: config.model.clone(),
+            label: config.model.clone(),
+            host_environment_id: ctx.target.environment_id.clone(),
+            discovered_at: ts(w.now),
+        },
+    );
+    let pool_ref = w.r("pool", KEY, 1);
+    w.pools.entry(KEY.into()).or_insert(v1::Pool {
+        r#ref: Some(pool_ref.clone()),
+        pool_key: KEY.into(),
+        harness_key: KEY.into(),
+        label: "Local /v1".into(),
+        account_count: 1,
+    });
+    let account_ref = w.r("account", KEY, 1);
+    w.accounts.entry(KEY.into()).or_insert(AccountRec {
+        account: v1::Account {
+            r#ref: Some(account_ref.clone()),
+            harness_key: KEY.into(),
+            label: "Local /v1".into(),
+            status: Some(Status::AccountStatusActive as i32),
+            health: Some(v1::AccountHealth::Healthy as i32),
+            ..Default::default()
+        },
+        pool_key: KEY.into(),
+        outage_since: None,
+        fatal: false,
+    });
+    for changed in [&reference, &model_ref, &pool_ref, &account_ref] {
+        w.emit(Change::Invalidated(changed.clone()));
+    }
+    Ok(Committed::completed(reference))
 }
 
 #[cfg(test)]

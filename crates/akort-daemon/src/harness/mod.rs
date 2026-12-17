@@ -156,10 +156,102 @@ pub(crate) fn new_harness(
         permission_reviewed: false,
         model_count: 0,
         account_count: 0,
+        local_v1_config: None,
     }
 }
 
 pub(crate) fn register_harness(tx: &mut Tx, request: &v1::RegisterHarnessRequest) -> Decision {
+    if let Some(provider) = request.local_v1_config.as_ref() {
+        if request.config_ref.is_some()
+            || target(&request.meta)?.entity_id.as_deref() != Some("local-v1")
+            || akort_proto::validate_local_v1_config(provider).is_err()
+            || (provider.use_daemon_api_key
+                && !adapters::local_v1::configured_key_endpoint_is_approved(&provider.endpoint))
+        {
+            return Err(invalid());
+        }
+        let existing = tx.get::<v1::Harness>("local-v1").cloned();
+        crate::mission::expect_revision(
+            &request.meta,
+            existing.as_ref().map(|h| revision(&h.r#ref)).unwrap_or(0),
+        )?;
+        if existing
+            .as_ref()
+            .is_some_and(|h| h.adapter_key != "local-v1")
+        {
+            return Err(invalid());
+        }
+        let is_update = existing.is_some();
+        let mut harness = existing.unwrap_or_else(|| {
+            new_harness(
+                tx,
+                "local-v1",
+                "Local /v1",
+                "local-v1",
+                HarnessConnection::Connected,
+            )
+        });
+        let rev = if is_update {
+            bump(&mut harness.r#ref)
+        } else {
+            revision(&harness.r#ref)
+        };
+        harness.local_v1_config = Some(provider.clone());
+        harness.connection = Some(HarnessConnection::Connected as i32);
+        harness.handshake_verified = true;
+        harness.model_count = 1;
+        harness.account_count = 1;
+        let result = harness.r#ref.clone();
+        tx.put(harness);
+        let old_models: Vec<_> = tx
+            .rows::<v1::Model>()
+            .iter()
+            .filter(|(_, m)| m.harness_key == "local-v1")
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in old_models {
+            tx.remove::<v1::Model>(&id);
+        }
+        let model_id = format!("local-v1/{}", provider.model);
+        tx.put(v1::Model {
+            r#ref: Some(tx.make_ref("models", &model_id, 1)),
+            harness_key: "local-v1".into(),
+            model_key: provider.model.clone(),
+            label: provider.model.clone(),
+            host_environment_id: target(&request.meta)?.environment_id.clone(),
+            discovered_at: Some(ts(tx.now)),
+        });
+        if tx.get::<v1::Pool>("local-v1").is_none() {
+            tx.put(v1::Pool {
+                r#ref: Some(tx.make_ref("pools", "local-v1", 1)),
+                pool_key: "local-v1".into(),
+                harness_key: "local-v1".into(),
+                label: "Local /v1".into(),
+                account_count: 1,
+            });
+        }
+        if tx.get::<v1::Account>("local-v1").is_none() {
+            tx.put(v1::Account {
+                r#ref: Some(tx.make_ref("accounts", "local-v1", 1)),
+                harness_key: "local-v1".into(),
+                label: "Local /v1".into(),
+                health: Some(v1::AccountHealth::Healthy as i32),
+                status: Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+                ..Default::default()
+            });
+        }
+        tx.internal()
+            .accounts
+            .entry("local-v1".into())
+            .or_insert_with(|| crate::state::AccountMeta {
+                pool_key: "local-v1".into(),
+                aimd_window: crate::scheduler::DEFAULT_ACCOUNT_CAPACITY,
+                aimd_capacity: crate::scheduler::DEFAULT_ACCOUNT_CAPACITY,
+                ..Default::default()
+            });
+        project_capabilities(tx, "local-v1");
+        return Ok(Accepted::completed(rev, result));
+    }
     let config = request.config_ref.clone().ok_or_else(invalid)?;
     if config.id.is_empty() || config.kind.is_empty() {
         return Err(invalid());

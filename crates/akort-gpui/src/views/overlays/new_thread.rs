@@ -79,19 +79,28 @@ pub(super) fn available_projects(session: &DesktopSession) -> Vec<ProjectChoice>
         .filter(|id| !id.is_empty())
         .collect();
 
+    ids.extend(session.snapshot.projects.keys().cloned());
+    let label_for = |id: &str| {
+        session
+            .snapshot
+            .projects
+            .get(id)
+            .filter(|project| !project.name.trim().is_empty())
+            .map_or_else(|| project_display_name(id), |project| project.name.clone())
+    };
     let mut choices = Vec::new();
     if let Some(active) = active_project
         && ids.remove(active)
     {
         choices.push(ProjectChoice {
             id: active.to_owned(),
-            label: project_display_name(active),
+            label: label_for(active),
         });
     }
     let mut rest: Vec<ProjectChoice> = ids
         .into_iter()
         .map(|id| ProjectChoice {
-            label: project_display_name(&id),
+            label: label_for(&id),
             id,
         })
         .collect();
