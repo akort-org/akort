@@ -2134,3 +2134,158 @@ async fn owner_compact_seed_identity_is_fixed_at_enqueue() {
         })
     );
 }
+
+async fn insert_text_restart_row(
+    daemon: &AkortDaemon,
+    intent_key: &str,
+    state: &str,
+    claim_generation: i64,
+) {
+    let (key, state) = (intent_key.to_owned(), state.to_owned());
+    store::write(daemon, move |tx| {
+        tx.sql.execute(
+            "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, claim_generation, created_cursor)
+             VALUES (?1, ?2, 'agents', ?3, 'unreadable-restart', ?4, ?5, 0)",
+            rusqlite::params![key, OUTBOX_KIND_RESTART_AGENT, AGENT, state, claim_generation],
+        )?;
+        Ok(())
+    })
+    .await
+    .expect("insert TEXT restart row");
+}
+
+async fn restart_row_state(daemon: &AkortDaemon, intent_key: &str) -> String {
+    let key = intent_key.to_owned();
+    store::write(daemon, move |tx| {
+        Ok(tx.sql.query_row(
+            "SELECT state FROM outbox WHERE intent_key = ?1",
+            [&key],
+            |row| row.get(0),
+        )?)
+    })
+    .await
+    .expect("read restart state")
+}
+
+async fn restart_open_for_agent(daemon: &AkortDaemon) -> bool {
+    daemon
+        .host(|tx| handoff::restart_open(tx, AGENT))
+        .await
+        .expect("host")
+        .expect("restart_open")
+}
+
+#[tokio::test]
+async fn owner_resume_closes_unstarted_text_restart_and_unfences_route_switch() {
+    let rig = rig("restart-h4-unstarted-text").await;
+    let intent = "restart:h4:unstarted";
+    insert_text_restart_row(&rig.daemon, intent, "pending", 0).await;
+    let _ = rig.drain().await;
+    assert!(
+        rig.daemon.uncertain_outbox_intents().contains_key(intent),
+        "drain holds the unreadable pending restart"
+    );
+    assert!(
+        restart_open_for_agent(&rig.daemon).await,
+        "unstarted TEXT restart fences route changes before Owner resume"
+    );
+
+    let agent_actor =
+        akort_daemon::daemon::Actor::agent("t-h4", AGENT, "implementer", MISSION, 0, 1);
+    let denied = rig
+        .daemon
+        .submit(
+            &agent_actor,
+            v1::ResumeAgentRequest {
+                meta: meta(entity(AGENT), 0),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        denied.is_err()
+            || denied
+                .as_ref()
+                .is_ok_and(|r| r.phase == Some(v1::ReceiptPhase::Rejected as i32)),
+        "delegated agent cannot close an unreadable restart: {denied:?}"
+    );
+    assert_eq!(restart_row_state(&rig.daemon, intent).await, "pending");
+
+    let resumed = rig
+        .daemon
+        .submit(
+            &owner(),
+            v1::ResumeAgentRequest {
+                meta: meta(entity(AGENT), 0),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("owner resume submit");
+    assert_accepted(&resumed);
+    assert_eq!(
+        restart_row_state(&rig.daemon, intent).await,
+        "done",
+        "Owner Resume closes provably unstarted TEXT restart by key"
+    );
+    assert!(
+        !rig.daemon.uncertain_outbox_intents().contains_key(intent),
+        "uncertain hold cleared when row closes"
+    );
+    assert!(
+        !restart_open_for_agent(&rig.daemon).await,
+        "route changes are unfenced once the unstarted TEXT restart closes"
+    );
+}
+
+#[tokio::test]
+async fn owner_resume_never_closes_claimed_or_started_text_restart_without_exit_proof() {
+    for (name, state, claim_gen) in [
+        ("restart-h4-claimed-text", "claimed", 1),
+        ("restart-h4-requeued-text", "pending", 1),
+    ] {
+        let rig = rig(name).await;
+        let intent = format!("restart:{name}");
+        insert_text_restart_row(&rig.daemon, &intent, state, claim_gen).await;
+        let _ = rig.drain().await;
+        assert!(
+            rig.daemon.uncertain_outbox_intents().contains_key(&intent),
+            "drain holds {name}"
+        );
+        // Stop the agent so ResumeAgent itself is admitted, proving the guard is on the restart row itself.
+        let stopped = rig
+            .daemon
+            .submit(
+                &owner(),
+                v1::StopAgentRequest {
+                    meta: meta(entity(AGENT), 0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("stop");
+        assert_accepted(&stopped);
+
+        let resumed = rig
+            .daemon
+            .submit(
+                &owner(),
+                v1::ResumeAgentRequest {
+                    meta: meta(entity(AGENT), 0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("owner resume");
+        assert_accepted(&resumed);
+        assert_eq!(
+            restart_row_state(&rig.daemon, &intent).await,
+            state,
+            "{name} (state={state}, claim_gen={claim_gen}) must stay open until exit proof"
+        );
+        assert!(
+            restart_open_for_agent(&rig.daemon).await,
+            "{name} keeps route fence until exit proof"
+        );
+    }
+}

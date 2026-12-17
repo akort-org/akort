@@ -189,6 +189,10 @@ struct OwnerClaim {
     hold_id: u64,
     epoch: u64,
     fence: store::Fence,
+    process_exit_proven: bool,
+    idle_boot_gone: bool,
+    gen_matches_attempt: bool,
+    binding_matches_attempt: bool,
 }
 
 /// The one answer to "is this session's runtime gone", derived per runtime class.
@@ -485,6 +489,8 @@ pub struct Hibernator {
     token_authority: Option<Arc<McpTokenAuthority>>,
     /// The delegated cgroup v2 subtree contained launches join their lease scope in; `Undelegated` joins none.
     scopes: Arc<dyn ScopeFs>,
+    /// Optional boot id override for deterministic reboot tests; production reads `ProcfsHost::boot_id()`.
+    boot_id_override: Option<Option<String>>,
 }
 
 pub use super::session_store::DispatchBlock;
@@ -721,7 +727,34 @@ impl Hibernator {
             ledger: None,
             token_authority: None,
             scopes: Arc::new(Undelegated),
+            boot_id_override: None,
         }
+    }
+
+    /// Overrides the OS boot id used for reboot-proof verification (tests only).
+    pub fn with_boot_id(mut self, boot_id: Option<String>) -> Self {
+        self.boot_id_override = Some(boot_id);
+        self
+    }
+
+    fn current_boot_id(&self) -> Option<String> {
+        match &self.boot_id_override {
+            Some(overridden) => overridden.clone(),
+            None => crate::process::ProcfsHost::boot_id(),
+        }
+    }
+
+    /// Ensures this OS process holds a process-lifetime verified `flock:v1:` lease inside `state_dir/instances`
+    /// when its daemon fell back to a legacy UUID instance id.
+    fn ensure_self_flock_binding(&self) -> Option<String> {
+        let state_dir = self.daemon.state_dir();
+        if state_dir.as_os_str().is_empty() {
+            return None;
+        }
+        let dir = state_dir.join("instances");
+        crate::daemon::DaemonInstance::process_flock_in(&dir)
+            .ok()
+            .map(|instance| instance.encode())
     }
 
     /// The owning daemon's instance; an in-process runtime never outlives it, and rebuilding a hibernator keeps it.
@@ -956,12 +989,149 @@ impl Hibernator {
                 late.push((key, task));
             }
         }
+        let mut all_resumes_settled = true;
         for (key, task) in late {
             if tokio::time::timeout_at(late_deadline, task).await.is_err() {
+                all_resumes_settled = false;
                 tracing::warn!(
                     ?key,
                     "launch never returned before shutdown; held as an identity-unknown orphan"
                 );
+            }
+        }
+        if all_resumes_settled {
+            self.drain_in_process_handoff(late_deadline).await;
+        }
+    }
+
+    /// Shutdown handoff for in-process adapters: terminates every active/held in-process session owned by this daemon
+    /// within `deadline`, verifies no open in-process attempt stamped by this daemon remains uncovered, and only then
+    /// records a self-attested `CleanDrain` for `self.instance()`.
+    async fn drain_in_process_handoff(&self, deadline: tokio::time::Instant) {
+        let in_process_harnesses: std::collections::BTreeSet<String> = self
+            .adapters
+            .iter()
+            .filter(|(_, adapter)| adapter.runtime_class() == RuntimeClass::InProcess)
+            .map(|(key, _)| key.clone())
+            .collect();
+        if in_process_harnesses.is_empty() {
+            return;
+        }
+        let self_instance = self.instance().to_owned();
+        let snapshot = store::write(&self.daemon, move |tx| {
+            let mut rows = store::list(tx.sql, None)?;
+            rows.retain(|handle| {
+                handle.state != HandleState::Hibernated
+                    && in_process_harnesses.contains(&handle.key.harness_key)
+            });
+            let mut entries = Vec::with_capacity(rows.len());
+            let mut covered_attempts = std::collections::BTreeSet::new();
+            for handle in rows {
+                let process = store::session_process(tx, &handle.key);
+                let turn_open = store::turn_open_on(tx, &handle.key)?;
+                let attempt = store::open_attempt_on(tx, &handle);
+                let binding_matches = match &attempt {
+                    Some(open) => {
+                        let matched = handle.session_gen == open.session_gen
+                            && !open.session_bind_token.is_empty()
+                            && handle.session_bind_token.as_deref()
+                                == Some(open.session_bind_token.as_str());
+                        if matched {
+                            covered_attempts.insert((
+                                handle.key.agent_id.clone(),
+                                open.intent_key.clone(),
+                                open.session_gen,
+                                open.session_bind_token.clone(),
+                            ));
+                        }
+                        matched
+                    }
+                    None => !turn_open,
+                };
+                entries.push((
+                    handle,
+                    process,
+                    turn_open,
+                    attempt.is_some(),
+                    binding_matches,
+                ));
+            }
+            // Any open in-process attempt owned by this daemon must be covered by a matching handle we terminate.
+            let uncovered_open_attempt = tx.internal_ref().agents.iter().any(|(agent_id, meta)| {
+                let Some(open) = meta.active_attempt.as_ref() else {
+                    return false;
+                };
+                let owned_here = match meta.attempt_daemon.as_ref() {
+                    Some(stamp) => {
+                        stamp.names(open) && stamp.in_process && stamp.instance == self_instance
+                    }
+                    None => in_process_harnesses.contains(&open.key.harness_key),
+                };
+                owned_here
+                    && !covered_attempts.contains(&(
+                        agent_id.clone(),
+                        open.intent_key.clone(),
+                        open.session_gen,
+                        open.session_bind_token.clone(),
+                    ))
+            });
+            Ok((entries, uncovered_open_attempt))
+        })
+        .await;
+        let Ok((handles, uncovered_open_attempt)) = snapshot else {
+            return;
+        };
+        let mut all_stopped = !uncovered_open_attempt;
+        for (handle, process, turn_open, has_attempt, binding_matches) in handles {
+            if !all_stopped {
+                break;
+            }
+            let Ok(adapter) = self.adapter(&handle.key) else {
+                all_stopped = false;
+                break;
+            };
+            let launch = store::launch_of(&handle, process.as_ref());
+            let first = match tokio::time::timeout_at(deadline, adapter.terminate(&launch)).await {
+                Ok(result) => result,
+                Err(_) => {
+                    all_stopped = false;
+                    break;
+                }
+            };
+            match first {
+                Ok(TerminateOutcome::Unbound) if !has_attempt || binding_matches => {}
+                Ok(TerminateOutcome::Signaled) if !has_attempt || binding_matches => {
+                    match tokio::time::timeout_at(deadline, adapter.terminate(&launch)).await {
+                        Ok(Ok(TerminateOutcome::Unbound | TerminateOutcome::NotRunning)) => {}
+                        _ => {
+                            all_stopped = false;
+                            break;
+                        }
+                    }
+                }
+                // Bare `NotRunning` never proves an open turn or cancel stopped (a replacement adapter returns it
+                // while the original binding is still live). Only an idle handle with no open turn/cancel accepts it.
+                Ok(TerminateOutcome::NotRunning) if !turn_open => {}
+                Ok(
+                    TerminateOutcome::Unbound
+                    | TerminateOutcome::Signaled
+                    | TerminateOutcome::NotRunning
+                    | TerminateOutcome::SignaledLeaderOnly,
+                )
+                | Err(_) => {
+                    all_stopped = false;
+                    break;
+                }
+            }
+        }
+        if all_stopped {
+            let instance = self.instance().to_owned();
+            if let Err(error) = store::write(&self.daemon, move |tx| {
+                store::record_self_clean_drain(tx, &instance)
+            })
+            .await
+            {
+                tracing::warn!(%error, "could not record clean-drain handoff at shutdown");
             }
         }
     }
@@ -1475,6 +1645,10 @@ impl Hibernator {
             .adapters
             .get(&key.harness_key)
             .is_some_and(|adapter| adapter.runtime_class() == RuntimeClass::InProcess);
+        let self_flock_binding = (in_process
+            && crate::daemon::DaemonInstance::is_legacy_uuid(&instance))
+        .then(|| self.ensure_self_flock_binding())
+        .flatten();
         store::write(&self.daemon, move |tx| {
             let reserved = attempt.clone();
             let outcome = store::reserve_delivery(
@@ -1489,6 +1663,9 @@ impl Hibernator {
             )?;
             if outcome.is_ok() {
                 store::record_attempt_daemon(tx, &key.agent_id, &reserved, &instance, in_process);
+                if let Some(bound) = &self_flock_binding {
+                    let _ = store::record_self_process_handoff(tx, &instance, bound);
+                }
             }
             Ok(outcome)
         })
@@ -2147,9 +2324,18 @@ impl Hibernator {
             .map(|(harness_key, _)| harness_key.clone())
             .collect();
         let fresh_boot = self.fresh_boot();
+        let instance = self.instance().to_owned();
+        let boot_id = self.current_boot_id();
         let gone = self.instance_gone();
         store::write(&self.daemon, move |tx| {
-            store::record_boot_absence(tx, &in_process, &gone, fresh_boot);
+            store::record_boot_absence(
+                tx,
+                &in_process,
+                &instance,
+                &gone,
+                fresh_boot,
+                boot_id.as_deref(),
+            );
             Ok(())
         })
         .await?;
@@ -2313,17 +2499,36 @@ impl Hibernator {
                 RuntimeLiveness::Unknown
             }
             (RuntimeClass::InProcess, Authority::Owner(claim)) => {
-                let launch = store::launch_of(handle, process);
-                for _ in 0..2 {
-                    if !self.owner_may_act(&handle.key, claim).await {
-                        return RuntimeLiveness::Unknown;
-                    }
-                    // Ended but unconfirmed retries once: only the adapter's own `NotRunning` proves it absent.
-                    if terminated(adapter.terminate(&launch).await) == RuntimeLiveness::Gone {
-                        return RuntimeLiveness::Gone;
-                    }
+                if claim.process_exit_proven {
+                    return RuntimeLiveness::Gone;
                 }
-                RuntimeLiveness::Unknown
+                if !self.owner_may_act(&handle.key, claim).await {
+                    return RuntimeLiveness::Unknown;
+                }
+                let launch = store::launch_of(handle, process);
+                // Only termination by the adapter owning the held attempt's exact generation and binding proves it
+                // stopped: a replacement adapter's `NotRunning`, or `Unbound` for another generation/token, never proves exit.
+                match adapter.terminate(&launch).await {
+                    Ok(TerminateOutcome::Unbound) if claim.binding_matches_attempt => {
+                        RuntimeLiveness::Gone
+                    }
+                    Ok(TerminateOutcome::Signaled) if claim.gen_matches_attempt => {
+                        if !self.owner_may_act(&handle.key, claim).await {
+                            return RuntimeLiveness::Unknown;
+                        }
+                        terminated(adapter.terminate(&launch).await)
+                    }
+                    Ok(TerminateOutcome::NotRunning) if claim.idle_boot_gone => {
+                        RuntimeLiveness::Gone
+                    }
+                    Ok(
+                        TerminateOutcome::Unbound
+                        | TerminateOutcome::Signaled
+                        | TerminateOutcome::NotRunning
+                        | TerminateOutcome::SignaledLeaderOnly,
+                    )
+                    | Err(_) => RuntimeLiveness::Unknown,
+                }
             }
             (RuntimeClass::Multiplexed, Authority::ReadOnly { .. }) => RuntimeLiveness::Unknown,
             (RuntimeClass::Multiplexed, Authority::Owner(claim)) => {
@@ -2357,7 +2562,8 @@ impl Hibernator {
         attempt: ActiveAttempt,
     ) -> Result<Reconciled, HibernationError> {
         let (key, fence) = (handle.key.clone(), handle.fence());
-        let gone = match adapter.runtime_class() {
+        let runtime_class = adapter.runtime_class();
+        let gone = match runtime_class {
             RuntimeClass::Multiplexed => match self
                 .reattach_verified(&handle, adapter.as_ref())
                 .await
@@ -2384,7 +2590,20 @@ impl Hibernator {
                 Err(ReattachRefused::Absent) => true,
                 Err(_) => false,
             },
-            _ => {
+            RuntimeClass::InProcess => {
+                let agent_id = key.agent_id.clone();
+                let instance = self.instance().to_owned();
+                let expected = attempt.clone();
+                store::write(&self.daemon, move |tx| {
+                    Ok(
+                        store::boot_absent_attempt(tx, &agent_id, &instance).as_ref()
+                            == Some(&expected),
+                    )
+                })
+                .await
+                .unwrap_or(false)
+            }
+            RuntimeClass::PerSessionSubprocess => {
                 self.runtime_liveness(adapter.as_ref(), &handle, process.as_ref(), self.boot())
                     .await
                     == RuntimeLiveness::Gone
@@ -2393,10 +2612,30 @@ impl Hibernator {
         if !gone {
             return self.hold(key, fence).await;
         }
-        let via_handoff = adapter.runtime_class() == RuntimeClass::InProcess;
+        let via_handoff = runtime_class == RuntimeClass::InProcess;
         let observation_id = Self::observation_id(&handle);
         let target = key.clone();
+        let instance = self.instance().to_owned();
+        let expected_handle = handle.clone();
+        let expected_process = process;
         let settled = store::write(&self.daemon, move |tx| {
+            if store::load(tx.sql, &target)?.is_none_or(|row| row.fence() != fence)
+                || store::open_attempt_on(tx, &expected_handle).as_ref() != Some(&attempt)
+            {
+                return Ok(false);
+            }
+            // Check absence read-only before effect attribution so an `Ok(false)` hold never consumes `boot_absence`.
+            if runtime_class == RuntimeClass::InProcess
+                && store::boot_absent_attempt(tx, &target.agent_id, &instance).as_ref()
+                    != Some(&attempt)
+            {
+                return Ok(false);
+            }
+            if runtime_class == RuntimeClass::PerSessionSubprocess
+                && store::session_process(tx, &target) != expected_process
+            {
+                return Ok(false);
+            }
             if store::settle_interrupted_effects(tx, &target, &observation_id)?.is_none() {
                 return Ok(false);
             }
@@ -2408,6 +2647,14 @@ impl Hibernator {
                 attempt.pin_generation,
             )
             .map_err(|rejection| StoreError::Effect(format!("seed settle: {rejection:?}")))?;
+            store::release_warm(tx, &target, fence, via_handoff)?;
+            if runtime_class == RuntimeClass::InProcess
+                && !store::take_boot_absence(tx, &target.agent_id, &attempt, &instance)
+            {
+                return Err(StoreError::Corrupt(
+                    "seed boot absence proof vanished before commit".into(),
+                ));
+            }
             if let Some(meta) = tx.internal().agents.get_mut(&target.agent_id)
                 && meta
                     .active_attempt
@@ -2416,7 +2663,6 @@ impl Hibernator {
             {
                 meta.active_attempt = None;
             }
-            store::release_warm(tx, &target, fence, via_handoff)?;
             Ok(true)
         })
         .await;
@@ -2628,27 +2874,78 @@ impl Hibernator {
         let (key, fence) = (handle.key.clone(), handle.fence());
         let probe = key.clone();
         let instance = self.instance().to_owned();
+        let fresh_boot = self.fresh_boot();
+        let boot_id = self.current_boot_id();
         let gone = self.instance_gone();
         let claimed = store::write(&self.daemon, move |tx| {
-            if store::load(tx.sql, &probe)?.is_none_or(|row| row.fence() != fence)
-                || (store::turn_open_on(tx, &probe)?
-                    && store::owner_settles_on(tx, &probe, &instance, &gone)?.is_none())
-            {
+            let Some(row) = store::load(tx.sql, &probe)? else {
+                return Ok(None);
+            };
+            if row.fence() != fence {
                 return Ok(None);
             }
-            crate::mission::claim_owner_recovery(tx, &probe, hold_id)
-                .map_err(|rejection| StoreError::Corrupt(format!("{rejection:?}")))
+            let settles =
+                store::owner_settles_on(tx, &probe, &instance, &gone, boot_id.as_deref())?;
+            let turn_open = store::turn_open_on(tx, &probe)?;
+            if turn_open && settles.is_none() {
+                return Ok(None);
+            }
+            let process_exit_proven = settles.as_ref().is_some_and(|s| s.process_exit_proven);
+            let claimed_attempt = settles.as_ref().and_then(|s| s.attempt.clone());
+            let gen_matches_attempt = claimed_attempt
+                .as_ref()
+                .is_none_or(|attempt| row.session_gen == attempt.session_gen);
+            let binding_matches_attempt = claimed_attempt.as_ref().is_none_or(|attempt| {
+                row.session_gen == attempt.session_gen
+                    && !attempt.session_bind_token.is_empty()
+                    && row.session_bind_token.as_deref()
+                        == Some(attempt.session_bind_token.as_str())
+            });
+            let idle_boot_gone = !turn_open
+                && store::idle_in_process_gone(
+                    tx,
+                    &probe.agent_id,
+                    &instance,
+                    &gone,
+                    fresh_boot,
+                    boot_id.as_deref(),
+                );
+            let epoch = crate::mission::claim_owner_recovery(tx, &probe, hold_id)
+                .map_err(|rejection| StoreError::Corrupt(format!("{rejection:?}")))?;
+            Ok(epoch.map(|epoch| {
+                (
+                    epoch,
+                    process_exit_proven,
+                    idle_boot_gone,
+                    gen_matches_attempt,
+                    binding_matches_attempt,
+                    claimed_attempt,
+                )
+            }))
         })
         .await?;
-        let Some(epoch) = claimed else {
+        let Some((
+            epoch,
+            process_exit_proven,
+            idle_boot_gone,
+            gen_matches_attempt,
+            binding_matches_attempt,
+            claimed_attempt,
+        )) = claimed
+        else {
             return Ok(Reconciled::RecoveryHold);
         };
         let claim = OwnerClaim {
             hold_id,
             epoch,
             fence,
+            process_exit_proven,
+            idle_boot_gone,
+            gen_matches_attempt,
+            binding_matches_attempt,
         };
         let adapter = self.adapter(&key)?;
+        let in_process = adapter.runtime_class() == RuntimeClass::InProcess;
         let liveness = self
             .runtime_liveness(
                 adapter.as_ref(),
@@ -2669,12 +2966,14 @@ impl Hibernator {
         let observation_id = Self::observation_id(&handle);
         let target = key.clone();
         let instance = self.instance().to_owned();
+        let boot_id = self.current_boot_id();
         let gone = self.instance_gone();
         let decided = store::write(&self.daemon, move |tx| {
             if !owner_claim_current(tx, &target, claim)? {
                 return Ok(None);
             }
-            let settles = store::owner_settles_on(tx, &target, &instance, &gone)?;
+            let settles =
+                store::owner_settles_on(tx, &target, &instance, &gone, boot_id.as_deref())?;
             if (settles.is_none() && store::turn_open_on(tx, &target)?)
                 || store::settle_interrupted_effects(tx, &target, &observation_id)?.is_none()
             {
@@ -2683,7 +2982,15 @@ impl Hibernator {
             let settles = settles.unwrap_or(store::OwnerSettles {
                 attempt: None,
                 held_cancels: Vec::new(),
+                process_exit_proven: false,
             });
+            if in_process
+                && !settles.process_exit_proven
+                && let Some(attempt) = settles.attempt.as_ref()
+                && claimed_attempt.as_ref() != Some(attempt)
+            {
+                return Ok(None);
+            }
             for cancel in &settles.held_cancels {
                 crate::mission::close_held_cancel_in_tx(tx, cancel).map_err(|rejection| {
                     StoreError::Effect(format!("cancel close: {rejection:?}"))

@@ -1399,7 +1399,11 @@ pub(crate) fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Dec
         .and_then(|meta| meta.hold.clone());
     let live = matches!(state, Some(AgentState::Running | AgentState::Waiting));
     let held = hold.is_some() || agent_session_held(tx, &agent_id)?;
-    if !stopped && !(live && held) && !has_held_sends(tx, &agent_id)? {
+    if !stopped
+        && !(live && held)
+        && !has_held_sends(tx, &agent_id)?
+        && !has_unstarted_unreadable_restarts(tx, &agent_id)?
+    {
         return Err(issue(IssueCode::GateBlocked));
     }
     // Releasing a hold and asking for a session's recovery are the Owner's alone; a delegated agent may only resume.
@@ -1436,6 +1440,7 @@ pub(crate) fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Dec
     }
     if owner {
         close_held_sends(tx, &agent_id)?;
+        close_unstarted_unreadable_restarts(tx, &agent_id)?;
         if let Some(hold) = hold {
             release_hold(tx, &agent_id, hold)?;
         }
@@ -2731,12 +2736,12 @@ fn claim_intent(
     intent_key: &str,
     admission_open: bool,
 ) -> Result<IntentClaim, crate::error::Rejection> {
-    let row: Option<(Vec<u8>, i64)> = tx
+    let row: Option<(Option<Vec<u8>>, i64)> = tx
         .sql
         .query_row(
             "SELECT payload, claim_generation FROM outbox WHERE intent_key = ?1 AND state = 'pending'",
             params![intent_key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((blob_payload(row, 0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|_| issue(IssueCode::Unsupported))?;
@@ -2744,7 +2749,14 @@ fn claim_intent(
         return Ok(IntentClaim::Gone);
     };
     let next_gen = (generation.max(0) as u64) + 1;
-    let mut intent = decode_claimed_intent(intent_key.to_owned(), next_gen, &payload)?;
+    let Some(payload) = payload else {
+        hold_undecodable(tx, intent_key.to_owned());
+        return Ok(IntentClaim::Gone);
+    };
+    let Ok(mut intent) = decode_claimed_intent(intent_key.to_owned(), next_gen, &payload) else {
+        hold_undecodable(tx, intent_key.to_owned());
+        return Ok(IntentClaim::Gone);
+    };
     if !admission_open {
         return Ok(IntentClaim::Blocked(DispatchBlock::ShuttingDown));
     }
@@ -3438,6 +3450,70 @@ fn has_held_sends(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejecti
     Ok(unsettled_sends(tx, agent_id)?
         .iter()
         .any(|(intent_key, _)| held_for_owner(tx, intent_key)))
+}
+
+/// Provably unstarted (`pending`, `claim_generation == 0`) unreadable restart rows of `agent_id`.
+/// Claimed or previously claimed (`claim_generation > 0`) rows are excluded and still require exit proof.
+fn unstarted_unreadable_restarts(
+    tx: &Tx,
+    agent_id: &str,
+) -> Result<Vec<String>, crate::error::Rejection> {
+    let rows: Vec<(String, Option<Vec<u8>>, i64)> = {
+        let mut stmt = tx
+            .sql
+            .prepare(
+                "SELECT intent_key, payload, claim_generation FROM outbox
+                 WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state = 'pending'
+                 ORDER BY created_cursor ASC, intent_key ASC",
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        let mapped = stmt
+            .query_map(params![OUTBOX_KIND_RESTART_AGENT, agent_id], |row| {
+                Ok((row.get(0)?, blob_payload(row, 1)?, row.get(2)?))
+            })
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        mapped
+            .collect::<Result<_, _>>()
+            .map_err(|_| issue(IssueCode::Unsupported))?
+    };
+    Ok(rows
+        .into_iter()
+        .filter_map(|(intent_key, payload, claim_generation)| {
+            if claim_generation != 0 {
+                return None;
+            }
+            let readable = payload
+                .as_deref()
+                .is_some_and(|bytes| decode_outbox_payload(intent_key.clone(), 0, bytes).is_ok());
+            (!readable).then_some(intent_key)
+        })
+        .collect())
+}
+
+fn has_unstarted_unreadable_restarts(
+    tx: &Tx,
+    agent_id: &str,
+) -> Result<bool, crate::error::Rejection> {
+    Ok(!unstarted_unreadable_restarts(tx, agent_id)?.is_empty())
+}
+
+fn close_unstarted_unreadable_restarts(
+    tx: &mut Tx,
+    agent_id: &str,
+) -> Result<(), crate::error::Rejection> {
+    for intent_key in unstarted_unreadable_restarts(tx, agent_id)? {
+        tx.sql
+            .execute(
+                "UPDATE outbox SET state = 'done'
+                 WHERE intent_key = ?1 AND kind = ?2 AND target_kind = 'agents' AND target_id = ?3
+                   AND state = 'pending' AND claim_generation = 0",
+                params![intent_key, OUTBOX_KIND_RESTART_AGENT, agent_id],
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        tx.internal().uncertain_outbox_intents.remove(&intent_key);
+        tracing::warn!(%intent_key, %agent_id, "owner closed an unstarted unreadable restart row");
+    }
+    Ok(())
 }
 
 fn unsettled_sends(

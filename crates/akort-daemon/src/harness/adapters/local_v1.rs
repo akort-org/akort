@@ -400,11 +400,16 @@ struct Session {
     account_key: String,
     /// The binding the session was last opened under; a turn keeps the one it was delivered under.
     identity: Mutex<SampleSession>,
+    session_bind_token: Mutex<String>,
     model: Option<String>,
     started: Instant,
     state: tokio::sync::Mutex<SessionState>,
     uncertain: Mutex<UncertainIntents>,
     active: Mutex<Option<ActiveTurn>>,
+    /// Signals `true` via `send_replace(true)` when `terminate` closes this binding, persisting even with 0 subscribers.
+    terminated: tokio::sync::watch::Sender<bool>,
+    /// Completion receivers for all spawned `TurnTask`s (including earlier tasks still running observer callbacks).
+    active_tasks: Mutex<Vec<tokio::sync::watch::Receiver<bool>>>,
 }
 
 /// Marks its intent uncertain on drop unless disarmed, so a failed or abandoned POST can never read as unexecuted.
@@ -452,11 +457,17 @@ enum PostFailure {
 }
 
 impl Session {
-    fn new(key: &SessionKey, identity: SampleSession, model: Option<String>) -> Arc<Self> {
+    fn new(
+        key: &SessionKey,
+        identity: SampleSession,
+        session_bind_token: String,
+        model: Option<String>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             agent_id: key.agent_id.clone(),
             account_key: key.account_key.clone(),
             identity: Mutex::new(identity),
+            session_bind_token: Mutex::new(session_bind_token),
             model,
             started: Instant::now(),
             state: tokio::sync::Mutex::new(SessionState {
@@ -467,6 +478,8 @@ impl Session {
             }),
             uncertain: Mutex::new(UncertainIntents::default()),
             active: Mutex::new(None),
+            terminated: tokio::sync::watch::channel(false).0,
+            active_tasks: Mutex::new(Vec::new()),
         })
     }
 
@@ -489,12 +502,16 @@ impl Session {
     }
 }
 
+const UNBOUND_HISTORY_KEPT: usize = 256;
+
 pub struct LocalOpenAiV1 {
     config: LocalV1Config,
     client: HttpClient,
     tls_error: Option<String>,
     endpoints: Option<Arc<dyn EndpointSource>>,
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
+    /// Exact `(external_session_id, session_bind_token)` pairs already completely terminated by this adapter instance.
+    unbound: Mutex<VecDeque<(String, String)>>,
     observer: Option<Arc<dyn TurnObserver>>,
 }
 
@@ -515,8 +532,29 @@ impl LocalOpenAiV1 {
             tls_error,
             endpoints: None,
             sessions: Mutex::new(BTreeMap::new()),
+            unbound: Mutex::new(VecDeque::new()),
             observer: None,
         }
+    }
+
+    fn record_unbound(&self, external_session_id: String, session_bind_token: String) {
+        let mut unbound = self.unbound.lock();
+        let entry = (external_session_id, session_bind_token);
+        if !unbound.contains(&entry) {
+            unbound.push_back(entry);
+            if unbound.len() > UNBOUND_HISTORY_KEPT {
+                unbound.pop_front();
+            }
+        }
+    }
+
+    fn was_unbound(&self, external_session_id: &str, session_bind_token: &str) -> bool {
+        !session_bind_token.is_empty()
+            && self
+                .unbound
+                .lock()
+                .iter()
+                .any(|(id, token)| id == external_session_id && token == session_bind_token)
     }
 
     pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
@@ -596,11 +634,19 @@ impl LocalOpenAiV1 {
         let identity = key.sample_session(binding.session_gen);
         let mut sessions = self.sessions.lock();
         match sessions.get(&launch.external_session_id) {
-            Some(kept) if keep_existing => *kept.identity.lock() = identity,
+            Some(kept) if keep_existing => {
+                *kept.identity.lock() = identity;
+                *kept.session_bind_token.lock() = launch.session_bind_token.clone();
+            }
             _ => {
                 sessions.insert(
                     launch.external_session_id.clone(),
-                    Session::new(key, identity, spec.model.clone()),
+                    Session::new(
+                        key,
+                        identity,
+                        launch.session_bind_token.clone(),
+                        spec.model.clone(),
+                    ),
                 );
             }
         }
@@ -1010,6 +1056,15 @@ impl TurnStream {
     }
 }
 
+/// Signals `true` on drop so `terminate` waits until the stream task and all observer callbacks finish (even on panic).
+struct TurnDoneGuard(tokio::sync::watch::Sender<bool>);
+
+impl Drop for TurnDoneGuard {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
 struct TurnTask {
     session: Arc<Session>,
     observer: Option<Arc<dyn TurnObserver>>,
@@ -1019,6 +1074,7 @@ struct TurnTask {
     response: Option<http::Response<Incoming>>,
     idle_timeout: Duration,
     cancel: oneshot::Receiver<()>,
+    _done: TurnDoneGuard,
 }
 
 impl TurnTask {
@@ -1215,11 +1271,44 @@ impl RuntimeAdapter for LocalOpenAiV1 {
         launch: &'a SessionLaunch,
     ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
         Box::pin(async move {
-            let session = self.sessions.lock().remove(&launch.external_session_id);
-            if let Some(session) = session {
+            let removed = {
+                let mut sessions = self.sessions.lock();
+                let owned = !launch.session_bind_token.is_empty()
+                    && sessions
+                        .get(&launch.external_session_id)
+                        .is_some_and(|session| {
+                            *session.session_bind_token.lock() == launch.session_bind_token
+                        });
+                match owned {
+                    true => sessions.remove(&launch.external_session_id),
+                    false => None,
+                }
+            };
+            let Some(session) = removed else {
+                return Ok(
+                    if self.was_unbound(&launch.external_session_id, &launch.session_bind_token) {
+                        TerminateOutcome::Unbound
+                    } else {
+                        TerminateOutcome::NotRunning
+                    },
+                );
+            };
+            // Persist `true` even with zero active subscribers so a delivery already holding `Arc<Session>` sees it.
+            session.terminated.send_replace(true);
+            session.cancel_active(None);
+            let pending_tasks = {
+                let _fence = session.state.lock().await;
                 session.cancel_active(None);
+                std::mem::take(&mut *session.active_tasks.lock())
+            };
+            for mut done_rx in pending_tasks {
+                let _ = done_rx.wait_for(|&finished| finished).await;
             }
-            Ok(TerminateOutcome::NotRunning)
+            self.record_unbound(
+                launch.external_session_id.clone(),
+                launch.session_bind_token.clone(),
+            );
+            Ok(TerminateOutcome::Unbound)
         })
     }
 
@@ -1231,8 +1320,22 @@ impl RuntimeAdapter for LocalOpenAiV1 {
         Box::pin(async move {
             let attempt = &turn.attempt;
             let session = self.session(&launch.external_session_id)?;
+            if !launch.session_bind_token.is_empty()
+                && *session.session_bind_token.lock() != launch.session_bind_token
+            {
+                return Err(PoolError::TurnRejected(format!(
+                    "local-v1 session {} bind token mismatch",
+                    launch.external_session_id
+                )));
+            }
             let route = self.route(&session.account_key)?;
             let mut state = session.state.lock().await;
+            if *session.terminated.borrow() {
+                return Err(PoolError::TurnRejected(format!(
+                    "local-v1 session {} has been terminated",
+                    launch.external_session_id
+                )));
+            }
             if let Some((_, accepted)) = state
                 .accepted
                 .iter()
@@ -1271,16 +1374,32 @@ impl RuntimeAdapter for LocalOpenAiV1 {
             .map_err(|err| PoolError::Launch(format!("encoding request: {err}")))?;
 
             let mut in_flight = InFlightPost::new(&session, &attempt.intent_key);
-            let response = match self.post(&route, body).await {
-                Ok(response) => response,
-                Err(PostFailure::NotSent(err)) => {
-                    in_flight.disarm();
-                    return Err(err);
+            let mut term_rx = session.terminated.subscribe();
+            let response = tokio::select! {
+                biased;
+                _ = term_rx.wait_for(|&closed| closed) => {
+                    return Err(PoolError::TurnRejected(format!(
+                        "local-v1 session {} terminated while awaiting response",
+                        launch.external_session_id
+                    )));
                 }
-                Err(PostFailure::MaybeSent(err)) => return Err(err),
+                posted = self.post(&route, body) => match posted {
+                    Ok(response) => response,
+                    Err(PostFailure::NotSent(err)) => {
+                        in_flight.disarm();
+                        return Err(err);
+                    }
+                    Err(PostFailure::MaybeSent(err)) => return Err(err),
+                }
             };
             in_flight.disarm();
             drop(in_flight);
+            if *session.terminated.borrow() {
+                return Err(PoolError::TurnRejected(format!(
+                    "local-v1 session {} terminated before stream start",
+                    launch.external_session_id
+                )));
+            }
             if response.status() != StatusCode::OK {
                 // A non-200 answer to the POST is the server refusing it before any stream: proven never run.
                 let error = classify_status(response.status());
@@ -1305,10 +1424,16 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                 state.evicted_intents = true;
             }
             let (cancel_tx, cancel_rx) = oneshot::channel();
+            let (done_tx, done_rx) = tokio::sync::watch::channel(false);
             *session.active.lock() = Some(ActiveTurn {
                 attempt: attempt.clone(),
                 cancel: Some(cancel_tx),
             });
+            {
+                let mut tasks = session.active_tasks.lock();
+                tasks.retain(|rx| !*rx.borrow());
+                tasks.push(done_rx);
+            }
             drop(state);
             let identity = session.identity.lock().clone();
             tokio::spawn(
@@ -1321,6 +1446,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                     response: Some(response),
                     idle_timeout: self.config.request_timeout,
                     cancel: cancel_rx,
+                    _done: TurnDoneGuard(done_tx),
                 }
                 .run(),
             );
@@ -1528,5 +1654,105 @@ mod tests {
         assert_eq!(transcript[3]["tool_call_id"], "c1");
         answer_dangling_tool_calls(&mut transcript);
         assert_eq!(transcript.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn terminate_persists_close_flag_with_zero_subscribers_before_delivery_acquires_state() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let post_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = Arc::clone(&post_hits);
+        let server = tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let adapter = Arc::new(LocalOpenAiV1::new(LocalV1Config {
+            base_url: format!("http://{addr}/v1"),
+            model: "test-model".into(),
+            ..LocalV1Config::default()
+        }));
+        let key = SessionKey {
+            agent_id: "agent-pre-sub".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "openai".into(),
+            account_key: "acct".into(),
+        };
+        let spec = LaunchSpec {
+            cwd: std::env::temp_dir(),
+            model: Some("test-model".into()),
+            ..LaunchSpec::default()
+        };
+        let binding = SessionBinding {
+            resume_attempt_id: "launch:pre-sub".into(),
+            session_gen: 1,
+            session_bind_token: "tok-pre-sub".into(),
+            control_channel_uri: None,
+        };
+        let launch = adapter.spawn(&key, &spec, &binding).await.unwrap();
+        let session = adapter.session(&launch.external_session_id).unwrap();
+
+        // Hold `session.state` so both `deliver_turn` (after fetching `Arc<Session>`) and `terminate` queue on it,
+        // exercising the exact pre-subscription interval where `session.terminated` has zero watch receivers.
+        let state_guard = session.state.lock().await;
+        assert_eq!(session.terminated.receiver_count(), 0);
+
+        let deliver_adapter = Arc::clone(&adapter);
+        let deliver_launch = launch.clone();
+        let deliver_task = tokio::spawn(async move {
+            let turn = TurnRequest {
+                attempt: TurnAttempt {
+                    intent_key: "send:pre-sub:1".into(),
+                    turn_id: "turn-pre-sub".into(),
+                    turn_generation: 1,
+                },
+                thread_id: "th-pre-sub".into(),
+                text: "hello before terminate".into(),
+                replay: None,
+            };
+            deliver_adapter.deliver_turn(&deliver_launch, &turn).await
+        });
+
+        // Wait until `deliver_turn` has cloned `Arc<Session>` (strong_count >= 3: map + test + deliver_turn).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&session) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "deliver_turn never cloned Arc<Session>"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(session.terminated.receiver_count(), 0);
+
+        let term_adapter = Arc::clone(&adapter);
+        let term_launch = launch.clone();
+        let term_task = tokio::spawn(async move { term_adapter.terminate(&term_launch).await });
+
+        // Wait until `terminate` has removed the session and persisted `terminated = true` with 0 subscribers.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !*session.terminated.borrow() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "terminate never persisted close flag with zero subscribers"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(session.terminated.receiver_count(), 0);
+
+        // Release the state lock: `deliver_turn` must observe `terminated == true` and reject without POSTing.
+        drop(state_guard);
+        assert_eq!(term_task.await.unwrap().unwrap(), TerminateOutcome::Unbound);
+        let deliver_result = deliver_task.await.unwrap();
+        assert!(
+            matches!(deliver_result, Err(PoolError::TurnRejected(_))),
+            "expected TurnRejected after pre-subscription terminate, got {deliver_result:?}"
+        );
+        assert_eq!(
+            post_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "deliver_turn must never issue an HTTP POST after pre-subscription terminate"
+        );
+        server.abort();
     }
 }
