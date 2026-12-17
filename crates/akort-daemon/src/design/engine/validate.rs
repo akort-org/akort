@@ -29,6 +29,10 @@ fn is_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+fn is_forbidden_xml_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{FFFE}' | '\u{FFFF}')
+}
+
 fn is_hex_color(s: &str) -> bool {
     let b = s.as_bytes();
     b.first() == Some(&b'#')
@@ -263,8 +267,11 @@ impl<'a> Validator<'a> {
                             limit: MAX_TEXT_BYTES,
                         });
                     }
-                    if t.text.chars().any(char::is_control) {
-                        return Err(invalid(&t.id, "text must not contain control characters"));
+                    if t.text.chars().any(is_forbidden_xml_char) {
+                        return Err(invalid(
+                            &t.id,
+                            "text must not contain control or noncharacter characters",
+                        ));
                     }
                     positive(&t.id, "font_size", t.font_size, MAX_FONT_SIZE)?;
                     self.fill(&t.id, t.fill.as_deref())?;
@@ -283,8 +290,11 @@ impl<'a> Validator<'a> {
 }
 
 pub(super) fn validate(doc: &Design) -> Result<(), DesignError> {
+    if doc.schema_version != super::SCHEMA_VERSION {
+        return Err(DesignError::UnsupportedSchema(doc.schema_version));
+    }
     if let Some(name) = &doc.name
-        && (name.chars().count() > MAX_NAME_CHARS || name.chars().any(char::is_control))
+        && (name.chars().count() > MAX_NAME_CHARS || name.chars().any(is_forbidden_xml_char))
     {
         return Err(invalid("name", "name must be short single-line text"));
     }
@@ -306,7 +316,7 @@ pub(super) fn validate(doc: &Design) -> Result<(), DesignError> {
     for board in &doc.artboards {
         v.id(&board.id)?;
         if let Some(name) = &board.name
-            && (name.chars().count() > MAX_NAME_CHARS || name.chars().any(char::is_control))
+            && (name.chars().count() > MAX_NAME_CHARS || name.chars().any(is_forbidden_xml_char))
         {
             return Err(invalid(&board.id, "name must be short single-line text"));
         }
@@ -322,4 +332,67 @@ pub(super) fn validate(doc: &Design) -> Result<(), DesignError> {
         fig_ref(fig)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::design::engine::model::{Artboard, Text};
+
+    fn design_with(text: &str, doc_name: Option<&str>, board_name: Option<&str>) -> Design {
+        Design {
+            schema_version: 1,
+            name: doc_name.map(str::to_owned),
+            tokens: Tokens::default(),
+            artboards: vec![Artboard {
+                id: "board".to_owned(),
+                name: board_name.map(str::to_owned),
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+                fill: None,
+                layout: None,
+                gap: 0.0,
+                padding: 0.0,
+                children: vec![Layer::Text(Text {
+                    id: "t".to_owned(),
+                    x: None,
+                    y: None,
+                    text: text.to_owned(),
+                    font_size: 12.0,
+                    fill: None,
+                })],
+            }],
+            fig: None,
+        }
+    }
+
+    #[test]
+    fn forbidden_xml_characters_are_rejected_in_every_text_field() {
+        for forbidden in ['\u{FFFE}', '\u{FFFF}'] {
+            let value = format!("a{forbidden}b");
+            for (where_, expected_at, doc) in [
+                ("text", "t", design_with(&value, None, None)),
+                ("doc name", "name", design_with("ok", Some(&value), None)),
+                ("board name", "board", design_with("ok", None, Some(&value))),
+            ] {
+                let err = validate(&doc).expect_err(where_);
+                assert!(
+                    matches!(&err, DesignError::Invalid { at, .. } if at == expected_at),
+                    "{where_}: {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn xml_safe_unicode_is_accepted() {
+        for value in ["replacement \u{FFFD}", "emoji 🚀", "Café naïve — 日本語"] {
+            assert!(
+                validate(&design_with(value, Some(value), Some(value))).is_ok(),
+                "{value}"
+            );
+        }
+    }
 }
