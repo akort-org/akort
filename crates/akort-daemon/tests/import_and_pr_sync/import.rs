@@ -1071,3 +1071,609 @@ async fn list_imports_and_items_are_scoped_to_the_creating_actor_or_the_owner() 
     );
     shutdown(daemon);
 }
+
+async fn mint_agent_for_import(
+    daemon: &AkortDaemon,
+    agent_id: &str,
+    role: &str,
+    mission: &str,
+) -> (Actor, String) {
+    let pin = daemon.read(|s| s.get::<v1::Pin>(agent_id).map(|p| p.generation));
+    let pin = match pin {
+        Some(pin_gen) => pin_gen,
+        None => {
+            let aid = agent_id.to_owned();
+            daemon
+                .host(move |tx| {
+                    tx.put(v1::Pin {
+                        agent_id: aid,
+                        generation: 1,
+                        ..Default::default()
+                    });
+                    Ok(())
+                })
+                .await
+                .expect("host")
+                .expect("pin");
+            1
+        }
+    };
+    let owner_epoch = daemon.read(|s| {
+        s.internal
+            .missions
+            .get(mission)
+            .expect("mission")
+            .owner_epoch
+    });
+    let minted = akort_daemon::mcp::McpTokenAuthority::new()
+        .expect("authority")
+        .mint_agent_token(
+            daemon,
+            akort_daemon::mcp::MintTokenSpec {
+                agent_id: agent_id.into(),
+                role_key: role.into(),
+                mission_id: mission.into(),
+                owner_epoch,
+                pin_generation: pin,
+            },
+        )
+        .await
+        .expect("mint token");
+    let actor = Actor::agent(
+        minted.token_id.clone(),
+        agent_id,
+        role,
+        mission,
+        owner_epoch,
+        pin,
+    );
+    (actor, minted.bearer.to_string())
+}
+
+fn bearer_request<T>(bearer: &str, value: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(value);
+    request.metadata_mut().insert(
+        akort_daemon::server::CREDENTIAL_HEADER,
+        bearer.parse().expect("credential header"),
+    );
+    request
+}
+
+fn transcript_window(thread_id: Option<&str>) -> Option<v1::Window> {
+    Some(v1::Window {
+        target: Some(v1::Target {
+            thread_id: thread_id.map(str::to_owned),
+            ..local()
+        }),
+        page: Some(v1::PageRequest {
+            page_size: 200,
+            page_token: String::new(),
+        }),
+        ..Default::default()
+    })
+}
+
+async fn preview_with_mission(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    kind: &str,
+    path: &str,
+    mission_id: Option<&str>,
+) -> v1::Receipt {
+    daemon
+        .submit(
+            actor,
+            v1::PreviewImportRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: rid(),
+                    target: Some(v1::Target {
+                        mission_id: mission_id.map(str::to_owned),
+                        ..local()
+                    }),
+                    expected_revision: 0,
+                    device_id: actor.device.clone(),
+                }),
+                source_ref: Some(v1::Ref {
+                    kind: kind.into(),
+                    id: path.into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("preview transport")
+}
+
+#[tokio::test]
+async fn session_import_scrubs_secrets_before_persisting() {
+    let (_dir, daemon) = seeded("import-scrub");
+    let source = TestDir::new("import-scrub-src");
+    let transcript = source.path().join("secrets.jsonl");
+    let akort_bearer = "akort-agent:tok123:deadbeefcafebabe";
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature123456";
+    let openai_key = "sk-ant-api03-secretvalue1234567890";
+    let gh_pat = "ghp_abcdefghijklmnopqrstuvwxyz123456";
+    let url_pass = "supersecretpass";
+    let pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj";
+    std::fs::write(
+        &transcript,
+        format!(
+            concat!(
+                "{{\"role\":\"user\",\"content\":\"keep this line {akort} Authorization: Bearer {jwt}\"}}\n",
+                "{{\"role\":\"assistant\",\"content\":\"keys {openai} {gh} https://alice:{pass}@git.example.com/repo.git\\n-----BEGIN PRIVATE KEY-----\\n{pem}\\n-----END PRIVATE KEY-----\"}}\n",
+            ),
+            akort = akort_bearer,
+            jwt = jwt,
+            openai = openai_key,
+            gh = gh_pat,
+            pass = url_pass,
+            pem = pem_body,
+        ),
+    )
+    .expect("write secrets");
+
+    let id = import_id(&preview_as(&daemon, &owner(), "session", &canonical(&transcript)).await);
+    assert_accepted(&stage(&daemon, &id).await);
+    let committed = commit(&daemon, &id).await;
+    assert_accepted(&committed);
+    let thread = committed.result.expect("thread ref");
+
+    let combined: String = daemon.read(|s| {
+        let mut items: Vec<_> = s
+            .rows::<v1::TranscriptItem>()
+            .values()
+            .filter(|item| item.thread_id == thread.id)
+            .cloned()
+            .collect();
+        items.sort_by_key(|item| item.ordinal);
+        items
+            .into_iter()
+            .filter_map(|item| match item.body {
+                Some(v1::transcript_item::Body::Text(text)) => Some(text.text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+
+    assert!(combined.contains("keep this line"), "{combined}");
+    assert!(combined.contains("[redacted]"), "{combined}");
+    for secret in [akort_bearer, jwt, openai_key, gh_pat, url_pass, pem_body] {
+        assert!(
+            !combined.contains(secret),
+            "secret {secret:?} leaked into imported transcript: {combined}"
+        );
+    }
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn imported_session_stays_out_of_host_wide_visibility_until_scrubbed_and_scoped() {
+    let (_dir, daemon) = seeded("import-visibility");
+    let source = TestDir::new("import-visibility-src");
+    let transcript = source.path().join("session.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"role\":\"user\",\"content\":\"private session note\"}\n",
+    )
+    .expect("write session");
+    let session_path = canonical(&transcript);
+    let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
+    let service = AkortService::new(daemon.clone());
+
+    // 1. Owner imports an unscoped session (creator="owner", mission=None).
+    let owner_import = import_id(&preview_as(&daemon, &owner(), "session", &session_path).await);
+    assert_accepted(&stage(&daemon, &owner_import).await);
+    let owner_thread = commit(&daemon, &owner_import)
+        .await
+        .result
+        .expect("thread ref");
+
+    // Host-wide ListTranscript as phone (different principal) must NOT see owner's imported thread.
+    let phone_host_wide = service
+        .list_transcript(phone_request(v1::ListTranscriptRequest {
+            window: transcript_window(None),
+            ..Default::default()
+        }))
+        .await
+        .expect("phone list_transcript")
+        .into_inner()
+        .rows;
+    assert!(
+        phone_host_wide
+            .iter()
+            .all(|item| item.thread_id != owner_thread.id),
+        "another device must not see owner's imported session in host-wide transcript listing"
+    );
+
+    // Direct ListTranscript targeting owner's imported thread as phone must be PermissionDenied.
+    let phone_direct = service
+        .list_transcript(phone_request(v1::ListTranscriptRequest {
+            window: transcript_window(Some(&owner_thread.id)),
+            ..Default::default()
+        }))
+        .await;
+    assert_eq!(
+        phone_direct.expect_err("phone direct denied").code(),
+        tonic::Code::PermissionDenied
+    );
+
+    // Owner sees its own scrubbed imported session.
+    let owner_direct = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&owner_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner direct")
+        .into_inner()
+        .rows;
+    assert_eq!(owner_direct.len(), 1);
+
+    // 2. Phone imports its own session -> phone sees its own, owner sees scrubbed import.
+    let phone_import = import_id(&preview_as(&daemon, &phone, "session", &session_path).await);
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &phone,
+            &phone_import,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    let phone_thread = commit_as(&daemon, &phone, &phone_import, 2)
+        .await
+        .result
+        .expect("phone thread");
+    let phone_own = service
+        .list_transcript(phone_request(v1::ListTranscriptRequest {
+            window: transcript_window(Some(&phone_thread.id)),
+            ..Default::default()
+        }))
+        .await
+        .expect("phone sees own import")
+        .into_inner()
+        .rows;
+    assert_eq!(phone_own.len(), 1);
+
+    // 3. Mission-scoped session import: only same-mission agents with SubtreeRead can see it.
+    assert_rejected(
+        &preview_with_mission(
+            &daemon,
+            &owner(),
+            "session",
+            &session_path,
+            Some("mission-nonexistent"),
+        )
+        .await,
+        IssueCode::NotFound,
+    );
+    let scoped_id = import_id(
+        &preview_with_mission(
+            &daemon,
+            &owner(),
+            "session",
+            &session_path,
+            Some(ids::MISSION_LIVE),
+        )
+        .await,
+    );
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &scoped_id,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    let scoped_thread = commit(&daemon, &scoped_id)
+        .await
+        .result
+        .expect("scoped thread");
+
+    let (_, live_root_bearer) = mint_agent_for_import(
+        &daemon,
+        ids::AGENT_COORDINATOR,
+        "coordinator",
+        ids::MISSION_LIVE,
+    )
+    .await;
+    let (_, live_worker_bearer) = mint_agent_for_import(
+        &daemon,
+        ids::AGENT_OFFLINE_SUITE,
+        "worker",
+        ids::MISSION_LIVE,
+    )
+    .await;
+    let (_, search_root_bearer) =
+        mint_agent_for_import(&daemon, "agent-sr-root", "coordinator", ids::MISSION_SEARCH).await;
+
+    // Live root (SubtreeRead + same mission) sees the mission-scoped import, NOT the unscoped one.
+    let live_root_rows = service
+        .list_transcript(bearer_request(
+            &live_root_bearer,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&scoped_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("same-mission root sees mission-scoped import")
+        .into_inner()
+        .rows;
+    assert_eq!(live_root_rows.len(), 1);
+
+    let live_root_unscoped = service
+        .list_transcript(bearer_request(
+            &live_root_bearer,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&owner_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await;
+    assert_eq!(
+        live_root_unscoped
+            .expect_err("unscoped denied for agent")
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+
+    // Same-mission implementer without SubtreeRead is denied.
+    let worker_denied = service
+        .list_transcript(bearer_request(
+            &live_worker_bearer,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&scoped_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await;
+    assert_eq!(
+        worker_denied
+            .expect_err("implementer lacks SubtreeRead")
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+
+    // Cross-mission root is denied both directly and host-wide.
+    let cross_direct = service
+        .list_transcript(bearer_request(
+            &search_root_bearer,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&scoped_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await;
+    assert_eq!(
+        cross_direct.expect_err("cross-mission denied").code(),
+        tonic::Code::PermissionDenied
+    );
+    let cross_host_wide = service
+        .list_transcript(bearer_request(
+            &search_root_bearer,
+            v1::ListTranscriptRequest {
+                window: transcript_window(None),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("cross host-wide")
+        .into_inner()
+        .rows;
+    assert!(
+        cross_host_wide
+            .iter()
+            .all(|item| !item.thread_id.starts_with("import-")),
+        "foreign mission must see zero imported rows"
+    );
+
+    // 4. Unscrubbed / legacy import-* row stays out of host-wide visibility for everyone.
+    daemon
+        .host(|tx| {
+            let item_ref = tx.make_ref("transcript", "tx-legacy-import", 1);
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(item_ref),
+                thread_id: "import-legacy-unscrubbed".into(),
+                turn_id: "turn-legacy".into(),
+                ordinal: 1,
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    author_id: "import:legacy-unscrubbed".into(),
+                    text: "raw unscrubbed secret".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("seed legacy row");
+
+    let owner_all = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(None),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner list_transcript")
+        .into_inner()
+        .rows;
+    assert!(
+        owner_all
+            .iter()
+            .all(|item| item.thread_id != "import-legacy-unscrubbed"),
+        "unscrubbed/unscoped imported row must stay out of host-wide transcript visibility"
+    );
+
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn import_list_with_cut_returns_rows_and_coherent_sqlite_read_cut() {
+    let (_dir, daemon) = seeded("import-list-cut");
+    let source = TestDir::new("import-list-cut-src");
+    let path = repo(&source);
+    let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
+
+    let mine = import_id(&preview(&daemon, &path).await);
+    let theirs = import_id(&preview_as(&daemon, &phone, "repo", &path).await);
+    let expected_head = daemon.head();
+    let expected_env = daemon.environment_id().to_owned();
+    let expected_epoch = daemon.stream_epoch().to_owned();
+
+    // 1. Works in autocommit mode (`read_sql_authorized`).
+    let (owner_rows, owner_cut) = daemon
+        .read_sql_authorized(&owner(), akort_daemon::authz::ReadScope::HostAdmin, |sql| {
+            akort_daemon::import::list_manifests_with_cut(sql, None)
+        })
+        .await
+        .expect("owner list_manifests_with_cut");
+    assert_eq!(owner_cut.env, expected_env);
+    assert_eq!(owner_cut.epoch, expected_epoch);
+    assert_eq!(owner_cut.head, expected_head);
+    let owner_ids: Vec<String> = owner_rows.into_iter().map(|(id, _)| id).collect();
+    let mut expected_ids = vec![mine.clone(), theirs.clone()];
+    expected_ids.sort();
+    assert_eq!(owner_ids, expected_ids);
+
+    // 2. Works inside an already-open SQLite read transaction (`read_state_and_sql_authorized`).
+    let mine_for_tx = mine.clone();
+    let (items, item_cut) = daemon
+        .read_state_and_sql_authorized(
+            &owner(),
+            akort_daemon::authz::ReadScope::HostAdmin,
+            move |_state, sql| akort_daemon::import::list_items_with_cut(sql, &mine_for_tx, None),
+        )
+        .await
+        .expect("owner list_items_with_cut inside tx");
+    assert_eq!(item_cut.env, expected_env);
+    assert_eq!(item_cut.epoch, expected_epoch);
+    assert_eq!(item_cut.head, expected_head);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].1.source_path, path);
+
+    // 3. Creator scoping still holds for paired devices.
+    let phone_principal = phone.principal.clone();
+    let (phone_rows, phone_cut) = daemon
+        .read_sql_authorized(
+            &phone,
+            akort_daemon::authz::ReadScope::HostAdmin,
+            move |sql| akort_daemon::import::list_manifests_with_cut(sql, Some(&phone_principal)),
+        )
+        .await
+        .expect("phone list_manifests_with_cut");
+    assert_eq!(phone_cut.head, expected_head);
+    assert_eq!(
+        phone_rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        vec![theirs]
+    );
+
+    let mine_hidden = mine.clone();
+    let phone_principal = phone.principal.clone();
+    let (hidden_items, _) = daemon
+        .read_sql_authorized(
+            &phone,
+            akort_daemon::authz::ReadScope::HostAdmin,
+            move |sql| {
+                akort_daemon::import::list_items_with_cut(sql, &mine_hidden, Some(&phone_principal))
+            },
+        )
+        .await
+        .expect("phone list_items_with_cut hidden");
+    assert!(hidden_items.is_empty());
+
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn session_import_scrubs_env_assignments_and_structured_password_fields() {
+    let (_dir, daemon) = seeded("import-scrub-kv");
+    let source = TestDir::new("import-scrub-kv-src");
+    let transcript = source.path().join("kv-secrets.jsonl");
+    let assigned_api_key = "sk-proj-assigned1234567890";
+    let env_password = "opaque-env-password-99";
+    let quoted_secret = "quoted secret phrase 42";
+    let json_password = "opaque-json-password-88";
+    let json_token = "opaque-json-token-77";
+    let yaml_password = "opaque-yaml-password-66";
+    let header_key = "opaque-header-key-55";
+    let cli_pass = "opaque-cli-pass-44";
+    std::fs::write(
+        &transcript,
+        format!(
+            concat!(
+                "{{\"role\":\"user\",\"content\":\"export API_KEY={api} DB_PASSWORD={envp} MY_SECRET=\\\"{qsec}\\\" --password {clip} count=42\"}}\n",
+                "{{\"role\":\"assistant\",\"content\":\"{{\\\"password\\\": \\\"{jp}\\\", \\\"access_token\\\": \\\"{jt}\\\", \\\"name\\\": \\\"safe-label\\\"}}\\npassword: {yp}\\nX-Api-Key: {hk}\"}}\n",
+            ),
+            api = assigned_api_key,
+            envp = env_password,
+            qsec = quoted_secret,
+            clip = cli_pass,
+            jp = json_password,
+            jt = json_token,
+            yp = yaml_password,
+            hk = header_key,
+        ),
+    )
+    .expect("write kv secrets");
+
+    let id = import_id(&preview_as(&daemon, &owner(), "session", &canonical(&transcript)).await);
+    assert_accepted(&stage(&daemon, &id).await);
+    let committed = commit(&daemon, &id).await;
+    assert_accepted(&committed);
+    let thread = committed.result.expect("thread ref");
+
+    let combined: String = daemon.read(|s| {
+        let mut items: Vec<_> = s
+            .rows::<v1::TranscriptItem>()
+            .values()
+            .filter(|item| item.thread_id == thread.id)
+            .cloned()
+            .collect();
+        items.sort_by_key(|item| item.ordinal);
+        items
+            .into_iter()
+            .filter_map(|item| match item.body {
+                Some(v1::transcript_item::Body::Text(text)) => Some(text.text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+
+    assert!(
+        combined.contains("count=42"),
+        "non-secret assignment stays: {combined}"
+    );
+    assert!(
+        combined.contains("safe-label"),
+        "non-secret field stays: {combined}"
+    );
+    for secret in [
+        assigned_api_key,
+        env_password,
+        quoted_secret,
+        cli_pass,
+        json_password,
+        json_token,
+        yaml_password,
+        header_key,
+    ] {
+        assert!(
+            !combined.contains(secret),
+            "credential {secret:?} survived scrubbing: {combined}"
+        );
+    }
+    shutdown(daemon);
+}

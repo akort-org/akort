@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::source::{Fingerprint, SourceKind};
 use crate::error::{DaemonError, Rejection, issue, not_found, revision_conflict};
+use crate::paging::ReadCut;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
@@ -75,6 +76,8 @@ pub(super) struct ImportRecord {
     pub fingerprint: Option<Fingerprint>,
     #[prost(message, repeated, tag = "5")]
     pub created: Vec<v1::Ref>,
+    #[prost(string, optional, tag = "6")]
+    pub mission_id: Option<String>,
 }
 
 impl ImportRecord {
@@ -208,14 +211,48 @@ pub(super) fn session_copied(sql: &Connection, path: &str) -> Result<bool, Rejec
     .any(|row| row.record.items.iter().any(|item| item.copy_ref.is_some())))
 }
 
-/// Every import `actor` created, or every import when `actor` is `None` (the owner).
-pub fn list_manifests(
+/// Reads the SQLite `ReadCut` (`environment_id`, `stream_epoch`, `MAX(cursor)`) inside the active snapshot.
+fn read_cut_in_snapshot(sql: &Connection) -> Result<ReadCut, DaemonError> {
+    let (env, epoch): (String, String) = sql.query_row(
+        "SELECT environment_id, stream_epoch FROM environment WHERE singleton = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let head: i64 = sql.query_row(
+        "SELECT COALESCE(MAX(cursor), 0) FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2",
+        params![env, epoch],
+        |row| row.get(0),
+    )?;
+    Ok(ReadCut {
+        env,
+        epoch,
+        head: u64::try_from(head).unwrap_or(0),
+    })
+}
+
+/// Runs `read` inside a single SQLite read transaction when `sql` is in autocommit mode, or
+/// directly on `sql` when the caller already holds an open read transaction.
+fn with_coherent_snapshot<R>(
+    sql: &Connection,
+    read: impl FnOnce(&Connection) -> Result<R, DaemonError>,
+) -> Result<R, DaemonError> {
+    if sql.is_autocommit() {
+        let tx = sql.unchecked_transaction()?;
+        let out = read(&tx);
+        let _ = tx.rollback();
+        out
+    } else {
+        read(sql)
+    }
+}
+
+fn manifests_in_tx(
     sql: &Connection,
     actor: Option<&str>,
 ) -> Result<Vec<(String, v1::ImportManifest)>, DaemonError> {
     let rows = match actor {
-        Some(actor) => query(sql, "WHERE actor = ?1", [actor])?,
-        None => query(sql, "", [])?,
+        Some(actor) => query(sql, "WHERE actor = ?1 ORDER BY import_id ASC", [actor])?,
+        None => query(sql, "ORDER BY import_id ASC", [])?,
     };
     Ok(rows
         .into_iter()
@@ -223,8 +260,7 @@ pub fn list_manifests(
         .collect())
 }
 
-/// The items of `manifest_id` when `actor` may see it; empty otherwise, so existence never leaks.
-pub fn list_items(
+fn items_in_tx(
     sql: &Connection,
     manifest_id: &str,
     actor: Option<&str>,
@@ -242,6 +278,48 @@ pub fn list_items(
         .enumerate()
         .map(|(index, item)| (format!("{manifest_id}:{index:06}"), item))
         .collect())
+}
+
+/// Every import `actor` created, or every import when `actor` is `None` (the owner).
+pub fn list_manifests(
+    sql: &Connection,
+    actor: Option<&str>,
+) -> Result<Vec<(String, v1::ImportManifest)>, DaemonError> {
+    manifests_in_tx(sql, actor)
+}
+
+/// Every import `actor` created (or all for owner) paired with the SQLite `ReadCut` from the same snapshot.
+pub fn list_manifests_with_cut(
+    sql: &Connection,
+    actor: Option<&str>,
+) -> Result<(Vec<(String, v1::ImportManifest)>, ReadCut), DaemonError> {
+    with_coherent_snapshot(sql, |conn| {
+        let cut = read_cut_in_snapshot(conn)?;
+        let rows = manifests_in_tx(conn, actor)?;
+        Ok((rows, cut))
+    })
+}
+
+/// The items of `manifest_id` when `actor` may see it; empty otherwise, so existence never leaks.
+pub fn list_items(
+    sql: &Connection,
+    manifest_id: &str,
+    actor: Option<&str>,
+) -> Result<Vec<(String, v1::ImportItem)>, DaemonError> {
+    items_in_tx(sql, manifest_id, actor)
+}
+
+/// The items of `manifest_id` paired with the SQLite `ReadCut` from the same snapshot.
+pub fn list_items_with_cut(
+    sql: &Connection,
+    manifest_id: &str,
+    actor: Option<&str>,
+) -> Result<(Vec<(String, v1::ImportItem)>, ReadCut), DaemonError> {
+    with_coherent_snapshot(sql, |conn| {
+        let cut = read_cut_in_snapshot(conn)?;
+        let rows = items_in_tx(conn, manifest_id, actor)?;
+        Ok((rows, cut))
+    })
 }
 
 /// Moves `row` from its loaded state; a concurrent move or trigger refusal rejects the decision.

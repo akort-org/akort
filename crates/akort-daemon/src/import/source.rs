@@ -65,6 +65,7 @@ pub(super) struct Fingerprint {
 pub(super) struct SessionTurn {
     pub assistant: bool,
     pub text: String,
+    pub scrubbed: bool,
 }
 
 pub(super) struct Scan {
@@ -303,12 +304,14 @@ fn parse_session(bytes: &[u8]) -> Result<Vec<SessionTurn>, Rejection> {
         if text.trim().is_empty() {
             continue;
         }
+        let text = scrub_session_text(&text);
         if turns.len() == MAX_SESSION_TURNS {
             return Err(issue(IssueCode::SliceTooLarge));
         }
         turns.push(SessionTurn {
             assistant,
             text: clip(text, MAX_TURN_BYTES),
+            scrubbed: true,
         });
     }
     if turns.is_empty() {
@@ -339,6 +342,422 @@ fn clip(mut text: String, max: usize) -> String {
         text.truncate(end);
     }
     text
+}
+
+const REDACTED: &str = "[redacted]";
+const MIN_SECRET_LEN: usize = 8;
+const TOKEN_PREFIXES: [&str; 11] = [
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "AIza",
+    "AKIA",
+    "tok_",
+];
+
+/// Scrubs credentials, sensitive assignments, structured password/token fields, bearer tokens,
+/// private keys, and URL userinfo from imported session text.
+pub(crate) fn scrub_session_text(text: &str) -> String {
+    let without_pem = scrub_pem_private_keys(text);
+    let without_bearers = crate::harness::pool::redact_bearers(&without_pem);
+    let without_userinfo = scrub_url_userinfo(&without_bearers);
+    let without_structured = scrub_structured_credentials(&without_userinfo);
+    scrub_credential_shapes(&without_structured)
+}
+
+fn scrub_pem_private_keys(text: &str) -> String {
+    const BEGIN_PREFIX: &str = "-----BEGIN ";
+    const PRIVATE_KEY_MARKER: &str = "PRIVATE KEY-----";
+    const END_PREFIX: &str = "-----END ";
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(begin) = rest.find(BEGIN_PREFIX) {
+        let after_begin = &rest[begin..];
+        let Some(header_end_rel) = after_begin.find('\n').or(Some(after_begin.len())) else {
+            break;
+        };
+        let header = &after_begin[..header_end_rel];
+        if !header.contains(PRIVATE_KEY_MARKER) {
+            let advance = begin + BEGIN_PREFIX.len();
+            out.push_str(&rest[..advance]);
+            rest = &rest[advance..];
+            continue;
+        }
+        out.push_str(&rest[..begin]);
+        out.push_str(REDACTED);
+        let body = &after_begin[header_end_rel..];
+        if let Some(end_pos) = body.find(END_PREFIX) {
+            let tail = &body[end_pos..];
+            if let Some(marker_pos) = tail.find(PRIVATE_KEY_MARKER) {
+                rest = &tail[marker_pos + PRIVATE_KEY_MARKER.len()..];
+                continue;
+            }
+        }
+        // Truncated PEM private key block without a closing footer: redact through EOF.
+        return out;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn scrub_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        out.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+        let auth_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str(REDACTED);
+            out.push_str(&authority[at..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+const SENSITIVE_FIELD_SUBSTRINGS: [&str; 12] = [
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "API-KEY",
+    "APIKEY",
+    "ACCESS_KEY",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+    "AUTH_KEY",
+    "SESSION_ID",
+];
+
+const SENSITIVE_EXACT_NAMES: [&str; 7] = [
+    "PASS",
+    "PWD",
+    "AUTHORIZATION",
+    "PROXY-AUTHORIZATION",
+    "COOKIE",
+    "SET-COOKIE",
+    "X-API-KEY",
+];
+
+fn is_sensitive_key_name(name: &str) -> bool {
+    let trimmed = name.trim_start_matches('-');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    SENSITIVE_EXACT_NAMES.contains(&upper.as_str())
+        || SENSITIVE_FIELD_SUBSTRINGS
+            .iter()
+            .any(|part| upper.contains(part))
+        || upper.ends_with("_KEY")
+        || upper.ends_with("-KEY")
+        || upper.ends_with("_PASS")
+        || upper.ends_with("-PASS")
+        || upper.ends_with("_AUTH")
+        || upper.ends_with("-AUTH")
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+/// Scans the end of a quoted value starting at the opening quote `quote` at `bytes[start]`.
+/// Returns the byte index immediately AFTER the closing quote (or `bytes.len()` if unterminated).
+fn scan_quoted_value(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Scans an unquoted assignment/field value until whitespace or structural delimiter.
+fn scan_unquoted_value(bytes: &[u8], start: usize, stop_at_space: bool) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(
+            b,
+            b'\n' | b'\r' | b'&' | b';' | b',' | b')' | b']' | b'}' | b'"' | b'\''
+        ) || (stop_at_space && b.is_ascii_whitespace())
+        {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Redacts `KEY=value`, `--flag value`, JSON `"key": "value"`, YAML `key: value`, and
+/// sensitive HTTP headers (`Authorization:`, `X-Api-Key:`, `Cookie:`) for sensitive key names.
+fn scrub_structured_credentials(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // 1. Quoted key in JSON/YAML: `"key": value` or `'key': value`
+        if matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            let key_end_with_quote = scan_quoted_value(bytes, i, quote);
+            if key_end_with_quote > i + 2 && bytes[key_end_with_quote - 1] == quote {
+                let key = &text[i + 1..key_end_with_quote - 1];
+                let mut j = key_end_with_quote;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' && is_sensitive_key_name(key) {
+                    let mut val_start = j + 1;
+                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                        val_start += 1;
+                    }
+                    if val_start < bytes.len() {
+                        if matches!(bytes[val_start], b'"' | b'\'') {
+                            let vq = bytes[val_start];
+                            let val_end = scan_quoted_value(bytes, val_start, vq);
+                            let inner = if val_end > val_start + 1 && bytes[val_end - 1] == vq {
+                                &text[val_start + 1..val_end - 1]
+                            } else {
+                                &text[val_start + 1..val_end]
+                            };
+                            out.push_str(&text[i..val_start]);
+                            if inner.is_empty() {
+                                out.push_str(&text[val_start..val_end]);
+                            } else {
+                                out.push(vq as char);
+                                out.push_str(REDACTED);
+                                out.push(vq as char);
+                            }
+                            i = val_end;
+                            continue;
+                        } else if !matches!(bytes[val_start], b'{' | b'[' | b'\n' | b'\r') {
+                            let val_end = scan_unquoted_value(bytes, val_start, true);
+                            let raw_val = &text[val_start..val_end];
+                            if !raw_val.is_empty() && !matches!(raw_val, "null" | "true" | "false")
+                            {
+                                out.push_str(&text[i..val_start]);
+                                out.push_str(REDACTED);
+                                i = val_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(quote as char);
+            i += 1;
+            continue;
+        }
+
+        // 2. Unquoted identifier / CLI flag (`KEY=val`, `key: val`, `--password val`)
+        let at_word_boundary = i == 0 || !is_ident_byte(bytes[i - 1]);
+        if at_word_boundary && is_ident_byte(bytes[i]) {
+            let mut key_end = i;
+            while key_end < bytes.len() && is_ident_byte(bytes[key_end]) {
+                key_end += 1;
+            }
+            let key = &text[i..key_end];
+            if is_sensitive_key_name(key) && key_end < bytes.len() {
+                // 2a. `KEY=value` or `--api-key=value`
+                if bytes[key_end] == b'=' {
+                    let val_start = key_end + 1;
+                    if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
+                        let vq = bytes[val_start];
+                        let val_end = scan_quoted_value(bytes, val_start, vq);
+                        out.push_str(&text[i..val_start]);
+                        out.push(vq as char);
+                        out.push_str(REDACTED);
+                        out.push(vq as char);
+                        i = val_end;
+                        continue;
+                    } else if val_start < bytes.len() && !bytes[val_start].is_ascii_whitespace() {
+                        let val_end = scan_unquoted_value(bytes, val_start, true);
+                        if val_end > val_start {
+                            out.push_str(&text[i..val_start]);
+                            out.push_str(REDACTED);
+                            i = val_end;
+                            continue;
+                        }
+                    }
+                }
+
+                // 2b. `password: value` or HTTP header `X-Api-Key: value` / `Authorization: ...`
+                if bytes[key_end] == b':'
+                    && key_end + 1 < bytes.len()
+                    && matches!(bytes[key_end + 1], b' ' | b'\t')
+                {
+                    let mut val_start = key_end + 1;
+                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                        val_start += 1;
+                    }
+                    if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
+                        let vq = bytes[val_start];
+                        let val_end = scan_quoted_value(bytes, val_start, vq);
+                        out.push_str(&text[i..val_start]);
+                        out.push(vq as char);
+                        out.push_str(REDACTED);
+                        out.push(vq as char);
+                        i = val_end;
+                        continue;
+                    } else if val_start < bytes.len()
+                        && !matches!(bytes[val_start], b'{' | b'[' | b'\n' | b'\r')
+                    {
+                        let header_line = matches!(
+                            key.to_ascii_uppercase().as_str(),
+                            "AUTHORIZATION" | "PROXY-AUTHORIZATION" | "COOKIE" | "SET-COOKIE"
+                        );
+                        let val_end = if header_line {
+                            bytes[val_start..]
+                                .iter()
+                                .position(|b| matches!(b, b'\n' | b'\r'))
+                                .map_or(bytes.len(), |off| val_start + off)
+                        } else {
+                            scan_unquoted_value(bytes, val_start, true)
+                        };
+                        let raw_val = text[val_start..val_end].trim();
+                        if !raw_val.is_empty() && !matches!(raw_val, "null" | "true" | "false") {
+                            out.push_str(&text[i..val_start]);
+                            out.push_str(REDACTED);
+                            i = val_end;
+                            continue;
+                        }
+                    }
+                }
+
+                // 2c. CLI flag with space-separated value: `--password secret`, `--api-key secret`
+                if key.starts_with("--")
+                    && key_end < bytes.len()
+                    && matches!(bytes[key_end], b' ' | b'\t')
+                {
+                    let mut val_start = key_end;
+                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                        val_start += 1;
+                    }
+                    if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
+                        let vq = bytes[val_start];
+                        let val_end = scan_quoted_value(bytes, val_start, vq);
+                        out.push_str(&text[i..val_start]);
+                        out.push(vq as char);
+                        out.push_str(REDACTED);
+                        out.push(vq as char);
+                        i = val_end;
+                        continue;
+                    } else if val_start < bytes.len()
+                        && bytes[val_start] != b'-'
+                        && !bytes[val_start].is_ascii_whitespace()
+                    {
+                        let val_end = scan_unquoted_value(bytes, val_start, true);
+                        if val_end > val_start {
+                            out.push_str(&text[i..val_start]);
+                            out.push_str(REDACTED);
+                            i = val_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push_str(key);
+            i = key_end;
+            continue;
+        }
+
+        let ch = text[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Excludes `=` so `KEY=sk-...` splits at `=` and still matches recognized token prefixes.
+const fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/')
+}
+
+fn looks_secret(token: &str) -> bool {
+    if token.len() < MIN_SECRET_LEN {
+        return false;
+    }
+    TOKEN_PREFIXES
+        .iter()
+        .any(|prefix| token.starts_with(prefix))
+        || (token.starts_with("eyJ") && token.matches('.').count() >= 2)
+}
+
+fn scrub_credential_shapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut token = String::new();
+    let mut after_auth_scheme = false;
+    let mut eat_base64_padding = false;
+    let flush = |token: &mut String,
+                 out: &mut String,
+                 after_auth_scheme: &mut bool,
+                 eat_base64_padding: &mut bool| {
+        if token.is_empty() {
+            return;
+        }
+        if *after_auth_scheme || looks_secret(token) {
+            out.push_str(REDACTED);
+            *eat_base64_padding = *after_auth_scheme;
+            *after_auth_scheme = false;
+        } else {
+            *after_auth_scheme =
+                token.eq_ignore_ascii_case("bearer") || token.eq_ignore_ascii_case("basic");
+            *eat_base64_padding = false;
+            out.push_str(token);
+        }
+        token.clear();
+    };
+    for c in text.chars() {
+        if is_token_char(c) {
+            eat_base64_padding = false;
+            token.push(c);
+        } else {
+            flush(
+                &mut token,
+                &mut out,
+                &mut after_auth_scheme,
+                &mut eat_base64_padding,
+            );
+            if eat_base64_padding && c == '=' {
+                continue;
+            }
+            eat_base64_padding = false;
+            if !c.is_whitespace() {
+                after_auth_scheme = false;
+            }
+            out.push(c);
+        }
+    }
+    flush(
+        &mut token,
+        &mut out,
+        &mut after_auth_scheme,
+        &mut eat_base64_padding,
+    );
+    out
 }
 
 #[cfg(test)]
