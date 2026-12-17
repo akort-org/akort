@@ -4059,10 +4059,25 @@ mod owner_live_release {
                     tx.remove::<v1::Wave>(&id);
                 }
                 store::put_live_pin(tx, &pinned);
+                // F520: the dispatch gate needs a complete route identity (model, role, mission).
+                let mut pin = tx.get::<v1::Pin>(AGENT).cloned().expect("pin");
+                if let Some(route) = pin.route.as_mut().filter(|r| r.model_key.is_empty()) {
+                    route.model_key = "gpt-test".into();
+                }
+                if let Some(route) = pin.route.as_mut().filter(|r| r.pool_key.is_empty()) {
+                    route.pool_key = "codex-pool".into();
+                }
+                tx.put(pin);
                 let meta = tx.internal().agents.get_mut(AGENT).expect("meta");
                 meta.active_attempt = None;
                 meta.turn_settled = true;
+                if meta.mission_id.is_empty() {
+                    meta.mission_id = ids::MISSION_LIVE.into();
+                }
                 let mut agent = tx.get::<v1::Agent>(AGENT).cloned().expect("agent");
+                if agent.role_key.is_empty() {
+                    agent.role_key = "coordinator".into();
+                }
                 agent.state = Some(v1::AgentState::Waiting as i32);
                 tx.put(agent);
                 Ok(())

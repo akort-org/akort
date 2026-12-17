@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! F184 spawn admission: maps the governance gate onto the existing `Rejection`/`IssueCode` types for the MCP surface.
-#![allow(
-    dead_code,
-    reason = "wired into actions.rs and scheduler.rs by w4be-integrate"
-)]
 
 use std::collections::BTreeSet;
 
@@ -12,6 +8,39 @@ use serde_json::{Map, Value};
 
 use crate::error::{Rejection, invalid, issue};
 use crate::routing::governance::{self, GovernanceError, RejectReason, SpawnBypass};
+use crate::state::DaemonState;
+
+/// Pools a spawn may name via `route_ref`: agents get none when a role/mission chain is configured,
+/// else only their parent's pinned pool; owner/device callers get every pool.
+pub(crate) fn advertised_pools_for_spawn(
+    state: &DaemonState,
+    is_agent: bool,
+    mission_id: &str,
+    role_key: &str,
+    parent_id: &str,
+) -> BTreeSet<String> {
+    if !is_agent {
+        return state.tables.pools.keys().cloned().collect();
+    }
+    use v1::fallback_policy::Scope;
+    let chain_configured = state.tables.policies.values().any(|policy| {
+        policy.scope.as_ref().is_some_and(|scope| match scope {
+            Scope::MissionId(id) => !mission_id.is_empty() && id == mission_id,
+            Scope::RoleKey(key) => !role_key.is_empty() && key == role_key,
+            _ => false,
+        })
+    });
+    if chain_configured {
+        return BTreeSet::new();
+    }
+    state
+        .get::<v1::Pin>(parent_id)
+        .and_then(|pin| pin.route.as_ref())
+        .map(|route| route.pool_key.clone())
+        .filter(|pool| !pool.is_empty())
+        .into_iter()
+        .collect()
+}
 
 /// Raw-args guard before decode: override keys at any depth and any `route_ref` shape not exactly understood.
 pub(crate) fn admit_spawn_args(
@@ -124,6 +153,23 @@ mod tests {
             assert!(
                 admit_spawn_args(&args, &advertised).is_err() || expected.is_none(),
                 "raw guard {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_or_aliased_route_ref_keys_are_rejected() {
+        let advertised = BTreeSet::from(["pool-a".to_owned()]);
+        for raw in [
+            json!({ "routeRef": { "kind": "pool", "id": "pool-a" } }),
+            json!({ "instances": [{ "route_ref": { "kind": "pool", "id": "pool-a" } }] }),
+            json!({ "stages": [{ "checks": [{ "routeRef": { "kind": "pool", "id": "pool-a" } }] }] }),
+        ] {
+            let args = raw.as_object().cloned().unwrap_or_default();
+            assert_eq!(
+                admit_spawn_args(&args, &advertised).map_err(code),
+                Err(Some(IssueCode::InvalidArgument)),
+                "{raw}"
             );
         }
     }

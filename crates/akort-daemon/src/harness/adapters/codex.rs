@@ -1287,9 +1287,8 @@ impl CodexAppServer {
         }
         let counted = self.counted_before(key, &thread_id).await;
         let session = self.attach(key, binding, instance, thread_id, resume.is_none(), counted)?;
-        let model = str_at(&opened, "/model").map(str::to_owned);
-        if let Some(model) = model.or_else(|| spec.model.clone()) {
-            *session.core.model.lock() = model;
+        if let Some(model) = str_at(&opened, "/model") {
+            *session.core.model.lock() = model.to_owned();
         }
         Ok(session.launch())
     }

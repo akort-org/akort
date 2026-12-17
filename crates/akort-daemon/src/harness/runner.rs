@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use akort_proto::v1;
 use parking_lot::Mutex;
+use rusqlite::{OptionalExtension, params};
 
 use super::hibernation::{Exit, HeldPass, HibernationError, Hibernator, WakeOutcome};
 use super::pool::{
@@ -16,7 +17,7 @@ use super::session_store::OutboxClaim;
 use super::session_store::{
     self as store, DispatchBlock, HandleState, SessionHandle, StoreError, TurnFence,
 };
-use super::settle::{TurnLedger, accept_attempt_in_tx};
+use super::settle::{DispatchedGovernance, TurnLedger, accept_attempt_in_tx};
 use crate::Io;
 use crate::authz::{CanonicalRole, effective_role_class};
 use crate::daemon::AkortDaemon;
@@ -28,6 +29,10 @@ use crate::mission::{
     DispatchError, HeldRecovery, OutboxRetry, ReconcileOutcome, SafeRestartBegin, SteerFence,
     begin_safe_restart_in_tx, cancel_phase, resolve_cancel_in_tx, stamp_cancel_in_tx,
     steer_fence_in_tx,
+};
+use crate::routing::governance::{
+    self, ApprovalRequester, ApprovalScope, ApprovalTuple, ApprovedDispatch, ChainEntry,
+    DispatchKind, EffectivePolicy, GovernanceError, GovernanceInput,
 };
 use crate::state::{ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase};
 use crate::storage::Tx;
@@ -202,6 +207,288 @@ struct Warm {
     key: SessionKey,
     session_gen: i64,
     launch: SessionLaunch,
+}
+
+const GOVERNANCE_REFUSAL_PREFIX: &str = "model governance gate refused dispatch: ";
+
+fn plan_node_id_of(state: &crate::state::DaemonState, agent_id: &str) -> Option<String> {
+    if let Some(binding) = state
+        .internal
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.review_binding.as_ref())
+        && !binding.lane_id.is_empty()
+    {
+        return Some(binding.lane_id.clone());
+    }
+    state
+        .rows::<v1::PlanNode>()
+        .values()
+        .find(|node| node.owner == agent_id)
+        .map(|node| node.id.clone())
+}
+
+fn existing_approval(
+    sql: &rusqlite::Connection,
+    input: &GovernanceInput<'_>,
+    tuple: &ApprovalTuple,
+) -> Result<Option<ApprovedDispatch>, GovernanceError> {
+    let generation = i64::try_from(tuple.account_generation()).unwrap_or(i64::MAX);
+    let revision = i64::try_from(tuple.policy_revision()).unwrap_or(i64::MAX);
+    let grant = sql
+        .prepare_cached(
+            "SELECT grant_id, scope FROM model_approval_grants
+             WHERE revoked_at_ms IS NULL
+               AND role = ?1 AND route_spec = ?2 AND selected_model = ?3 AND reasoning_effort = ?4
+               AND account_id = ?5 AND account_generation = ?6 AND policy_revision = ?7
+               AND ((scope = 'mission' AND mission_id = ?8) OR (scope = 'role' AND mission_id IS NULL))
+             ORDER BY scope = 'role', grant_id LIMIT 1",
+        )?
+        .query_row(
+            params![
+                input.role,
+                tuple.route_spec(),
+                tuple.selected_model(),
+                tuple.reasoning_effort(),
+                tuple.account_id(),
+                generation,
+                revision,
+                input.requester.mission_id,
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if let Some((approval_id, scope)) = grant {
+        let scope = match scope.as_str() {
+            "mission" => ApprovalScope::Mission,
+            "role" => ApprovalScope::Role,
+            _ => return Ok(None),
+        };
+        return Ok(Some(ApprovedDispatch {
+            approval_id,
+            scope,
+            tuple: tuple.clone(),
+        }));
+    }
+    let binding = sql
+        .prepare_cached(
+            "SELECT approval_id FROM model_approval_bindings
+             WHERE state = 'approved' AND scope = 'once'
+               AND role = ?1 AND route_spec = ?2 AND selected_model = ?3 AND reasoning_effort = ?4
+               AND account_id = ?5 AND account_generation = ?6 AND policy_revision = ?7
+               AND requester_mission_id = ?8 AND requester_agent_id = ?9
+               AND requester_mission_id <> '' AND requester_agent_id <> ''
+             LIMIT 1",
+        )?
+        .query_row(
+            params![
+                input.role,
+                tuple.route_spec(),
+                tuple.selected_model(),
+                tuple.reasoning_effort(),
+                tuple.account_id(),
+                generation,
+                revision,
+                input.requester.mission_id,
+                input.requester.agent_id,
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(binding.map(|approval_id| ApprovedDispatch {
+        approval_id,
+        scope: ApprovalScope::Once,
+        tuple: tuple.clone(),
+    }))
+}
+
+fn refused(reason: impl std::fmt::Display) -> StoreError {
+    StoreError::Writer(format!("{GOVERNANCE_REFUSAL_PREFIX}{reason}"))
+}
+
+pub(super) fn gate_error(error: StoreError) -> DispatchError {
+    match error {
+        StoreError::Blocked(block) => block_error(block),
+        StoreError::Writer(message) if message.starts_with(GOVERNANCE_REFUSAL_PREFIX) => {
+            DispatchError::NotExecuted(message)
+        }
+        error => DispatchError::NotExecuted(format!("{GOVERNANCE_REFUSAL_PREFIX}{error}")),
+    }
+}
+
+fn present(value: &str) -> Option<&str> {
+    (!value.is_empty()).then_some(value)
+}
+
+/// The consuming pre-dispatch gate, run in the writer tx right before `deliver_turn`: the delivery fence first, so a
+/// stale claim, moved pin or Stop fails before any once approval is spent, then the live governance gate.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn admit_in_tx(
+    tx: &mut Tx,
+    intent: &AgentDispatch,
+    auth: &store::DispatchAuthorization,
+    key: &SessionKey,
+    session_gen: i64,
+    launch: &SessionLaunch,
+    kind: DispatchKind,
+) -> Result<DispatchedGovernance, StoreError> {
+    store::revalidate_delivery(tx, auth, key, session_gen, launch).map_err(StoreError::Blocked)?;
+    gate_in_tx(tx, &intent.agent_id, kind)
+}
+
+/// Why a probe's savepoint unwound: every outcome rolls back, so the probe never writes.
+enum Probe {
+    Admitted,
+    Refused(StoreError),
+    Storage(crate::error::DaemonError),
+}
+
+impl From<crate::error::DaemonError> for Probe {
+    fn from(error: crate::error::DaemonError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+/// The same live gate as `admit_in_tx`, run in a savepoint that always rolls back: refuses an ineligible, unapproved
+/// or unenforceable dispatch without consuming a once approval or recording a pending binding.
+pub(super) fn probe_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    kind: DispatchKind,
+) -> Result<Result<(), DispatchError>, StoreError> {
+    let unwound = tx
+        .savepoint(|tx| -> Result<std::convert::Infallible, Probe> {
+            match gate_in_tx(tx, agent_id, kind) {
+                Ok(_) => Err(Probe::Admitted),
+                Err(error) => Err(Probe::Refused(error)),
+            }
+        })
+        .map_err(|error| StoreError::Writer(error.to_string()))?;
+    match unwound {
+        Err(Probe::Admitted) => Ok(Ok(())),
+        Err(Probe::Refused(error)) => Ok(Err(gate_error(error))),
+        Err(Probe::Storage(error)) => Err(StoreError::Writer(error.to_string())),
+        Ok(never) => match never {},
+    }
+}
+
+/// The live governance gate for `agent_id`'s pin: exact route identity, honored effort, legacy account source,
+/// live eligibility and the policy recheck (consuming a once approval last); fails closed on anything missing.
+fn gate_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    kind: DispatchKind,
+) -> Result<DispatchedGovernance, StoreError> {
+    let agent = tx
+        .get::<v1::Agent>(agent_id)
+        .cloned()
+        .ok_or_else(|| refused(format_args!("agent {agent_id} has no row")))?;
+    let pin = tx
+        .get::<v1::Pin>(agent_id)
+        .cloned()
+        .ok_or_else(|| refused(format_args!("agent {agent_id} has no route pin")))?;
+    let route = pin
+        .route
+        .clone()
+        .ok_or_else(|| refused(format_args!("agent {agent_id} has no route")))?;
+    let meta = tx.internal_ref().agents.get(agent_id);
+    let mission_id = meta.map(|meta| meta.mission_id.clone()).unwrap_or_default();
+    let route_ordinal = meta.map_or(0, |meta| meta.route_ordinal);
+    let (Some(_), Some(_), Some(_), Some(_)) = (
+        present(&route.model_key),
+        present(&agent.role_key),
+        present(&mission_id),
+        present(&pin.account_key),
+    ) else {
+        return Err(refused(format_args!(
+            "agent {agent_id} has no complete route identity (model, role, mission, account)"
+        )));
+    };
+    if route
+        .effort_key
+        .as_deref()
+        .is_some_and(|effort| !effort.is_empty())
+    {
+        return Err(refused(
+            "reasoning effort cannot be enforced by the runtime adapter",
+        ));
+    }
+    let chain_entry = if route_ordinal == 0 {
+        ChainEntry::Standard
+    } else {
+        ChainEntry::FallbackOnly {
+            failover_eligible: true,
+        }
+    };
+    let adapter_key = route.harness_key.clone();
+    let endpoint_fingerprint = (adapter_key == governance::LOCAL_V1_ADAPTER)
+        .then(|| {
+            tx.state()
+                .internal
+                .accounts
+                .get(&pin.account_key)
+                .and_then(|meta| meta.endpoint.as_ref())
+                .or_else(|| tx.state().internal.route_endpoints.get(&pin.account_key))
+        })
+        .flatten()
+        .map(governance::endpoint_fingerprint);
+    let plan_node_id = plan_node_id_of(tx.state(), agent_id);
+    let now_ms = tx.now.timestamp_millis();
+    governance::ensure_legacy_account_source(tx.sql, tx.state(), &pin.account_key, now_ms)
+        .map_err(refused)?;
+    let input = GovernanceInput {
+        kind,
+        requester: ApprovalRequester {
+            mission_id: &mission_id,
+            agent_id,
+        },
+        role: &agent.role_key,
+        route: &route,
+        adapter_key: &adapter_key,
+        dispatch_account_key: &pin.account_key,
+        endpoint_fingerprint: endpoint_fingerprint.as_deref(),
+        chain_entry,
+        standard_primary_model: None,
+    };
+    let live = governance::DispatchLiveState {
+        state: tx.state(),
+        now_ms,
+    };
+    let policy = match governance::recheck_before_dispatch(tx.sql, &input, &live, None, now_ms) {
+        Ok(policy) => policy,
+        Err(GovernanceError::Stale) => {
+            let current_policy = governance::load_policy(tx.sql, &agent.role_key, &route.model_key)
+                .map_err(refused)?;
+            let generation = governance::account_generation(tx.sql, &pin.account_key)
+                .map_err(refused)?
+                .ok_or_else(|| refused(GovernanceError::Stale))?;
+            let tuple = ApprovalTuple::new(
+                &route,
+                &adapter_key,
+                &pin.account_key,
+                endpoint_fingerprint.as_deref(),
+                generation,
+                current_policy.policy_revision,
+            )
+            .map_err(refused)?;
+            let approval = existing_approval(tx.sql, &input, &tuple).map_err(refused)?;
+            governance::recheck_before_dispatch(tx.sql, &input, &live, approval.as_ref(), now_ms)
+                .map_err(refused)?
+        }
+        Err(error) => return Err(refused(error)),
+    };
+    Ok(DispatchedGovernance {
+        policy,
+        mission_id,
+        agent_id: agent_id.to_owned(),
+        plan_node_id,
+        role: agent.role_key,
+        route,
+        adapter_key,
+        account_id: pin.account_key,
+        endpoint_fingerprint,
+        chain_entry,
+    })
 }
 
 /// What a session's first turn needs to build its role instructions, read in the delivery transaction.
@@ -387,6 +674,82 @@ impl PoolRunner {
         self.adapters.get(&key.harness_key).cloned()
     }
 
+    /// Re-validates the delivery fence, then runs the live model-governance gate in the same writer tx (F219/F228).
+    async fn governance_pre_dispatch_gate(
+        &self,
+        intent: &AgentDispatch,
+        auth: &store::DispatchAuthorization,
+        warm: &Warm,
+        authorized: bool,
+    ) -> Result<DispatchedGovernance, DispatchError> {
+        let (intent, auth, key, session_gen, launch) = (
+            intent.clone(),
+            auth.clone(),
+            warm.key.clone(),
+            warm.session_gen,
+            warm.launch.clone(),
+        );
+        let kind = if authorized {
+            DispatchKind::WarmReuse
+        } else {
+            DispatchKind::FreshLaunch
+        };
+        store::write(&self.daemon, move |tx| {
+            admit_in_tx(tx, &intent, &auth, &key, session_gen, &launch, kind)
+        })
+        .await
+        .map_err(gate_error)
+    }
+
+    /// F519: the `Restarter` probes governance after its claim and origin checks and spends approvals only in the seed tx.
+    async fn restart(
+        &self,
+        intent: &AgentDispatch,
+        policy: v1::ContextPolicy,
+    ) -> Result<DispatchAck, DispatchError> {
+        let lookup = |key: &SessionKey| self.adapter(key);
+        let outcome = self.restarter(&lookup).dispatch(intent, policy).await;
+        if !self.ledger.tracks(&intent.intent_key) {
+            self.ledger.forget_governance(&intent.intent_key);
+        }
+        outcome
+    }
+
+    /// Verifies the provider-reported model against the policy captured at dispatch (F228/F218).
+    pub async fn verify_executed_model(
+        &self,
+        intent_key: &str,
+        executed_model: &str,
+    ) -> Result<governance::ExecutedModelCheck, GovernanceError> {
+        let Some(gov) = self.ledger.dispatched_governance(intent_key) else {
+            return Err(GovernanceError::Stale);
+        };
+        let executed = executed_model.to_owned();
+        store::write(&self.daemon, move |tx| {
+            let input = gov.input();
+            Ok(governance::record_executed_model_check(
+                tx,
+                &gov.mission_id,
+                gov.plan_node_id.as_deref(),
+                &input,
+                &gov.policy,
+                &executed,
+            ))
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "executed model check transaction failed");
+            GovernanceError::Db(rusqlite::Error::InvalidQuery)
+        })?
+    }
+
+    /// The policy retained for an admitted dispatch, if this runner still holds it.
+    pub fn dispatched_policy(&self, intent_key: &str) -> Option<EffectivePolicy> {
+        self.ledger
+            .dispatched_governance(intent_key)
+            .map(|gov| gov.policy)
+    }
+
     /// First launch of `key` through the hibernator's launch state machine; returns the warm `session_gen`.
     async fn launch(&self, key: &SessionKey, turn: TurnFence) -> Result<i64, DispatchError> {
         launched(
@@ -513,6 +876,22 @@ impl PoolRunner {
             )
             .await
             .map_err(block_error)?;
+        let governance = match self
+            .governance_pre_dispatch_gate(intent, auth, &warm, authorized)
+            .await
+        {
+            Ok(governance) => governance,
+            Err(error) => {
+                self.release_reserved(&intent.agent_id, &intent.intent_key)
+                    .await;
+                return Err(Failed {
+                    error,
+                    delivered: None,
+                });
+            }
+        };
+        self.ledger
+            .record_dispatched_governance(&intent.intent_key, governance);
         let delivery = Delivery {
             key: warm.key,
             session_gen: warm.session_gen,
@@ -1281,6 +1660,7 @@ impl PoolRunner {
                     })
                 }
                 TurnReconcile::NotExecuted => {
+                    self.ledger.forget(&delivery.attempt.intent_key);
                     self.release_reserved(&delivery.key.agent_id, &delivery.attempt.intent_key)
                         .await;
                     ReconcileOutcome::NotExecuted
@@ -1297,10 +1677,7 @@ impl AgentRunner for PoolRunner {
             self.attempts.lock().remove(&intent.intent_key);
             match &intent.action {
                 AgentDispatchAction::RestartAgent { context_policy } => {
-                    let lookup = |key: &SessionKey| self.adapter(key);
-                    self.restarter(&lookup)
-                        .dispatch(&intent, *context_policy)
-                        .await
+                    self.restart(&intent, *context_policy).await
                 }
                 AgentDispatchAction::CancelTurn { attempt } => {
                     self.cancel_stopped(&intent, attempt).await
@@ -1465,6 +1842,7 @@ mod tests {
     };
     use crate::harness::session_store::test_support::{self as ts, TempDir};
     use crate::harness::settle::SettlementBridge;
+    use crate::harness::transcript::Output;
     use crate::harness::workspace::{LaunchSpecSource, WorkspaceError};
     use crate::mission::{AgentOutboxPayload, OUTBOX_KIND_SEND, send_intent_key};
 
@@ -1669,6 +2047,39 @@ mod tests {
         })
     }
 
+    /// Pins `key` with a complete governed route identity: model, role, mission and an active account.
+    async fn pin_governed(daemon: &AkortDaemon, key: &SessionKey) {
+        ts::pin(daemon, key).await;
+        let key = key.clone();
+        store::write(daemon, move |tx| {
+            let mut pin = tx.get::<v1::Pin>(&key.agent_id).cloned().unwrap();
+            if let Some(route) = pin.route.as_mut() {
+                route.model_key = "claude-sonnet".into();
+                route.pool_key = "claude-pool".into();
+            }
+            tx.put(pin);
+            let mut agent = tx.get::<v1::Agent>(&key.agent_id).cloned().unwrap();
+            agent.role_key = "test-worker".into();
+            tx.put(agent);
+            if let Some(meta) = tx.internal().agents.get_mut(&key.agent_id) {
+                meta.mission_id = "m1".into();
+            }
+            if tx.get::<v1::Account>(&key.account_key).is_none() {
+                tx.put(v1::Account {
+                    r#ref: Some(tx.make_ref("accounts", &key.account_key, 1)),
+                    harness_key: key.harness_key.clone(),
+                    label: key.account_key.clone(),
+                    status: Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+                    health: Some(v1::AccountHealth::Healthy as i32),
+                    ..Default::default()
+                });
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
     struct FixedSpec(Result<PathBuf, WorkspaceError>);
 
     impl LaunchSpecSource for FixedSpec {
@@ -1717,7 +2128,7 @@ mod tests {
         })
         .await
         .unwrap();
-        ts::pin(&daemon, &key).await;
+        pin_governed(&daemon, &key).await;
         let adapter = TurnAdapter::accepting();
         let registry = AdapterRegistry::empty().with(adapter.clone());
         let hibernator = Arc::new(
@@ -1754,6 +2165,16 @@ mod tests {
             handle.launch_marker = store::LaunchMarker::Running;
             handle.session_bind_token = Some("bind-1".into());
             ts::seed(&self.daemon, handle).await;
+        }
+
+        fn open_attempt_cleared(&self) -> bool {
+            self.daemon.read(|state| {
+                state
+                    .internal
+                    .agents
+                    .get("a1")
+                    .is_some_and(|meta| meta.active_attempt.is_none())
+            })
         }
 
         async fn enqueue_send(&self, text: &str) -> String {
@@ -2206,7 +2627,7 @@ mod tests {
         let rig = rig("runner-pin-moved", no_spec()).await;
         rig.warm().await;
         let claimed = rig.dispatch(send("hi")).await;
-        ts::pin(&rig.daemon, &rig.key).await;
+        pin_governed(&rig.daemon, &rig.key).await;
 
         let result = rig.runner.dispatch(claimed).await;
 
@@ -2278,7 +2699,7 @@ mod tests {
         );
         assert!(rig.adapter.turns().is_empty());
 
-        ts::pin(&rig.daemon, &rig.key).await;
+        pin_governed(&rig.daemon, &rig.key).await;
         rig.enqueue_command("cmd-2", "after the fix").await;
         assert_eq!(
             rig.hibernator.await_dispatchable("a1").await,
@@ -2463,5 +2884,456 @@ mod tests {
             rig.runner.reconcile("never-seen").await,
             Ok(ReconcileOutcome::Uncertain(_))
         ));
+    }
+
+    async fn edit_identity(
+        daemon: &AkortDaemon,
+        edit: impl FnOnce(&mut v1::Agent, &mut v1::RouteTarget, &mut crate::state::AgentMeta)
+        + Send
+        + 'static,
+    ) {
+        store::write(daemon, move |tx| {
+            let mut agent = tx.get::<v1::Agent>("a1").cloned().unwrap();
+            let mut pin = tx.get::<v1::Pin>("a1").cloned().unwrap();
+            let mut meta = tx.internal_ref().agents.get("a1").cloned().unwrap();
+            edit(&mut agent, pin.route.as_mut().unwrap(), &mut meta);
+            tx.put(agent);
+            tx.put(pin);
+            tx.internal().agents.insert("a1".into(), meta);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn mismatch_events(daemon: &AkortDaemon) -> i64 {
+        store::write(daemon, |tx| {
+            Ok(tx.sql.query_row(
+                "SELECT COUNT(*) FROM guardrail_events WHERE kind = 'executed_model_mismatch'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .unwrap()
+    }
+
+    fn executed(model: &str) -> crate::mcp::advisories::UsageSample {
+        crate::mcp::advisories::UsageSample {
+            call: Some(crate::mcp::advisories::CallUsage {
+                call_key: "call-1".into(),
+                model_key: model.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gate_fails_closed_on_missing_identity_and_unhonored_effort() {
+        type Edit = fn(&mut v1::Agent, &mut v1::RouteTarget, &mut crate::state::AgentMeta);
+        let cases: [(&str, Edit, &str); 4] = [
+            (
+                "model",
+                |_, route, _| route.model_key.clear(),
+                "route identity",
+            ),
+            (
+                "role",
+                |agent, _, _| agent.role_key.clear(),
+                "route identity",
+            ),
+            (
+                "mission",
+                |_, _, meta| meta.mission_id.clear(),
+                "route identity",
+            ),
+            (
+                "effort",
+                |_, route, _| route.effort_key = Some("high".into()),
+                "reasoning effort cannot be enforced by the runtime adapter",
+            ),
+        ];
+        for (label, edit, expected) in cases {
+            let rig = rig(&format!("runner-gate-{label}"), no_spec()).await;
+            rig.warm().await;
+            edit_identity(&rig.daemon, edit).await;
+            let intent = rig.dispatch(send("hello")).await;
+
+            let result = rig.runner.dispatch(intent).await;
+
+            assert!(
+                matches!(&result, Err(DispatchError::NotExecuted(reason)) if reason.contains(expected)),
+                "{label}: {result:?}"
+            );
+            assert!(rig.adapter.turns().is_empty(), "{label}: never delivered");
+            assert!(rig.runner.dispatched_policy("intent-1").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_account_still_delivers_on_its_existing_pin() {
+        let rig = rig("runner-gate-full", no_spec()).await;
+        rig.warm().await;
+        store::write(&rig.daemon, |tx| {
+            let mut account = tx.get::<v1::Account>("acct").cloned().unwrap();
+            account.slots_used = Some(1);
+            account.slots_total = Some(1);
+            tx.put(account);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        rig.enqueue_send("hello").await;
+
+        let report = rig.drain().await;
+
+        assert_eq!((report.settled, report.failed), (1, 0), "{report:?}");
+        assert_eq!(rig.adapter.turns().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_restart_is_gated_before_any_retire_launch_or_seed() {
+        let rig = rig("runner-gate-restart", no_spec()).await;
+        rig.warm().await;
+        edit_identity(&rig.daemon, |_, route, _| {
+            route.effort_key = Some("high".into())
+        })
+        .await;
+        let restart = rig
+            .dispatch(AgentDispatchAction::RestartAgent {
+                context_policy: v1::ContextPolicy::Fresh,
+            })
+            .await;
+
+        let result = rig.runner.dispatch(restart).await;
+
+        assert!(
+            matches!(&result, Err(DispatchError::NotExecuted(reason)) if reason.contains("reasoning effort")),
+            "{result:?}"
+        );
+        assert!(rig.adapter.turns().is_empty());
+        assert!(
+            rig.adapter.inner.calls().is_empty(),
+            "nothing retired or launched"
+        );
+        assert!(rig.runner.dispatched_policy("intent-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_strict_executed_model_mismatch_fails_the_agent_without_settling() {
+        let rig = rig("runner-mismatch-strict", no_spec()).await;
+        rig.warm().await;
+        edit_identity(&rig.daemon, |agent, _, _| {
+            agent.role_key = "reviewer".into()
+        })
+        .await;
+        rig.enqueue_send("hello").await;
+        assert_eq!(rig.drain().await.settled, 1);
+        let attempt = rig.adapter.turns()[0].1.attempt.clone();
+        assert!(rig.runner.dispatched_policy(&attempt.intent_key).is_some());
+        let rows = transcript_rows(&rig.daemon);
+
+        rig.ledger
+            .record_usage("a1", &attempt, executed("some-other-model"));
+        rig.ledger
+            .push_output("a1", &attempt, Output::Text("untrusted output".into()))
+            .await;
+        let ticket = rig.ledger.ticket(&attempt.intent_key).expect("delivered");
+        SettlementBridge::new(rig.ledger.clone())
+            .on_turn_settled("a1", &attempt, TurnOutcome::Completed)
+            .await;
+
+        assert_eq!(
+            ticket.wait().await,
+            Some(crate::harness::settle::Settled::MismatchBlocked)
+        );
+        assert_eq!(
+            mismatch_events(&rig.daemon).await,
+            1,
+            "the guardrail commits"
+        );
+        assert_eq!(
+            transcript_rows(&rig.daemon),
+            rows,
+            "F521: the unverified terminal output is never committed"
+        );
+        assert_eq!(
+            turn_state(&rig.daemon),
+            (Some(v1::AgentState::Failed), "turn-a1-1".into(), true)
+        );
+        assert!(rig.open_attempt_cleared());
+        assert!(
+            rig.runner.dispatched_policy(&attempt.intent_key).is_none(),
+            "F532: the settle evicts the dispatched governance"
+        );
+    }
+
+    fn transcript_rows(daemon: &AkortDaemon) -> usize {
+        daemon.read(|state| state.rows::<v1::TranscriptItem>().len())
+    }
+
+    #[tokio::test]
+    async fn a_strict_turn_without_executed_model_evidence_fails_closed() {
+        let rig = rig("runner-mismatch-unreported", no_spec()).await;
+        rig.warm().await;
+        edit_identity(&rig.daemon, |agent, _, _| {
+            agent.role_key = "reviewer".into()
+        })
+        .await;
+        rig.enqueue_send("hello").await;
+        assert_eq!(rig.drain().await.settled, 1);
+        let attempt = rig.adapter.turns()[0].1.attempt.clone();
+        let rows = transcript_rows(&rig.daemon);
+
+        rig.ledger.record_usage("a1", &attempt, executed(""));
+        rig.ledger
+            .push_output("a1", &attempt, Output::Text("untrusted output".into()))
+            .await;
+        let ticket = rig.ledger.ticket(&attempt.intent_key).expect("delivered");
+        SettlementBridge::new(rig.ledger.clone())
+            .on_turn_settled("a1", &attempt, TurnOutcome::Completed)
+            .await;
+
+        assert_eq!(
+            ticket.wait().await,
+            Some(crate::harness::settle::Settled::MismatchBlocked)
+        );
+        let executed_model: String = store::write(&rig.daemon, |tx| {
+            Ok(tx.sql.query_row(
+                "SELECT json_extract(detail, '$.executed_model') FROM guardrail_events
+                 WHERE kind = 'executed_model_mismatch'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            executed_model, "",
+            "missing evidence is recorded as the empty model"
+        );
+        assert_eq!(transcript_rows(&rig.daemon), rows);
+        assert_eq!(
+            turn_state(&rig.daemon),
+            (Some(v1::AgentState::Failed), "turn-a1-1".into(), true)
+        );
+        assert!(rig.open_attempt_cleared());
+    }
+
+    #[tokio::test]
+    async fn a_lenient_turn_without_executed_model_evidence_settles_unrecorded() {
+        let rig = rig("runner-lenient-unreported", no_spec()).await;
+        rig.warm().await;
+        rig.enqueue_send("hello").await;
+        assert_eq!(rig.drain().await.settled, 1);
+        let attempt = rig.adapter.turns()[0].1.attempt.clone();
+        let rows = transcript_rows(&rig.daemon);
+
+        rig.ledger
+            .push_output("a1", &attempt, Output::Text("output".into()))
+            .await;
+        let ticket = rig.ledger.ticket(&attempt.intent_key).expect("delivered");
+        SettlementBridge::new(rig.ledger.clone())
+            .on_turn_settled("a1", &attempt, TurnOutcome::Completed)
+            .await;
+
+        assert_eq!(
+            ticket.wait().await,
+            Some(crate::harness::settle::Settled::Settled)
+        );
+        assert_eq!(mismatch_events(&rig.daemon).await, 0);
+        assert!(transcript_rows(&rig.daemon) > rows, "the output commits");
+    }
+
+    /// Gates (`test-worker`, `claude-sonnet`) on owner approval and approves one `Once` binding for `a1`'s live pin.
+    async fn approve_once(daemon: &AkortDaemon) {
+        store::write(daemon, |tx| {
+            let now_ms = tx.now.timestamp_millis();
+            governance::put_policy(tx.sql, "test-worker", "claude-sonnet", true, None, now_ms)
+                .map_err(refused)?;
+            governance::ensure_legacy_account_source(tx.sql, tx.state(), "acct", now_ms)
+                .map_err(refused)?;
+            let route = tx.get::<v1::Pin>("a1").unwrap().route.clone().unwrap();
+            let input = GovernanceInput {
+                kind: DispatchKind::FreshLaunch,
+                requester: ApprovalRequester {
+                    mission_id: "m1",
+                    agent_id: "a1",
+                },
+                role: "test-worker",
+                route: &route,
+                adapter_key: &route.harness_key,
+                dispatch_account_key: "acct",
+                endpoint_fingerprint: None,
+                chain_entry: ChainEntry::Standard,
+                standard_primary_model: None,
+            };
+            let live = governance::DispatchLiveState {
+                state: tx.state(),
+                now_ms,
+            };
+            let decision = governance::evaluate(tx.sql, &input, &live, now_ms).map_err(refused)?;
+            let governance::GovernanceDecision::NeedsOwnerApproval {
+                approval_id, tuple, ..
+            } = decision
+            else {
+                panic!("the gated route needs the owner: {decision:?}");
+            };
+            governance::decide_approval(
+                tx.sql,
+                "test-worker",
+                &approval_id,
+                &tuple,
+                true,
+                "owner",
+                now_ms,
+            )
+            .map_err(refused)
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn binding_states(daemon: &AkortDaemon) -> Vec<String> {
+        store::write(daemon, |tx| {
+            let mut statement = tx
+                .sql
+                .prepare("SELECT state FROM model_approval_bindings ORDER BY approval_id")?;
+            let states = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(states)
+        })
+        .await
+        .unwrap()
+    }
+
+    fn restart_policy() -> AgentDispatchAction {
+        AgentDispatchAction::RestartAgent {
+            context_policy: v1::ContextPolicy::Fresh,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_restart_never_spends_a_once_approval() {
+        let dir = TempDir::new("runner-restart-stale-cwd");
+        let rig = rig("runner-restart-stale", FixedSpec(Ok(dir.0.clone()))).await;
+        approve_once(&rig.daemon).await;
+        let restart = rig.dispatch(restart_policy()).await;
+        rig.daemon
+            .host(|tx| {
+                tx.sql
+                    .execute(
+                        "UPDATE outbox SET claim_generation = 2 WHERE intent_key = 'intent-1'",
+                        [],
+                    )
+                    .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let stale = rig.runner.dispatch(restart.clone()).await;
+
+        assert!(stale.is_err(), "{stale:?}");
+        assert_eq!(binding_states(&rig.daemon).await, ["approved"]);
+        assert!(rig.adapter.inner.calls().is_empty());
+        assert!(rig.adapter.turns().is_empty());
+
+        let current = rig
+            .runner
+            .dispatch(AgentDispatch {
+                claim_generation: 2,
+                ..restart
+            })
+            .await;
+
+        assert!(current.is_ok(), "{current:?}");
+        assert_eq!(rig.adapter.turns().len(), 1);
+        assert_eq!(
+            binding_states(&rig.daemon).await,
+            ["used"],
+            "the seed tx spends the approval"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_whose_quota_runs_out_during_relaunch_is_refused_before_the_seed() {
+        let dir = TempDir::new("runner-restart-quota-cwd");
+        let rig = rig("runner-restart-quota", FixedSpec(Ok(dir.0.clone()))).await;
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        *rig.adapter.hold_spawn.lock() = Some((entered.clone(), release.clone()));
+        let restart = rig.dispatch(restart_policy()).await;
+
+        let exhaust = async {
+            entered.notified().await;
+            store::write(&rig.daemon, |tx| {
+                tx.put(v1::QuotaWindow {
+                    r#ref: Some(tx.make_ref("quotas", "quota-acct-5h", 1)),
+                    account_key: "acct".into(),
+                    window_key: "five_hour".into(),
+                    used_fraction: 1.0,
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+            release.notify_one();
+        };
+        let (result, ()) = tokio::join!(rig.runner.dispatch(restart), exhaust);
+
+        assert!(
+            matches!(&result, Err(DispatchError::NotExecuted(reason)) if reason.starts_with(GOVERNANCE_REFUSAL_PREFIX)),
+            "{result:?}"
+        );
+        assert_eq!(rig.adapter.inner.launch_specs().len(), 1, "relaunched");
+        assert!(rig.adapter.turns().is_empty(), "never seeded");
+        assert!(rig.open_attempt_cleared());
+        let phase = store::write(&rig.daemon, |tx| {
+            Ok(store::restart_row(tx, "intent-1")?
+                .and_then(|row| row.envelopes.progress)
+                .map(|progress| (progress.phase, progress.seed_attempts)))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            phase,
+            Some((crate::mission::RestartPhase::Retired, 0)),
+            "back to its pre-seed phase, uncounted"
+        );
+        assert!(rig.runner.dispatched_policy("intent-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_lenient_executed_model_mismatch_is_surfaced_and_settles() {
+        let rig = rig("runner-mismatch-lenient", no_spec()).await;
+        rig.warm().await;
+        rig.enqueue_send("hello").await;
+        assert_eq!(rig.drain().await.settled, 1);
+        let attempt = rig.adapter.turns()[0].1.attempt.clone();
+
+        rig.ledger
+            .record_usage("a1", &attempt, executed("some-other-model"));
+        let ticket = rig.ledger.ticket(&attempt.intent_key).expect("delivered");
+        SettlementBridge::new(rig.ledger.clone())
+            .on_turn_settled("a1", &attempt, TurnOutcome::Completed)
+            .await;
+
+        assert_eq!(
+            ticket.wait().await,
+            Some(crate::harness::settle::Settled::Settled)
+        );
+        assert_eq!(mismatch_events(&rig.daemon).await, 1);
+        assert_eq!(
+            turn_state(&rig.daemon),
+            (Some(v1::AgentState::Waiting), "turn-a1-1".into(), true)
+        );
+        assert!(rig.runner.dispatched_policy(&attempt.intent_key).is_none());
     }
 }

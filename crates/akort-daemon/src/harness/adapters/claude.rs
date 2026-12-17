@@ -88,7 +88,7 @@ struct Session {
     agent_id: String,
     /// The launch's own identity; every usage sample carries it, never the live session's.
     identity: SampleSession,
-    /// The launch's `--model`, else the one claude's init reports.
+    /// The model claude last reported in a session init; empty until reported.
     model: Mutex<String>,
     external_session_id: String,
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
@@ -114,6 +114,8 @@ struct Queued {
     cancel_requested: bool,
     /// Provider failure evidence seen while this attempt ran.
     evidence: Evidence,
+    /// Distinct provider-reported models observed during this attempt.
+    reported_models: Vec<String>,
 }
 
 /// Structured outage evidence of one attempt; any later healthy event of the attempt clears it.
@@ -270,7 +272,7 @@ impl ClaudeCli {
         let session = Arc::new(Session {
             agent_id: key.agent_id.clone(),
             identity: key.sample_session(binding.session_gen),
-            model: Mutex::new(spec.model.clone().unwrap_or_default()),
+            model: Mutex::new(String::new()),
             external_session_id,
             stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
             child: tokio::sync::Mutex::new(child),
@@ -438,6 +440,7 @@ impl RuntimeAdapter for ClaudeCli {
                         attempt: attempt.clone(),
                         cancel_requested: false,
                         evidence: Evidence::default(),
+                        reported_models: Vec::new(),
                     });
                 }
                 let written = match stdin.as_mut() {
@@ -670,6 +673,7 @@ async fn handle_event(session: &Session, event: &Value, observer: Option<&dyn Tu
         let mut book = session.book.lock();
         book.queue.front_mut().map(|queued| {
             note_evidence(&mut queued.evidence, event);
+            note_turn_models(&mut queued.reported_models, event);
             queued.attempt.clone()
         })
     };
@@ -683,11 +687,8 @@ async fn handle_event(session: &Session, event: &Value, observer: Option<&dyn Tu
                     "claude init reported a different session id"
                 );
             }
-            let mut model = session.model.lock();
-            if model.is_empty()
-                && let Some(reported) = str_at(event, "model")
-            {
-                reported.clone_into(&mut model);
+            if let Some(reported) = str_at(event, "model").filter(|model| !model.is_empty()) {
+                reported.clone_into(&mut session.model.lock());
             }
         }
         (Some("assistant"), _) => {
@@ -793,6 +794,33 @@ fn note_evidence(evidence: &mut Evidence, event: &Value) {
     }
 }
 
+fn note_model(models: &mut Vec<String>, model: Option<&str>) {
+    if let Some(model) = model.filter(|model| !model.is_empty())
+        && !models.iter().any(|seen| seen == model)
+    {
+        models.push(model.to_owned());
+    }
+}
+
+/// Collects the provider-reported model of an `assistant` or `result` event for the running attempt.
+fn note_turn_models(models: &mut Vec<String>, event: &Value) {
+    match str_at(event, "type") {
+        Some("assistant") => note_model(
+            models,
+            event.pointer("/message/model").and_then(Value::as_str),
+        ),
+        Some("result") => {
+            note_model(models, str_at(event, "model"));
+            if let Some(usage) = event.get("modelUsage").and_then(Value::as_object) {
+                for model in usage.keys() {
+                    note_model(models, Some(model));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Epoch seconds, or milliseconds when the value is too large to be seconds.
 fn epoch_to_utc(raw: i64) -> Option<DateTime<Utc>> {
     let seconds = if raw > 100_000_000_000 {
@@ -827,34 +855,64 @@ async fn settle(
             call,
         )
     });
-    let (settled, next_cancelled, sample, evidence) = {
+    let (settled, next_cancelled, samples, evidence) = {
         let mut book = session.book.lock();
         let Some(mut settled) = book.queue.pop_front() else {
             tracing::warn!(session = %session.external_session_id, "claude result with no delivered turn");
             return;
         };
         let evidence = std::mem::take(&mut settled.evidence);
-        let sample = usage.map(|(billed_input, call)| {
-            book.cumulative_input_tokens += billed_input;
-            UsageSample {
-                context_tokens: book.context_tokens,
-                cumulative_input_tokens: book.cumulative_input_tokens,
-                elapsed: Duration::from_millis(
-                    event
-                        .get("duration_ms")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                ),
+        let mut models = std::mem::take(&mut settled.reported_models);
+        let session_model = session.model.lock().clone();
+        if !session_model.is_empty() && !models.iter().any(|seen| seen == &session_model) {
+            models.push(session_model);
+        }
+        let elapsed = Duration::from_millis(
+            event
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        let samples = if usage.is_some() || !models.is_empty() {
+            if let Some((billed_input, _)) = &usage {
+                book.cumulative_input_tokens += billed_input;
+            }
+            let (context_tokens, cumulative_input_tokens) =
+                (book.context_tokens, book.cumulative_input_tokens);
+            let mut samples: Vec<UsageSample> = models
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(idx, model)| UsageSample {
+                    context_tokens,
+                    cumulative_input_tokens,
+                    elapsed,
+                    session: Some(session.identity.clone()),
+                    call: Some(CallUsage {
+                        call_key: format!("{}#model-{idx}", settled.attempt.intent_key),
+                        model_key: model.clone(),
+                        ..CallUsage::default()
+                    }),
+                })
+                .collect();
+            let call = usage.map(|(_, call)| call).unwrap_or_default();
+            samples.push(UsageSample {
+                context_tokens,
+                cumulative_input_tokens,
+                elapsed,
                 session: Some(session.identity.clone()),
                 call: Some(CallUsage {
                     call_key: settled.attempt.intent_key.clone(),
-                    model_key: session.model.lock().clone(),
+                    model_key: models.first().cloned().unwrap_or_default(),
                     ..call
                 }),
-            }
-        });
+            });
+            samples
+        } else {
+            Vec::new()
+        };
         let next_cancelled = book.queue.front().is_some_and(|next| next.cancel_requested);
-        (settled, next_cancelled, sample, evidence)
+        (settled, next_cancelled, samples, evidence)
     };
     if next_cancelled && let Err(error) = send_interrupt(session).await {
         tracing::warn!(session = %session.external_session_id, %error, "could not interrupt a cancelled turn");
@@ -862,7 +920,7 @@ async fn settle(
     let Some(observer) = observer else {
         return;
     };
-    if let Some(sample) = sample {
+    for sample in samples {
         observer
             .on_attempt_usage(&session.agent_id, &settled.attempt, sample)
             .await;

@@ -1,9 +1,10 @@
 //! The one bounded writer for turn output and settlement: one host tx per tick, each attempt in its own savepoint so a failure is only its own.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use akort_proto::v1;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
@@ -14,6 +15,10 @@ use crate::Io;
 use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, Rejection};
 use crate::mcp::advisories::{CommandSample, UsageSample};
+use crate::routing::governance::{
+    self, ApprovalRequester, ChainEntry, DispatchKind, EffectivePolicy, GovernanceError,
+    GovernanceInput,
+};
 use crate::state::{ActiveAttempt, AgentHold, AttemptKey, AttemptKind, AttemptPhase, HoldReason};
 use crate::storage::Tx;
 
@@ -84,8 +89,10 @@ struct Entry {
     strikes: u32,
     phase: Phase,
     hold_failures: u32,
-    /// Set once poisoned: what the dropped tail would have written.
+    /// Set once poisoned, or once a held strict turn overflows its cap: what the dropped tail would have written.
     truncated: Option<Tally>,
+    /// A strict turn's executed model passed verification; its held output may now be written.
+    model_verified: bool,
 }
 
 /// How a terminal event left the ledger.
@@ -97,6 +104,47 @@ pub enum Settled {
     OutageClosed,
     /// Its own settle failed [`POISON_AFTER`] ticks running; the agent carries a durable `SettleFailed` hold.
     Held,
+    /// A strict executed-model mismatch: the guardrail is recorded, the turn is not settled and the agent is Failed.
+    MismatchBlocked,
+}
+
+/// The admitted dispatch facts and the policy in force when the turn was dispatched (F228).
+#[derive(Debug, Clone)]
+pub(crate) struct DispatchedGovernance {
+    pub(crate) policy: EffectivePolicy,
+    pub(crate) mission_id: String,
+    pub(crate) agent_id: String,
+    pub(crate) plan_node_id: Option<String>,
+    pub(crate) role: String,
+    pub(crate) route: v1::RouteTarget,
+    pub(crate) adapter_key: String,
+    pub(crate) account_id: String,
+    pub(crate) endpoint_fingerprint: Option<String>,
+    pub(crate) chain_entry: ChainEntry,
+}
+
+impl DispatchedGovernance {
+    pub(crate) fn input(&self) -> GovernanceInput<'_> {
+        GovernanceInput {
+            kind: DispatchKind::WarmReuse,
+            requester: ApprovalRequester {
+                mission_id: &self.mission_id,
+                agent_id: &self.agent_id,
+            },
+            role: &self.role,
+            route: &self.route,
+            adapter_key: &self.adapter_key,
+            dispatch_account_key: &self.account_id,
+            endpoint_fingerprint: self.endpoint_fingerprint.as_deref(),
+            chain_entry: self.chain_entry,
+            standard_primary_model: None,
+        }
+    }
+}
+
+/// F559: a reviewer role or a policy-gated model; its output is held unwritten until the executed model verifies.
+fn is_strict_governance(gov: &DispatchedGovernance) -> bool {
+    governance::is_strict_role(&gov.role) || gov.policy.is_gated()
 }
 
 /// Resolves when the attempt's terminal event leaves the ledger in a committed tick; `None` if it was forgotten.
@@ -136,6 +184,8 @@ struct Slice {
     whole: usize,
     partial: usize,
     terminal: Option<Terminal>,
+    /// The terminal evidence the executed model is verified against before this slice writes anything.
+    verify: Option<Terminal>,
 }
 
 struct Terminal {
@@ -204,6 +254,7 @@ struct Plan {
     pin_generation: u64,
     slice: Option<Slice>,
     hold: Option<HoldPlan>,
+    governance: Option<DispatchedGovernance>,
 }
 
 enum Outcome {
@@ -211,6 +262,7 @@ enum Outcome {
         cursor: Cursor,
         writes: RowWrites,
         settled: Option<Settled>,
+        verified: bool,
     },
     Struck,
     Hold(HoldOutcome),
@@ -236,6 +288,8 @@ struct Inner {
 struct Ledger {
     entries: HashMap<String, Entry>,
     total: usize,
+    /// Admitted dispatch facts per intent; evicted when the attempt settles or is forgotten.
+    governance: BTreeMap<String, DispatchedGovernance>,
 }
 
 impl Ledger {
@@ -247,7 +301,19 @@ impl Ledger {
 
     /// Resolves the terminal after its tx committed; a hold's unwritten tail and usage leave memory, recorded only in the hold.
     fn finish(&mut self, key: &str, settled: Settled) {
+        self.governance.remove(key);
         if let Some(entry) = self.remove(key) {
+            if settled == Settled::Settled
+                && entry.phase == Phase::Normal
+                && let Some(tail) = entry.truncated
+            {
+                tracing::warn!(
+                    key,
+                    bytes = tail.bytes,
+                    rows = tail.rows,
+                    "held strict output overflowed its cap; the tail was counted, not written"
+                );
+            }
             for ticket in entry.tickets {
                 let _ = ticket.send(settled);
             }
@@ -326,15 +392,46 @@ impl TurnLedger {
                 phase: Phase::Normal,
                 hold_failures: 0,
                 truncated: None,
+                model_verified: false,
             },
         );
     }
 
     /// The dispatch ended without the runtime owning the turn; its buffers and any held terminal event are dropped unwritten.
     pub fn forget(&self, intent_key: &str) {
-        if self.inner.entries.lock().remove(intent_key).is_some() {
+        let mut ledger = self.inner.entries.lock();
+        ledger.governance.remove(intent_key);
+        if ledger.remove(intent_key).is_some() {
+            drop(ledger);
             self.inner.space.notify_waiters();
         }
+    }
+
+    /// Retains the admitted dispatch facts so the settle verifies the executed model against the dispatched policy.
+    pub(crate) fn record_dispatched_governance(&self, intent_key: &str, gov: DispatchedGovernance) {
+        self.inner
+            .entries
+            .lock()
+            .governance
+            .insert(intent_key.to_owned(), gov);
+    }
+
+    pub(crate) fn dispatched_governance(&self, intent_key: &str) -> Option<DispatchedGovernance> {
+        self.inner
+            .entries
+            .lock()
+            .governance
+            .get(intent_key)
+            .cloned()
+    }
+
+    pub(crate) fn forget_governance(&self, intent_key: &str) {
+        self.inner.entries.lock().governance.remove(intent_key);
+    }
+
+    /// True while `intent_key` has a delivered attempt in the ledger.
+    pub(crate) fn tracks(&self, intent_key: &str) -> bool {
+        self.inner.entries.lock().entries.contains_key(intent_key)
     }
 
     /// The outbox committed the dispatch; buffered output and a held terminal event flush from the next tick. Never waits.
@@ -363,6 +460,10 @@ impl TurnLedger {
             {
                 let mut ledger = self.inner.entries.lock();
                 let total = ledger.total;
+                let strict = ledger
+                    .governance
+                    .get(&attempt.intent_key)
+                    .is_some_and(is_strict_governance);
                 let Some(entry) = matching(&mut ledger, agent_id, attempt) else {
                     tracing::debug!(
                         agent_id,
@@ -406,6 +507,16 @@ impl TurnLedger {
                     ledger.total += charged;
                 }
                 rest = left;
+                // A held strict turn cannot drain before its terminal, so waiting for room would deadlock it.
+                if strict
+                    && let Some(overflow) = rest.take()
+                    && let Some(entry) = matching(&mut ledger, agent_id, attempt)
+                {
+                    entry
+                        .truncated
+                        .get_or_insert_with(|| Tally::after(&entry.cursor))
+                        .add(&overflow);
+                }
             }
             if rest.is_some() {
                 space.await;
@@ -516,6 +627,7 @@ fn slice(entry: &Entry) -> Slice {
         whole: 0,
         partial: 0,
         terminal: None,
+        verify: None,
     };
     let mut budget = TICK_BYTES;
     let last = entry.pending.len().saturating_sub(1);
@@ -541,14 +653,18 @@ fn slice(entry: &Entry) -> Slice {
     let drains = slice.whole == entry.pending.len()
         || (slice.whole == last
             && matches!(entry.pending.back(), Some(Output::Text(text)) if text.len() == slice.partial));
-    if drains {
-        slice.terminal = entry.terminal.as_ref().map(|_| Terminal {
-            usage: entry.usage.clone(),
-            watermark: entry.watermark.clone(),
-            signal: entry.signal.clone(),
-        });
+    if drains && entry.terminal.is_some() {
+        slice.terminal = Some(terminal_of(entry));
     }
     slice
+}
+
+fn terminal_of(entry: &Entry) -> Terminal {
+    Terminal {
+        usage: entry.usage.clone(),
+        watermark: entry.watermark.clone(),
+        signal: entry.signal.clone(),
+    }
 }
 
 /// The hold that replaces the settle: every usage sample, and the whole unwritten tail counted, never written.
@@ -577,18 +693,27 @@ fn truncate(entry: &mut Entry) -> usize {
 }
 
 /// What `entry` does this tick, if anything; the hold is planned only when one more own failure poisons it.
-fn plan(key: &str, entry: &Entry) -> Option<Plan> {
+fn plan(key: &str, entry: &Entry, governance: Option<&DispatchedGovernance>) -> Option<Plan> {
     let ready = entry.started && entry.terminal.is_some();
+    let strict = governance.is_some_and(is_strict_governance);
     let (slice, hold) = match entry.phase {
         Phase::Quarantined => return None,
         _ if !entry.started => return None,
         Phase::Poisoned if ready => (None, Some(hold_plan(entry))),
         Phase::Poisoned => return None,
-        Phase::Normal if entry.pending.is_empty() && !ready => return None,
-        Phase::Normal => (
-            Some(slice(entry)),
-            (ready && entry.strikes + 1 >= POISON_AFTER).then(|| hold_plan(entry)),
-        ),
+        Phase::Normal if !ready && (strict || entry.pending.is_empty()) => return None,
+        Phase::Normal => {
+            let mut next = slice(entry);
+            next.verify = match (governance, strict) {
+                (None, _) => None,
+                (Some(_), true) => (!entry.model_verified).then(|| terminal_of(entry)),
+                (Some(_), false) => next.terminal.as_ref().map(|_| terminal_of(entry)),
+            };
+            (
+                Some(next),
+                (ready && entry.strikes + 1 >= POISON_AFTER).then(|| hold_plan(entry)),
+            )
+        }
     };
     Some(Plan {
         key: key.to_owned(),
@@ -597,6 +722,7 @@ fn plan(key: &str, entry: &Entry) -> Option<Plan> {
         pin_generation: entry.pin_generation,
         slice,
         hold,
+        governance: governance.cloned(),
     })
 }
 
@@ -614,6 +740,64 @@ fn write_slice(
     slice: &Slice,
     outage: Option<&OutageTerminal>,
 ) -> Result<Outcome, DaemonError> {
+    let mut verified = false;
+    if let (Some(evidence), Some(gov)) = (&slice.verify, &plan.governance) {
+        let unwritten = |settled| Outcome::Wrote {
+            cursor: slice.cursor.clone(),
+            writes: RowWrites::default(),
+            settled: Some(settled),
+            verified: false,
+        };
+        let strict = is_strict_governance(gov);
+        match fence(tx, &plan.agent_id, &plan.attempt, plan.pin_generation)? {
+            // F564: a provider that dropped before reporting a model leaves a strict turn unverifiable; the outage still closes it, unwritten.
+            Fence::Current
+                if strict
+                    && evidence.signal.is_some()
+                    && outage.is_some()
+                    && reported_models(&evidence.usage).is_empty() =>
+            {
+                account_in_tx(tx, &plan.agent_id, evidence)?;
+                let settled = settle_in_tx(
+                    tx,
+                    &plan.agent_id,
+                    &plan.attempt,
+                    plan.pin_generation,
+                    evidence,
+                    outage,
+                )?;
+                return Ok(unwritten(settled));
+            }
+            Fence::Current
+                if executed_model_blocked(
+                    tx,
+                    &plan.agent_id,
+                    &plan.attempt,
+                    gov,
+                    &evidence.usage,
+                )? =>
+            {
+                // F521/F559: an unverified model's output never reaches the transcript; its usage and guardrail still commit.
+                account_in_tx(tx, &plan.agent_id, evidence)?;
+                return Ok(unwritten(Settled::MismatchBlocked));
+            }
+            Fence::Current => verified = true,
+            // A strict turn that can no longer be verified is settled unwritten, never published.
+            _ if strict => {
+                account_in_tx(tx, &plan.agent_id, evidence)?;
+                let settled = settle_in_tx(
+                    tx,
+                    &plan.agent_id,
+                    &plan.attempt,
+                    plan.pin_generation,
+                    evidence,
+                    outage,
+                )?;
+                return Ok(unwritten(settled));
+            }
+            _ => {}
+        }
+    }
     let (cursor, writes) = write_in_tx(
         tx,
         ordinals,
@@ -640,6 +824,7 @@ fn write_slice(
         cursor,
         writes,
         settled,
+        verified,
     })
 }
 
@@ -710,7 +895,7 @@ impl Inner {
             ledger
                 .entries
                 .iter()
-                .filter_map(|(key, entry)| plan(key, entry))
+                .filter_map(|(key, entry)| plan(key, entry, ledger.governance.get(key)))
                 .collect()
         };
         let mut report = TickReport::default();
@@ -754,7 +939,9 @@ impl Inner {
                     cursor,
                     writes,
                     settled,
+                    verified,
                 } => {
+                    entry.model_verified |= verified;
                     let slice = plan.slice.as_ref().expect("a written plan has a slice");
                     let drained = entry
                         .pending
@@ -914,7 +1101,8 @@ fn fence(
     })
 }
 
-/// Settles after the read-only pre-check: the outage close, or the turn boundary and its hooks, the attempt cleared, rotation armed.
+/// Settles after the read-only pre-check and `write_slice`'s executed-model check: the outage close, or the turn
+/// boundary and its hooks, the attempt cleared, rotation armed.
 fn settle_in_tx(
     tx: &mut Tx,
     agent_id: &str,
@@ -969,6 +1157,68 @@ fn settle_in_tx(
         )?;
     }
     Ok(Settled::Settled)
+}
+
+/// The distinct models the provider reported; an empty model_key is an unreported field (see `CallUsage`), not an executed model.
+fn reported_models(usage: &[UsageSample]) -> BTreeSet<&str> {
+    usage
+        .iter()
+        .filter_map(|sample| sample.call.as_ref())
+        .map(|call| call.model_key.as_str())
+        .filter(|model| !model.is_empty())
+        .collect()
+}
+
+/// F521: checks every reported model against the dispatched policy; a strict mismatch, missing evidence on a strict or
+/// gated turn, or an unverifiable tuple fails the agent.
+fn executed_model_blocked(
+    tx: &mut Tx,
+    agent_id: &str,
+    attempt: &TurnAttempt,
+    gov: &DispatchedGovernance,
+    usage: &[UsageSample],
+) -> Result<bool, Rejection> {
+    let authorized = gov.input();
+    let mut executed = reported_models(usage);
+    // No evidence verifies as the empty model: a strict or gated turn then fails closed, a lenient one passes unrecorded.
+    if executed.is_empty()
+        && matches!(
+            governance::executed_model_check(&authorized, &gov.policy, ""),
+            Err(GovernanceError::ExecutedModelMismatch(_))
+        )
+    {
+        executed.insert("");
+    }
+    for model in executed {
+        let reason = match governance::record_executed_model_check(
+            tx,
+            &gov.mission_id,
+            gov.plan_node_id.as_deref(),
+            &authorized,
+            &gov.policy,
+            model,
+        ) {
+            Ok(_) => continue,
+            Err(GovernanceError::Db(error)) => {
+                tracing::error!(agent_id, ?attempt, %error, "executed model check not recorded; retried next tick");
+                return Err(crate::error::issue(v1::IssueCode::Unsupported));
+            }
+            Err(error) => error.to_string(),
+        };
+        clear_attempt_in_tx(tx, agent_id, |active| {
+            active.intent_key == attempt.intent_key
+        });
+        if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+            meta.turn_settled = true;
+        }
+        crate::mission::set_agent_state(tx, agent_id, v1::AgentState::Failed)?;
+        if let Some(mission_id) = crate::mission::mission_of_agent(tx.state(), agent_id) {
+            crate::mission::refresh_mission(tx, &mission_id);
+        }
+        tracing::error!(agent_id, ?attempt, %reason, "executed model refused; turn not settled, agent failed");
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// True when `active` is exactly `attempt`: same intent and the same turn it was reserved for.
@@ -1312,6 +1562,7 @@ mod tests {
             phase: Phase::Normal,
             hold_failures: 0,
             truncated: None,
+            model_verified: false,
         }
     }
 
@@ -1361,9 +1612,9 @@ mod tests {
     fn the_hold_is_planned_only_when_one_more_failure_poisons_a_terminal() {
         let mut struck = entry(vec![Output::Text("tail".into()), tool()], true);
         struck.strikes = POISON_AFTER - 2;
-        assert!(plan("i1", &struck).is_some_and(|p| p.hold.is_none()));
+        assert!(plan("i1", &struck, None).is_some_and(|p| p.hold.is_none()));
         struck.strikes = POISON_AFTER - 1;
-        let poisons = plan("i1", &struck).expect("planned");
+        let poisons = plan("i1", &struck, None).expect("planned");
         assert!(poisons.slice.is_some());
         assert_eq!(
             poisons.hold.map(|h| (h.truncated.bytes, h.truncated.rows)),
@@ -1371,7 +1622,7 @@ mod tests {
         );
         struck.terminal = None;
         assert!(
-            plan("i1", &struck).is_some_and(|p| p.hold.is_none()),
+            plan("i1", &struck, None).is_some_and(|p| p.hold.is_none()),
             "no hold before the terminal"
         );
     }
@@ -1380,9 +1631,9 @@ mod tests {
     fn a_poisoned_attempt_plans_only_its_hold_and_a_quarantined_one_nothing() {
         let mut poisoned = entry(Vec::new(), true);
         poisoned.phase = Phase::Poisoned;
-        assert!(plan("i1", &poisoned).is_some_and(|p| p.slice.is_none() && p.hold.is_some()));
+        assert!(plan("i1", &poisoned, None).is_some_and(|p| p.slice.is_none() && p.hold.is_some()));
         poisoned.phase = Phase::Quarantined;
-        assert!(plan("i1", &poisoned).is_none());
+        assert!(plan("i1", &poisoned, None).is_none());
     }
 
     #[test]
@@ -1419,5 +1670,366 @@ mod tests {
             struck.truncated.map(|t| (t.bytes, t.rows)),
             Some((100 + 4 + 2, 2))
         );
+    }
+
+    mod strict {
+        use super::*;
+        use crate::daemon::DaemonConfig;
+        use crate::fixture::ids;
+        use crate::mcp::advisories::CallUsage;
+
+        const AGENT: &str = ids::AGENT_MAP_VIEW;
+
+        struct Rig {
+            dir: std::path::PathBuf,
+            daemon: Arc<AkortDaemon>,
+            ledger: TurnLedger,
+            model: String,
+        }
+
+        impl Drop for Rig {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        async fn rig(name: &str) -> (Rig, TurnAttempt) {
+            let dir = std::env::temp_dir().join(format!("akort-{name}-{}", uuid::Uuid::now_v7()));
+            let daemon = AkortDaemon::open(
+                DaemonConfig::new(&dir)
+                    .with_clock(Arc::new(crate::clock::ManualClock::new(
+                        crate::fixture::at(10, 50),
+                    )))
+                    .with_atlas_seed(),
+            )
+            .expect("open seeded daemon");
+            let gov = daemon
+                .host(|tx| {
+                    let meta = tx.internal().agents.get_mut(AGENT).expect("agent meta");
+                    meta.turn_id = "turn-strict".to_owned();
+                    meta.turn_generation = 1;
+                    meta.turn_settled = false;
+                    let mut row = tx.get::<v1::Agent>(AGENT).cloned().expect("agent");
+                    row.state = Some(v1::AgentState::Running as i32);
+                    tx.put(row);
+                    let pin = tx.get::<v1::Pin>(AGENT).cloned().expect("pin");
+                    let route = pin.route.clone().expect("route");
+                    Ok(DispatchedGovernance {
+                        policy: EffectivePolicy::default_for(&route.model_key),
+                        mission_id: crate::mission::mission_of_agent(tx.state(), AGENT)
+                            .unwrap_or_default(),
+                        agent_id: AGENT.to_owned(),
+                        plan_node_id: None,
+                        role: "reviewer".into(),
+                        adapter_key: route.harness_key.clone(),
+                        route,
+                        account_id: pin.account_key,
+                        endpoint_fingerprint: None,
+                        chain_entry: ChainEntry::Standard,
+                    })
+                })
+                .await
+                .expect("host")
+                .expect("running");
+            let attempt = TurnAttempt {
+                intent_key: format!("intent-{name}"),
+                turn_id: "turn-strict".into(),
+                turn_generation: 1,
+            };
+            let pin = daemon.active_turn(AGENT).expect("pinned agent").1;
+            let ledger = TurnLedger::manual(daemon.clone());
+            ledger.expect(AGENT, &attempt, pin);
+            let model = gov.route.model_key.clone();
+            ledger.record_dispatched_governance(&attempt.intent_key, gov);
+            ledger.started(&attempt.intent_key).await;
+            (
+                Rig {
+                    dir,
+                    daemon,
+                    ledger,
+                    model,
+                },
+                attempt,
+            )
+        }
+
+        impl Rig {
+            fn rows(&self, attempt: &TurnAttempt) -> Vec<v1::TranscriptItem> {
+                let mut rows: Vec<_> = self.daemon.read(|s| {
+                    s.rows::<v1::TranscriptItem>()
+                        .values()
+                        .filter(|item| item.turn_id == attempt.turn_id)
+                        .cloned()
+                        .collect()
+                });
+                rows.sort_by_key(|item| item.ordinal);
+                rows
+            }
+
+            fn text(&self, attempt: &TurnAttempt) -> String {
+                self.rows(attempt)
+                    .into_iter()
+                    .filter_map(|item| match item.body {
+                        Some(v1::transcript_item::Body::Text(text)) => Some(text.text),
+                        _ => None,
+                    })
+                    .collect()
+            }
+
+            fn report(&self, attempt: &TurnAttempt, model: &str) {
+                self.ledger.record_usage(
+                    AGENT,
+                    attempt,
+                    UsageSample {
+                        call: Some(CallUsage {
+                            call_key: "call-1".into(),
+                            model_key: model.into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                );
+            }
+
+            fn finish(&self, attempt: &TurnAttempt) -> SettleTicket {
+                self.ledger.settled(AGENT, attempt, TurnOutcome::Completed);
+                self.ledger.ticket(&attempt.intent_key).expect("tracked")
+            }
+
+            fn state(&self) -> Option<v1::AgentState> {
+                self.daemon.read(|s| {
+                    s.get::<v1::Agent>(AGENT)
+                        .and_then(|agent| agent.state)
+                        .and_then(|raw| v1::AgentState::try_from(raw).ok())
+                })
+            }
+
+            async fn guardrails(&self) -> i64 {
+                self.daemon
+                    .query_ledger(|conn| {
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM guardrail_events WHERE kind = 'executed_model_mismatch'",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .map_err(Into::into)
+                    })
+                    .await
+                    .expect("guardrail count")
+            }
+
+            /// Ticks until the attempt settles, returning every report.
+            async fn drain(&self, ticket: &mut SettleTicket) -> Vec<TickReport> {
+                let mut reports = Vec::new();
+                for _ in 0..DRAIN_TICKS * 4 {
+                    reports.push(self.ledger.tick().await);
+                    if !reports.last().expect("report").terminals.is_empty() {
+                        break;
+                    }
+                }
+                assert!(
+                    ticket.try_settled().is_some()
+                        || !reports.last().expect("report").terminals.is_empty()
+                );
+                reports
+            }
+        }
+
+        fn big_text(bytes: usize) -> String {
+            (0..bytes)
+                .map(|i| char::from(b'a' + (i % 26) as u8))
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn f559_a_strict_turn_publishes_nothing_mid_turn_and_nothing_on_mismatch() {
+            let (rig, attempt) = rig("strict-mid-turn").await;
+            rig.ledger
+                .push_output(AGENT, &attempt, Output::Text("untrusted".into()))
+                .await;
+            rig.ledger.push_output(AGENT, &attempt, tool()).await;
+            let mid = rig.ledger.tick().await;
+            assert_eq!(mid.transactions, 0, "a held strict turn plans nothing");
+            assert!(rig.rows(&attempt).is_empty());
+            rig.report(&attempt, "substituted-model");
+            let mut ticket = rig.finish(&attempt);
+            let done = rig.ledger.tick().await;
+            assert_eq!(
+                done.terminals,
+                vec![(attempt.intent_key.clone(), Settled::MismatchBlocked)]
+            );
+            assert_eq!(ticket.try_settled(), Some(Settled::MismatchBlocked));
+            assert!(rig.rows(&attempt).is_empty(), "zero rows ever committed");
+            assert_eq!(rig.guardrails().await, 1);
+            assert_eq!(rig.state(), Some(v1::AgentState::Failed));
+        }
+
+        #[tokio::test]
+        async fn f559_a_multi_slice_mismatch_is_blocked_on_the_first_slice() {
+            let (rig, attempt) = rig("strict-multi-mismatch").await;
+            rig.ledger
+                .push_output(AGENT, &attempt, Output::Text(big_text(3 * TICK_BYTES)))
+                .await;
+            for _ in 0..3 {
+                rig.ledger.push_output(AGENT, &attempt, tool()).await;
+            }
+            rig.report(&attempt, "substituted-model");
+            let mut ticket = rig.finish(&attempt);
+            let first = rig.ledger.tick().await;
+            assert_eq!(
+                first.terminals,
+                vec![(attempt.intent_key.clone(), Settled::MismatchBlocked)]
+            );
+            assert_eq!(ticket.try_settled(), Some(Settled::MismatchBlocked));
+            assert!(
+                !rig.ledger.tracks(&attempt.intent_key),
+                "no follow-up slice remains"
+            );
+            assert_eq!(rig.ledger.tick().await.transactions, 0);
+            assert!(rig.rows(&attempt).is_empty());
+            assert_eq!(rig.state(), Some(v1::AgentState::Failed));
+        }
+
+        #[tokio::test]
+        async fn f559_a_verified_multi_slice_turn_commits_every_slice_in_order() {
+            let (rig, attempt) = rig("strict-multi-match").await;
+            let text = big_text(3 * TICK_BYTES + 17);
+            rig.ledger
+                .push_output(AGENT, &attempt, Output::Text(text.clone()))
+                .await;
+            rig.report(&attempt, &rig.model.clone());
+            let mut ticket = rig.finish(&attempt);
+            let reports = rig.drain(&mut ticket).await;
+            assert!(reports.len() > 1, "the output spans several slices");
+            assert_eq!(
+                reports.last().expect("report").terminals,
+                vec![(attempt.intent_key.clone(), Settled::Settled)]
+            );
+            assert_eq!(rig.text(&attempt), text, "every slice commits, in order");
+            assert_eq!(rig.guardrails().await, 0);
+        }
+
+        #[tokio::test]
+        async fn f559_a_held_strict_turn_past_the_attempt_cap_never_blocks_its_producer() {
+            for matches in [false, true] {
+                let (rig, attempt) = rig(&format!("strict-overflow-{matches}")).await;
+                let pushed = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    rig.ledger.push_output(
+                        AGENT,
+                        &attempt,
+                        Output::Text(big_text(ATTEMPT_CAP + TICK_BYTES)),
+                    ),
+                )
+                .await;
+                assert!(
+                    pushed.is_ok(),
+                    "push_output must not wait on a held strict turn"
+                );
+                rig.ledger.push_output(AGENT, &attempt, tool()).await;
+                let model = if matches {
+                    rig.model.clone()
+                } else {
+                    "substituted-model".into()
+                };
+                rig.report(&attempt, &model);
+                let mut ticket = rig.finish(&attempt);
+                let reports = rig.drain(&mut ticket).await;
+                let settled = reports.last().expect("report").terminals.clone();
+                if matches {
+                    assert_eq!(
+                        settled,
+                        vec![(attempt.intent_key.clone(), Settled::Settled)]
+                    );
+                    assert_eq!(
+                        rig.text(&attempt).len(),
+                        ATTEMPT_CAP,
+                        "the buffered prefix drains; the tail is only counted"
+                    );
+                } else {
+                    assert_eq!(
+                        settled,
+                        vec![(attempt.intent_key.clone(), Settled::MismatchBlocked)]
+                    );
+                    assert!(rig.rows(&attempt).is_empty());
+                }
+            }
+        }
+
+        /// A strict turn that streamed output, then closed on an outage after reporting `model` (or nothing).
+        async fn outage_after(
+            name: &str,
+            model: Option<&str>,
+        ) -> (
+            Rig,
+            TurnAttempt,
+            Settled,
+            Arc<std::sync::atomic::AtomicUsize>,
+        ) {
+            let (rig, attempt) = rig(name).await;
+            let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = closes.clone();
+            rig.ledger.set_outage_terminal(Arc::new(move |_, _| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }));
+            rig.ledger
+                .push_output(AGENT, &attempt, Output::Text("partial".into()))
+                .await;
+            rig.ledger.push_output(AGENT, &attempt, tool()).await;
+            if let Some(model) = model {
+                rig.report(&attempt, model);
+            }
+            rig.ledger.record_provider_signal(
+                AGENT,
+                &attempt,
+                ProviderSignal {
+                    network_failure: true,
+                    ..Default::default()
+                },
+            );
+            let mut ticket = rig.finish(&attempt);
+            let reports = rig.drain(&mut ticket).await;
+            let terminals = reports.last().expect("report").terminals.clone();
+            assert_eq!(terminals.len(), 1);
+            assert!(!rig.ledger.tracks(&attempt.intent_key), "no buffer remains");
+            let settled = terminals[0].1;
+            (rig, attempt, settled, closes)
+        }
+
+        #[tokio::test]
+        async fn f564_an_outage_never_hides_a_strict_model_substitution() {
+            let (rig, attempt, settled, closes) =
+                outage_after("strict-outage-mismatch", Some("substituted-model")).await;
+            assert_eq!(settled, Settled::MismatchBlocked);
+            assert!(rig.rows(&attempt).is_empty(), "zero rows ever committed");
+            assert_eq!(rig.guardrails().await, 1);
+            assert_eq!(rig.state(), Some(v1::AgentState::Failed));
+            assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn f564_a_strict_outage_without_model_evidence_closes_unwritten() {
+            let (rig, attempt, settled, closes) = outage_after("strict-outage-missing", None).await;
+            assert_eq!(settled, Settled::OutageClosed);
+            assert!(
+                rig.rows(&attempt).is_empty(),
+                "unverified output never published"
+            );
+            assert_eq!(rig.guardrails().await, 0);
+            assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn f564_a_verified_strict_outage_writes_its_output_and_closes() {
+            let model = rig("strict-outage-model").await.0.model.clone();
+            let (rig, attempt, settled, closes) =
+                outage_after("strict-outage-match", Some(&model)).await;
+            assert_eq!(settled, Settled::OutageClosed);
+            assert_eq!(rig.text(&attempt), "partial");
+            assert_eq!(rig.rows(&attempt).len(), 2, "the text and tool rows commit");
+            assert_eq!(rig.guardrails().await, 0);
+            assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
     }
 }

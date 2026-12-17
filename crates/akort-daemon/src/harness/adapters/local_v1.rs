@@ -782,7 +782,7 @@ struct ToolCallAssembly {
 }
 
 /// An OpenAI-compatible `usage` object; `prompt` includes `cached`, `completion` includes `reasoning`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct StreamUsage {
     prompt: u64,
     completion: u64,
@@ -797,6 +797,8 @@ struct TurnStream {
     finished: bool,
     done: bool,
     usage: Option<StreamUsage>,
+    /// Every distinct `model` the server reported executing, in first-seen order; never the requested model.
+    reported_models: Vec<String>,
     error: Option<String>,
     error_signal: Option<ProviderSignal>,
 }
@@ -922,6 +924,14 @@ impl TurnStream {
             });
             return (None, false);
         }
+        if let Some(model) = chunk
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|model| !model.is_empty())
+            && !self.reported_models.iter().any(|seen| seen == model)
+        {
+            self.reported_models.push(model.to_owned());
+        }
         if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
             let tokens =
                 |pointer: &str| usage.pointer(pointer).and_then(Value::as_u64).unwrap_or(0);
@@ -963,6 +973,36 @@ impl TurnStream {
             self.finished = true;
         }
         (text, finishes)
+    }
+
+    /// The attempt's call evidence, primary (with tokens, first reported model or empty) last; each further model a
+    /// zero-token call so a final chunk never erases an earlier substitution (F560). Empty without usage or a model.
+    fn call_usages(&self, call_key: &str) -> Vec<CallUsage> {
+        if self.usage.is_none() && self.reported_models.is_empty() {
+            return Vec::new();
+        }
+        let usage = self.usage.unwrap_or_default();
+        let mut calls: Vec<CallUsage> = self
+            .reported_models
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(index, model)| CallUsage {
+                call_key: format!("{call_key}#model-{index}"),
+                model_key: model.clone(),
+                ..CallUsage::default()
+            })
+            .collect();
+        calls.push(CallUsage {
+            call_key: call_key.to_owned(),
+            model_key: self.reported_models.first().cloned().unwrap_or_default(),
+            uncached_input_tokens: usage.prompt.saturating_sub(usage.cached),
+            cached_read_tokens: usage.cached,
+            output_tokens: usage.completion,
+            reasoning_tokens: usage.reasoning,
+            ..CallUsage::default()
+        });
+        calls
     }
 
     fn tool_call_events(&self, turn_id: &str) -> Result<Vec<ToolCallEvent>, String> {
@@ -1015,7 +1055,6 @@ struct TurnTask {
     observer: Option<Arc<dyn TurnObserver>>,
     attempt: TurnAttempt,
     identity: SampleSession,
-    model: String,
     response: Option<http::Response<Incoming>>,
     idle_timeout: Duration,
     cancel: oneshot::Receiver<()>,
@@ -1133,16 +1172,9 @@ impl TurnTask {
             return;
         };
         let agent_id = &self.session.agent_id;
-        if let Some(usage) = usage {
-            let call = CallUsage {
-                call_key: self.attempt.intent_key.clone(),
-                model_key: self.model.clone(),
-                uncached_input_tokens: usage.prompt.saturating_sub(usage.cached),
-                cached_read_tokens: usage.cached,
-                output_tokens: usage.completion,
-                reasoning_tokens: usage.reasoning,
-                ..CallUsage::default()
-            };
+        let tokens = usage.unwrap_or_default();
+        for call in stream.call_usages(&self.attempt.intent_key) {
+            let usage = tokens;
             observer
                 .on_attempt_usage(
                     agent_id,
@@ -1317,7 +1349,6 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                     observer: self.observer.clone(),
                     attempt: attempt.clone(),
                     identity,
-                    model,
                     response: Some(response),
                     idle_timeout: self.config.request_timeout,
                     cancel: cancel_rx,
@@ -1442,6 +1473,120 @@ mod tests {
                 .map(|e| (e.id.as_str(), e.name.as_str(), e.arguments_json.as_str()))
                 .collect::<Vec<_>>(),
             vec![("c0", "read", "{\"p\":1}"), ("c1", "write", "{\"q\":2}")]
+        );
+    }
+
+    #[test]
+    fn call_usage_reports_the_executed_model_never_the_requested_one() {
+        let mut reported = TurnStream::default();
+        reported.apply(
+            r#"{"model":"other-model","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#,
+        );
+        reported.apply(r#"{"model":"other-model","choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#);
+        let call = reported
+            .call_usages("intent-1")
+            .pop()
+            .expect("usage reported");
+        assert_eq!(
+            (call.call_key.as_str(), call.model_key.as_str()),
+            ("intent-1", "other-model")
+        );
+        assert_eq!((call.uncached_input_tokens, call.output_tokens), (7, 3));
+
+        let mut model_only = TurnStream::default();
+        model_only
+            .apply(r#"{"model":"other-model","choices":[{"delta":{},"finish_reason":"stop"}]}"#);
+        assert_eq!(
+            model_only
+                .call_usages("intent-1")
+                .pop()
+                .map(|call| call.model_key),
+            Some("other-model".to_owned()),
+            "a reported model is evidence even without usage"
+        );
+
+        let mut unreported = TurnStream::default();
+        unreported.apply(r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#);
+        assert_eq!(
+            unreported
+                .call_usages("intent-1")
+                .pop()
+                .map(|call| call.model_key),
+            Some(String::new()),
+            "an omitted model is reported empty, never as the requested model"
+        );
+        assert!(TurnStream::default().call_usages("intent-1").is_empty());
+    }
+
+    #[derive(Default)]
+    struct UsageLog(Mutex<Vec<UsageSample>>);
+
+    impl TurnObserver for UsageLog {
+        fn on_usage<'a>(&'a self, _agent_id: &'a str, sample: UsageSample) -> crate::Io<'a, ()> {
+            self.0.lock().push(sample);
+            Box::pin(async {})
+        }
+
+        fn on_file_edit<'a>(&'a self, _: &'a str, _: &'a str, _: u64) -> crate::Io<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn on_command<'a>(
+            &'a self,
+            _: &'a str,
+            _: crate::mcp::advisories::CommandSample,
+        ) -> crate::Io<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn f560_a_final_chunk_never_erases_an_earlier_substituted_model() {
+        let mut stream = TurnStream::default();
+        stream.apply(r#"{"model":"substituted-model","choices":[{"delta":{"content":"a"}}]}"#);
+        stream.apply(r#"{"model":"authorized-model","choices":[{"delta":{"content":"b"},"finish_reason":"stop"}]}"#);
+        stream.apply(r#"{"model":"authorized-model","choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#);
+        let key = SessionKey {
+            agent_id: "a1".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct".into(),
+        };
+        let log = Arc::new(UsageLog::default());
+        let (_cancel, cancel) = oneshot::channel();
+        let task = TurnTask {
+            session: Session::new(&key, SampleSession::default(), None),
+            observer: Some(log.clone()),
+            attempt: TurnAttempt {
+                intent_key: "intent-1".into(),
+                turn_id: "t1".into(),
+                turn_generation: 1,
+            },
+            identity: SampleSession::default(),
+            response: None,
+            idle_timeout: Duration::from_secs(1),
+            cancel,
+        };
+        task.settle(stream, Vec::new(), TurnOutcome::Completed, None)
+            .await;
+        let calls: Vec<_> = log
+            .0
+            .lock()
+            .iter()
+            .filter_map(|sample| sample.call.clone())
+            .map(|call| (call.call_key, call.model_key, call.output_tokens))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    "intent-1#model-1".to_owned(),
+                    "authorized-model".to_owned(),
+                    0
+                ),
+                ("intent-1".to_owned(), "substituted-model".to_owned(), 3),
+            ],
+            "both reported models reach on_attempt_usage"
         );
     }
 

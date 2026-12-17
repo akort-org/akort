@@ -170,6 +170,12 @@ fn finish(reason: &str) -> String {
 }
 
 fn usage(prompt: u64, completion: u64) -> String {
+    sse(
+        json!({"model":"served-model","choices":[],"usage":{"prompt_tokens":prompt,"completion_tokens":completion}}),
+    )
+}
+
+fn usage_without_model(prompt: u64, completion: u64) -> String {
     sse(json!({"choices":[],"usage":{"prompt_tokens":prompt,"completion_tokens":completion}}))
 }
 
@@ -405,7 +411,8 @@ async fn streams_text_in_order_with_usage_and_settles_once() {
             call.uncached_input_tokens,
             call.output_tokens
         ),
-        ("test-model", 12, 3)
+        ("served-model", 12, 3),
+        "F521: the server-reported model, not the requested one"
     );
     let (_, body) = server.requests.lock()[0].clone();
     assert_eq!(body["model"], "test-model");
@@ -416,6 +423,26 @@ async fn streams_text_in_order_with_usage_and_settles_once() {
         json!([{"role":"user","content":"say hi"}])
     );
     assert_eq!(h.recorder.settled_count("turn-1"), 1);
+}
+
+#[tokio::test]
+async fn an_unreported_executed_model_is_empty_never_the_requested_model() {
+    let (base, _server) = serve(vec![Script::Chunks(vec![
+        delta("hi"),
+        finish("stop"),
+        usage_without_model(4, 1),
+        done(),
+    ])])
+    .await;
+    let h = harness(config(&base)).await;
+    h.adapter
+        .deliver_turn(&h.launch, &turn(1, "say hi"))
+        .await
+        .unwrap();
+    assert_eq!(h.recorder.settled("turn-1").await, TurnOutcome::Completed);
+    let usage = h.recorder.usage.lock().clone();
+    let call = usage[0].call.clone().expect("tokens reported");
+    assert_eq!(call.model_key, "", "requested test-model is never echoed");
 }
 
 #[tokio::test]

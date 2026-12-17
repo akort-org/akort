@@ -10,7 +10,10 @@ use super::pool::{
     HandoffReplay, PoolError, RuntimeAdapter, SessionKey, SessionLaunch, TurnAccepted, TurnAttempt,
     TurnReconcile, TurnRequest,
 };
-use super::runner::{FirstTurn, block_error, first_turn_context, launched, turn_one_text};
+use super::runner::{
+    FirstTurn, admit_in_tx, block_error, first_turn_context, gate_error, launched, probe_in_tx,
+    turn_one_text,
+};
 use super::session_store::{
     self as store, DispatchAuthorization, DispatchBlock, Fence, HandleState, OutboxClaim,
     ResumeFence, StoreError, TurnFence,
@@ -18,6 +21,7 @@ use super::session_store::{
 use super::settle::{TurnLedger, accept_attempt_in_tx, clear_attempt_in_tx};
 use crate::daemon::AkortDaemon;
 use crate::mcp::preamble::DocHintSource;
+use crate::routing::governance::DispatchKind;
 use rusqlite::OptionalExtension;
 
 use crate::mission::{
@@ -88,6 +92,8 @@ enum Step {
     SeedInFlight,
     NotExecuted(String),
     Blocked(DispatchBlock),
+    /// The model-governance probe refused the live pin; nothing was retired, launched or consumed.
+    Refused(DispatchError),
 }
 
 /// The live pin's session key for `agent_id`; `None` without a routed pin.
@@ -128,6 +134,9 @@ fn plan(tx: &mut Tx, agent_id: &str, claim: &OutboxClaim) -> Result<Step, StoreE
     let turn = store::turn_fence(tx, agent_id);
     if envelopes.origin.is_some_and(|origin| origin != turn) {
         return Ok(Step::NotExecuted("restart origin fence moved".into()));
+    }
+    if let Err(refusal) = probe_in_tx(tx, agent_id, DispatchKind::FreshLaunch)? {
+        return Ok(Step::Refused(refusal));
     }
     let live = match store::live_session(tx, agent_id) {
         Ok(live) => live,
@@ -362,6 +371,7 @@ impl Restarter<'_> {
                 }
                 Step::NotExecuted(reason) => return Err(DispatchError::NotExecuted(reason)),
                 Step::Blocked(block) => return Err(block_error(block)),
+                Step::Refused(refusal) => return Err(refusal),
             }
         }
         Err(DispatchError::Transient(
@@ -578,6 +588,39 @@ impl Restarter<'_> {
             )
             .await
             .map_err(block_error)?;
+        let admitted = {
+            let (intent, auth, key, launch, claim) = (
+                intent.clone(),
+                auth.clone(),
+                key.clone(),
+                input.launch.clone(),
+                claim.clone(),
+            );
+            store::write(self.daemon, move |tx| {
+                if claimed_row(tx, &claim)?.is_none() {
+                    return Err(StoreError::Blocked(DispatchBlock::FenceMoved));
+                }
+                admit_in_tx(
+                    tx,
+                    &intent,
+                    &auth,
+                    &key,
+                    session_gen,
+                    &launch,
+                    DispatchKind::FreshLaunch,
+                )
+            })
+            .await
+        };
+        let governance = match admitted {
+            Ok(governance) => governance,
+            Err(error) => {
+                self.seed_refused(&intent.agent_id, claim, progress).await;
+                return Err(gate_error(error));
+            }
+        };
+        self.ledger
+            .record_dispatched_governance(&attempt.intent_key, governance);
         let turn = TurnRequest {
             attempt: attempt.clone(),
             thread_id: intent.thread_id.clone(),
@@ -755,6 +798,23 @@ impl Restarter<'_> {
         .await
         .map_err(|error| DispatchError::Transient(format!("seed failure not recorded: {error}")))?;
         Ok(failed)
+    }
+
+    /// A seed refused by the final gate never reached `deliver_turn`: its reservation is released and, while the claim
+    /// is still held, the progress returns to its pre-seed phase uncounted so a retry relaunches nothing.
+    async fn seed_refused(&self, agent_id: &str, claim: &OutboxClaim, progress: RestartProgress) {
+        let (claim, agent_id) = (claim.clone(), agent_id.to_owned());
+        let reverted = store::write(self.daemon, move |tx| {
+            if claimed_row(tx, &claim)?.is_some() {
+                store::stamp_progress(tx, &claim, &progress)?;
+            }
+            release_attempt_in_tx(tx, &agent_id, &claim.intent_key);
+            Ok(())
+        })
+        .await;
+        if let Err(error) = reverted {
+            tracing::warn!(%error, "refused seed not reverted; reconcile proves it never ran");
+        }
     }
 
     /// Answers from the durable progress, never memory; `None` when `intent_key` is not a claimed restart.

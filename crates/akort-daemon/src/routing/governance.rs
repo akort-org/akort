@@ -11,7 +11,9 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::authz::CanonicalRole;
-use crate::state::{AccountEndpoint, SecretRef};
+use crate::error::{GuardrailEvent, GuardrailKind, Rejection};
+use crate::state::{AccountEndpoint, DaemonState, SecretRef};
+use crate::storage::{ResolvedSpawn, consume_model_approval, verify_model_approval_grant};
 
 /// F196/F226: the stored form of an absent reasoning effort; no adapter effort can be spelled with angle brackets.
 pub const NO_REASONING_EFFORT: &str = "<absent>";
@@ -188,6 +190,30 @@ impl ApprovalTuple {
         })
     }
 
+    /// Rebuilds the tuple from an owner card's binding; the stored absent-effort sentinel is accepted as-is.
+    pub fn from_binding(binding: &v1::ModelApprovalBinding) -> Result<Self, GovernanceError> {
+        exact_id("role_key", &binding.role_key)?;
+        let effort = if binding.reasoning_effort == NO_REASONING_EFFORT {
+            NO_REASONING_EFFORT.to_owned()
+        } else {
+            canonical_effort(Some(&binding.reasoning_effort))?
+        };
+        if binding.account_generation == 0 {
+            return Err(GovernanceError::InvalidTuple("account_generation"));
+        }
+        if binding.policy_revision == 0 {
+            return Err(GovernanceError::InvalidTuple("policy_revision"));
+        }
+        Ok(Self {
+            route_spec: exact_id("route_spec", &binding.route_spec)?.to_owned(),
+            selected_model: exact_id("selected_model", &binding.selected_model)?.to_owned(),
+            reasoning_effort: effort,
+            account_id: exact_id("account_id", &binding.account_id)?.to_owned(),
+            account_generation: binding.account_generation,
+            policy_revision: binding.policy_revision,
+        })
+    }
+
     fn for_input(
         input: &GovernanceInput<'_>,
         account_generation: u64,
@@ -295,6 +321,8 @@ pub struct LiveAccount {
     pub eligible: bool,
     /// `None` when unknown, which fails closed against a quota floor.
     pub remaining_quota_pct: Option<u8>,
+    /// Some headroom is left but under 1%: `remaining_quota_pct` reads `Some(0)` without being a hard cap.
+    pub sub_percent_remaining: bool,
     /// The live [`endpoint_fingerprint`] of a Local /v1 account, `None` for other adapters; must equal the input's.
     pub endpoint_fingerprint: Option<String>,
 }
@@ -308,6 +336,98 @@ pub trait LiveDispatchState {
 impl<F: Fn(&str) -> LiveAccount> LiveDispatchState for F {
     fn account(&self, account_id: &str) -> LiveAccount {
         self(account_id)
+    }
+}
+
+/// Live dispatch facts read from the daemon projection inside the caller's Tx, including local-v1 endpoints.
+pub(crate) struct DaemonLiveState<'a> {
+    pub state: &'a DaemonState,
+    pub now_ms: i64,
+}
+
+impl LiveDispatchState for DaemonLiveState<'_> {
+    fn account(&self, account_id: &str) -> LiveAccount {
+        live_account_from_state(self.state, account_id, self.now_ms, false)
+    }
+}
+
+/// Existing-pin dispatch facts: slot and AIMD admissions gate new pins only, not warm delivery.
+pub(crate) struct DispatchLiveState<'a> {
+    pub state: &'a DaemonState,
+    pub now_ms: i64,
+}
+
+impl LiveDispatchState for DispatchLiveState<'_> {
+    fn account(&self, account_id: &str) -> LiveAccount {
+        live_account_from_state(self.state, account_id, self.now_ms, true)
+    }
+}
+
+fn live_account_from_state(
+    state: &DaemonState,
+    account_id: &str,
+    now_ms: i64,
+    existing_pin: bool,
+) -> LiveAccount {
+    let eligible = if existing_pin {
+        crate::scheduler::account_dispatch_eligible(state, account_id, now_ms)
+    } else {
+        crate::scheduler::account_admits(state, account_id, now_ms)
+    };
+    let mut any_quota = false;
+    let mut worst_used = 0.0_f64;
+    for quota in state
+        .tables
+        .quotas
+        .values()
+        .filter(|quota| quota.account_key == account_id)
+    {
+        any_quota = true;
+        worst_used = worst_used.max(quota.used_fraction);
+    }
+    let (remaining_quota_pct, sub_percent_remaining) =
+        remaining_quota(any_quota.then_some(worst_used));
+    let endpoint_fingerprint = state
+        .get::<v1::Account>(account_id)
+        .filter(|account| account.harness_key == LOCAL_V1_ADAPTER)
+        .and_then(|_| {
+            state
+                .internal
+                .accounts
+                .get(account_id)
+                .and_then(|meta| meta.endpoint.as_ref())
+                .or_else(|| state.internal.route_endpoints.get(account_id))
+        })
+        .map(endpoint_fingerprint);
+    LiveAccount {
+        eligible,
+        remaining_quota_pct,
+        sub_percent_remaining,
+        endpoint_fingerprint,
+    }
+}
+
+/// F556: whole remaining percent, floored so it never rounds up past a quota floor; under 1% left reads `(Some(0), true)`.
+fn remaining_quota(worst_used: Option<f64>) -> (Option<u8>, bool) {
+    let Some(used) = worst_used else {
+        return (None, false);
+    };
+    let used = used.clamp(0.0, 1.0);
+    if used >= 1.0 {
+        return (Some(0), false);
+    }
+    let remaining = (1.0 - used) * 100.0;
+    // Only IEEE-754 subtraction noise (1 - 0.93 = 6.99…99e-2) snaps up; real sub-whole headroom stays floored.
+    let snapped = remaining.round();
+    let whole = if (remaining - snapped).abs() < 1e-10 {
+        snapped
+    } else {
+        remaining.floor()
+    };
+    if whole < 1.0 {
+        (Some(0), true)
+    } else {
+        (Some(whole as u8), false)
     }
 }
 
@@ -340,6 +460,7 @@ pub enum RejectReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovedDispatch {
     pub approval_id: String,
+    pub scope: ApprovalScope,
     pub tuple: ApprovalTuple,
 }
 
@@ -376,7 +497,7 @@ impl EffectivePolicy {
     }
 
     /// Policy-gated models are verified strictly, like the cross-family review roles.
-    fn gated(&self) -> bool {
+    pub fn is_gated(&self) -> bool {
         self.require_owner_approval || self.min_remaining_quota_pct.is_some()
     }
 }
@@ -390,7 +511,9 @@ pub fn approval_requirement(
     if !live.eligible {
         return Err(RejectReason::AccountIneligible);
     }
-    if live.endpoint_fingerprint.as_deref() != input.endpoint_fingerprint {
+    let local_unbound = input.adapter_key == LOCAL_V1_ADAPTER
+        && (input.endpoint_fingerprint.is_none() || live.endpoint_fingerprint.is_none());
+    if local_unbound || live.endpoint_fingerprint.as_deref() != input.endpoint_fingerprint {
         return Err(RejectReason::EndpointChanged);
     }
     if input.chain_entry
@@ -400,7 +523,7 @@ pub fn approval_requirement(
     {
         return Err(RejectReason::FallbackOnly);
     }
-    if live.remaining_quota_pct == Some(0) {
+    if live.remaining_quota_pct == Some(0) && !live.sub_percent_remaining {
         return Err(RejectReason::HardCap);
     }
     let below_floor = policy
@@ -484,14 +607,35 @@ pub fn put_policy(
         })
         .optional()?;
     let wanted_pct = min_remaining_quota_pct.map(i64::from);
+    let reserved = db_int(DEFAULT_POLICY_REVISION + 1);
     let revision = match existing {
         Some((require, pct, revision))
-            if require == require_owner_approval && pct == wanted_pct =>
+            if require == require_owner_approval
+                && pct == wanted_pct
+                && revision > db_int(DEFAULT_POLICY_REVISION) =>
         {
             revision
         }
+        Some((require, pct, _revision))
+            if require == require_owner_approval && pct == wanted_pct =>
+        {
+            sql.prepare_cached(
+                "UPDATE model_approval_policies
+                 SET policy_revision = ?5, updated_at_ms = ?6
+                 WHERE role = ?1 AND model = ?2",
+            )?
+            .execute(params![
+                role,
+                model,
+                require_owner_approval,
+                wanted_pct,
+                reserved,
+                now_ms
+            ])?;
+            reserved
+        }
         Some((_, _, revision)) => {
-            let next = revision + 1;
+            let next = (revision + 1).max(reserved);
             sql.prepare_cached(
                 "UPDATE model_approval_policies
                  SET require_owner_approval = ?3, min_remaining_quota_pct = ?4, policy_revision = ?5,
@@ -509,7 +653,7 @@ pub fn put_policy(
             next
         }
         None => {
-            let first = db_int(DEFAULT_POLICY_REVISION + 1);
+            let first = reserved;
             sql.prepare_cached(
                 "INSERT INTO model_approval_policies
                    (role, model, require_owner_approval, min_remaining_quota_pct, policy_revision, updated_at_ms)
@@ -559,9 +703,30 @@ fn live_account(
     Ok(account)
 }
 
+impl ApprovalScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Mission => "mission",
+            Self::Role => "role",
+        }
+    }
+
+    fn parse(scope: &str) -> Option<Self> {
+        match scope {
+            "once" => Some(Self::Once),
+            "mission" => Some(Self::Mission),
+            "role" => Some(Self::Role),
+            _ => None,
+        }
+    }
+}
+
 fn find_binding(
     sql: &Connection,
     role: &str,
+    requester_mission_id: &str,
+    requester_agent_id: &str,
     tuple: &ApprovalTuple,
 ) -> Result<Option<(String, BindingState)>, GovernanceError> {
     Ok(sql
@@ -569,6 +734,9 @@ fn find_binding(
             "SELECT approval_id, state FROM model_approval_bindings
              WHERE role = ?1 AND route_spec = ?2 AND selected_model = ?3 AND reasoning_effort = ?4
                AND account_id = ?5 AND account_generation = ?6 AND policy_revision = ?7
+               AND scope = 'once'
+               AND requester_mission_id = ?8 AND requester_agent_id = ?9
+               AND requester_mission_id <> '' AND requester_agent_id <> ''
                AND state IN ('pending','approved')
              ORDER BY state = 'pending'
              LIMIT 1",
@@ -582,6 +750,8 @@ fn find_binding(
                 tuple.account_id,
                 db_int(tuple.account_generation),
                 db_int(tuple.policy_revision),
+                requester_mission_id,
+                requester_agent_id,
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
@@ -596,6 +766,51 @@ fn find_binding(
         }))
 }
 
+/// The live `mission` or `role` grant matching the exact tuple, preferring a mission-scoped grant.
+fn find_active_grant(
+    sql: &Connection,
+    role: &str,
+    requester_mission_id: &str,
+    tuple: &ApprovalTuple,
+) -> Result<Option<(String, ApprovalScope)>, GovernanceError> {
+    Ok(sql
+        .prepare_cached(
+            "SELECT grant_id, scope FROM model_approval_grants
+             WHERE revoked_at_ms IS NULL
+               AND role = ?1 AND route_spec = ?2 AND selected_model = ?3 AND reasoning_effort = ?4
+               AND account_id = ?5 AND account_generation = ?6 AND policy_revision = ?7
+               AND ((scope = 'mission' AND mission_id = ?8)
+                    OR (scope = 'role' AND mission_id IS NULL))
+             ORDER BY scope = 'role', grant_id
+             LIMIT 1",
+        )?
+        .query_row(
+            params![
+                role,
+                tuple.route_spec,
+                tuple.selected_model,
+                tuple.reasoning_effort,
+                tuple.account_id,
+                db_int(tuple.account_generation),
+                db_int(tuple.policy_revision),
+                requester_mission_id,
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .and_then(|(id, scope)| ApprovalScope::parse(&scope).map(|scope| (id, scope))))
+}
+
+fn storage_error(error: crate::error::DaemonError) -> GovernanceError {
+    match error {
+        crate::error::DaemonError::Sqlite(error) => GovernanceError::Db(error),
+        other => {
+            tracing::error!(%other, "model approval storage failed");
+            GovernanceError::Db(rusqlite::Error::InvalidQuery)
+        }
+    }
+}
+
 fn db_int(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
@@ -606,8 +821,8 @@ fn assess(
     live: &dyn LiveDispatchState,
 ) -> Result<Assessment, GovernanceError> {
     let (role, model) = policy_key(input.role, &input.route.model_key)?;
-    exact_id("requester.mission_id", input.requester.mission_id)?;
-    exact_id("requester.agent_id", input.requester.agent_id)?;
+    let requester_mission_id = exact_id("requester.mission_id", input.requester.mission_id)?;
+    let requester_agent_id = exact_id("requester.agent_id", input.requester.agent_id)?;
     let account_id = exact_id("account_id", input.dispatch_account_key)?;
     ApprovalTuple::for_input(input, 1, 1)?;
     let policy = load_policy(sql, role, model)?;
@@ -620,13 +835,24 @@ fn assess(
         return Ok(Assessment::Reject(RejectReason::AccountNotRegistered));
     };
     let tuple = ApprovalTuple::for_input(input, generation, policy.policy_revision)?;
-    Ok(match find_binding(sql, role, &tuple)? {
-        Some((approval_id, BindingState::Approved)) => {
-            Assessment::Approved(ApprovedDispatch { approval_id, tuple })
-        }
-        Some((id, BindingState::Pending)) => Assessment::Pending(id, tuple),
-        None => Assessment::Unrequested(tuple),
-    })
+    if let Some((grant_id, scope)) = find_active_grant(sql, role, requester_mission_id, &tuple)? {
+        return Ok(Assessment::Approved(ApprovedDispatch {
+            approval_id: grant_id,
+            scope,
+            tuple,
+        }));
+    }
+    Ok(
+        match find_binding(sql, role, requester_mission_id, requester_agent_id, &tuple)? {
+            Some((approval_id, BindingState::Approved)) => Assessment::Approved(ApprovedDispatch {
+                approval_id,
+                scope: ApprovalScope::Once,
+                tuple,
+            }),
+            Some((id, BindingState::Pending)) => Assessment::Pending(id, tuple),
+            None => Assessment::Unrequested(tuple),
+        },
+    )
 }
 
 fn owner_card(
@@ -655,21 +881,23 @@ fn owner_card(
     }
 }
 
-/// F215: records a pending binding; `None` when a concurrent writer already holds the live tuple.
+/// F215/F224: records a pending `once` binding for its requester; `None` when a concurrent writer holds the live tuple.
 fn insert_pending(
     sql: &Connection,
     role: &str,
+    requester_mission_id: &str,
+    requester_agent_id: &str,
     tuple: &ApprovalTuple,
     now_ms: i64,
 ) -> Result<Option<String>, GovernanceError> {
     let approval_id = uuid::Uuid::now_v7().to_string();
-    // parked: F224, needs 0013 scope/requester columns; until then every binding is a requester-less Once grant.
     let inserted = sql
         .prepare_cached(
             "INSERT INTO model_approval_bindings
                (approval_id, role, route_spec, selected_model, reasoning_effort, account_id,
-                account_generation, policy_revision, state, requested_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9)",
+                account_generation, policy_revision, state, requested_at_ms, requester_mission_id,
+                requester_agent_id, scope)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10, ?11, 'once')",
         )?
         .execute(params![
             approval_id,
@@ -681,6 +909,8 @@ fn insert_pending(
             db_int(tuple.account_generation),
             db_int(tuple.policy_revision),
             now_ms,
+            requester_mission_id,
+            requester_agent_id,
         ]);
     match inserted {
         Ok(_) => Ok(Some(approval_id)),
@@ -708,7 +938,14 @@ pub fn evaluate(
             },
             Assessment::Pending(id, tuple) => owner_card(input, id, tuple),
             Assessment::Unrequested(tuple) => {
-                match insert_pending(sql, input.role, &tuple, now_ms)? {
+                match insert_pending(
+                    sql,
+                    input.role,
+                    input.requester.mission_id,
+                    input.requester.agent_id,
+                    &tuple,
+                    now_ms,
+                )? {
                     Some(id) => owner_card(input, id, tuple),
                     None => continue,
                 }
@@ -720,8 +957,7 @@ pub fn evaluate(
     Err(GovernanceError::Stale)
 }
 
-/// The owner's decision on the card's own pending binding: the id, role and echoed tuple must all match.
-/// A binding is decided once and a denial never blocks a later request.
+/// The owner's decision on the card's own pending binding, one-shot.
 pub fn decide_approval(
     sql: &Connection,
     role: &str,
@@ -731,20 +967,179 @@ pub fn decide_approval(
     decided_by: &str,
     now_ms: i64,
 ) -> Result<(), GovernanceError> {
+    decide_approval_with_scope(
+        sql,
+        role,
+        approval_id,
+        tuple,
+        approve,
+        ApprovalScope::Once,
+        decided_by,
+        now_ms,
+    )
+    .map(|_| ())
+}
+
+/// The owner's decision on the card's own pending binding: the id, role and echoed tuple must all match.
+/// A binding is decided once; widening to `Mission` or `Role` also issues a reusable grant row in the same savepoint.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_approval_with_scope(
+    sql: &Connection,
+    role: &str,
+    approval_id: &str,
+    tuple: &ApprovalTuple,
+    approve: bool,
+    scope: ApprovalScope,
+    decided_by: &str,
+    now_ms: i64,
+) -> Result<Option<String>, GovernanceError> {
     let role = exact_id("role", role)?;
-    let state = if approve { "approved" } else { "denied" };
-    let changed = sql
-        .prepare_cached(
-            "UPDATE model_approval_bindings SET state = ?2, decided_at_ms = ?3, decided_by = ?4
-             WHERE approval_id = ?1 AND state = 'pending' AND role = ?5 AND route_spec = ?6
-               AND selected_model = ?7 AND reasoning_effort = ?8 AND account_id = ?9
-               AND account_generation = ?10 AND policy_revision = ?11",
+    let decided_by = exact_id("decided_by", decided_by)?;
+    if !approve {
+        let changed = sql
+            .prepare_cached(
+                "UPDATE model_approval_bindings SET state = 'denied', decided_at_ms = ?2, decided_by = ?3
+                 WHERE approval_id = ?1 AND state = 'pending' AND role = ?4 AND route_spec = ?5
+                   AND selected_model = ?6 AND reasoning_effort = ?7 AND account_id = ?8
+                   AND account_generation = ?9 AND policy_revision = ?10
+                   AND requester_mission_id <> '' AND requester_agent_id <> ''",
+            )?
+            .execute(params![
+                approval_id,
+                now_ms,
+                decided_by,
+                role,
+                tuple.route_spec,
+                tuple.selected_model,
+                tuple.reasoning_effort,
+                tuple.account_id,
+                db_int(tuple.account_generation),
+                db_int(tuple.policy_revision),
+            ])?;
+        return if changed == 1 {
+            Ok(None)
+        } else {
+            Err(GovernanceError::Stale)
+        };
+    }
+    if !tuple_is_live(sql, role, tuple)? {
+        return Err(GovernanceError::Stale);
+    }
+    if scope == ApprovalScope::Once {
+        let changed = sql
+            .prepare_cached(
+                "UPDATE model_approval_bindings SET state = 'approved', decided_at_ms = ?2, decided_by = ?3
+                 WHERE approval_id = ?1 AND state = 'pending' AND role = ?4 AND route_spec = ?5
+                   AND selected_model = ?6 AND reasoning_effort = ?7 AND account_id = ?8
+                   AND account_generation = ?9 AND policy_revision = ?10
+                   AND requester_mission_id <> '' AND requester_agent_id <> ''",
+            )?
+            .execute(params![
+                approval_id,
+                now_ms,
+                decided_by,
+                role,
+                tuple.route_spec,
+                tuple.selected_model,
+                tuple.reasoning_effort,
+                tuple.account_id,
+                db_int(tuple.account_generation),
+                db_int(tuple.policy_revision),
+            ])?;
+        return if changed == 1 {
+            Ok(None)
+        } else {
+            Err(GovernanceError::Stale)
+        };
+    }
+    sql.execute_batch("SAVEPOINT decide_approval_scope")?;
+    let written = (|| -> Result<String, GovernanceError> {
+        let requester_mission_id = sql
+            .prepare_cached(
+                "SELECT requester_mission_id FROM model_approval_bindings
+                 WHERE approval_id = ?1 AND state = 'pending' AND role = ?2 AND route_spec = ?3
+                   AND selected_model = ?4 AND reasoning_effort = ?5 AND account_id = ?6
+                   AND account_generation = ?7 AND policy_revision = ?8
+                   AND requester_mission_id <> '' AND requester_agent_id <> ''",
+            )?
+            .query_row(
+                params![
+                    approval_id,
+                    role,
+                    tuple.route_spec,
+                    tuple.selected_model,
+                    tuple.reasoning_effort,
+                    tuple.account_id,
+                    db_int(tuple.account_generation),
+                    db_int(tuple.policy_revision),
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or(GovernanceError::Stale)?;
+        let changed = sql
+            .prepare_cached(
+                "UPDATE model_approval_bindings SET state = 'approved', scope = ?2, decided_at_ms = ?3, decided_by = ?4
+                 WHERE approval_id = ?1 AND state = 'pending' AND role = ?5 AND route_spec = ?6
+                   AND selected_model = ?7 AND reasoning_effort = ?8 AND account_id = ?9
+                   AND account_generation = ?10 AND policy_revision = ?11
+                   AND requester_mission_id <> '' AND requester_agent_id <> ''",
+            )?
+            .execute(params![
+                approval_id,
+                scope.as_str(),
+                now_ms,
+                decided_by,
+                role,
+                tuple.route_spec,
+                tuple.selected_model,
+                tuple.reasoning_effort,
+                tuple.account_id,
+                db_int(tuple.account_generation),
+                db_int(tuple.policy_revision),
+            ])?;
+        if changed != 1 {
+            return Err(GovernanceError::Stale);
+        }
+        let mission_id = (scope == ApprovalScope::Mission).then_some(requester_mission_id.as_str());
+        let existing = sql
+            .prepare_cached(
+                "SELECT grant_id FROM model_approval_grants
+                 WHERE revoked_at_ms IS NULL AND scope = ?1 AND mission_id IS ?2
+                   AND role = ?3 AND route_spec = ?4 AND selected_model = ?5 AND reasoning_effort = ?6
+                   AND account_id = ?7 AND account_generation = ?8 AND policy_revision = ?9
+                 ORDER BY grant_id LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    scope.as_str(),
+                    mission_id,
+                    role,
+                    tuple.route_spec,
+                    tuple.selected_model,
+                    tuple.reasoning_effort,
+                    tuple.account_id,
+                    db_int(tuple.account_generation),
+                    db_int(tuple.policy_revision),
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(grant_id) = existing {
+            return Ok(grant_id);
+        }
+        let grant_id = uuid::Uuid::now_v7().to_string();
+        sql.prepare_cached(
+            "INSERT INTO model_approval_grants
+               (grant_id, source_approval_id, scope, mission_id, role, route_spec, selected_model,
+                reasoning_effort, account_id, account_generation, policy_revision, granted_by, granted_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?
         .execute(params![
+            grant_id,
             approval_id,
-            state,
-            now_ms,
-            decided_by,
+            scope.as_str(),
+            mission_id,
             role,
             tuple.route_spec,
             tuple.selected_model,
@@ -752,7 +1147,46 @@ pub fn decide_approval(
             tuple.account_id,
             db_int(tuple.account_generation),
             db_int(tuple.policy_revision),
+            decided_by,
+            now_ms,
         ])?;
+        Ok(grant_id)
+    })();
+    if written.is_err() {
+        sql.execute_batch("ROLLBACK TO decide_approval_scope")?;
+    }
+    sql.execute_batch("RELEASE decide_approval_scope")?;
+    written.map(Some)
+}
+
+/// F529: an approval may only land on a tuple whose enabled account generation and policy revision are still current.
+fn tuple_is_live(
+    sql: &Connection,
+    role: &str,
+    tuple: &ApprovalTuple,
+) -> Result<bool, GovernanceError> {
+    let policy = load_policy(sql, role, &tuple.selected_model)?;
+    Ok(
+        account_generation(sql, &tuple.account_id)? == Some(tuple.account_generation)
+            && policy.policy_revision == tuple.policy_revision,
+    )
+}
+
+/// Revokes a live approval grant; a second revocation is stale.
+pub fn revoke_grant(
+    sql: &Connection,
+    grant_id: &str,
+    revoked_by: &str,
+    now_ms: i64,
+) -> Result<(), GovernanceError> {
+    let grant_id = exact_id("grant_id", grant_id)?;
+    let revoked_by = exact_id("revoked_by", revoked_by)?;
+    let changed = sql
+        .prepare_cached(
+            "UPDATE model_approval_grants SET revoked_at_ms = ?2, revoked_by = ?3
+             WHERE grant_id = ?1 AND revoked_at_ms IS NULL",
+        )?
+        .execute(params![grant_id, now_ms, revoked_by])?;
     if changed == 1 {
         Ok(())
     } else {
@@ -761,47 +1195,62 @@ pub fn decide_approval(
 }
 
 /// Runs immediately before dispatch, inside the delivery fence (`harness::session_store::revalidate_delivery`) and
-/// the same Tx: re-reads policy, account generation and `live` quota/eligibility, then moves the exact handed-out
-/// binding approved→used. Ungated dispatches pass `None` and are still re-checked for eligibility and quota.
+/// the same Tx: re-reads policy, account generation and `live` quota/eligibility, then consumes the exact handed-out
+/// approval or verifies its active grant. Ungated dispatches pass `None` and are still re-checked for eligibility and quota.
 pub fn recheck_before_dispatch(
     sql: &Connection,
     input: &GovernanceInput<'_>,
     live: &dyn LiveDispatchState,
     approval: Option<&ApprovedDispatch>,
     now_ms: i64,
-) -> Result<(), GovernanceError> {
+) -> Result<EffectivePolicy, GovernanceError> {
+    let (role, model) = policy_key(input.role, &input.route.model_key)?;
+    let requester_mission_id = exact_id("requester.mission_id", input.requester.mission_id)?;
+    let requester_agent_id = exact_id("requester.agent_id", input.requester.agent_id)?;
+    let account_id = exact_id("account_id", input.dispatch_account_key)?;
+    ApprovalTuple::for_input(input, 1, 1)?;
+    let policy = load_policy(sql, role, model)?;
+    match approval_requirement(input, &policy, live_account(sql, live, account_id)?) {
+        Err(reason) => return Err(GovernanceError::Rejected(reason)),
+        Ok(false) if approval.is_none() => return Ok(policy),
+        _ => {}
+    }
     let current = match (assess(sql, input, live)?, approval) {
         (Assessment::Reject(reason), _) => return Err(GovernanceError::Rejected(reason)),
-        (Assessment::Admit, None) => return Ok(()),
+        (Assessment::Admit, None) => return Ok(policy),
         (Assessment::Approved(current), Some(handed)) if current == *handed => current,
         _ => return Err(GovernanceError::Stale),
     };
     let tuple = &current.tuple;
-    let consumed = sql
-        .prepare_cached(
-            "UPDATE model_approval_bindings SET state = 'used', used_at_ms = ?2
-             WHERE approval_id = ?1 AND state = 'approved' AND role = ?3 AND route_spec = ?4
-               AND selected_model = ?5 AND reasoning_effort = ?6 AND account_id = ?7
-               AND account_generation = ?8 AND policy_revision = ?9
-               AND account_generation =
-                   (SELECT generation FROM account_sources WHERE account_id = ?7 AND enabled = 1)
-               AND policy_revision = COALESCE(
-                   (SELECT policy_revision FROM model_approval_policies WHERE role = ?3 AND model = ?5), ?10)",
-        )?
-        .execute(params![
-            current.approval_id,
-            now_ms,
-            input.role,
-            tuple.route_spec,
-            tuple.selected_model,
-            tuple.reasoning_effort,
-            tuple.account_id,
-            db_int(tuple.account_generation),
-            db_int(tuple.policy_revision),
-            db_int(DEFAULT_POLICY_REVISION),
-        ])?;
-    if consumed == 1 {
-        Ok(())
+    let spawn = ResolvedSpawn {
+        role,
+        route_spec: &tuple.route_spec,
+        selected_model: &tuple.selected_model,
+        reasoning_effort: &tuple.reasoning_effort,
+        account_id: &tuple.account_id,
+        account_generation: i64::try_from(tuple.account_generation).unwrap_or(i64::MAX),
+        policy_revision: i64::try_from(tuple.policy_revision).unwrap_or(i64::MAX),
+        requester_mission_id,
+        requester_agent_id,
+    };
+    let valid = match current.scope {
+        ApprovalScope::Once => consume_model_approval(sql, &current.approval_id, &spawn, now_ms)
+            .map_err(storage_error)?,
+        ApprovalScope::Mission => verify_model_approval_grant(
+            sql,
+            &current.approval_id,
+            "mission",
+            Some(requester_mission_id),
+            &spawn,
+        )
+        .map_err(storage_error)?,
+        ApprovalScope::Role => {
+            verify_model_approval_grant(sql, &current.approval_id, "role", None, &spawn)
+                .map_err(storage_error)?
+        }
+    };
+    if valid {
+        Ok(policy)
     } else {
         Err(GovernanceError::Stale)
     }
@@ -850,22 +1299,48 @@ pub fn executed_model_check(
         )?,
         account_id: account_id.to_owned(),
     });
-    if is_strict_role(role) || policy.gated() {
+    if is_strict_role(role) || policy.is_gated() {
         Err(GovernanceError::ExecutedModelMismatch(mismatch))
     } else {
         Ok(ExecutedModelCheck::Surfaced(mismatch))
     }
 }
 
-// parked: the caller persists mismatches once guardrail_events.kind (0007) and GuardrailKind admit executed_model_mismatch.
-/// Verifies the provider-reported model against the authorized entry under the current (role, model) policy.
+/// Verifies the provider-reported model against the policy captured at dispatch (F228).
 pub fn verify_executed_model(
-    sql: &Connection,
     authorized: &GovernanceInput<'_>,
+    dispatched_policy: &EffectivePolicy,
     executed_model: &str,
 ) -> Result<ExecutedModelCheck, GovernanceError> {
-    let policy = load_policy(sql, authorized.role, &authorized.route.model_key)?;
-    executed_model_check(authorized, &policy, executed_model)
+    executed_model_check(authorized, dispatched_policy, executed_model)
+}
+
+/// Verifies and persists a mismatch in `guardrail_events`; a strict mismatch is recorded, then fails closed (F218).
+pub fn record_executed_model_check(
+    tx: &mut crate::storage::Tx,
+    mission_id: &str,
+    plan_node_id: Option<&str>,
+    authorized: &GovernanceInput<'_>,
+    dispatched_policy: &EffectivePolicy,
+    executed_model: &str,
+) -> Result<ExecutedModelCheck, GovernanceError> {
+    let outcome = executed_model_check(authorized, dispatched_policy, executed_model);
+    let mismatch = match &outcome {
+        Ok(ExecutedModelCheck::Surfaced(mismatch)) => mismatch,
+        Err(GovernanceError::ExecutedModelMismatch(mismatch)) => mismatch,
+        _ => return outcome,
+    };
+    let event = GuardrailEvent {
+        mission_id: mission_id.to_owned(),
+        kind: GuardrailKind::ExecutedModelMismatch,
+        plan_node_id: plan_node_id.map(str::to_owned),
+        detail: serde_json::to_string(mismatch).ok(),
+    };
+    crate::telemetry::record_guardrail(tx, &event).map_err(|rejection| {
+        tracing::error!(?rejection, "executed model mismatch guardrail write failed");
+        GovernanceError::Db(rusqlite::Error::InvalidQuery)
+    })?;
+    outcome
 }
 
 /// F184: why a spawn call's arguments would bypass server-side routing.
@@ -877,22 +1352,31 @@ pub enum SpawnBypass {
     UnsupportedRouteRef,
 }
 
-fn is_override_key(key: &str) -> bool {
-    let normalized: String = key
-        .chars()
+fn normalized_key(key: &str) -> String {
+    key.chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
-        .collect();
+        .collect()
+}
+
+fn is_override_key(key: &str) -> bool {
+    let normalized = normalized_key(key);
     OVERRIDE_EXACT.contains(&normalized.as_str())
         || OVERRIDE_STEMS
             .iter()
             .any(|stem| normalized.starts_with(stem) || normalized.ends_with(stem))
 }
 
+/// F227: nested or aliased `route_ref` spellings are refused wherever they appear.
+fn is_route_ref_alias(key: &str) -> bool {
+    let normalized = normalized_key(key);
+    normalized.starts_with("routeref") || normalized.ends_with("routeref")
+}
+
 fn scan_overrides(value: &Value) -> Result<(), SpawnBypass> {
     match value {
         Value::Object(map) => map.iter().try_for_each(|(key, nested)| {
-            if is_override_key(key) {
+            if is_override_key(key) || is_route_ref_alias(key) {
                 Err(SpawnBypass::OverrideKey(key.clone()))
             } else {
                 scan_overrides(nested)
@@ -911,7 +1395,10 @@ pub fn authorize_route_ref(
     let Some(route_ref) = route_ref else {
         return Ok(());
     };
-    if !matches!(route_ref.kind.as_str(), "pool" | "pools") {
+    if !matches!(route_ref.kind.as_str(), "pool" | "pools")
+        || route_ref.id.is_empty()
+        || route_ref.id.trim() != route_ref.id
+    {
         return Err(SpawnBypass::UnsupportedRouteRef);
     }
     if advertised_pools.contains(&route_ref.id) {
@@ -946,20 +1433,23 @@ fn raw_route_ref(raw: &Map<String, Value>) -> Result<v1::Ref, SpawnBypass> {
     })
 }
 
-/// F184 deny-by-default raw guard: no override key at any depth and only an exactly understood `route_ref`.
+/// F227: no override key or `route_ref` alias at any depth and only an exactly understood top-level `route_ref`.
 pub fn check_spawn_args(
     args: &Map<String, Value>,
     advertised_pools: &BTreeSet<String>,
 ) -> Result<(), SpawnBypass> {
-    args.iter().try_for_each(|(key, value)| {
-        if is_override_key(key) {
-            Err(SpawnBypass::OverrideKey(key.clone()))
+    for (key, value) in args {
+        if key == "route_ref" {
+            scan_overrides(value)?;
+        } else if is_override_key(key) || is_route_ref_alias(key) {
+            return Err(SpawnBypass::OverrideKey(key.clone()));
         } else {
-            scan_overrides(value)
+            scan_overrides(value)?;
         }
-    })?;
+    }
     match args.get("route_ref") {
-        None | Some(Value::Null) => Ok(()),
+        None => Ok(()),
+        Some(Value::Null) => Err(SpawnBypass::UnsupportedRouteRef),
         Some(Value::Object(raw)) => {
             authorize_route_ref(Some(&raw_route_ref(raw)?), advertised_pools)
         }
@@ -967,34 +1457,307 @@ pub fn check_spawn_args(
     }
 }
 
+/// F219: the deterministic `vault:` secret reference for an endpoint's optional secret, hashed if too long for the SQL CHECK.
+pub(crate) fn endpoint_secret_ref(secret: &Option<SecretRef>) -> Option<String> {
+    let raw = match secret {
+        None => return None,
+        Some(SecretRef::Env(name)) => format!("vault:env/{name}"),
+        Some(SecretRef::File(path)) => format!("vault:file/{path}"),
+    };
+    if raw.len() <= 512 && !raw.chars().any(char::is_control) {
+        return Some(raw);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    Some(format!("vault:sha256/{}", hex::encode(hasher.finalize())))
+}
+
+fn valid_legacy_base_url(url: &str) -> bool {
+    akort_proto::validate_account_source(&v1::AccountSource {
+        kind: Some(v1::AccountSourceKind::Custom as i32),
+        harness_key: "local_v1".into(),
+        priority: 0,
+        enabled: true,
+        base_url: Some(url.to_owned()),
+        upstream_identity: "legacy".into(),
+        refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
+        generation: 1,
+        ..Default::default()
+    })
+    .is_ok()
+}
+
+/// F219: provisions an `account_sources` row with generation 1 for a legacy account, never re-enabling a disabled one.
+#[allow(dead_code, reason = "consumed by Wave 2 dispatch wiring")]
+pub(crate) fn ensure_legacy_account_source(
+    sql: &Connection,
+    state: &DaemonState,
+    account_id: &str,
+    now_ms: i64,
+) -> Result<Option<u64>, GovernanceError> {
+    let existing = sql
+        .prepare_cached("SELECT generation, enabled FROM account_sources WHERE account_id = ?1")?
+        .query_row(params![account_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .optional()?;
+    if let Some((generation, enabled)) = existing {
+        return Ok((enabled != 0)
+            .then(|| u64::try_from(generation).unwrap_or(0))
+            .filter(|generation| *generation >= 1));
+    }
+    let Some(account) = state.get::<v1::Account>(account_id) else {
+        return Ok(None);
+    };
+    let meta = state.internal.accounts.get(account_id);
+    let provider = match account.harness_key.as_str() {
+        "claude" | "codex" | "antigravity" | "opencode" => account.harness_key.as_str(),
+        LOCAL_V1_ADAPTER => "local_v1",
+        _ => return Ok(None),
+    };
+    if provider == "local_v1" {
+        let Some(endpoint) = meta
+            .and_then(|meta| meta.endpoint.as_ref())
+            .or_else(|| state.internal.route_endpoints.get(account_id))
+        else {
+            return Ok(None);
+        };
+        if !valid_legacy_base_url(&endpoint.url) {
+            return Ok(None);
+        }
+        let secret_ref = endpoint_secret_ref(&endpoint.secret);
+        sql.prepare_cached(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, enabled, refresh_owner, home_path, base_url, secret_ref, generation,
+               created_at_ms, updated_at_ms)
+             VALUES (?1, 'local_v1', ?2, 'custom', 100, 1, 'none', NULL, ?3, ?4, 1, ?5, ?5)",
+        )?
+        .execute(params![
+            account_id,
+            format!("legacy:{account_id}"),
+            endpoint.url,
+            secret_ref,
+            now_ms,
+        ])?;
+    } else {
+        sql.prepare_cached(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, enabled, refresh_owner, home_path, base_url, secret_ref, generation,
+               created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, 'local', 100, 1, 'local_harness', ?4, NULL, NULL, 1, ?5, ?5)",
+        )?
+        .execute(params![
+            account_id,
+            provider,
+            format!("legacy:{account_id}"),
+            format!("/legacy/accounts/{account_id}"),
+            now_ms,
+        ])?;
+    }
+    Ok(Some(1))
+}
+
+fn write_rejection(error: GovernanceError) -> Rejection {
+    match error {
+        GovernanceError::InvalidTuple(_) => crate::error::invalid(),
+        GovernanceError::Stale => crate::error::issue(v1::IssueCode::RevisionConflict),
+        GovernanceError::Rejected(reason) => crate::error::issue(match reason {
+            RejectReason::HardCap | RejectReason::AccountIneligible => v1::IssueCode::GateBlocked,
+            RejectReason::FallbackOnly => v1::IssueCode::PermissionDenied,
+            RejectReason::EndpointChanged => v1::IssueCode::RevisionConflict,
+            RejectReason::AccountNotRegistered => v1::IssueCode::NotFound,
+        }),
+        other => {
+            tracing::error!(%other, "model governance write failed");
+            crate::error::issue(v1::IssueCode::Unsupported)
+        }
+    }
+}
+
+/// F224: resolves the matching `OwnerRequest` if one exists, waking a parked source agent when no blocker remains.
+fn resolve_model_owner_request(
+    tx: &mut crate::storage::Tx,
+    request_id: &str,
+    decision: v1::ApprovalDecision,
+    approved_binding: Option<&ApprovalTuple>,
+) -> Result<(), Rejection> {
+    let Some(owner_request) = tx.get::<v1::OwnerRequest>(request_id).cloned() else {
+        return Ok(());
+    };
+    if owner_request.resolution.is_some() {
+        return Err(crate::error::revision_conflict(crate::mission::revision(
+            &owner_request.r#ref,
+        )));
+    }
+    let Some(v1::owner_request::Body::ModelApproval(body)) = owner_request.body.as_ref() else {
+        return Ok(());
+    };
+    if let Some(expected) = approved_binding {
+        let Some(binding) = body.binding.as_ref() else {
+            return Err(crate::error::revision_conflict(crate::mission::revision(
+                &owner_request.r#ref,
+            )));
+        };
+        let tuple = ApprovalTuple::from_binding(binding).map_err(write_rejection)?;
+        if &tuple != expected {
+            return Err(crate::error::revision_conflict(crate::mission::revision(
+                &owner_request.r#ref,
+            )));
+        }
+    }
+    let mut owner_request = owner_request;
+    owner_request.resolution = Some(v1::RequestResolution {
+        actor_id: tx.actor.to_owned(),
+        device_id: tx.device.to_owned(),
+        resolved_at: Some(crate::clock::ts(tx.now)),
+        answer: Some(v1::RequestAnswer {
+            answer: Some(v1::request_answer::Answer::Approval(decision as i32)),
+        }),
+    });
+    crate::mission::bump(&mut owner_request.r#ref);
+    let source = owner_request.source_id.clone();
+    tx.put(owner_request);
+    let still_blocked = tx
+        .rows::<v1::OwnerRequest>()
+        .values()
+        .any(|other| other.source_id == source && other.blocking && other.resolution.is_none());
+    if !still_blocked {
+        crate::scheduler::resume_after_model_approval(tx, &source, request_id)?;
+    }
+    if let Some(mission_id) = crate::mission::mission_of_agent(tx.state(), &source) {
+        crate::mission::refresh_mission(tx, &mission_id);
+    }
+    Ok(())
+}
+
 pub(crate) fn set_model_approval_policy(
-    _tx: &mut crate::storage::Tx,
-    _request: &akort_proto::v1::SetModelApprovalPolicyRequest,
+    tx: &mut crate::storage::Tx,
+    request: &akort_proto::v1::SetModelApprovalPolicyRequest,
 ) -> crate::storage::Decision {
-    Err(crate::error::unsupported())
+    let policy = request.policy.as_ref().ok_or_else(crate::error::invalid)?;
+    let current =
+        load_policy(tx.sql, &policy.role_key, &policy.model_key).map_err(write_rejection)?;
+    let expected_revision = request
+        .meta
+        .as_ref()
+        .map_or(0, |meta| meta.expected_revision);
+    if expected_revision != 0 && expected_revision != current.policy_revision {
+        return Err(crate::error::revision_conflict(current.policy_revision));
+    }
+    let min_pct = policy
+        .min_remaining_quota_pct
+        .map(|pct| u8::try_from(pct).map_err(|_| crate::error::invalid()))
+        .transpose()?;
+    let rev = put_policy(
+        tx.sql,
+        &policy.role_key,
+        &policy.model_key,
+        policy.require_owner_approval,
+        min_pct,
+        tx.now.timestamp_millis(),
+    )
+    .map_err(write_rejection)?;
+    Ok(crate::storage::Accepted::completed(
+        rev,
+        Some(tx.make_ref(
+            "model_approval_policies",
+            &format!("{}/{}", policy.role_key, policy.model_key),
+            rev,
+        )),
+    ))
 }
 
 pub(crate) fn approve_model(
-    _tx: &mut crate::storage::Tx,
-    _request: &akort_proto::v1::ApproveModelRequest,
+    tx: &mut crate::storage::Tx,
+    request: &akort_proto::v1::ApproveModelRequest,
 ) -> crate::storage::Decision {
-    Err(crate::error::unsupported())
+    let request_id = exact_id("request_id", &request.request_id).map_err(write_rejection)?;
+    let binding = request.binding.as_ref().ok_or_else(crate::error::invalid)?;
+    let tuple = ApprovalTuple::from_binding(binding).map_err(write_rejection)?;
+    decide_approval(
+        tx.sql,
+        &binding.role_key,
+        request_id,
+        &tuple,
+        true,
+        tx.actor,
+        tx.now.timestamp_millis(),
+    )
+    .map_err(write_rejection)?;
+    resolve_model_owner_request(
+        tx,
+        request_id,
+        v1::ApprovalDecision::AllowOnce,
+        Some(&tuple),
+    )?;
+    Ok(crate::storage::Accepted::completed(
+        1,
+        Some(tx.make_ref("model_approvals", request_id, 1)),
+    ))
 }
 
 pub(crate) fn deny_model(
-    _tx: &mut crate::storage::Tx,
-    _request: &akort_proto::v1::DenyModelRequest,
+    tx: &mut crate::storage::Tx,
+    request: &akort_proto::v1::DenyModelRequest,
 ) -> crate::storage::Decision {
-    Err(crate::error::unsupported())
+    let request_id = exact_id("request_id", &request.request_id).map_err(write_rejection)?;
+    let changed = tx
+        .sql
+        .prepare_cached(
+            "UPDATE model_approval_bindings SET state = 'denied', decided_at_ms = ?2, decided_by = ?3
+             WHERE approval_id = ?1 AND state = 'pending'
+               AND requester_mission_id <> '' AND requester_agent_id <> ''",
+        )
+        .and_then(|mut statement| {
+            statement.execute(params![
+                request_id,
+                tx.now.timestamp_millis(),
+                tx.actor,
+            ])
+        })
+        .map_err(|error| write_rejection(GovernanceError::Db(error)))?;
+    if changed == 0 {
+        let exists = tx
+            .sql
+            .prepare_cached(
+                "SELECT 1 FROM model_approval_bindings
+                 WHERE approval_id = ?1
+                   AND requester_mission_id <> '' AND requester_agent_id <> ''",
+            )
+            .and_then(|mut statement| statement.exists(params![request_id]))
+            .map_err(|error| write_rejection(GovernanceError::Db(error)))?;
+        return Err(if exists {
+            crate::error::issue(v1::IssueCode::RevisionConflict)
+        } else {
+            crate::error::not_found()
+        });
+    }
+    resolve_model_owner_request(tx, request_id, v1::ApprovalDecision::Deny, None)?;
+    Ok(crate::storage::Accepted::completed(
+        1,
+        Some(tx.make_ref("model_approvals", request_id, 1)),
+    ))
 }
 
 pub fn get_model_approval_policy(
-    _sql: &rusqlite::Connection,
-    _request: &akort_proto::v1::GetModelApprovalPolicyRequest,
+    sql: &rusqlite::Connection,
+    request: &akort_proto::v1::GetModelApprovalPolicyRequest,
 ) -> Result<akort_proto::v1::ModelApprovalPolicy, crate::error::DaemonError> {
-    Err(crate::error::DaemonError::Unsupported(
-        "GetModelApprovalPolicy".into(),
-    ))
+    let policy =
+        load_policy(sql, &request.role_key, &request.model_key).map_err(|error| match error {
+            GovernanceError::InvalidTuple(field) => {
+                crate::error::DaemonError::Invalid(format!("governance field {field} is invalid"))
+            }
+            GovernanceError::Db(error) => crate::error::DaemonError::Sqlite(error),
+            other => crate::error::DaemonError::Invalid(other.to_string()),
+        })?;
+    Ok(v1::ModelApprovalPolicy {
+        role_key: request.role_key.clone(),
+        model_key: request.model_key.clone(),
+        require_owner_approval: policy.require_owner_approval,
+        min_remaining_quota_pct: policy.min_remaining_quota_pct.map(u32::from),
+        policy_revision: policy.policy_revision,
+    })
 }
 
 #[cfg(test)]
@@ -1032,8 +1795,72 @@ mod tests {
     const HEALTHY: LiveAccount = LiveAccount {
         eligible: true,
         remaining_quota_pct: Some(50),
+        sub_percent_remaining: false,
         endpoint_fingerprint: None,
     };
+
+    #[test]
+    fn sub_percent_headroom_never_rounds_past_a_one_percent_floor() {
+        let r = route("gpt-6.2", None);
+        let plain = EffectivePolicy::default_for("gpt-6.2");
+        let floor_one = EffectivePolicy {
+            min_remaining_quota_pct: Some(1),
+            ..plain
+        };
+        let live = |used: f64| {
+            let (remaining_quota_pct, sub_percent_remaining) = remaining_quota(Some(used));
+            LiveAccount {
+                remaining_quota_pct,
+                sub_percent_remaining,
+                ..HEALTHY
+            }
+        };
+        for policy in [&plain, &floor_one] {
+            assert_eq!(
+                approval_requirement(&input(&r), policy, live(1.0)),
+                Err(RejectReason::HardCap)
+            );
+        }
+        assert_eq!(remaining_quota(Some(0.995)), (Some(0), true));
+        assert_eq!(
+            approval_requirement(&input(&r), &floor_one, live(0.995)),
+            Ok(true)
+        );
+        assert_eq!(
+            approval_requirement(&input(&r), &plain, live(0.995)),
+            Ok(false)
+        );
+        assert_eq!(remaining_quota(Some(0.99)), (Some(1), false));
+        assert_eq!(
+            approval_requirement(&input(&r), &floor_one, live(0.99)),
+            Ok(false)
+        );
+        assert_eq!(remaining_quota(Some(0.93)), (Some(7), false));
+        assert_eq!(remaining_quota(None), (None, false));
+    }
+
+    #[test]
+    fn f563_only_float_noise_snaps_up_to_a_whole_percent() {
+        assert_eq!(remaining_quota(Some(0.93)), (Some(7), false));
+        assert_eq!(remaining_quota(Some(0.99)), (Some(1), false));
+        assert_eq!(remaining_quota(Some(0.995)), (Some(0), true));
+        assert_eq!(remaining_quota(Some(0.990_000_01)), (Some(0), true));
+        assert_eq!(remaining_quota(Some(0.990_001)), (Some(0), true));
+        assert_eq!(remaining_quota(Some(0.989_999_9)), (Some(1), false));
+        assert_eq!(remaining_quota(Some(0.930_000_01)), (Some(6), false));
+        let r = route("gpt-6.2", None);
+        let floor_one = EffectivePolicy {
+            min_remaining_quota_pct: Some(1),
+            ..EffectivePolicy::default_for("gpt-6.2")
+        };
+        let (remaining_quota_pct, sub_percent_remaining) = remaining_quota(Some(0.990_000_01));
+        let live = LiveAccount {
+            remaining_quota_pct,
+            sub_percent_remaining,
+            ..HEALTHY
+        };
+        assert_eq!(approval_requirement(&input(&r), &floor_one, live), Ok(true));
+    }
 
     fn db() -> Connection {
         let mut conn = Connection::open_in_memory().expect("open");
@@ -1103,6 +1930,23 @@ mod tests {
     }
 
     #[test]
+    fn explicit_revision_one_policy_row_is_promoted_by_put_policy() {
+        let conn = db();
+        conn.execute(
+            "INSERT INTO model_approval_policies
+               (role, model, require_owner_approval, min_remaining_quota_pct, policy_revision, updated_at_ms)
+             VALUES ('implementer', 'gpt-6.3-astra', 1, NULL, 1, 1)",
+            [],
+        )
+        .expect("seed explicit rev-1 row");
+        let revision = put_policy(&conn, "implementer", "gpt-6.3-astra", true, None, 10)
+            .expect("put unchanged explicit rev-1 row");
+        assert_eq!(revision, DEFAULT_POLICY_REVISION + 1);
+        let loaded = load_policy(&conn, "implementer", "gpt-6.3-astra").expect("load");
+        assert_eq!(loaded.policy_revision, DEFAULT_POLICY_REVISION + 1);
+    }
+
+    #[test]
     fn the_requirement_follows_live_state_policy_and_provenance() {
         let r = route("gpt-6.3-astra", None);
         let scarce = EffectivePolicy::default_for("gpt-6.3-astra");
@@ -1150,18 +1994,57 @@ mod tests {
         let conn = db();
         let tuple = ApprovalTuple::new(&route("gpt-6.3-astra", None), "codex", "acct", None, 1, 1)
             .expect("tuple");
-        let first = insert_pending(&conn, "implementer", &tuple, 1).expect("insert");
+        let first = insert_pending(&conn, "implementer", "m", "a", &tuple, 1).expect("insert");
         assert!(first.is_some());
         assert_eq!(
-            insert_pending(&conn, "implementer", &tuple, 2).expect("conflict"),
+            insert_pending(&conn, "implementer", "m", "a", &tuple, 2).expect("conflict"),
             None
         );
         assert_eq!(
-            find_binding(&conn, "implementer", &tuple)
+            find_binding(&conn, "implementer", "m", "a", &tuple)
                 .expect("read")
                 .map(|(id, _)| id),
             first
         );
+    }
+
+    #[test]
+    fn f529_an_approval_refuses_a_stale_generation_or_policy_revision() {
+        let conn = db();
+        conn.execute(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, enabled, refresh_owner, home_path, base_url, secret_ref, generation,
+               created_at_ms, updated_at_ms)
+             VALUES ('acct', 'codex', 'legacy:acct', 'local', 100, 1, 'local_harness',
+                     '/legacy/accounts/acct', NULL, NULL, 1, 1, 1)",
+            [],
+        )
+        .expect("seed account source");
+        let r = route("gpt-6.3-astra", None);
+        let pending = |agent: &str, generation, revision| {
+            let tuple =
+                ApprovalTuple::new(&r, "codex", "acct", None, generation, revision).expect("tuple");
+            let id = insert_pending(&conn, "implementer", "m", agent, &tuple, 1)
+                .expect("insert")
+                .expect("id");
+            (id, tuple)
+        };
+        let approve = |(id, tuple): &(String, ApprovalTuple)| {
+            decide_approval(&conn, "implementer", id, tuple, true, "owner", 2)
+        };
+        let fresh = pending("a", 1, DEFAULT_POLICY_REVISION);
+        conn.execute("UPDATE account_sources SET generation = 2", [])
+            .expect("bump generation");
+        assert!(matches!(approve(&fresh), Err(GovernanceError::Stale)));
+        let regenerated = pending("a", 2, DEFAULT_POLICY_REVISION);
+        put_policy(&conn, "implementer", "gpt-6.3-astra", true, None, 3).expect("policy");
+        assert!(matches!(approve(&regenerated), Err(GovernanceError::Stale)));
+        let current = pending("a", 2, DEFAULT_POLICY_REVISION + 1);
+        assert!(approve(&current).is_ok());
+        conn.execute("UPDATE account_sources SET enabled = 0", [])
+            .expect("disable");
+        let disabled = pending("b", 2, DEFAULT_POLICY_REVISION + 1);
+        assert!(matches!(approve(&disabled), Err(GovernanceError::Stale)));
     }
 
     #[test]
@@ -1209,6 +2092,28 @@ mod tests {
                 Err(RejectReason::EndpointChanged)
             );
         }
+        local.endpoint_fingerprint = None;
+        assert_eq!(
+            approval_requirement(&local, &plain, live(None)),
+            Err(RejectReason::EndpointChanged)
+        );
+    }
+
+    #[test]
+    fn f561_a_retired_local_endpoint_refuses_the_existing_pin_recheck() {
+        let conn = db();
+        let r = route("gpt-6.2", None);
+        let mut local = input(&r);
+        local.adapter_key = LOCAL_V1_ADAPTER;
+        local.endpoint_fingerprint = None;
+        let unbound = |_: &str| LiveAccount {
+            endpoint_fingerprint: None,
+            ..HEALTHY
+        };
+        assert!(
+            recheck_before_dispatch(&conn, &local, &unbound, None, 1).is_err(),
+            "an ungated local-v1 pin with no endpoint must not be delivered"
+        );
     }
 
     #[test]
