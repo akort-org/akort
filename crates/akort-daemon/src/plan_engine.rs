@@ -692,8 +692,12 @@ fn verify_adopt_workspace_in_tx(
         ) else {
             return Err(revision_conflict(node.revision));
         };
-        let current_fp =
-            workspace_snapshot_fingerprint(wt, gd).map_err(|_| revision_conflict(node.revision))?;
+        let live_gd = resolve_exact_git_dir(wt).map_err(|_| revision_conflict(node.revision))?;
+        if live_gd != gd {
+            return Err(revision_conflict(node.revision));
+        }
+        let current_fp = workspace_snapshot_fingerprint(wt, &live_gd)
+            .map_err(|_| revision_conflict(node.revision))?;
         if current_fp != expected_fp {
             return Err(revision_conflict(node.revision));
         }
@@ -921,15 +925,42 @@ pub async fn read_adopt_evidence(
     ro_dir: &std::path::Path,
 ) -> Result<AdoptEvidence, crate::error::Rejection> {
     let worktree = std::fs::canonicalize(worktree).map_err(|_| unsupported())?;
+    let expected_git_dir = resolve_exact_git_dir(&worktree)?;
     let (git, git_dir) =
         crate::mesh::bundle::user_worktree_git(sandbox, &worktree, scratch, ro_dir)
             .map_err(|_| unsupported())?;
-    let fp_before = workspace_snapshot_fingerprint(&worktree, &git_dir).ok();
+    if git_dir != expected_git_dir {
+        return Err(unsupported());
+    }
+    let fp_before = workspace_snapshot_fingerprint(&worktree, &git_dir)?;
+    let limits = crate::mesh::git::GitLimits {
+        command_timeout: ADOPT_GIT_TIMEOUT,
+        ..crate::mesh::git::GitLimits::default()
+    };
+    let git = git.with_limits(limits);
     let run = |args: &'static [&'static str]| {
         let git = &git;
         async move {
-            match git.run(args).await {
-                Ok(output) if output.success() => Ok(output.stdout),
+            let mut full_args = vec![
+                "--no-replace-objects",
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "status.submoduleSummary=false",
+                "-c",
+                "extensions.worktreeConfig=false",
+            ];
+            full_args.extend_from_slice(args);
+            match git.run(&full_args).await {
+                Ok(output) if output.success() => {
+                    if output.stdout.len() > MAX_ADOPT_GIT_STDOUT_BYTES {
+                        Err(invalid())
+                    } else {
+                        Ok(output.stdout)
+                    }
+                }
                 _ => Err(unsupported()),
             }
         }
@@ -946,8 +977,8 @@ pub async fn read_adopt_evidence(
     let head = std::str::from_utf8(&head)
         .map_err(|_| unsupported())?
         .trim();
-    let fp_after = workspace_snapshot_fingerprint(&worktree, &git_dir).ok();
-    if fp_before.is_some() && fp_before != fp_after {
+    let fp_after = workspace_snapshot_fingerprint(&worktree, &git_dir)?;
+    if fp_before != fp_after {
         return Err(revision_conflict(0));
     }
     Ok(AdoptEvidence {
@@ -956,7 +987,7 @@ pub async fn read_adopt_evidence(
         workspace_id: None,
         workspace_path: Some(worktree),
         git_dir: Some(git_dir),
-        snapshot_fingerprint: fp_after,
+        snapshot_fingerprint: Some(fp_after),
         observed_node_revision: None,
     })
 }
@@ -1023,7 +1054,8 @@ fn hash_metadata(hasher: &mut sha2::Sha256, meta: &std::fs::Metadata) {
     }
 }
 
-/// Fenced workspace fingerprint over canonical paths, `.git` HEAD/ref/index, and sorted worktree entries (skipping `.git`).
+/// Fenced workspace fingerprint over canonical paths, the worktree's `.git` entry/pointer, `.git` HEAD/ref/index,
+/// and sorted worktree entries.
 fn workspace_snapshot_fingerprint(
     worktree: &std::path::Path,
     git_dir: &std::path::Path,
@@ -1034,14 +1066,29 @@ fn workspace_snapshot_fingerprint(
     if canon_wt != worktree || canon_gd != git_dir {
         return Err(unsupported());
     }
+    let live_gd = resolve_exact_git_dir(&canon_wt)?;
+    if live_gd != canon_gd {
+        return Err(unsupported());
+    }
     let mut hasher = sha2::Sha256::new();
-    hasher.update(b"akort-adopt-fp-v1\0");
+    hasher.update(b"akort-adopt-fp-v2\0");
     hasher.update(canon_wt.as_os_str().as_encoded_bytes());
     hasher.update([0]);
     hasher.update(canon_gd.as_os_str().as_encoded_bytes());
     hasher.update([0]);
     let wt_meta = std::fs::symlink_metadata(&canon_wt).map_err(|_| unsupported())?;
     hash_metadata(&mut hasher, &wt_meta);
+
+    // Hash the worktree's own `.git` entry (and linked worktree pointer bytes if it is a file).
+    let dot_git = canon_wt.join(".git");
+    let dot_git_meta = std::fs::symlink_metadata(&dot_git).map_err(|_| unsupported())?;
+    hasher.update(b"DOTGIT\0");
+    hash_metadata(&mut hasher, &dot_git_meta);
+    if dot_git_meta.is_file() {
+        let pointer_bytes = std::fs::read(&dot_git).map_err(|_| unsupported())?;
+        hasher.update(b"DOTGIT_FILE\0");
+        hasher.update(&pointer_bytes);
+    }
 
     // Hash HEAD, its symbolic ref target (or packed-refs), and index metadata.
     let head_path = canon_gd.join("HEAD");
@@ -1102,99 +1149,188 @@ fn workspace_snapshot_fingerprint(
     Ok(hex::encode(hasher.finalize()))
 }
 
-struct AdoptTempHome(std::path::PathBuf);
+struct AdoptSandboxDir(std::path::PathBuf);
 
-impl AdoptTempHome {
+impl AdoptSandboxDir {
     fn new() -> std::io::Result<Self> {
-        let path = std::env::temp_dir().join(format!("akort-adopt-home-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
+        let raw = std::env::temp_dir().join(format!("akort-adopt-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(raw.join("scratch"))?;
+        std::fs::create_dir_all(raw.join("ro/home"))?;
+        std::fs::create_dir_all(raw.join("ro/xdg"))?;
+        let canon = std::fs::canonicalize(&raw)?;
+        Ok(Self(canon))
     }
 
-    fn path(&self) -> &std::path::Path {
-        &self.0
+    fn scratch(&self) -> std::path::PathBuf {
+        self.0.join("scratch")
+    }
+
+    fn ro_dir(&self) -> std::path::PathBuf {
+        self.0.join("ro")
     }
 }
 
-impl Drop for AdoptTempHome {
+impl Drop for AdoptSandboxDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-fn resolve_git_binary() -> Option<std::path::PathBuf> {
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join("git");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    [
-        "/usr/bin/git",
-        "/usr/local/bin/git",
-        "/opt/homebrew/bin/git",
-    ]
-    .into_iter()
-    .map(std::path::PathBuf::from)
-    .find(|p| p.is_file())
+struct ProcessGroupGuard {
+    contained: crate::containment::ContainedChild,
+    exited: bool,
 }
 
-/// Runs a read-only git command with scrubbed env, isolated `HOME`, pinned git root (`GIT_DIR`/`GIT_WORK_TREE`),
-/// bounded stdout, and a deadline that terminates the child process on expiry.
-async fn run_pinned_adopt_git(
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if !self.exited {
+            self.contained.kill_process_group();
+        }
+    }
+}
+
+fn adopt_git_argv(args: &[&str]) -> Vec<std::ffi::OsString> {
+    let extra_overrides = [
+        "core.quotePath=false",
+        "core.autocrlf=false",
+        "status.submoduleSummary=false",
+        "extensions.worktreeConfig=false",
+    ];
+    let mut argv = Vec::with_capacity(
+        (crate::mesh::git::CONFIG_OVERRIDES.len() + extra_overrides.len()) * 2 + args.len() + 1,
+    );
+    argv.push("--no-replace-objects".into());
+    for setting in crate::mesh::git::CONFIG_OVERRIDES
+        .iter()
+        .chain(extra_overrides.iter())
+    {
+        argv.push("-c".into());
+        argv.push((*setting).into());
+    }
+    argv.extend(args.iter().map(std::ffi::OsString::from));
+    argv
+}
+
+/// Runs a read-only git command inside Akort containment (`GitSandbox` cgroup+bwrap when a delegated
+/// cgroup is available, otherwise `containment::launch_contained` bwrap sandbox) with trusted
+/// `mesh::git::CONFIG_OVERRIDES`, read-only repo mounts, bounded stdout, and process-group/cgroup termination on timeout.
+async fn run_contained_adopt_git(
+    daemon: &crate::daemon::AkortDaemon,
     worktree: &std::path::Path,
     git_dir: &std::path::Path,
+    sandbox_dir: &AdoptSandboxDir,
     args: &[&str],
 ) -> Result<Vec<u8>, crate::error::Rejection> {
+    use crate::containment::{
+        ContainmentPolicy, SpawnIo, WorkerSandboxSpec, ensure_agent_socket_dir, launch_contained,
+    };
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
 
-    let home = AdoptTempHome::new().map_err(|_| unsupported())?;
-    let git_bin = resolve_git_binary().ok_or_else(unsupported)?;
-    let mut cmd = tokio::process::Command::new(git_bin);
-    cmd.env_clear()
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_DIR", git_dir)
-        .env("GIT_WORK_TREE", worktree)
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path())
-        .env("LC_ALL", "C");
-    if let Some(parent) = worktree.parent() {
-        cmd.env("GIT_CEILING_DIRECTORIES", parent);
-    }
-    cmd.arg("-C")
-        .arg(worktree)
-        .args([
+    let policy = ContainmentPolicy::new()
+        .with_allow_uncontained_local_workers(daemon.allow_uncontained_local_workers());
+    let scratch = sandbox_dir.scratch();
+    let ro_dir = sandbox_dir.ro_dir();
+
+    // Require full cgroup + bwrap containment via `mesh::git::GitSandbox` whenever a delegated cgroup is active.
+    if crate::mesh::lane_process::CgroupRoot::get().is_ok() {
+        let launcher = crate::mesh::lane_process::LaneLauncher::new(daemon.mesh())
+            .map_err(|_| unsupported())?;
+        let sandbox = crate::mesh::git::GitSandbox::new(
+            policy,
+            daemon.state_dir(),
+            launcher,
+            daemon.mesh().clock().clone(),
+        )
+        .map_err(|_| unsupported())?;
+        let (git, resolved_git_dir) =
+            crate::mesh::bundle::user_worktree_git(&sandbox, worktree, &scratch, &ro_dir)
+                .map_err(|_| unsupported())?;
+        if resolved_git_dir != git_dir {
+            return Err(unsupported());
+        }
+        let limits = crate::mesh::git::GitLimits {
+            command_timeout: ADOPT_GIT_TIMEOUT,
+            ..crate::mesh::git::GitLimits::default()
+        };
+        let mut full_args = vec![
             "--no-replace-objects",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.commitGraph=false",
             "-c",
             "core.quotePath=false",
             "-c",
-            "status.submoduleSummary=false",
-            "-c",
             "core.autocrlf=false",
             "-c",
-            "core.attributesFile=/dev/null",
-        ])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+            "status.submoduleSummary=false",
+            "-c",
+            "extensions.worktreeConfig=false",
+        ];
+        full_args.extend_from_slice(args);
+        let output = git
+            .with_limits(limits)
+            .run(&full_args)
+            .await
+            .map_err(|_| unsupported())?;
+        if !output.success() {
+            return Err(unsupported());
+        }
+        if output.stdout.len() > MAX_ADOPT_GIT_STDOUT_BYTES {
+            return Err(invalid());
+        }
+        return Ok(output.stdout);
+    }
 
-    let mut child = cmd.spawn().map_err(|_| unsupported())?;
-    let stdout_pipe = child.stdout.take().ok_or_else(unsupported)?;
+    let socket_dir =
+        ensure_agent_socket_dir(daemon.state_dir(), "akort-adopt").map_err(|_| unsupported())?;
+    let mut spec = WorkerSandboxSpec::new("akort-adopt", &scratch, &socket_dir)
+        .with_env_allowlist(["PATH", "LANG", "LC_ALL", "TZ"])
+        .with_extra_env("HOME", ro_dir.join("home").to_string_lossy().into_owned())
+        .with_extra_env(
+            "XDG_CONFIG_HOME",
+            ro_dir.join("xdg").to_string_lossy().into_owned(),
+        )
+        .with_extra_env("GIT_CONFIG_NOSYSTEM", "1")
+        .with_extra_env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .with_extra_env("GIT_ATTR_NOSYSTEM", "1")
+        .with_extra_env("GIT_NO_REPLACE_OBJECTS", "1")
+        .with_extra_env("GIT_NO_LAZY_FETCH", "1")
+        .with_extra_env("GIT_TERMINAL_PROMPT", "0")
+        .with_extra_env("GIT_OPTIONAL_LOCKS", "0")
+        .with_extra_env("GIT_DIR", git_dir.to_string_lossy().into_owned())
+        .with_extra_env("GIT_WORK_TREE", worktree.to_string_lossy().into_owned())
+        .with_allowed_ro_path(&ro_dir)
+        .with_allowed_ro_path(worktree)
+        .with_allowed_ro_path(git_dir);
+    if let Some(parent) = worktree.parent() {
+        spec = spec.with_extra_env(
+            "GIT_CEILING_DIRECTORIES",
+            parent.to_string_lossy().into_owned(),
+        );
+    }
+    if let Ok(common) = std::fs::read_to_string(git_dir.join("commondir"))
+        && let Ok(common_canon) = std::fs::canonicalize(git_dir.join(common.trim()))
+    {
+        spec = spec.with_allowed_ro_path(&common_canon);
+    }
+
+    let argv = adopt_git_argv(args);
+    let io = SpawnIo {
+        stdin: Stdio::null(),
+        stdout: Stdio::piped(),
+        stderr: Stdio::null(),
+    };
+    let contained =
+        launch_contained(&policy, &spec, "git", &argv, io).map_err(|_| unsupported())?;
+    let mut guard = ProcessGroupGuard {
+        contained,
+        exited: false,
+    };
+    let stdout_pipe = guard
+        .contained
+        .child
+        .stdout
+        .take()
+        .ok_or_else(unsupported)?;
+
     let read_and_wait = async {
         let mut stdout = Vec::new();
         let mut limited = stdout_pipe.take((MAX_ADOPT_GIT_STDOUT_BYTES + 1) as u64);
@@ -1203,11 +1339,18 @@ async fn run_pinned_adopt_git(
             .await
             .map_err(|_| unsupported())?;
         if stdout.len() > MAX_ADOPT_GIT_STDOUT_BYTES {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            guard.contained.kill_process_group();
+            let _ = guard.contained.child.wait().await;
+            guard.exited = true;
             return Err(invalid());
         }
-        let status = child.wait().await.map_err(|_| unsupported())?;
+        let status = guard
+            .contained
+            .child
+            .wait()
+            .await
+            .map_err(|_| unsupported())?;
+        guard.exited = true;
         if !status.success() {
             return Err(unsupported());
         }
@@ -1216,15 +1359,16 @@ async fn run_pinned_adopt_git(
     match tokio::time::timeout(ADOPT_GIT_TIMEOUT, read_and_wait).await {
         Ok(result) => result,
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            guard.contained.kill_process_group();
+            let _ = guard.contained.child.wait().await;
+            guard.exited = true;
             Err(unsupported())
         }
     }
 }
 
-/// Resolves `agent_id`'s workspace off the writer lock and reads pinned, scrubbed, deadline-bounded git evidence.
-pub(crate) async fn collect_adopt_evidence(
+/// Resolves `agent_id`'s workspace off the writer lock and reads contained, pinned, deadline-bounded git evidence.
+pub async fn collect_adopt_evidence(
     daemon: &crate::daemon::AkortDaemon,
     agent_id: &str,
     node_id: Option<&str>,
@@ -1245,9 +1389,16 @@ pub(crate) async fn collect_adopt_evidence(
     let worktree = std::fs::canonicalize(&worktree).map_err(|_| unsupported())?;
     let git_dir = resolve_exact_git_dir(&worktree)?;
     let fp_before = workspace_snapshot_fingerprint(&worktree, &git_dir)?;
+    let sandbox_dir = AdoptSandboxDir::new().map_err(|_| unsupported())?;
 
-    let toplevel =
-        run_pinned_adopt_git(&worktree, &git_dir, &["rev-parse", "--show-toplevel"]).await?;
+    let toplevel = run_contained_adopt_git(
+        daemon,
+        &worktree,
+        &git_dir,
+        &sandbox_dir,
+        &["rev-parse", "--show-toplevel"],
+    )
+    .await?;
     let toplevel_str = std::str::from_utf8(&toplevel)
         .map_err(|_| unsupported())?
         .trim();
@@ -1255,8 +1406,14 @@ pub(crate) async fn collect_adopt_evidence(
         return Err(unsupported());
     }
 
-    let head =
-        run_pinned_adopt_git(&worktree, &git_dir, &["rev-parse", "--verify", "HEAD"]).await?;
+    let head = run_contained_adopt_git(
+        daemon,
+        &worktree,
+        &git_dir,
+        &sandbox_dir,
+        &["rev-parse", "--verify", "HEAD"],
+    )
+    .await?;
     let head = std::str::from_utf8(&head)
         .map_err(|_| unsupported())?
         .trim()
@@ -1265,9 +1422,11 @@ pub(crate) async fn collect_adopt_evidence(
         return Err(unsupported());
     }
 
-    let status = run_pinned_adopt_git(
+    let status = run_contained_adopt_git(
+        daemon,
         &worktree,
         &git_dir,
+        &sandbox_dir,
         &[
             "--no-optional-locks",
             "status",

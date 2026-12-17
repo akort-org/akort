@@ -46,12 +46,32 @@ struct WaiverRevocation {
     node_revision: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct NativeBindingMeta {
+    project_id: String,
+    root: String,
+    workspace_id: Option<String>,
+    from_repo_binding: bool,
+}
+
 fn native_root_key(plan_id: &str, node_id: &str, revision: u64) -> String {
-    format!("{DESIGN_NATIVE_ROOT_PREFIX}{plan_id}.{node_id}.{revision}")
+    format!(
+        "{DESIGN_NATIVE_ROOT_PREFIX}{}:{}:{}:{}:{revision}",
+        plan_id.len(),
+        plan_id,
+        node_id.len(),
+        node_id
+    )
 }
 
 fn revocation_key(plan_id: &str, node_id: &str) -> String {
-    format!("{DESIGN_REVOCATION_PREFIX}{plan_id}.{node_id}")
+    format!(
+        "{DESIGN_REVOCATION_PREFIX}{}:{}:{}:{}",
+        plan_id.len(),
+        plan_id,
+        node_id.len(),
+        node_id
+    )
 }
 
 fn read_waiver_revocation(
@@ -74,13 +94,12 @@ fn read_waiver_revocation(
     }
 }
 
-fn read_native_root(
-    state: &DaemonState,
+fn read_native_binding(
     sql: &rusqlite::Connection,
     plan_id: &str,
     node_id: &str,
     revision: u64,
-) -> Result<Option<PathBuf>, rusqlite::Error> {
+) -> Result<Option<NativeBindingMeta>, rusqlite::Error> {
     let stored: Option<String> = sql
         .query_row(
             "SELECT value FROM meta WHERE key = ?1",
@@ -88,17 +107,29 @@ fn read_native_root(
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(path) = stored {
-        return Ok(Some(PathBuf::from(path)));
-    }
-    let project_id = state
-        .get::<v1::Mission>(plan_id)
-        .map(|m| m.project_id.as_str())
-        .filter(|id| !id.is_empty());
-    match project_id {
-        Some(pid) => crate::docs::bound_root(sql, pid),
+    match stored {
+        Some(json) => serde_json::from_str(&json)
+            .map(Some)
+            .map_err(|_| rusqlite::Error::InvalidQuery),
         None => Ok(None),
     }
+}
+
+fn write_native_binding(
+    tx: &Tx,
+    plan_id: &str,
+    node_id: &str,
+    revision: u64,
+    binding: &NativeBindingMeta,
+) -> Result<(), Rejection> {
+    let encoded = serde_json::to_string(binding).map_err(|_| unsupported())?;
+    tx.sql
+        .execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![native_root_key(plan_id, node_id, revision), encoded],
+        )
+        .map_err(sql_failed)?;
+    Ok(())
 }
 
 struct NativeAttachment<'a> {
@@ -110,6 +141,9 @@ struct NativeAttachment<'a> {
     expected_digest: Option<&'a str>,
 }
 
+/// Verifies a native `.akort.design.json` attachment against BOTH its recorded project/repo/workspace binding
+/// AND the current file's SHA-256 on disk. Fails closed whenever metadata is missing, project binding moved,
+/// or file content changed.
 fn verify_native_attachment_digest(
     state: &DaemonState,
     sql: &rusqlite::Connection,
@@ -122,16 +156,40 @@ fn verify_native_attachment_digest(
     else {
         return Ok(false);
     };
-    let Some(root) = read_native_root(
-        state,
+    let Some(stored) = read_native_binding(
         sql,
         attachment.plan_id,
         attachment.node_id,
         attachment.revision,
     )?
     else {
-        return Ok(true);
+        return Ok(false);
     };
+    let current_project = state
+        .get::<v1::Mission>(attachment.plan_id)
+        .map(|m| m.project_id.as_str());
+    if current_project != Some(stored.project_id.as_str()) {
+        return Ok(false);
+    }
+    let current_bound = crate::docs::bound_root(sql, &stored.project_id)?;
+    let root = PathBuf::from(&stored.root);
+    if stored.from_repo_binding {
+        if current_bound.as_deref() != Some(root.as_path()) {
+            return Ok(false);
+        }
+    } else {
+        if current_bound.is_some() {
+            return Ok(false);
+        }
+        let current_ws = state
+            .get::<v1::Project>(&stored.project_id)
+            .and_then(|p| p.workspace_ref.as_ref())
+            .map(|ws| ws.id.as_str())
+            .filter(|id| !id.trim().is_empty());
+        if current_ws != stored.workspace_id.as_deref() {
+            return Ok(false);
+        }
+    }
     let Ok(bytes) = read_artifact(&root, rel_path) else {
         return Ok(false);
     };
@@ -659,14 +717,8 @@ fn decide_rev(
     };
 
     let source_rev_u64 = u64::try_from(source_rev).map_err(|_| issue(IssueCode::Unsupported))?;
-    let carried_root = read_native_root(
-        tx.state(),
-        tx.sql,
-        &meta.mission_id,
-        node_id,
-        source_rev_u64,
-    )
-    .map_err(sql_failed)?;
+    let carried_binding = read_native_binding(tx.sql, &meta.mission_id, node_id, source_rev_u64)
+        .map_err(sql_failed)?;
     if decision == DesignDecision::Approved
         && !verify_native_attachment_digest(
             tx.state(),
@@ -720,17 +772,9 @@ fn decide_rev(
         return Err(revision_conflict(next_rev));
     }
     if kind == "akort_design"
-        && let Some(root) = carried_root
+        && let Some(native_binding) = carried_binding.as_ref()
     {
-        tx.sql
-            .execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                params![
-                    native_root_key(&meta.mission_id, node_id, next_rev),
-                    root.to_string_lossy().as_ref()
-                ],
-            )
-            .map_err(sql_failed)?;
+        write_native_binding(tx, &meta.mission_id, node_id, next_rev, native_binding)?;
     }
     bind(
         tx,
@@ -1228,7 +1272,7 @@ pub(crate) fn attach_design_command(
 ) -> Decision {
     let (node_id, meta) = command_node_and_mission(tx, &request.meta)?;
     let verified = admitted.result?;
-    let mut local_root: Option<PathBuf> = None;
+    let mut local_binding: Option<NativeBindingMeta> = None;
     if let VerifiedDesign::Local {
         project_id,
         root,
@@ -1267,7 +1311,12 @@ pub(crate) fn attach_design_command(
                 return Err(revision_conflict(0));
             }
         }
-        local_root = Some(root);
+        local_binding = Some(NativeBindingMeta {
+            project_id,
+            root: root.to_string_lossy().into_owned(),
+            workspace_id,
+            from_repo_binding,
+        });
     }
     let source = match request.source.as_ref() {
         Some(v1::attach_design_request::Source::Path(path)) => DesignSource::Path(path),
@@ -1277,16 +1326,8 @@ pub(crate) fn attach_design_command(
         None => return Err(invalid()),
     };
     let rev = attach_design(tx, &node_id, source, &request.content_digest)?;
-    if let Some(root) = local_root {
-        tx.sql
-            .execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                params![
-                    native_root_key(&meta.mission_id, &node_id, rev),
-                    root.to_string_lossy().as_ref()
-                ],
-            )
-            .map_err(sql_failed)?;
+    if let Some(binding) = local_binding.as_ref() {
+        write_native_binding(tx, &meta.mission_id, &node_id, rev, binding)?;
     }
     Ok(Accepted::completed(
         rev,
@@ -1626,20 +1667,41 @@ pub fn get_design_gate(
     })
 }
 
-/// Cleans up auxiliary `meta` keys for compacted nodes.
+/// Cleans up auxiliary `meta` keys for compacted nodes using exact revision keys (never wildcard `LIKE`).
 pub(crate) fn cleanup_compacted_node_meta(
     tx: &mut Tx,
     plan_id: &str,
     node_id: &str,
 ) -> Result<(), Rejection> {
+    let revisions: Vec<u64> = {
+        let mut stmt = tx
+            .sql
+            .prepare("SELECT revision FROM design_approvals WHERE plan_id = ?1 AND node_id = ?2")
+            .map_err(sql_failed)?;
+        let rows = stmt
+            .query_map(params![plan_id, node_id], |row| row.get::<_, i64>(0))
+            .map_err(sql_failed)?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(rev) = u64::try_from(row.map_err(sql_failed)?) {
+                out.push(rev);
+            }
+        }
+        out
+    };
     tx.sql
         .execute(
-            "DELETE FROM meta WHERE key = ?1 OR key LIKE ?2",
-            params![
-                revocation_key(plan_id, node_id),
-                format!("{DESIGN_NATIVE_ROOT_PREFIX}{plan_id}.{node_id}.%")
-            ],
+            "DELETE FROM meta WHERE key = ?1",
+            params![revocation_key(plan_id, node_id)],
         )
         .map_err(sql_failed)?;
+    for rev in revisions {
+        tx.sql
+            .execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![native_root_key(plan_id, node_id, rev)],
+            )
+            .map_err(sql_failed)?;
+    }
     Ok(())
 }

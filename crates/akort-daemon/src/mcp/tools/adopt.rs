@@ -264,8 +264,10 @@ mod tests {
             repo.clone(),
         )])
         .expect("resolver");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
         let daemon = AkortDaemon::open(
-            crate::DaemonConfig::new(&dir)
+            crate::DaemonConfig::new(&state_dir)
                 .with_atlas_seed()
                 .with_workspaces(std::sync::Arc::new(resolver)),
         )
@@ -309,8 +311,10 @@ mod tests {
             bad_repo,
         )])
         .expect("resolver");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
         let daemon = AkortDaemon::open(
-            crate::DaemonConfig::new(&dir)
+            crate::DaemonConfig::new(&state_dir)
                 .with_atlas_seed()
                 .with_workspaces(std::sync::Arc::new(resolver)),
         )

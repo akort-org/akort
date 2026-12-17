@@ -237,12 +237,7 @@ fn launchable(daemon: &AkortDaemon, node_id: &str) -> bool {
 async fn attach(daemon: &AkortDaemon, node_id: &str, digest: &str) -> u64 {
     let (node_id, digest) = (node_id.to_owned(), digest.to_owned());
     host(daemon, move |tx| {
-        gate::attach_design(
-            tx,
-            &node_id,
-            DesignSource::Path("design/map.akort.design.json"),
-            &digest,
-        )
+        gate::attach_design(tx, &node_id, DesignSource::External("figma:map"), &digest)
     })
     .await
     .expect("attach design")
@@ -1035,13 +1030,15 @@ fn open_seeded_with_workspace(
     dir: &TestDir,
     repo: &std::path::Path,
 ) -> std::sync::Arc<AkortDaemon> {
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
     let resolver = akort_daemon::harness::workspace::WorkspaceResolver::new([(
         "atlas-app+atlas-api".to_owned(),
         repo.to_path_buf(),
     )])
     .expect("resolver");
     AkortDaemon::open(
-        akort_daemon::DaemonConfig::new(dir.path())
+        akort_daemon::DaemonConfig::new(&state_dir)
             .with_clock(clock())
             .with_atlas_seed()
             .with_workspaces(std::sync::Arc::new(resolver)),
@@ -2154,25 +2151,23 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     assert!(!snapshot(&daemon_sub, "sub-node").1);
     daemon_sub.shutdown();
 
-    // 2. Post-collection workspace mutation (TOCTOU UI/locked edit) is caught by snapshot fingerprint in writer tx.
-    let dir2 = TestDir::new("p1-4-toctou");
+    // 2. Real collector evidence + post-collection UI mutation on a real worktree fails closed in writer tx.
+    let dir2 = TestDir::new("p1-4-toctou-real");
     let repo = dir2.path().join("repo");
-    let head = init_git_repo(&repo);
-    let canon_repo = std::fs::canonicalize(&repo).expect("canon repo");
-    let canon_git = std::fs::canonicalize(canon_repo.join(".git")).expect("canon git");
-    let daemon = open_seeded_with_workspace(&dir2, &canon_repo);
+    let _head = init_git_repo(&repo);
+    let daemon = open_seeded_with_workspace(&dir2, &repo);
     add_node(&daemon, "toctou-node", v1::PlanNodeKind::Lane).await;
 
-    // A stale fingerprint fails closed inside writer tx, proving the writer checks workspace mutations.
-    let stale_fp = AdoptEvidence {
-        head_sha: head.clone(),
-        dirty_paths: Vec::new(),
-        workspace_id: Some("atlas-app+atlas-api".into()),
-        workspace_path: Some(canon_repo.clone()),
-        git_dir: Some(canon_git.clone()),
-        snapshot_fingerprint: Some("0".repeat(64)),
-        observed_node_revision: Some(node_revision(&daemon, "toctou-node")),
-    };
+    let real_ev =
+        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("toctou-node"))
+            .await
+            .expect("real collector evidence");
+    assert!(real_ev.snapshot_fingerprint.is_some());
+    assert!(real_ev.git_dir.is_some());
+
+    // Mutate the real worktree after collection: writer tx must detect the change via fingerprint.
+    std::fs::create_dir_all(repo.join("web/src")).expect("web/src");
+    std::fs::write(repo.join("web/src/Sneaky.tsx"), "export const x = 1;\n").expect("write sneaky");
     let fp_err = host(&daemon, move |tx| {
         plan_engine::adopt_agent(
             tx,
@@ -2182,23 +2177,19 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
                 node_id: "toctou-node",
                 mission_id: ids::MISSION_LIVE,
             },
-            &stale_fp,
+            &real_ev,
         )
     })
     .await
-    .expect_err("stale fingerprint must be rejected");
+    .expect_err("post-collection worktree edit must be rejected");
     assert_eq!(code(&fp_err), Some(IssueCode::RevisionConflict));
 
-    // A stale observed_node_revision also fails closed inside writer tx.
-    let stale_rev = AdoptEvidence {
-        head_sha: head,
-        dirty_paths: Vec::new(),
-        workspace_id: Some("atlas-app+atlas-api".into()),
-        workspace_path: Some(canon_repo),
-        git_dir: Some(canon_git),
-        snapshot_fingerprint: None,
-        observed_node_revision: Some(999),
-    };
+    // Stale observed_node_revision on real evidence also fails closed inside writer tx.
+    let mut stale_rev =
+        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("toctou-node"))
+            .await
+            .expect("real evidence after edit");
+    stale_rev.observed_node_revision = Some(999);
     let rev_err = host(&daemon, move |tx| {
         plan_engine::adopt_agent(
             tx,
@@ -2215,6 +2206,78 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     .expect_err("stale node revision must be rejected");
     assert_eq!(code(&rev_err), Some(IssueCode::RevisionConflict));
     daemon.shutdown();
+
+    // 3. Linked git worktree: rewriting `.git` pointer file in place after real collection is caught in writer tx.
+    let dir3 = TestDir::new("p1-2-linked-wt-dotgit");
+    let main_repo = dir3.path().join("main-repo");
+    let _main_head = init_git_repo(&main_repo);
+    let linked_wt = dir3.path().join("linked-wt");
+    let add_wt = std::process::Command::new("git")
+        .current_dir(&main_repo)
+        .args(["worktree", "add", "-q", "-b", "linked-branch"])
+        .arg(&linked_wt)
+        .output()
+        .expect("git worktree add");
+    assert!(
+        add_wt.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&add_wt.stderr)
+    );
+    let other_repo = dir3.path().join("other-repo");
+    let _other_head = init_git_repo(&other_repo);
+    let other_git = std::fs::canonicalize(other_repo.join(".git")).expect("other git");
+
+    let daemon_wt = open_seeded_with_workspace(&dir3, &linked_wt);
+    add_node(&daemon_wt, "linked-node", v1::PlanNodeKind::Lane).await;
+    let linked_ev =
+        plan_engine::collect_adopt_evidence(&daemon_wt, ids::AGENT_QUALITY, Some("linked-node"))
+            .await
+            .expect("real linked worktree evidence");
+    // Swap the linked worktree's `.git` pointer file in place to another repo's gitdir.
+    std::fs::write(
+        linked_wt.join(".git"),
+        format!("gitdir: {}\n", other_git.display()),
+    )
+    .expect("rewrite .git pointer");
+    let swap_err = host(&daemon_wt, move |tx| {
+        plan_engine::adopt_agent(
+            tx,
+            &owner(),
+            &AdoptRequest {
+                agent_id: ids::AGENT_QUALITY,
+                node_id: "linked-node",
+                mission_id: ids::MISSION_LIVE,
+            },
+            &linked_ev,
+        )
+    })
+    .await
+    .expect_err("rewritten .git pointer must be rejected");
+    assert_eq!(code(&swap_err), Some(IssueCode::RevisionConflict));
+    assert!(!snapshot(&daemon_wt, "linked-node").1);
+
+    // Fresh collection on the unmodified worktree succeeds through the real writer.
+    let fresh_ev =
+        plan_engine::collect_adopt_evidence(&daemon_wt, ids::AGENT_QUALITY, Some("linked-node"))
+            .await
+            .expect("fresh linked evidence");
+    host(&daemon_wt, move |tx| {
+        plan_engine::adopt_agent(
+            tx,
+            &owner(),
+            &AdoptRequest {
+                agent_id: ids::AGENT_QUALITY,
+                node_id: "linked-node",
+                mission_id: ids::MISSION_LIVE,
+            },
+            &fresh_ev,
+        )
+        .map(|_| ())
+    })
+    .await
+    .expect("fresh unmodified evidence succeeds");
+    assert!(snapshot(&daemon_wt, "linked-node").1);
+    daemon_wt.shutdown();
 }
 
 #[tokio::test]
@@ -2655,5 +2718,352 @@ async fn missing_adoption_stamp_fails_closed_and_assigned_non_lead_is_not_ad_hoc
         .await
         .expect_err("already-assigned non-lead is not ad-hoc");
     assert_eq!(code(&err), Some(IssueCode::PermissionDenied));
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn adopt_contained_git_blocks_malicious_repo_config_helpers() {
+    let dir = TestDir::new("p1-1-contained-git");
+    let repo = dir.path().join("repo");
+    let _head = init_git_repo(&repo);
+    let canary = dir.path().join("pwned-canary");
+    let evil_cmd = format!("/bin/sh -c 'touch {}'", canary.display());
+    let set_cfg = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["config", "core.fsmonitor", &evil_cmd])
+        .output()
+        .expect("git config fsmonitor");
+    assert!(set_cfg.status.success());
+
+    let daemon = open_seeded_with_workspace(&dir, &repo);
+    add_node(&daemon, "contained-adopt", v1::PlanNodeKind::Lane).await;
+    let accepted = daemon
+        .submit(
+            &owner(),
+            v1::AdoptAgentRequest {
+                meta: meta(node("contained-adopt"), 0),
+                agent_id: ids::AGENT_QUALITY.into(),
+            },
+        )
+        .await
+        .expect("adopt contained");
+    assert_accepted(&accepted);
+    assert!(snapshot(&daemon, "contained-adopt").1);
+    assert!(
+        !canary.exists(),
+        "contained git with trusted config overrides must never execute repo fsmonitor helper"
+    );
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn native_approval_invalidated_on_set_project_repo_rebind() {
+    let dir = TestDir::new("p1-3-repo-rebind");
+    let repo1 = dir.path().join("repo1");
+    let repo2 = dir.path().join("repo2");
+    let _h1 = init_git_repo(&repo1);
+    let _h2 = init_git_repo(&repo2);
+    let design_bytes = minimal_design_json();
+    let digest = akort_daemon::design::engine::artifact_sha256(&design_bytes);
+    for repo in [&repo1, &repo2] {
+        std::fs::create_dir_all(repo.join("design")).expect("design dir");
+        std::fs::write(repo.join("design/rebind.akort.design.json"), &design_bytes)
+            .expect("write design");
+    }
+
+    let daemon = open_seeded_with_workspace(&dir, &repo1);
+    let proj_target = v1::Target {
+        environment_id: ids::ENV_LOCAL.into(),
+        entity_id: Some(ids::PROJECT_ATLAS.into()),
+        ..Default::default()
+    };
+    assert_accepted(
+        &daemon
+            .submit(
+                &owner(),
+                v1::SetProjectRepoRequest {
+                    meta: meta(proj_target.clone(), 0),
+                    project_id: ids::PROJECT_ATLAS.into(),
+                    repo_root: repo1.to_string_lossy().into_owned(),
+                },
+            )
+            .await
+            .expect("bind repo1"),
+    );
+
+    ui_lane(&daemon, "ui-rebind").await;
+    assert_accepted(
+        &daemon
+            .submit(
+                &owner(),
+                v1::AttachDesignRequest {
+                    meta: meta(node("ui-rebind"), 0),
+                    source: Some(v1::attach_design_request::Source::Path(
+                        "design/rebind.akort.design.json".into(),
+                    )),
+                    content_digest: digest.clone(),
+                },
+            )
+            .await
+            .expect("attach on repo1"),
+    );
+    let rev = daemon
+        .read_design_gate(&owner(), gate_target("ui-rebind"))
+        .await
+        .expect("get pending")
+        .artifact
+        .expect("artifact")
+        .revision;
+    assert_accepted(
+        &daemon
+            .submit(
+                &owner(),
+                v1::ApproveDesignRequest {
+                    meta: meta(node("ui-rebind"), structural_revision(&daemon, "ui-rebind")),
+                    artifact_revision: rev,
+                    content_digest: digest,
+                },
+            )
+            .await
+            .expect("approve on repo1"),
+    );
+    assert_eq!(
+        daemon
+            .read_design_gate(&owner(), gate_target("ui-rebind"))
+            .await
+            .expect("approved before rebind")
+            .state,
+        Some(v1::DesignGateState::Approved as i32)
+    );
+    assert_accepted(
+        &daemon
+            .submit(
+                &owner(),
+                implement_request(
+                    ids::AGENT_COORDINATOR,
+                    "ui-rebind",
+                    &["web/src/ui-rebind/Map.tsx"],
+                ),
+            )
+            .await
+            .expect("implement before rebind"),
+    );
+
+    // Rebind the project to repo2 (even though repo2 holds identical design bytes).
+    assert_accepted(
+        &daemon
+            .submit(
+                &owner(),
+                v1::SetProjectRepoRequest {
+                    meta: meta(proj_target, 0),
+                    project_id: ids::PROJECT_ATLAS.into(),
+                    repo_root: repo2.to_string_lossy().into_owned(),
+                },
+            )
+            .await
+            .expect("rebind to repo2"),
+    );
+
+    // GetDesignGate must immediately drop to Pending, and all 3 transitions must fail closed.
+    let after = daemon
+        .read_design_gate(&owner(), gate_target("ui-rebind"))
+        .await
+        .expect("get after rebind");
+    assert_eq!(after.state, Some(v1::DesignGateState::Pending as i32));
+    assert!(after.decided_by.is_none());
+
+    let rr = daemon
+        .submit(
+            &owner(),
+            v1::RunReadyRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                selection_ref: Some(v1::Ref {
+                    kind: "plan_nodes".into(),
+                    id: "ui-rebind".into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("run_ready after rebind");
+    assert_accepted(&rr);
+    assert_eq!(rr.revision, 0);
+    assert!(!snapshot(&daemon, "ui-rebind").1);
+
+    let adopt_res = daemon
+        .submit(
+            &owner(),
+            v1::AdoptAgentRequest {
+                meta: meta(node("ui-rebind"), 0),
+                agent_id: ids::AGENT_QUALITY.into(),
+            },
+        )
+        .await
+        .expect("adopt after rebind");
+    assert_rejected(&adopt_res, IssueCode::GateBlocked);
+
+    let impl_res = daemon
+        .submit(
+            &owner(),
+            implement_request(
+                ids::AGENT_COORDINATOR,
+                "ui-rebind",
+                &["web/src/ui-rebind/Map.tsx"],
+            ),
+        )
+        .await
+        .expect("implement after rebind");
+    assert_rejected(&impl_res, IssueCode::GateBlocked);
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn compaction_does_not_delete_prefix_sibling_native_meta_and_missing_root_fails_closed() {
+    let dir = TestDir::new("p1-4-prefix-and-failclosed");
+    let repo = dir.path().join("repo");
+    let _head = init_git_repo(&repo);
+    let design_bytes = minimal_design_json();
+    let digest = akort_daemon::design::engine::artifact_sha256(&design_bytes);
+    std::fs::create_dir_all(repo.join("design")).expect("design dir");
+    std::fs::write(repo.join("design/sibling.akort.design.json"), &design_bytes)
+        .expect("write design");
+
+    let daemon = open_seeded_with_workspace(&dir, &repo);
+    ui_lane(&daemon, "n1").await;
+    ui_lane(&daemon, "n10").await;
+
+    for lane in ["n1", "n10"] {
+        assert_accepted(
+            &daemon
+                .submit(
+                    &owner(),
+                    v1::AttachDesignRequest {
+                        meta: meta(node(lane), 0),
+                        source: Some(v1::attach_design_request::Source::Path(
+                            "design/sibling.akort.design.json".into(),
+                        )),
+                        content_digest: digest.clone(),
+                    },
+                )
+                .await
+                .expect("attach"),
+        );
+        let rev = daemon
+            .read_design_gate(&owner(), gate_target(lane))
+            .await
+            .expect("get rev")
+            .artifact
+            .expect("artifact")
+            .revision;
+        assert_accepted(
+            &daemon
+                .submit(
+                    &owner(),
+                    v1::ApproveDesignRequest {
+                        meta: meta(node(lane), structural_revision(&daemon, lane)),
+                        artifact_revision: rev,
+                        content_digest: digest.clone(),
+                    },
+                )
+                .await
+                .expect("approve"),
+        );
+    }
+
+    // Mark `n1` done and release its file locks so it can be compacted; live prefix-sibling `n10` MUST retain its native binding metadata.
+    host(&daemon, |tx| {
+        tx.internal().nodes.entry("n1".into()).or_default().done = true;
+        let lock_ids: Vec<String> = tx
+            .rows::<v1::FileLock>()
+            .values()
+            .filter(|l| l.holder_lane_id == "n1")
+            .filter_map(|l| l.r#ref.as_ref().map(|r| r.id.clone()))
+            .collect();
+        for lock_id in lock_ids {
+            tx.remove::<v1::FileLock>(&lock_id);
+        }
+        Ok(())
+    })
+    .await
+    .expect("mark n1 done and release locks");
+    assert_accepted(
+        &daemon
+            .submit(
+                &owner(),
+                v1::CompactPlanRequest {
+                    meta: meta(
+                        v1::Target {
+                            environment_id: ids::ENV_LOCAL.into(),
+                            mission_id: Some(ids::MISSION_LIVE.into()),
+                            entity_id: Some("ms-n1".into()),
+                            ..Default::default()
+                        },
+                        0,
+                    ),
+                    milestone_id: "ms-n1".into(),
+                    selection: vec![v1::NodeRevisionPrecondition {
+                        node_id: "n1".into(),
+                        expected_revision: node_revision(&daemon, "n1"),
+                    }],
+                    selection_ref: None,
+                },
+            )
+            .await
+            .expect("compact n1"),
+    );
+
+    assert_eq!(
+        daemon
+            .read_design_gate(&owner(), gate_target("n10"))
+            .await
+            .expect("n10 still approved")
+            .state,
+        Some(v1::DesignGateState::Approved as i32)
+    );
+    assert_accepted(
+        &daemon
+            .submit(
+                &owner(),
+                implement_request(ids::AGENT_COORDINATOR, "n10", &["web/src/n10/Map.tsx"]),
+            )
+            .await
+            .expect("implement n10 after compacting n1"),
+    );
+
+    // Deleting `n10`'s native root binding metadata must fail closed (never approve without checking the file).
+    host(&daemon, |tx| {
+        tx.sql
+            .execute("DELETE FROM meta WHERE key LIKE 'design.native_root.%'", [])
+            .expect("wipe native root meta");
+        Ok(())
+    })
+    .await
+    .expect("wipe native root");
+
+    let missing_root = daemon
+        .read_design_gate(&owner(), gate_target("n10"))
+        .await
+        .expect("get after missing root");
+    assert_eq!(
+        missing_root.state,
+        Some(v1::DesignGateState::Pending as i32)
+    );
+    assert!(missing_root.decided_by.is_none());
+    assert_eq!(
+        code(
+            &gate_check(&daemon, "n10")
+                .await
+                .expect_err("missing root blocks")
+        ),
+        Some(IssueCode::GateBlocked)
+    );
+    let impl_blocked = daemon
+        .submit(
+            &owner(),
+            implement_request(ids::AGENT_COORDINATOR, "n10", &["web/src/n10/Map.tsx"]),
+        )
+        .await
+        .expect("implement blocked when native root missing");
+    assert_rejected(&impl_blocked, IssueCode::GateBlocked);
     daemon.shutdown();
 }
