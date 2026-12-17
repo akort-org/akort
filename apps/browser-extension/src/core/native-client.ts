@@ -3,6 +3,7 @@ import type { BrowserPlatform, NativePort } from "./platform";
 import {
   NATIVE_HOST_NAME,
   ProtocolError,
+  bindingIdentitiesEqual,
   parseJsonMessage,
   parseProtocolMessage,
   type BindRequestBinding,
@@ -26,6 +27,8 @@ export interface NativeMessagingOptions {
   onHostStop?: (msg: StopMessage) => void;
   onHostEvent?: (msg: EventMessage) => void;
   onProtocolError?: (error: ProtocolError) => void;
+  // Final revocation check, run immediately before a result frame is posted.
+  shouldSendReply?: (invoke: InvokeMessage, reply: ResultMessage) => boolean;
 }
 
 type Pending =
@@ -123,8 +126,12 @@ export class NativeMessagingClient {
     return this.#request((id) => ({ v: 1, id, type: "unbind", binding_id: bindingId }));
   }
 
-  sendInvoke(callId: string, tool: BrowserTool, args: JsonObject, binding: BindingIdentity): Promise<ResultMessage> {
-    return this.#request((id) => ({ v: 1, id, type: "invoke", call_id: callId, tool, arguments: args, binding }));
+  async sendInvoke(callId: string, tool: BrowserTool, args: JsonObject, binding: BindingIdentity): Promise<ResultMessage> {
+    const reply = await this.#request((id) => ({ v: 1, id, type: "invoke", call_id: callId, tool, arguments: args, binding }));
+    if (reply.call_id !== callId || (reply.binding !== undefined && !bindingIdentitiesEqual(binding, reply.binding))) {
+      throw new ProtocolError("identity_mismatch", `invoke reply does not echo call ${callId} and its binding`, binding);
+    }
+    return reply;
   }
 
   // Posts synchronously so local revocation never waits on the host; the promise only reports the ack.
@@ -199,6 +206,14 @@ export class NativeMessagingClient {
       return;
     }
 
+    if (!connection.reply && (message.type === "invoke" || message.type === "stop" || message.type === "event")) {
+      if (message.type === "invoke") {
+        this.#reply(connection, { v: 1, id: message.id, type: "error", code: "not_bound", message: "Handshake not completed" });
+      }
+      this.#options.onProtocolError?.(new ProtocolError("not_bound", `host sent "${message.type}" before the hello handshake`));
+      return;
+    }
+
     switch (message.type) {
       case "invoke":
         void this.#dispatchInvoke(connection, message);
@@ -260,7 +275,19 @@ export class NativeMessagingClient {
       const failure = asProtocolError(error);
       reply = { v: 1, type: "error", code: failure.code, message: failure.message, ...echo };
     }
-    if (this.#connection === connection) this.#reply(connection, reply);
+    if (reply.type === "result" && this.#options.shouldSendReply && !this.#options.shouldSendReply(msg, reply)) {
+      reply = { v: 1, type: "error", code: "stopped", message: "binding was revoked before the result was sent", ...echo };
+    }
+    if (this.#connection !== connection) return;
+    try {
+      this.#post(connection, reply);
+    } catch (error) {
+      const failure = asProtocolError(error);
+      if (failure.code === "frame_too_large" && reply.type === "result") {
+        this.#reply(connection, { v: 1, type: "error", code: "frame_too_large", message: "Tool result exceeds 1 MiB frame limit", ...echo });
+      }
+      this.#options.onProtocolError?.(failure);
+    }
   }
 
   #handleHostStop(connection: Connection, msg: StopMessage): void {

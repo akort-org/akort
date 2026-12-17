@@ -13,7 +13,9 @@ interface FirefoxMessageEvent {
 }
 
 interface FirefoxMessageSender {
+  id?: string;
   tab?: { id?: number };
+  frameId?: number;
   url?: string;
 }
 
@@ -23,22 +25,33 @@ type FirefoxBackgroundApi = FirefoxApi & {
 
 const api = (globalThis as unknown as { browser?: FirefoxBackgroundApi }).browser;
 if (!api) throw new Error("browser API is unavailable");
+const backgroundApi: FirefoxBackgroundApi = api;
 
-const adapter = new FirefoxPlatformAdapter(api);
+const adapter = new FirefoxPlatformAdapter(backgroundApi);
 const runtime = createExtensionRuntime(adapter);
 runtime.start();
 
-const extensionOrigin = (() => {
-  const id = api.runtime.id;
-  return typeof id === "string" && id.length > 0 ? `moz-extension://${id}/` : null;
-})();
-
 function isExtensionPopupSender(sender: FirefoxMessageSender): boolean {
-  if (sender.tab) return false;
-  return extensionOrigin === null || sender.url === undefined || sender.url.startsWith(extensionOrigin);
+  const extensionOriginPrefix = backgroundApi.runtime.getURL("");
+  return (
+    typeof sender.url === "string" &&
+    sender.url.startsWith(extensionOriginPrefix) &&
+    !sender.tab &&
+    sender.id === backgroundApi.runtime.id
+  );
 }
 
-api.runtime.onMessage?.addListener((message, sender) => {
+function contentReadyFields(value: unknown): { instance_token?: string; origin?: string; is_top_frame?: boolean } {
+  if (typeof value !== "object" || value === null) return {};
+  const record = value as Record<string, unknown>;
+  return {
+    ...(typeof record.instance_token === "string" ? { instance_token: record.instance_token } : {}),
+    ...(typeof record.origin === "string" ? { origin: record.origin } : {}),
+    ...(typeof record.is_top_frame === "boolean" ? { is_top_frame: record.is_top_frame } : {}),
+  };
+}
+
+backgroundApi.runtime.onMessage?.addListener((message, sender) => {
   if (isPopupRequest(message)) {
     if (!isExtensionPopupSender(sender)) return Promise.resolve(undefined);
     return runtime.handlePopupMessage(message);
@@ -60,7 +73,13 @@ api.runtime.onMessage?.addListener((message, sender) => {
       if (tabId !== undefined) adapter.recordConsoleEntry(String(tabId), contentMessage.entry);
       return Promise.resolve({ ok: true });
     case "CONTENT_READY":
-      if (tabId !== undefined) runtime.handleContentReady(String(tabId));
+      if (tabId !== undefined) {
+        const fields = contentReadyFields(message);
+        if (fields.instance_token !== undefined && fields.origin !== undefined) {
+          adapter.recordContentReady(String(tabId), sender.frameId ?? 0, fields.instance_token, fields.origin);
+        }
+        runtime.handleContentReady(String(tabId));
+      }
       return Promise.resolve({ ok: true });
   }
 });

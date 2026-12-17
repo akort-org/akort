@@ -8,8 +8,11 @@ import {
   NativeFrameDecoder,
   PROTOCOL_VERSION,
   ProtocolError,
+  MAX_JSON_DEPTH,
   bindingIdentitiesEqual,
   encodeNativeFrame,
+  extractBoundIdFromResult,
+  isJsonValue,
   parseJsonMessage,
   parseProtocolMessage,
   validateBindingIdentity,
@@ -17,6 +20,7 @@ import {
   type BindingIdentity,
   type ErrorCode,
   type ProtocolMessage,
+  type ResultMessage,
 } from "../src/core/protocol";
 
 const binding = {
@@ -341,5 +345,87 @@ describe("NativeFrameDecoder", () => {
     const decoder = new NativeFrameDecoder();
     expectCode(() => decoder.push(frameOf(utf8("{nope"))), "bad_json");
     expectCode(() => decoder.push(stream), "bad_json");
+  });
+});
+
+describe("isJsonValue (F365)", () => {
+  const nested = (depth: number): unknown => {
+    let value: unknown = "leaf";
+    for (let index = 0; index < depth; index += 1) value = { next: value };
+    return value;
+  };
+
+  it("handles wide arrays iteratively without RangeError", () => {
+    const wide = Array.from({ length: 50_000 }, (_, i) => i);
+    expect(() => isJsonValue(wide)).not.toThrow();
+    expect(isJsonValue(wide)).toBe(true);
+    expect(parseJsonMessage(JSON.stringify({ v: 1, id: "4", type: "result", outcome: "ok", result: wide })))
+      .toMatchObject({ type: "result", outcome: "ok" });
+  });
+
+  it("accepts depth <= MAX_JSON_DEPTH (128) and rejects deeper nesting", () => {
+    expect(MAX_JSON_DEPTH).toBe(128);
+    expect(isJsonValue(nested(MAX_JSON_DEPTH))).toBe(true);
+    expect(isJsonValue(nested(MAX_JSON_DEPTH + 1))).toBe(false);
+    expectCode(
+      () => parseProtocolMessage({
+        v: 1, id: "4", type: "result", outcome: "ok", result: nested(MAX_JSON_DEPTH + 1) as never,
+      }),
+      "bad_json",
+    );
+    let arrays: unknown = "leaf";
+    for (let index = 0; index < MAX_JSON_DEPTH + 1; index += 1) arrays = [arrays];
+    expect(isJsonValue(arrays)).toBe(false);
+  });
+
+  it("rejects non-JSON values (undefined, NaN, Infinity, class instances)", () => {
+    expect(isJsonValue(undefined)).toBe(false);
+    expect(isJsonValue(Number.NaN)).toBe(false);
+    expect(isJsonValue(Number.POSITIVE_INFINITY)).toBe(false);
+    expect(isJsonValue(new Date())).toBe(false);
+    expect(isJsonValue({ ok: [true, null, 1.5, "s"] })).toBe(true);
+  });
+});
+
+describe("extractBoundIdFromResult", () => {
+  const ok = (fields: Partial<ResultMessage>): ResultMessage =>
+    ({ v: 1, type: "result", outcome: "ok", ...fields }) as ResultMessage;
+
+  it("reads binding.binding_id, receipt.binding_id and nested receipt.result.id", () => {
+    expect(extractBoundIdFromResult(ok({ binding: { ...binding, binding_id: "b-binding" } }))).toBe("b-binding");
+    expect(extractBoundIdFromResult(ok({ receipt: { binding_id: "b-receipt" } }))).toBe("b-receipt");
+    expect(
+      extractBoundIdFromResult({
+        v: 1,
+        type: "result",
+        outcome: "ok",
+        receipt: { result: { id: "b-ref", kind: "Binding" } },
+      }),
+    ).toBe("b-ref");
+  });
+
+  it("prefers binding.binding_id over receipt and handles absent/empty ids", () => {
+    expect(
+      extractBoundIdFromResult(ok({
+        binding: { ...binding, binding_id: "b-binding" },
+        receipt: { binding_id: "b-receipt" },
+      })),
+    ).toBe("b-binding");
+    expect(extractBoundIdFromResult(ok({ result: { ok: true } }))).toBeNull();
+    expect(extractBoundIdFromResult(ok({ receipt: {} }))).toBeNull();
+    expect(extractBoundIdFromResult(ok({ binding: { ...binding, binding_id: "" } }))).toBeNull();
+    expect(extractBoundIdFromResult(ok({ receipt: { result: { id: "" } } }))).toBeNull();
+    expect(extractBoundIdFromResult(ok({ receipt: { result: "not-an-object" } }))).toBeNull();
+  });
+
+  it("returns null for non-ok results that do not carry a binding", () => {
+    const errorResult: ResultMessage = {
+      v: 1, type: "result", outcome: "error", error: { code: "bad_json", message: "nope" },
+    };
+    expect(extractBoundIdFromResult(errorResult)).toBeNull();
+    const approval: ResultMessage = {
+      v: 1, type: "result", outcome: "approval_request", approval_request: { id: "r1" },
+    };
+    expect(extractBoundIdFromResult(approval)).toBeNull();
   });
 });

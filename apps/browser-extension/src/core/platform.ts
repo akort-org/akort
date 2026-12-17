@@ -18,6 +18,9 @@ export interface LiveTabIdentity {
   group_id?: number | string | null;
   window_id?: number | string | null;
   active?: boolean;
+  document_token?: string;
+  // True when document_id is the browser's native documentId, false when synthesized.
+  native_document_id?: boolean;
 }
 
 export interface ConsoleEntry {
@@ -49,8 +52,17 @@ export type ContentToolRequest =
 
 // Content script → background; document_id and origin let the background reject a reply from a replaced document.
 export type ContentToolResponse =
-  | { type: "TOOL_RESULT"; call_id: string; result: JsonValue; document_id: string; origin: string }
-  | { type: "TOOL_ERROR"; call_id: string; code: ErrorCode; message: string; document_id: string; origin: string }
+  | { type: "TOOL_RESULT"; call_id: string; result: JsonValue; document_id: string; document_token?: string; origin: string }
+  | {
+      type: "TOOL_ERROR";
+      call_id: string;
+      code: ErrorCode;
+      message: string;
+      document_id: string;
+      document_token?: string;
+      origin: string;
+    }
+  | { type: "STOP_BANNER_ACK"; binding_id: string; document_token: string; origin: string }
   | { type: "STOP_CLICKED"; binding_id: string };
 
 export interface ScreenshotOptions {
@@ -71,17 +83,21 @@ export interface BrowserPlatform {
   readonly profileId: string;
   connectNative(hostName: string): NativePort;
   getTabIdentity(tabId: string, frameId?: string): Promise<LiveTabIdentity | null>;
+  getActiveTab(): Promise<LiveTabIdentity | null>;
   listTabs(): Promise<LiveTabIdentity[]>;
   createTab(url: string): Promise<LiveTabIdentity>;
+  closeTab(tabId: string): Promise<void>;
   ensureAkortTabGroup(tabId: string): Promise<{ groupId: string; nativeGroupSupported: boolean }>;
   isTabInAkortGroup(tabId: string): Promise<boolean>;
   navigateTab(tabId: string, url: string, signal: AbortSignal): Promise<LiveTabIdentity>;
-  resizeWindow(tabId: string, width: number, height: number): Promise<{ width: number; height: number }>;
-  captureScreenshot(tabId: string, options?: ScreenshotOptions): Promise<Screenshot>;
+  resizeWindow(tabId: string, width: number, height: number, signal?: AbortSignal): Promise<{ width: number; height: number }>;
+  captureScreenshot(tabId: string, options?: ScreenshotOptions, signal?: AbortSignal): Promise<Screenshot>;
   sendContentMessage<T = unknown>(tabId: string, frameId: string, message: unknown, signal: AbortSignal): Promise<T>;
   executePageScript(tabId: string, frameId: string, documentId: string, code: string, signal: AbortSignal): Promise<unknown>;
   getConsoleMessages(tabId: string, limit?: number): Promise<ConsoleEntry[]>;
   getNetworkRequests(tabId: string, limit?: number): Promise<NetworkRequestEntry[]>;
+  // Adapters capture console and network traffic only for these Akort-managed tabs.
+  setManagedTabs?(tabIds: ReadonlySet<string>): void;
   onTabChanged(cb: (tab: LiveTabIdentity) => void): () => void;
   onTabClosed(cb: (tabId: string) => void): () => void;
   onStopRequested(cb: (tabId: string) => void): () => void;

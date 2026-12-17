@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BROWSER_TOOLS,
   MAX_FRAME_BYTES,
@@ -29,6 +31,8 @@ import {
   type ToolDispatcherDeps,
 } from "../src/core/tools";
 import { StopBannerController } from "../src/core/stop-banner";
+import { ChromePlatformAdapter, type ChromeApi, type ChromeWebRequestDetails } from "../src/shells/chrome/adapter";
+import { FirefoxPlatformAdapter, type FirefoxApi, type FirefoxWebRequestDetails } from "../src/shells/firefox/adapter";
 
 const binding: BindingIdentity = {
   binding_id: "b1",
@@ -67,6 +71,10 @@ async function expectProtocolErrorAsync(fn: () => Promise<unknown>, code: ErrorC
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+async function drainMicrotasks(turns = 10): Promise<void> {
+  for (let index = 0; index < turns; index += 1) await Promise.resolve();
 }
 
 function tabIdentity(overrides: Partial<LiveTabIdentity> = {}): LiveTabIdentity {
@@ -121,10 +129,13 @@ interface FakePlatform extends BrowserPlatform {
   createdUrls: string[];
   groupedTabs: string[];
   navigated: Array<{ tabId: string; url: string }>;
-  resized: Array<{ tabId: string; width: number; height: number }>;
+  resized: Array<{ tabId: string; width: number; height: number; signal: AbortSignal | undefined }>;
+  closedTabs: string[];
+  managedTabSets: string[][];
   contentMessages: Array<{ tabId: string; frameId: string; message: unknown; signal: AbortSignal }>;
   scripts: Array<{ tabId: string; frameId: string; documentId: string; code: string; signal: AbortSignal }>;
   screenshotCalls: number;
+  screenshotSignals: Array<AbortSignal | undefined>;
   consoleEntries: ConsoleEntry[];
   networkEntries: NetworkRequestEntry[];
   screenshotFactory: () => Screenshot;
@@ -145,9 +156,12 @@ function createFakePlatform(overrides: Partial<FakePlatform> = {}): FakePlatform
     groupedTabs: [],
     navigated: [],
     resized: [],
+    closedTabs: [],
+    managedTabSets: [],
     contentMessages: [],
     scripts: [],
     screenshotCalls: 0,
+    screenshotSignals: [],
     consoleEntries: [],
     networkEntries: [],
     screenshotFactory: () => ({ mime_type: "image/png", data_base64: "aGVsbG8=", width: 100, height: 80 }),
@@ -162,6 +176,7 @@ function createFakePlatform(overrides: Partial<FakePlatform> = {}): FakePlatform
       onDisconnect: () => () => {},
     }),
     getTabIdentity: async (tabId) => tabs.get(tabId) ?? null,
+    getActiveTab: async () => tabs.get(binding.tab_id) ?? null,
     listTabs: async () => [...tabs.values()],
     createTab: async (url) => {
       const tabId = String(platform.nextCreateTabId++);
@@ -175,6 +190,10 @@ function createFakePlatform(overrides: Partial<FakePlatform> = {}): FakePlatform
       });
       tabs.set(tabId, created);
       return created;
+    },
+    closeTab: async (tabId) => {
+      platform.closedTabs.push(tabId);
+      tabs.delete(tabId);
     },
     ensureAkortTabGroup: async (tabId) => {
       platform.groupedTabs.push(tabId);
@@ -192,12 +211,13 @@ function createFakePlatform(overrides: Partial<FakePlatform> = {}): FakePlatform
       tabs.set(tabId, next);
       return next;
     },
-    resizeWindow: async (tabId, width, height) => {
-      platform.resized.push({ tabId, width, height });
+    resizeWindow: async (tabId, width, height, signal) => {
+      platform.resized.push({ tabId, width, height, signal });
       return { width, height };
     },
-    captureScreenshot: async () => {
+    captureScreenshot: async (_tabId, _options, signal) => {
       platform.screenshotCalls += 1;
+      platform.screenshotSignals.push(signal);
       return platform.screenshotFactory();
     },
     sendContentMessage: async <T>(tabId: string, frameId: string, message: unknown, signal: AbortSignal) => {
@@ -222,6 +242,9 @@ function createFakePlatform(overrides: Partial<FakePlatform> = {}): FakePlatform
     },
     getConsoleMessages: async () => platform.consoleEntries,
     getNetworkRequests: async () => platform.networkEntries,
+    setManagedTabs: (tabIds) => {
+      platform.managedTabSets.push([...tabIds].sort());
+    },
     onTabChanged: () => () => {},
     onTabClosed: () => () => {},
     onStopRequested: () => () => {},
@@ -243,10 +266,21 @@ async function dispatch(
   platform: FakePlatform,
   tool: BrowserTool,
   args: JsonObject = {},
-  options: { binding?: BindingIdentity; signal?: AbortSignal; managedTabIds?: string[] } = {},
+  options: {
+    binding?: BindingIdentity;
+    signal?: AbortSignal;
+    managedTabIds?: string[];
+    approvedOrigins?: ReadonlySet<string>;
+  } = {},
 ): Promise<ToolDispatchResult> {
   const useBinding = options.binding ?? binding;
-  const req = { call_id: "call-1", tool, arguments: args, binding: useBinding };
+  const req = {
+    call_id: "call-1",
+    tool,
+    arguments: args,
+    binding: useBinding,
+    ...(options.approvedOrigins ? { approvedOrigins: options.approvedOrigins } : {}),
+  };
   if (options.signal) {
     return dispatchBrowserTool(createDeps(platform, options.managedTabIds ?? [useBinding.tab_id]), req, options.signal);
   }
@@ -305,6 +339,40 @@ describe("redactNetworkRequests", () => {
     expect((entry.request_headers as JsonObject).Authorization).toBe("Bearer super-secret");
     expect((entry.response_headers as JsonObject)["Set-Cookie"]).toBe("sid=xyz; HttpOnly");
   });
+
+  it("redacts F364 headers (www-authenticate, x-session-id, Bearer-valued custom headers) and query params", () => {
+    const entry = networkEntry({
+      url: "https://example.com/cb?id_token=id1&refresh_token=rt1&client_secret=cs1&jwt=j1&page=2",
+      request_headers: {
+        Accept: "application/json",
+        "X-Session-Id": "sess-123",
+        "X-Trace": "Bearer trace-secret",
+        "X-Plain": "visible",
+      },
+      response_headers: {
+        "WWW-Authenticate": 'Bearer realm="api"',
+        "Content-Type": "application/json",
+      },
+    });
+    const [redacted] = redactNetworkRequests([entry]);
+    const out = redacted as JsonObject;
+    const url = String(out.url);
+    for (const param of ["id_token", "refresh_token", "client_secret", "jwt"]) {
+      expect(url).toContain(`${param}=${encodeURIComponent(REDACTED_VALUE)}`);
+    }
+    expect(url).toContain("page=2");
+    expect(url).not.toContain("id1");
+    expect(url).not.toContain("rt1");
+    expect(url).not.toContain("cs1");
+    expect(url).not.toContain("j1");
+    const reqHeaders = out.request_headers as JsonObject;
+    expect(reqHeaders["X-Session-Id"]).toBe(REDACTED_VALUE);
+    expect(reqHeaders["X-Trace"]).toBe(REDACTED_VALUE);
+    expect(reqHeaders["X-Plain"]).toBe("visible");
+    const resHeaders = out.response_headers as JsonObject;
+    expect(resHeaders["WWW-Authenticate"]).toBe(REDACTED_VALUE);
+    expect(resHeaders["Content-Type"]).toBe("application/json");
+  });
 });
 
 describe("validateNavigationUrl", () => {
@@ -361,32 +429,91 @@ describe("tool dispatch", () => {
 
   it("tabs_create validates an explicit url and rejects javascript:", async () => {
     const platform = createFakePlatform();
-    const result = okObject(await dispatch(platform, "tabs_create", { url: "https://new.example/start" }));
-    expect(platform.createdUrls).toEqual(["https://new.example/start"]);
+    const result = okObject(await dispatch(platform, "tabs_create", { url: "https://new.example/start" }, {
+      approvedOrigins: new Set(["https://example.com", "https://new.example"]),
+    }));
+    expect(platform.createdUrls).toEqual(["about:blank"]);
     expect(platform.groupedTabs).toEqual(["20"]);
+    expect(platform.navigated).toEqual([{ tabId: "20", url: "https://new.example/start" }]);
     expect(result.origin).toBe("https://new.example");
     await expectProtocolErrorAsync(() => dispatch(platform, "tabs_create", { url: "javascript:alert(1)" }), "invalid_binding");
     expect(platform.createdUrls).toHaveLength(1);
   });
 
-  it("navigate validates urls, rejects unsafe schemes and pauses on unapproved external origins", async () => {
+  it("tabs_create groups the blank tab before navigating and closes it on failure", async () => {
+    const platform = createFakePlatform();
+    const order: string[] = [];
+    const originalEnsure = platform.ensureAkortTabGroup.bind(platform);
+    platform.ensureAkortTabGroup = async (tabId) => {
+      order.push(`group:${tabId}`);
+      return originalEnsure(tabId);
+    };
+    const originalNavigate = platform.navigateTab.bind(platform);
+    platform.navigateTab = async (tabId, url, signal) => {
+      order.push(`navigate:${tabId}:${url}`);
+      return originalNavigate(tabId, url, signal);
+    };
+    await dispatch(platform, "tabs_create", { url: "https://new.example/start" }, {
+      approvedOrigins: new Set(["https://new.example"]),
+    });
+    expect(order).toEqual(["group:20", "navigate:20:https://new.example/start"]);
+
+    // grouping failure closes the created tab
+    const groupFail = createFakePlatform();
+    groupFail.ensureAkortTabGroup = async () => {
+      throw new ProtocolError("tool_unavailable", "no native groups");
+    };
+    await expectProtocolErrorAsync(() => dispatch(groupFail, "tabs_create", {}), "tool_unavailable");
+    expect(groupFail.createdUrls).toEqual(["about:blank"]);
+    expect(groupFail.closedTabs).toEqual(["20"]);
+
+    // abort after grouping closes the created tab
+    const aborted = createFakePlatform();
+    const controller = new AbortController();
+    aborted.ensureAkortTabGroup = async (tabId) => {
+      controller.abort();
+      return { groupId: `group-${tabId}`, nativeGroupSupported: true };
+    };
+    await expectProtocolErrorAsync(
+      () => dispatch(aborted, "tabs_create", {}, { signal: controller.signal }),
+      "stopped",
+    );
+    expect(aborted.closedTabs).toEqual(["20"]);
+
+    // redirect failure closes the created tab
+    const redirectFail = createFakePlatform();
+    redirectFail.navigateTab = async (tabId, url) => {
+      redirectFail.navigated.push({ tabId, url });
+      const next = tabIdentity({
+        tab_id: tabId,
+        document_id: "doc-redir",
+        origin: "https://evil.example",
+        url: "https://evil.example/landing",
+      });
+      return next;
+    };
+    await expectProtocolErrorAsync(
+      () => dispatch(redirectFail, "tabs_create", { url: "https://new.example/start" }, {
+        approvedOrigins: new Set(["https://new.example"]),
+      }),
+      "approval_denied",
+    );
+    expect(redirectFail.closedTabs).toEqual(["20"]);
+  });
+
+  it("navigate validates urls, rejects unsafe schemes and fails closed on unapproved external origins", async () => {
     const platform = createFakePlatform();
     await expectProtocolErrorAsync(() => dispatch(platform, "navigate", { url: "javascript:alert(1)" }), "invalid_binding");
     await expectProtocolErrorAsync(() => dispatch(platform, "navigate", { url: "file:///tmp/x" }), "invalid_binding");
     await expectProtocolErrorAsync(() => dispatch(platform, "navigate", { url: "chrome://settings" }), "invalid_binding");
 
-    const pending = await dispatch(platform, "navigate", { url: "https://external.example/page" }, {
-      binding: { ...binding, external_origin_approval: "pending" },
-    });
-    expect(pending.outcome).toBe("approval_request");
-    if (pending.outcome === "approval_request") {
-      expect(pending.approval_request).toMatchObject({
-        kind: "browser_origin_approval",
-        target_origin: "https://external.example",
-        tool: "navigate",
-        binding_id: "b1",
-      });
-    }
+    const pending = await expectProtocolErrorAsync(
+      () => dispatch(platform, "navigate", { url: "https://external.example/page" }, {
+        binding: { ...binding, external_origin_approval: "pending" },
+      }),
+      "approval_denied",
+    );
+    expect(pending.binding?.binding_id).toBe("b1");
     expect(platform.navigated).toHaveLength(0);
 
     const denied = await expectProtocolErrorAsync(
@@ -400,6 +527,7 @@ describe("tool dispatch", () => {
     const approved = okObject(
       await dispatch(platform, "navigate", { url: "https://external.example/page" }, {
         binding: { ...binding, external_origin_approval: "approved" },
+        approvedOrigins: new Set(["https://example.com", "https://external.example"]),
       }),
     );
     expect(platform.navigated).toEqual([{ tabId: "12", url: "https://external.example/page" }]);
@@ -410,6 +538,38 @@ describe("tool dispatch", () => {
     expect(platform.navigated).toHaveLength(2);
   });
 
+  it("navigate rejects post-redirect to an unapproved origin", async () => {
+    const platform = createFakePlatform();
+    platform.navigateTab = async (tabId, url) => {
+      platform.navigated.push({ tabId, url });
+      return tabIdentity({
+        tab_id: tabId,
+        document_id: "doc-redirect",
+        origin: "https://evil.example",
+        url: "https://evil.example/lp",
+      });
+    };
+    await expectProtocolErrorAsync(
+      () => dispatch(platform, "navigate", { url: "https://example.com/start" }),
+      "approval_denied",
+    );
+    expect(platform.navigated).toHaveLength(1);
+  });
+
+  it("rejects subframe bindings for top-frame-only tools", async () => {
+    const platform = createFakePlatform();
+    const subframe = { ...binding, frame_id: "7" };
+    await expectProtocolErrorAsync(
+      () => dispatch(platform, "navigate", { url: "https://example.com/x" }, { binding: subframe }),
+      "approval_denied",
+    );
+    await expectProtocolErrorAsync(() => dispatch(platform, "screenshot", {}, { binding: subframe }), "approval_denied");
+    await expectProtocolErrorAsync(() => dispatch(platform, "clip_capture", {}, { binding: subframe }), "approval_denied");
+    await expectProtocolErrorAsync(() => dispatch(platform, "gif_capture", {}, { binding: subframe }), "approval_denied");
+    expect(platform.navigated).toHaveLength(0);
+    expect(platform.screenshotCalls).toBe(0);
+  });
+
   it("resize_window validates bounds and calls the platform", async () => {
     const platform = createFakePlatform();
     await expectProtocolErrorAsync(() => dispatch(platform, "resize_window", { width: 100, height: 500 }), "bad_json");
@@ -417,7 +577,7 @@ describe("tool dispatch", () => {
     await expectProtocolErrorAsync(() => dispatch(platform, "resize_window", { width: 1280, height: 100 }), "bad_json");
     await expectProtocolErrorAsync(() => dispatch(platform, "resize_window", { width: 1280.5, height: 800 }), "bad_json");
     const result = okObject(await dispatch(platform, "resize_window", { width: 1280, height: 800 }));
-    expect(platform.resized).toEqual([{ tabId: "12", width: 1280, height: 800 }]);
+    expect(platform.resized).toMatchObject([{ tabId: "12", width: 1280, height: 800 }]);
     expect(result).toMatchObject({ width: 1280, height: 800 });
   });
 
@@ -442,7 +602,7 @@ describe("tool dispatch", () => {
     },
   );
 
-  it("throws identity_mismatch when content replies come from another document, origin or call", async () => {
+  it("throws identity_mismatch when content replies come from another document, origin, call or token", async () => {
     const mismatches: Array<Record<string, unknown>> = [
       { document_id: "doc-old", origin: "https://example.com" },
       { document_id: "doc-1", origin: "https://evil.example" },
@@ -471,6 +631,28 @@ describe("tool dispatch", () => {
       origin: "https://example.com",
     });
     await expectProtocolErrorAsync(() => dispatch(platform, "read_page", {}), "identity_mismatch");
+
+    const tokenPlatform = createFakePlatform();
+    tokenPlatform.contentHandler = (message) => {
+      const req = message as ContentToolRequest;
+      if (req.type !== "TOOL_EXEC") throw new Error("bad message");
+      return {
+        type: "TOOL_RESULT",
+        call_id: req.call_id,
+        result: { value: 1 },
+        document_id: "doc-1",
+        document_token: "stale-token",
+        origin: "https://example.com",
+      };
+    };
+    await expectProtocolErrorAsync(
+      () => dispatchBrowserTool(
+        createDeps(tokenPlatform),
+        { call_id: "call-1", tool: "read_page", arguments: {}, binding, expectedDocumentToken: "expected-token" },
+        new AbortController().signal,
+      ),
+      "identity_mismatch",
+    );
   });
 
   it("propagates TOOL_ERROR with its code and binding", async () => {
@@ -511,19 +693,14 @@ describe("tool dispatch", () => {
       "bad_json",
     );
 
-    const external = await dispatch(platform, "javascript_tool", {
-      code: "return 1",
-      target_origin: "https://external.example",
-    }, { binding: { ...binding, external_origin_approval: "pending" } });
-    expect(external.outcome).toBe("approval_request");
-    if (external.outcome === "approval_request") {
-      expect(external.approval_request).toMatchObject({
-        kind: "browser_origin_approval",
+    const external = await expectProtocolErrorAsync(
+      () => dispatch(platform, "javascript_tool", {
+        code: "return 1",
         target_origin: "https://external.example",
-        tool: "javascript_tool",
-        binding_id: "b1",
-      });
-    }
+      }, { binding: { ...binding, external_origin_approval: "pending" } }),
+      "approval_denied",
+    );
+    expect(external.binding?.binding_id).toBe("b1");
     expect(platform.scripts).toHaveLength(0);
 
     await expectProtocolErrorAsync(
@@ -534,8 +711,9 @@ describe("tool dispatch", () => {
     );
 
     const result = okObject(
-      await dispatch(platform, "javascript_tool", { code: "return 42" }, {
+      await dispatch(platform, "javascript_tool", { code: "return 42", target_origin: "https://external.example" }, {
         binding: { ...binding, external_origin_approval: "approved" },
+        approvedOrigins: new Set(["https://example.com", "https://external.example"]),
       }),
     );
     expect(result).toEqual({ result: { value: 42 } });
@@ -592,7 +770,7 @@ describe("tool dispatch", () => {
 
     platform.screenshotCalls = 0;
     const gif = okObject(
-      await dispatch(platform, "gif_capture", { max_frames: 3, interval_ms: 100, duration_ms: 300 }),
+      await dispatch(platform, "gif_capture", { max_frames: 3, interval_ms: 550, duration_ms: 1650 }),
     );
     expect(platform.screenshotCalls).toBe(3);
     expect(gif.frame_count).toBe(3);
@@ -600,9 +778,20 @@ describe("tool dispatch", () => {
 
     platform.screenshotFactory = () => ({ mime_type: "image/png", data_base64: "B".repeat(400_000) });
     await expectProtocolErrorAsync(
-      () => dispatch(platform, "gif_capture", { max_frames: 3, interval_ms: 100, duration_ms: 300 }),
+      () => dispatch(platform, "gif_capture", { max_frames: 3, interval_ms: 550, duration_ms: 1650 }),
       "frame_too_large",
     );
+  });
+
+  it("enforces the minimum capture interval and defaults to 600ms", async () => {
+    const platform = createFakePlatform();
+    await expectProtocolErrorAsync(() => dispatch(platform, "clip_capture", { interval_ms: 549 }), "bad_json");
+    await expectProtocolErrorAsync(() => dispatch(platform, "gif_capture", { interval_ms: 549 }), "bad_json");
+    await expectProtocolErrorAsync(() => dispatch(platform, "gif_capture", { interval_ms: 550.5 }), "bad_json");
+
+    // default interval is 600ms, so a 1200ms duration yields at most 2 frames
+    const twoFrames = okObject(await dispatch(platform, "gif_capture", { max_frames: 5, duration_ms: 1200 }));
+    expect(twoFrames.frame_count).toBe(2);
   });
 
   it("aborts clip and gif capture immediately when stopped", async () => {
@@ -618,7 +807,7 @@ describe("tool dispatch", () => {
       return { mime_type: "image/png", data_base64: "aGVsbG8=" };
     };
     await expectProtocolErrorAsync(
-      () => dispatch(platform, "gif_capture", { max_frames: 3, interval_ms: 100, duration_ms: 300 }, { signal: mid.signal }),
+      () => dispatch(platform, "gif_capture", { max_frames: 3, interval_ms: 550, duration_ms: 1650 }, { signal: mid.signal }),
       "stopped",
     );
     expect(platform.screenshotCalls).toBe(1);
@@ -657,7 +846,7 @@ describe("tool dispatch", () => {
       read_console_messages: {},
       read_network_requests: {},
       clip_capture: {},
-      gif_capture: { max_frames: 1, interval_ms: 100, duration_ms: 100 },
+      gif_capture: { max_frames: 1, interval_ms: 550, duration_ms: 100 },
     };
     expect(Object.keys(argsByTool).sort()).toEqual([...BROWSER_TOOLS].sort());
     const dispatcher = new ToolDispatcher(createDeps(platform, ["12", "20"]));
@@ -772,10 +961,26 @@ describe("StopBannerController", () => {
     expect(host).not.toBeNull();
     host?.remove();
     expect(hostElement()).toBeNull();
-    await Promise.resolve();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await drainMicrotasks();
     expect(hostElement()).not.toBeNull();
     expect(controller.isMounted()).toBe(true);
+    controller.unmount();
+  });
+
+  it("restores host visibility when page script tampers with style, hidden or class while active", async () => {
+    const controller = openController();
+    controller.mount(binding, () => {});
+    const host = hostElement();
+    expect(host).not.toBeNull();
+    host!.style.display = "none";
+    host!.hidden = true;
+    host!.className = "page-class";
+    host!.setAttribute("aria-hidden", "true");
+    await drainMicrotasks();
+    expect(host!.style.display).toBe("block");
+    expect(host!.hidden).toBe(false);
+    expect(host!.hasAttribute("class")).toBe(false);
+    expect(host!.hasAttribute("aria-hidden")).toBe(false);
     controller.unmount();
   });
 
@@ -786,7 +991,712 @@ describe("StopBannerController", () => {
     expect(hostElement()).toBeNull();
     expect(controller.isMounted()).toBe(false);
     expect(controller.getState()).toBe("idle");
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await drainMicrotasks();
     expect(hostElement()).toBeNull();
+  });
+});
+
+function makeEvent<Args extends unknown[]>() {
+  const listeners = new Set<(...args: Args) => void>();
+  return {
+    addListener: (listener: (...args: Args) => void) => {
+      listeners.add(listener);
+    },
+    removeListener: (listener: (...args: Args) => void) => {
+      listeners.delete(listener);
+    },
+    emit: (...args: Args) => {
+      for (const listener of [...listeners]) listener(...args);
+    },
+    get size() {
+      return listeners.size;
+    },
+  };
+}
+
+interface FakeTab {
+  id: number;
+  windowId: number;
+  url: string;
+  title?: string;
+  active?: boolean;
+  groupId?: number;
+}
+
+interface ShellFakeOptions {
+  kind: "chrome" | "firefox";
+  onCapture?: () => void;
+  onNavigate?: (tabId: number, url: string) => FakeTab;
+  failGrouping?: boolean;
+  onGroup?: (tabId: number) => void;
+  onExecuteScript?: (injection: { target: { tabId: number; frameIds?: number[]; documentIds?: string[] } }) => void;
+}
+
+function createShellFake(options: ShellFakeOptions) {
+  const tabs = new Map<number, FakeTab>();
+  const created: Array<{ url?: string; active?: boolean }> = [];
+  const closed: number[] = [];
+  const grouped: number[] = [];
+  const groupsTouched: Array<{ groupId: number; title?: string }> = [];
+  const sentMessages: Array<{ tabId: number; message: unknown; options?: unknown }> = [];
+  const scriptInjections: Array<{ target: { tabId: number; frameIds?: number[]; documentIds?: string[] } }> = [];
+  let nextTabId = 100;
+  let nextGroupId = 1;
+
+  const tabsApi = {
+    get: async (tabId: number) => tabs.get(tabId),
+    query: async (queryInfo: { active?: boolean; windowId?: number; groupId?: number }) => {
+      let out = [...tabs.values()];
+      if (queryInfo.groupId !== undefined) out = out.filter((t) => t.groupId === queryInfo.groupId);
+      if (queryInfo.active) out = out.filter((t) => t.active === true);
+      if (queryInfo.windowId !== undefined) out = out.filter((t) => t.windowId === queryInfo.windowId);
+      if (queryInfo.active && out.length > 1) out = [out[0]!];
+      return out;
+    },
+    create: async (props: { url?: string; active?: boolean }) => {
+      const id = nextTabId++;
+      created.push(props);
+      const tab: FakeTab = { id, windowId: 1, url: props.url ?? "", title: "New Tab", active: props.active ?? false };
+      tabs.set(id, tab);
+      return tab;
+    },
+    update: async (tabId: number, props: { url?: string; active?: boolean }) => {
+      const tab = tabs.get(tabId);
+      if (!tab) throw new Error("missing tab");
+      if (props.active === true) {
+        for (const other of tabs.values()) if (other.windowId === tab.windowId) other.active = other.id === tabId;
+        tab.active = true;
+      }
+      if (props.url !== undefined) {
+        const next = options.onNavigate ? options.onNavigate(tabId, props.url) : { ...tab, url: props.url };
+        tabs.set(tabId, next);
+        return next;
+      }
+      return tab;
+    },
+    remove: async (tabId: number) => {
+      closed.push(tabId);
+      tabs.delete(tabId);
+    },
+    group: async (groupOptions: { tabIds: number | number[]; groupId?: number }) => {
+      if (options.failGrouping) throw new Error("group failed");
+      const ids = Array.isArray(groupOptions.tabIds) ? groupOptions.tabIds : [groupOptions.tabIds];
+      const groupId = groupOptions.groupId ?? nextGroupId++;
+      for (const id of ids) {
+        const tab = tabs.get(id);
+        if (tab) tab.groupId = groupId;
+        grouped.push(id);
+        options.onGroup?.(id);
+      }
+      return groupId;
+    },
+    sendMessage: async (tabId: number, message: unknown, msgOptions?: unknown) => {
+      sentMessages.push({ tabId, message, options: msgOptions });
+      return undefined;
+    },
+    captureVisibleTab: async () => {
+      options.onCapture?.();
+      return "data:image/png;base64,aGVsbG8=";
+    },
+    onRemoved: makeEvent<[number, unknown]>(),
+    onUpdated: makeEvent<[number, { url?: string; groupId?: number }]>(),
+  };
+
+  const tabGroupsApi = {
+    get: async (groupId: number) => {
+      const found = groupsTouched.find((g) => g.groupId === groupId);
+      return found ? { id: groupId, title: found.title, color: "yellow", windowId: 1 } : undefined;
+    },
+    query: async () => [],
+    update: async (groupId: number, props: { title?: string; color?: string }) => {
+      const existing = groupsTouched.find((g) => g.groupId === groupId);
+      if (existing) Object.assign(existing, props);
+      else groupsTouched.push({ groupId, ...props });
+      return { id: groupId, ...props };
+    },
+    onUpdated: makeEvent<[{ id: number; title?: string }]>(),
+    onRemoved: makeEvent<[{ id: number; title?: string }]>(),
+  };
+
+  const webNavigation = {
+    onCommitted: makeEvent<[{ tabId: number; frameId: number; url: string; documentId?: string }]>(),
+    onCompleted: makeEvent<[{ tabId: number; frameId: number; url: string; documentId?: string }]>(),
+    onHistoryStateUpdated: makeEvent<[{ tabId: number; frameId: number; url: string; documentId?: string }]>(),
+  };
+
+  const webRequest = {
+    onSendHeaders: makeEvent<[ChromeWebRequestDetails | FirefoxWebRequestDetails]>(),
+    onHeadersReceived: makeEvent<[ChromeWebRequestDetails | FirefoxWebRequestDetails]>(),
+    onCompleted: makeEvent<[ChromeWebRequestDetails | FirefoxWebRequestDetails]>(),
+    onErrorOccurred: makeEvent<[ChromeWebRequestDetails | FirefoxWebRequestDetails]>(),
+  };
+
+  const scripting = {
+    executeScript: async (injection: { target: { tabId: number; frameIds?: number[]; documentIds?: string[] }; func?: unknown; args?: unknown[] }) => {
+      scriptInjections.push(injection as { target: { tabId: number; frameIds?: number[]; documentIds?: string[] } });
+      options.onExecuteScript?.(injection);
+      return [{ result: { ran: true }, frameId: 0, documentId: injection.target.documentIds?.[0] }];
+    },
+  };
+
+  const runtime = {
+    getManifest: () => ({ version: "0.1.0" }),
+    id: options.kind === "chrome" ? "chrome-ext-id" : "browser-extension@akort.dev",
+    getURL: (path: string) =>
+      options.kind === "chrome"
+        ? `chrome-extension://chrome-ext-id/${path}`
+        : `moz-extension://11111111-2222-3333-4444-555555555555/${path}`,
+    connectNative: () => {
+      const msg = makeEvent<[unknown]>();
+      const disc = makeEvent<[unknown]>();
+      return { postMessage: () => {}, disconnect: () => {}, onMessage: msg, onDisconnect: disc };
+    },
+    onMessage: makeEvent<[unknown, unknown, ((response?: unknown) => void)?]>(),
+  };
+
+  const api = {
+    runtime,
+    tabs: tabsApi,
+    tabGroups: tabGroupsApi,
+    windows: { update: async (_id: number, p: { width?: number; height?: number }) => ({ width: p.width, height: p.height }) },
+    scripting,
+    webNavigation,
+    webRequest,
+    storage: { local: { get: async () => ({}), set: async () => {} } },
+  };
+
+  return {
+    api,
+    tabs,
+    created,
+    closed,
+    grouped,
+    groupsTouched,
+    sentMessages,
+    scriptInjections,
+    webNavigation,
+    webRequest,
+    runtime,
+    addTab: (tab: FakeTab) => tabs.set(tab.id, tab),
+  };
+}
+
+function createShellAdapter(options: ShellFakeOptions) {
+  const fake = createShellFake(options);
+  const adapter =
+    options.kind === "chrome"
+      ? new ChromePlatformAdapter(fake.api as unknown as ChromeApi)
+      : new FirefoxPlatformAdapter(fake.api as unknown as FirefoxApi);
+  return { fake, adapter };
+}
+
+describe("ChromePlatformAdapter hardening", () => {
+  it("executePageScript uses documentIds only for native documents and fails closed for synthetic ids", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "chrome" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
+    const nativeId = "NATIVE-DOC-1";
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/page", documentId: nativeId });
+    await drainMicrotasks();
+    const identity = await adapter.getTabIdentity("1", "0");
+    expect(identity?.document_id).toBe(nativeId);
+    expect(identity?.native_document_id).toBe(true);
+
+    const result = await adapter.executePageScript("1", "0", nativeId, "return 1", new AbortController().signal);
+    expect(result).toEqual({ ran: true });
+    const injection = fake.scriptInjections[0]!;
+    expect(injection.target).toEqual({ tabId: 1, documentIds: [nativeId] });
+    expect(injection.target.frameIds).toBeUndefined();
+    expect(injection.target.documentIds).toEqual([nativeId]);
+
+    const synthetic = await adapter.getTabIdentity("1", "1");
+    expect(synthetic).toBeNull();
+    fake.addTab({ id: 2, windowId: 1, url: "https://example.com/synthetic", active: false });
+    const syntheticIdentity = await adapter.getTabIdentity("2", "0");
+    expect(syntheticIdentity?.native_document_id).toBe(false);
+    await expectProtocolErrorAsync(
+      () => adapter.executePageScript("2", "0", syntheticIdentity!.document_id, "return 1", new AbortController().signal),
+      "tool_unavailable",
+    );
+    expect(fake.scriptInjections).toHaveLength(1);
+  });
+
+  it("captureScreenshot discards pixels and throws identity_mismatch if the active tab switches mid-capture", async () => {
+    const { fake, adapter } = createShellAdapter({
+      kind: "chrome",
+      onCapture: () => {
+        const other = fake.tabs.get(2);
+        if (other) {
+          for (const tab of fake.tabs.values()) tab.active = tab.id === 2;
+        }
+      },
+    });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/a", active: true });
+    fake.addTab({ id: 2, windowId: 1, url: "https://example.com/b", active: false });
+    await expectProtocolErrorAsync(
+      () => adapter.captureScreenshot("1", { format: "png" }),
+      "identity_mismatch",
+    );
+  });
+
+  it("webRequest ignores unmanaged tabs, drops unattributed child frames and deletes failed requests", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "chrome" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
+    fake.addTab({ id: 2, windowId: 1, url: "https://example.com/managed", active: false });
+    await adapter.getTabIdentity("1", "0");
+    await adapter.getTabIdentity("2", "0");
+    adapter.setManagedTabs(new Set(["2"]));
+
+    fake.webRequest.onSendHeaders.emit({
+      requestId: "unmanaged",
+      tabId: 1,
+      frameId: 0,
+      url: "https://example.com/unmanaged",
+      method: "GET",
+      initiator: "https://example.com",
+      documentUrl: "https://example.com/page",
+    });
+    fake.webRequest.onSendHeaders.emit({
+      requestId: "child-unattributed",
+      tabId: 2,
+      frameId: 5,
+      url: "https://cdn.example/x.js",
+      method: "GET",
+      initiator: "https://cdn.example",
+      documentUrl: "https://cdn.example/frame",
+    });
+    fake.webRequest.onSendHeaders.emit({
+      requestId: "attributed-child",
+      tabId: 2,
+      frameId: 5,
+      url: "https://cdn.example/y.js",
+      method: "GET",
+      initiator: "https://cdn.example",
+      documentUrl: "https://cdn.example/frame",
+    });
+    fake.webRequest.onSendHeaders.emit({
+      requestId: "ok",
+      tabId: 2,
+      frameId: 0,
+      url: "https://example.com/ok",
+      method: "GET",
+      initiator: "https://example.com",
+      documentUrl: "https://example.com/managed",
+    });
+    fake.webRequest.onErrorOccurred.emit({
+      requestId: "ok",
+      tabId: 2,
+      frameId: 0,
+      url: "https://example.com/ok",
+      method: "GET",
+      initiator: "https://example.com",
+      documentUrl: "https://example.com/managed",
+    });
+
+    const unmanaged = await adapter.getNetworkRequests("1");
+    expect(unmanaged).toEqual([]);
+
+    const requests = await adapter.getNetworkRequests("2");
+    expect(requests.map((r) => r.request_id)).toEqual(["ok"]);
+    expect(requests[0]?.document_id).toBe((await adapter.getTabIdentity("2", "0"))?.document_id);
+    expect(requests[0]?.request_id).not.toBe("child-unattributed");
+
+    // After onErrorOccurred the pending entry is gone, so a later onCompleted cannot stamp a status.
+    fake.webRequest.onCompleted.emit({
+      requestId: "ok",
+      tabId: 2,
+      frameId: 0,
+      url: "https://example.com/ok",
+      method: "GET",
+      initiator: "https://example.com",
+      documentUrl: "https://example.com/managed",
+      statusCode: 500,
+    });
+    const after = await adapter.getNetworkRequests("2");
+    expect(after[0]?.status).toBeUndefined();
+  });
+});
+
+describe("FirefoxPlatformAdapter hardening", () => {
+  it("executePageScript passes only documentIds and fails closed on synthetic documents", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "firefox" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
+    const nativeId = "ff-doc-1";
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/page", documentId: nativeId });
+    await drainMicrotasks();
+    const identity = await adapter.getTabIdentity("1", "0");
+    expect(identity?.document_id).toBe(nativeId);
+    expect(identity?.native_document_id).toBe(true);
+    await adapter.executePageScript("1", "0", nativeId, "return 1", new AbortController().signal);
+    const injection = fake.scriptInjections[0]!;
+    expect(injection.target).toEqual({ tabId: 1, documentIds: [nativeId] });
+    expect(injection.target.frameIds).toBeUndefined();
+
+    fake.addTab({ id: 2, windowId: 1, url: "https://example.com/synthetic", active: false });
+    const synthetic = await adapter.getTabIdentity("2", "0");
+    expect(synthetic?.native_document_id).toBe(false);
+    await expectProtocolErrorAsync(
+      () => adapter.executePageScript("2", "0", synthetic!.document_id, "return 1", new AbortController().signal),
+      "tool_unavailable",
+    );
+    expect(fake.scriptInjections).toHaveLength(1);
+  });
+
+  it("captureScreenshot rejects a mid-capture active tab switch with identity_mismatch", async () => {
+    const { fake, adapter } = createShellAdapter({
+      kind: "firefox",
+      onCapture: () => {
+        for (const tab of fake.tabs.values()) tab.active = tab.id === 2;
+      },
+    });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/a", active: true });
+    fake.addTab({ id: 2, windowId: 1, url: "https://example.com/b", active: false });
+    await expectProtocolErrorAsync(() => adapter.captureScreenshot("1", { format: "png" }), "identity_mismatch");
+  });
+
+  it("webRequest ignores unmanaged tabs, drops unattributed child frames and deletes failed requests", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "firefox" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
+    fake.addTab({ id: 2, windowId: 1, url: "https://example.com/managed", active: false });
+    await adapter.getTabIdentity("1", "0");
+    await adapter.getTabIdentity("2", "0");
+    adapter.setManagedTabs(new Set(["2"]));
+
+    fake.webRequest.onSendHeaders.emit({
+      requestId: "unmanaged",
+      tabId: 1,
+      frameId: 0,
+      url: "https://example.com/unmanaged",
+      method: "GET",
+      originUrl: "https://example.com/page",
+    });
+    fake.webRequest.onSendHeaders.emit({
+      requestId: "child-unattributed",
+      tabId: 2,
+      frameId: 5,
+      url: "https://cdn.example/x.js",
+      method: "GET",
+      originUrl: "https://cdn.example/frame",
+    });
+    fake.webRequest.onSendHeaders.emit({
+      requestId: "ok",
+      tabId: 2,
+      frameId: 0,
+      url: "https://example.com/ok",
+      method: "GET",
+      originUrl: "https://example.com/managed",
+    });
+    fake.webRequest.onErrorOccurred.emit({
+      requestId: "ok",
+      tabId: 2,
+      frameId: 0,
+      url: "https://example.com/ok",
+      method: "GET",
+      originUrl: "https://example.com/managed",
+    });
+
+    expect(await adapter.getNetworkRequests("1")).toEqual([]);
+    const firefoxRequests = await adapter.getNetworkRequests("2");
+    expect(firefoxRequests.map((r) => r.request_id)).toEqual(["ok"]);
+    expect(firefoxRequests[0]?.document_id).toBe((await adapter.getTabIdentity("2", "0"))?.document_id);
+
+    // After onErrorOccurred the pending entry is gone, so a later onCompleted cannot stamp a status.
+    fake.webRequest.onCompleted.emit({
+      requestId: "ok",
+      tabId: 2,
+      frameId: 0,
+      url: "https://example.com/ok",
+      method: "GET",
+      originUrl: "https://example.com/managed",
+      statusCode: 500,
+    });
+    const after = await adapter.getNetworkRequests("2");
+    expect(after[0]?.status).toBeUndefined();
+  });
+
+  it("onCommitted mints a fresh synthetic document_id on same-URL reload", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "firefox" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/page" });
+    await drainMicrotasks();
+    const first = await adapter.getTabIdentity("1", "0");
+    expect(first?.native_document_id).toBe(false);
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/page" });
+    await drainMicrotasks();
+    const second = await adapter.getTabIdentity("1", "0");
+    expect(second?.document_id).not.toBe(first?.document_id);
+    expect(second?.origin).toBe("https://example.com");
+  });
+});
+
+describe("Firefox popup sender validation (F376)", () => {
+  async function loadFirefoxBackground() {
+    const fake = createShellFake({ kind: "firefox" });
+    const popupMessages: unknown[] = [];
+    const statusResponse = {
+      connected: false,
+      daemon_connected: false,
+      browser: "firefox",
+      extension_version: "0.1.0",
+      host_name: "dev.akort.browser_host",
+      active_tab: null,
+      bindings: [],
+    };
+    (fake.runtime.onMessage as unknown as { addListener: (l: (msg: unknown, sender: { url?: string; tab?: { id?: number }; id?: string }) => unknown) => void }).addListener;
+    const state = { statusCalls: 0 };
+    // Build a fake browser background API that responds to POPUP_GET_STATUS.
+    const backgroundApi = {
+      ...fake.api,
+      runtime: {
+        ...fake.api.runtime,
+        onMessage: {
+          addListener: (listener: (message: unknown, sender: unknown) => unknown) => {
+            fake.runtime.onMessage.addListener(listener as (...args: unknown[]) => void);
+          },
+        },
+      },
+    };
+    const listeners: Array<(message: unknown, sender: unknown) => unknown> = [];
+    (backgroundApi.runtime.onMessage as { addListener: (l: (m: unknown, s: unknown) => unknown) => void }).addListener = (l) => {
+      listeners.push(l);
+    };
+    (globalThis as unknown as { browser?: unknown }).browser = backgroundApi;
+    vi.resetModules();
+    await import("../src/shells/firefox/background");
+    delete (globalThis as unknown as { browser?: unknown }).browser;
+    const dispatch = async (message: unknown, sender: { url?: string; tab?: { id?: number }; id?: string }) => {
+      state.statusCalls += 1;
+      const listener = listeners[0];
+      if (!listener) throw new Error("no listener registered");
+      const result = listener(message, sender);
+      return result instanceof Promise ? result : Promise.resolve(result);
+    };
+    return { dispatch, fake, popupMessages, statusResponse };
+  }
+
+  it("accepts a moz-extension popup sender via runtime.getURL and rejects web/tab senders", async () => {
+    const { dispatch } = await loadFirefoxBackground();
+    const popupUrl = "moz-extension://11111111-2222-3333-4444-555555555555/popup.html";
+    const accepted = await dispatch(
+      { type: "POPUP_GET_STATUS" },
+      { id: "browser-extension@akort.dev", url: popupUrl },
+    );
+    expect(accepted).toMatchObject({ browser: "firefox", host_name: "dev.akort.browser_host" });
+    expect(accepted).not.toBeUndefined();
+
+    const web = await dispatch(
+      { type: "POPUP_GET_STATUS" },
+      { id: "browser-extension@akort.dev", url: "https://example.com/popup.html" },
+    );
+    expect(web).toBeUndefined();
+
+    const tab = await dispatch(
+      { type: "POPUP_GET_STATUS" },
+      { id: "browser-extension@akort.dev", url: popupUrl, tab: { id: 3 } },
+    );
+    expect(tab).toBeUndefined();
+
+    const wrongId = await dispatch(
+      { type: "POPUP_GET_STATUS" },
+      { id: "other-extension", url: popupUrl },
+    );
+    expect(wrongId).toBeUndefined();
+  });
+});
+
+describe("content script hardening", () => {
+  type Listener = (raw: unknown, sender?: unknown, sendResponse?: (response: unknown) => void) => unknown;
+
+  async function loadContentScript(globby: "firefox" | "chrome") {
+    const sent: Array<{ args: unknown[]; messages: unknown[] }> = [];
+    const runtimeListeners: Listener[] = [];
+    const sendMessage = (...args: unknown[]) => {
+      sent.push({ args, messages: [args[0]] });
+      return Promise.resolve({ ok: true });
+    };
+    const runtime = {
+      sendMessage,
+      onMessage: {
+        addListener: (listener: Listener) => {
+          runtimeListeners.push(listener);
+        },
+      },
+    };
+    const globalScope = globalThis as unknown as { browser?: unknown; chrome?: unknown };
+    if (globby === "firefox") globalScope.browser = { runtime };
+    else globalScope.chrome = { runtime };
+    vi.resetModules();
+    const mod = await import("../src/content/content-script");
+    return { mod, sent, runtimeListeners };
+  }
+
+  async function dispatchContentRequest(
+    listeners: Listener[],
+    request: unknown,
+  ): Promise<unknown> {
+    const listener = listeners[0];
+    if (!listener) throw new Error("no content script listener");
+    const response = await listener(request);
+    return response;
+  }
+
+  afterEach(() => {
+    history.replaceState(null, "", "/");
+    const globalScope = globalThis as unknown as { browser?: unknown; chrome?: unknown };
+    delete globalScope.browser;
+    delete globalScope.chrome;
+  });
+
+  it("sends Firefox runtime messages with exactly one argument", async () => {
+    const { sent } = await loadContentScript("firefox");
+    expect(sent.length).toBeGreaterThanOrEqual(1);
+    for (const call of sent) {
+      expect(call.args.length).toBe(1);
+    }
+    expect(sent[0]?.messages[0]).toMatchObject({ type: "CONTENT_READY" });
+  });
+
+  it("supports multiple concurrent bindings and acknowledges STOP_BANNER_SHOW with document_token", async () => {
+    history.replaceState(null, "", "/");
+    const { mod, sent, runtimeListeners } = await loadContentScript("firefox");
+    const b1 = { ...binding, binding_id: "b1", origin: "http://localhost:3000" };
+    const b2 = { ...binding, binding_id: "b2", origin: "http://localhost:3000" };
+    const ack1 = await dispatchContentRequest(runtimeListeners, { type: "STOP_BANNER_SHOW", binding: b1 });
+    expect(ack1).toMatchObject({ type: "STOP_BANNER_ACK", binding_id: "b1", origin: "http://localhost:3000" });
+    const ack2 = await dispatchContentRequest(runtimeListeners, { type: "STOP_BANNER_SHOW", binding: b2 });
+    expect(ack2).toMatchObject({ type: "STOP_BANNER_ACK", binding_id: "b2" });
+    expect((ack1 as { document_token?: string }).document_token).toBeTruthy();
+    expect((ack1 as { document_token?: string }).document_token).toBe((ack2 as { document_token?: string }).document_token);
+
+    // Both bindings are active: hiding one keeps the banner mounted for the other.
+    await mod.handleContentRequest({ type: "STOP_BANNER_HIDE", binding_id: "b1" });
+    const resultForB2 = await mod.handleContentRequest({
+      type: "TOOL_EXEC",
+      call_id: "c1",
+      tool: "get_page_text",
+      arguments: {},
+      binding: b2,
+    });
+    expect(resultForB2).toMatchObject({ type: "TOOL_RESULT", call_id: "c1" });
+    const resultForB1 = await mod.handleContentRequest({
+      type: "TOOL_EXEC",
+      call_id: "c2",
+      tool: "get_page_text",
+      arguments: {},
+      binding: b1,
+    });
+    expect(resultForB1).toMatchObject({ type: "TOOL_ERROR", code: "not_bound" });
+    await mod.handleContentRequest({ type: "STOP_BANNER_HIDE", binding_id: "b2" });
+    void sent;
+  });
+
+  it("captures password sensitivity before dispatching input/change events (F383)", async () => {
+    history.replaceState(null, "", "/");
+    const { mod, runtimeListeners } = await loadContentScript("firefox");
+    document.body.innerHTML = '<input id="pw" type="password" />';
+    const localBinding = { ...binding, binding_id: "pw-bind", origin: "http://localhost:3000" };
+    await dispatchContentRequest(runtimeListeners, { type: "STOP_BANNER_SHOW", binding: localBinding });
+    const input = document.getElementById("pw") as HTMLInputElement;
+    input.addEventListener("input", () => {
+      // Page script downgrades the field type during the event.
+      input.type = "text";
+    });
+    const result = await mod.handleContentRequest({
+      type: "TOOL_EXEC",
+      call_id: "pw-call",
+      tool: "form_input",
+      arguments: { selector: "#pw", value: "hunter2" },
+      binding: localBinding,
+    });
+    expect(result).toMatchObject({ type: "TOOL_RESULT", call_id: "pw-call" });
+    const payload = result as { result?: { type?: string; value?: string } };
+    expect(payload.result?.type).toBe("password");
+    expect(payload.result?.value).toBe(REDACTED_VALUE);
+    expect(input.value).toBe("hunter2");
+    await mod.handleContentRequest({ type: "STOP_BANNER_HIDE", binding_id: localBinding.binding_id });
+  });
+
+  it("emits a bounded CONSOLE_ENTRY only while bound (F384)", async () => {
+    history.replaceState(null, "", "/");
+    const { mod, runtimeListeners, sent } = await loadContentScript("firefox");
+    console.log("before-bind");
+    const before = sent.length;
+    expect(sent.slice(before - 1, before).some((c) => (c.messages[0] as { type?: string }).type === "CONSOLE_ENTRY")).toBe(false);
+    const consoleBinding = { ...binding, binding_id: "console-bind", origin: "http://localhost:3000" };
+    await dispatchContentRequest(runtimeListeners, { type: "STOP_BANNER_SHOW", binding: consoleBinding });
+    const huge = "z".repeat(5000);
+    console.warn(huge);
+    const entries = sent
+      .map((c) => c.messages[0] as { type?: string; entry?: { level?: string; text?: string; document_id?: string } })
+      .filter((m) => m.type === "CONSOLE_ENTRY");
+    expect(entries.length).toBeGreaterThanOrEqual(1);
+    const entry = entries.at(-1)?.entry;
+    expect(entry?.level).toBe("warn");
+    expect(entry?.document_id).toBe(binding.document_id);
+    expect((entry?.text ?? "").length).toBeLessThanOrEqual(2048);
+    await mod.handleContentRequest({ type: "STOP_BANNER_HIDE", binding_id: consoleBinding.binding_id });
+  });
+});
+
+describe("popup UI (F377)", () => {
+  async function loadPopup(status: unknown) {
+    const html = readFileSync(join(process.cwd(), "src/popup/popup.html"), "utf8");
+    document.documentElement.innerHTML = html.replace(/^[\s\S]*?<html[^>]*>/i, "").replace(/<\/html>[\s\S]*$/i, "");
+    const sendMessage = vi.fn(() => Promise.resolve(status));
+    const globalScope = globalThis as unknown as { chrome?: unknown; browser?: unknown };
+    globalScope.chrome = { runtime: { sendMessage } };
+    try {
+      vi.resetModules();
+      await import("../src/popup/popup");
+      await drainMicrotasks();
+    } finally {
+      delete globalScope.chrome;
+    }
+    return { sendMessage };
+  }
+
+  const baseStatus = {
+    connected: true,
+    daemon_connected: true,
+    browser: "chrome",
+    extension_version: "0.1.0",
+    host_name: "dev.akort.browser_host",
+    bindings: [],
+  };
+
+  it("renders Detach tab for a user-attached but unbound active tab", async () => {
+    await loadPopup({
+      ...baseStatus,
+      active_tab: {
+        tab_id: "12",
+        frame_id: "0",
+        document_id: "doc-1",
+        origin: "https://example.com",
+        url: "https://example.com/page",
+        title: "Example",
+        attachment: "user_attached",
+        bound: false,
+      },
+      bindings: [],
+    });
+    expect(document.getElementById("attachment-badge")?.textContent).toBe("User attached (idle)");
+    expect(document.getElementById("toggle-attach-button")?.textContent).toBe("Detach tab");
+  });
+
+  it("renders Attach current tab for an unattached active tab", async () => {
+    await loadPopup({
+      ...baseStatus,
+      active_tab: {
+        tab_id: "12",
+        frame_id: "0",
+        document_id: "doc-1",
+        origin: "https://example.com",
+        url: "https://example.com/page",
+        title: "Example",
+        attachment: null,
+        bound: false,
+      },
+      bindings: [],
+    });
+    expect(document.getElementById("toggle-attach-button")?.textContent).toBe("Attach current tab");
   });
 });

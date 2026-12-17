@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "Akort Browser Control",
   "version": "__VERSION__",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApM0W7WlalHgd0kQ6w6OrgsJnLLervv+yAuIZKZzGauRNwMoT3yb4KbnTEILXpYEWz8FU61ZyHoV0nbiqzwOXRS8s3KhSzuZxkuMMPA9kyHK/nnaAeK2KaF9OYstdzZRmUhTSm6Zm1FJpdaaLFgCZ2ytGfW/Lvv5MHSyFNvfvxEHBHkQTzjMJbYe7y9lfjDRgHoQpJBAbkLyWex/cY26ot9yWgw1SXaItFJPRa4sBCs9aL9+cLfgzpkvIYM8oKE+Ad+oTNyKKGWFdmaHEMWKEgl8J++j69x8dzDqqRIG32DcFEPCYOlrrVgshUZCb9ci4dKU9X4xMLVUOPNYv4+NaWQIDAQAB",
   "description": "Containment-first browser control for Akort agents via Native Messaging.",
   "content_security_policy": {
     "extension_pages": "default-src 'self'"

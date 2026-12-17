@@ -21,8 +21,15 @@ import type {
 
 export const REDACTED_VALUE = "[REDACTED]";
 
-const SENSITIVE_HEADER_PATTERN = /auth|token|secret|cookie|session|api[-_]?key/i;
+const SENSITIVE_HEADER_PATTERN = /auth|token|secret|cookie|session|api[-_]?key|csrf|xsrf/i;
+const CREDENTIAL_VALUE_PATTERN = /^(?:Bearer|Basic|Digest|Token)\s+\S+/i;
 const SENSITIVE_QUERY_PARAMS = new Set([
+  "code",
+  "id_token",
+  "refresh_token",
+  "client_secret",
+  "jwt",
+  "session_id",
   "token",
   "access_token",
   "api_key",
@@ -39,19 +46,23 @@ const SENSITIVE_QUERY_PARAMS = new Set([
 const MAX_SCREENSHOT_BASE64_BYTES = 900_000;
 const MAX_CAPTURE_TOTAL_BASE64_BYTES = 850_000;
 const MAX_CAPTURE_FRAMES = 30;
-const MIN_CAPTURE_INTERVAL_MS = 100;
+// Chromium caps captureVisibleTab at MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND = 2.
+const MIN_CAPTURE_INTERVAL_MS = 550;
+const DEFAULT_CAPTURE_INTERVAL_MS = 600;
+const TOP_FRAME_ID = "0";
 const MAX_CAPTURE_DURATION_MS = 15_000;
 const MAX_SCRIPT_LENGTH = 65_536;
 
-export type ToolDispatchResult =
-  | { outcome: "ok"; result: JsonValue }
-  | { outcome: "approval_request"; approval_request: JsonObject };
+export type ToolDispatchResult = { outcome: "ok"; result: JsonValue };
 
 export interface ToolDispatchRequest {
   call_id: string;
   tool: BrowserTool;
   arguments: JsonObject;
   binding: BindingIdentity;
+  // Daemon-approved origins from the stored BindingRecord, never derived from the incoming frame.
+  approvedOrigins?: ReadonlySet<string>;
+  expectedDocumentToken?: string;
 }
 
 export interface ToolDispatcherDeps {
@@ -120,7 +131,8 @@ function redactRawUrlQuery(rawUrl: string): string {
 function redactHeaders(headers: Record<string, string>, includeSensitive: boolean): JsonObject {
   const out: JsonObject = {};
   for (const [name, value] of Object.entries(headers)) {
-    out[name] = !includeSensitive && SENSITIVE_HEADER_PATTERN.test(name) ? REDACTED_VALUE : value;
+    const sensitive = SENSITIVE_HEADER_PATTERN.test(name) || CREDENTIAL_VALUE_PATTERN.test(value.trim());
+    out[name] = !includeSensitive && sensitive ? REDACTED_VALUE : value;
   }
   return out;
 }
@@ -210,35 +222,36 @@ function sameNormalizedOrigin(candidate: string, expected: string): boolean {
   }
 }
 
-function approvalRequest(binding: BindingIdentity, targetOrigin: string, tool: BrowserTool): ToolDispatchResult {
-  return {
-    outcome: "approval_request",
-    approval_request: {
-      kind: "browser_origin_approval",
-      target_origin: targetOrigin,
-      tool,
-      binding_id: binding.binding_id,
-    },
-  };
+function isOriginAuthorized(binding: BindingIdentity, approvedOrigins: ReadonlySet<string> | undefined, origin: string): boolean {
+  if (binding.external_origin_approval === "denied") return false;
+  if (origin === validateOrigin(binding.origin)) return true;
+  return binding.external_origin_approval !== "pending" && approvedOrigins?.has(origin) === true;
 }
 
-function originApprovalGate(
+// The daemon owns approval requests (PROTOCOL.md), so the extension only fails closed here.
+function assertOriginAuthorized(
   binding: BindingIdentity,
-  targetOrigin: string,
+  approvedOrigins: ReadonlySet<string> | undefined,
+  origin: string,
   tool: BrowserTool,
-  gateSameOriginPending: boolean,
-): ToolDispatchResult | null {
-  const bindingOrigin = validateOrigin(binding.origin);
-  const approval = binding.external_origin_approval ?? "not_required";
-  if (approval === "denied") {
-    throw new ProtocolError("approval_denied", `origin access was denied: ${targetOrigin}`, binding);
+): void {
+  if (!isOriginAuthorized(binding, approvedOrigins, origin)) {
+    throw new ProtocolError("approval_denied", `${tool} to origin ${origin} is not approved`, binding);
   }
-  const external = targetOrigin !== bindingOrigin;
-  if (external && approval !== "approved") return approvalRequest(binding, targetOrigin, tool);
-  if (!external && gateSameOriginPending && approval === "pending") {
-    return approvalRequest(binding, targetOrigin, tool);
+}
+
+function landedOrigin(tab: LiveTabIdentity): string | null {
+  try {
+    return validateOrigin(tab.origin);
+  } catch {
+    return null;
   }
-  return null;
+}
+
+function assertTopFrame(binding: BindingIdentity, tool: BrowserTool): void {
+  if (binding.frame_id !== TOP_FRAME_ID) {
+    throw new ProtocolError("approval_denied", `${tool} requires a top-level frame binding`, binding);
+  }
 }
 
 function tabIdentityToJson(tab: LiveTabIdentity): JsonObject {
@@ -272,6 +285,7 @@ function verifyContentResponse(
   raw: unknown,
   callId: string,
   binding: BindingIdentity,
+  expectedDocumentToken: string | undefined,
 ): VerifiedContentResult | VerifiedContentError {
   const bindingOrigin = validateOrigin(binding.origin);
   const mismatch = (reason: string) =>
@@ -279,6 +293,7 @@ function verifyContentResponse(
   if (!isPlainRecord(raw)) throw mismatch("not an object");
   if (raw.call_id !== callId) throw mismatch(`call_id ${JSON.stringify(raw.call_id)}`);
   if (raw.document_id !== binding.document_id) throw mismatch(`document_id ${JSON.stringify(raw.document_id)}`);
+  if (expectedDocumentToken !== undefined && raw.document_token !== expectedDocumentToken) throw mismatch("document_token");
   if (typeof raw.origin !== "string" || !sameNormalizedOrigin(raw.origin, bindingOrigin)) {
     throw mismatch(`origin ${JSON.stringify(raw.origin)}`);
   }
@@ -328,7 +343,7 @@ export class ToolDispatcher {
   }
 
   async #dispatch(req: ToolDispatchRequest, signal: AbortSignal): Promise<ToolDispatchResult> {
-    const { binding, tool, arguments: args, call_id: callId } = req;
+    const { binding, tool, arguments: args, call_id: callId, approvedOrigins } = req;
     const { platform } = this.#deps;
 
     switch (tool) {
@@ -349,34 +364,53 @@ export class ToolDispatcher {
       }
 
       case "tabs_create": {
-        let targetUrl = "about:blank";
+        let target: { url: string; origin: string } | null = null;
         if (args.url !== undefined) {
           if (typeof args.url !== "string") throw badArgs('"url" must be a string', binding);
-          targetUrl = validateNavigationUrl(args.url).url;
+          target = validateNavigationUrl(args.url);
+          assertOriginAuthorized(binding, approvedOrigins, target.origin, tool);
         }
         assertNotAborted(signal, binding);
-        const created = await platform.createTab(targetUrl);
-        assertNotAborted(signal, binding);
-        const group = await this.#deps.ensureAkortTabGroup(created.tab_id);
-        assertNotAborted(signal, binding);
-        return {
-          outcome: "ok",
-          result: {
-            ...tabIdentityToJson(created),
-            group_id: group.groupId,
-            native_group_supported: group.nativeGroupSupported,
-          },
-        };
+        // The tab stays blank until it is inside the Akort group, so no page loads in an unmanaged tab.
+        const created = await platform.createTab("about:blank");
+        try {
+          assertNotAborted(signal, binding);
+          const group = await this.#deps.ensureAkortTabGroup(created.tab_id);
+          assertNotAborted(signal, binding);
+          let tab = created;
+          if (target !== null) {
+            tab = await platform.navigateTab(created.tab_id, target.url, signal);
+            assertNotAborted(signal, binding);
+            if (landedOrigin(tab) !== target.origin) {
+              throw new ProtocolError("approval_denied", "New tab redirected away from the approved origin", binding);
+            }
+          }
+          return {
+            outcome: "ok",
+            result: {
+              ...tabIdentityToJson(tab),
+              group_id: group.groupId,
+              native_group_supported: group.nativeGroupSupported,
+            },
+          };
+        } catch (error) {
+          await platform.closeTab(created.tab_id).catch(() => undefined);
+          throw error;
+        }
       }
 
       case "navigate": {
+        assertTopFrame(binding, tool);
         const rawUrl = requireStringArg(args, "url", binding);
         const target = validateNavigationUrl(rawUrl);
-        const gate = originApprovalGate(binding, target.origin, "navigate", false);
-        if (gate !== null) return gate;
+        assertOriginAuthorized(binding, approvedOrigins, target.origin, tool);
         assertNotAborted(signal, binding);
         const navigated = await platform.navigateTab(binding.tab_id, target.url, signal);
         assertNotAborted(signal, binding);
+        const landed = landedOrigin(navigated);
+        if (landed === null || (landed !== target.origin && !isOriginAuthorized(binding, approvedOrigins, landed))) {
+          throw new ProtocolError("approval_denied", "Navigation redirected to unapproved origin", binding);
+        }
         return { outcome: "ok", result: tabIdentityToJson(navigated) };
       }
 
@@ -384,7 +418,7 @@ export class ToolDispatcher {
         const width = boundedIntArg(args, "width", 200, 7680, -1, binding);
         const height = boundedIntArg(args, "height", 200, 4320, -1, binding);
         assertNotAborted(signal, binding);
-        const resized = await platform.resizeWindow(binding.tab_id, width, height);
+        const resized = await platform.resizeWindow(binding.tab_id, width, height, signal);
         assertNotAborted(signal, binding);
         return { outcome: "ok", result: { width: resized.width, height: resized.height } };
       }
@@ -405,12 +439,13 @@ export class ToolDispatcher {
         assertNotAborted(signal, binding);
         const raw = await platform.sendContentMessage<unknown>(binding.tab_id, binding.frame_id, contentRequest, signal);
         assertNotAborted(signal, binding);
-        const verified = verifyContentResponse(raw, callId, binding);
+        const verified = verifyContentResponse(raw, callId, binding, req.expectedDocumentToken);
         if (verified.kind === "error") throw new ProtocolError(verified.code, verified.message, binding);
         return { outcome: "ok", result: verified.result };
       }
 
       case "screenshot": {
+        assertTopFrame(binding, tool);
         const format = args.format;
         if (format !== undefined && format !== "png" && format !== "jpeg") {
           throw badArgs('"format" must be "png" or "jpeg"', binding);
@@ -420,10 +455,14 @@ export class ToolDispatcher {
           throw badArgs('"quality" must be an integer between 1 and 100', binding);
         }
         assertNotAborted(signal, binding);
-        const shot = await platform.captureScreenshot(binding.tab_id, {
-          ...(format !== undefined ? { format } : {}),
-          ...(quality !== undefined ? { quality: quality as number } : {}),
-        });
+        const shot = await platform.captureScreenshot(
+          binding.tab_id,
+          {
+            ...(format !== undefined ? { format } : {}),
+            ...(quality !== undefined ? { quality: quality as number } : {}),
+          },
+          signal,
+        );
         assertNotAborted(signal, binding);
         if (shot.data_base64.length > MAX_SCREENSHOT_BASE64_BYTES) {
           throw new ProtocolError(
@@ -451,8 +490,7 @@ export class ToolDispatcher {
           throw badArgs('"target_origin" must be a string', binding);
         }
         const targetOrigin = rawTarget !== undefined ? validateOrigin(rawTarget) : validateOrigin(binding.origin);
-        const gate = originApprovalGate(binding, targetOrigin, "javascript_tool", true);
-        if (gate !== null) return gate;
+        assertOriginAuthorized(binding, approvedOrigins, targetOrigin, tool);
         assertNotAborted(signal, binding);
         const executed = await platform.executePageScript(
           binding.tab_id,
@@ -501,9 +539,10 @@ export class ToolDispatcher {
 
       case "clip_capture":
       case "gif_capture": {
+        assertTopFrame(binding, tool);
         const isGif = tool === "gif_capture";
         const maxFrames = boundedIntArg(args, "max_frames", 1, MAX_CAPTURE_FRAMES, isGif ? 10 : 1, binding);
-        const intervalMs = boundedIntArg(args, "interval_ms", MIN_CAPTURE_INTERVAL_MS, 60_000, 100, binding);
+        const intervalMs = boundedIntArg(args, "interval_ms", MIN_CAPTURE_INTERVAL_MS, 60_000, DEFAULT_CAPTURE_INTERVAL_MS, binding);
         const durationMs = boundedIntArg(args, "duration_ms", 1, MAX_CAPTURE_DURATION_MS, -1, binding);
         const frameCount =
           durationMs === -1 ? maxFrames : Math.min(maxFrames, Math.max(1, Math.floor(durationMs / intervalMs)));
@@ -514,7 +553,7 @@ export class ToolDispatcher {
         for (let index = 0; index < frameCount; index += 1) {
           if (index > 0) await waitInterval(intervalMs, signal, binding);
           assertNotAborted(signal, binding);
-          const shot = await platform.captureScreenshot(binding.tab_id, { format: "png" });
+          const shot = await platform.captureScreenshot(binding.tab_id, { format: "png" }, signal);
           assertNotAborted(signal, binding);
           totalBase64 += shot.data_base64.length;
           if (totalBase64 > MAX_CAPTURE_TOTAL_BASE64_BYTES) {

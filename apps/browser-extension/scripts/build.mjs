@@ -7,7 +7,12 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import esbuild from "esbuild";
 import { crc32 } from "./zip.mjs";
-import { NATIVE_HOST_NAME } from "./native-manifests.mjs";
+import {
+  deriveChromeExtensionIdFromKey,
+  FIREFOX_EXTENSION_ID,
+  NATIVE_HOST_NAME,
+  resolveChromeExtensionId,
+} from "./native-manifests.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const EXTENSION_ROOT = path.resolve(HERE, "..");
@@ -188,6 +193,10 @@ const FORBIDDEN_HTML_PATTERNS = [
   { label: "inline eval", pattern: /\beval\s*\(/ },
   { label: "inline new Function", pattern: /\bnew\s+Function\s*\(/ },
   { label: "localhost URL", pattern: /\b(?:localhost|127\.0\.0\.1)(?::\d+)?\b/ },
+  { label: "inline script tag", pattern: /<script\b(?![^>]*\bsrc\s*=)[^>]*>/i },
+  { label: "inline event handler", pattern: /\son[a-z]+\s*=/i },
+  { label: "inline style attribute", pattern: /\sstyle\s*=/i },
+  { label: "external asset URL", pattern: /(?:src|href)\s*=\s*["']https?:\/\//i },
 ];
 
 function listBuiltFiles(dir) {
@@ -206,6 +215,9 @@ export function auditBuiltDirectory(browserDir, version, browser = path.basename
   const manifestPath = path.join(browserDir, "manifest.json");
   if (!fs.existsSync(manifestPath)) throw new Error(`[${browser}] missing manifest.json`);
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  if (manifest.manifest_version !== 3) {
+    failures.push(`manifest_version must be 3, got ${JSON.stringify(manifest.manifest_version)}`);
+  }
   if (manifest.version !== version) {
     failures.push(`manifest version ${JSON.stringify(manifest.version)} !== package version ${JSON.stringify(version)}`);
   }
@@ -213,8 +225,42 @@ export function auditBuiltDirectory(browserDir, version, browser = path.basename
   if (csp !== "default-src 'self'") {
     failures.push(`extension_pages CSP must be "default-src 'self'", got ${JSON.stringify(csp)}`);
   }
+  if (!Array.isArray(manifest.permissions) || !manifest.permissions.includes("nativeMessaging")) {
+    failures.push('manifest permissions must include "nativeMessaging"');
+  }
   if (manifest.background?.service_worker === undefined && manifest.background?.scripts === undefined) {
     failures.push("manifest background is missing service_worker/scripts");
+  }
+  if (browser === "chrome") {
+    if (typeof manifest.key !== "string" || manifest.key.length === 0) {
+      failures.push("Chrome manifest is missing pinned key");
+    } else {
+      let derivedId = null;
+      try {
+        derivedId = deriveChromeExtensionIdFromKey(manifest.key);
+      } catch (error) {
+        failures.push(`Chrome manifest key is invalid: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      let expectedId = null;
+      try {
+        expectedId = resolveChromeExtensionId();
+      } catch (error) {
+        failures.push(`invalid expected Chrome extension ID: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (derivedId !== null && expectedId !== null && derivedId !== expectedId) {
+        failures.push(`Chrome manifest key derives ID ${derivedId}, expected ${expectedId}`);
+      }
+    }
+  }
+  if (browser === "firefox") {
+    const geckoId = manifest.browser_specific_settings?.gecko?.id;
+    if (geckoId !== FIREFOX_EXTENSION_ID) {
+      failures.push(`Firefox gecko id must be ${JSON.stringify(FIREFOX_EXTENSION_ID)}, got ${JSON.stringify(geckoId)}`);
+    }
+    const required = manifest.browser_specific_settings?.gecko?.data_collection_permissions?.required;
+    if (!Array.isArray(required) || !required.includes("none")) {
+      failures.push('Firefox data_collection_permissions.required must include "none"');
+    }
   }
   for (const file of listBuiltFiles(browserDir)) {
     const rel = path.relative(browserDir, file).split(path.sep).join("/");
@@ -236,7 +282,8 @@ export function auditBuiltDirectory(browserDir, version, browser = path.basename
   return { browser, hostName: NATIVE_HOST_NAME, manifestVersion: manifest.manifest_version };
 }
 
-export async function buildAll() {
+export async function buildAll(options = {}) {
+  const outDir = options.outDir ?? DIST_DIR;
   const version = readExtensionVersion();
   const targets = [
     {
@@ -250,10 +297,10 @@ export async function buildAll() {
       background: ["shells/firefox/background.ts", "background.js", "esm"],
     },
   ];
-  fs.mkdirSync(DIST_DIR, { recursive: true });
+  fs.mkdirSync(outDir, { recursive: true });
   const results = [];
   for (const { browser, target, background } of targets) {
-    const browserDir = path.join(DIST_DIR, browser);
+    const browserDir = path.join(outDir, browser);
     fs.rmSync(browserDir, { recursive: true, force: true });
     fs.mkdirSync(browserDir, { recursive: true });
 

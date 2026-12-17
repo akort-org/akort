@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { AKORT_TAB_GROUP_TITLE } from "../../core/protocol";
+import { AKORT_TAB_GROUP_TITLE, ProtocolError } from "../../core/protocol";
 import {
   type BrowserPlatform,
   type ConsoleEntry,
@@ -30,6 +30,7 @@ export interface FirefoxManifest {
 
 export interface FirefoxRuntime {
   getManifest(): FirefoxManifest;
+  getURL(path: string): string;
   connectNative(application: string): FirefoxRuntimePort;
   lastError?: { message?: string };
   id?: string;
@@ -54,9 +55,16 @@ export interface FirefoxTabGroup {
 
 export interface FirefoxTabs {
   get(tabId: number): Promise<FirefoxTab | undefined>;
-  query(queryInfo: { active?: boolean; currentWindow?: boolean; windowId?: number; groupId?: number }): Promise<FirefoxTab[]>;
+  query(queryInfo: {
+    active?: boolean;
+    currentWindow?: boolean;
+    lastFocusedWindow?: boolean;
+    windowId?: number;
+    groupId?: number;
+  }): Promise<FirefoxTab[]>;
   create(createProperties: { url?: string; active?: boolean }): Promise<FirefoxTab>;
   update(tabId: number, updateProperties: { url?: string; active?: boolean }): Promise<FirefoxTab>;
+  remove(tabId: number): Promise<void>;
   group?(options: { tabIds: number | number[]; groupId?: number }): Promise<number>;
   sendMessage(tabId: number, message: unknown, options?: { frameId?: number }): Promise<unknown>;
   captureVisibleTab?(windowId?: number | null, options?: { format?: "png" | "jpeg"; quality?: number }): Promise<string>;
@@ -130,6 +138,8 @@ export interface FirefoxWebRequestDetails {
   frameId?: number;
   url: string;
   method: string;
+  originUrl?: string;
+  documentUrl?: string;
   requestHeaders?: FirefoxHttpHeader[];
   responseHeaders?: FirefoxHttpHeader[];
   statusCode?: number;
@@ -141,6 +151,7 @@ export interface FirefoxWebRequest {
   onSendHeaders?: BrowserEvent<[details: FirefoxWebRequestDetails]>;
   onHeadersReceived?: BrowserEvent<[details: FirefoxWebRequestDetails]>;
   onCompleted?: BrowserEvent<[details: FirefoxWebRequestDetails]>;
+  onErrorOccurred?: BrowserEvent<[details: FirefoxWebRequestDetails]>;
 }
 
 export interface FirefoxStorageArea {
@@ -167,11 +178,21 @@ interface FrameDocument {
   documentId: string;
   url: string;
   origin: string;
+  nativeDocumentId: boolean;
+  contentReadyToken: string | null;
 }
 
 const MAX_BUFFER_ENTRIES = 200;
+const MAX_PENDING_REQUESTS = 500;
 const PROFILE_ID_STORAGE_KEY = "akort_browser_profile_id";
-const MANAGED_GROUP_ID = "akort-managed";
+
+function isNativeDocumentId(documentId: string | undefined): documentId is string {
+  return typeof documentId === "string" && documentId.length > 0;
+}
+
+function requestOriginToken(url: string | undefined): string {
+  return originOf(url);
+}
 
 class RingBuffer<T> {
   #items: T[] = [];
@@ -280,11 +301,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function isUnsupportedDocumentIdsError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /documentIds|documentId|unexpected property|unknown property|unsupported property|invalid property|is not allowed/i.test(message);
-}
-
 function runPageSource(source: string): unknown {
   // Runs in the target page's main world via scripting.executeScript, never extension world.
   const scope = globalThis as unknown as { eval?: (input: string) => unknown };
@@ -325,7 +341,8 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
 
   readonly #browser: FirefoxApi;
   #profileId: string;
-  readonly #managedGroupTabs = new Set<number>();
+  #managedTabs = new Set<string>();
+  #ownedAkortGroupId: number | null = null;
 
   readonly #frameDocuments = new Map<number, Map<number, FrameDocument>>();
   readonly #consoleBuffers = new Map<number, RingBuffer<ConsoleEntry>>();
@@ -376,14 +393,14 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
     }
   }
 
-  #nativeTabGroupingSupported(): boolean {
-    return typeof this.#browser.tabGroups === "object" && typeof this.#browser.tabs?.group === "function";
-  }
-
   #requireTabs(): FirefoxTabs {
     const tabs = this.#browser.tabs;
     if (!tabs) throw new Error("browser.tabs is unavailable");
     return tabs;
+  }
+
+  #nativeTabGroupingSupported(): boolean {
+    return typeof this.#browser.tabGroups === "object" && typeof this.#browser.tabs?.group === "function";
   }
 
   #requireTabGroups(): FirefoxTabGroups {
@@ -459,6 +476,8 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
       documentId: this.#nextDocumentId(),
       url,
       origin: originOf(url),
+      nativeDocumentId: false,
+      contentReadyToken: null,
     };
     return this.#setDocument(tabId, frameId, document, frameId === 0);
   }
@@ -474,6 +493,8 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
       tab.window_id ?? null,
       tab.active ?? false,
       tab.title ?? "",
+      tab.document_token ?? null,
+      tab.native_document_id ?? false,
     ]);
   }
 
@@ -503,44 +524,90 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
     const tabId = details.tabId;
     const frameId = details.frameId;
     const existing = this.#getDocument(tabId, frameId);
+    const nativeId = isNativeDocumentId(details.documentId) ? details.documentId : null;
     let document: FrameDocument;
-    if (mode === "completed") {
-      const documentId = details.documentId && details.documentId.length > 0
-        ? details.documentId
-        : existing?.documentId ?? this.#nextDocumentId();
-      document = { documentId, url: details.url, origin: originOf(details.url) };
-    } else if (mode === "history") {
-      const documentId = details.documentId && details.documentId.length > 0
-        ? details.documentId
-        : existing?.documentId ?? this.#nextDocumentId();
-      document = { documentId, url: details.url, origin: originOf(details.url) };
+    if (mode === "committed") {
+      // Every committed document is a new document even when the URL is unchanged (same-URL reload).
+      const keep = nativeId !== null && existing?.nativeDocumentId === true && existing.documentId === nativeId;
+      document = keep
+        ? existing
+        : {
+            documentId: nativeId ?? this.#nextDocumentId(),
+            url: details.url,
+            origin: originOf(details.url),
+            nativeDocumentId: nativeId !== null,
+            contentReadyToken: null,
+          };
+    } else if (mode === "completed") {
+      const keep = existing !== undefined && (nativeId === null || !existing.nativeDocumentId || existing.documentId === nativeId);
+      document = keep
+        ? { ...existing, url: details.url, origin: originOf(details.url) }
+        : {
+            documentId: nativeId ?? this.#nextDocumentId(),
+            url: details.url,
+            origin: originOf(details.url),
+            nativeDocumentId: nativeId !== null,
+            contentReadyToken: null,
+          };
     } else {
-      const documentId =
-        details.documentId && details.documentId.length > 0
-          ? details.documentId
-          : existing && existing.url === details.url
-            ? existing.documentId
-            : this.#nextDocumentId();
-      document = { documentId, url: details.url, origin: originOf(details.url) };
+      // History state updates happen inside the same document.
+      const sameNative = nativeId !== null && existing?.nativeDocumentId === true && existing.documentId === nativeId;
+      document =
+        existing && (nativeId === null || sameNative)
+          ? { ...existing, url: details.url, origin: originOf(details.url) }
+          : {
+              documentId: nativeId ?? this.#nextDocumentId(),
+              url: details.url,
+              origin: originOf(details.url),
+              nativeDocumentId: nativeId !== null,
+              contentReadyToken: null,
+            };
     }
     this.#setDocument(tabId, frameId, document, mode === "committed" && frameId === 0);
     void this.#emitIdentityForTab(tabId, frameId).catch(() => undefined);
   }
 
-  #onSendHeaders(details: FirefoxWebRequestDetails): void {
-    if (typeof details.tabId !== "number" || details.tabId < 0) return;
+  #isManagedTab(tabId: number): boolean {
+    return this.#managedTabs.has(String(tabId));
+  }
+
+  #trackPendingRequest(key: string, entry: NetworkRequestEntry): void {
+    if (!this.#pendingRequests.has(key) && this.#pendingRequests.size >= MAX_PENDING_REQUESTS) {
+      const oldest = this.#pendingRequests.keys().next();
+      if (!oldest.done) this.#pendingRequests.delete(oldest.value);
+    }
+    this.#pendingRequests.set(key, entry);
+  }
+
+  #resolveTrackedDocument(details: FirefoxWebRequestDetails): { document: FrameDocument; documentId: string } | null {
+    if (typeof details.tabId !== "number" || details.tabId < 0) return null;
     const tabId = details.tabId;
+    if (!this.#isManagedTab(tabId)) return null;
+    if (typeof details.frameId !== "number" || !Number.isInteger(details.frameId) || details.frameId < 0) return null;
+    const document = this.#getDocument(tabId, details.frameId);
+    if (!document) return null;
+    const requestOrigin = requestOriginToken(details.originUrl) || requestOriginToken(details.documentUrl);
+    if (requestOrigin.length === 0 || document.origin !== requestOrigin) return null;
+    if (isNativeDocumentId(details.documentId)) {
+      if (!document.nativeDocumentId || details.documentId !== document.documentId) return null;
+      return { document, documentId: details.documentId };
+    }
+    return { document, documentId: document.documentId };
+  }
+
+  #onSendHeaders(details: FirefoxWebRequestDetails): void {
+    const resolved = this.#resolveTrackedDocument(details);
+    if (!resolved || resolved.document.origin.length === 0) return;
+    const tabId = details.tabId as number;
     const key = `${tabId}:${details.requestId}`;
-    const frameId = details.frameId ?? 0;
-    const document = this.#getDocument(tabId, frameId) ?? this.#getDocument(tabId, 0);
     const entry: NetworkRequestEntry = {
       request_id: details.requestId,
       method: details.method,
       url: details.url,
       request_headers: normalizeHeaders(details.requestHeaders),
       timestamp_ms: details.timeStamp ?? Date.now(),
-      document_id: details.documentId ?? document?.documentId ?? "",
-      origin: document?.origin ?? originOf(details.url),
+      document_id: resolved.documentId,
+      origin: resolved.document.origin,
     };
     const existing = this.#pendingRequests.get(key);
     if (existing) {
@@ -550,29 +617,28 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
       existing.document_id = entry.document_id;
       existing.origin = entry.origin;
     } else {
-      this.#pendingRequests.set(key, entry);
+      this.#trackPendingRequest(key, entry);
       this.#networkBuffer(tabId).push(entry);
     }
   }
 
   #onHeadersReceived(details: FirefoxWebRequestDetails): void {
-    if (typeof details.tabId !== "number" || details.tabId < 0) return;
-    const tabId = details.tabId;
+    const resolved = this.#resolveTrackedDocument(details);
+    if (!resolved || resolved.document.origin.length === 0) return;
+    const tabId = details.tabId as number;
     const key = `${tabId}:${details.requestId}`;
     let entry = this.#pendingRequests.get(key);
     if (!entry) {
-      const frameId = details.frameId ?? 0;
-      const document = this.#getDocument(tabId, frameId) ?? this.#getDocument(tabId, 0);
       entry = {
         request_id: details.requestId,
         method: details.method,
         url: details.url,
         request_headers: normalizeHeaders(details.requestHeaders),
         timestamp_ms: details.timeStamp ?? Date.now(),
-        document_id: details.documentId ?? document?.documentId ?? "",
-        origin: document?.origin ?? originOf(details.url),
+        document_id: resolved.documentId,
+        origin: resolved.document.origin,
       };
-      this.#pendingRequests.set(key, entry);
+      this.#trackPendingRequest(key, entry);
       this.#networkBuffer(tabId).push(entry);
     }
     if (typeof details.statusCode === "number") entry.status = details.statusCode;
@@ -580,31 +646,23 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
   }
 
   #onCompleted(details: FirefoxWebRequestDetails): void {
-    if (typeof details.tabId !== "number" || details.tabId < 0) return;
     const tabId = details.tabId;
+    if (typeof tabId !== "number" || tabId < 0) return;
     const key = `${tabId}:${details.requestId}`;
-    let entry = this.#pendingRequests.get(key);
-    if (!entry) {
-      const frameId = details.frameId ?? 0;
-      const document = this.#getDocument(tabId, frameId) ?? this.#getDocument(tabId, 0);
-      entry = {
-        request_id: details.requestId,
-        method: details.method,
-        url: details.url,
-        request_headers: normalizeHeaders(details.requestHeaders),
-        timestamp_ms: details.timeStamp ?? Date.now(),
-        document_id: details.documentId ?? document?.documentId ?? "",
-        origin: document?.origin ?? originOf(details.url),
-      };
-      this.#networkBuffer(tabId).push(entry);
-    }
+    const entry = this.#pendingRequests.get(key);
+    this.#pendingRequests.delete(key);
+    if (!entry) return;
     if (typeof details.statusCode === "number") entry.status = details.statusCode;
     if (details.responseHeaders) entry.response_headers = normalizeHeaders(details.responseHeaders);
-    this.#pendingRequests.delete(key);
+  }
+
+  #onErrorOccurred(details: FirefoxWebRequestDetails): void {
+    if (typeof details.tabId !== "number" || details.tabId < 0) return;
+    this.#pendingRequests.delete(`${details.tabId}:${details.requestId}`);
   }
 
   #handleTabRemoved(tabId: number): void {
-    this.#managedGroupTabs.delete(tabId);
+    this.#managedTabs.delete(String(tabId));
     this.#frameDocuments.delete(tabId);
     this.#consoleBuffers.get(tabId)?.clear();
     this.#consoleBuffers.delete(tabId);
@@ -635,7 +693,7 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
           this.#setDocument(
             tabId,
             0,
-            { documentId: this.#nextDocumentId(), url: changeInfo.url, origin: originOf(changeInfo.url) },
+            { documentId: this.#nextDocumentId(), url: changeInfo.url, origin: originOf(changeInfo.url), nativeDocumentId: false, contentReadyToken: null },
             true,
           );
         }
@@ -663,8 +721,12 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
       ["responseHeaders"],
     );
     webRequest?.onCompleted?.addListener((details) => this.#onCompleted(details), filter);
+    webRequest?.onErrorOccurred?.addListener((details) => this.#onErrorOccurred(details), filter);
 
     const tabGroups = this.#browser.tabGroups;
+    tabGroups?.onRemoved?.addListener((group) => {
+      if (this.#ownedAkortGroupId === group.id) this.#ownedAkortGroupId = null;
+    });
     tabGroups?.onUpdated?.addListener((group) => {
       if (group.title !== AKORT_TAB_GROUP_TITLE) return;
       const tabsApi = this.#browser.tabs;
@@ -680,42 +742,35 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
     const numericTabId = parseTabId(tabId);
     if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
     const tabs = this.#requireTabs();
+    this.#managedTabs.add(String(numericTabId));
     if (!this.#nativeTabGroupingSupported()) {
       const tab = await tabs.get(numericTabId);
       if (!tab) throw new Error(`tab not found: ${tabId}`);
-      this.#managedGroupTabs.add(numericTabId);
-      return { groupId: MANAGED_GROUP_ID, nativeGroupSupported: false };
+      return { groupId: "", nativeGroupSupported: false };
     }
     const tabGroups = this.#requireTabGroups();
     const groupTabs = tabs.group;
     if (typeof groupTabs !== "function") throw new Error("browser.tabs.group is unavailable");
     const tab = await tabs.get(numericTabId);
     if (!tab) throw new Error(`tab not found: ${tabId}`);
-    let existing: FirefoxTabGroup | undefined;
-    if (typeof tab.groupId === "number" && tab.groupId >= 0) {
+    let groupId: number | null = null;
+    if (this.#ownedAkortGroupId !== null) {
       try {
-        const current = await tabGroups.get(tab.groupId);
-        if (current && current.title === AKORT_TAB_GROUP_TITLE) existing = current;
+        const owned = await tabGroups.get(this.#ownedAkortGroupId);
+        if (owned && owned.title === AKORT_TAB_GROUP_TITLE && (owned.windowId === undefined || tab.windowId === undefined || owned.windowId === tab.windowId)) {
+          groupId = owned.id;
+        } else {
+          this.#ownedAkortGroupId = null;
+        }
       } catch {
-        existing = undefined;
+        this.#ownedAkortGroupId = null;
       }
     }
-    if (!existing) {
-      const groups = await tabGroups.query({ title: AKORT_TAB_GROUP_TITLE });
-      existing = groups.find(
-        (group) =>
-          group.title === AKORT_TAB_GROUP_TITLE &&
-          (group.windowId === undefined || tab.windowId === undefined || group.windowId === tab.windowId),
-      );
-    }
-    let groupId: number;
-    if (existing) {
-      groupId = existing.id;
-      if (tab.groupId !== groupId) {
-        await groupTabs({ tabIds: [numericTabId], groupId });
-      }
-    } else {
+    if (groupId === null) {
       groupId = await groupTabs({ tabIds: [numericTabId] });
+      this.#ownedAkortGroupId = groupId;
+    } else if (tab.groupId !== groupId) {
+      await groupTabs({ tabIds: [numericTabId], groupId });
     }
     await tabGroups.update(groupId, { title: AKORT_TAB_GROUP_TITLE, color: "yellow" });
     return { groupId: String(groupId), nativeGroupSupported: true };
@@ -724,27 +779,56 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
   async isTabInAkortGroup(tabId: string): Promise<boolean> {
     const numericTabId = parseTabId(tabId);
     if (numericTabId === null) return false;
+    if (!this.#nativeTabGroupingSupported()) return false;
     const tabs = this.#browser.tabs;
-    if (!tabs) return false;
+    const tabGroups = this.#browser.tabGroups;
+    if (!tabs || !tabGroups) return false;
     let tab: FirefoxTab | undefined;
     try {
       tab = await tabs.get(numericTabId);
     } catch {
       return false;
     }
-    if (!tab) return false;
-    if (!this.#nativeTabGroupingSupported()) {
-      return this.#managedGroupTabs.has(numericTabId);
-    }
-    const tabGroups = this.#browser.tabGroups;
-    if (!tabGroups) return false;
-    if (typeof tab.groupId !== "number" || tab.groupId < 0) return false;
+    if (!tab || typeof tab.groupId !== "number" || tab.groupId < 0) return false;
+    if (this.#ownedAkortGroupId === null || tab.groupId !== this.#ownedAkortGroupId) return false;
     try {
       const group = await tabGroups.get(tab.groupId);
       return group !== undefined && group.title === AKORT_TAB_GROUP_TITLE;
     } catch {
       return false;
     }
+  }
+
+  setManagedTabs(tabIds: ReadonlySet<string>): void {
+    this.#managedTabs = new Set(tabIds);
+  }
+
+  async getActiveTab(): Promise<LiveTabIdentity | null> {
+    const tabs = this.#browser.tabs;
+    if (!tabs) return null;
+    let candidates: FirefoxTab[] = [];
+    try {
+      candidates = await tabs.query({ active: true, lastFocusedWindow: true });
+    } catch {
+      candidates = [];
+    }
+    if (candidates.length === 0) {
+      try {
+        candidates = await tabs.query({ active: true, currentWindow: true });
+      } catch {
+        candidates = [];
+      }
+    }
+    const active = candidates.find((tab) => tab.id !== undefined) ?? null;
+    if (!active || active.id === undefined) return null;
+    return this.getTabIdentity(String(active.id), "0");
+  }
+
+  async closeTab(tabId: string): Promise<void> {
+    const numericTabId = parseTabId(tabId);
+    if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
+    const tabs = this.#requireTabs();
+    await tabs.remove(numericTabId);
   }
 
   async getTabIdentity(tabId: string, frameId = "0"): Promise<LiveTabIdentity | null> {
@@ -766,12 +850,6 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
       if (numericFrameId !== 0) return null;
       document = this.#ensureDocument(numericTabId, 0, url);
     }
-    const groupId =
-      typeof tab.groupId === "number" && tab.groupId >= 0
-        ? tab.groupId
-        : this.#managedGroupTabs.has(numericTabId)
-          ? MANAGED_GROUP_ID
-          : null;
     return {
       tab_id: String(tab.id ?? numericTabId),
       frame_id: String(numericFrameId),
@@ -779,9 +857,11 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
       origin: document.origin,
       url: document.url || url,
       ...(tab.title !== undefined ? { title: tab.title } : {}),
-      group_id: groupId,
+      group_id: typeof tab.groupId === "number" && tab.groupId >= 0 ? tab.groupId : null,
       window_id: tab.windowId ?? null,
       active: tab.active ?? false,
+      ...(document.contentReadyToken !== null ? { document_token: document.contentReadyToken } : {}),
+      native_document_id: document.nativeDocumentId,
     };
   }
 
@@ -797,12 +877,12 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
 
   async createTab(url: string): Promise<LiveTabIdentity> {
     const tabs = this.#requireTabs();
-    const tab = await tabs.create({ url, active: true });
+    const tab = await tabs.create({ url, active: false });
     if (tab.id === undefined) throw new Error("created tab has no id");
     this.#setDocument(
       tab.id,
       0,
-      { documentId: this.#nextDocumentId(), url: tab.url ?? url, origin: originOf(tab.url ?? url) },
+      { documentId: this.#nextDocumentId(), url: tab.url ?? url, origin: originOf(tab.url ?? url), nativeDocumentId: false, contentReadyToken: null },
       true,
     );
     const identity = await this.getTabIdentity(String(tab.id), "0");
@@ -820,7 +900,7 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
     this.#setDocument(
       numericTabId,
       0,
-      { documentId: this.#nextDocumentId(), url: targetUrl, origin: originOf(targetUrl) },
+      { documentId: this.#nextDocumentId(), url: targetUrl, origin: originOf(targetUrl), nativeDocumentId: false, contentReadyToken: null },
       true,
     );
     const identity = await this.getTabIdentity(String(numericTabId), "0");
@@ -829,34 +909,61 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
     return identity;
   }
 
-  async resizeWindow(tabId: string, width: number, height: number): Promise<{ width: number; height: number }> {
+  async resizeWindow(tabId: string, width: number, height: number, signal?: AbortSignal): Promise<{ width: number; height: number }> {
+    if (signal?.aborted) throw new ProtocolError("stopped", "Call aborted");
     const numericTabId = parseTabId(tabId);
     if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
     const tabs = this.#requireTabs();
     const windows = this.#requireWindows();
     const tab = await tabs.get(numericTabId);
+    if (signal?.aborted) throw new ProtocolError("stopped", "Call aborted");
     if (!tab || typeof tab.windowId !== "number") throw new Error(`tab has no window: ${tabId}`);
     const updated = await windows.update(tab.windowId, { width, height });
+    if (signal?.aborted) throw new ProtocolError("stopped", "Call aborted");
     return {
       width: updated?.width ?? width,
       height: updated?.height ?? height,
     };
   }
 
-  async captureScreenshot(tabId: string, options?: ScreenshotOptions): Promise<Screenshot> {
+  async captureScreenshot(tabId: string, options?: ScreenshotOptions, signal?: AbortSignal): Promise<Screenshot> {
+    const checkAborted = (): void => {
+      if (signal?.aborted) throw new ProtocolError("stopped", "Call aborted");
+    };
+    checkAborted();
     const numericTabId = parseTabId(tabId);
     if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
     const tabs = this.#requireTabs();
     if (typeof tabs.captureVisibleTab !== "function") throw new Error("browser.tabs.captureVisibleTab is unavailable");
     const tab = await tabs.get(numericTabId);
+    checkAborted();
     if (!tab) throw new Error(`tab not found: ${tabId}`);
+    const windowId = tab.windowId;
+    if (typeof windowId !== "number") throw new Error(`tab has no window: ${tabId}`);
     if (tab.active === false) {
       await tabs.update(numericTabId, { active: true });
+      checkAborted();
     }
+    const beforeActive = (await tabs.query({ active: true, windowId })).find((candidate) => candidate.id === numericTabId);
+    checkAborted();
+    if (!beforeActive) throw new ProtocolError("identity_mismatch", `tab ${tabId} is not the active tab in window ${windowId}`);
+    const beforeDocument = this.#getDocument(numericTabId, 0);
+    const beforeUrl = beforeActive.url ?? "";
     const format = options?.format === "jpeg" ? "jpeg" : "png";
     const captureOptions: { format: "png" | "jpeg"; quality?: number } = { format };
     if (typeof options?.quality === "number") captureOptions.quality = options.quality;
-    const dataUrl = await tabs.captureVisibleTab(tab.windowId, captureOptions);
+    const dataUrl = await tabs.captureVisibleTab(windowId, captureOptions);
+    checkAborted();
+    const afterActive = (await tabs.query({ active: true, windowId })).find((candidate) => candidate.id === numericTabId);
+    checkAborted();
+    if (!afterActive) throw new ProtocolError("identity_mismatch", `active tab changed during screenshot in window ${windowId}`);
+    if ((afterActive.url ?? "") !== beforeUrl) {
+      throw new ProtocolError("identity_mismatch", `tab ${tabId} navigated during screenshot`);
+    }
+    const afterDocument = this.#getDocument(numericTabId, 0);
+    if (afterDocument && beforeDocument && afterDocument.documentId !== beforeDocument.documentId) {
+      throw new ProtocolError("identity_mismatch", `tab ${tabId} document changed during screenshot`);
+    }
     const marker = "base64,";
     const markerIndex = dataUrl.indexOf(marker);
     const dataBase64 = markerIndex >= 0 ? dataUrl.slice(markerIndex + marker.length) : dataUrl;
@@ -889,42 +996,32 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
     code: string,
     signal: AbortSignal,
   ): Promise<unknown> {
-    if (signal.aborted) throw abortReason(signal);
+    if (signal.aborted) throw new ProtocolError("stopped", "Call aborted");
     const numericTabId = parseTabId(tabId);
     const numericFrameId = parseFrameId(frameId);
     if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
     if (numericFrameId === null) throw new Error(`invalid frame id: ${frameId}`);
     if (documentId.length === 0) throw new Error("document id is required");
-    const scripting = this.#requireScripting();
-
-    const inject = (includeDocumentIds: boolean): Promise<FirefoxInjectionResult[]> => {
-      const target: FirefoxInjectionTarget = {
-        tabId: numericTabId,
-        frameIds: [numericFrameId],
-        ...(includeDocumentIds ? { documentIds: [documentId] } : {}),
-      };
-      return raceAbort(
-        scripting.executeScript({
-          target,
-          func: runPageSource,
-          args: [code],
-          world: "MAIN",
-        }),
-        signal,
-      );
-    };
-
-    let results: FirefoxInjectionResult[];
-    try {
-      results = await inject(true);
-    } catch (error) {
-      if (!isUnsupportedDocumentIdsError(error)) throw error;
-      const current = this.#getDocument(numericTabId, numericFrameId);
-      if (!current || current.documentId !== documentId) {
-        throw new Error(`script document mismatch: expected ${documentId}, current is ${current?.documentId ?? "none"}`);
-      }
-      results = await inject(false);
+    const current = this.#getDocument(numericTabId, numericFrameId);
+    if (!current) throw new ProtocolError("identity_mismatch", `script document mismatch: no tracked document for ${tabId}:${frameId}`);
+    if (!current.nativeDocumentId) {
+      throw new ProtocolError("tool_unavailable", "Atomic documentId pinning unavailable on this Firefox version");
     }
+    if (current.documentId !== documentId) {
+      throw new ProtocolError(
+        "identity_mismatch",
+        `script document mismatch: expected ${documentId}, current is ${current.documentId}`,
+      );
+    }
+    const scripting = this.#requireScripting();
+    if (signal.aborted) throw new ProtocolError("stopped", "Call aborted");
+    const results = await scripting.executeScript({
+      target: { tabId: numericTabId, documentIds: [documentId] },
+      func: runPageSource,
+      args: [code],
+      world: "MAIN",
+    });
+    if (signal.aborted) throw new ProtocolError("stopped", "Call aborted");
     if (results.length === 0) throw new Error("script execution returned no result");
     const result = results[0];
     if (!result) throw new Error("script execution returned no result");
@@ -944,6 +1041,18 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
       throw new Error(`script document mismatch: expected ${documentId}, got ${result.documentId}`);
     }
     return result.result ?? null;
+  }
+
+  recordContentReady(tabId: string | number, frameId: string | number, token: string, origin: string): void {
+    const numericTabId = parseTabId(String(tabId));
+    const numericFrameId = parseFrameId(String(frameId));
+    if (numericTabId === null || numericFrameId === null) return;
+    if (typeof token !== "string" || token.length === 0) return;
+    const document = this.#getDocument(numericTabId, numericFrameId);
+    if (!document) return;
+    if (typeof origin === "string" && origin.length > 0 && origin !== document.origin) return;
+    document.contentReadyToken = token;
+    void this.#emitIdentityForTab(numericTabId, numericFrameId).catch(() => undefined);
   }
 
   recordConsoleEntry(tabId: string | number, entry: ConsoleEntry): void {

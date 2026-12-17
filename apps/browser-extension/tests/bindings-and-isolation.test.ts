@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { BindingManager } from "../src/core/bindings";
+import { BindingManager, type TabChange } from "../src/core/bindings";
 import { NativeMessagingClient } from "../src/core/native-client";
 import type { LiveTabIdentity, NativePort } from "../src/core/platform";
 import {
@@ -19,17 +19,23 @@ import { TabGroupManager, type TabGroupPlatform } from "../src/core/tab-group";
 
 class FakeGroups implements TabGroupPlatform {
   nativeGroupSupported = true;
+  groupId = "g-akort";
   readonly grouped = new Set<string>();
+  readonly managedSets: string[][] = [];
   ensureCalls: string[] = [];
 
   async ensureAkortTabGroup(tabId: string) {
     this.ensureCalls.push(tabId);
     if (this.nativeGroupSupported) this.grouped.add(tabId);
-    return { groupId: "g-akort", nativeGroupSupported: this.nativeGroupSupported };
+    return { groupId: this.groupId, nativeGroupSupported: this.nativeGroupSupported };
   }
 
   async isTabInAkortGroup(tabId: string) {
     return this.grouped.has(tabId);
+  }
+
+  setManagedTabs(tabIds: ReadonlySet<string>) {
+    this.managedSets.push([...tabIds].sort());
   }
 }
 
@@ -101,11 +107,34 @@ describe("TabGroupManager", () => {
     expect(await groups.getAttachment("12")).toBeNull();
   });
 
-  it("still isolates tabs when native groups are unsupported", async () => {
-    platform.nativeGroupSupported = false;
+  it("tracks the exact Akort groupId and publishes managed tabs", async () => {
+    expect(groups.getAkortGroupId()).toBeNull();
+    platform.groupId = "group-77";
     await groups.ensureTabInAkortGroup("12");
-    expect(await groups.getAttachment("12")).toBe("akort_tab_group");
+    expect(groups.getAkortGroupId()).toBe("group-77");
+    expect(platform.managedSets).toEqual([["12"]]);
+    groups.attachUserTab("40");
+    expect(platform.managedSets.at(-1)).toEqual(["12", "40"]);
+    groups.detachTab("12");
+    expect(platform.managedSets.at(-1)).toEqual(["40"]);
+  });
+
+  it("fails closed when native tab groups are unsupported instead of bypassing isolation", async () => {
+    platform.nativeGroupSupported = false;
+    const error = await expectCode(groups.ensureTabInAkortGroup("12"), "tool_unavailable");
+    expect(error.message).toMatch(/native Akort tab groups/i);
+    expect(groups.getAkortGroupId()).toBeNull();
+    expect(groups.listManagedTabIds()).toEqual([]);
+    expect(await groups.getAttachment("12")).toBeNull();
     expect(await groups.getAttachment("13")).toBeNull();
+  });
+
+  it("still allows explicit user attachment when native groups are unsupported", async () => {
+    platform.nativeGroupSupported = false;
+    groups.attachUserTab("40");
+    expect(await groups.getAttachment("40")).toBe("user_attached");
+    expect(await groups.getAttachment("41")).toBeNull();
+    expect(groups.listManagedTabIds()).toEqual(["40"]);
   });
 
   it("rejects unattached tabs and supports explicit attach and detach", async () => {
@@ -128,32 +157,47 @@ describe("BindingManager", () => {
   let platform: FakeGroups;
   let groups: TabGroupManager;
   let bindings: BindingManager;
+  let invalidated: TabChange[];
   const bound = identity();
 
   beforeEach(async () => {
     platform = new FakeGroups();
     groups = new TabGroupManager(platform);
-    bindings = new BindingManager(groups);
+    invalidated = [];
+    bindings = new BindingManager(groups, { onInvalidated: (change) => invalidated.push(change) });
     await groups.ensureTabInAkortGroup(bound.tab_id);
-    await bindings.registerBinding(bound);
+    await bindings.registerBinding(bound, liveOf(bound));
   });
 
   it("refuses to bind a tab that is neither grouped nor attached", async () => {
-    await expectCode(bindings.registerBinding(identity({ binding_id: "b2", tab_id: "99" })), "not_bound");
+    const other = identity({ binding_id: "b2", tab_id: "99" });
+    await expectCode(bindings.registerBinding(other, liveOf(other)), "not_bound");
   });
 
   it("refuses a bind whose declared attachment does not match the tab", async () => {
-    await expectCode(bindings.registerBinding(identity({ binding_id: "b2", attachment: "user_attached" })), "not_bound");
+    const other = identity({ binding_id: "b2", attachment: "user_attached" });
+    await expectCode(bindings.registerBinding(other, liveOf(other)), "not_bound");
   });
 
   it("refuses a bind with an invalid identity", async () => {
-    await expectCode(bindings.registerBinding(identity({ binding_id: "b2", origin: "chrome://settings" })), "invalid_binding");
+    const other = identity({ binding_id: "b2", origin: "chrome://settings" });
+    await expectCode(bindings.registerBinding(other, liveOf(other)), "invalid_binding");
+  });
+
+  it("refuses a bind whose live identity does not match", async () => {
+    const other = identity({ binding_id: "b3" });
+    await expectCode(bindings.registerBinding(other, liveOf(other, { document_id: "doc-other" })), "identity_mismatch");
+    await expectCode(bindings.registerBinding(other, liveOf(other, { origin: "https://evil.example" })), "identity_mismatch");
+    const withToken = identity({ binding_id: "b4" });
+    const record = await bindings.registerBinding(withToken, liveOf(withToken, { document_token: "tok" }));
+    await expectCode(bindings.verifyCallAccess(withToken, liveOf(withToken, { document_token: "tok-other" })), "identity_mismatch");
+    expect(record.documentToken).toBe("tok");
   });
 
   it("binds user-attached tabs and drops them once detached", async () => {
     groups.attachUserTab("40");
     const user = identity({ binding_id: "u1", tab_id: "40", attachment: "user_attached" });
-    await bindings.registerBinding(user);
+    await bindings.registerBinding(user, liveOf(user));
     await expect(bindings.verifyCallAccess(user, liveOf(user))).resolves.toMatchObject({ state: "active" });
     groups.detachTab("40");
     await expectCode(bindings.verifyCallAccess(user, liveOf(user)), "not_bound");
@@ -180,7 +224,7 @@ describe("BindingManager", () => {
   it("rejects a call carrying a binding_id that belongs to a different identity", async () => {
     await groups.ensureTabInAkortGroup("13");
     const other = identity({ binding_id: "b2", tab_id: "13" });
-    await bindings.registerBinding(other);
+    await bindings.registerBinding(other, liveOf(other));
     await expectCode(bindings.verifyCallAccess({ ...bound, binding_id: "b2" }, liveOf(bound)), "identity_mismatch");
   });
 
@@ -209,11 +253,48 @@ describe("BindingManager", () => {
   });
 
   it("enforces denied external-origin approval and tracks approval updates", async () => {
-    expect(bindings.updateApproval("b1", "denied")).toMatchObject({ external_origin_approval: "denied" });
+    expect(bindings.updateApproval(bound, "denied")).toMatchObject({ external_origin_approval: "denied" });
     await expectCode(bindings.verifyCallAccess(bound, liveOf(bound)), "approval_denied");
-    bindings.updateApproval("b1", "approved");
+    bindings.updateApproval(bound, "approved");
     await expect(bindings.verifyCallAccess(bound, liveOf(bound))).resolves.toBeDefined();
-    expect(bindings.updateApproval("missing", "approved")).toBeNull();
+    expect(bindings.updateApproval({ ...bound, actor_id: "someone-else" }, "approved")).toBeNull();
+    expect(bindings.updateApproval(identity({ binding_id: "missing" }), "approved")).toBeNull();
+  });
+
+  it("scopes approvedOrigins to the approved targetOrigin and clears them on pending/denied", async () => {
+    const record = await bindings.verifyCallAccess(bound, liveOf(bound));
+    expect([...record.approvedOrigins]).toEqual(["https://example.com"]);
+    expect(bindings.updateApproval(bound, "approved", "https://external.example")?.external_origin_approval).toBe("approved");
+    expect([...record.approvedOrigins].sort()).toEqual(["https://example.com", "https://external.example"]);
+    expect(bindings.updateApproval(bound, "pending")?.external_origin_approval).toBe("pending");
+    expect([...record.approvedOrigins]).toEqual(["https://example.com"]);
+    bindings.updateApproval(bound, "approved", "https://external.example");
+    expect(bindings.updateApproval(bound, "denied", "https://external.example")?.external_origin_approval).toBe("denied");
+    expect([...record.approvedOrigins]).toEqual(["https://example.com"]);
+    expect(() => bindings.updateApproval(bound, "approved", "not-an-origin")).toThrow(ProtocolError);
+  });
+
+  it("treats stored record.binding.external_origin_approval as authoritative over the incoming frame", async () => {
+    bindings.updateApproval(bound, "denied");
+    await expectCode(
+      bindings.verifyCallAccess({ ...bound, external_origin_approval: "approved" }, liveOf(bound)),
+      "approval_denied",
+    );
+    bindings.updateApproval(bound, "approved", "https://external.example");
+    const call: BindingIdentity = { ...bound, external_origin_approval: "denied" };
+    await expect(bindings.verifyCallAccess(call, liveOf(bound))).resolves.toMatchObject({
+      binding: { external_origin_approval: "approved" },
+    });
+  });
+
+  it("verifyCallAccess live-drift invalidates the binding and fires onInvalidated", async () => {
+    const drifted = liveOf(bound, { document_id: "doc-2", origin: "https://next.example" });
+    await expectCode(bindings.verifyCallAccess(bound, drifted), "identity_mismatch");
+    expect(invalidated).toEqual([
+      { previous: bound, postChange: { ...bound, document_id: "doc-2", origin: "https://next.example" } },
+    ]);
+    await expectCode(bindings.verifyCallAccess(bound, liveOf(bound)), "identity_mismatch");
+    expect(invalidated).toHaveLength(1);
   });
 
   describe("Stop", () => {
@@ -257,11 +338,39 @@ describe("BindingManager", () => {
 
     it("stops every binding on a tab", async () => {
       const other = identity({ binding_id: "b2", frame_id: "3" });
-      await bindings.registerBinding(other);
+      await bindings.registerBinding(other, liveOf(other));
       const controller = bindings.beginCall("b2", "c1");
       expect(bindings.stopTab(bound.tab_id).map((b) => b.binding_id).sort()).toEqual(["b1", "b2"]);
       expect(controller.signal.aborted).toBe(true);
       expect(bindings.listActiveBindings()).toEqual([]);
+    });
+  });
+
+  describe("pending binds", () => {
+    it("cancels a pending bind when the tab is stopped before it completes", () => {
+      const token = bindings.beginPendingBind("12");
+      expect(bindings.isPendingBindCancelled("12", token)).toBe(false);
+      bindings.stopTab("12");
+      expect(bindings.isPendingBindCancelled("12", token)).toBe(true);
+      const otherToken = bindings.beginPendingBind("12");
+      expect(bindings.isPendingBindCancelled("12", otherToken)).toBe(false);
+    });
+
+    it("cancels every pending bind on stopAll", () => {
+      const first = bindings.beginPendingBind("12");
+      const second = bindings.beginPendingBind("13");
+      bindings.stopAll();
+      expect(bindings.isPendingBindCancelled("12", first)).toBe(true);
+      expect(bindings.isPendingBindCancelled("13", second)).toBe(true);
+    });
+
+    it("treats unknown or mismatched tokens as cancelled and ends normally", () => {
+      const token = bindings.beginPendingBind("12");
+      expect(bindings.isPendingBindCancelled("13", token)).toBe(true);
+      expect(bindings.isPendingBindCancelled("12", 9999)).toBe(true);
+      bindings.endPendingBind("12", token);
+      expect(bindings.isPendingBindCancelled("12", token)).toBe(true);
+      expect(bindings.isPendingBindCancelled("12", 4242)).toBe(true);
     });
   });
 
@@ -310,6 +419,58 @@ describe("BindingManager", () => {
       await expectCode(bindings.verifyCallAccess(bound, liveOf(bound)), "not_bound");
       expect(bindings.handleTabClosed(bound.tab_id)).toEqual([]);
     });
+
+    it("scopes subframe navigation to that frame only; top-frame navigation clears all frames", async () => {
+      await groups.ensureTabInAkortGroup(bound.tab_id);
+      const frame7 = identity({ binding_id: "f7", frame_id: "7" });
+      const frame8 = identity({ binding_id: "f8", frame_id: "8" });
+      await bindings.registerBinding(frame7, liveOf(frame7));
+      await bindings.registerBinding(frame8, liveOf(frame8));
+
+      const subframeChanges = await bindings.handleTabChanged(liveOf(frame7, { document_id: "doc-f7-2" }));
+      expect(subframeChanges.map((c) => c.previous.binding_id)).toEqual(["f7"]);
+      expect(bindings.listActiveBindings().map((b) => b.binding_id).sort()).toEqual(["b1", "f8"]);
+      await expectCode(bindings.verifyCallAccess(frame7, liveOf(frame7)), "identity_mismatch");
+      await expect(bindings.verifyCallAccess(bound, liveOf(bound))).resolves.toBeDefined();
+      await expect(bindings.verifyCallAccess(frame8, liveOf(frame8))).resolves.toBeDefined();
+
+      await bindings.registerBinding(frame7, liveOf(frame7));
+      const topChanges = await bindings.handleTabChanged(liveOf(bound, { document_id: "doc-top-2" }));
+      expect(topChanges.map((c) => c.previous.binding_id).sort()).toEqual(["b1", "f7", "f8"]);
+      expect(bindings.listActiveBindings()).toEqual([]);
+    });
+
+    it("does not abort a self-triggered navigate during tab_changed; settles the change on clear", async () => {
+      bindings.markNavigationInFlight("b1", "nav-call");
+      const controller = bindings.beginCall("b1", "nav-call");
+      const otherCall = bindings.beginCall("b1", "other-call");
+      const changes = await bindings.handleTabChanged(liveOf(bound, { document_id: "doc-2", origin: "https://next.example" }));
+      expect(changes).toEqual([]);
+      expect(controller.signal.aborted).toBe(false);
+      expect(otherCall.signal.aborted).toBe(true);
+      expect((otherCall.signal.reason as ProtocolError).code).toBe("identity_mismatch");
+      await expectCode(() => bindings.beginCall("b1", "late-call"), "identity_mismatch");
+
+      const settled = bindings.clearNavigationInFlight("b1", "nav-call");
+      expect(settled).toEqual({
+        previous: bound,
+        postChange: { ...bound, document_id: "doc-2", origin: "https://next.example" },
+      });
+      expect(bindings.listActiveBindings()).toEqual([]);
+      expect(bindings.clearNavigationInFlight("b1", "nav-call")).toBeNull();
+    });
+
+    it("stopTab aborts an in-flight navigate immediately", async () => {
+      bindings.markNavigationInFlight("b1", "nav-call");
+      const stopCall = bindings.beginCall("b1", "nav-call");
+      const changes = await bindings.handleTabChanged(liveOf(bound, { document_id: "doc-2" }));
+      expect(changes).toEqual([]);
+      bindings.stopTab(bound.tab_id);
+      expect(stopCall.signal.aborted).toBe(true);
+      expect((stopCall.signal.reason as ProtocolError).code).toBe("stopped");
+      expect(bindings.clearNavigationInFlight("b1", "nav-call")).toBeNull();
+      expect(bindings.listActiveBindings()).toEqual([]);
+    });
   });
 });
 
@@ -346,7 +507,9 @@ class FakePort implements NativePort {
   }
 }
 
-const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+async function flushMicrotasks(): Promise<void> {
+  for (let index = 0; index < 10; index += 1) await Promise.resolve();
+}
 
 describe("NativeMessagingClient", () => {
   let port: FakePort;
@@ -441,7 +604,7 @@ describe("NativeMessagingClient", () => {
     await connected({ onInvoke });
     const invoke = { v: 1, id: "h1", type: "invoke", call_id: "hc1", tool: "get_page_text", arguments: {}, binding: identity() };
     port.receive(invoke);
-    await flush();
+    await flushMicrotasks();
     expect(onInvoke).toHaveBeenCalledOnce();
     expect(port.last()).toEqual({
       v: 1,
@@ -461,14 +624,14 @@ describe("NativeMessagingClient", () => {
       },
     });
     port.receive({ v: 1, id: "h1", type: "invoke", call_id: "hc1", tool: "find", arguments: {}, binding: identity() });
-    await flush();
+    await flushMicrotasks();
     expect(port.last()).toEqual({ v: 1, id: "h1", type: "error", code: "stopped", message: "user pressed stop", binding: identity() });
   });
 
   it("replies tool_unavailable when no invoke handler is registered", async () => {
     await connected();
     port.receive({ v: 1, id: "h1", type: "invoke", call_id: "hc1", tool: "find", arguments: {}, binding: identity() });
-    await flush();
+    await flushMicrotasks();
     expect(port.last()).toMatchObject({ id: "h1", type: "error", code: "tool_unavailable" });
   });
 
@@ -545,5 +708,88 @@ describe("NativeMessagingClient", () => {
     port.receive({ v: 1, id: port.sent[0]?.id, type: "hello", host_version: "0.1.0", protocol_version: 1, daemon_connected: true });
     await hello;
     expect(client.isDaemonConnected()).toBe(true);
+  });
+
+  it("rejects host invoke, stop and event frames before hello completes", async () => {
+    const onInvoke = vi.fn();
+    const onHostStop = vi.fn();
+    const onHostEvent = vi.fn();
+    const onProtocolError = vi.fn();
+    const client = new NativeMessagingClient(platform, { onInvoke, onHostStop, onHostEvent, onProtocolError });
+    const hello = client.connect();
+    const before = port.sent.length;
+
+    port.receive({ v: 1, id: "h1", type: "invoke", call_id: "hc1", tool: "find", arguments: {}, binding: identity() });
+    expect(onInvoke).not.toHaveBeenCalled();
+    expect(port.last()).toMatchObject({ v: 1, id: "h1", type: "error", code: "not_bound" });
+
+    const countAfterInvoke = port.sent.length;
+    port.receive({ v: 1, id: "s1", type: "stop", binding: identity() });
+    expect(onHostStop).not.toHaveBeenCalled();
+    expect(port.sent.length).toBe(countAfterInvoke);
+
+    const eventCountAfterStop = port.sent.length;
+    port.receive({ v: 1, type: "event", event: "stopped", binding: identity() });
+    expect(onHostEvent).not.toHaveBeenCalled();
+    expect(port.sent.length).toBe(eventCountAfterStop);
+    expect(port.sent.length).toBe(before + 1);
+    expect(onProtocolError).toHaveBeenCalledTimes(3);
+
+    port.receive({ v: 1, id: "1", type: "hello", host_version: "0.1.0", protocol_version: 1, daemon_connected: true });
+    await expect(hello).resolves.toMatchObject({ host_version: "0.1.0" });
+  });
+
+  it("sends a frame_too_large error frame when an invoke reply exceeds 1 MiB", async () => {
+    const onProtocolError = vi.fn();
+    await connected({
+      onInvoke: async () => ({ v: 1, type: "result", outcome: "ok", result: { blob: "x".repeat(MAX_FRAME_BYTES) } }),
+      onProtocolError,
+    });
+    port.receive({ v: 1, id: "h1", type: "invoke", call_id: "hc1", tool: "get_page_text", arguments: {}, binding: identity() });
+    await flushMicrotasks();
+    expect(port.last()).toMatchObject({
+      v: 1,
+      id: "h1",
+      type: "error",
+      code: "frame_too_large",
+      binding: identity(),
+    });
+    expect(onProtocolError).toHaveBeenCalledWith(expect.objectContaining({ code: "frame_too_large" }));
+  });
+
+  it("rejects an invoke reply whose call_id or binding does not echo the request", async () => {
+    const client = await connected();
+    const wrongCall = client.sendInvoke("c1", "navigate", { url: "https://example.com" }, identity());
+    port.receive({ v: 1, id: "2", type: "result", call_id: "other", outcome: "ok", result: { ok: true }, binding: identity() });
+    await expectCode(wrongCall, "identity_mismatch");
+
+    const wrongBinding = client.sendInvoke("c2", "navigate", { url: "https://example.com" }, identity());
+    port.receive({
+      v: 1, id: "3", type: "result", call_id: "c2", outcome: "ok", result: { ok: true }, binding: identity({ document_id: "doc-other" }),
+    });
+    await expectCode(wrongBinding, "identity_mismatch");
+  });
+
+  it("converts a revoked result reply to a stopped error via shouldSendReply", async () => {
+    let allow = false;
+    await connected({
+      onInvoke: async () => ({ v: 1, type: "result", outcome: "ok", result: { text: "late" } }),
+      shouldSendReply: () => allow,
+    });
+    port.receive({ v: 1, id: "h1", type: "invoke", call_id: "hc1", tool: "get_page_text", arguments: {}, binding: identity() });
+    await flushMicrotasks();
+    expect(port.last()).toEqual({
+      v: 1,
+      id: "h1",
+      type: "error",
+      code: "stopped",
+      message: "binding was revoked before the result was sent",
+      binding: identity(),
+    });
+
+    allow = true;
+    port.receive({ v: 1, id: "h2", type: "invoke", call_id: "hc2", tool: "get_page_text", arguments: {}, binding: identity() });
+    await flushMicrotasks();
+    expect(port.last()).toMatchObject({ v: 1, id: "h2", type: "result", outcome: "ok", result: { text: "late" } });
   });
 });

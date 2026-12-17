@@ -39,6 +39,35 @@ const IDENTITY_KEYS = [
   "origin",
 ];
 const BINDING_KEYS = new Set([...IDENTITY_KEYS, "attachment", "external_origin_approval"]);
+const RESULT_KEYS = new Set([
+  "v",
+  "id",
+  "type",
+  "call_id",
+  "outcome",
+  "result",
+  "approval_request",
+  "error",
+  "receipt",
+  "stopped",
+  "attachments",
+  "binding",
+]);
+const ERROR_KEYS = new Set(["v", "id", "type", "code", "message", "binding"]);
+const ERROR_CODES = new Set([
+  "bad_json",
+  "frame_too_large",
+  "unsupported_version",
+  "unknown_type",
+  "invalid_binding",
+  "not_bound",
+  "identity_mismatch",
+  "tool_unavailable",
+  "approval_denied",
+  "daemon_unavailable",
+  "stopped",
+  "internal",
+]);
 const ORIGIN_SHAPE = /^https?:\/\/[^/?#@\\\s]+$/i;
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -46,12 +75,19 @@ const bindings = new Map();
 const transcript = [];
 const controlReplies = new Map();
 const pendingHostInvokes = new Map();
+const pendingHostStops = new Map();
+const invalidReplies = [];
 let helloReceived = false;
 let bindCounter = 0;
+let bindMode = "binding";
+let holdNextBind = false;
+let heldBind = null;
 let hostInvokeCounter = 0;
+let hostStopCounter = 0;
 let controlCounter = 0;
 let closing = false;
 let controlFd = null;
+if (process.argv.includes("--bind-receipt-result-id")) bindMode = "receipt_result_id";
 
 class HostError extends Error {
   constructor(code, message) {
@@ -265,6 +301,152 @@ function handleHello(msg) {
   });
 }
 
+function buildBindReply(id, bindingId, requested, assigned) {
+  const binding = clone(assigned);
+  if (bindMode === "receipt_result_id") {
+    // Receipt.result is proto common.proto Ref { id }; omit binding so extraction must use receipt.result.id.
+    return {
+      v: PROTOCOL_VERSION,
+      id,
+      type: "result",
+      outcome: "ok",
+      receipt: { result: { id: bindingId }, status: "bound" },
+    };
+  }
+  return {
+    v: PROTOCOL_VERSION,
+    id,
+    type: "result",
+    outcome: "ok",
+    receipt: { binding_id: bindingId, status: "bound" },
+    binding,
+  };
+}
+
+function completeBind(held) {
+  bindings.set(held.bindingId, { state: "active", binding: held.assigned });
+  record({ type: "bind", id: held.id, binding_id: held.bindingId });
+  writeFrame(held.reply);
+  writeControl({ event: "bind_replied", binding_id: held.bindingId });
+}
+
+function parseReplyBinding(input, mode) {
+  if (!isPlainObject(input)) throw new HostError("invalid_binding", "binding must be an object");
+  for (const key of Object.keys(input)) {
+    if (!BINDING_KEYS.has(key)) throw new HostError("invalid_binding", `binding: unknown field "${key}"`);
+  }
+  const out = {};
+  for (const key of IDENTITY_KEYS) {
+    if (key === "binding_id" && mode === "echo") {
+      const value = input.binding_id;
+      if (value === undefined) continue;
+      if (typeof value !== "string") throw new HostError("invalid_binding", 'binding: "binding_id" must be a string');
+      out.binding_id = value;
+      continue;
+    }
+    const value = input[key];
+    if (typeof value !== "string" || value.length === 0) {
+      throw new HostError("invalid_binding", `binding: "${key}" must be a non-empty string`);
+    }
+    out[key] = value;
+  }
+  out.origin = validateOrigin(out.origin);
+  if (input.attachment !== undefined) {
+    if (!ATTACHMENTS.has(input.attachment)) throw new HostError("invalid_binding", "binding: bad attachment");
+    out.attachment = input.attachment;
+  }
+  if (input.external_origin_approval !== undefined) {
+    if (!APPROVALS.has(input.external_origin_approval)) {
+      throw new HostError("invalid_binding", "binding: bad external_origin_approval");
+    }
+    out.external_origin_approval = input.external_origin_approval;
+  }
+  return out;
+}
+
+function parseReplyId(msg) {
+  if (typeof msg.id !== "string" || msg.id.length === 0) {
+    throw new HostError("bad_json", 'reply: "id" must be a non-empty string');
+  }
+  return msg.id;
+}
+
+function requireExactVersion(msg) {
+  if (msg.v !== PROTOCOL_VERSION) {
+    throw new HostError("bad_json", `reply: "v" must be ${PROTOCOL_VERSION}`);
+  }
+}
+
+function validateResultReply(msg) {
+  const id = parseReplyId(msg);
+  requireExactVersion(msg);
+  const targets = [
+    { kind: "invoke", table: pendingHostInvokes },
+    { kind: "stop", table: pendingHostStops },
+  ];
+  let match = null;
+  for (const target of targets) {
+    const pending = target.table.get(id);
+    if (pending) {
+      match = { ...target, pending };
+      break;
+    }
+  }
+  if (!match) throw new HostError("bad_json", `reply id ${JSON.stringify(id)} does not match a host-issued invoke or stop`);
+  for (const key of Object.keys(msg)) {
+    if (!RESULT_KEYS.has(key)) throw new HostError("bad_json", `result: unknown field "${key}"`);
+  }
+  if (match.kind === "invoke") {
+    if (msg.call_id !== match.pending.callId) {
+      throw new HostError("bad_json", `result: "call_id" ${JSON.stringify(msg.call_id)} does not match ${JSON.stringify(match.pending.callId)}`);
+    }
+  } else if (msg.call_id !== undefined && msg.call_id !== null) {
+    throw new HostError("bad_json", "stop result must not carry call_id");
+  }
+  if (msg.binding === undefined) {
+    throw new HostError("invalid_binding", "result: binding is required");
+  }
+  const binding = parseReplyBinding(msg.binding, "bound");
+  if (!identitiesEqual(binding, match.pending.binding)) {
+    throw new HostError("identity_mismatch", "result binding does not match the host-issued binding");
+  }
+  if (!["ok", "error", "approval_request"].includes(msg.outcome)) {
+    throw new HostError("bad_json", `result: bad outcome ${JSON.stringify(msg.outcome)}`);
+  }
+  if (match.kind === "stop" && (msg.outcome !== "ok" || msg.stopped !== true)) {
+    throw new HostError("bad_json", "stop result must be outcome ok with stopped true");
+  }
+  return { id, kind: match.kind, callId: match.pending.callId ?? null, pending: match.pending };
+}
+
+function validateErrorReply(msg) {
+  const id = parseReplyId(msg);
+  requireExactVersion(msg);
+  for (const key of Object.keys(msg)) {
+    if (!ERROR_KEYS.has(key)) throw new HostError("bad_json", `error: unknown field "${key}"`);
+  }
+  if (typeof msg.code !== "string" || !ERROR_CODES.has(msg.code)) {
+    throw new HostError("bad_json", `error: unknown code ${JSON.stringify(msg.code)}`);
+  }
+  if (typeof msg.message !== "string") throw new HostError("bad_json", "error: message must be a string");
+  const targets = [
+    { kind: "invoke", table: pendingHostInvokes },
+    { kind: "stop", table: pendingHostStops },
+  ];
+  for (const { kind, table } of targets) {
+    const pending = table.get(id);
+    if (!pending) continue;
+    if (msg.binding !== undefined) {
+      const binding = parseReplyBinding(msg.binding, "echo");
+      if (!identitiesEqual(binding, pending.binding)) {
+        throw new HostError("identity_mismatch", `error binding does not match the ${kind} binding`);
+      }
+    }
+    return { id, kind, callId: pending.callId ?? null, pending };
+  }
+  throw new HostError("bad_json", `reply id ${JSON.stringify(id)} does not match a host-issued invoke or stop`);
+}
+
 function handleBind(msg) {
   parseTopLevel(msg, ["v", "id", "type", "binding"]);
   const id = requireRequestId(msg);
@@ -283,16 +465,16 @@ function handleBind(msg) {
     binding_id: bindingId,
     external_origin_approval: requested.external_origin_approval ?? "not_required",
   };
+  const replyFrame = buildBindReply(id, bindingId, requested, assigned);
+  if (holdNextBind) {
+    holdNextBind = false;
+    heldBind = { id, bindingId, assigned, reply: replyFrame };
+    record({ type: "bind_pending", id, binding_id: bindingId });
+    return;
+  }
   bindings.set(bindingId, { state: "active", binding: assigned });
   record({ type: "bind", id, binding_id: bindingId });
-  reply({
-    v: PROTOCOL_VERSION,
-    id,
-    type: "result",
-    outcome: "ok",
-    receipt: { binding_id: bindingId, status: "bound" },
-    binding: clone(assigned),
-  });
+  reply(replyFrame);
 }
 
 function handleUnbind(msg) {
@@ -423,11 +605,18 @@ function handleEvent(msg) {
 }
 
 function handleHostReply(msg) {
-  const id = typeof msg.id === "string" ? msg.id : null;
-  if (id === null) return;
-  const callId = pendingHostInvokes.get(id);
-  if (callId === undefined) return;
-  pendingHostInvokes.delete(id);
+  let validated;
+  try {
+    validated = msg.type === "result" ? validateResultReply(msg) : validateErrorReply(msg);
+  } catch (error) {
+    const failure = error instanceof HostError ? error : new HostError("internal", String(error));
+    invalidReplies.push({ type: msg.type, id: msg.id ?? null, code: failure.code, message: failure.message, response: clone(msg) });
+    writeControl({ event: "invalid_reply", code: failure.code, message: failure.message, response: clone(msg) });
+    return;
+  }
+  const { id, kind, callId, pending } = validated;
+  const table = kind === "invoke" ? pendingHostInvokes : pendingHostStops;
+  table.delete(id);
   const entry = {
     type: "host_invoke_reply",
     id,
@@ -445,6 +634,9 @@ function snapshot() {
   return {
     hello_received: helloReceived,
     bind_counter: bindCounter,
+    bind_mode: bindMode,
+    held_bind: heldBind ? { id: heldBind.id, binding_id: heldBind.bindingId } : null,
+    invalid_replies: clone(invalidReplies),
     bindings: [...bindings.values()].map((entry) => ({ state: entry.state, binding: clone(entry.binding) })),
     transcript: clone(transcript),
   };
@@ -453,6 +645,63 @@ function snapshot() {
 function handleControl(msg) {
   if (!isPlainObject(msg)) return { ok: false, error: { code: "bad_json", message: "control message must be an object" } };
   if (msg.action === "snapshot") return { ok: true, snapshot: snapshot() };
+  if (msg.action === "set_bind_mode") {
+    if (msg.mode !== "binding" && msg.mode !== "receipt_result_id") {
+      return { ok: false, error: { code: "bad_json", message: `unknown bind mode ${JSON.stringify(msg.mode)}` } };
+    }
+    bindMode = msg.mode;
+    return { ok: true };
+  }
+  if (msg.action === "hold_next_bind") {
+    holdNextBind = true;
+    return { ok: true };
+  }
+  if (msg.action === "release_bind") {
+    if (heldBind === null) return { ok: false, error: { code: "not_bound", message: "no held bind" } };
+    const held = heldBind;
+    heldBind = null;
+    completeBind(held);
+    return { ok: true, binding_id: held.bindingId };
+  }
+  if (msg.action === "host_event") {
+    let binding;
+    try {
+      if (msg.binding !== undefined) binding = parseBinding(msg.binding, "bound");
+      else if (typeof msg.binding_id === "string") {
+        const entry = bindings.get(msg.binding_id);
+        if (!entry) return { ok: false, error: { code: "not_bound", message: `unknown binding ${msg.binding_id}` } };
+        binding = clone(entry.binding);
+      } else {
+        return { ok: false, error: { code: "bad_json", message: "host_event needs binding or binding_id" } };
+      }
+    } catch (error) {
+      const failure = error instanceof HostError ? error : new HostError("internal", String(error));
+      return { ok: false, error: { code: failure.code, message: failure.message } };
+    }
+    if (!EVENT_NAMES.has(msg.event)) {
+      return { ok: false, error: { code: "bad_json", message: `unknown event ${JSON.stringify(msg.event)}` } };
+    }
+    const frame = { v: PROTOCOL_VERSION, type: "event", event: msg.event, binding };
+    if (msg.detail !== undefined) {
+      frame.detail = msg.detail;
+      if (
+        msg.event === "approval_updated" &&
+        isPlainObject(msg.detail) &&
+        APPROVALS.has(msg.detail.external_origin_approval)
+      ) {
+        frame.binding = { ...binding, external_origin_approval: msg.detail.external_origin_approval };
+        const existing = bindings.get(binding.binding_id);
+        if (existing) existing.binding = clone(frame.binding);
+      }
+    }
+    if (msg.event === "stopped") {
+      const existing = bindings.get(binding.binding_id);
+      if (existing) existing.state = "stopped";
+    }
+    record({ type: "event", id: null, event: msg.event, binding_id: binding.binding_id });
+    writeFrame(frame);
+    return { ok: true };
+  }
   if (msg.action === "host_stop") {
     let binding;
     try {
@@ -468,8 +717,11 @@ function handleControl(msg) {
       const failure = error instanceof HostError ? error : new HostError("internal", String(error));
       return { ok: false, error: { code: failure.code, message: failure.message } };
     }
-    writeFrame({ v: PROTOCOL_VERSION, type: "stop", binding });
-    return { ok: true };
+    hostStopCounter += 1;
+    const stopId = `host-stop-${hostStopCounter}`;
+    pendingHostStops.set(stopId, { binding: clone(binding), callId: null });
+    writeFrame({ v: PROTOCOL_VERSION, id: stopId, type: "stop", binding });
+    return { ok: true, stop_id: stopId };
   }
   if (msg.action !== "invoke") {
     return { ok: false, error: { code: "bad_json", message: `unknown control action ${JSON.stringify(msg.action)}` } };
@@ -503,7 +755,7 @@ function handleControl(msg) {
     typeof msg.call_id === "string" && msg.call_id.length > 0 ? msg.call_id : `fake-call-${++hostInvokeCounter}`;
   hostInvokeCounter += 1;
   const hostId = `host-${hostInvokeCounter}`;
-  pendingHostInvokes.set(hostId, callId);
+  pendingHostInvokes.set(hostId, { callId, binding: clone(binding) });
   writeFrame({
     v: PROTOCOL_VERSION,
     id: hostId,

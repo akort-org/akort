@@ -14,7 +14,9 @@ interface ChromeMessageEvent {
 }
 
 interface ChromeMessageSender {
+  id?: string;
   tab?: { id?: number };
+  frameId?: number;
   url?: string;
 }
 
@@ -24,19 +26,36 @@ type ChromeBackgroundApi = ChromeApi & {
 
 const api = (globalThis as unknown as { chrome?: ChromeBackgroundApi }).chrome;
 if (!api) throw new Error("chrome API is unavailable");
+const chromeApi = api;
 
 const adapter = new ChromePlatformAdapter(api);
 const runtime = createExtensionRuntime(adapter);
 runtime.start();
 
-const extensionOrigin = (() => {
-  const id = api.runtime.id;
-  return typeof id === "string" && id.length > 0 ? `chrome-extension://${id}/` : null;
-})();
-
 function isExtensionPopupSender(sender: ChromeMessageSender): boolean {
   if (sender.tab) return false;
-  return extensionOrigin === null || sender.url === undefined || sender.url.startsWith(extensionOrigin);
+  if (sender.url === undefined) return false;
+  return sender.url.startsWith(chromeApi.runtime.getURL("")) && sender.id === chromeApi.runtime.id;
+}
+
+interface ContentReadyMeta {
+  instanceToken: string;
+  origin: string;
+  isTopFrame: boolean;
+}
+
+function readContentReadyMeta(message: unknown): ContentReadyMeta | null {
+  if (typeof message !== "object" || message === null) return null;
+  const record = message as Record<string, unknown>;
+  if (
+    typeof record.instance_token !== "string" ||
+    record.instance_token.length === 0 ||
+    typeof record.origin !== "string" ||
+    typeof record.is_top_frame !== "boolean"
+  ) {
+    return null;
+  }
+  return { instanceToken: record.instance_token, origin: record.origin, isTopFrame: record.is_top_frame };
 }
 
 function respond(sendResponse: (response?: unknown) => void, response: PopupResponse | { ok: boolean }): void {
@@ -73,7 +92,13 @@ api.runtime.onMessage?.addListener((message, sender, sendResponse) => {
       respond(sendResponse, { ok: true });
       return false;
     case "CONTENT_READY":
-      if (tabId !== undefined) runtime.handleContentReady(String(tabId));
+      if (tabId !== undefined) {
+        const meta = readContentReadyMeta(message);
+        if (meta !== null) {
+          adapter.recordContentReady(String(tabId), String(sender.frameId ?? 0), meta.instanceToken, meta.origin);
+        }
+        runtime.handleContentReady(String(tabId));
+      }
       respond(sendResponse, { ok: true });
       return false;
   }

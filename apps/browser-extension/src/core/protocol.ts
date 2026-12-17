@@ -231,22 +231,44 @@ function fieldsOf(value: Fields, allowed: readonly string[], code: ErrorCode, wh
   return out;
 }
 
-function isJsonValue(root: unknown): root is JsonValue {
-  const stack: unknown[] = [root];
-  while (stack.length > 0) {
-    const value = stack.pop();
+export const MAX_JSON_DEPTH = 128;
+
+// Explicit stack with per-element pushes: spreading a wide array into push() overflows the argument limit.
+export function isJsonValue(root: unknown): root is JsonValue {
+  const values: unknown[] = [root];
+  const depths: number[] = [0];
+  while (values.length > 0) {
+    const value = values.pop();
+    const depth = depths.pop() as number;
     if (value === null || typeof value === "string" || typeof value === "boolean") continue;
     if (typeof value === "number") {
       if (!Number.isFinite(value)) return false;
-    } else if (Array.isArray(value)) {
-      stack.push(...value);
-    } else if (isPlainObject(value)) {
-      stack.push(...Object.values(value));
-    } else {
-      return false;
+      continue;
+    }
+    let children: unknown[];
+    if (Array.isArray(value)) children = value;
+    else if (isPlainObject(value)) children = Object.values(value);
+    else return false;
+    if (children.length === 0) continue;
+    if (depth >= MAX_JSON_DEPTH) return false;
+    for (let i = 0; i < children.length; i++) {
+      values.push(children[i]);
+      depths.push(depth + 1);
     }
   }
   return true;
+}
+
+// Bind replies carry the assigned id on `binding`, a legacy `receipt.binding_id`, or `receipt.result.id` (common.proto Receipt.result: Ref).
+export function extractBoundIdFromResult(reply: ResultMessage): string | null {
+  const nonEmpty = (value: unknown): string | null => (typeof value === "string" && value.length > 0 ? value : null);
+  const fromBinding = nonEmpty(reply.binding?.binding_id);
+  if (fromBinding !== null) return fromBinding;
+  if (reply.outcome !== "ok" || reply.receipt === undefined) return null;
+  const fromReceipt = nonEmpty(reply.receipt.binding_id);
+  if (fromReceipt !== null) return fromReceipt;
+  const ref = reply.receipt.result;
+  return isPlainObject(ref) ? nonEmpty(ref.id) : null;
 }
 
 const badJson = (message: string) => new ProtocolError("bad_json", message);

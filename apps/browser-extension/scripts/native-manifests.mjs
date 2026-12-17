@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROTOCOL_PATH = path.resolve(HERE, "../src/core/protocol.ts");
+const CHROME_MANIFEST_TEMPLATE_PATH = path.resolve(HERE, "../src/shells/chrome/manifest.template.json");
 
 function readProtocolConstant(name) {
   const source = fs.readFileSync(PROTOCOL_PATH, "utf8");
@@ -16,17 +17,34 @@ function readProtocolConstant(name) {
   return match[1];
 }
 
+export function readChromeManifestKey(templatePath = CHROME_MANIFEST_TEMPLATE_PATH) {
+  const template = JSON.parse(fs.readFileSync(templatePath, "utf8"));
+  if (typeof template.key !== "string" || template.key.length === 0) {
+    throw new Error(`Chrome manifest template is missing "key": ${templatePath}`);
+  }
+  return template.key;
+}
+
 export const NATIVE_HOST_NAME = readProtocolConstant("NATIVE_HOST_NAME");
 export const FIREFOX_EXTENSION_ID = readProtocolConstant("FIREFOX_EXTENSION_ID");
 export const NATIVE_HOST_DESCRIPTION = "Akort native messaging host bridging browser extension to akortd";
 export const CHROME_EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
-export const CHROME_EXTENSION_ID_SEED = "dev.akort.browser_extension.v1";
 
-export function deriveDefaultChromeExtensionId(seed = CHROME_EXTENSION_ID_SEED) {
-  const digest = crypto.createHash("sha256").update(seed, "utf8").digest();
+export function deriveChromeExtensionIdFromKey(keyBase64) {
+  const spki = Buffer.from(keyBase64, "base64");
+  if (spki.length === 0) throw new Error("Chrome extension manifest key is not valid base64");
+  const digest = crypto.createHash("sha256").update(spki).digest();
   let id = "";
-  for (let i = 0; i < 32; i++) id += String.fromCharCode(97 + (digest[i] % 16));
+  for (let i = 0; i < 16; i++) {
+    const byte = digest[i];
+    id += String.fromCharCode(97 + (byte >> 4));
+    id += String.fromCharCode(97 + (byte & 0x0f));
+  }
   return id;
+}
+
+export function deriveDefaultChromeExtensionId(keyBase64 = readChromeManifestKey()) {
+  return deriveChromeExtensionIdFromKey(keyBase64);
 }
 
 export const DEFAULT_CHROME_EXTENSION_ID = deriveDefaultChromeExtensionId();
@@ -56,6 +74,10 @@ export const INSTALL_LOCATIONS = {
         browser: "edge",
         path: "~/.config/microsoft-edge/NativeMessagingHosts/dev.akort.browser_host.json",
       },
+      {
+        browser: "chromium",
+        path: "~/.config/chromium/NativeMessagingHosts/dev.akort.browser_host.json",
+      },
     ],
     firefox: [
       {
@@ -77,6 +99,10 @@ export const INSTALL_LOCATIONS = {
       {
         browser: "edge",
         path: "~/Library/Application Support/Microsoft Edge/NativeMessagingHosts/dev.akort.browser_host.json",
+      },
+      {
+        browser: "arc",
+        path: "~/Library/Application Support/Arc/User Data/NativeMessagingHosts/dev.akort.browser_host.json",
       },
     ],
     firefox: [

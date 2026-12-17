@@ -26,6 +26,9 @@ export interface ControlError {
 export interface ControlSnapshot {
   hello_received: boolean;
   bind_counter: number;
+  bind_mode: "binding" | "receipt_result_id";
+  held_bind: { id: string; binding_id: string } | null;
+  invalid_replies: Array<{ type: string; id: unknown; code: string; message: string; response: Record<string, unknown> }>;
   bindings: Array<{ state: string; binding: Record<string, unknown> }>;
   transcript: Array<Record<string, unknown>>;
 }
@@ -53,7 +56,14 @@ export interface TranscriptEvent {
   entry: Record<string, unknown>;
 }
 
-export type ControlEvent = HostInvokeReplyEvent | TranscriptEvent;
+export interface InvalidReplyEvent {
+  event: "invalid_reply";
+  code: string;
+  message: string;
+  response: Record<string, unknown>;
+}
+
+export type ControlEvent = HostInvokeReplyEvent | TranscriptEvent | InvalidReplyEvent;
 
 interface EventWaiter {
   predicate: (event: ControlEvent) => boolean;

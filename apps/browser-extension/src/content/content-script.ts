@@ -16,11 +16,27 @@ const MAX_PAGE_TEXT_CHARS = 200_000;
 const MAX_UPLOAD_BASE64_CHARS = 900_000;
 const MAX_WAIT_MS = 10_000;
 const REDACTED_VALUE = "[REDACTED]";
+const MAX_CONSOLE_TEXT_CHARS = 2048;
+const CONSOLE_LEVELS = ["log", "info", "warn", "error", "debug"] as const;
+type ConsoleLevel = (typeof CONSOLE_LEVELS)[number];
 
-let activeBinding: BindingIdentity | null = null;
+function createDocumentToken(): string {
+  const cryptoGlobal = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  const uuid = cryptoGlobal?.randomUUID?.();
+  if (typeof uuid === "string" && uuid.length > 0) return uuid;
+  return `doc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+}
+
+const documentToken = createDocumentToken();
+const activeBindings = new Map<string, BindingIdentity>();
 let stopBanner: StopBannerController | null = null;
-const inFlightCalls = new Map<string, AbortController>();
+interface InFlightCall {
+  bindingId: string;
+  controller: AbortController;
+}
+const inFlightCalls = new Map<string, InFlightCall>();
 let initialized = false;
+let consoleCaptureInstalled = false;
 
 interface MessageEventLike {
   addListener(listener: (...args: unknown[]) => unknown): void;
@@ -55,10 +71,22 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
 }
 
 function sendToBackground(message: unknown): void {
-  const runtime = runtimeApi();
-  if (!runtime?.sendMessage) return;
+  const globals = runtimeGlobals();
+  const browserRuntime = globals.browser?.runtime;
+  if (browserRuntime?.sendMessage) {
+    try {
+      // Firefox's Promise API treats a second argument as extensionId, not a callback.
+      const result = browserRuntime.sendMessage(message);
+      if (isPromiseLike(result)) result.then(undefined, () => undefined);
+    } catch {
+      // The transport can disappear during navigation; callers treat notifications as best-effort.
+    }
+    return;
+  }
+  const chromeRuntime = globals.chrome?.runtime;
+  if (!chromeRuntime?.sendMessage) return;
   try {
-    const result = runtime.sendMessage(message, () => undefined);
+    const result = chromeRuntime.sendMessage(message, () => undefined);
     if (isPromiseLike(result)) result.then(undefined, () => undefined);
   } catch {
     // The transport can disappear during navigation; callers treat notifications as best-effort.
@@ -452,10 +480,12 @@ function formInput(args: JsonObject, signal: AbortSignal): JsonObject {
   }
 
   const next = typeof rawValue === "string" ? rawValue : rawValue === null ? "" : String(rawValue ?? "");
+  // Check before events so a page input listener mutating el.type = "text" cannot leak the password.
+  const isPassword = element instanceof HTMLInputElement && element.type.toLowerCase() === "password";
   element.value = next;
   dispatchInputEvents(element);
   const tag = element.tagName.toLowerCase();
-  if (element instanceof HTMLInputElement && element.type === "password") {
+  if (isPassword) {
     return {
       ok: true,
       selector: buildSelector(element),
@@ -600,6 +630,7 @@ async function computerAction(args: JsonObject, signal: AbortSignal): Promise<Js
     assertNotAborted(signal);
     const text = argString(args, "text") ?? argString(args, "value") ?? "";
     const clear = argBoolean(args, "clear") === true || argBoolean(args, "replace") === true;
+    const isPassword = target instanceof HTMLInputElement && target.type.toLowerCase() === "password";
     if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
       if (target instanceof HTMLElement) target.focus();
       target.value = clear ? text : `${target.value}${text}`;
@@ -617,7 +648,6 @@ async function computerAction(args: JsonObject, signal: AbortSignal): Promise<Js
       }
       dispatchInputEvents(target);
     }
-    const isPassword = target instanceof HTMLInputElement && target.type === "password";
     const out: JsonObject = {
       ok: true,
       action: "type",
@@ -747,15 +777,19 @@ export async function executeContentTool(
   }
 }
 
-function abortAllInFlight(): void {
-  const controllers = [...inFlightCalls.values()];
-  inFlightCalls.clear();
-  for (const controller of controllers) controller.abort();
+function abortAllInFlight(bindingId?: string): void {
+  const aborted: InFlightCall[] = [];
+  for (const [callId, call] of inFlightCalls) {
+    if (bindingId !== undefined && call.bindingId !== bindingId) continue;
+    inFlightCalls.delete(callId);
+    aborted.push(call);
+  }
+  for (const call of aborted) call.controller.abort();
 }
 
 function errorResponse(
   callId: string,
-  binding: BindingIdentity,
+  documentId: string,
   code: ErrorCode,
   message: string,
 ): ContentToolResponse {
@@ -764,30 +798,33 @@ function errorResponse(
     call_id: callId,
     code,
     message,
-    document_id: binding.document_id,
+    document_id: documentId,
+    document_token: documentToken,
     origin: liveOrigin(),
   };
 }
 
 function showBanner(binding: BindingIdentity): void {
-  if (activeBinding !== null && activeBinding.binding_id !== binding.binding_id) abortAllInFlight();
-  activeBinding = binding;
+  activeBindings.set(binding.binding_id, binding);
   if (typeof document === "undefined") return;
   if (stopBanner === null) stopBanner = new StopBannerController();
   const banner = stopBanner;
-  banner.mount(binding, (stoppedBinding) => {
+  const onStop = (): void => {
     abortAllInFlight();
-    activeBinding = null;
+    const stoppedIds = [...activeBindings.keys()];
+    activeBindings.clear();
     banner.markStopped();
-    sendToBackground({ type: "STOP_CLICKED", binding_id: stoppedBinding.binding_id });
-  });
+    for (const bindingId of stoppedIds) sendToBackground({ type: "STOP_CLICKED", binding_id: bindingId });
+  };
+  if (banner.isMounted() && banner.getState() === "active") banner.update(binding);
+  else banner.mount(binding, onStop);
 }
 
 function hideBanner(bindingId: string): void {
-  if (activeBinding !== null && activeBinding.binding_id !== bindingId) return;
-  activeBinding = null;
-  abortAllInFlight();
-  if (stopBanner !== null) stopBanner.unmount();
+  if (!activeBindings.has(bindingId)) return;
+  activeBindings.delete(bindingId);
+  abortAllInFlight(bindingId);
+  if (activeBindings.size === 0 && stopBanner !== null) stopBanner.unmount();
 }
 
 function isContentRequest(raw: unknown): raw is ContentToolRequest {
@@ -804,68 +841,115 @@ export async function handleContentRequest(raw: ContentToolRequest): Promise<Con
   switch (raw.type) {
     case "STOP_BANNER_SHOW":
       showBanner(raw.binding);
-      return null;
+      return {
+        type: "STOP_BANNER_ACK",
+        binding_id: raw.binding.binding_id,
+        document_token: documentToken,
+        origin: liveOrigin(),
+      };
     case "STOP_BANNER_HIDE":
       hideBanner(raw.binding_id);
       return null;
     case "TOOL_ABORT": {
-      const controller = inFlightCalls.get(raw.call_id);
-      if (controller) {
+      const call = inFlightCalls.get(raw.call_id);
+      if (call) {
         inFlightCalls.delete(raw.call_id);
-        controller.abort();
+        call.controller.abort();
       }
       return null;
     }
     case "TOOL_EXEC": {
       const { binding, call_id: callId } = raw;
-      if (activeBinding === null) {
-        return errorResponse(callId, binding, "not_bound", "no active binding is shown on this document");
+      const bound = activeBindings.get(binding.binding_id);
+      if (bound === undefined) {
+        return errorResponse(callId, binding.document_id, "not_bound", "no active binding is shown on this document");
       }
-      if (activeBinding.binding_id !== binding.binding_id) {
-        return errorResponse(callId, binding, "stopped", "binding is no longer active on this document");
+      if (bound.document_id !== binding.document_id) {
+        return errorResponse(callId, bound.document_id, "identity_mismatch", "binding document does not match registered grant");
       }
       let expectedOrigin: string;
       try {
-        expectedOrigin = validateOrigin(binding.origin);
+        expectedOrigin = validateOrigin(bound.origin);
       } catch {
-        return errorResponse(callId, binding, "identity_mismatch", "binding origin is invalid");
+        return errorResponse(callId, bound.document_id, "identity_mismatch", "binding origin is invalid");
       }
       if (liveOrigin() !== expectedOrigin) {
-        return errorResponse(callId, binding, "identity_mismatch", "live document origin does not match binding");
+        return errorResponse(callId, bound.document_id, "identity_mismatch", "live document origin does not match binding");
       }
-      if ((binding.frame_id === "0") !== isTopFrame()) {
-        return errorResponse(callId, binding, "identity_mismatch", "binding frame does not match this frame");
+      if ((bound.frame_id === "0") !== isTopFrame()) {
+        return errorResponse(callId, bound.document_id, "identity_mismatch", "binding frame does not match this frame");
       }
       if (inFlightCalls.has(callId)) {
-        return errorResponse(callId, binding, "internal", `call ${callId} is already in flight`);
+        return errorResponse(callId, bound.document_id, "internal", `call ${callId} is already in flight`);
       }
       const controller = new AbortController();
-      inFlightCalls.set(callId, controller);
+      inFlightCalls.set(callId, { bindingId: bound.binding_id, controller });
       try {
         const result = await executeContentTool(raw.tool, raw.arguments, controller.signal);
         if (controller.signal.aborted) {
-          return errorResponse(callId, binding, "stopped", "Call aborted");
+          return errorResponse(callId, bound.document_id, "stopped", "Call aborted");
         }
         return {
           type: "TOOL_RESULT",
           call_id: callId,
           result,
-          document_id: binding.document_id,
+          document_id: bound.document_id,
+          document_token: documentToken,
           origin: liveOrigin(),
         };
       } catch (error) {
         if (controller.signal.aborted) {
-          return errorResponse(callId, binding, "stopped", "Call aborted");
+          return errorResponse(callId, bound.document_id, "stopped", "Call aborted");
         }
         if (error instanceof ContentToolError) {
-          return errorResponse(callId, binding, error.code, error.message);
+          return errorResponse(callId, bound.document_id, error.code, error.message);
         }
         const message = error instanceof Error ? error.message : String(error);
-        return errorResponse(callId, binding, "internal", message);
+        return errorResponse(callId, bound.document_id, "internal", message);
       } finally {
-        if (inFlightCalls.get(callId) === controller) inFlightCalls.delete(callId);
+        if (inFlightCalls.get(callId)?.controller === controller) inFlightCalls.delete(callId);
       }
     }
+  }
+}
+
+function formatConsoleArgs(args: unknown[]): string {
+  const text = args
+    .map((arg) => {
+      if (typeof arg === "string") return arg;
+      if (arg instanceof Error) return `${arg.name}: ${arg.message}`;
+      try {
+        const serialized = JSON.stringify(arg);
+        return serialized === undefined ? String(arg) : serialized;
+      } catch {
+        return String(arg);
+      }
+    })
+    .join(" ");
+  return text.length > MAX_CONSOLE_TEXT_CHARS ? text.slice(0, MAX_CONSOLE_TEXT_CHARS) : text;
+}
+
+function installConsoleCapture(): void {
+  if (consoleCaptureInstalled) return;
+  consoleCaptureInstalled = true;
+  const pageConsole = console as unknown as Record<string, ((...args: unknown[]) => void) | undefined>;
+  for (const level of CONSOLE_LEVELS) {
+    const original = pageConsole[level];
+    if (typeof original !== "function") continue;
+    pageConsole[level] = (...args: unknown[]) => {
+      original.apply(console, args);
+      if (activeBindings.size === 0) return;
+      const first = activeBindings.values().next().value as BindingIdentity | undefined;
+      if (first === undefined) return;
+      const entry = {
+        level: level satisfies ConsoleLevel,
+        text: formatConsoleArgs(args),
+        timestamp_ms: Date.now(),
+        document_id: first.document_id,
+        origin: liveOrigin(),
+      };
+      sendToBackground({ type: "CONSOLE_ENTRY", entry });
+    };
   }
 }
 
@@ -877,7 +961,7 @@ function registerRuntimeListener(): void {
   if (globals.browser?.runtime) {
     onMessage.addListener((raw: unknown) => {
       if (!isContentRequest(raw)) return undefined;
-      if (raw.type === "TOOL_EXEC") return handleContentRequest(raw);
+      if (raw.type === "TOOL_EXEC" || raw.type === "STOP_BANNER_SHOW") return handleContentRequest(raw);
       void handleContentRequest(raw);
       return undefined;
     });
@@ -885,7 +969,7 @@ function registerRuntimeListener(): void {
   }
   onMessage.addListener((raw: unknown, _sender?: unknown, sendResponse?: unknown) => {
     if (!isContentRequest(raw)) return undefined;
-    if (raw.type !== "TOOL_EXEC") {
+    if (raw.type !== "TOOL_EXEC" && raw.type !== "STOP_BANNER_SHOW") {
       void handleContentRequest(raw);
       return undefined;
     }
@@ -902,7 +986,13 @@ export function initContentScript(): void {
   if (runtimeApi() === undefined) return;
   initialized = true;
   registerRuntimeListener();
-  sendToBackground({ type: "CONTENT_READY" });
+  installConsoleCapture();
+  sendToBackground({
+    type: "CONTENT_READY",
+    instance_token: documentToken,
+    origin: liveOrigin(),
+    is_top_frame: isTopFrame(),
+  });
 }
 
 if (runtimeApi() !== undefined && typeof window !== "undefined" && typeof document !== "undefined") {

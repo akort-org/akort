@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { AKORT_TAB_GROUP_TITLE } from "../../core/protocol";
+import { AKORT_TAB_GROUP_TITLE, ProtocolError } from "../../core/protocol";
 import {
   type ConsoleEntry,
   type NativePort,
@@ -30,6 +30,7 @@ export interface ChromeManifest {
 
 export interface ChromeRuntime {
   getManifest(): ChromeManifest;
+  getURL(path: string): string;
   connectNative(application: string): ChromeRuntimePort;
   lastError?: { message?: string };
   id?: string;
@@ -54,11 +55,18 @@ export interface ChromeTabGroup {
 
 export interface ChromeTabs {
   get(tabId: number): Promise<ChromeTab | undefined>;
-  query(queryInfo: { active?: boolean; currentWindow?: boolean; windowId?: number; groupId?: number }): Promise<ChromeTab[]>;
+  query(queryInfo: {
+    active?: boolean;
+    currentWindow?: boolean;
+    lastFocusedWindow?: boolean;
+    windowId?: number;
+    groupId?: number;
+  }): Promise<ChromeTab[]>;
   create(createProperties: { url?: string; active?: boolean }): Promise<ChromeTab>;
   update(tabId: number, updateProperties: { url?: string; active?: boolean }): Promise<ChromeTab>;
+  remove(tabId: number): Promise<void>;
   group?(options: { tabIds: number | number[]; groupId?: number }): Promise<number>;
-  sendMessage(tabId: number, message: unknown, options?: { frameId?: number }): Promise<unknown>;
+  sendMessage(tabId: number, message: unknown, options?: { frameId?: number; documentId?: string }): Promise<unknown>;
   captureVisibleTab?(windowId?: number | null, options?: { format?: "png" | "jpeg"; quality?: number }): Promise<string>;
   onRemoved?: ChromeEvent<[tabId: number, removeInfo: { windowId: number; isWindowClosing: boolean }]>;
   onUpdated?: ChromeEvent<[tabId: number, changeInfo: { url?: string; groupId?: number; title?: string; status?: string }, tab: ChromeTab]>;
@@ -130,6 +138,9 @@ export interface ChromeWebRequestDetails {
   frameId?: number;
   url: string;
   method: string;
+  initiator?: string;
+  originUrl?: string;
+  documentUrl?: string;
   requestHeaders?: ChromeHttpHeader[];
   responseHeaders?: ChromeHttpHeader[];
   statusCode?: number;
@@ -141,6 +152,7 @@ export interface ChromeWebRequest {
   onSendHeaders?: ChromeEvent<[details: ChromeWebRequestDetails]>;
   onHeadersReceived?: ChromeEvent<[details: ChromeWebRequestDetails]>;
   onCompleted?: ChromeEvent<[details: ChromeWebRequestDetails]>;
+  onErrorOccurred?: ChromeEvent<[details: ChromeWebRequestDetails]>;
 }
 
 export interface ChromeStorageArea {
@@ -167,10 +179,17 @@ interface FrameDocument {
   documentId: string;
   url: string;
   origin: string;
+  nativeDocumentId: boolean;
+  contentReadyToken: string | null;
 }
 
 const MAX_BUFFER_ENTRIES = 200;
+const MAX_PENDING_REQUESTS = 500;
 const PROFILE_ID_STORAGE_KEY = "akort_browser_profile_id";
+
+function isNativeDocumentId(documentId: string | undefined): documentId is string {
+  return typeof documentId === "string" && documentId.length > 0;
+}
 
 class RingBuffer<T> {
   #items: T[] = [];
@@ -216,6 +235,13 @@ function originOf(url: string | undefined): string {
 
 function abortReason(signal: AbortSignal): unknown {
   return signal.reason !== undefined ? signal.reason : new Error("Aborted");
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (!signal?.aborted) return;
+  const reason = abortReason(signal);
+  if (reason instanceof ProtocolError) throw reason;
+  throw new ProtocolError("stopped", reason instanceof Error ? reason.message : "Aborted");
 }
 
 function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -279,11 +305,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function isUnsupportedDocumentIdsError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /documentIds|documentId|unexpected property|unknown property|unsupported property|invalid property|is not allowed/i.test(message);
-}
-
 function runPageSource(source: string): unknown {
   // Indirect eval runs in the target page world, never in the extension context.
   const scope = globalThis as unknown as { eval?: (input: string) => unknown };
@@ -324,6 +345,8 @@ export class ChromePlatformAdapter implements BrowserPlatform {
 
   readonly #chrome: ChromeApi;
   #profileId: string;
+  #managedTabs = new Set<string>();
+  #ownedAkortGroupId: number | null = null;
 
   readonly #frameDocuments = new Map<number, Map<number, FrameDocument>>();
   readonly #consoleBuffers = new Map<number, RingBuffer<ConsoleEntry>>();
@@ -448,13 +471,27 @@ export class ChromePlatformAdapter implements BrowserPlatform {
 
   #ensureDocument(tabId: number, frameId: number, url: string): FrameDocument {
     const existing = this.#getDocument(tabId, frameId);
-    if (existing && existing.url === url) return existing;
+    if (existing && existing.url === url && existing.nativeDocumentId) return existing;
     const document: FrameDocument = {
       documentId: this.#nextDocumentId(),
       url,
       origin: originOf(url),
+      nativeDocumentId: false,
+      contentReadyToken: null,
     };
     return this.#setDocument(tabId, frameId, document, frameId === 0);
+  }
+
+  #isManagedTab(tabId: number): boolean {
+    return this.#managedTabs.has(String(tabId));
+  }
+
+  #trackPendingRequest(key: string, entry: NetworkRequestEntry): void {
+    if (!this.#pendingRequests.has(key) && this.#pendingRequests.size >= MAX_PENDING_REQUESTS) {
+      const oldest = this.#pendingRequests.keys().next();
+      if (!oldest.done) this.#pendingRequests.delete(oldest.value);
+    }
+    this.#pendingRequests.set(key, entry);
   }
 
   #identityKey(tab: LiveTabIdentity): string {
@@ -468,6 +505,8 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       tab.window_id ?? null,
       tab.active ?? false,
       tab.title ?? "",
+      tab.document_token ?? null,
+      tab.native_document_id ?? false,
     ]);
   }
 
@@ -497,44 +536,77 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     const tabId = details.tabId;
     const frameId = details.frameId;
     const existing = this.#getDocument(tabId, frameId);
+    const nativeId = isNativeDocumentId(details.documentId) ? details.documentId : null;
     let document: FrameDocument;
-    if (mode === "completed") {
-      const documentId = details.documentId && details.documentId.length > 0
-        ? details.documentId
-        : existing?.documentId ?? this.#nextDocumentId();
-      document = { documentId, url: details.url, origin: originOf(details.url) };
-    } else if (mode === "history") {
-      const documentId = details.documentId && details.documentId.length > 0
-        ? details.documentId
-        : existing?.documentId ?? this.#nextDocumentId();
-      document = { documentId, url: details.url, origin: originOf(details.url) };
+    if (mode === "committed") {
+      // Every committed document is a new document, even on a same-URL reload.
+      const keep = nativeId !== null && existing?.nativeDocumentId === true && existing.documentId === nativeId;
+      document = keep
+        ? existing
+        : {
+            documentId: nativeId ?? this.#nextDocumentId(),
+            url: details.url,
+            origin: originOf(details.url),
+            nativeDocumentId: nativeId !== null,
+            contentReadyToken: null,
+          };
+    } else if (mode === "completed") {
+      const keep = existing !== undefined && (nativeId === null || !existing.nativeDocumentId || existing.documentId === nativeId);
+      document = keep
+        ? { ...existing, url: details.url, origin: originOf(details.url) }
+        : {
+            documentId: nativeId ?? this.#nextDocumentId(),
+            url: details.url,
+            origin: originOf(details.url),
+            nativeDocumentId: nativeId !== null,
+            contentReadyToken: null,
+          };
     } else {
-      const documentId =
-        details.documentId && details.documentId.length > 0
-          ? details.documentId
-          : existing && existing.url === details.url
-            ? existing.documentId
-            : this.#nextDocumentId();
-      document = { documentId, url: details.url, origin: originOf(details.url) };
+      const sameNative = nativeId !== null && existing?.nativeDocumentId === true && existing.documentId === nativeId;
+      document =
+        existing && (nativeId === null || sameNative)
+          ? { ...existing, url: details.url, origin: originOf(details.url) }
+          : {
+              documentId: nativeId ?? this.#nextDocumentId(),
+              url: details.url,
+              origin: originOf(details.url),
+              nativeDocumentId: nativeId !== null,
+              contentReadyToken: null,
+            };
     }
     this.#setDocument(tabId, frameId, document, mode === "committed" && frameId === 0);
     void this.#emitIdentityForTab(tabId, frameId).catch(() => undefined);
   }
 
-  #onSendHeaders(details: ChromeWebRequestDetails): void {
-    if (typeof details.tabId !== "number" || details.tabId < 0) return;
+  #resolveTrackedDocument(details: ChromeWebRequestDetails): { document: FrameDocument; documentId: string } | null {
+    if (typeof details.tabId !== "number" || details.tabId < 0) return null;
     const tabId = details.tabId;
+    if (!this.#isManagedTab(tabId)) return null;
+    if (typeof details.frameId !== "number" || !Number.isInteger(details.frameId) || details.frameId < 0) return null;
+    const document = this.#getDocument(tabId, details.frameId);
+    if (!document) return null;
+    const initiatorOrigin = originOf(details.initiator) || originOf(details.originUrl) || originOf(details.documentUrl);
+    if (initiatorOrigin.length === 0 || document.origin !== initiatorOrigin) return null;
+    if (isNativeDocumentId(details.documentId)) {
+      if (!document.nativeDocumentId || details.documentId !== document.documentId) return null;
+      return { document, documentId: details.documentId };
+    }
+    return { document, documentId: document.documentId };
+  }
+
+  #onSendHeaders(details: ChromeWebRequestDetails): void {
+    const resolved = this.#resolveTrackedDocument(details);
+    if (!resolved || resolved.document.origin.length === 0) return;
+    const tabId = details.tabId as number;
     const key = `${tabId}:${details.requestId}`;
-    const frameId = details.frameId ?? 0;
-    const document = this.#getDocument(tabId, frameId) ?? this.#getDocument(tabId, 0);
     const entry: NetworkRequestEntry = {
       request_id: details.requestId,
       method: details.method,
       url: details.url,
       request_headers: normalizeHeaders(details.requestHeaders),
       timestamp_ms: details.timeStamp ?? Date.now(),
-      document_id: details.documentId ?? document?.documentId ?? "",
-      origin: document?.origin ?? originOf(details.url),
+      document_id: resolved.documentId,
+      origin: resolved.document.origin,
     };
     const existing = this.#pendingRequests.get(key);
     if (existing) {
@@ -544,29 +616,28 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       existing.document_id = entry.document_id;
       existing.origin = entry.origin;
     } else {
-      this.#pendingRequests.set(key, entry);
+      this.#trackPendingRequest(key, entry);
       this.#networkBuffer(tabId).push(entry);
     }
   }
 
   #onHeadersReceived(details: ChromeWebRequestDetails): void {
-    if (typeof details.tabId !== "number" || details.tabId < 0) return;
-    const tabId = details.tabId;
+    const resolved = this.#resolveTrackedDocument(details);
+    if (!resolved || resolved.document.origin.length === 0) return;
+    const tabId = details.tabId as number;
     const key = `${tabId}:${details.requestId}`;
     let entry = this.#pendingRequests.get(key);
     if (!entry) {
-      const frameId = details.frameId ?? 0;
-      const document = this.#getDocument(tabId, frameId) ?? this.#getDocument(tabId, 0);
       entry = {
         request_id: details.requestId,
         method: details.method,
         url: details.url,
         request_headers: normalizeHeaders(details.requestHeaders),
         timestamp_ms: details.timeStamp ?? Date.now(),
-        document_id: details.documentId ?? document?.documentId ?? "",
-        origin: document?.origin ?? originOf(details.url),
+        document_id: resolved.documentId,
+        origin: resolved.document.origin,
       };
-      this.#pendingRequests.set(key, entry);
+      this.#trackPendingRequest(key, entry);
       this.#networkBuffer(tabId).push(entry);
     }
     if (typeof details.statusCode === "number") entry.status = details.statusCode;
@@ -574,30 +645,23 @@ export class ChromePlatformAdapter implements BrowserPlatform {
   }
 
   #onCompleted(details: ChromeWebRequestDetails): void {
-    if (typeof details.tabId !== "number" || details.tabId < 0) return;
     const tabId = details.tabId;
+    if (typeof tabId !== "number" || tabId < 0) return;
     const key = `${tabId}:${details.requestId}`;
-    let entry = this.#pendingRequests.get(key);
-    if (!entry) {
-      const frameId = details.frameId ?? 0;
-      const document = this.#getDocument(tabId, frameId) ?? this.#getDocument(tabId, 0);
-      entry = {
-        request_id: details.requestId,
-        method: details.method,
-        url: details.url,
-        request_headers: normalizeHeaders(details.requestHeaders),
-        timestamp_ms: details.timeStamp ?? Date.now(),
-        document_id: details.documentId ?? document?.documentId ?? "",
-        origin: document?.origin ?? originOf(details.url),
-      };
-      this.#networkBuffer(tabId).push(entry);
-    }
+    const entry = this.#pendingRequests.get(key);
+    this.#pendingRequests.delete(key);
+    if (!entry) return;
     if (typeof details.statusCode === "number") entry.status = details.statusCode;
     if (details.responseHeaders) entry.response_headers = normalizeHeaders(details.responseHeaders);
-    this.#pendingRequests.delete(key);
+  }
+
+  #onErrorOccurred(details: ChromeWebRequestDetails): void {
+    if (typeof details.tabId !== "number" || details.tabId < 0) return;
+    this.#pendingRequests.delete(`${details.tabId}:${details.requestId}`);
   }
 
   #handleTabRemoved(tabId: number): void {
+    this.#managedTabs.delete(String(tabId));
     this.#frameDocuments.delete(tabId);
     this.#consoleBuffers.get(tabId)?.clear();
     this.#consoleBuffers.delete(tabId);
@@ -624,11 +688,17 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     tabs?.onUpdated?.addListener((tabId, changeInfo) => {
       if (changeInfo.url !== undefined) {
         const existing = this.#getDocument(tabId, 0);
-        if (!existing || existing.url !== changeInfo.url) {
+        if (!existing || existing.url !== changeInfo.url || !existing.nativeDocumentId) {
           this.#setDocument(
             tabId,
             0,
-            { documentId: this.#nextDocumentId(), url: changeInfo.url, origin: originOf(changeInfo.url) },
+            {
+              documentId: this.#nextDocumentId(),
+              url: changeInfo.url,
+              origin: originOf(changeInfo.url),
+              nativeDocumentId: false,
+              contentReadyToken: null,
+            },
             true,
           );
         }
@@ -656,8 +726,12 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       ["responseHeaders", "extraHeaders"],
     );
     webRequest?.onCompleted?.addListener((details) => this.#onCompleted(details), filter);
+    webRequest?.onErrorOccurred?.addListener((details) => this.#onErrorOccurred(details), filter);
 
     const tabGroups = this.#chrome.tabGroups;
+    tabGroups?.onRemoved?.addListener((group) => {
+      if (this.#ownedAkortGroupId === group.id) this.#ownedAkortGroupId = null;
+    });
     tabGroups?.onUpdated?.addListener((group) => {
       if (group.title !== AKORT_TAB_GROUP_TITLE) return;
       const tabs = this.#chrome.tabs;
@@ -669,39 +743,69 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     });
   }
 
+  setManagedTabs(tabIds: ReadonlySet<string>): void {
+    this.#managedTabs = new Set(tabIds);
+  }
+
+  async getActiveTab(): Promise<LiveTabIdentity | null> {
+    const tabs = this.#chrome.tabs;
+    if (!tabs) return null;
+    let candidates: ChromeTab[] = [];
+    try {
+      candidates = await tabs.query({ active: true, lastFocusedWindow: true });
+    } catch {
+      candidates = [];
+    }
+    if (candidates.length === 0) {
+      try {
+        candidates = await tabs.query({ active: true, currentWindow: true });
+      } catch {
+        candidates = [];
+      }
+    }
+    const active = candidates.find((tab) => tab.id !== undefined) ?? null;
+    if (!active || active.id === undefined) return null;
+    return this.getTabIdentity(String(active.id), "0");
+  }
+
+  async closeTab(tabId: string): Promise<void> {
+    const numericTabId = parseTabId(tabId);
+    if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
+    const tabs = this.#requireTabs();
+    await tabs.remove(numericTabId);
+  }
+
   async ensureAkortTabGroup(tabId: string): Promise<{ groupId: string; nativeGroupSupported: boolean }> {
     const numericTabId = parseTabId(tabId);
     if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
     const tabs = this.#requireTabs();
+    this.#managedTabs.add(String(numericTabId));
     const tabGroups = this.#requireTabGroups();
     if (typeof tabs.group !== "function") throw new Error("chrome.tabs.group is unavailable");
     const tab = await tabs.get(numericTabId);
     if (!tab) throw new Error(`tab not found: ${tabId}`);
-    let existing: ChromeTabGroup | undefined;
-    if (typeof tab.groupId === "number" && tab.groupId >= 0) {
+    let groupId: number | null = null;
+    if (this.#ownedAkortGroupId !== null) {
       try {
-        const current = await tabGroups.get(tab.groupId);
-        if (current && current.title === AKORT_TAB_GROUP_TITLE) existing = current;
+        const owned = await tabGroups.get(this.#ownedAkortGroupId);
+        if (
+          owned &&
+          owned.title === AKORT_TAB_GROUP_TITLE &&
+          (owned.windowId === undefined || tab.windowId === undefined || owned.windowId === tab.windowId)
+        ) {
+          groupId = owned.id;
+        } else {
+          this.#ownedAkortGroupId = null;
+        }
       } catch {
-        existing = undefined;
+        this.#ownedAkortGroupId = null;
       }
     }
-    if (!existing) {
-      const groups = await tabGroups.query({ title: AKORT_TAB_GROUP_TITLE });
-      existing = groups.find(
-        (group) =>
-          group.title === AKORT_TAB_GROUP_TITLE &&
-          (group.windowId === undefined || tab.windowId === undefined || group.windowId === tab.windowId),
-      );
-    }
-    let groupId: number;
-    if (existing) {
-      groupId = existing.id;
-      if (tab.groupId !== groupId) {
-        await tabs.group({ tabIds: [numericTabId], groupId });
-      }
-    } else {
+    if (groupId === null) {
       groupId = await tabs.group({ tabIds: [numericTabId] });
+      this.#ownedAkortGroupId = groupId;
+    } else if (tab.groupId !== groupId) {
+      await tabs.group({ tabIds: [numericTabId], groupId });
     }
     await tabGroups.update(groupId, { title: AKORT_TAB_GROUP_TITLE, color: "yellow" });
     return { groupId: String(groupId), nativeGroupSupported: true };
@@ -713,6 +817,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     const tabs = this.#chrome.tabs;
     const tabGroups = this.#chrome.tabGroups;
     if (!tabs || !tabGroups) return false;
+    if (this.#ownedAkortGroupId === null) return false;
     let tab: ChromeTab | undefined;
     try {
       tab = await tabs.get(numericTabId);
@@ -720,12 +825,42 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       return false;
     }
     if (!tab || typeof tab.groupId !== "number" || tab.groupId < 0) return false;
+    if (tab.groupId !== this.#ownedAkortGroupId) return false;
     try {
       const group = await tabGroups.get(tab.groupId);
       return group !== undefined && group.title === AKORT_TAB_GROUP_TITLE;
     } catch {
       return false;
     }
+  }
+
+  recordContentReady(tabId: string, frameId: string, token: string, origin: string): void {
+    const numericTabId = parseTabId(tabId);
+    const numericFrameId = parseFrameId(frameId);
+    if (numericTabId === null || numericFrameId === null) return;
+    if (token.length === 0) return;
+    const existing = this.#getDocument(numericTabId, numericFrameId);
+    if (!existing) {
+      if (numericFrameId !== 0) return;
+      this.#setDocument(
+        numericTabId,
+        0,
+        {
+          documentId: this.#nextDocumentId(),
+          url: "",
+          origin,
+          nativeDocumentId: false,
+          contentReadyToken: token,
+        },
+        true,
+      );
+      void this.#emitIdentityForTab(numericTabId, 0).catch(() => undefined);
+      return;
+    }
+    if (existing.origin.length > 0 && origin.length > 0 && existing.origin !== origin) return;
+    const updated: FrameDocument = { ...existing, contentReadyToken: token };
+    this.#setDocument(numericTabId, numericFrameId, updated, false);
+    void this.#emitIdentityForTab(numericTabId, numericFrameId).catch(() => undefined);
   }
 
   async getTabIdentity(tabId: string, frameId = "0"): Promise<LiveTabIdentity | null> {
@@ -757,6 +892,8 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       group_id: typeof tab.groupId === "number" && tab.groupId >= 0 ? tab.groupId : null,
       window_id: tab.windowId ?? null,
       active: tab.active ?? false,
+      ...(document.contentReadyToken !== null ? { document_token: document.contentReadyToken } : {}),
+      native_document_id: document.nativeDocumentId,
     };
   }
 
@@ -772,12 +909,18 @@ export class ChromePlatformAdapter implements BrowserPlatform {
 
   async createTab(url: string): Promise<LiveTabIdentity> {
     const tabs = this.#requireTabs();
-    const tab = await tabs.create({ url, active: true });
+    const tab = await tabs.create({ url, active: false });
     if (tab.id === undefined) throw new Error("created tab has no id");
     this.#setDocument(
       tab.id,
       0,
-      { documentId: this.#nextDocumentId(), url: tab.url ?? url, origin: originOf(tab.url ?? url) },
+      {
+        documentId: this.#nextDocumentId(),
+        url: tab.url ?? url,
+        origin: originOf(tab.url ?? url),
+        nativeDocumentId: false,
+        contentReadyToken: null,
+      },
       true,
     );
     const identity = await this.getTabIdentity(String(tab.id), "0");
@@ -795,7 +938,13 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     this.#setDocument(
       numericTabId,
       0,
-      { documentId: this.#nextDocumentId(), url: targetUrl, origin: originOf(targetUrl) },
+      {
+        documentId: this.#nextDocumentId(),
+        url: targetUrl,
+        origin: originOf(targetUrl),
+        nativeDocumentId: false,
+        contentReadyToken: null,
+      },
       true,
     );
     const identity = await this.getTabIdentity(String(numericTabId), "0");
@@ -804,34 +953,63 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     return identity;
   }
 
-  async resizeWindow(tabId: string, width: number, height: number): Promise<{ width: number; height: number }> {
+  async resizeWindow(
+    tabId: string,
+    width: number,
+    height: number,
+    signal?: AbortSignal,
+  ): Promise<{ width: number; height: number }> {
+    throwIfAborted(signal);
     const numericTabId = parseTabId(tabId);
     if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
     const tabs = this.#requireTabs();
     const windows = this.#requireWindows();
     const tab = await tabs.get(numericTabId);
+    throwIfAborted(signal);
     if (!tab || typeof tab.windowId !== "number") throw new Error(`tab has no window: ${tabId}`);
     const updated = await windows.update(tab.windowId, { width, height });
+    throwIfAborted(signal);
     return {
       width: updated?.width ?? width,
       height: updated?.height ?? height,
     };
   }
 
-  async captureScreenshot(tabId: string, options?: ScreenshotOptions): Promise<Screenshot> {
+  async captureScreenshot(tabId: string, options?: ScreenshotOptions, signal?: AbortSignal): Promise<Screenshot> {
+    throwIfAborted(signal);
     const numericTabId = parseTabId(tabId);
     if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
     const tabs = this.#requireTabs();
     if (typeof tabs.captureVisibleTab !== "function") throw new Error("chrome.tabs.captureVisibleTab is unavailable");
     const tab = await tabs.get(numericTabId);
+    throwIfAborted(signal);
     if (!tab) throw new Error(`tab not found: ${tabId}`);
+    const windowId = tab.windowId;
+    if (typeof windowId !== "number") throw new Error(`tab has no window: ${tabId}`);
     if (tab.active === false) {
       await tabs.update(numericTabId, { active: true });
+      throwIfAborted(signal);
     }
+    const beforeActive = (await tabs.query({ active: true, windowId })).find((candidate) => candidate.id === numericTabId);
+    throwIfAborted(signal);
+    if (!beforeActive) throw new ProtocolError("identity_mismatch", `tab ${tabId} is not the active tab in window ${windowId}`);
+    const beforeDocument = this.#getDocument(numericTabId, 0);
+    const beforeUrl = beforeActive.url ?? "";
     const format = options?.format === "jpeg" ? "jpeg" : "png";
     const captureOptions: { format: "png" | "jpeg"; quality?: number } = { format };
     if (typeof options?.quality === "number") captureOptions.quality = options.quality;
-    const dataUrl = await tabs.captureVisibleTab(tab.windowId, captureOptions);
+    const dataUrl = await tabs.captureVisibleTab(windowId, captureOptions);
+    throwIfAborted(signal);
+    const afterActive = (await tabs.query({ active: true, windowId })).find((candidate) => candidate.id === numericTabId);
+    throwIfAborted(signal);
+    if (!afterActive) throw new ProtocolError("identity_mismatch", `active tab changed during screenshot in window ${windowId}`);
+    if ((afterActive.url ?? "") !== beforeUrl) {
+      throw new ProtocolError("identity_mismatch", `tab ${tabId} navigated during screenshot`);
+    }
+    const afterDocument = this.#getDocument(numericTabId, 0);
+    if (afterDocument && beforeDocument && afterDocument.documentId !== beforeDocument.documentId) {
+      throw new ProtocolError("identity_mismatch", `tab ${tabId} document changed during screenshot`);
+    }
     const marker = "base64,";
     const markerIndex = dataUrl.indexOf(marker);
     const dataBase64 = markerIndex >= 0 ? dataUrl.slice(markerIndex + marker.length) : dataUrl;
@@ -853,7 +1031,11 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
     if (numericFrameId === null) throw new Error(`invalid frame id: ${frameId}`);
     const tabs = this.#requireTabs();
-    const response = await raceAbort(tabs.sendMessage(numericTabId, message, { frameId: numericFrameId }), signal);
+    const document = this.#getDocument(numericTabId, numericFrameId);
+    const nativeDocId = document?.nativeDocumentId === true ? document.documentId : undefined;
+    const options: { frameId: number; documentId?: string } = { frameId: numericFrameId };
+    if (nativeDocId !== undefined) options.documentId = nativeDocId;
+    const response = await raceAbort(tabs.sendMessage(numericTabId, message, options), signal);
     return response as T;
   }
 
@@ -871,35 +1053,24 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     if (numericFrameId === null) throw new Error(`invalid frame id: ${frameId}`);
     if (documentId.length === 0) throw new Error("document id is required");
     const scripting = this.#requireScripting();
-
-    const inject = (includeDocumentIds: boolean): Promise<ChromeInjectionResult[]> => {
-      const target: ChromeInjectionTarget = {
-        tabId: numericTabId,
-        frameIds: [numericFrameId],
-        ...(includeDocumentIds ? { documentIds: [documentId] } : {}),
-      };
-      return raceAbort(
-        scripting.executeScript({
-          target,
-          func: runPageSource,
-          args: [code],
-          world: "MAIN",
-        }),
-        signal,
-      );
-    };
-
-    let results: ChromeInjectionResult[];
-    try {
-      results = await inject(true);
-    } catch (error) {
-      if (!isUnsupportedDocumentIdsError(error)) throw error;
-      const current = this.#getDocument(numericTabId, numericFrameId);
-      if (!current || current.documentId !== documentId) {
-        throw new Error(`script document mismatch: expected ${documentId}, current is ${current?.documentId ?? "none"}`);
-      }
-      results = await inject(false);
+    const document = this.#getDocument(numericTabId, numericFrameId);
+    if (!document || document.documentId !== documentId) {
+      throw new ProtocolError("identity_mismatch", `script document mismatch: expected ${documentId}, current is ${document?.documentId ?? "none"}`);
     }
+    if (document.nativeDocumentId !== true) {
+      throw new ProtocolError("tool_unavailable", "Atomic documentId pinning unavailable for script execution");
+    }
+
+    const results = await raceAbort(
+      scripting.executeScript({
+        target: { tabId: numericTabId, documentIds: [documentId] },
+        func: runPageSource,
+        args: [code],
+        world: "MAIN",
+      }),
+      signal,
+    );
+    if (signal.aborted) throw abortReason(signal);
     if (results.length === 0) throw new Error("script execution returned no result");
     const result = results[0];
     if (!result) throw new Error("script execution returned no result");

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { BindingIdentity } from "../core/protocol";
+import type { LiveTabIdentity } from "../core/platform";
+import type { BindingIdentity, TabAttachment } from "../core/protocol";
 import type { PopupRequest, PopupResponse, PopupStatusSnapshot } from "../core/runtime";
+
+type ActiveTabView = LiveTabIdentity & {
+  attachment?: TabAttachment | null;
+  bound?: boolean;
+};
 
 interface PopupRuntime {
   sendMessage?(message: unknown, callback?: (response: unknown) => void): unknown;
@@ -25,19 +31,12 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   );
 }
 
-function activeRuntime(): { runtime: PopupRuntime; isBrowserNamespace: boolean } | null {
-  const globals = runtimeGlobals();
-  if (globals.browser?.runtime) return { runtime: globals.browser.runtime, isBrowserNamespace: true };
-  if (globals.chrome?.runtime) return { runtime: globals.chrome.runtime, isBrowserNamespace: false };
-  return null;
-}
-
 function sendPopup(message: PopupRequest): Promise<PopupResponse> {
-  const api = activeRuntime();
-  const runtime = api?.runtime;
-  const sendMessage = runtime?.sendMessage?.bind(runtime);
-  if (!runtime || !sendMessage) return Promise.reject(new Error("Extension runtime is unavailable"));
-  const isBrowserNamespace = api?.isBrowserNamespace === true;
+  const globals = runtimeGlobals();
+  const browserRuntime = globals.browser?.runtime;
+  const chromeRuntime = globals.chrome?.runtime;
+  const runtime = browserRuntime ?? chromeRuntime;
+  if (!runtime?.sendMessage) return Promise.reject(new Error("Extension runtime is unavailable"));
   return new Promise<PopupResponse>((resolve, reject) => {
     let settled = false;
     const finish = (response: unknown) => {
@@ -60,13 +59,14 @@ function sendPopup(message: PopupRequest): Promise<PopupResponse> {
       reject(error instanceof Error ? error : new Error(String(error)));
     };
     try {
-      if (isBrowserNamespace) {
-        const result = sendMessage(message);
+      if (browserRuntime !== undefined) {
+        // Firefox's Promise API treats a second argument as extensionId, not a callback.
+        const result = browserRuntime.sendMessage!(message);
         if (isPromiseLike(result)) result.then(finish, fail);
         else finish(result);
         return;
       }
-      const result = sendMessage(message, finish);
+      const result = chromeRuntime!.sendMessage!(message, finish);
       if (isPromiseLike(result)) result.then(finish, fail);
     } catch (error) {
       fail(error);
@@ -125,14 +125,32 @@ function bindingsForTab(tabId: string | undefined): BindingIdentity[] {
   return lastStatus.bindings.filter((binding) => binding.tab_id === tabId);
 }
 
-function attachmentLabel(binding: BindingIdentity | undefined): { text: string; className: string; attached: boolean } {
-  if (binding?.attachment === "user_attached") {
-    return { text: "User attached", className: "badge badge-blue", attached: true };
+function attachmentLabel(
+  attachment: TabAttachment | null,
+  bound: boolean,
+): { text: string; className: string; attached: boolean } {
+  if (attachment === "user_attached") {
+    return bound
+      ? { text: "User attached", className: "badge badge-blue", attached: true }
+      : { text: "User attached (idle)", className: "badge badge-blue", attached: true };
   }
-  if (binding !== undefined) {
+  if (attachment === "akort_tab_group") {
+    return { text: "Akort group", className: "badge badge-amber", attached: true };
+  }
+  if (bound) {
     return { text: "Akort group", className: "badge badge-amber", attached: true };
   }
   return { text: "Not attached", className: "badge badge-neutral", attached: false };
+}
+
+function activeTabAttachment(active: ActiveTabView | null, activeBindings: BindingIdentity[]): TabAttachment | null {
+  if (active !== null && active.attachment !== undefined && active.attachment !== null) return active.attachment;
+  return activeBindings[0]?.attachment ?? null;
+}
+
+function activeTabBound(active: ActiveTabView | null, activeBindings: BindingIdentity[]): boolean {
+  if (activeBindings.length > 0) return true;
+  return active !== null && active.bound === true;
 }
 
 function stopSummary(response: PopupResponse): string {
@@ -171,9 +189,12 @@ function renderStatus(status: PopupStatusSnapshot): void {
     setStatus("Native host is disconnected. Start Akort's browser host, then click Reconnect.", "error");
   }
 
-  const active = status.active_tab;
+  const active = status.active_tab as ActiveTabView | null;
   const activeBindings = bindingsForTab(active?.tab_id);
-  const attachment = attachmentLabel(activeBindings[0]);
+  const attachment = attachmentLabel(
+    activeTabAttachment(active, activeBindings),
+    activeTabBound(active, activeBindings),
+  );
 
   attachmentBadge.textContent = attachment.text;
   attachmentBadge.className = attachment.className;
@@ -296,9 +317,10 @@ reconnectButton.addEventListener("click", () => {
 });
 
 toggleAttachButton.addEventListener("click", () => {
-  const active = lastStatus?.active_tab ?? null;
+  const active = lastStatus?.active_tab as ActiveTabView | null;
   if (active === null) return;
-  if (bindingsForTab(active.tab_id).length > 0) {
+  const activeBindings = bindingsForTab(active.tab_id);
+  if (activeTabAttachment(active, activeBindings) !== null || activeBindings.length > 0) {
     void runAction({ type: "POPUP_DETACH_TAB", tab_id: active.tab_id }, () => "Detached current tab.");
   } else {
     void runAction({ type: "POPUP_ATTACH_ACTIVE_TAB" }, () => "Attached current tab. Agents can now bind to it.");

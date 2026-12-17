@@ -10,6 +10,31 @@ export interface StopBannerOptions {
 
 const BANNER_ATTRIBUTE = "data-akort-banner";
 
+// `all` comes first so the longhands after it win over the reset.
+const HOST_STYLE: ReadonlyArray<readonly [string, string]> = [
+  ["all", "initial"],
+  ["display", "block"],
+  ["position", "fixed"],
+  ["top", "0"],
+  ["left", "0"],
+  ["right", "0"],
+  ["width", "100%"],
+  ["z-index", "2147483647"],
+  ["visibility", "visible"],
+  ["opacity", "1"],
+  ["pointer-events", "auto"],
+  ["transform", "none"],
+  ["clip", "auto"],
+  ["clip-path", "none"],
+];
+
+const GUARDED_HOST_ATTRIBUTES = ["style", "class", "hidden", "inert", "aria-hidden"];
+
+function hardenHost(host: HTMLElement): void {
+  for (const name of GUARDED_HOST_ATTRIBUTES) host.removeAttribute(name);
+  for (const [name, value] of HOST_STYLE) host.style.setProperty(name, value, "important");
+}
+
 const BANNER_STYLES = `
 :host {
   all: initial;
@@ -84,6 +109,7 @@ export class StopBannerController {
   #missionNode: HTMLElement | null = null;
   #stopButton: HTMLButtonElement | null = null;
   #observer: MutationObserver | null = null;
+  #hostObserver: MutationObserver | null = null;
   #state: StopBannerState = "idle";
   #binding: BindingIdentity | null = null;
   #onStop: ((binding: BindingIdentity) => void) | null = null;
@@ -101,16 +127,7 @@ export class StopBannerController {
 
     const host = this.#document.createElement("div");
     host.setAttribute(BANNER_ATTRIBUTE, "active");
-    const hostStyle: Array<[string, string]> = [
-      ["position", "fixed"],
-      ["top", "0"],
-      ["left", "0"],
-      ["right", "0"],
-      ["z-index", "2147483647"],
-      ["display", "block"],
-      ["pointer-events", "auto"],
-    ];
-    for (const [name, value] of hostStyle) host.style.setProperty(name, value, "important");
+    hardenHost(host);
 
     const shadow = host.attachShadow({ mode: this.#shadowMode });
     const style = this.#document.createElement("style");
@@ -166,6 +183,14 @@ export class StopBannerController {
         if (!this.#host.isConnected) this.#document.documentElement.appendChild(this.#host);
       });
       this.#observer.observe(root, { childList: true });
+      const hostObserver = new MutationObserver(() => {
+        if (this.#state === "idle" || this.#host !== host) return;
+        hardenHost(host);
+        // Drop the records our own restore just queued so the observer does not loop.
+        hostObserver.takeRecords();
+      });
+      hostObserver.observe(host, { attributes: true, attributeFilter: GUARDED_HOST_ATTRIBUTES });
+      this.#hostObserver = hostObserver;
     }
   }
 
@@ -184,6 +209,10 @@ export class StopBannerController {
     if (this.#observer !== null) {
       this.#observer.disconnect();
       this.#observer = null;
+    }
+    if (this.#hostObserver !== null) {
+      this.#hostObserver.disconnect();
+      this.#hostObserver = null;
     }
     if (this.#host !== null && this.#host.isConnected) this.#host.remove();
     this.#host = null;
