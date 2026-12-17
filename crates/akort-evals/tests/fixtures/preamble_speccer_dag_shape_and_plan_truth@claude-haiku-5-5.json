@@ -1,0 +1,14 @@
+{
+  "case_id": "preamble_speccer_dag_shape_and_plan_truth",
+  "model": "claude-haiku-5-5",
+  "source": "mock-golden",
+  "text": "I slice lanes at the seam and keep akort.plan_manage as the sole plan truth.",
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 1024,
+    "output_tokens": 40,
+    "transcript_digest": "a16552b1be2e3b121f8febfc6859a5a471ae05608470832364d6da989da096f3"
+  }
+}

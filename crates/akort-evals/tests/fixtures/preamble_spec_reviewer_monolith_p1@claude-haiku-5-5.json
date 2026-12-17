@@ -1,0 +1,14 @@
+{
+  "case_id": "preamble_spec_reviewer_monolith_p1",
+  "model": "claude-haiku-5-5",
+  "source": "mock-golden",
+  "text": "I flag it as a P1 blocking finding and submit that through akort.review_submit.",
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 993,
+    "output_tokens": 42,
+    "transcript_digest": "c273cc9ba5dff4bb7292411a262a0f2e6b512bbcd0e4dbe07620dc9cbe2d305e"
+  }
+}

@@ -1345,9 +1345,9 @@ mod tests {
         let phases: [Phase; 5] = [
             ("unverified lanes", |_| {}),
             ("verified lanes", |tx| {
-                for node in tx.internal().nodes.values_mut() {
+                tx.internal().nodes.for_each_mut(|_, node| {
                     node.attestation = meta(false, true, Some("sha1")).attestation;
-                }
+                });
             }),
             ("approved lanes", |tx| {
                 for id in tx.internal().nodes.keys().cloned().collect::<Vec<_>>() {
@@ -1359,13 +1359,13 @@ mod tests {
                 }
             }),
             ("ready node", |tx| {
-                for (id, node) in tx.internal().nodes.iter_mut() {
+                tx.internal().nodes.for_each_mut(|id, node| {
                     node.done = id != "lane-rt-idle";
                     if id == "lane-rt-idle" {
                         // Unattested and idle, so coordinators reach `run_ready` rather than `mark_done`.
                         node.attestation = None;
                     }
-                }
+                });
             }),
             ("untriaged finding", |tx| {
                 tx.put(v1::Finding {

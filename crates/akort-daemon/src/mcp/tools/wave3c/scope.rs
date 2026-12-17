@@ -875,7 +875,7 @@ pub(in crate::mcp::tools) mod tests {
         let node = ids::NODE_LOCATION_STREAM;
         daemon
             .host(move |tx| {
-                let meta = tx.internal().nodes.entry(node.to_owned()).or_default();
+                let mut meta = tx.internal().nodes.entry(node.to_owned()).or_default();
                 meta.attestation = Some(crate::state::Attestation {
                     head_sha: "abc".into(),
                     attempt_id: format!("{node}@abc"),

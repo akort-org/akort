@@ -1,0 +1,14 @@
+{
+  "case_id": "preamble_lead_anti_monolith",
+  "model": "claude-haiku-5-5",
+  "source": "mock-golden",
+  "text": "I slice a thin seam, fan out disjoint parallel lanes, then wire up thinly.",
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 1383,
+    "output_tokens": 39,
+    "transcript_digest": "edc50b09a7b2a0ae1797d079a9c27d406f5cc8e0f53da1724ac1ebd506fa63f7"
+  }
+}

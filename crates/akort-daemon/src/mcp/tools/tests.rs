@@ -123,11 +123,24 @@ fn eleven_role_tool_counts_budgets_and_determinism_match_doc_07() {
             role.as_str()
         );
         let tokens = estimate_schema_tokens(&tools_first);
+        if role == CanonicalRole::Lead {
+            println!("F183 Lead schema tokens = {tokens}");
+        }
         assert!(
             tokens <= max_tokens,
             "role {} schema tokens {tokens} exceeded cap {max_tokens}",
             role.as_str()
         );
+        if matches!(
+            role,
+            CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead
+        ) {
+            assert!(
+                tokens <= 2_750,
+                "role {} schema tokens {tokens} exceeded F183 cap 2750",
+                role.as_str()
+            );
+        }
         let catalog_names: Vec<_> = catalog::tools_for_role(role)
             .iter()
             .map(|(tool, _)| tool.name())
@@ -230,17 +243,21 @@ fn merged_tool_action_enums_narrow_by_access() {
     assert!(root_plan.contains(&"lane_inspect".into()));
     assert!(root_plan.contains(&"review_delta".into()));
     assert!(root_plan.contains(&"compact_plan".into()));
+    assert!(root_plan.contains(&"validate".into()));
     let lead_plan = plan(&lead);
     assert!(lead_plan.contains(&"edit_node".into()) && lead_plan.contains(&"lane_inspect".into()));
+    assert!(lead_plan.contains(&"validate".into()));
     assert!(!lead_plan.contains(&"compact_plan".into()));
-    assert_eq!(lead_plan, plan(&sub));
+    let sub_plan = plan(&sub);
+    assert!(sub_plan.contains(&"validate".into()));
+    assert_eq!(lead_plan, sub_plan);
     let worker_plan = plan(&implementer);
     assert!(worker_plan.contains(&"lane_inspect".into()));
-    assert!(
-        worker_plan
-            .iter()
-            .all(|a| a.starts_with("list_") || a.starts_with("get_") || a == "lane_inspect")
-    );
+    assert!(worker_plan.contains(&"validate".into()));
+    assert!(worker_plan.iter().all(|a| a.starts_with("list_")
+        || a.starts_with("get_")
+        || a == "lane_inspect"
+        || a == "validate"));
 
     assert_eq!(
         enum_of(find(&implementer, "akort.docs"), "action"),

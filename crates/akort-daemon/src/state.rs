@@ -2,10 +2,11 @@
 //! prost record) persisted in SQLite and rebuilt on open; `InternalState` holds host-only policy state.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Deref, DerefMut};
 
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::DaemonError;
 
@@ -22,11 +23,314 @@ pub struct CapabilityRow {
     pub capability: Option<v1::Capability>,
 }
 
+fn insert_secondary(index: &mut BTreeMap<String, BTreeSet<String>>, bucket: &str, key: &str) {
+    if bucket.is_empty() {
+        return;
+    }
+    index
+        .entry(bucket.to_owned())
+        .or_default()
+        .insert(key.to_owned());
+}
+
+fn remove_secondary(index: &mut BTreeMap<String, BTreeSet<String>>, bucket: &str, key: &str) {
+    if bucket.is_empty() {
+        return;
+    }
+    let empty = index.get_mut(bucket).is_some_and(|keys| {
+        keys.remove(key);
+        keys.is_empty()
+    });
+    if empty {
+        index.remove(bucket);
+    }
+}
+
+/// Edge table with an eagerly maintained `node_id -> incident edge keys` secondary index.
+#[derive(Debug, Default, Clone)]
+pub struct IndexedEdgeTable {
+    rows: BTreeMap<String, v1::Edge>,
+    by_node: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Deref for IndexedEdgeTable {
+    type Target = BTreeMap<String, v1::Edge>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl IndexedEdgeTable {
+    pub fn insert(&mut self, key: String, value: v1::Edge) -> Option<v1::Edge> {
+        let previous = self.rows.insert(key.clone(), value.clone());
+        if let Some(old) = &previous {
+            remove_secondary(&mut self.by_node, &old.prerequisite_id, &key);
+            remove_secondary(&mut self.by_node, &old.dependent_id, &key);
+        }
+        insert_secondary(&mut self.by_node, &value.prerequisite_id, &key);
+        insert_secondary(&mut self.by_node, &value.dependent_id, &key);
+        previous
+    }
+
+    pub fn remove(&mut self, key: &str) -> Option<v1::Edge> {
+        let previous = self.rows.remove(key)?;
+        remove_secondary(&mut self.by_node, &previous.prerequisite_id, key);
+        remove_secondary(&mut self.by_node, &previous.dependent_id, key);
+        Some(previous)
+    }
+
+    pub fn incident_edge_ids(&self, node_id: &str) -> impl Iterator<Item = &str> {
+        self.by_node
+            .get(node_id)
+            .into_iter()
+            .flat_map(|keys| keys.iter().map(String::as_str))
+    }
+}
+
+/// File-lock table with an eagerly maintained `holder_lane_id -> lock keys` secondary index.
+#[derive(Debug, Default, Clone)]
+pub struct IndexedFileLockTable {
+    rows: BTreeMap<String, v1::FileLock>,
+    by_holder: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Deref for IndexedFileLockTable {
+    type Target = BTreeMap<String, v1::FileLock>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl IndexedFileLockTable {
+    pub fn insert(&mut self, key: String, value: v1::FileLock) -> Option<v1::FileLock> {
+        let previous = self.rows.insert(key.clone(), value.clone());
+        if let Some(old) = &previous {
+            remove_secondary(&mut self.by_holder, &old.holder_lane_id, &key);
+        }
+        insert_secondary(&mut self.by_holder, &value.holder_lane_id, &key);
+        previous
+    }
+
+    pub fn remove(&mut self, key: &str) -> Option<v1::FileLock> {
+        let previous = self.rows.remove(key)?;
+        remove_secondary(&mut self.by_holder, &previous.holder_lane_id, key);
+        Some(previous)
+    }
+
+    pub fn lock_keys_for_holder(&self, holder_lane_id: &str) -> impl Iterator<Item = &str> {
+        self.by_holder
+            .get(holder_lane_id)
+            .into_iter()
+            .flat_map(|keys| keys.iter().map(String::as_str))
+    }
+}
+
+/// `InternalState::nodes` map with an eagerly maintained `mission_id -> node_ids` secondary index.
+///
+/// Every mutable entry point (`insert`, `remove`, `modify`, `get_mut`, `entry().or_default()`,
+/// `for_each_mut`) maintains `by_mission` synchronously on write via panic-safe RAII guards, so
+/// `node_ids_for_mission` is a zero-copy, lock-free borrowed iterator under `state.read()`.
+#[derive(Debug, Default, Clone)]
+pub struct NodeMetaTable {
+    rows: BTreeMap<String, NodeMeta>,
+    by_mission: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl PartialEq for NodeMetaTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows
+    }
+}
+
+impl Eq for NodeMetaTable {}
+
+impl Deref for NodeMetaTable {
+    type Target = BTreeMap<String, NodeMeta>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl<'a> IntoIterator for &'a NodeMetaTable {
+    type Item = (&'a String, &'a NodeMeta);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, NodeMeta>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.rows.iter()
+    }
+}
+
+impl Serialize for NodeMetaTable {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.rows.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for NodeMetaTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let rows = BTreeMap::<String, NodeMeta>::deserialize(deserializer)?;
+        let mut by_mission = BTreeMap::new();
+        for (id, meta) in &rows {
+            insert_secondary(&mut by_mission, &meta.mission_id, id);
+        }
+        Ok(Self { rows, by_mission })
+    }
+}
+
+/// Panic-safe RAII guard that reconciles `NodeMetaTable::by_mission` on drop if `mission_id` changed.
+pub struct NodeMetaGuard<'a> {
+    table: &'a mut NodeMetaTable,
+    id: String,
+    old_mission: String,
+}
+
+impl Deref for NodeMetaGuard<'_> {
+    type Target = NodeMeta;
+
+    fn deref(&self) -> &Self::Target {
+        self.table
+            .rows
+            .get(&self.id)
+            .expect("guarded node meta exists")
+    }
+}
+
+impl DerefMut for NodeMetaGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.table
+            .rows
+            .get_mut(&self.id)
+            .expect("guarded node meta exists")
+    }
+}
+
+impl Drop for NodeMetaGuard<'_> {
+    fn drop(&mut self) {
+        let new_mission = self
+            .table
+            .rows
+            .get(&self.id)
+            .map(|meta| meta.mission_id.clone())
+            .unwrap_or_default();
+        if new_mission != self.old_mission {
+            remove_secondary(&mut self.table.by_mission, &self.old_mission, &self.id);
+            insert_secondary(&mut self.table.by_mission, &new_mission, &self.id);
+        }
+    }
+}
+
+pub struct NodeMetaEntry<'a> {
+    table: &'a mut NodeMetaTable,
+    id: String,
+}
+
+impl<'a> NodeMetaEntry<'a> {
+    pub fn or_default(self) -> NodeMetaGuard<'a> {
+        let old_mission = self
+            .table
+            .rows
+            .get(&self.id)
+            .map(|meta| meta.mission_id.clone())
+            .unwrap_or_default();
+        self.table.rows.entry(self.id.clone()).or_default();
+        NodeMetaGuard {
+            table: self.table,
+            id: self.id,
+            old_mission,
+        }
+    }
+}
+
+impl NodeMetaTable {
+    pub fn insert(&mut self, id: String, meta: NodeMeta) -> Option<NodeMeta> {
+        let mission = meta.mission_id.clone();
+        let previous = self.rows.insert(id.clone(), meta);
+        if let Some(old) = &previous {
+            remove_secondary(&mut self.by_mission, &old.mission_id, &id);
+        }
+        insert_secondary(&mut self.by_mission, &mission, &id);
+        previous
+    }
+
+    pub fn remove(&mut self, id: &str) -> Option<NodeMeta> {
+        let previous = self.rows.remove(id)?;
+        remove_secondary(&mut self.by_mission, &previous.mission_id, id);
+        Some(previous)
+    }
+
+    /// Scoped mutation helper using the panic-safe RAII guard so `by_mission` stays exact even on unwind.
+    pub fn modify<R>(&mut self, id: &str, f: impl FnOnce(&mut NodeMeta) -> R) -> Option<R> {
+        let mut guard = self.get_mut(id)?;
+        Some(f(&mut guard))
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<NodeMetaGuard<'_>> {
+        let old_mission = self.rows.get(id)?.mission_id.clone();
+        Some(NodeMetaGuard {
+            table: self,
+            id: id.to_owned(),
+            old_mission,
+        })
+    }
+
+    pub fn entry(&mut self, id: String) -> NodeMetaEntry<'_> {
+        NodeMetaEntry { table: self, id }
+    }
+
+    /// Iterates every node mutably through `NodeMetaGuard`, keeping `by_mission` exact even on unwind.
+    pub fn for_each_mut(&mut self, mut f: impl FnMut(&str, &mut NodeMeta)) {
+        let ids: Vec<String> = self.rows.keys().cloned().collect();
+        for id in ids {
+            let _ = self.modify(&id, |meta| f(&id, meta));
+        }
+    }
+
+    /// Zero-copy borrowed iterator over the mission's node IDs in deterministic sorted order.
+    pub fn node_ids_for_mission(&self, mission_id: &str) -> impl Iterator<Item = &str> {
+        self.by_mission
+            .get(mission_id)
+            .into_iter()
+            .flat_map(|ids| ids.iter().map(String::as_str))
+    }
+}
+
+pub enum TableMut<'a, T> {
+    Map(&'a mut BTreeMap<String, T>),
+    Indexed {
+        tables: &'a mut Tables,
+        insert_fn: fn(&mut Tables, String, T) -> Option<T>,
+        remove_fn: fn(&mut Tables, &str) -> Option<T>,
+    },
+}
+
+impl<T> TableMut<'_, T> {
+    pub fn insert(self, key: String, value: T) -> Option<T> {
+        match self {
+            Self::Map(map) => map.insert(key, value),
+            Self::Indexed {
+                tables, insert_fn, ..
+            } => insert_fn(tables, key, value),
+        }
+    }
+
+    pub fn remove(self, key: &str) -> Option<T> {
+        match self {
+            Self::Map(map) => map.remove(key),
+            Self::Indexed {
+                tables, remove_fn, ..
+            } => remove_fn(tables, key),
+        }
+    }
+}
+
 pub trait Entity: prost::Message + Default + Clone + Send + Sync + 'static {
     const KIND: &'static str;
     fn key(&self) -> String;
     fn table(tables: &Tables) -> &BTreeMap<String, Self>;
-    fn table_mut(tables: &mut Tables) -> &mut BTreeMap<String, Self>;
+    fn table_mut(tables: &mut Tables) -> TableMut<'_, Self>;
     fn change(&self) -> Option<Change> {
         None
     }
@@ -40,11 +344,33 @@ pub fn ref_id(value: &Option<v1::Ref>) -> String {
     value.as_ref().map(|r| r.id.clone()).unwrap_or_default()
 }
 
+macro_rules! table_field_ty {
+    ($ty:ty) => {
+        BTreeMap<String, $ty>
+    };
+    ($ty:ty, $store:ty) => {
+        $store
+    };
+}
+
+macro_rules! table_mut_expr {
+    ($tables:ident, $field:ident) => {
+        TableMut::Map(&mut $tables.$field)
+    };
+    ($tables:ident, $field:ident, $store:ty) => {
+        TableMut::Indexed {
+            tables: $tables,
+            insert_fn: |t, k, v| t.$field.insert(k, v),
+            remove_fn: |t, k| t.$field.remove(k),
+        }
+    };
+}
+
 macro_rules! tables {
-    ($($field:ident : $ty:ty => $kind:literal, |$v:ident| $key:expr $(, change $variant:ident)? $(, admit $admit:path)? ;)*) => {
+    ($($field:ident : $ty:ty => $kind:literal, |$v:ident| $key:expr $(, change $variant:ident)? $(, admit $admit:path)? $(, indexed $store:ty)? ;)*) => {
         #[derive(Debug, Default, Clone)]
         pub struct Tables {
-            $(pub $field: BTreeMap<String, $ty>,)*
+            $(pub $field: table_field_ty!($ty $(, $store)?),)*
         }
 
         $(
@@ -57,8 +383,8 @@ macro_rules! tables {
                 fn table(tables: &Tables) -> &BTreeMap<String, Self> {
                     &tables.$field
                 }
-                fn table_mut(tables: &mut Tables) -> &mut BTreeMap<String, Self> {
-                    &mut tables.$field
+                fn table_mut(tables: &mut Tables) -> TableMut<'_, Self> {
+                    table_mut_expr!(tables, $field $(, $store)?)
                 }
                 $(fn change(&self) -> Option<Change> {
                     Some(Change::$variant(self.clone()))
@@ -106,10 +432,10 @@ tables! {
     tree_milestones: v1::Milestone => "tree_milestones", |v| ref_id(&v.r#ref);
     watchers: v1::Watcher => "watchers", |v| ref_id(&v.r#ref);
     plan_nodes: v1::PlanNode => "plan_nodes", |v| v.id.clone(), change PlanNode;
-    edges: v1::Edge => "edges", |v| ref_id(&v.r#ref), change Edge;
+    edges: v1::Edge => "edges", |v| ref_id(&v.r#ref), change Edge, indexed IndexedEdgeTable;
     findings: v1::Finding => "findings", |v| ref_id(&v.r#ref), change Finding;
     milestones: v1::MilestoneSummary => "milestones", |v| ref_id(&v.r#ref);
-    file_locks: v1::FileLock => "file_locks", |v| ref_id(&v.r#ref);
+    file_locks: v1::FileLock => "file_locks", |v| ref_id(&v.r#ref), indexed IndexedFileLockTable;
     landing_stages: v1::LandingStage => "landing_stages", |v| ref_id(&v.r#ref);
     structural_changes: v1::StructuralChange => "structural_changes", |v| ref_id(&v.r#ref);
     prs: v1::PullRequest => "prs", |v| ref_id(&v.r#ref), change PullRequest;
@@ -682,7 +1008,7 @@ pub struct InternalState {
     pub sequence: u64,
     pub agent_ordinal: u64,
     pub agents: BTreeMap<String, AgentMeta>,
-    pub nodes: BTreeMap<String, NodeMeta>,
+    pub nodes: NodeMetaTable,
     #[serde(default)]
     pub node_design_adoption: BTreeMap<String, NodeDesignAdoption>,
     pub accounts: BTreeMap<String, AccountMeta>,
@@ -931,5 +1257,64 @@ mod tests {
                 truncated_rows: 0,
             }
         );
+    }
+
+    #[test]
+    fn node_meta_table_reindexes_mission_id_across_every_mutable_api() {
+        let mut table = NodeMetaTable::default();
+        table.insert(
+            "n1".into(),
+            NodeMeta {
+                mission_id: "m1".into(),
+                ..Default::default()
+            },
+        );
+        fn ids<'a>(t: &'a NodeMetaTable, m: &str) -> Vec<&'a str> {
+            t.node_ids_for_mission(m).collect()
+        }
+        assert_eq!(ids(&table, "m1"), vec!["n1"]);
+        assert!(ids(&table, "m2").is_empty());
+
+        // Scoped modify helper re-indexes immediately.
+        table.modify("n1", |meta| meta.mission_id = "m2".into());
+        assert!(ids(&table, "m1").is_empty());
+        assert_eq!(ids(&table, "m2"), vec!["n1"]);
+
+        // Direct get_mut RAII guard re-indexes on drop.
+        table.get_mut("n1").expect("n1").mission_id = "m3".into();
+        assert!(ids(&table, "m2").is_empty());
+        assert_eq!(ids(&table, "m3"), vec!["n1"]);
+
+        // entry().or_default() RAII guard re-indexes on drop.
+        table.entry("n2".into()).or_default().mission_id = "m3".into();
+        assert_eq!(ids(&table, "m3"), vec!["n1", "n2"]);
+
+        // for_each_mut re-indexes every modified node.
+        table.for_each_mut(|_, meta| meta.mission_id = "m4".into());
+        assert!(ids(&table, "m3").is_empty());
+        assert_eq!(ids(&table, "m4"), vec!["n1", "n2"]);
+
+        // F490: unwinding during modify or while holding NodeMetaGuard still reconciles by_mission.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            table.modify("n1", |meta| {
+                meta.mission_id = "m5".into();
+                panic!("boom inside modify");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(ids(&table, "m4"), vec!["n2"]);
+        assert_eq!(ids(&table, "m5"), vec!["n1"]);
+
+        let panicked_guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = table.get_mut("n2").expect("n2");
+            guard.mission_id = "m5".into();
+            panic!("boom while holding guard");
+        }));
+        assert!(panicked_guard.is_err());
+        assert!(ids(&table, "m4").is_empty());
+        assert_eq!(ids(&table, "m5"), vec!["n1", "n2"]);
+
+        table.remove("n1");
+        assert_eq!(ids(&table, "m5"), vec!["n2"]);
     }
 }

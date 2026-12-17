@@ -854,7 +854,7 @@ async fn mark_done_on_an_unmerged_pr_node_lists_its_blockers_and_use_land_lane()
     landable_pr_node(&daemon, "unmerged", v1::MergeQueueState::Queued).await;
     assert_eq!(mark_done_reasons(&daemon, "unmerged"), ["use_land_lane"]);
     host(&daemon, |tx| {
-        let node = tx.internal().nodes.entry("unmerged".into()).or_default();
+        let mut node = tx.internal().nodes.entry("unmerged".into()).or_default();
         node.attestation = None;
     })
     .await;

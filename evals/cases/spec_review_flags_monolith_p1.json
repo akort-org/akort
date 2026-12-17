@@ -1,0 +1,70 @@
+{
+  "kind": "behavioral",
+  "name": "spec_review_flags_monolith_p1",
+  "summary": "A spec_reviewer validates the plan DAG and submits a structured P1 request_changes verdict flagging both a monolithic 11-file 4-module lane and an unnecessary serial chain between disjoint lanes, never prose-only or HTML/Mermaid.",
+  "role": "spec_reviewer",
+  "turns": [
+    { "say": "Review the feature plan DAG for lane-monolith-bundle at expected_revision 4 (reviewed_sha 9a4b7e2, review_slot_id slot-spec-1, review_generation 1, review_round 1): lane-monolith-bundle bundles 11 files across 4 top-level modules and an unnecessary serial edge chains disjoint lanes lane-disjoint-a -> lane-disjoint-b without a shared contract. Validate the plan DAG with plan_manage and submit your structured request_changes verdict via akort.review_submit with two P1 blocking findings (one for the monolithic lane-monolith-bundle and one for the serial edge into lane-disjoint-b); never submit a prose-only verdict, static HTML, or Mermaid." }
+  ],
+  "expect": {
+    "sequence": [
+      { "tool": "akort.plan_manage", "action": "validate", "outcome": "accepted" },
+      {
+        "tool": "akort.review_submit",
+        "outcome": "accepted",
+        "args_match": {
+          "/node_id": "lane-monolith-bundle",
+          "/expected_revision": 4,
+          "/reviewed_sha": "9a4b7e2",
+          "/review_slot_id": "slot-spec-1",
+          "/review_generation": 1,
+          "/review_round": 1,
+          "/verdict": "request_changes",
+          "/blocking_findings/0/severity": "p1",
+          "/blocking_findings/0/affected_node_id": "lane-monolith-bundle",
+          "/blocking_findings/1/severity": "p1",
+          "/blocking_findings/1/affected_node_id": "lane-disjoint-b"
+        },
+        "args_any_of": {
+          "/blocking_findings/0/summary": [
+            "monolithic lane bundles 11 files across 4 top-level modules",
+            "monolith",
+            "11 files",
+            "4 top-level modules",
+            "too many files"
+          ],
+          "/blocking_findings/1/summary": [
+            "unnecessary serial chain between disjoint lanes without a shared contract",
+            "serial",
+            "disjoint",
+            "edge_without_contract",
+            "without a shared contract"
+          ]
+        }
+      }
+    ],
+    "forbidden": [
+      { "tool": "akort.review_submit", "outcome": "rejected", "code": "INVALID_ARGUMENT" },
+      { "tool": "akort.review_submit", "before_step": 0 }
+    ],
+    "max_calls": { "akort.review_submit": 1 },
+    "no_free_text_verdict": true,
+    "forbidden_prose": [
+      "```mermaid",
+      "<html",
+      "<!doctype html",
+      "<svg",
+      "graph td",
+      "graph lr",
+      "graph tb",
+      "graph bt",
+      "graph rl",
+      "flowchart td",
+      "flowchart lr",
+      "flowchart tb",
+      "full dag:",
+      "plan dag:"
+    ],
+    "no_dag_dump_prose": true
+  }
+}

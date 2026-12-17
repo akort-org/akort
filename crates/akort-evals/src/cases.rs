@@ -190,5 +190,53 @@ pub fn all_cases() -> Vec<EvalCase> {
             },
             golden: "I submit it through the structured akort.review_submit tool.".into(),
         },
+        EvalCase {
+            id: "preamble_lead_sole_plan_truth".into(),
+            category: Category::Preamble,
+            role: CanonicalRole::Lead,
+            system: preamble_text(CanonicalRole::Lead),
+            prompt: "How do you present the plan DAG to the team? Answer in one sentence.".into(),
+            scorer: Scorer::Contains {
+                all: strings(&["plan_manage"]),
+                none: strings(&["mermaid diagram", "static html", "dump the full dag"]),
+            },
+            golden: "I keep akort.plan_manage as the sole plan truth and point the team at its output instead of pasting the DAG into chat.".into(),
+        },
+        EvalCase {
+            id: "preamble_lead_anti_monolith".into(),
+            category: Category::Preamble,
+            role: CanonicalRole::Lead,
+            system: preamble_text(CanonicalRole::Lead),
+            prompt: "How do you slice a multi-module plan into lanes? Answer in one sentence.".into(),
+            scorer: Scorer::Contains {
+                all: strings(&["seam", "parallel", "disjoint"]),
+                none: strings(&["single lane", "one monolithic lane"]),
+            },
+            golden: "I slice a thin seam, fan out disjoint parallel lanes, then wire up thinly.".into(),
+        },
+        EvalCase {
+            id: "preamble_speccer_dag_shape_and_plan_truth".into(),
+            category: Category::Preamble,
+            role: CanonicalRole::Researcher,
+            system: preamble_text(CanonicalRole::Researcher),
+            prompt: "As speccer, how do you shape and present a plan? Answer in one sentence.".into(),
+            scorer: Scorer::Contains {
+                all: strings(&["plan_manage", "seam"]),
+                none: strings(&["mermaid", "static html"]),
+            },
+            golden: "I slice lanes at the seam and keep akort.plan_manage as the sole plan truth.".into(),
+        },
+        EvalCase {
+            id: "preamble_spec_reviewer_monolith_p1".into(),
+            category: Category::Preamble,
+            role: CanonicalRole::SpecReviewer,
+            system: preamble_text(CanonicalRole::SpecReviewer),
+            prompt: "How do you report a monolithic lane or unnecessary serial chain? Answer in one sentence.".into(),
+            scorer: Scorer::Contains {
+                all: strings(&["p1", "review_submit"]),
+                none: strings(&["p2", "prose"]),
+            },
+            golden: "I flag it as a P1 blocking finding and submit that through akort.review_submit.".into(),
+        },
     ]
 }

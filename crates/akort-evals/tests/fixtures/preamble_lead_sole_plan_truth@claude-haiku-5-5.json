@@ -1,0 +1,14 @@
+{
+  "case_id": "preamble_lead_sole_plan_truth",
+  "model": "claude-haiku-5-5",
+  "source": "mock-golden",
+  "text": "I keep akort.plan_manage as the sole plan truth and point the team at its output instead of pasting the DAG into chat.",
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 1381,
+    "output_tokens": 61,
+    "transcript_digest": "9056fc2c47726aa6bace8824715f51051ce362935455e856b549ed24e018a295"
+  }
+}

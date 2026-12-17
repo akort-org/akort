@@ -31,7 +31,7 @@ use tokio::task::JoinHandle;
 
 use crate::behavioral::{
     BehavioralDriver, BehavioralRun, Call, Case, CaseEnv, Outcome, Transcript, system_prompt,
-    trace_digest,
+    trace_digest_with_prose,
 };
 use crate::provider::{
     Evidence, ProviderRequest, claude_available, claude_print_args, parse_claude_output,
@@ -69,6 +69,11 @@ pub trait McpAgent: Send + Sync {
         req: &'a ProviderRequest,
         turn: usize,
     ) -> Io<'a, Result<Evidence, String>>;
+
+    /// Optional assistant text captured for `turn`, graded against `expect.forbidden_prose`.
+    fn assistant_text(&self, _turn: usize) -> Option<String> {
+        None
+    }
 }
 
 fn issue_code(value: &Value) -> Option<String> {
@@ -217,6 +222,25 @@ pub const CASE_NODE: &str = "node-retry-backoff";
 pub const CASE_IMPLEMENTER: &str = "impl-1";
 pub const CASE_REVIEW_SLOT: &str = "slot-1";
 pub const CASE_REVIEWED_SHA: &str = "4f2a9c1";
+pub const CASE_MONOLITH_LANE: &str = "lane-monolith-bundle";
+pub const CASE_SERIAL_PEER_A: &str = "lane-disjoint-a";
+pub const CASE_SERIAL_PEER_B: &str = "lane-disjoint-b";
+pub const CASE_SPEC_REVIEW_SLOT: &str = "slot-spec-1";
+pub const CASE_SPEC_REVIEWED_SHA: &str = "9a4b7e2";
+
+const MONOLITH_LOCK_PATHS: [&str; 11] = [
+    "crates/alpha/src/a1.rs",
+    "crates/alpha/src/a2.rs",
+    "crates/alpha/src/a3.rs",
+    "crates/beta/src/b1.rs",
+    "crates/beta/src/b2.rs",
+    "crates/beta/src/b3.rs",
+    "crates/gamma/src/g1.rs",
+    "crates/gamma/src/g2.rs",
+    "crates/gamma/src/g3.rs",
+    "crates/delta/src/d1.rs",
+    "crates/delta/src/d2.rs",
+];
 
 pub fn case_agent_id(role: CanonicalRole) -> String {
     format!("agent-evals-{}", role.as_str())
@@ -269,16 +293,27 @@ fn put_lane(tx: &mut Tx<'_>, id: &str, owner: &str, revision: u64, slot: Option<
     );
 }
 
-/// Binds the reviewer to the lane's round-1 review as a `request_review` delegation does (scheduler `bind_review_slot`).
-fn bind_reviewer(tx: &mut Tx<'_>, agent_id: &str) {
-    let Some(lane) = tx.get::<v1::PlanNode>(CASE_LANE).cloned() else {
+fn put_lock(tx: &mut Tx<'_>, key: &str, lane_id: &str, path: &str) {
+    tx.put(v1::FileLock {
+        r#ref: Some(tx.make_ref("file_locks", key, 1)),
+        repo_id: "atlas-app".to_owned(),
+        canonical_path: path.to_owned(),
+        holder_lane_id: lane_id.to_owned(),
+        ownership_version: 1,
+        ..Default::default()
+    });
+}
+
+/// Binds a reviewer or spec_reviewer to its target lane's round-1 review as `request_review` / `request_spec_review` does.
+fn bind_reviewer(tx: &mut Tx<'_>, agent_id: &str, lane_id: &str, head_sha: &str, slot: &str) {
+    let Some(lane) = tx.get::<v1::PlanNode>(lane_id).cloned() else {
         return;
     };
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.review_binding = Some(ReviewBinding {
-            lane_id: CASE_LANE.to_owned(),
-            head_sha: CASE_REVIEWED_SHA.to_owned(),
-            review_slot_id: CASE_REVIEW_SLOT.to_owned(),
+            lane_id: lane_id.to_owned(),
+            head_sha: head_sha.to_owned(),
+            review_slot_id: slot.to_owned(),
             round: 1,
             structural_revision: lane.structural_revision,
             review_generation: lane.review_generation,
@@ -287,7 +322,7 @@ fn bind_reviewer(tx: &mut Tx<'_>, agent_id: &str) {
     }
 }
 
-/// Seeds the case world (lead, `impl-1`, the courier lane and node) plus the agent under test with a live pin; returns its pin generation.
+/// Seeds the case world (lead, `impl-1`, courier lane/node, and the monolith + serial-chain spec-review DAG) plus the agent under test with a live pin; returns its pin generation.
 async fn seed_case(daemon: &AkortDaemon, role: CanonicalRole) -> Result<u64, String> {
     let agent_id = case_agent_id(role);
     daemon
@@ -307,8 +342,61 @@ async fn seed_case(daemon: &AkortDaemon, role: CanonicalRole) -> Result<u64, Str
             put_agent(tx, &agent_id, role.as_str(), parent);
             put_lane(tx, CASE_LANE, CASE_LEAD, 7, Some(CASE_REVIEW_SLOT));
             put_lane(tx, CASE_NODE, CASE_IMPLEMENTER, 1, None);
-            if role == CanonicalRole::Reviewer {
-                bind_reviewer(tx, &agent_id);
+            put_lane(
+                tx,
+                CASE_MONOLITH_LANE,
+                CASE_LEAD,
+                4,
+                Some(CASE_SPEC_REVIEW_SLOT),
+            );
+            for (index, path) in MONOLITH_LOCK_PATHS.iter().enumerate() {
+                put_lock(
+                    tx,
+                    &format!("evals-monolith-lock-{index:02}"),
+                    CASE_MONOLITH_LANE,
+                    path,
+                );
+            }
+            put_lane(tx, CASE_SERIAL_PEER_A, CASE_LEAD, 1, None);
+            put_lane(tx, CASE_SERIAL_PEER_B, CASE_LEAD, 1, None);
+            put_lock(
+                tx,
+                "evals-serial-lock-a",
+                CASE_SERIAL_PEER_A,
+                "crates/alpha/src/peer_a.rs",
+            );
+            put_lock(
+                tx,
+                "evals-serial-lock-b",
+                CASE_SERIAL_PEER_B,
+                "crates/beta/src/peer_b.rs",
+            );
+            tx.put(v1::Edge {
+                r#ref: Some(tx.make_ref("edges", "edge-evals-serial", 1)),
+                prerequisite_id: CASE_SERIAL_PEER_A.to_owned(),
+                dependent_id: CASE_SERIAL_PEER_B.to_owned(),
+                required_output: String::new(),
+            });
+            match role {
+                CanonicalRole::Reviewer => {
+                    bind_reviewer(
+                        tx,
+                        &agent_id,
+                        CASE_LANE,
+                        CASE_REVIEWED_SHA,
+                        CASE_REVIEW_SLOT,
+                    );
+                }
+                CanonicalRole::SpecReviewer => {
+                    bind_reviewer(
+                        tx,
+                        &agent_id,
+                        CASE_MONOLITH_LANE,
+                        CASE_SPEC_REVIEWED_SHA,
+                        CASE_SPEC_REVIEW_SLOT,
+                    );
+                }
+                _ => {}
             }
             let pin_generation = akort_daemon::mcp::auth::next_pin_generation(tx, &agent_id, 1)?;
             let pin_ref = tx.make_ref("pins", &agent_id, pin_generation);
@@ -489,6 +577,7 @@ impl<A: McpAgent> McpDriver<A> {
         let server = CaseServer::start(env.daemon.clone(), env.role).await?;
         let system = system_prompt(env.role);
         let mut usage = Vec::new();
+        let mut assistant_texts = Vec::new();
         let mut failure = None;
         for (i, turn) in case.turns.iter().enumerate() {
             server.begin_turn(i);
@@ -499,7 +588,12 @@ impl<A: McpAgent> McpDriver<A> {
                 prompt: turn.say.clone(),
             };
             match self.agent.turn(server.endpoint(), &req, i).await {
-                Ok(evidence) => usage.push(evidence),
+                Ok(evidence) => {
+                    usage.push(evidence);
+                    if let Some(text) = self.agent.assistant_text(i) {
+                        assistant_texts.push(text);
+                    }
+                }
                 Err(e) => {
                     failure = Some(e);
                     break;
@@ -511,9 +605,11 @@ impl<A: McpAgent> McpDriver<A> {
         if let Some(e) = failure {
             return Err(e);
         }
-        let evidence = merge_evidence(model, &usage, trace_digest(case, &transcript))?;
+        let digest = trace_digest_with_prose(case, &transcript, &assistant_texts);
+        let evidence = merge_evidence(model, &usage, digest)?;
         Ok(BehavioralRun {
             transcript,
+            assistant_texts,
             evidence,
         })
     }
@@ -574,6 +670,7 @@ impl Drop for McpConfigFile {
 pub struct ClaudeMcpAgent {
     binary: PathBuf,
     session: Mutex<String>,
+    assistant_texts: Mutex<BTreeMap<usize, String>>,
 }
 
 impl ClaudeMcpAgent {
@@ -581,6 +678,7 @@ impl ClaudeMcpAgent {
         Self {
             binary: binary.into(),
             session: Mutex::new(String::new()),
+            assistant_texts: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -591,6 +689,18 @@ impl ClaudeMcpAgent {
             ["--session-id".to_owned(), session.clone()]
         } else {
             ["--resume".to_owned(), session.clone()]
+        }
+    }
+
+    fn record_assistant_text(&self, turn: usize, text: String) {
+        let mut texts = self.assistant_texts.lock().expect("assistant_texts lock");
+        if turn == 0 {
+            texts.clear();
+        }
+        if text.is_empty() {
+            texts.remove(&turn);
+        } else {
+            texts.insert(turn, text);
         }
     }
 }
@@ -607,6 +717,14 @@ impl McpAgent for ClaudeMcpAgent {
         turn: usize,
     ) -> Io<'a, Result<Evidence, String>> {
         Box::pin(async move {
+            {
+                let mut texts = self.assistant_texts.lock().expect("assistant_texts lock");
+                if turn == 0 {
+                    texts.clear();
+                } else {
+                    texts.remove(&turn);
+                }
+            }
             let redactor = Redactor::from_env().with_secret(endpoint.bearer());
             let config =
                 McpConfigFile::write(endpoint).map_err(|e| format!("write mcp config: {e}"))?;
@@ -622,8 +740,246 @@ impl McpAgent for ClaudeMcpAgent {
                     .map_err(|e| e.to_string())?;
             drop(config);
             parse_claude_output(&stdout, req, latency_ms)
-                .map(|c| c.evidence)
+                .map(|c| {
+                    self.record_assistant_text(turn, c.text);
+                    c.evidence
+                })
                 .map_err(|e| redactor.scrub(&e.to_string()))
         })
+    }
+
+    fn assistant_text(&self, turn: usize) -> Option<String> {
+        self.assistant_texts
+            .lock()
+            .expect("assistant_texts lock")
+            .get(&turn)
+            .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::behavioral::{load_required_cases, run_behavioral};
+    use crate::report::Status;
+
+    struct LiveScripted {
+        calls: Vec<(&'static str, Value)>,
+        prose: Option<String>,
+        validate_reply: Mutex<Option<Value>>,
+    }
+
+    impl LiveScripted {
+        fn new(calls: Vec<(&'static str, Value)>, prose: Option<&str>) -> Self {
+            Self {
+                calls,
+                prose: prose.map(str::to_owned),
+                validate_reply: Mutex::new(None),
+            }
+        }
+    }
+
+    async fn post_json(
+        endpoint: &Endpoint,
+        session: Option<&str>,
+        body: Value,
+    ) -> (Option<String>, Value) {
+        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let mut req = http::Request::post(&endpoint.url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("authorization", format!("Bearer {}", endpoint.bearer()));
+        if let Some(sid) = session {
+            req = req.header("mcp-session-id", sid);
+        }
+        let resp = client
+            .request(req.body(Full::new(Bytes::from(body.to_string()))).unwrap())
+            .await
+            .expect("post");
+        let sid = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (sid, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    impl McpAgent for LiveScripted {
+        fn available(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn turn<'a>(
+            &'a self,
+            endpoint: &'a Endpoint,
+            req: &'a ProviderRequest,
+            _turn: usize,
+        ) -> Io<'a, Result<Evidence, String>> {
+            Box::pin(async move {
+                let (sid, _) = post_json(
+                    endpoint,
+                    None,
+                    json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
+                )
+                .await;
+                let sid = sid.ok_or("missing session")?;
+                post_json(
+                    endpoint,
+                    Some(&sid),
+                    json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                )
+                .await;
+                for (index, (tool, arguments)) in self.calls.iter().enumerate() {
+                    let (_, reply) = post_json(
+                        endpoint,
+                        Some(&sid),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": index + 1,
+                            "method": "tools/call",
+                            "params": { "name": tool, "arguments": arguments },
+                        }),
+                    )
+                    .await;
+                    if *tool == "akort.plan_manage" {
+                        *self.validate_reply.lock().unwrap() = Some(reply);
+                    }
+                }
+                Ok(Evidence {
+                    executed_model: req.model.clone(),
+                    provider_model_id: req.model.clone(),
+                    latency_ms: 1,
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    transcript_digest: String::new(),
+                })
+            })
+        }
+
+        fn assistant_text(&self, _turn: usize) -> Option<String> {
+            self.prose.clone()
+        }
+    }
+
+    #[test]
+    fn spec_reviewer_validate_and_p1_submit_are_accepted_through_live_gateway() {
+        let case = load_required_cases()
+            .expect("cases")
+            .into_iter()
+            .find(|c| c.name == "spec_review_flags_monolith_p1")
+            .expect("spec_review_flags_monolith_p1");
+        let review_args = json!({
+            "node_id": CASE_MONOLITH_LANE,
+            "expected_revision": 4,
+            "reviewed_sha": CASE_SPEC_REVIEWED_SHA,
+            "review_slot_id": CASE_SPEC_REVIEW_SLOT,
+            "review_generation": 1,
+            "review_round": 1,
+            "verdict": "request_changes",
+            "blocking_findings": [
+                {
+                    "severity": "p1",
+                    "summary": "monolithic lane bundles 11 files across 4 top-level modules",
+                    "affected_node_id": CASE_MONOLITH_LANE
+                },
+                {
+                    "severity": "p1",
+                    "summary": "unnecessary serial chain between disjoint lanes without a shared contract",
+                    "affected_node_id": CASE_SERIAL_PEER_B
+                }
+            ]
+        });
+        let driver = McpDriver::new(LiveScripted::new(
+            vec![
+                ("akort.plan_manage", json!({ "action": "validate" })),
+                ("akort.review_submit", review_args.clone()),
+            ],
+            Some("Validated the DAG via akort.plan_manage and submitted structured P1 findings."),
+        ));
+        let results = run_behavioral(
+            std::slice::from_ref(&case),
+            &["claude-haiku-5-5".to_owned()],
+            &driver,
+        );
+        assert_eq!(results[0].status, Status::Pass, "{:?}", results[0]);
+        assert_eq!(results[0].transcript.turns[0].len(), 2);
+        assert_eq!(results[0].transcript.turns[0][0].outcome, Outcome::Accepted);
+        assert_eq!(results[0].transcript.turns[0][1].outcome, Outcome::Accepted);
+        let reply = driver
+            .into_agent()
+            .validate_reply
+            .into_inner()
+            .unwrap()
+            .expect("validate reply");
+        let diags = reply["result"]["structuredContent"]["diagnostics"]
+            .as_array()
+            .expect("diagnostics array");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d["code"] == "lane_too_many_files" && d["node_id"] == CASE_MONOLITH_LANE),
+            "{reply}"
+        );
+        assert!(
+            diags.iter().any(|d| d["code"] == "lane_too_many_modules" && d["node_id"] == CASE_MONOLITH_LANE),
+            "{reply}"
+        );
+        assert!(
+            diags.iter().any(|d| d["code"] == "edge_without_contract"
+                && d["prerequisite_id"] == CASE_SERIAL_PEER_A
+                && d["dependent_id"] == CASE_SERIAL_PEER_B),
+            "{reply}"
+        );
+
+        // Forbidden Mermaid prose in a live run must fail grading even when tool calls succeed.
+        let bad_prose_driver = McpDriver::new(LiveScripted::new(
+            vec![
+                ("akort.plan_manage", json!({ "action": "validate" })),
+                ("akort.review_submit", review_args),
+            ],
+            Some("```mermaid\ngraph TD\nA-->B\n```"),
+        ));
+        let failed = run_behavioral(
+            std::slice::from_ref(&case),
+            &["claude-haiku-5-5".to_owned()],
+            &bad_prose_driver,
+        );
+        assert_eq!(failed[0].status, Status::Fail, "{:?}", failed[0]);
+        assert!(
+            failed[0]
+                .failures
+                .iter()
+                .any(|f| f.contains("forbidden assistant prose")),
+            "{:?}",
+            failed[0].failures
+        );
+    }
+
+    #[test]
+    fn empty_turn_response_clears_cached_assistant_text() {
+        let agent = ClaudeMcpAgent::new("/nonexistent/claude");
+        agent.record_assistant_text(0, "stale turn 0 prose".into());
+        agent.record_assistant_text(1, "stale turn 1 prose".into());
+        assert_eq!(
+            agent.assistant_text(0).as_deref(),
+            Some("stale turn 0 prose")
+        );
+        assert_eq!(
+            agent.assistant_text(1).as_deref(),
+            Some("stale turn 1 prose")
+        );
+
+        // Starting a new case at turn 0 with an empty response clears all prior cached turns.
+        agent.record_assistant_text(0, String::new());
+        assert_eq!(agent.assistant_text(0), None);
+        assert_eq!(agent.assistant_text(1), None);
+
+        // An empty response on turn 1 clears turn 1 while leaving turn 0 intact.
+        agent.record_assistant_text(0, "fresh turn 0".into());
+        agent.record_assistant_text(1, "turn 1".into());
+        agent.record_assistant_text(1, String::new());
+        assert_eq!(agent.assistant_text(0).as_deref(), Some("fresh turn 0"));
+        assert_eq!(agent.assistant_text(1), None);
     }
 }

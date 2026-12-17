@@ -200,7 +200,9 @@ async fn stage_evidence_binds_to_the_current_attempt_revision_and_kind() {
             tx.internal()
                 .nodes
                 .get_mut(LANE)
-                .and_then(|meta| meta.attestation.as_mut())
+                .expect("lane")
+                .attestation
+                .as_mut()
                 .expect("attestation")
                 .passed = None;
             Ok(())
@@ -218,7 +220,9 @@ async fn stage_evidence_binds_to_the_current_attempt_revision_and_kind() {
             tx.internal()
                 .nodes
                 .get_mut(LANE)
-                .and_then(|meta| meta.attestation.as_mut())
+                .expect("lane")
+                .attestation
+                .as_mut()
                 .expect("attestation")
                 .passed = Some(true);
             let mut node = tx.get::<v1::PlanNode>(LANE).cloned().expect("node");
@@ -318,7 +322,9 @@ async fn stage_evidence_binds_to_the_current_attempt_revision_and_kind() {
             tx.internal()
                 .nodes
                 .get_mut(LANE)
-                .and_then(|meta| meta.attestation.as_mut())
+                .expect("lane")
+                .attestation
+                .as_mut()
                 .expect("attestation")
                 .artifact_ref = Some("art-linked".into());
             tx.internal()

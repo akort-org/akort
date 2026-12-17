@@ -302,7 +302,7 @@ fn check_submit_binding(
 
 /// Rounds already spent on the node, seeding a node that predates `review_rounds` from its review history once.
 fn seed_review_rounds(tx: &mut Tx, node: &v1::PlanNode) -> u32 {
-    let meta = tx.internal().nodes.entry(node.id.clone()).or_default();
+    let mut meta = tx.internal().nodes.entry(node.id.clone()).or_default();
     if !meta.review_rounds_seeded {
         meta.review_rounds_seeded = true;
         let history = u32::try_from(node.review_count).unwrap_or(u32::MAX);
@@ -330,7 +330,7 @@ fn admit_review_round(tx: &mut Tx, node: &v1::PlanNode) -> Result<u32, Rejection
             return Err(gate_blocked(tx.make_ref(REVIEW_ROUND_CAP, node_id, 0), 1));
         }
     }
-    let entry = tx.internal().nodes.entry(node_id.to_owned()).or_default();
+    let mut entry = tx.internal().nodes.entry(node_id.to_owned()).or_default();
     entry.review_rounds = round;
     if round >= 3 {
         entry.review_round_override = None;
@@ -1070,9 +1070,11 @@ pub(crate) fn mark_done(tx: &mut Tx, request: &v1::MarkDoneRequest) -> Decision 
     if let Some((attestation, record)) = evidence {
         record_witness(tx, &node_id, attestation, record)?;
     }
-    let node_meta = tx.internal().nodes.entry(node_id.clone()).or_default();
-    node_meta.done = true;
-    node_meta.running = false;
+    {
+        let mut node_meta = tx.internal().nodes.entry(node_id.clone()).or_default();
+        node_meta.done = true;
+        node_meta.running = false;
+    }
     if node.kind == Some(PlanNodeKind::Decision as i32) && node.verdict.is_none() {
         node.verdict = Some(Verdict::Approve as i32);
     }
@@ -1140,7 +1142,7 @@ pub(crate) fn land_lane(tx: &mut Tx, request: &v1::LandLaneRequest) -> Decision 
 
 /// Records an APPROVE at `generation` together with the ownership it covered.
 fn record_approval(tx: &mut Tx, node_id: &str, generation: u64) {
-    let meta = tx.internal().nodes.entry(node_id.to_owned()).or_default();
+    let mut meta = tx.internal().nodes.entry(node_id.to_owned()).or_default();
     meta.last_approve_generation = Some(generation);
     meta.approved_ownership_version = Some(meta.ownership_version);
 }

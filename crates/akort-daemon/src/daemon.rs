@@ -3551,7 +3551,7 @@ mod tests {
                 put_art(tx, "art-live-agent", "agent-w001");
                 put_art(tx, "art-search-agent", "agent-sr-1");
 
-                if let Some(meta) = tx.internal().nodes.get_mut(ids::NODE_MAP_VIEW) {
+                if let Some(mut meta) = tx.internal().nodes.get_mut(ids::NODE_MAP_VIEW) {
                     meta.attestation = Some(crate::state::Attestation {
                         artifact_ref: Some("art-owner-live-linked".into()),
                         ..meta.attestation.clone().unwrap_or_default()
@@ -4329,7 +4329,7 @@ mod tests {
                         ..Default::default()
                     },
                 );
-                if let Some(meta) = tx.internal().nodes.get_mut(ids::NODE_MAP_VIEW) {
+                if let Some(mut meta) = tx.internal().nodes.get_mut(ids::NODE_MAP_VIEW) {
                     meta.attestation = Some(crate::state::Attestation {
                         artifact_ref: Some("art-owner-live-att".into()),
                         ..meta.attestation.clone().unwrap_or_default()

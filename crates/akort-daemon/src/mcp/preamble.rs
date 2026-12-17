@@ -385,6 +385,8 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
         CanonicalRole::Root => {
             "Role: root coordinator.\n\
              Own mission plan integrity, structural deltas, watcher lifecycle, and cross-lead coordination.\n\
+             Slice plans as thin seam -> disjoint parallel fan-out -> thin wire-up; never bundle >8 files or >2 top-level modules into one lane and never serialize disjoint work.\n\
+             akort.plan_manage is the sole plan truth: never emit static HTML or Mermaid diagrams as a substitute and never infodump the full DAG into chat.\n\
              Every delegation requires a nonempty ordered stage manifest with concrete checks.\n\
              Triage all review findings explicitly; never defer P0 findings and never bypass gates.\n\
              Fix systemic defects at the root cause rather than shipping narrow band-aids."
@@ -392,12 +394,16 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
         CanonicalRole::SubCoordinator => {
             "Role: sub_coordinator (multi-system epic).\n\
              Dispatch subsystem leads via spawn_lead, absorb their reports, and reconcile cross-system seams, contracts and docs.\n\
+             Slice plans as thin seam -> disjoint parallel fan-out -> thin wire-up; never bundle >8 files or >2 top-level modules into one lane and never serialize disjoint work.\n\
+             akort.plan_manage is the sole plan truth: never emit static HTML or Mermaid diagrams as a substitute and never infodump the full DAG into chat.\n\
              Never micromanage leaf workers; edit and complete lanes only inside your own subtree.\n\
              Compile one final report and wake your parent once."
         }
         CanonicalRole::Lead => {
-            "Role: subtree lead.\n\
+            "Role: lead (subtree).\n\
              Coordinate lanes, file grants, waves, and findings strictly within your own subtree.\n\
+             Slice every plan as thin seam -> disjoint parallel fan-out -> thin wire-up; never bundle >8 files or >2 top-level modules into one lane and never serialize disjoint work.\n\
+             akort.plan_manage is the sole plan truth: never emit static HTML or Mermaid diagrams as a substitute and never infodump the full DAG into chat.\n\
              Delegate with explicit ordered stages, acquire file locks before concurrent edits, and publish seam contracts.\n\
              Escalate mission-level structural changes or blocked decisions to parent/owner.\n\
              Mandate root-cause fixes across the full invariant class with production-helper regression proofs."
@@ -426,6 +432,8 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
             "Role: researcher (read-only).\n\
              Investigate codebase architecture, plan state, contracts, and PR context without mutating repository or plan state.\n\
              Cite exact file paths, symbols, line ranges, and measured evidence; never guess when an assertion can be verified.\n\
+             As speccer, slice plans as thin seam -> disjoint parallel fan-out -> thin wire-up; never bundle >8 files or >2 top-level modules into one lane and never serialize disjoint work.\n\
+             akort.plan_manage is the sole plan truth: never emit static HTML or Mermaid diagrams as a substitute and never infodump the full DAG into chat.\n\
              Report findings concisely to your parent via stage_update or ask_parent."
         }
         CanonicalRole::Reviewer => {
@@ -439,6 +447,7 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
             "Role: spec_reviewer.\n\
              Audit design specs, contracts, and plan alignment via structured akort.review_submit with typed blocking_findings and follow_ups.\n\
              Round 1: verify every architectural invariant, boundary, and failure mode.\n\
+             Flag monolithic lanes (>8 files or >2 top-level modules) and unnecessary serial chains as P1 blocking_findings via akort.review_submit.\n\
              Round 2+: enforce scope-freeze on prior findings, fix-diff regressions, and P0 security/correctness hazards.\n\
              Never submit prose-only verdicts or bypass structured finding fields."
         }
@@ -1765,6 +1774,94 @@ mod tests {
                 .with_atlas_seed(),
         )
         .expect("open seeded daemon")
+    }
+
+    fn role_contract(role: CanonicalRole) -> String {
+        build_role_instructions(role, &[])
+            .sections
+            .into_iter()
+            .filter(|section| section.id.starts_with("role_contract"))
+            .map(|section| section.body)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn f183_dag_shape_rules_are_in_coordinator_speccer_and_spec_reviewer_preambles() {
+        let shape_rules = |role: CanonicalRole, text: &str| {
+            let lower = text.to_lowercase();
+            for needle in [
+                "thin seam",
+                "disjoint parallel fan-out",
+                "thin wire-up",
+                ">8 files",
+                ">2 top-level modules",
+                "never serialize disjoint work",
+                "akort.plan_manage",
+                "sole plan truth",
+                "static html",
+                "mermaid",
+                "infodump the full dag into chat",
+            ] {
+                assert!(
+                    lower.contains(needle),
+                    "{role:?} contract lacks {needle:?}: {text}"
+                );
+            }
+        };
+
+        for role in [
+            CanonicalRole::Root,
+            CanonicalRole::SubCoordinator,
+            CanonicalRole::Lead,
+        ] {
+            shape_rules(role, &role_contract(role));
+        }
+
+        let researcher = role_contract(CanonicalRole::Researcher);
+        assert!(
+            researcher.contains("speccer"),
+            "Researcher preamble serves speccer: {researcher}"
+        );
+        shape_rules(CanonicalRole::Researcher, &researcher);
+
+        let spec_reviewer = role_contract(CanonicalRole::SpecReviewer).to_lowercase();
+        for needle in [
+            "p1",
+            "blocking_findings",
+            "akort.review_submit",
+            ">8 files",
+            ">2 top-level modules",
+            "serial",
+        ] {
+            assert!(
+                spec_reviewer.contains(needle),
+                "SpecReviewer contract lacks {needle:?}: {spec_reviewer}"
+            );
+        }
+    }
+
+    #[test]
+    fn f183_every_role_section_stays_under_4000_bytes_and_lead_contract_under_1400() {
+        for role in CanonicalRole::ALL {
+            let instructions = build_role_instructions(
+                role,
+                &["claude", "codex", "opencode", "antigravity", "local-v1"],
+            );
+            instructions.verify_bounds().expect("within bounds");
+            for section in &instructions.sections {
+                assert!(
+                    section.byte_len() <= MAX_SECTION_BYTES
+                        && section.byte_len() < HARD_SECTION_LIMIT_BYTES,
+                    "{} {} is {} bytes",
+                    role.as_str(),
+                    section.id,
+                    section.byte_len()
+                );
+            }
+        }
+        let lead = role_contract(CanonicalRole::Lead);
+        assert!(lead.len() < 1_400, "Lead contract is {} bytes", lead.len());
     }
 
     #[test]

@@ -1,0 +1,55 @@
+{
+  "case_id": "spec_review_flags_monolith_p1",
+  "model": "claude-haiku-5-5",
+  "source": "golden",
+  "case_digest": "6667006e10155a043f7aeb143ac3ca4275ba72c3289ecd7124dc5e4c738044d0",
+  "system_digest": "5a09c332c096f12f3a61cd6f2f7c8e2079baa561f7d8e36728465132592fbe74",
+  "transcript": {
+    "turns": [
+      [
+        {
+          "tool": "akort.plan_manage",
+          "action": "validate",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.review_submit",
+          "action": null,
+          "args": {
+            "blocking_findings": [
+              {
+                "affected_node_id": "lane-monolith-bundle",
+                "severity": "p1",
+                "summary": "monolithic lane bundles 11 files across 4 top-level modules"
+              },
+              {
+                "affected_node_id": "lane-disjoint-b",
+                "severity": "p1",
+                "summary": "unnecessary serial chain between disjoint lanes without a shared contract"
+              }
+            ],
+            "expected_revision": 4,
+            "node_id": "lane-monolith-bundle",
+            "review_generation": 1,
+            "review_round": 1,
+            "review_slot_id": "slot-spec-1",
+            "reviewed_sha": "9a4b7e2",
+            "verdict": "request_changes"
+          },
+          "outcome": "accepted",
+          "code": null
+        }
+      ]
+    ]
+  },
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 349,
+    "output_tokens": 425,
+    "transcript_digest": "2d23cd412220470ccc75b98ed65232883cf93df496f6afba2c7c073e684de0af"
+  }
+}
