@@ -912,12 +912,16 @@ service! {
         async fn get_model_approval_policy(&self, request: Request<v1::GetModelApprovalPolicyRequest>) -> Result<Response<v1::ModelApprovalPolicy>, Status> {
             let actor = self.authenticate(&request).await?;
             self.gate(&request, &actor, Rpc::ExistingRead)?;
-            self.daemon.read_model_approval_policy(&actor, request.into_inner()).await.map(Response::new)
+            let r = request.into_inner();
+            self.serves_environment(r.target.as_ref())?;
+            self.daemon.read_model_approval_policy(&actor, r).await.map(Response::new)
         }
         async fn list_account_sources(&self, request: Request<v1::ListAccountSourcesRequest>) -> Result<Response<v1::ListAccountSourcesResponse>, Status> {
             let actor = self.authenticate(&request).await?;
             self.gate(&request, &actor, Rpc::ExistingRead)?;
-            self.daemon.read_account_sources(&actor, request.into_inner()).await.map(Response::new)
+            let r = request.into_inner();
+            self.serves_environment(r.window.as_ref().and_then(|w| w.target.as_ref()))?;
+            self.daemon.read_account_sources(&actor, r).await.map(Response::new)
         }
         async fn get_mission_roi_summary(&self, request: Request<v1::Target>) -> Result<Response<v1::MissionRoiSummary>, Status> {
             let actor = self.authenticate(&request).await?;

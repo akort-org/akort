@@ -685,16 +685,47 @@ async fn drive_streams(live: &Live, m: &mut Matrix) {
 
     let (frames, outbound) = tokio::sync::mpsc::channel::<v1::ClientFrame>(1);
     let mut events = EventStreamServiceClient::with_interceptor(ch.clone(), owner.clone());
-    let synced = tokio::time::timeout(
+    let opened = tokio::time::timeout(
         CALL_DEADLINE,
         events.sync_events(tokio_stream::wrappers::ReceiverStream::new(outbound)),
     )
     .await
-    .expect("SyncEvents answers within the deadline")
-    .map(|response| {
-        drop(response.into_inner());
-        None
-    });
+    .expect("SyncEvents answers within the deadline");
+    let synced = match opened {
+        Err(status) => Err(status),
+        Ok(response) => {
+            let mut inbound = response.into_inner();
+            frames
+                .send(v1::ClientFrame {
+                    frame: Some(v1::client_frame::Frame::Subscribe(v1::SubscribeRequest {
+                        interest_id: "rpc-matrix".into(),
+                        generation: 1,
+                        target: Some(local()),
+                        collection: "queue".into(),
+                        stream_epoch: Some(live.daemon.stream_epoch().into()),
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .expect("SyncEvents accepts a Subscribe frame");
+            let first = tokio::time::timeout(CALL_DEADLINE, inbound.next())
+                .await
+                .expect("SyncEvents answers Subscribe within the deadline")
+                .expect("SyncEvents stays open after Subscribe")
+                .map(|frame| frame.frame);
+            match first {
+                Ok(Some(v1::server_frame::Frame::Ready(ready))) => {
+                    assert_eq!(
+                        (ready.interest_id.as_str(), ready.generation),
+                        ("rpc-matrix", 1)
+                    );
+                    Ok(None)
+                }
+                Ok(other) => panic!("SyncEvents first frame is not Ready: {other:?}"),
+                Err(status) => Err(status),
+            }
+        }
+    };
     drop(frames);
     m.record("EventStreamService", "sync_events", synced);
 }
@@ -747,30 +778,60 @@ async fn every_public_rpc_is_served_and_pending_rpcs_stay_truthful() {
     let mut pending_seen = 0;
     let mut violations = Vec::new();
     for (rpc, outcome) in &m.0 {
-        let name = rpc.split('/').nth(1).expect("rpc");
-        if let Err(status) = outcome
-            && status.message().contains(NOT_SERVED)
-        {
-            violations.push(format!("{rpc} answers not_served: {status:?}"));
-        }
-        if pending.contains(name) {
-            pending_seen += 1;
-            if !is_pending_answer(outcome) {
-                violations.push(format!(
-                    "{rpc} is in PENDING_RPCS but the Owner call did not reach its stub: {outcome:?}"
-                ));
-            }
-        } else if let Err(status) = outcome
-            && status.code() == Code::Unimplemented
-        {
-            violations.push(format!(
-                "{rpc} is not pending yet answers Unimplemented: {status:?}"
-            ));
-        }
+        let is_pending = pending.contains(rpc.split('/').nth(1).expect("rpc"));
+        pending_seen += usize::from(is_pending);
+        violations.extend(matrix_violations(rpc, outcome, is_pending));
     }
     assert_eq!(violations, Vec::<String>::new());
     assert_eq!(pending_seen, pending.len());
     live.shutdown().await;
+}
+
+/// Pending RPCs must answer like their stub and every other RPC must not.
+fn matrix_violations(rpc: &str, outcome: &Outcome, is_pending: bool) -> Vec<String> {
+    let mut violations = Vec::new();
+    if let Err(status) = outcome
+        && status.message().contains(NOT_SERVED)
+    {
+        violations.push(format!("{rpc} answers not_served: {status:?}"));
+    }
+    if is_pending != is_pending_answer(outcome) {
+        violations.push(if is_pending {
+            format!(
+                "{rpc} is in PENDING_RPCS but the Owner call did not reach its stub: {outcome:?}"
+            )
+        } else {
+            format!("{rpc} is not pending yet answers like a stub: {outcome:?}")
+        });
+    }
+    violations
+}
+
+#[test]
+fn matrix_classifier_rejects_stub_answers_from_non_pending_rpcs() {
+    let stub_receipt = Ok(Some(v1::Receipt {
+        phase: Some(v1::ReceiptPhase::Rejected as i32),
+        issue: Some(v1::Issue {
+            code: Some(v1::IssueCode::Unsupported as i32),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
+    let unimplemented = Err(tonic::Status::unimplemented("stub"));
+    let served = Ok(None);
+    for stub in [&stub_receipt, &unimplemented] {
+        assert_eq!(
+            matrix_violations("S/Live", stub, false).len(),
+            1,
+            "{stub:?}"
+        );
+        assert!(
+            matrix_violations("S/Pending", stub, true).is_empty(),
+            "{stub:?}"
+        );
+    }
+    assert!(matrix_violations("S/Live", &served, false).is_empty());
+    assert_eq!(matrix_violations("S/Pending", &served, true).len(), 1);
 }
 
 fn assert_code<T: std::fmt::Debug>(result: Result<T, tonic::Status>, code: Code, what: &str) {
@@ -950,6 +1011,60 @@ async fn fetch_artifact_streams_from_the_configured_manifest_root_to_mission_age
     live.shutdown().await;
 }
 
+#[tokio::test]
+async fn browser_reads_and_tools_deny_cross_mission_agents_before_the_stub() {
+    let dir = TestDir::new("rpc-matrix-browser-scope");
+    let live = Live::start(open_seeded(&dir, clock())).await;
+    let live_mission = || v1::Target {
+        mission_id: Some(ids::MISSION_LIVE.into()),
+        ..local()
+    };
+    let bindings = || v1::ListTabBindingsRequest {
+        window: Some(v1::Window {
+            target: Some(live_mission()),
+            ..win().expect("window")
+        }),
+    };
+    let tool = || v1::BrowserToolRequest {
+        target: Some(live_mission()),
+        call_id: "rpc-matrix-tool".into(),
+        ..Default::default()
+    };
+
+    let coordinator = Agent::mint(&live.daemon, ids::AGENT_COORDINATOR, "coordinator").await;
+    assert_code(
+        live.browser(&coordinator.caller)
+            .list_tab_bindings(bindings())
+            .await,
+        Code::Unimplemented,
+        "a same-mission agent reaches the ListTabBindings stub",
+    );
+    assert_code(
+        live.browser(&coordinator.caller)
+            .invoke_browser_tool(tool())
+            .await,
+        Code::Unimplemented,
+        "a same-mission agent reaches the InvokeBrowserTool stub",
+    );
+
+    let foreign = Agent::mint(&live.daemon, SR_ROOT, "coordinator").await;
+    assert_code(
+        live.browser(&foreign.caller)
+            .list_tab_bindings(bindings())
+            .await,
+        Code::PermissionDenied,
+        "cross-mission ListTabBindings",
+    );
+    assert_code(
+        live.browser(&foreign.caller)
+            .invoke_browser_tool(tool())
+            .await,
+        Code::PermissionDenied,
+        "cross-mission InvokeBrowserTool",
+    );
+    live.shutdown().await;
+}
+
 fn gate_target(node: Option<&str>, entity: Option<&str>) -> v1::Target {
     v1::Target {
         node_id: node.map(str::to_owned),
@@ -1035,6 +1150,30 @@ async fn host_admin_and_owner_only_reads_deny_the_wrong_callers() {
         .list_account_sources(sources())
         .await
         .expect("owner lists account sources");
+    let foreign = || Some(target("env-foreign"));
+    assert_code(
+        live.routing(&live.owner())
+            .get_model_approval_policy(v1::GetModelApprovalPolicyRequest {
+                target: foreign(),
+                ..policy()
+            })
+            .await,
+        Code::NotFound,
+        "foreign-environment GetModelApprovalPolicy",
+    );
+    let mut foreign_window = win();
+    if let Some(window) = foreign_window.as_mut() {
+        window.target = foreign();
+    }
+    assert_code(
+        live.routing(&live.owner())
+            .list_account_sources(v1::ListAccountSourcesRequest {
+                window: foreign_window,
+            })
+            .await,
+        Code::NotFound,
+        "foreign-environment ListAccountSources",
+    );
     for (who, caller) in [("device", Caller::phone()), ("agent", agent.caller.clone())] {
         assert_code(
             live.routing(&caller).list_account_sources(sources()).await,
