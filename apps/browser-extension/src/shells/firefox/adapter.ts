@@ -40,6 +40,7 @@ export interface FirefoxTab {
   id?: number;
   windowId?: number;
   url?: string;
+  pendingUrl?: string;
   title?: string;
   active?: boolean;
   groupId?: number;
@@ -366,7 +367,7 @@ export async function runPageSource(source: string, abortEventName: string, bind
     detached = true;
     page.removeEventListener(abortEventName, onAbort);
     if (bindingStopEventName !== undefined) page.removeEventListener(bindingStopEventName, onAbort);
-    page.removeEventListener("pagehide", detachAll);
+    page.removeEventListener("pagehide", onAbort);
   };
   const maybeDetach = (): void => {
     if (detached) return;
@@ -385,7 +386,7 @@ export async function runPageSource(source: string, abortEventName: string, bind
   // Listeners outlive the script's own promise so Stop still cancels timers and fetches it left running.
   page.addEventListener(abortEventName, onAbort, { once: true });
   if (bindingStopEventName !== undefined) page.addEventListener(bindingStopEventName, onAbort, { once: true });
-  page.addEventListener("pagehide", detachAll, { once: true });
+  page.addEventListener("pagehide", onAbort, { once: true });
 
   const scopedSetTimeout = (handler: TimerHandler, ms?: number, ...args: unknown[]): number => {
     if (ctrl.signal.aborted) return 0;
@@ -636,6 +637,7 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
   readonly #pendingRequests = new Map<string, NetworkRequestEntry>();
   readonly #lastIdentityKeys = new Map<string, string>();
   readonly #navigatingTabs = new Set<number>();
+  readonly #pendingNavigations = new Map<number, Set<string>>();
 
   readonly #tabChangedListeners = new Set<(tab: LiveTabIdentity) => void>();
   readonly #tabClosedListeners = new Set<(tabId: string) => void>();
@@ -949,6 +951,7 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
   #handleTabRemoved(tabId: number): void {
     this.#managedTabs.delete(String(tabId));
     this.#frameDocuments.delete(tabId);
+    this.#pendingNavigations.delete(tabId);
     this.#consoleBuffers.get(tabId)?.clear();
     this.#consoleBuffers.delete(tabId);
     this.#networkBuffers.get(tabId)?.clear();
@@ -966,6 +969,19 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
         // A listener failure must not break browser event handling.
       }
     }
+  }
+
+  #trackPendingNavigation(details: FirefoxWebNavigationDetails, pending: boolean): void {
+    if (details.frameId !== 0) return;
+    const href = normalizeComparableUrl(details.url);
+    const urls = this.#pendingNavigations.get(details.tabId);
+    if (pending) {
+      if (urls) urls.add(href);
+      else this.#pendingNavigations.set(details.tabId, new Set([href]));
+      return;
+    }
+    urls?.delete(href);
+    if (urls?.size === 0) this.#pendingNavigations.delete(details.tabId);
   }
 
   #registerListeners(): void {
@@ -989,6 +1005,11 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
     });
 
     const navigation = this.#browser.webNavigation;
+    if (navigation?.onBeforeNavigate) {
+      navigation.onBeforeNavigate.addListener((details) => this.#trackPendingNavigation(details, true));
+      navigation.onCommitted?.addListener((details) => this.#trackPendingNavigation(details, false));
+      navigation.onErrorOccurred?.addListener((details) => this.#trackPendingNavigation(details, false));
+    }
     navigation?.onCommitted?.addListener((details) => this.#recordNavigation(details, "committed"));
     navigation?.onCompleted?.addListener((details) => this.#recordNavigation(details, "completed"));
     navigation?.onHistoryStateUpdated?.addListener((details) => this.#recordNavigation(details, "history"));
@@ -1226,6 +1247,16 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
     const attributesNavigation = typeof navigation.onBeforeNavigate?.addListener === "function";
     const expectedUrls = new Set<string>([targetHref]);
     const priorPendingUrls = new Set<string>();
+    const existingTab = await raceAbort(tabs.get(numericTabId), signal);
+    if (typeof existingTab?.pendingUrl === "string") {
+      const existingPendingHref = normalizeComparableUrl(existingTab.pendingUrl);
+      if (existingPendingHref !== targetHref) priorPendingUrls.add(existingPendingHref);
+    }
+    for (const pendingHref of this.#pendingNavigations.get(numericTabId) ?? []) {
+      if (pendingHref !== targetHref) priorPendingUrls.add(pendingHref);
+    }
+    const redirects = attributesNavigation ? this.#browser.webRequest?.onBeforeRedirect : undefined;
+    const tracksRedirects = typeof redirects?.addListener === "function";
     const baselineDocId = this.#getDocument(numericTabId, 0)?.documentId;
     // Commits or errors from a navigation already pending before ours must not settle this call.
     let navigationArmed = false;
@@ -1257,6 +1288,7 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
       if (isNativeDocumentId(details.documentId) && details.documentId === baselineDocId) return;
       const eventHref = normalizeComparableUrl(details.url);
       if (eventHref !== targetHref && priorPendingUrls.has(eventHref)) return;
+      if (tracksRedirects && !expectedUrls.has(eventHref)) return;
       completedDetails = details;
       finish();
     };
@@ -1298,8 +1330,7 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
           finish();
         }),
       );
-      const redirects = attributesNavigation ? this.#browser.webRequest?.onBeforeRedirect : undefined;
-      if (typeof redirects?.addListener === "function") {
+      if (tracksRedirects && redirects) {
         redirects.addListener(onBeforeRedirect, { urls: ["http://*/*", "https://*/*"], tabId: numericTabId, types: ["main_frame"] });
         unsubscribers.push(() => redirects.removeListener(onBeforeRedirect));
       }

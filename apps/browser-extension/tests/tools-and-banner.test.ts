@@ -1119,6 +1119,7 @@ interface FakeTab {
   id: number;
   windowId: number;
   url: string;
+  pendingUrl?: string;
   title?: string;
   active?: boolean;
   groupId?: number;
@@ -1571,6 +1572,84 @@ describe("ChromePlatformAdapter hardening", () => {
     expect(identity.document_id).toBe("chrome-doc-target");
   });
 
+  it("navigateTab ignores pre-existing pending webNavigation before attach and settles only on the target commit (#8/F486)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "chrome" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/old", active: true });
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/old", documentId: "chrome-doc-old" });
+    await drainMicrotasks();
+    await adapter.getTabIdentity("1", "0");
+    // Prior navigation fires onBeforeNavigate before navigateTab attaches (tracked by the constructor listener).
+    fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://preexisting-slow.example", timeStamp: 100 });
+
+    let settled = false;
+    const navigation = adapter.navigateTab("1", "https://target.example/page", new AbortController().signal).then((identity) => {
+      settled = true;
+      return identity;
+    });
+    await drainMicrotasks();
+    fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://target.example/page", timeStamp: 200 });
+    // Stale commit for the pre-existing navigation arrives later with a fresh documentId; must be ignored.
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://preexisting-slow.example", documentId: "chrome-doc-preexisting", timeStamp: 300 });
+    await drainMicrotasks();
+    expect(settled).toBe(false);
+
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://target.example/page", documentId: "chrome-doc-target", timeStamp: 400 });
+    const identity = await navigation;
+    expect(settled).toBe(true);
+    expect(identity.url).toBe("https://target.example/page");
+    expect(identity.document_id).toBe("chrome-doc-target");
+  });
+
+  it("navigateTab ignores a pre-existing pending navigation reported only via tab.pendingUrl (#8/F486)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "chrome" });
+    fake.addTab({
+      id: 1,
+      windowId: 1,
+      url: "https://example.com/old",
+      pendingUrl: "https://preexisting-slow.example",
+      active: true,
+    });
+    await adapter.getTabIdentity("1", "0");
+    const navigation = adapter.navigateTab("1", "https://target.example/page", new AbortController().signal);
+    await drainMicrotasks();
+    fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://target.example/page", timeStamp: 200 });
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://preexisting-slow.example", documentId: "chrome-doc-preexisting", timeStamp: 300 });
+    await drainMicrotasks();
+    // Redundant but explicit guard: the stale commit must not have settled navigateTab.
+    const probe = await Promise.race([navigation.then(() => "settled"), drainMicrotasks().then(() => "pending")]);
+    expect(probe).toBe("pending");
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://target.example/page", documentId: "chrome-doc-target", timeStamp: 400 });
+    const identity = await navigation;
+    expect(identity.url).toBe("https://target.example/page");
+    expect(identity.document_id).toBe("chrome-doc-target");
+  });
+
+  it("navigateTab settles only on a redirect tracked from the target URL and ignores a pre-existing pending navigation (#8/F486)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "chrome" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/old", active: true });
+    await adapter.getTabIdentity("1", "0");
+    fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://preexisting-slow.example", timeStamp: 100 });
+    const navigation = adapter.navigateTab("1", "https://target.example/page", new AbortController().signal);
+    await drainMicrotasks();
+    fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://target.example/page", timeStamp: 200 });
+    fake.webRequest.onBeforeRedirect.emit({
+      tabId: 1,
+      frameId: 0,
+      url: "https://target.example/page",
+      redirectUrl: "https://redirected.example/final",
+      requestId: "redirect-1",
+      requestHeaders: {},
+      responseHeaders: {},
+    } as unknown as ChromeWebRequestDetails);
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://preexisting-slow.example", documentId: "chrome-doc-preexisting", timeStamp: 300 });
+    const probe = await Promise.race([navigation.then(() => "settled"), drainMicrotasks().then(() => "pending")]);
+    expect(probe).toBe("pending");
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://redirected.example/final", documentId: "chrome-doc-redirected", timeStamp: 400 });
+    const identity = await navigation;
+    expect(identity.url).toBe("https://redirected.example/final");
+    expect(identity.document_id).toBe("chrome-doc-redirected");
+  });
+
   it("navigateTab rejects with identity_mismatch when a competing navigation arms after ours (#8/F486)", async () => {
     const { fake, adapter } = createShellAdapter({ kind: "chrome" });
     fake.addTab({ id: 1, windowId: 1, url: "https://example.com/old", active: true });
@@ -1878,6 +1957,83 @@ describe("FirefoxPlatformAdapter hardening", () => {
     fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://target.example/page" });
     fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://hijack.example/page" });
     await expectProtocolErrorAsync(() => navigation, "identity_mismatch");
+  });
+
+  it("navigateTab ignores pre-existing pending webNavigation before attach and settles only on the target commit (#8/F486)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "firefox" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/old", active: true });
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/old", documentId: "ff-doc-old" });
+    await drainMicrotasks();
+    await adapter.getTabIdentity("1", "0");
+    // Prior navigation fires onBeforeNavigate before navigateTab attaches (tracked by the constructor listener).
+    fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://preexisting-slow.example", timeStamp: 100 });
+
+    let settled = false;
+    const navigation = adapter.navigateTab("1", "https://target.example/page", new AbortController().signal).then((identity) => {
+      settled = true;
+      return identity;
+    });
+    await drainMicrotasks();
+    fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://target.example/page", timeStamp: 200 });
+    // Stale commit for the pre-existing navigation arrives later with a fresh documentId; must be ignored.
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://preexisting-slow.example", documentId: "ff-doc-preexisting", timeStamp: 300 });
+    await drainMicrotasks();
+    expect(settled).toBe(false);
+
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://target.example/page", documentId: "ff-doc-target", timeStamp: 400 });
+    const identity = await navigation;
+    expect(settled).toBe(true);
+    expect(identity.url).toBe("https://target.example/page");
+    expect(identity.document_id).toBe("ff-doc-target");
+  });
+
+  it("navigateTab ignores a pre-existing pending navigation reported only via tab.pendingUrl (#8/F486)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "firefox" });
+    fake.addTab({
+      id: 1,
+      windowId: 1,
+      url: "https://example.com/old",
+      pendingUrl: "https://preexisting-slow.example",
+      active: true,
+    });
+    await adapter.getTabIdentity("1", "0");
+    const navigation = adapter.navigateTab("1", "https://target.example/page", new AbortController().signal);
+    await drainMicrotasks();
+    fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://target.example/page", timeStamp: 200 });
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://preexisting-slow.example", documentId: "ff-doc-preexisting", timeStamp: 300 });
+    await drainMicrotasks();
+    const probe = await Promise.race([navigation.then(() => "settled"), drainMicrotasks().then(() => "pending")]);
+    expect(probe).toBe("pending");
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://target.example/page", documentId: "ff-doc-target", timeStamp: 400 });
+    const identity = await navigation;
+    expect(identity.url).toBe("https://target.example/page");
+    expect(identity.document_id).toBe("ff-doc-target");
+  });
+
+  it("navigateTab settles only on a redirect tracked from the target URL and ignores a pre-existing pending navigation (#8/F486)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "firefox" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/old", active: true });
+    await adapter.getTabIdentity("1", "0");
+    fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://preexisting-slow.example", timeStamp: 100 });
+    const navigation = adapter.navigateTab("1", "https://target.example/page", new AbortController().signal);
+    await drainMicrotasks();
+    fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://target.example/page", timeStamp: 200 });
+    fake.webRequest.onBeforeRedirect.emit({
+      tabId: 1,
+      frameId: 0,
+      url: "https://target.example/page",
+      redirectUrl: "https://redirected.example/final",
+      requestId: "redirect-1",
+      requestHeaders: {},
+      responseHeaders: {},
+    } as unknown as FirefoxWebRequestDetails);
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://preexisting-slow.example", documentId: "ff-doc-preexisting", timeStamp: 300 });
+    const probe = await Promise.race([navigation.then(() => "settled"), drainMicrotasks().then(() => "pending")]);
+    expect(probe).toBe("pending");
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://redirected.example/final", documentId: "ff-doc-redirected", timeStamp: 400 });
+    const identity = await navigation;
+    expect(identity.url).toBe("https://redirected.example/final");
+    expect(identity.document_id).toBe("ff-doc-redirected");
   });
 
   it("recordContentReady mints a fresh synthetic document_id and fires onTabChanged on a same-origin reload token change (#6/F373)", async () => {
@@ -2415,7 +2571,7 @@ describe("runPageSource (#4/F374)", () => {
         expect(active.get(abortEventName)?.size ?? 0).toBe(0);
         expect(active.get(bindingStopEvent)?.size ?? 0).toBe(0);
 
-        // pagehide detaches a fresh fetch script's Stop listener so a later Stop is a no-op.
+        // pagehide aborts a fresh script's fetch immediately, cancels its pending timer, and detaches listeners (#4/F374, F507).
         const secondAbort = `__akort_stop_ph_${kind}_${Math.random().toString(36).slice(2)}`;
         const secondBinding = `__akort_stop_binding_ph_${kind}_${Math.random().toString(36).slice(2)}`;
         let secondSignal: AbortSignal | undefined;
@@ -2424,12 +2580,31 @@ describe("runPageSource (#4/F374)", () => {
           return Promise.resolve({ ok: true });
         }) as typeof fetch;
         await expect(runPageSource(source, secondAbort, secondBinding)).resolves.toBe("done");
+        expect(active.get(secondAbort)?.size ?? 0).toBe(1);
         expect(active.get(secondBinding)?.size ?? 0).toBe(1);
         window.dispatchEvent(new Event("pagehide"));
+        expect(secondSignal?.aborted).toBe(true);
         expect(active.get(secondAbort)?.size ?? 0).toBe(0);
         expect(active.get(secondBinding)?.size ?? 0).toBe(0);
+        expect(active.get("pagehide")?.size ?? 0).toBe(0);
         window.dispatchEvent(new CustomEvent(secondBinding));
-        expect(secondSignal?.aborted).toBe(false);
+        expect(secondSignal?.aborted).toBe(true);
+
+        // pagehide cancels a pending timer scheduled after settlement so bfcache cannot resume work.
+        vi.useFakeTimers();
+        const timerAbort = `__akort_stop_ph_timer_${kind}_${Math.random().toString(36).slice(2)}`;
+        const timerBinding = `__akort_stop_binding_ph_timer_${kind}_${Math.random().toString(36).slice(2)}`;
+        const timerSideEffect = `__akort_ph_side_effect_${kind}_${Math.random().toString(36).slice(2)}`;
+        (globalThis as Record<string, unknown>)[timerSideEffect] = false;
+        const timerSource = `setTimeout(() => { globalThis[${JSON.stringify(timerSideEffect)}] = true; }, 25); return "done";`;
+        await expect(runPageSource(timerSource, timerAbort, timerBinding)).resolves.toBe("done");
+        expect((globalThis as Record<string, unknown>)[timerSideEffect]).toBe(false);
+        window.dispatchEvent(new Event("pagehide"));
+        await vi.advanceTimersByTimeAsync(50);
+        expect((globalThis as Record<string, unknown>)[timerSideEffect]).toBe(false);
+        expect(active.get(timerAbort)?.size ?? 0).toBe(0);
+        expect(active.get(timerBinding)?.size ?? 0).toBe(0);
+        delete (globalThis as Record<string, unknown>)[timerSideEffect];
       } finally {
         addSpy.mockRestore();
         removeSpy.mockRestore();

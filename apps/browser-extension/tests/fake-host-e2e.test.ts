@@ -892,6 +892,151 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
     }
   });
 
+  it("waits for CONTENT_READY before binding a Firefox legacy (no native documentId) created tab (F508)", async () => {
+    let createdTabId: string | undefined;
+    const { runtime, platform, port, ports } = await startRuntimeWithTab();
+    let legacyReads = 0;
+    const originalGetTabIdentity = platform.getTabIdentity.bind(platform);
+    platform.getTabIdentity = async (tabId, frameId) => {
+      const tab = platform.tabs.get(tabId);
+      if (tab?.native_document_id === false) {
+        legacyReads += 1;
+        return { ...tab };
+      }
+      return originalGetTabIdentity(tabId, frameId);
+    };
+    platform.navigateTab = async (tabId, url, signal) => {
+      if (signal.aborted) throw new ProtocolError("stopped", "Call aborted", undefined);
+      platform.navigateUrls.push({ tabId, url });
+      createdTabId = tabId;
+      const landed: LiveTabIdentity = {
+        tab_id: tabId,
+        frame_id: "0",
+        document_id: "doc-ff-legacy",
+        origin: new URL(url).origin,
+        url,
+        title: "Firefox legacy",
+        native_document_id: false,
+      };
+      platform.tabs.set(tabId, landed);
+      return { ...landed };
+    };
+    try {
+      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/start", "ff-legacy-bootstrap");
+      const bindCountBefore = (await port.control({ action: "snapshot" })).snapshot?.transcript.filter(
+        (entry) => entry.type === "bind",
+      ).length;
+      const started = await port.control({
+        action: "invoke",
+        tool: "tabs_create",
+        arguments: { url: "https://example.com/ff-legacy" },
+        call_id: "ff-legacy-create-1",
+        binding: boot.binding,
+      });
+      expect(started.ok).toBe(true);
+      await waitUntil(() => createdTabId !== undefined);
+      const newTabId = createdTabId as string;
+      await waitUntil(() => legacyReads >= 2);
+      expect(platform.tabs.get(newTabId)?.document_token).toBeUndefined();
+      expect(platform.closedTabIds).not.toContain(newTabId);
+      const pending = await port.control({ action: "snapshot" });
+      expect(pending.snapshot?.transcript.filter((entry) => entry.type === "bind").length).toBe(bindCountBefore);
+
+      const tokenless = platform.tabs.get(newTabId)!;
+      platform.tabs.set(newTabId, { ...tokenless, document_token: "ff-late-tok" });
+      runtime.handleContentReady(newTabId, "0", "ff-late-tok");
+      const event = await port.waitForControlEvent(
+        (candidate) => candidate.event === "host_invoke_reply" && candidate.call_id === "ff-legacy-create-1",
+      );
+      if (event.event !== "host_invoke_reply") throw new Error("unexpected control event");
+      expect(event.response_type).toBe("result");
+      expect(event.outcome).toBe("ok");
+      const result = event.response.result as Record<string, unknown>;
+      expect(String(result.tab_id)).toBe(newTabId);
+      expect(result.binding_id).toBeTruthy();
+      const binding = result.binding as BindingIdentity;
+      expect(binding).toMatchObject({
+        tab_id: newTabId,
+        document_id: "doc-ff-legacy",
+        origin: "https://example.com",
+        attachment: "akort_tab_group",
+      });
+      const snapshot = await port.control({ action: "snapshot" });
+      expect(snapshot.snapshot?.bindings.some((entry) => entry.binding.binding_id === binding.binding_id)).toBe(true);
+      const followUp = await invokeHost(port, {
+        tool: "read_page",
+        arguments: {},
+        call_id: "ff-legacy-read-1",
+        binding,
+      });
+      expect(followUp.response_type).toBe("result");
+      expect(followUp.outcome).toBe("ok");
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
+
+  it("aborts a waiting Firefox legacy tabs_create on stopAll with stopped and closes the created tab (F508)", async () => {
+    let createdTabId: string | undefined;
+    const { runtime, platform, port, ports } = await startRuntimeWithTab();
+    let legacyReads = 0;
+    const originalGetTabIdentity = platform.getTabIdentity.bind(platform);
+    platform.getTabIdentity = async (tabId, frameId) => {
+      const tab = platform.tabs.get(tabId);
+      if (tab?.native_document_id === false) {
+        legacyReads += 1;
+        return { ...tab };
+      }
+      return originalGetTabIdentity(tabId, frameId);
+    };
+    platform.navigateTab = async (tabId, url, signal) => {
+      if (signal.aborted) throw new ProtocolError("stopped", "Call aborted", undefined);
+      platform.navigateUrls.push({ tabId, url });
+      createdTabId = tabId;
+      const landed: LiveTabIdentity = {
+        tab_id: tabId,
+        frame_id: "0",
+        document_id: "doc-ff-legacy-stop",
+        origin: new URL(url).origin,
+        url,
+        title: "Firefox legacy stop",
+        native_document_id: false,
+      };
+      platform.tabs.set(tabId, landed);
+      return { ...landed };
+    };
+    try {
+      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/start", "ff-legacy-stop-bootstrap");
+      const started = await port.control({
+        action: "invoke",
+        tool: "tabs_create",
+        arguments: { url: "https://example.com/ff-legacy-stop" },
+        call_id: "ff-legacy-stop-1",
+        binding: boot.binding,
+      });
+      expect(started.ok).toBe(true);
+      await waitUntil(() => createdTabId !== undefined && legacyReads >= 2);
+      const newTabId = createdTabId as string;
+      expect(platform.tabs.get(newTabId)?.document_token).toBeUndefined();
+      runtime.stopAll();
+      const event = await port.waitForControlEvent(
+        (candidate) => candidate.event === "host_invoke_reply" && candidate.call_id === "ff-legacy-stop-1",
+      );
+      if (event.event !== "host_invoke_reply") throw new Error("unexpected control event");
+      expect(event.response_type).toBe("error");
+      expect(event.code).toBe("stopped");
+      await waitUntil(() => platform.closedTabIds.includes(newTabId));
+      expect(platform.tabs.has(newTabId)).toBe(false);
+      expect((await popupStatus(runtime)).bindings).toEqual([]);
+      const snapshot = await port.control({ action: "snapshot" });
+      expect(snapshot.snapshot?.bindings.some((entry) => entry.binding.tab_id === newTabId)).toBe(false);
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
+
   it("rejects binding a non-native-documentId tab with no document_token at bindTab with identity_mismatch (#6/F373)", async () => {
     const ports: StdioNativePort[] = [];
     const platform = createTestPlatform(() => {

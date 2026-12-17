@@ -230,6 +230,8 @@ export class ExtensionCoreRuntime {
   readonly #bootstrapCalls = new Map<string, AbortController>();
   // Navigate calls that invalidated their own binding on success may still deliver that result.
   readonly #completedNavigations = new Set<string>();
+  // `${tabId}:${frameId}` -> callbacks woken by that frame's next CONTENT_READY.
+  readonly #contentReadyWaiters = new Map<string, Set<() => void>>();
   #subscriptions: Array<() => void> = [];
   #started = false;
 
@@ -403,6 +405,12 @@ export class ExtensionCoreRuntime {
 
   // A content script announcing a different instance token means the bound document was replaced, so its grant ends.
   handleContentReady(tabId: string, frameId = "0", instanceToken?: string): void {
+    const waiterKey = `${tabId}:${frameId}`;
+    const waiters = this.#contentReadyWaiters.get(waiterKey);
+    if (waiters !== undefined) {
+      this.#contentReadyWaiters.delete(waiterKey);
+      for (const wake of waiters) wake();
+    }
     for (const binding of this.#bindings.getBindingsForTab(tabId)) {
       if (binding.frame_id !== frameId) continue;
       const pinned = this.#bindings.getRecord(binding.binding_id)?.documentToken;
@@ -654,6 +662,26 @@ export class ExtensionCoreRuntime {
       if (!approvedOrigins.has(validateOrigin(landed.origin))) {
         throw new ProtocolError("approval_denied", "New tab landed on an unapproved origin", parent);
       }
+      const initialLive = await this.#platform.getTabIdentity(landed.tab_id, landed.frame_id);
+      if (
+        landed.native_document_id !== true &&
+        landed.document_token === undefined &&
+        initialLive !== null &&
+        initialLive.native_document_id !== true &&
+        initialLive.document_token === undefined
+      ) {
+        await this.#waitForContentReady(landed.tab_id, landed.frame_id, signal);
+        const readyLive = await this.#platform.getTabIdentity(landed.tab_id, landed.frame_id);
+        if (
+          readyLive === null ||
+          readyLive.document_id !== landed.document_id ||
+          liveOriginOf(readyLive) !== validateOrigin(landed.origin) ||
+          readyLive.document_token === undefined
+        ) {
+          throw new ProtocolError("identity_mismatch", "New tab document changed before its content script was ready", parent);
+        }
+      }
+      if (signal.aborted) throw stopped();
       const binding = await this.bindTab({
         actor_id: parent.actor_id,
         mission_id: parent.mission_id,
@@ -672,6 +700,45 @@ export class ExtensionCoreRuntime {
     } catch (error) {
       await this.#platform.closeTab(landed.tab_id).catch(() => undefined);
       throw error;
+    }
+  }
+
+  // Without native documentId a created tab is bindable only once its content script has reported a token.
+  async #waitForContentReady(tabId: string, frameId: string, signal: AbortSignal): Promise<void> {
+    const key = `${tabId}:${frameId}`;
+    let wake: () => void = () => undefined;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        wake = resolve;
+        let waiters = this.#contentReadyWaiters.get(key);
+        if (waiters === undefined) {
+          waiters = new Set();
+          this.#contentReadyWaiters.set(key, waiters);
+        }
+        waiters.add(wake);
+        timeout = setTimeout(
+          () => reject(new ProtocolError("identity_mismatch", `Content script did not report ready within ${BANNER_ACK_TIMEOUT_MS}ms`)),
+          BANNER_ACK_TIMEOUT_MS,
+        );
+        onAbort = () => reject(new ProtocolError("stopped", "Stop was requested while the tab was being created"));
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+        // CONTENT_READY may have landed between the caller's identity read and this registration.
+        void this.#platform
+          .getTabIdentity(tabId, frameId)
+          .then((live) => {
+            if (live?.document_token !== undefined) resolve();
+          })
+          .catch(() => undefined);
+      });
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout);
+      if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+      const waiters = this.#contentReadyWaiters.get(key);
+      waiters?.delete(wake);
+      if (waiters?.size === 0) this.#contentReadyWaiters.delete(key);
     }
   }
 
