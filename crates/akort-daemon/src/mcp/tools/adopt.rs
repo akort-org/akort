@@ -39,12 +39,24 @@ pub(super) async fn dispatch_adopt(
     adopt_agent(daemon, actor, adopt).await
 }
 
-/// Evidence seam: resolves the agent's workspace and runs `plan_engine::read_adopt_evidence` before the tx.
-fn adopt_evidence(
-    _daemon: &AkortDaemon,
-    _agent_id: &str,
-) -> Result<plan_engine::AdoptEvidence, McpError> {
-    Err(not_served())
+/// Resolves the agent's workspace and runs `plan_engine::collect_adopt_evidence` under an exclusive worktree fence.
+async fn adopt_evidence(
+    daemon: &AkortDaemon,
+    agent_id: &str,
+    node_id: &str,
+) -> Result<
+    (
+        plan_engine::AdoptEvidence,
+        std::sync::Arc<plan_engine::AdoptWorkspaceFenceGuard>,
+    ),
+    McpError,
+> {
+    if daemon.workspaces().is_none() {
+        return Err(not_served());
+    }
+    plan_engine::collect_adopt_evidence(daemon, agent_id, Some(node_id))
+        .await
+        .map_err(|rejection| McpError::from_issue(rejection.issue()))
 }
 
 /// Binds a running agent to a PENDING or READY node through `plan_engine::adopt_agent`; a retry replays without git.
@@ -91,26 +103,56 @@ async fn adopt_agent(
     };
     let adoption = match replay {
         Some(adoption) => adoption,
-        None => {
-            let evidence = adopt_evidence(daemon, args.agent_id)?;
-            let actor = actor.clone();
-            daemon
-                .host(move |tx| {
-                    plan_engine::adopt_agent(
-                        tx,
-                        &actor,
-                        &plan_engine::AdoptRequest {
-                            agent_id: &agent_id,
-                            node_id: &node_id,
-                            mission_id: &mission_id,
-                        },
-                        &evidence,
-                    )
-                })
-                .await
-                .map_err(McpError::from)?
-                .map_err(|rejection| McpError::from_issue(rejection.issue()))?
-        }
+        None => match adopt_evidence(daemon, args.agent_id, args.node_id).await {
+            Ok((evidence, fence)) => {
+                plan_engine::verify_adopt_evidence_off_lock(&evidence, &fence)
+                    .await
+                    .map_err(|rejection| McpError::from_issue(rejection.issue()))?;
+                let actor = actor.clone();
+                // Move `commit_fence` into the writer job so cancellation after enqueueing cannot release it before COMMIT.
+                let commit_fence = std::sync::Arc::clone(&fence) as std::sync::Arc<dyn Send + Sync>;
+                let fence_for_tx = std::sync::Arc::clone(&fence);
+                daemon
+                    .host_with_fence(commit_fence, move |tx| {
+                        plan_engine::adopt_agent_fenced(
+                            tx,
+                            &actor,
+                            &plan_engine::AdoptRequest {
+                                agent_id: &agent_id,
+                                node_id: &node_id,
+                                mission_id: &mission_id,
+                            },
+                            &evidence,
+                            Some(fence_for_tx.as_ref()),
+                        )
+                    })
+                    .await
+                    .map_err(McpError::from)?
+                    .map_err(|rejection| McpError::from_issue(rejection.issue()))?
+            }
+            Err(evidence_err) => {
+                let actor = actor.clone();
+                let final_replay = daemon
+                    .host(move |tx| {
+                        plan_engine::replay_adoption(
+                            tx,
+                            &actor,
+                            &plan_engine::AdoptRequest {
+                                agent_id: &agent_id,
+                                node_id: &node_id,
+                                mission_id: &mission_id,
+                            },
+                        )
+                    })
+                    .await
+                    .map_err(McpError::from)?
+                    .map_err(|rejection| McpError::from_issue(rejection.issue()))?;
+                match final_replay {
+                    Some(adoption) => adoption,
+                    None => return Err(evidence_err),
+                }
+            }
+        },
     };
     let payload = json!({
         "node_id": adoption.node_id,
@@ -179,6 +221,14 @@ mod tests {
                     &plan_engine::AdoptEvidence {
                         head_sha: recorded,
                         dirty_paths: Vec::new(),
+                        workspace_id: Some("atlas-app+atlas-api".into()),
+                        workspace_path: None,
+                        git_dir: None,
+                        snapshot_fingerprint: None,
+                        tree_fingerprint: None,
+                        observed_node_revision: None,
+                        observed_agent_stamp: None,
+                        fence_required: false,
                     },
                 )
             })
@@ -195,6 +245,168 @@ mod tests {
         let (payload, _) = adopt_agent(&daemon, &Actor::owner(), args)
             .await
             .expect("replay needs no workspace");
+        assert_eq!(payload["adopted_at_sha"], json!(sha));
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn adopt_reads_real_workspace_git_evidence_and_binds_node() {
+        let dir = std::env::temp_dir().join(format!("akort-adopt-ws-{}", uuid::Uuid::now_v7()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .arg(&repo)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout)
+                .expect("utf8")
+                .trim()
+                .to_owned()
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hi\n").expect("readme");
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        let head = run_git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("notes.txt"), "dirty\n").expect("dirty");
+
+        let resolver = crate::harness::workspace::WorkspaceResolver::new([(
+            "atlas-app+atlas-api".to_owned(),
+            repo.clone(),
+        )])
+        .expect("resolver");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let daemon = AkortDaemon::open(
+            crate::DaemonConfig::new(&state_dir)
+                .with_atlas_seed()
+                .with_workspaces(std::sync::Arc::new(resolver)),
+        )
+        .expect("open daemon");
+        daemon
+            .plan_add_node(
+                ids::MISSION_LIVE,
+                "atlas-app",
+                v1::PlanNode {
+                    id: "adopt-real-ws".into(),
+                    kind: Some(v1::PlanNodeKind::Lane as i32),
+                    requires_pr: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("add node");
+        let args = AdoptArgs {
+            agent_id: ids::AGENT_QUALITY,
+            node_id: "adopt-real-ws",
+            plan_id: ids::MISSION_LIVE,
+            mission_id: None,
+            request_id: "req-ws",
+        };
+        let (payload, _) = adopt_agent(&daemon, &Actor::owner(), args)
+            .await
+            .expect("adopt with workspace");
+        assert_eq!(payload["adopted_at_sha"], json!(head));
+        assert_eq!(payload["dirty_snapshot"], json!(["notes.txt"]));
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_adopt_retry_replays_even_when_git_evidence_fails() {
+        let dir = std::env::temp_dir().join(format!("akort-adopt-f456-{}", uuid::Uuid::now_v7()));
+        let bad_repo = dir.join("not-a-git-repo");
+        std::fs::create_dir_all(&bad_repo).expect("bad repo dir");
+        let resolver = crate::harness::workspace::WorkspaceResolver::new([(
+            "atlas-app+atlas-api".to_owned(),
+            bad_repo,
+        )])
+        .expect("resolver");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let daemon = AkortDaemon::open(
+            crate::DaemonConfig::new(&state_dir)
+                .with_atlas_seed()
+                .with_workspaces(std::sync::Arc::new(resolver)),
+        )
+        .expect("open daemon");
+        daemon
+            .plan_add_node(
+                ids::MISSION_LIVE,
+                "atlas-app",
+                v1::PlanNode {
+                    id: "adopt-f456".into(),
+                    kind: Some(v1::PlanNodeKind::Lane as i32),
+                    requires_pr: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("add node");
+        // Without a recorded adoption, non-git workspace fails closed on evidence error.
+        let err = adopt_agent(
+            &daemon,
+            &Actor::owner(),
+            AdoptArgs {
+                agent_id: ids::AGENT_QUALITY,
+                node_id: "adopt-f456",
+                plan_id: ids::MISSION_LIVE,
+                mission_id: None,
+                request_id: "req-f456-1",
+            },
+        )
+        .await
+        .expect_err("non-git workspace fails closed");
+        assert_eq!(err.code(), "UNSUPPORTED");
+
+        // Once adopted, retry replays cleanly without hitting git failure.
+        let sha = "c".repeat(40);
+        let recorded = sha.clone();
+        daemon
+            .host(move |tx| {
+                plan_engine::adopt_agent(
+                    tx,
+                    &Actor::owner(),
+                    &plan_engine::AdoptRequest {
+                        agent_id: ids::AGENT_QUALITY,
+                        node_id: "adopt-f456",
+                        mission_id: ids::MISSION_LIVE,
+                    },
+                    &plan_engine::AdoptEvidence {
+                        head_sha: recorded,
+                        dirty_paths: Vec::new(),
+                        workspace_id: Some("atlas-app+atlas-api".into()),
+                        workspace_path: None,
+                        git_dir: None,
+                        snapshot_fingerprint: None,
+                        tree_fingerprint: None,
+                        observed_node_revision: None,
+                        observed_agent_stamp: None,
+                        fence_required: false,
+                    },
+                )
+            })
+            .await
+            .expect("host")
+            .expect("adopt");
+        let (payload, _) = adopt_agent(
+            &daemon,
+            &Actor::owner(),
+            AdoptArgs {
+                agent_id: ids::AGENT_QUALITY,
+                node_id: "adopt-f456",
+                plan_id: ids::MISSION_LIVE,
+                mission_id: None,
+                request_id: "req-f456-2",
+            },
+        )
+        .await
+        .expect("retry replays");
         assert_eq!(payload["adopted_at_sha"], json!(sha));
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(dir);

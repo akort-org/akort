@@ -27,7 +27,7 @@ use super::{
 };
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue, issue_status};
-use crate::plan_engine::canonical_path;
+use crate::plan_engine::{canonical_path, canonical_scope};
 use crate::state::FailedEntry;
 use crate::storage::Tx;
 
@@ -87,7 +87,12 @@ impl PathScope {
     fn allows(&self, path: &str) -> bool {
         match self {
             Self::Unrestricted => true,
-            Self::Granted(paths) => canonical_path(path).is_some_and(|path| paths.contains(&path)),
+            Self::Granted(paths) => canonical_path(path).is_some_and(|path| {
+                paths.contains(&path)
+                    || path
+                        .match_indices('/')
+                        .any(|(slash, _)| paths.contains(&path[..=slash]))
+            }),
         }
     }
 }
@@ -260,7 +265,7 @@ fn claim_next(tx: &mut Tx) -> Result<Option<Claim>, Rejection> {
                         && lock.repo_id == attestation.repo_id
                         && lock.ownership_version <= attestation.scope_grant_version
                 })
-                .filter_map(|lock| canonical_path(&lock.canonical_path))
+                .filter_map(|lock| canonical_scope(&lock.canonical_path))
                 .collect(),
         );
         let spec = AttemptSpec {
@@ -2241,5 +2246,90 @@ mod tests {
         assert_eq!(events, ["clean", "requeue"]);
         assert_eq!(outbox_state(&daemon, &attempt).await, "pending");
         daemon.shutdown();
+    }
+
+    #[test]
+    fn folder_grant_allows_descendants_while_unmarked_file_grant_does_not() {
+        let folder = PathScope::Granted(BTreeSet::from(["web/client.v2/".to_owned()]));
+        assert!(folder.allows("web/client.v2/App.tsx"));
+        assert!(folder.allows("web/client.v2/nested/Button.tsx"));
+        assert!(folder.allows("./web/client.v2/App.tsx"));
+        assert!(!folder.allows("web/client.v2"));
+        assert!(!folder.allows("web/client.v20/App.tsx"));
+        assert!(!folder.allows("web/other/App.tsx"));
+
+        let unmarked = PathScope::Granted(BTreeSet::from(["web/client.v2".to_owned()]));
+        assert!(unmarked.allows("web/client.v2"));
+        assert!(
+            !unmarked.allows("web/client.v2/App.tsx"),
+            "unmarked web/client.v2 must NOT cover web/client.v2/App.tsx"
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_next_preserves_trailing_slash_on_folder_grants_and_blocks_unmarked_descendant() {
+        let root = TempDir::new("folder-grant-verify");
+        let repo = root.0.join("repo");
+        fs::create_dir_all(repo.join("web/client.v2")).expect("dir");
+        sh_git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("README.md"), "init\n").expect("readme");
+        let base = commit_all(&repo, "base");
+        fs::write(repo.join("web/client.v2/App.tsx"), "export const x = 1;\n").expect("app");
+        let head = commit_all(&repo, "ui");
+
+        let daemon = verify_daemon(&root.0, &repo, None).await;
+        let cfg = config(&root.0);
+        // Grant slash-marked folder `web/client.v2/`: claim_next must keep the trailing `/` and pass.
+        daemon
+            .host(|tx| {
+                tx.put(v1::FileLock {
+                    r#ref: Some(tx.make_ref("file_locks", &format!("{REPO_ID}:web/client.v2/"), 1)),
+                    repo_id: REPO_ID.into(),
+                    canonical_path: "web/client.v2/".into(),
+                    holder_lane_id: LANE.into(),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("lock");
+        let _attempt = verify(&daemon, &base, &head).await;
+        let outcome = run_one(&daemon, &cfg, StopAt::Settled)
+            .await
+            .expect("run")
+            .expect("outcome");
+        assert!(outcome.passed, "folder grant should pass: {outcome:?}");
+        daemon.shutdown();
+
+        // Now repeat with unmarked `web/client.v2` (no trailing `/`): must reject `web/client.v2/App.tsx`.
+        let root_unmarked = TempDir::new("unmarked-grant-verify");
+        let daemon_unmarked = verify_daemon(&root_unmarked.0, &repo, None).await;
+        let cfg_unmarked = config(&root_unmarked.0);
+        daemon_unmarked
+            .host(|tx| {
+                tx.put(v1::FileLock {
+                    r#ref: Some(tx.make_ref("file_locks", &format!("{REPO_ID}:web/client.v2"), 1)),
+                    repo_id: REPO_ID.into(),
+                    canonical_path: "web/client.v2".into(),
+                    holder_lane_id: LANE.into(),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("lock");
+        let _attempt2 = verify(&daemon_unmarked, &base, &head).await;
+        let outcome2 = run_one(&daemon_unmarked, &cfg_unmarked, StopAt::Settled)
+            .await
+            .expect("run")
+            .expect("outcome");
+        assert!(!outcome2.passed, "unmarked file grant must not cover child");
+        assert_eq!(
+            outcome2.reason.as_deref(),
+            Some("OUT_OF_SCOPE:web/client.v2/App.tsx")
+        );
+        daemon_unmarked.shutdown();
     }
 }
