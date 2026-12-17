@@ -23,8 +23,8 @@ use crate::containment::{
 use crate::harness::pool::{
     LaunchSpec, PoolError, ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass,
     SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent, TurnAccepted,
-    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, process_group_token,
-    redact_bearers, terminate_verified,
+    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, redact_bearers,
+    terminate_verified,
 };
 use crate::harness::{ProviderSignal, QuotaWindowKind};
 use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
@@ -623,10 +623,16 @@ fn launch_args(
 }
 
 /// `pgid:<pid>` only when the leader owns its process group; a shared group is never recorded.
+#[cfg(unix)]
 fn own_process_group(pid: u32) -> Option<String> {
     let typed = rustix::process::Pid::from_raw(i32::try_from(pid).ok()?)?;
     let pgid = rustix::process::getpgid(Some(typed)).ok()?;
-    (pgid == typed).then(|| process_group_token(pid))
+    (pgid == typed).then(|| crate::harness::pool::process_group_token(pid))
+}
+
+#[cfg(not(unix))]
+fn own_process_group(_pid: u32) -> Option<String> {
+    None
 }
 
 /// The stream-json user message; a replacement session's first turn carries its handoff replay ahead of `text`.
@@ -1103,7 +1109,7 @@ fn str_at<'v>(value: &'v Value, field: &str) -> Option<&'v str> {
     value.get(field).and_then(Value::as_str)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::containment::ContainmentPolicy;
@@ -1264,6 +1270,7 @@ mod tests {
         assert_refused(&cli, &key, &spec, "was replaced").await;
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn contained_claude_launch_binds_only_the_verified_account_home() {
         let id = uuid::Uuid::now_v7().simple().to_string();
@@ -1271,16 +1278,27 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let dir = TempDir(root.clone());
         let user = dir.0.join("home");
-        std::fs::create_dir_all(&user).unwrap();
-        let state_dir = dir.0.join("state");
+        let worktree = dir.0.join("w");
+        let state_dir = dir.0.join("s");
+        let bin = dir.0.join("bin");
+        for path in [&user, &worktree, &state_dir, &bin] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let fake_claude = bin.join("claude");
+        std::fs::write(
+            &fake_claude,
+            "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" > \"$AKORT_WORKTREE/claude-env\"\nprintf ready > \"$AKORT_WORKTREE/claude.ready\"\ncat >/dev/null\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_bwrap = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/provider_adapters_e2e/fixtures/claude/fake-bwrap.sh");
         let cli = ClaudeCli::new(
             Arc::new(ProcfsHost),
             ClaudeConfig {
-                binary: PathBuf::from("/bin/true"),
+                binary: fake_claude,
                 state_dir: Some(state_dir.clone()),
-                containment: ContainmentPolicy::new()
-                    .with_bwrap_binary(dir.0.join("no-such-bwrap"))
-                    .with_allow_uncontained_local_workers(true),
+                containment: ContainmentPolicy::new().with_bwrap_binary(fake_bwrap),
                 mcp_bridge: Some(McpBridge {
                     command: "/bin/true".into(),
                     args: Vec::new(),
@@ -1290,7 +1308,7 @@ mod tests {
         );
         let key = ts::key("a1", "claude", "acct");
         let mut spec = LaunchSpec {
-            cwd: dir.0.clone(),
+            cwd: worktree.clone(),
             ..LaunchSpec::default()
         };
         let home = register_local_claude(&state_dir, &user, &key.account_key).await;
@@ -1320,7 +1338,7 @@ mod tests {
         assert!(!std::path::Path::new(&state_dir.join("agent-home")).exists());
 
         let spec = LaunchSpec {
-            cwd: dir.0.clone(),
+            cwd: worktree.clone(),
             env: [
                 ("HOME".into(), user.display().to_string()),
                 (ENV_CLAUDE_CONFIG_DIR.into(), home.display().to_string()),
@@ -1328,12 +1346,71 @@ mod tests {
             .into(),
             ..LaunchSpec::default()
         };
+        let ready_path = worktree.join("claude.ready");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &ready_path,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        // Read-write so the pipe never reports EOF before fake claude, which runs only after bwrap renamed its argv into place, writes it.
+        let mut ready = tokio::net::unix::pipe::OpenOptions::new()
+            .read_write(true)
+            .open_receiver(&ready_path)
+            .unwrap();
         let binding = SessionBinding::fresh(Prepared::default());
         let launch = cli
             .spawn(&key, &spec, &binding)
             .await
             .expect("account home launch succeeds");
+        let mut signal = [0u8; 5];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_exact(&mut ready, &mut signal),
+        )
+        .await
+        .expect("fake claude started inside fake bwrap")
+        .unwrap();
         assert!(launch.pid.is_some());
-        assert!(!std::path::Path::new(&state_dir.join("agent-home")).exists());
+        assert_eq!(
+            cli.containment_mode(&launch),
+            Some(ContainmentMode::Contained)
+        );
+        let argv: Vec<String> = std::fs::read_to_string(worktree.join("bwrap.argv"))
+            .expect("fake bwrap recorded argv")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let home_str = home.to_string_lossy().into_owned();
+        let binds: Vec<&String> = argv
+            .windows(3)
+            .filter(|w| w[0] == "--bind" && w[1] == home_str && w[2] == home_str)
+            .map(|w| &w[1])
+            .collect();
+        assert_eq!(binds.len(), 1, "argv: {argv:?}");
+        assert!(
+            argv.windows(3)
+                .any(|w| w[0] == "--setenv" && w[1] == ENV_CLAUDE_CONFIG_DIR && w[2] == home_str),
+            "argv: {argv:?}"
+        );
+        let agent_home = state_dir.join("agent-home");
+        for window in argv.windows(3) {
+            if window[0] == "--bind" || window[0] == "--ro-bind" {
+                for endpoint in [&window[1], &window[2]] {
+                    assert!(
+                        !Path::new(endpoint).starts_with(&agent_home),
+                        "unexpected mount of agent-home: {window:?}"
+                    );
+                }
+            }
+        }
+        assert!(!agent_home.exists());
+        cli.terminate(&launch).await.expect("terminate launch");
+        assert!(!agent_home.exists());
+        let seen = std::fs::read_to_string(worktree.join("claude-env"))
+            .expect("fake claude recorded CLAUDE_CONFIG_DIR");
+        assert_eq!(seen.trim(), home_str);
     }
 }

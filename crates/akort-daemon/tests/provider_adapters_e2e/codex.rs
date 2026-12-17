@@ -808,6 +808,91 @@ async fn crashed_host_restarts_on_a_new_uri_and_refuses_the_old_binding() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_never_starts_while_the_old_host_runs() {
+    let scratch = Scratch::new("cx-stuck");
+    let recorder = Arc::new(Recorder::default());
+    let adapter = scratch.adapter_with(&recorder, |config| {
+        config.env.insert("MOCK_IGNORE_SIGTERM".into(), "1".into());
+        config.exit_grace = Duration::from_millis(300);
+    });
+    let a = key("agent-a");
+    let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    let old_uri = launch.control_channel_uri.clone().unwrap();
+    let dir = instance_dir(&old_uri);
+    let old = mock_pid_in(&dir).unwrap();
+    let hung = adapter
+        .deliver_turn(&launch, &turn(&attempt("hangup"), "hangup"))
+        .await;
+    assert!(hung.is_err(), "the host hung up without replying: {hung:?}");
+
+    let blocked = adapter.prepare(&a, &scratch.spec()).await;
+    assert!(
+        matches!(&blocked, Err(PoolError::Launch(message)) if message.contains("exit")),
+        "a replacement must wait for the old host to exit: {blocked:?}"
+    );
+    assert_eq!(scratch.host_dirs().len(), 1);
+    assert!(
+        mock_alive(old),
+        "SIGTERM is ignored, so the old host still runs"
+    );
+
+    kill_mock(old, &dir);
+    let new_uri = adapter
+        .prepare(&a, &scratch.spec())
+        .await
+        .unwrap()
+        .control_channel_uri
+        .unwrap();
+    assert_ne!(new_uri, old_uri);
+    assert_eq!(scratch.host_dirs().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reattach_after_a_dropped_socket_keeps_the_same_live_host() {
+    let scratch = Scratch::new("cx-relink");
+    let recorder = Arc::new(Recorder::default());
+    let adapter = scratch.adapter(&recorder);
+    let a = key("agent-a");
+    let (binding, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    let uri = launch.control_channel_uri.clone().unwrap();
+    let pid = mock_pid_in(&instance_dir(&uri)).unwrap();
+    let hung = adapter
+        .deliver_turn(&launch, &turn(&attempt("hangup"), "hangup"))
+        .await;
+    assert!(hung.is_err(), "the host hung up without replying: {hung:?}");
+    assert!(mock_alive(pid), "only the client socket dropped");
+
+    let reattached = adapter.reattach(&a, &binding).await.unwrap();
+    assert_eq!(
+        reattached.launch.control_channel_uri.as_deref(),
+        Some(uri.as_str())
+    );
+    assert!(
+        mock_alive(pid),
+        "reattach must never stop the host it relinked to"
+    );
+    assert_eq!(mock_pid_in(&instance_dir(&uri)), Some(pid));
+    assert_eq!(scratch.host_dirs().len(), 1);
+
+    adapter
+        .deliver_turn(
+            &reattached.launch,
+            &turn(&attempt("relinked"), "relinked host"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recorder.settled("turn-relinked").await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(
+        recorder.text_of("turn-relinked"),
+        expected_echo("relinked host")
+    );
+    assert!(mock_alive(pid));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_detached_terminate_is_not_running_only_on_the_hosts_proof() {
     let scratch = Scratch::new("cx-detached");
     let recorder = Arc::new(Recorder::default());

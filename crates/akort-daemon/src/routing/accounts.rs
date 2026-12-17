@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -365,7 +366,101 @@ fn reconcile_pin(
 }
 
 /// Resolves every symlink in `path` (at most 40 hops), keeping a missing tail lexically, so a dangling link still names its target.
+/// The deepest existing ancestor is spelled as `std::fs::canonicalize` spells it (Windows: `\\?\C:\...`), so the result compares
+/// equal to, and `starts_with`, other canonical paths whichever spelling `path` used.
 pub(crate) fn resolve_path_with_dangling(path: &Path) -> Option<PathBuf> {
+    canonical_with_missing_tail(&resolve_links_lexically(path)?)
+}
+
+/// `std::fs::canonicalize` of `path`'s deepest existing ancestor with the missing remainder appended unchanged.
+fn canonical_with_missing_tail(path: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        match std::fs::canonicalize(existing) {
+            Ok(mut canonical) => {
+                canonical.extend(missing.iter().rev());
+                return Some(canonical);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(existing.file_name()?);
+                existing = existing.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Windows paths name the same file whatever their letter case, so path checks there ignore it.
+const CASE_INSENSITIVE_PATHS: bool = cfg!(windows);
+
+/// Whether two path components name the same entry; with `case_insensitive`, `C:`/`\\?\c:` and `UNC`/`\\?\UNC` prefixes
+/// match by drive or share, and names match ignoring case.
+fn components_match(a: Component<'_>, b: Component<'_>, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return a == b;
+    }
+    let names_match = |a: &OsStr, b: &OsStr| match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => a == b || a.to_lowercase() == b.to_lowercase(),
+        _ => a == b,
+    };
+    match (a, b) {
+        (Component::Prefix(a), Component::Prefix(b)) => {
+            use std::path::Prefix::{Disk, UNC, VerbatimDisk, VerbatimUNC};
+            match (a.kind(), b.kind()) {
+                (Disk(a) | VerbatimDisk(a), Disk(b) | VerbatimDisk(b)) => {
+                    a.eq_ignore_ascii_case(&b)
+                }
+                (
+                    UNC(server_a, share_a) | VerbatimUNC(server_a, share_a),
+                    UNC(server_b, share_b) | VerbatimUNC(server_b, share_b),
+                ) => names_match(server_a, server_b) && names_match(share_a, share_b),
+                _ => names_match(a.as_os_str(), b.as_os_str()),
+            }
+        }
+        (Component::Normal(a), Component::Normal(b)) => names_match(a, b),
+        (a, b) => a == b,
+    }
+}
+
+/// `path`'s components after `base`, when `path` starts with every component of `base`.
+fn strip_base_with_case<'a>(
+    path: &'a Path,
+    base: &Path,
+    case_insensitive: bool,
+) -> Option<Vec<Component<'a>>> {
+    let mut rest = path.components();
+    for expected in base.components() {
+        if !components_match(rest.next()?, expected, case_insensitive) {
+            return None;
+        }
+    }
+    Some(rest.collect())
+}
+
+/// Whether two resolved paths name the same location.
+fn paths_match_with_case(a: &Path, b: &Path, case_insensitive: bool) -> bool {
+    strip_base_with_case(a, b, case_insensitive).is_some_and(|rest| rest.is_empty())
+}
+
+/// F646: whether resolved `path` is `$STATE_DIR/accounts` or sits under it; on Windows ([`CASE_INSENSITIVE_PATHS`]) a
+/// missing tail spelled `ACCOUNTS` is still a managed home.
+fn is_under_managed_accounts_with_case(
+    path: &Path,
+    canonical_state: &Path,
+    case_insensitive: bool,
+) -> bool {
+    match strip_base_with_case(path, canonical_state, case_insensitive).as_deref() {
+        Some([first, ..]) => components_match(
+            *first,
+            Component::Normal(OsStr::new("accounts")),
+            case_insensitive,
+        ),
+        _ => false,
+    }
+}
+
+fn resolve_links_lexically(path: &Path) -> Option<PathBuf> {
     const MAX_HOPS: usize = 40;
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -383,9 +478,14 @@ pub(crate) fn resolve_path_with_dangling(path: &Path) -> Option<PathBuf> {
             .collect();
         pending.extend(parts.into_iter().rev());
     }
+    fn root_of(path: &Path) -> PathBuf {
+        path.components()
+            .take_while(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+            .collect()
+    }
     let mut pending = Vec::new();
     push_reversed(&mut pending, &absolute);
-    let mut resolved = PathBuf::from("/");
+    let mut resolved = root_of(&absolute);
     let mut hops = 0;
     let mut missing = false;
     while let Some(part) = pending.pop() {
@@ -406,7 +506,10 @@ pub(crate) fn resolve_path_with_dangling(path: &Path) -> Option<PathBuf> {
                 }
                 let target = std::fs::read_link(&candidate).ok()?;
                 if target.is_absolute() {
-                    resolved = PathBuf::from("/");
+                    resolved = root_of(&target);
+                } else if target.has_root() {
+                    // Windows `\dir` targets are rooted on the link's own volume.
+                    resolved = root_of(&resolved);
                 }
                 push_reversed(&mut pending, &target);
             }
@@ -421,15 +524,82 @@ pub(crate) fn resolve_path_with_dangling(path: &Path) -> Option<PathBuf> {
     Some(resolved)
 }
 
-/// The `(st_dev, st_ino)` of `path` and every existing ancestor.
-fn ancestor_identities(path: &Path) -> Vec<(u64, u64)> {
+/// Whether a Windows `(volume serial, legacy file index)` pair can identify a file: ReFS and some network
+/// filesystems report 0 or `u64::MAX` when no unique 64-bit ID exists, and such a pair proves nothing.
+#[cfg(any(windows, test))]
+pub(crate) fn is_unique_file_id(serial: u64, index: u64) -> bool {
+    serial != 0 && index != 0 && index != u64::MAX
+}
+
+/// `path`'s `(st_dev, st_ino)` (Windows: volume serial and file index), following symlinks like `std::fs::metadata`.
+#[cfg(unix)]
+fn file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// `path`'s `(st_dev, st_ino)` (Windows: volume serial and file index), following symlinks like `std::fs::metadata`.
+#[cfg(windows)]
+fn file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let info = winapi_util::file::information(&file)?;
+    let (serial, index) = (info.volume_serial_number(), info.file_index());
+    if !is_unique_file_id(serial, index) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "file identity unavailable on this filesystem",
+        ));
+    }
+    Ok((serial, index))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_path: &Path) -> std::io::Result<(u64, u64)> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "file identity unavailable on this platform",
+    ))
+}
+
+/// `$HOME`, falling back to `%USERPROFILE%` on Windows.
+fn env_user_home() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME");
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE"));
+    home.map(PathBuf::from)
+}
+
+/// `path`'s [`file_identity`], or `None` when nothing is there; any other failure (including an identity the filesystem
+/// cannot provide) is an error, so callers fail closed instead of reading it as "no overlap".
+fn identity_if_present(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    match file_identity(path) {
+        Ok(id) => Ok(Some(id)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The [`file_identity`] of `path` and every existing ancestor.
+fn ancestor_identities(path: &Path) -> std::io::Result<Vec<(u64, u64)>> {
     path.ancestors()
-        .filter_map(|level| std::fs::metadata(level).ok())
-        .map(|meta| (meta.dev(), meta.ino()))
+        .filter_map(|level| identity_if_present(level).transpose())
         .collect()
 }
 
-/// F334: whether the live CLI home `live`, freshly resolved, equals, contains or sits inside `home`, by path or by inode.
+/// F334: whether the live CLI home `live`, freshly resolved, equals, contains or sits inside `home`, by path or by inode;
+/// an identity that cannot be read counts as an overlap.
 /// `home_ancestry` holds the identities of `home`'s levels; `home_id` is `home`'s own when it exists.
 fn overlaps_live(
     home: &Path,
@@ -447,15 +617,15 @@ fn overlaps_live(
     {
         return true;
     }
-    if let Ok(meta) = std::fs::metadata(live)
-        && home_ancestry.contains(&(meta.dev(), meta.ino()))
-    {
-        return true;
+    match identity_if_present(live) {
+        Ok(Some(live_id)) if home_ancestry.contains(&live_id) => return true,
+        Ok(_) => {}
+        Err(_) => return true,
     }
     home_id.is_some_and(|home_id| {
-        resolved
-            .iter()
-            .any(|live| ancestor_identities(live).contains(&home_id))
+        resolved.iter().any(|live| {
+            ancestor_identities(live).map_or(true, |identities| identities.contains(&home_id))
+        })
     })
 }
 
@@ -467,7 +637,7 @@ pub fn verify_isolated_cli_home(home: &Path, extra_user_homes: &[&Path]) -> Resu
             home.display()
         ));
     }
-    let env_home = std::env::var_os("HOME").map(PathBuf::from);
+    let env_home = env_user_home();
     let mut lives: Vec<PathBuf> = Vec::new();
     for user_home in env_home
         .iter()
@@ -497,10 +667,10 @@ pub fn verify_isolated_cli_home(home: &Path, extra_user_homes: &[&Path]) -> Resu
         }
         Err(error) => return Err(format!("isolated CLI home {shown} is unreadable: {error}")),
     };
-    let ancestry = ancestor_identities(&resolved);
-    let home_id = std::fs::metadata(&resolved)
-        .ok()
-        .map(|meta| (meta.dev(), meta.ino()));
+    let unidentified =
+        |error: std::io::Error| format!("isolated CLI home {shown} has no file identity: {error}");
+    let ancestry = ancestor_identities(&resolved).map_err(unidentified)?;
+    let home_id = identity_if_present(&resolved).map_err(unidentified)?;
     match lives
         .iter()
         .find(|live| overlaps_live(&resolved, &ancestry, home_id, live))
@@ -522,6 +692,24 @@ pub fn resolve_and_verify_launch_home(
     explicit_home: Option<&Path>,
     extra_user_homes: &[&Path],
 ) -> Result<Option<PathBuf>, String> {
+    resolve_and_verify_launch_home_with_case(
+        daemon_state_dir,
+        provider,
+        account_key,
+        explicit_home,
+        extra_user_homes,
+        CASE_INSENSITIVE_PATHS,
+    )
+}
+
+fn resolve_and_verify_launch_home_with_case(
+    daemon_state_dir: &Path,
+    provider: &str,
+    account_key: &str,
+    explicit_home: Option<&Path>,
+    extra_user_homes: &[&Path],
+    case_insensitive: bool,
+) -> Result<Option<PathBuf>, String> {
     let state = daemon_state_dir.canonicalize().map_err(|error| {
         format!(
             "daemon state dir {} does not resolve: {error}",
@@ -540,12 +728,13 @@ pub fn resolve_and_verify_launch_home(
         ),
         false => None,
     };
-    let accounts_root = state.join("accounts");
     let checked_explicit = |dir: &Path| -> Result<PathBuf, String> {
         verify_isolated_cli_home(dir, extra_user_homes)?;
         resolve_path_with_dangling(dir)
             .ok_or_else(|| format!("isolated CLI home {} does not resolve", dir.display()))
     };
+    let managed =
+        |resolved: &Path| is_under_managed_accounts_with_case(resolved, &state, case_insensitive);
     if let Some(db) = &db
         && let Some(row) = get(db, account_key).map_err(|error| error.to_string())?
     {
@@ -564,20 +753,31 @@ pub fn resolve_and_verify_launch_home(
         return match &row.binding {
             Binding::Local { home_path } => {
                 verify_isolated_cli_home(home_path, extra_user_homes)?;
-                verify_launch_account_home(&state, Some(db), provider, account_key, home_path)?;
-                if let Some(dir) = explicit_home
-                    && checked_explicit(dir)? != *home_path
-                {
-                    return Err(format!(
-                        "explicit CLI home {} is not the registered Local home {} of account {account_key}",
-                        dir.display(),
-                        home_path.display()
-                    ));
+                verify_launch_account_home(
+                    &state,
+                    Some(db),
+                    provider,
+                    account_key,
+                    home_path,
+                    case_insensitive,
+                )?;
+                if let Some(dir) = explicit_home {
+                    let explicit = checked_explicit(dir)?;
+                    let registered = resolve_path_with_dangling(home_path);
+                    if !registered.is_some_and(|registered| {
+                        paths_match_with_case(&explicit, &registered, case_insensitive)
+                    }) {
+                        return Err(format!(
+                            "explicit CLI home {} is not the registered Local home {} of account {account_key}",
+                            dir.display(),
+                            home_path.display()
+                        ));
+                    }
                 }
                 Ok(Some(home_path.clone()))
             }
             Binding::Cliproxy { .. } | Binding::Custom { .. } => match explicit_home {
-                Some(dir) if checked_explicit(dir)?.starts_with(&accounts_root) => Err(format!(
+                Some(dir) if managed(&checked_explicit(dir)?) => Err(format!(
                     "account {account_key} has no Local binding, so it cannot use account home {}",
                     dir.display()
                 )),
@@ -588,10 +788,17 @@ pub fn resolve_and_verify_launch_home(
     }
     if let Some(dir) = explicit_home {
         let resolved = checked_explicit(dir)?;
-        if !resolved.starts_with(&accounts_root) {
+        if !managed(&resolved) {
             return Ok(Some(dir.to_path_buf()));
         }
-        verify_launch_account_home(&state, db.as_ref(), provider, account_key, &resolved)?;
+        verify_launch_account_home(
+            &state,
+            db.as_ref(),
+            provider,
+            account_key,
+            &resolved,
+            case_insensitive,
+        )?;
         return Ok(Some(resolved));
     }
     if single_component("provider", provider).is_err()
@@ -599,7 +806,7 @@ pub fn resolve_and_verify_launch_home(
     {
         return Ok(None);
     }
-    let home = accounts_root.join(provider).join(account_key);
+    let home = state.join("accounts").join(provider).join(account_key);
     if std::fs::symlink_metadata(&home).is_err() {
         return Ok(None);
     }
@@ -607,7 +814,7 @@ pub fn resolve_and_verify_launch_home(
         return Err(format!("account {account_key} is not registered"));
     }
     verify_isolated_cli_home(&home, extra_user_homes)?;
-    verify_launch_account_home(&state, None, provider, account_key, &home)?;
+    verify_launch_account_home(&state, None, provider, account_key, &home, case_insensitive)?;
     Ok(Some(home))
 }
 
@@ -619,34 +826,38 @@ fn verify_launch_account_home(
     provider: &str,
     account_key: &str,
     home: &Path,
+    case_insensitive: bool,
 ) -> Result<(), String> {
     let shown = home.display();
     let misplaced = || {
         format!("account home {shown} is not exactly $STATE_DIR/accounts/{provider}/<account_id>")
     };
-    let parts: Vec<&OsStr> = home
-        .strip_prefix(state)
-        .map_err(|_| misplaced())?
-        .components()
-        .map(|component| match component {
-            Component::Normal(name) => Some(name),
-            _ => None,
-        })
-        .collect::<Option<_>>()
-        .ok_or_else(misplaced)?;
-    let [root, dir_provider, account_id] = parts.as_slice() else {
+    let tail = strip_base_with_case(home, state, case_insensitive).ok_or_else(misplaced)?;
+    let [root, dir_provider, Component::Normal(account_id)] = tail.as_slice() else {
         return Err(misplaced());
     };
-    let account_id = account_id
-        .to_str()
-        .filter(|_| root.to_str() == Some("accounts") && dir_provider.to_str() == Some(provider))
-        .ok_or_else(misplaced)?;
+    let same = |component: &Component<'_>, name: &str| {
+        components_match(
+            *component,
+            Component::Normal(OsStr::new(name)),
+            case_insensitive,
+        )
+    };
+    if !same(root, "accounts") || !same(dir_provider, provider) {
+        return Err(misplaced());
+    }
+    let account_id = account_id.to_str().ok_or_else(misplaced)?;
     single_component("account_id", account_id).map_err(|error| error.to_string())?;
-    if account_id != account_key {
+    if !same(&Component::Normal(OsStr::new(account_id)), account_key) {
         return Err(format!(
             "account home {shown} belongs to account {account_id}, not {account_key}"
         ));
     }
+    let parts = [
+        OsStr::new("accounts"),
+        OsStr::new(provider),
+        OsStr::new(account_key),
+    ];
     let chain = crate::containment::open_private_dir_chain(
         state,
         &parts,
@@ -656,11 +867,13 @@ fn verify_launch_account_home(
     let Some(db) = db else {
         return Ok(());
     };
+    let account_id = account_key;
     let Some(row) = get(db, account_id).map_err(|error| error.to_string())? else {
         return Err(format!("account {account_id} is not registered"));
     };
     let owns = row.provider == provider
-        && matches!(&row.binding, Binding::Local { home_path } if home_path == home);
+        && matches!(&row.binding, Binding::Local { home_path }
+            if paths_match_with_case(home_path, home, case_insensitive));
     if !owns {
         return Err(format!(
             "account home {shown} is not the Local home of account {account_id}"
@@ -708,7 +921,14 @@ impl AccountPool {
         create_root: bool,
     ) -> Result<Self, AccountError> {
         let state = state_dir.canonicalize().map_err(io_error)?;
-        let owner_uid = std::fs::metadata(&state).map_err(io_error)?.uid();
+        let state_meta = std::fs::metadata(&state).map_err(io_error)?;
+        #[cfg(unix)]
+        let owner_uid = state_meta.uid();
+        #[cfg(not(unix))]
+        let owner_uid = {
+            let _ = state_meta;
+            0
+        };
         let live_links: Vec<_> = user_home
             .into_iter()
             .flat_map(|home| [home.join(".claude"), home.join(".codex")])
@@ -2419,7 +2639,7 @@ fn daemon_pool(
     reader: Arc<dyn ProxyReader>,
     create_root: bool,
 ) -> Result<AccountPool, AccountError> {
-    let user_home = std::env::var_os("HOME").map(PathBuf::from);
+    let user_home = env_user_home();
     AccountPool::open(
         daemon.state_dir(),
         user_home.as_deref(),
@@ -3023,6 +3243,7 @@ fn atomic<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::daemon::{AkortDaemon, DaemonConfig};
     use crate::mesh::SecretVault;
 
@@ -3070,6 +3291,7 @@ mod tests {
             Self(root.canonicalize().unwrap())
         }
 
+        #[cfg(unix)]
         fn pool(&self, reader: Arc<dyn ProxyReader>) -> AccountPool {
             AccountPool::new(&self.0.join("state"), Some(&self.0.join("home")), reader).unwrap()
         }
@@ -3088,6 +3310,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn local(pool: &AccountPool, id: &str) -> NewAccount {
         NewAccount {
             account_id: id.into(),
@@ -3100,6 +3323,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn pin_columns(sql: &Connection, id: &str) -> (Option<i64>, Option<i64>, Option<String>) {
         sql.query_row(
             "SELECT home_dev, home_ino, home_chain_pins FROM account_sources WHERE account_id = ?1",
@@ -3109,6 +3333,236 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn file_identity_matches_aliases_of_one_file_and_differs_across_files() {
+        let dir = Dir::new();
+        let (a, b) = (dir.0.join("a.txt"), dir.0.join("b.txt"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        std::fs::create_dir(dir.0.join("sub")).unwrap();
+        let alias = dir.0.join("sub").join("..").join("a.txt");
+        assert_eq!(file_identity(&a).unwrap(), file_identity(&alias).unwrap());
+        let linked = dir.0.join("hard.txt");
+        std::fs::hard_link(&a, &linked).unwrap();
+        assert_eq!(file_identity(&a).unwrap(), file_identity(&linked).unwrap());
+        assert_ne!(file_identity(&a).unwrap(), file_identity(&b).unwrap());
+        assert_eq!(
+            file_identity(&dir.0).unwrap(),
+            file_identity(&dir.0.join("sub").join("..")).unwrap()
+        );
+        assert_ne!(
+            file_identity(&dir.0).unwrap(),
+            file_identity(&dir.0.join("sub")).unwrap()
+        );
+        assert!(file_identity(&dir.0.join("missing")).is_err());
+        assert!(
+            ancestor_identities(&a)
+                .unwrap()
+                .contains(&file_identity(&dir.0).unwrap())
+        );
+        assert_eq!(identity_if_present(&dir.0.join("missing")).unwrap(), None);
+        assert_eq!(identity_if_present(&a.join("under-a-file")).unwrap(), None);
+    }
+
+    #[test]
+    fn unavailable_windows_file_ids_are_not_identities() {
+        assert!(is_unique_file_id(0x1234, 42));
+        for (serial, index) in [(0, 42), (0x1234, 0), (0x1234, u64::MAX), (0, 0)] {
+            assert!(!is_unique_file_id(serial, index), "{serial:#x}/{index:#x}");
+        }
+    }
+
+    #[test]
+    fn f646_resolved_homes_share_the_canonical_spelling_of_the_state_dir() {
+        let dir = Dir::new();
+        let state = dir.0.join("state").canonicalize().unwrap();
+        let accounts_root = state.join("accounts");
+        std::fs::create_dir_all(accounts_root.join("claude").join("a1")).unwrap();
+        let existing = accounts_root.join("claude").join("a1");
+        let missing = existing.join("not").join("yet");
+        assert_eq!(
+            resolve_path_with_dangling(&existing),
+            Some(existing.clone())
+        );
+        assert_eq!(resolve_path_with_dangling(&missing), Some(missing.clone()));
+        assert_eq!(
+            resolve_path_with_dangling(&accounts_root.join("missing").join("..").join("claude")),
+            Some(accounts_root.join("claude"))
+        );
+        for spelled in spellings(&existing) {
+            let resolved = resolve_path_with_dangling(&spelled).unwrap();
+            assert_eq!(resolved, existing, "{}", spelled.display());
+            assert!(
+                resolved.starts_with(&accounts_root),
+                "{}",
+                spelled.display()
+            );
+            assert_eq!(
+                resolve_path_with_dangling(&spelled.join("not").join("yet")),
+                Some(missing.clone()),
+                "{}",
+                spelled.display()
+            );
+        }
+    }
+
+    #[test]
+    fn f646_managed_accounts_membership_ignores_case_only_where_paths_do() {
+        let state = Path::new("/srv/State");
+        for (path, insensitive, sensitive) in [
+            ("/srv/State/accounts", true, true),
+            ("/srv/State/accounts/claude/a1", true, true),
+            ("/srv/State/ACCOUNTS/claude/a1", true, false),
+            ("/srv/State/Accounts/claude/a1", true, false),
+            ("/srv/STATE/aCcOuNtS/claude/a1", true, false),
+            ("/SRV/state/accounts", true, false),
+            ("/srv/State", false, false),
+            ("/srv/State/accountsx/claude/a1", false, false),
+            ("/srv/State/codex/accounts/a1", false, false),
+            ("/srv/Other/accounts/claude/a1", false, false),
+            ("/srv/accounts/claude/a1", false, false),
+        ] {
+            let path = Path::new(path);
+            assert_eq!(
+                is_under_managed_accounts_with_case(path, state, true),
+                insensitive,
+                "{}",
+                path.display()
+            );
+            assert_eq!(
+                is_under_managed_accounts_with_case(path, state, false),
+                sensitive,
+                "{}",
+                path.display()
+            );
+        }
+        assert!(paths_match_with_case(
+            Path::new("/srv/State/ACCOUNTS/claude/a1"),
+            Path::new("/srv/state/accounts/claude/a1"),
+            true
+        ));
+        assert!(!paths_match_with_case(
+            Path::new("/srv/State/ACCOUNTS/claude/a1"),
+            Path::new("/srv/State/accounts/claude/a1"),
+            false
+        ));
+        assert!(!paths_match_with_case(
+            Path::new("/srv/State/accounts/claude/a1"),
+            Path::new("/srv/State/accounts/claude"),
+            true
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f646_managed_accounts_membership_matches_verbatim_and_ordinary_prefixes() {
+        for (state, path, expected) in [
+            (
+                r"\\?\C:\Akort\State",
+                r"c:\akort\state\ACCOUNTS\claude\a1",
+                true,
+            ),
+            (r"C:\Akort\State", r"\\?\c:\AKORT\State\Accounts", true),
+            (
+                r"\\?\UNC\srv\share\State",
+                r"\\SRV\Share\state\accounts\a1",
+                true,
+            ),
+            (
+                r"\\srv\share\State",
+                r"\\?\UNC\SRV\SHARE\State\ACCOUNTS",
+                true,
+            ),
+            (r"\\?\C:\Akort\State", r"\\?\D:\Akort\State\accounts", false),
+            (
+                r"\\?\C:\Akort\State",
+                r"\\?\UNC\C\Akort\State\accounts",
+                false,
+            ),
+            (r"\\?\C:\Akort\State", r"C:\Akort\State\accountsx", false),
+        ] {
+            assert_eq!(
+                is_under_managed_accounts_with_case(Path::new(path), Path::new(state), true),
+                expected,
+                "{path} under {state}"
+            );
+        }
+    }
+
+    /// F646: with `$STATE_DIR/accounts` not yet created, an explicit home spelled `ACCOUNTS` is held to the managed-home
+    /// rules on both launch branches instead of passing through as an external home.
+    #[test]
+    fn f646_a_case_variant_home_under_an_absent_accounts_dir_is_still_managed() {
+        let dir = Dir::new();
+        let state = dir.0.join("state");
+        let user = dir.0.join("home");
+        assert!(!state.join("accounts").exists());
+        let resolve = |explicit: &Path, key: &str, insensitive: bool| {
+            resolve_and_verify_launch_home_with_case(
+                &state,
+                "claude",
+                key,
+                Some(explicit),
+                &[&user],
+                insensitive,
+            )
+        };
+        for root in ["ACCOUNTS", "Accounts"] {
+            let explicit = state.join(root).join("claude").join("a1");
+            let unregistered = resolve(&explicit, "a1", true).unwrap_err();
+            assert!(unregistered.contains("account home"), "{unregistered}");
+            if !CASE_INSENSITIVE_PATHS {
+                assert_eq!(
+                    resolve(&explicit, "a1", false),
+                    Ok(Some(explicit.clone())),
+                    "on a case-sensitive filesystem {root} is not the accounts dir"
+                );
+            }
+            assert_eq!(
+                resolve_and_verify_launch_home(&state, "claude", "a1", Some(&explicit), &[&user])
+                    .is_err(),
+                CASE_INSENSITIVE_PATHS
+            );
+        }
+
+        let mut conn = Connection::open(state.join(crate::storage::DATABASE_FILE)).unwrap();
+        crate::storage::migrate_through(&mut conn, i64::MAX).unwrap();
+        let proxy = proxied("p", "org-p");
+        insert(&conn, &proxy, &proxy.binding, None, true, 1).unwrap();
+        assert!(!state.join("accounts").exists());
+        for root in ["ACCOUNTS", "Accounts"] {
+            let explicit = state.join(root).join("claude").join("a1");
+            let proxied_home = resolve(&explicit, "p", true).unwrap_err();
+            assert!(proxied_home.contains("no Local binding"), "{proxied_home}");
+            let unregistered = resolve(&explicit, "a1", true).unwrap_err();
+            assert!(unregistered.contains("account home"), "{unregistered}");
+            assert_eq!(
+                resolve_and_verify_launch_home(&state, "claude", "p", Some(&explicit), &[&user])
+                    .is_err(),
+                CASE_INSENSITIVE_PATHS
+            );
+        }
+    }
+
+    /// `path` as given plus, on Windows, both its `C:\` and `\\?\C:\` spellings.
+    fn spellings(path: &Path) -> Vec<PathBuf> {
+        #[cfg(windows)]
+        {
+            let text = path.to_str().unwrap();
+            let ordinary = text.strip_prefix(r"\\?\").unwrap_or(text);
+            assert!(!ordinary.starts_with(r"UNC\"), "temp dir on a UNC share");
+            vec![
+                PathBuf::from(ordinary),
+                PathBuf::from(format!(r"\\?\{ordinary}")),
+            ]
+        }
+        #[cfg(not(windows))]
+        {
+            vec![path.to_path_buf()]
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn dangling_symlinks_resolve_to_their_target_and_loops_do_not() {
         let dir = Dir::new();
@@ -3129,6 +3583,7 @@ mod tests {
         assert_eq!(resolve_path_with_dangling(&a), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn f334_isolated_cli_home_refuses_symlinks_and_any_live_overlap() {
         let dir = Dir::new();
@@ -3154,6 +3609,7 @@ mod tests {
         assert!(verify_isolated_cli_home(&user, &[&user]).is_err());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn f292_a_home_replaced_after_a_restart_is_refused_by_its_persisted_pin() {
         let dir = Dir::new();
@@ -3187,6 +3643,7 @@ mod tests {
         assert!(!get(&conn, "a1").unwrap().unwrap().enabled);
     }
 
+    #[cfg(unix)]
     #[test]
     fn f292_a_legacy_unpinned_local_row_gets_its_first_pin_without_a_generation_bump() {
         let dir = Dir::new();
@@ -3209,6 +3666,7 @@ mod tests {
         pool.verify_local_home(&conn, "legacy").unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn f334_a_live_home_newly_resolving_inside_a_local_home_is_refused() {
         let dir = Dir::new();
@@ -3227,6 +3685,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn f211_a_failover_launch_is_a_fresh_session_on_the_picked_account() {
         let dir = Dir::new();
@@ -3331,6 +3790,7 @@ mod tests {
         assert!(!assert_session_account_key(&conn, "agent-1", "a1").unwrap());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn f210_async_recovery_reads_upstream_then_rolls_a_pending_move_back() {
         let dir = Dir::new();
@@ -3415,6 +3875,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn fence_refresh(sql: &Connection, upstream: &str, on: bool) {
         sql.execute(
             "INSERT INTO credential_accounts (account_key, owner_env_id, owner_epoch, state, updated_at_ms)
@@ -3429,6 +3890,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn p1_a_refresh_fence_blocks_every_ownership_change() {
         let dir = Dir::new();
@@ -3472,6 +3934,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn p1_a_duplicate_or_fenced_registration_never_probes_cliproxy() {
         let dir = Dir::new();
@@ -3496,6 +3959,7 @@ mod tests {
         assert_eq!(probes.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn p1_an_inconclusive_cliproxy_read_keeps_a_recovered_rollback_pending() {
         let dir = Dir::new();
@@ -3553,6 +4017,7 @@ mod tests {
         assert!(!still_pending(&conn, "m1").unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     fn p1_a_recovered_switch_onto_a_replaced_local_home_rolls_back_and_disables_it() {
         let dir = Dir::new();
@@ -3589,6 +4054,7 @@ mod tests {
         assert!(still_pending(&conn, "m1").unwrap());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn p1_launch_home_resolution_holds_account_homes_to_their_chain_and_pin() {
         use std::os::unix::fs::PermissionsExt;
@@ -3625,6 +4091,7 @@ mod tests {
         assert!(resolve(Some(&home), "a1").is_err());
     }
 
+    #[cfg(unix)]
     fn shown_at(started_at_ms: i64, shown: &[(&str, bool)]) -> ProxyReads {
         let files: Vec<_> = shown
             .iter()
@@ -3652,6 +4119,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     /// A pending CLIProxy -> Local move whose Local target `native` is already enabled, plus `extra` disabled aliases.
     fn switched_target(dir: &Dir, conn: &Connection, extra: &[&str]) -> (AccountPool, PendingRow) {
         let pool = dir.pool(Arc::new(Shown::default()));
@@ -3673,6 +4141,7 @@ mod tests {
         (pool, row)
     }
 
+    #[cfg(unix)]
     #[test]
     fn p1_a_disabled_first_source_is_refused_under_the_refresh_fence() {
         let dir = Dir::new();
@@ -3701,6 +4170,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn p1_a_recovered_switch_waits_for_every_third_alias_to_be_quiesced() {
         let dir = Dir::new();
@@ -3727,6 +4197,7 @@ mod tests {
         assert!(!still_pending(&conn, "m1").unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     fn p1_an_inconclusive_phase_two_read_keeps_a_recovered_switch_pending() {
         let dir = Dir::new();
@@ -3748,6 +4219,7 @@ mod tests {
         assert!(!get(&conn, "native").unwrap().unwrap().enabled);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn p1_a_launch_home_must_be_the_sessions_enabled_unmoving_account() {
         let dir = Dir::new();
@@ -3810,6 +4282,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn p1_a_registered_account_refuses_an_explicit_or_cached_home_outside_its_binding() {
         let dir = Dir::new();
@@ -3871,6 +4344,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn p2_admission_neither_creates_nor_tightens_the_accounts_root() {
         let dir = Dir::new();

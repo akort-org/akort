@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,8 +14,6 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -40,7 +39,10 @@ const HOST_FILE: &str = "host.json";
 const LOG_FILE: &str = "app-server.log";
 const BINDINGS_DIR: &str = "bindings";
 const ENV_CODEX_HOME: &str = "CODEX_HOME";
-/// `sockaddr_un.sun_path` holds 108 bytes including the NUL.
+/// `sockaddr_un.sun_path` holds 104 bytes on Apple platforms and 108 elsewhere, including the NUL.
+#[cfg(target_vendor = "apple")]
+const SUN_PATH_MAX: usize = 103;
+#[cfg(not(target_vendor = "apple"))]
 const SUN_PATH_MAX: usize = 107;
 /// Events for turns this daemon never claimed (e.g. started before a restart) are kept only this deep.
 const ORPHAN_EVENTS_KEPT: usize = 512;
@@ -144,8 +146,9 @@ fn create_isolated_home(config_state_dir: &Path, home: &Path) -> Result<(), Pool
             .map_err(|error| PoolError::Launch(format!("codex: {}: {error}", parent.display())))?;
     }
     let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
     builder
-        .mode(0o700)
         .create(home)
         .map_err(|error| PoolError::Launch(format!("codex: {}: {error}", home.display())))
 }
@@ -211,6 +214,48 @@ fn u64_at(value: &Value, pointer: &str) -> u64 {
     value.pointer(pointer).and_then(Value::as_u64).unwrap_or(0)
 }
 
+/// The byte stream under the control socket; `codex app-server --listen` only serves unix sockets.
+mod transport {
+    use std::path::Path;
+
+    use crate::harness::pool::PoolError;
+
+    #[cfg(unix)]
+    pub(super) type Reader = tokio::net::unix::OwnedReadHalf;
+    #[cfg(unix)]
+    pub(super) type Writer = tokio::net::unix::OwnedWriteHalf;
+
+    #[cfg(unix)]
+    pub(super) async fn connect(socket: &Path) -> std::io::Result<(Reader, Writer)> {
+        Ok(tokio::net::UnixStream::connect(socket).await?.into_split())
+    }
+
+    #[cfg(unix)]
+    pub(super) fn supported() -> Result<(), PoolError> {
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub(super) type Reader = tokio::io::Empty;
+    #[cfg(not(unix))]
+    pub(super) type Writer = tokio::io::Sink;
+
+    #[cfg(not(unix))]
+    pub(super) async fn connect(_socket: &Path) -> std::io::Result<(Reader, Writer)> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "codex: app-server control socket requires a unix host",
+        ))
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn supported() -> Result<(), PoolError> {
+        Err(PoolError::Unsupported(
+            "codex: app-server control socket needs a unix host",
+        ))
+    }
+}
+
 /// Minimal RFC 6455 client framing: the codex control socket upgrades to WebSocket before JSON-RPC.
 mod ws {
     use super::*;
@@ -232,11 +277,11 @@ mod ws {
         std::io::Error::new(std::io::ErrorKind::InvalidData, detail.into())
     }
 
-    /// Upgrades `stream`; returns the buffered read half positioned at the first frame.
+    /// Upgrades the connection; returns the buffered read half positioned at the first frame.
     pub(super) async fn handshake(
-        stream: UnixStream,
-    ) -> std::io::Result<(BufReader<OwnedReadHalf>, OwnedWriteHalf)> {
-        let (read, mut write) = stream.into_split();
+        read: transport::Reader,
+        mut write: transport::Writer,
+    ) -> std::io::Result<(BufReader<transport::Reader>, transport::Writer)> {
         let key = base64::engine::general_purpose::STANDARD.encode(rand::random::<[u8; 16]>());
         let request = format!(
             "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
@@ -505,10 +550,10 @@ struct Conn {
 
 impl Conn {
     async fn open(socket: &Path, timeout: Duration, ingress: Ingress) -> Result<Arc<Self>, String> {
-        let stream = UnixStream::connect(socket)
+        let (read, write) = transport::connect(socket)
             .await
             .map_err(|error| format!("connect {}: {error}", socket.display()))?;
-        let (reader, writer) = tokio::time::timeout(timeout, ws::handshake(stream))
+        let (reader, writer) = tokio::time::timeout(timeout, ws::handshake(read, write))
             .await
             .map_err(|_| "websocket upgrade timed out".to_owned())?
             .map_err(|error| format!("websocket upgrade: {error}"))?;
@@ -721,7 +766,7 @@ async fn halted(halt: &mut tokio::sync::watch::Receiver<bool>) {
 }
 
 async fn write_loop(
-    mut writer: OwnedWriteHalf,
+    mut writer: transport::Writer,
     mut frames: mpsc::UnboundedReceiver<Vec<u8>>,
     mut halt: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -749,7 +794,7 @@ async fn write_loop(
 
 async fn read_loop(
     conn: Weak<Conn>,
-    mut reader: BufReader<OwnedReadHalf>,
+    mut reader: BufReader<transport::Reader>,
     mut halt: tokio::sync::watch::Receiver<bool>,
     max_message: u64,
 ) {
@@ -817,14 +862,17 @@ fn write_durably(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), PoolError> 
     let temp = dir.join(format!(".{name}.tmp"));
     let mut options = std::fs::OpenOptions::new();
     options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&temp).map_err(fail)?;
     file.write_all(bytes).map_err(fail)?;
     file.sync_all().map_err(fail)?;
     std::fs::rename(&temp, dir.join(name)).map_err(fail)?;
+    #[cfg(unix)]
     std::fs::File::open(dir)
         .and_then(|dir| dir.sync_all())
-        .map_err(fail)
+        .map_err(fail)?;
+    Ok(())
 }
 
 /// A live connection to one `codex app-server` instance and the directory that records its bindings.
@@ -990,6 +1038,7 @@ pub(crate) async fn retire_unverified_binding_for_owner(
     binding: &SessionBinding,
     external_session_id: &str,
 ) -> Result<TerminateOutcome, PoolError> {
+    transport::supported()?;
     let mismatch = |detail: &str| {
         PoolError::BindingMismatch(format!("codex: {detail}; refusing legacy recovery"))
     };
@@ -1128,6 +1177,20 @@ impl CodexLauncher {
         };
         if matches {
             homes.remove(account_key);
+        }
+    }
+
+    /// Refuses while `account_key`'s `Live` pin names a host not yet proven exited, so a start never overwrites it.
+    fn refuse_live_pin(
+        &self,
+        homes: &mut HashMap<String, PinnedHome>,
+        account_key: &str,
+    ) -> Result<(), PoolError> {
+        match self.current_pin(homes, account_key) {
+            Some(PinnedHome::Live { .. }) => Err(PoolError::Launch(
+                "codex: waiting for previous live-pinned host to exit".into(),
+            )),
+            Some(PinnedHome::Prepared(_)) | None => Ok(()),
         }
     }
 
@@ -1340,6 +1403,7 @@ impl CodexLauncher {
         session_bind_token: &str,
         external_session_id: &str,
     ) -> Result<TerminateOutcome, PoolError> {
+        transport::supported()?;
         let unproven = |detail: &str| {
             PoolError::BindingMismatch(format!(
                 "codex: no host proof that binding {session_bind_token} is gone: {detail}"
@@ -1435,6 +1499,7 @@ impl CodexLauncher {
         account_key: &str,
         instance_id: &str,
     ) -> Result<StartedHost<CodexHost>, PoolError> {
+        self.refuse_live_pin(&mut self.account_homes.lock(), account_key)?;
         let dir = self.config.state_dir.join(instance_id);
         let codex_home = self
             .resolve_and_verify_account_home(account_key, None, Some(&dir))?
@@ -1450,6 +1515,7 @@ impl CodexLauncher {
         }
         let mut dirs = std::fs::DirBuilder::new();
         dirs.recursive(true);
+        #[cfg(unix)]
         dirs.mode(0o700);
         dirs.create(dir.join(BINDINGS_DIR))
             .map_err(|error| PoolError::Launch(format!("codex: {}: {error}", dir.display())))?;
@@ -1483,6 +1549,7 @@ impl CodexLauncher {
             .stdin(std::process::Stdio::null())
             .stdout(log)
             .stderr(log_err);
+        #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut child = command.spawn().map_err(|error| {
             let message = format!("codex: spawning {:?}: {error}", self.config.binary);
@@ -1501,24 +1568,33 @@ impl CodexLauncher {
                 "codex: app-server has no verifiable identity".into(),
             ));
         };
-        // Reaps the host if it exits while akortd lives; after akortd exits, init adopts it.
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
         let record = HostRecord {
             pid,
             start_identity,
             account_key: account_key.to_owned(),
             codex_home: Some(codex_home.clone()),
         };
-        self.account_homes.lock().insert(
-            account_key.to_owned(),
-            PinnedHome::Live {
-                home: codex_home,
-                pid,
-                start_identity: record.start_identity.clone(),
-            },
-        );
+        {
+            let mut homes = self.account_homes.lock();
+            if let Err(error) = self.refuse_live_pin(&mut homes, account_key) {
+                drop(homes);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+            homes.insert(
+                account_key.to_owned(),
+                PinnedHome::Live {
+                    home: codex_home,
+                    pid,
+                    start_identity: record.start_identity.clone(),
+                },
+            );
+        }
+        // Reaps the host if it exits while akortd lives; after akortd exits, init adopts it.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
         let ready = match serde_json::to_vec(&record) {
             Ok(bytes) => match write_durably(&dir, HOST_FILE, &bytes) {
                 Ok(()) => self.await_ready(&socket, &record).await,
@@ -1531,13 +1607,45 @@ impl CodexLauncher {
                 handle: CodexHost { dir, conn },
                 control_channel_uri: uri,
             }),
-            Err(error) => {
-                if let Err(stop) = self.signal(&record) {
-                    tracing::warn!(%stop, "could not stop a codex app-server that never became ready");
+            Err(error) => match self.stop_proven(&record).await {
+                Ok(()) => {
+                    self.unpin(account_key, Some(pid));
+                    Err(error)
                 }
-                self.unpin(account_key, Some(pid));
-                Err(error)
-            }
+                Err(stop) => {
+                    tracing::warn!(%stop, %error, "a codex app-server that never became ready may still run; keeping its pin");
+                    Err(stop)
+                }
+            },
+        }
+    }
+
+    /// SIGTERMs the identity-verified host; `NotRunning` only once its exit is proven, else what the signal did.
+    async fn signal_and_prove(&self, record: &HostRecord) -> Result<TerminateOutcome, PoolError> {
+        let signalled = self.signal(record)?;
+        if signalled == TerminateOutcome::NotRunning {
+            return Ok(signalled);
+        }
+        let proof = HostProof {
+            host: self.host.clone(),
+            pid: record.pid,
+            start_identity: record.start_identity.clone(),
+            grace: self.config.exit_grace,
+        };
+        Ok(match proof.exited().await {
+            true => TerminateOutcome::NotRunning,
+            false => signalled,
+        })
+    }
+
+    /// Like [`Self::signal_and_prove`], but an exit it cannot prove is an error.
+    async fn stop_proven(&self, record: &HostRecord) -> Result<(), PoolError> {
+        match self.signal_and_prove(record).await? {
+            TerminateOutcome::NotRunning => Ok(()),
+            _ => Err(PoolError::Unverified(format!(
+                "codex: app-server pid {} did not exit after SIGTERM",
+                record.pid
+            ))),
         }
     }
 }
@@ -1551,6 +1659,7 @@ impl HostLauncher for CodexLauncher {
         instance_id: &'a str,
     ) -> Io<'a, Result<StartedHost<CodexHost>, PoolError>> {
         Box::pin(async move {
+            transport::supported()?;
             let started = self.start_host(account_key, instance_id).await;
             if started.is_err() {
                 self.unpin(account_key, None);
@@ -1561,6 +1670,7 @@ impl HostLauncher for CodexLauncher {
 
     fn connect<'a>(&'a self, uri: &'a str) -> Io<'a, Result<CodexHost, PoolError>> {
         Box::pin(async move {
+            transport::supported()?;
             let socket = socket_path(uri)
                 .ok_or_else(|| PoolError::Launch(format!("codex: not a unix:// URI: {uri}")))?;
             let dir = instance_dir(uri)
@@ -1581,10 +1691,8 @@ impl HostLauncher for CodexLauncher {
         Box::pin(async move {
             handle.conn.close("codex host stopped");
             let record = Self::record_of(&handle.dir)?;
-            let outcome = self.signal(&record)?;
-            if outcome == TerminateOutcome::NotRunning || self.host_exited(&record) {
-                self.retire_pin(&record.account_key, record.pid);
-            }
+            self.stop_proven(&record).await?;
+            self.retire_pin(&record.account_key, record.pid);
             Ok(())
         })
     }
@@ -1777,6 +1885,7 @@ impl CodexAppServer {
         binding: &SessionBinding,
         resume: Option<&str>,
     ) -> Result<SessionLaunch, PoolError> {
+        transport::supported()?;
         self.supervisor.launcher().resolve_and_verify_account_home(
             &key.account_key,
             Some(&spec.env),
@@ -1952,21 +2061,7 @@ impl CodexAppServer {
         let outcome = if launcher.host_exited(&record) {
             TerminateOutcome::NotRunning
         } else {
-            match launcher.signal(&record)? {
-                TerminateOutcome::NotRunning => TerminateOutcome::NotRunning,
-                signalled => {
-                    let proof = HostProof {
-                        host: launcher.host.clone(),
-                        pid: record.pid,
-                        start_identity: record.start_identity.clone(),
-                        grace: launcher.config.exit_grace,
-                    };
-                    match proof.exited().await {
-                        true => TerminateOutcome::NotRunning,
-                        false => signalled,
-                    }
-                }
-            }
+            launcher.signal_and_prove(&record).await?
         };
         if outcome == TerminateOutcome::NotRunning {
             launcher.unpin(&record.account_key, Some(record.pid));
@@ -2080,6 +2175,7 @@ impl RuntimeAdapter for CodexAppServer {
         spec: &'a LaunchSpec,
     ) -> Io<'a, Result<Prepared, PoolError>> {
         Box::pin(async move {
+            transport::supported()?;
             self.supervisor.launcher().resolve_and_verify_account_home(
                 &key.account_key,
                 Some(&spec.env),
@@ -2127,6 +2223,8 @@ impl RuntimeAdapter for CodexAppServer {
         Box::pin(async move {
             let owned = self.sessions.lock().remove(&launch.session_bind_token);
             let Some(session) = owned else {
+                // Detached teardown masks connect errors as unproven, so a host without the transport says so first.
+                transport::supported()?;
                 let launcher = self.supervisor.launcher();
                 if let Some(uri) = launch.control_channel_uri.as_deref()
                     && let Some(dir) = instance_dir(uri)
@@ -3038,10 +3136,27 @@ async fn apply(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(unix)))]
+mod non_unix_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prepare_is_unsupported_without_a_unix_control_socket() {
+        let app = CodexAppServer::new(Arc::new(ProcfsHost), CodexConfig::default());
+        let key = crate::harness::session_store::test_support::key("a1", "codex", "acct");
+        let prepared = app.prepare(&key, &LaunchSpec::default()).await;
+        assert!(
+            matches!(prepared, Err(PoolError::Unsupported(_))),
+            "{prepared:?}"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
     async fn decode(bytes: Vec<u8>) -> Vec<String> {
         let mut reader = BufReader::new(std::io::Cursor::new(bytes));
@@ -3584,6 +3699,46 @@ mod tests {
         assert!(
             matches!(&refused, Err(PoolError::LaunchRefused(msg)) if msg.contains("codex:")),
             "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_pin_blocks_a_new_host_until_its_pid_is_proven_exited() {
+        let dir = crate::harness::session_store::test_support::TempDir::new("codex-pin");
+        let pinned = PinnedHome::Live {
+            home: dir.0.join("home-a"),
+            pid: 4242,
+            start_identity: "start-a".into(),
+        };
+        for liveness in [Liveness::Alive, Liveness::Unknown] {
+            let launcher = CodexLauncher {
+                config: CodexConfig {
+                    binary: PathBuf::from("/bin/true"),
+                    state_dir: dir.0.join("state"),
+                    ..CodexConfig::default()
+                },
+                host: Arc::new(FixedHost(liveness)),
+                account_homes: Mutex::new(HashMap::from([("acct".into(), pinned.clone())])),
+            };
+            let refused = launcher.start("acct", "inst").await;
+            assert!(
+                matches!(&refused, Err(PoolError::Launch(msg)) if msg.contains("live-pinned")),
+                "{liveness:?}: {:?}",
+                refused.err()
+            );
+            assert_eq!(launcher.account_homes.lock().get("acct"), Some(&pinned));
+            assert!(!dir.0.join("state/inst").exists(), "{liveness:?}");
+        }
+        let launcher = CodexLauncher {
+            config: CodexConfig::default(),
+            host: Arc::new(FixedHost(Liveness::Exited)),
+            account_homes: Mutex::new(HashMap::from([("acct".into(), pinned)])),
+        };
+        let mut homes = launcher.account_homes.lock();
+        assert!(launcher.refuse_live_pin(&mut homes, "acct").is_ok());
+        assert_eq!(
+            homes.get("acct"),
+            Some(&PinnedHome::Prepared(dir.0.join("home-a")))
         );
     }
 

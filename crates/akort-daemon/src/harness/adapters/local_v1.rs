@@ -56,9 +56,12 @@ const PROBE_ROUNDS: usize = 2;
 
 /// Resolution of a route's [`SecretRef`]; `file:` goes through one descriptor and fails closed.
 pub mod secret_ref {
+    #[cfg(unix)]
     use std::io::Read;
 
-    use zeroize::{Zeroize, Zeroizing};
+    #[cfg(unix)]
+    use zeroize::Zeroize;
+    use zeroize::Zeroizing;
 
     use super::SecretRef;
 

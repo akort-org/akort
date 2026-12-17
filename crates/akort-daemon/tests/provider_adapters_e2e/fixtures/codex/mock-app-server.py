@@ -10,7 +10,8 @@ overload); `reject:KIND` refuses turn/start with that error as structured data; 
 16 x 8 KiB deltas without pauses; `status:X` ends the turn with status X. A resumed thread replays its
 latest usage snapshot unless MOCK_RESUME_REPLAY=0;
 `status:X` turns finish within one step. turn/steer echoes
-`steer<text>` into the running turn. Every request is appended to requests.jsonl.
+`steer<text>` into the running turn. `hangup` closes the client socket without replying while the
+host keeps running; MOCK_IGNORE_SIGTERM ignores SIGTERM. Every request is appended to requests.jsonl.
 """
 
 import asyncio
@@ -18,6 +19,7 @@ import base64
 import hashlib
 import json
 import os
+import signal
 import struct
 import sys
 import time
@@ -241,6 +243,8 @@ def handle(conn, message):
                 return error(-32600, reason, {"codexErrorInfo": info})
         if "reject" in text.split():
             return error(-32602, "invalid params: input rejected")
+        if "hangup" in text.split():
+            raise ConnectionError("hangup")
         reply({"turn": {"id": turn_id, "status": "inProgress", "items": [], "error": None}})
         task = asyncio.get_running_loop().create_task(run_turn(thread, turn_id, text))
         task.pinned = "pinned" in text.split()
@@ -304,6 +308,8 @@ async def watchdog():
 
 
 async def main():
+    if os.environ.get("MOCK_IGNORE_SIGTERM"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     with open("mock.pid", "w") as pid:
         pid.write(str(os.getpid()))
     server = await asyncio.start_unix_server(serve, path=SOCKET)
