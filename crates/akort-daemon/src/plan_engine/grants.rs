@@ -132,7 +132,7 @@ fn bump_scope(tx: &mut Tx, lane_id: &str) -> Result<u64, crate::error::Rejection
     node.evidence_revision += 1;
     node.structural_revision += 1;
     let version = {
-        let meta = tx.internal().nodes.entry(lane_id.to_owned()).or_default();
+        let mut meta = tx.internal().nodes.entry(lane_id.to_owned()).or_default();
         meta.ownership_version += 1;
         meta.ownership_version
     };

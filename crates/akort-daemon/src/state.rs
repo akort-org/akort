@@ -2,8 +2,7 @@
 //! prost record) persisted in SQLite and rebuilt on open; `InternalState` holds host-only policy state.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Deref;
-use std::sync::RwLock;
+use std::ops::{Deref, DerefMut};
 
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
@@ -128,90 +127,15 @@ impl IndexedFileLockTable {
     }
 }
 
-#[derive(Debug, Default, Clone)]
-struct NodeMissionIndex {
-    by_mission: BTreeMap<String, BTreeSet<String>>,
-    indexed_mission: BTreeMap<String, String>,
-    dirty_ids: BTreeSet<String>,
-    full_dirty: bool,
-}
-
-impl NodeMissionIndex {
-    fn index_node(&mut self, id: &str, mission_id: &str) {
-        if let Some(old) = self.indexed_mission.get(id).cloned() {
-            if old == mission_id {
-                return;
-            }
-            remove_secondary(&mut self.by_mission, &old, id);
-        }
-        if mission_id.is_empty() {
-            self.indexed_mission.remove(id);
-        } else {
-            self.indexed_mission
-                .insert(id.to_owned(), mission_id.to_owned());
-            insert_secondary(&mut self.by_mission, mission_id, id);
-        }
-    }
-
-    fn remove_node(&mut self, id: &str) {
-        if let Some(old) = self.indexed_mission.remove(id) {
-            remove_secondary(&mut self.by_mission, &old, id);
-        }
-        self.dirty_ids.remove(id);
-    }
-
-    fn is_dirty(&self) -> bool {
-        self.full_dirty || !self.dirty_ids.is_empty()
-    }
-
-    fn reconcile(&mut self, rows: &BTreeMap<String, NodeMeta>) {
-        if self.full_dirty {
-            self.by_mission.clear();
-            self.indexed_mission.clear();
-            self.dirty_ids.clear();
-            self.full_dirty = false;
-            for (id, meta) in rows {
-                if !meta.mission_id.is_empty() {
-                    self.indexed_mission
-                        .insert(id.clone(), meta.mission_id.clone());
-                    insert_secondary(&mut self.by_mission, &meta.mission_id, id);
-                }
-            }
-            return;
-        }
-        let dirty = std::mem::take(&mut self.dirty_ids);
-        for id in dirty {
-            match rows.get(&id) {
-                Some(meta) => self.index_node(&id, &meta.mission_id),
-                None => self.remove_node(&id),
-            }
-        }
-    }
-}
-
 /// `InternalState::nodes` map with an eagerly maintained `mission_id -> node_ids` secondary index.
 ///
-/// `insert`, `remove`, and `modify` update the index synchronously with zero locking; raw mutable
-/// escape hatches (`get_mut`, `entry`, `values_mut`, `iter_mut`) mark the touched node(s) dirty so
-/// even direct `mission_id` edits stay consistent on the next `node_ids_for_mission` read.
-#[derive(Debug, Default)]
+/// Every mutable entry point (`insert`, `remove`, `modify`, `get_mut`, `entry().or_default()`,
+/// `for_each_mut`) maintains `by_mission` synchronously on write via panic-safe RAII guards, so
+/// `node_ids_for_mission` is a zero-copy, lock-free borrowed iterator under `state.read()`.
+#[derive(Debug, Default, Clone)]
 pub struct NodeMetaTable {
     rows: BTreeMap<String, NodeMeta>,
-    index: RwLock<NodeMissionIndex>,
-}
-
-impl Clone for NodeMetaTable {
-    fn clone(&self) -> Self {
-        let index = self
-            .index
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
-        Self {
-            rows: self.rows.clone(),
-            index: RwLock::new(index),
-        }
-    }
+    by_mission: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl PartialEq for NodeMetaTable {
@@ -248,14 +172,53 @@ impl Serialize for NodeMetaTable {
 impl<'de> Deserialize<'de> for NodeMetaTable {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let rows = BTreeMap::<String, NodeMeta>::deserialize(deserializer)?;
-        let mut index = NodeMissionIndex::default();
+        let mut by_mission = BTreeMap::new();
         for (id, meta) in &rows {
-            index.index_node(id, &meta.mission_id);
+            insert_secondary(&mut by_mission, &meta.mission_id, id);
         }
-        Ok(Self {
-            rows,
-            index: RwLock::new(index),
-        })
+        Ok(Self { rows, by_mission })
+    }
+}
+
+/// Panic-safe RAII guard that reconciles `NodeMetaTable::by_mission` on drop if `mission_id` changed.
+pub struct NodeMetaGuard<'a> {
+    table: &'a mut NodeMetaTable,
+    id: String,
+    old_mission: String,
+}
+
+impl Deref for NodeMetaGuard<'_> {
+    type Target = NodeMeta;
+
+    fn deref(&self) -> &Self::Target {
+        self.table
+            .rows
+            .get(&self.id)
+            .expect("guarded node meta exists")
+    }
+}
+
+impl DerefMut for NodeMetaGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.table
+            .rows
+            .get_mut(&self.id)
+            .expect("guarded node meta exists")
+    }
+}
+
+impl Drop for NodeMetaGuard<'_> {
+    fn drop(&mut self) {
+        let new_mission = self
+            .table
+            .rows
+            .get(&self.id)
+            .map(|meta| meta.mission_id.clone())
+            .unwrap_or_default();
+        if new_mission != self.old_mission {
+            remove_secondary(&mut self.table.by_mission, &self.old_mission, &self.id);
+            insert_secondary(&mut self.table.by_mission, &new_mission, &self.id);
+        }
     }
 }
 
@@ -265,96 +228,72 @@ pub struct NodeMetaEntry<'a> {
 }
 
 impl<'a> NodeMetaEntry<'a> {
-    pub fn or_default(self) -> &'a mut NodeMeta {
-        self.table.index_mut().dirty_ids.insert(self.id.clone());
-        self.table.rows.entry(self.id).or_default()
+    pub fn or_default(self) -> NodeMetaGuard<'a> {
+        let old_mission = self
+            .table
+            .rows
+            .get(&self.id)
+            .map(|meta| meta.mission_id.clone())
+            .unwrap_or_default();
+        self.table.rows.entry(self.id.clone()).or_default();
+        NodeMetaGuard {
+            table: self.table,
+            id: self.id,
+            old_mission,
+        }
     }
 }
 
 impl NodeMetaTable {
-    fn index_mut(&mut self) -> &mut NodeMissionIndex {
-        self.index
-            .get_mut()
-            .unwrap_or_else(|poison| poison.into_inner())
-    }
-
     pub fn insert(&mut self, id: String, meta: NodeMeta) -> Option<NodeMeta> {
         let mission = meta.mission_id.clone();
         let previous = self.rows.insert(id.clone(), meta);
-        let index = self.index_mut();
-        index.dirty_ids.remove(&id);
-        index.index_node(&id, &mission);
+        if let Some(old) = &previous {
+            remove_secondary(&mut self.by_mission, &old.mission_id, &id);
+        }
+        insert_secondary(&mut self.by_mission, &mission, &id);
         previous
     }
 
     pub fn remove(&mut self, id: &str) -> Option<NodeMeta> {
         let previous = self.rows.remove(id)?;
-        self.index_mut().remove_node(id);
+        remove_secondary(&mut self.by_mission, &previous.mission_id, id);
         Some(previous)
     }
 
-    /// Safe scoped mutation helper that immediately reconciles the mission index if `mission_id` changed.
+    /// Scoped mutation helper using the panic-safe RAII guard so `by_mission` stays exact even on unwind.
     pub fn modify<R>(&mut self, id: &str, f: impl FnOnce(&mut NodeMeta) -> R) -> Option<R> {
-        let out = f(self.rows.get_mut(id)?);
-        let mission = self
-            .rows
-            .get(id)
-            .map(|meta| meta.mission_id.clone())
-            .unwrap_or_default();
-        let index = self.index_mut();
-        index.dirty_ids.remove(id);
-        index.index_node(id, &mission);
-        Some(out)
+        let mut guard = self.get_mut(id)?;
+        Some(f(&mut guard))
     }
 
-    /// Marks `id` dirty so any in-place `mission_id` edit is reconciled before the next indexed lookup.
-    pub fn get_mut(&mut self, id: &str) -> Option<&mut NodeMeta> {
-        if !self.rows.contains_key(id) {
-            return None;
-        }
-        self.index_mut().dirty_ids.insert(id.to_owned());
-        self.rows.get_mut(id)
+    pub fn get_mut(&mut self, id: &str) -> Option<NodeMetaGuard<'_>> {
+        let old_mission = self.rows.get(id)?.mission_id.clone();
+        Some(NodeMetaGuard {
+            table: self,
+            id: id.to_owned(),
+            old_mission,
+        })
     }
 
     pub fn entry(&mut self, id: String) -> NodeMetaEntry<'_> {
         NodeMetaEntry { table: self, id }
     }
 
-    pub fn values_mut(&mut self) -> std::collections::btree_map::ValuesMut<'_, String, NodeMeta> {
-        self.index_mut().full_dirty = true;
-        self.rows.values_mut()
-    }
-
-    pub fn iter_mut(&mut self) -> std::collections::btree_map::IterMut<'_, String, NodeMeta> {
-        self.index_mut().full_dirty = true;
-        self.rows.iter_mut()
-    }
-
-    /// Returns the mission's node IDs in deterministic sorted order, reconciling any dirty mutations first.
-    pub fn node_ids_for_mission(&self, mission_id: &str) -> Vec<String> {
-        {
-            let guard = self
-                .index
-                .read()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if !guard.is_dirty() {
-                return guard
-                    .by_mission
-                    .get(mission_id)
-                    .map(|ids| ids.iter().cloned().collect())
-                    .unwrap_or_default();
-            }
+    /// Iterates every node mutably through `NodeMetaGuard`, keeping `by_mission` exact even on unwind.
+    pub fn for_each_mut(&mut self, mut f: impl FnMut(&str, &mut NodeMeta)) {
+        let ids: Vec<String> = self.rows.keys().cloned().collect();
+        for id in ids {
+            let _ = self.modify(&id, |meta| f(&id, meta));
         }
-        let mut guard = self
-            .index
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner());
-        guard.reconcile(&self.rows);
-        guard
-            .by_mission
+    }
+
+    /// Zero-copy borrowed iterator over the mission's node IDs in deterministic sorted order.
+    pub fn node_ids_for_mission(&self, mission_id: &str) -> impl Iterator<Item = &str> {
+        self.by_mission
             .get(mission_id)
-            .map(|ids| ids.iter().cloned().collect())
-            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|ids| ids.iter().map(String::as_str))
     }
 }
 
@@ -1322,31 +1261,52 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(table.node_ids_for_mission("m1"), vec!["n1"]);
-        assert!(table.node_ids_for_mission("m2").is_empty());
+        fn ids<'a>(t: &'a NodeMetaTable, m: &str) -> Vec<&'a str> {
+            t.node_ids_for_mission(m).collect()
+        }
+        assert_eq!(ids(&table, "m1"), vec!["n1"]);
+        assert!(ids(&table, "m2").is_empty());
 
         // Scoped modify helper re-indexes immediately.
         table.modify("n1", |meta| meta.mission_id = "m2".into());
-        assert!(table.node_ids_for_mission("m1").is_empty());
-        assert_eq!(table.node_ids_for_mission("m2"), vec!["n1"]);
+        assert!(ids(&table, "m1").is_empty());
+        assert_eq!(ids(&table, "m2"), vec!["n1"]);
 
-        // Direct get_mut mutation reconciles before the next mission lookup.
+        // Direct get_mut RAII guard re-indexes on drop.
         table.get_mut("n1").expect("n1").mission_id = "m3".into();
-        assert!(table.node_ids_for_mission("m2").is_empty());
-        assert_eq!(table.node_ids_for_mission("m3"), vec!["n1"]);
+        assert!(ids(&table, "m2").is_empty());
+        assert_eq!(ids(&table, "m3"), vec!["n1"]);
 
-        // entry().or_default() mutation reconciles before the next mission lookup.
+        // entry().or_default() RAII guard re-indexes on drop.
         table.entry("n2".into()).or_default().mission_id = "m3".into();
-        assert_eq!(table.node_ids_for_mission("m3"), vec!["n1", "n2"]);
+        assert_eq!(ids(&table, "m3"), vec!["n1", "n2"]);
 
-        // values_mut mutation reconciles before the next mission lookup.
-        for meta in table.values_mut() {
-            meta.mission_id = "m4".into();
-        }
-        assert!(table.node_ids_for_mission("m3").is_empty());
-        assert_eq!(table.node_ids_for_mission("m4"), vec!["n1", "n2"]);
+        // for_each_mut re-indexes every modified node.
+        table.for_each_mut(|_, meta| meta.mission_id = "m4".into());
+        assert!(ids(&table, "m3").is_empty());
+        assert_eq!(ids(&table, "m4"), vec!["n1", "n2"]);
+
+        // F490: unwinding during modify or while holding NodeMetaGuard still reconciles by_mission.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            table.modify("n1", |meta| {
+                meta.mission_id = "m5".into();
+                panic!("boom inside modify");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(ids(&table, "m4"), vec!["n2"]);
+        assert_eq!(ids(&table, "m5"), vec!["n1"]);
+
+        let panicked_guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = table.get_mut("n2").expect("n2");
+            guard.mission_id = "m5".into();
+            panic!("boom while holding guard");
+        }));
+        assert!(panicked_guard.is_err());
+        assert!(ids(&table, "m4").is_empty());
+        assert_eq!(ids(&table, "m5"), vec!["n1", "n2"]);
 
         table.remove("n1");
-        assert_eq!(table.node_ids_for_mission("m4"), vec!["n2"]);
+        assert_eq!(ids(&table, "m5"), vec!["n2"]);
     }
 }

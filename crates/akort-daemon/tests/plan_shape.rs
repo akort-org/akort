@@ -5,9 +5,9 @@ use akort_daemon::fixture::ids;
 use akort_daemon::mcp::{SPILL_THRESHOLD_BYTES, dispatch_builtin_tool};
 use akort_daemon::plan_engine::shape::{
     HUB_FILE_NAMES, MAX_VALIDATE_CONTRACT_BYTES, MAX_VALIDATE_INCIDENT_EDGE_VISITS,
-    MAX_VALIDATE_NODE_ID_BYTES, MAX_VALIDATE_OWNERSHIP_BYTES, MAX_VALIDATE_OWNERSHIP_ENTRIES,
-    MAX_VALIDATE_PATH_BYTES, MAX_VALIDATE_RESPONSE_BYTES, ValidateStats, validate_plan,
-    validate_plan_visible_with_stats,
+    MAX_VALIDATE_NODE_ID_BYTES, MAX_VALIDATE_NODES, MAX_VALIDATE_OWNERSHIP_BYTES,
+    MAX_VALIDATE_OWNERSHIP_ENTRIES, MAX_VALIDATE_PATH_BYTES, MAX_VALIDATE_RESPONSE_BYTES,
+    ValidateStats, validate_plan, validate_plan_visible_instrumented,
 };
 use akort_daemon::state::{DaemonState, NodeMeta};
 use akort_daemon::v1;
@@ -949,8 +949,9 @@ fn ownership_metadata_and_cross_mission_cutoff_bounds_follow_synthetic_state() {
     );
     let scoped_actor = Actor::agent("tok", "agent-m", "implementer", "m", 1, 1);
     let viewer = Viewer::new(&scoped_actor, Some(CanonicalRole::Implementer), None);
-    let (before, before_stats) =
-        validate_plan_visible_with_stats(&isolated, &viewer, "m").expect("small mission succeeds");
+    let mut before_stats = ValidateStats::default();
+    let before = validate_plan_visible_instrumented(&isolated, &viewer, "m", &mut before_stats)
+        .expect("small mission succeeds");
     assert_eq!(
         before_stats,
         ValidateStats {
@@ -964,6 +965,13 @@ fn ownership_metadata_and_cross_mission_cutoff_bounds_follow_synthetic_state() {
         let other_b = format!("other-b-{index}");
         synth_node(&mut isolated, "other", &other_a, PlanNodeKind::Seam);
         synth_node(&mut isolated, "other", &other_b, PlanNodeKind::Lane);
+        // F489: routine get_mut updates on unrelated missions must do ZERO reconciliation work on validate.
+        isolated
+            .internal
+            .nodes
+            .get_mut(&other_b)
+            .expect("other")
+            .done = true;
         synth_lock(&mut isolated, &other_b, "crates/other/src/lib.rs");
         let edge_id = format!("other-edge-{index}");
         isolated.tables.edges.insert(
@@ -991,10 +999,33 @@ fn ownership_metadata_and_cross_mission_cutoff_bounds_follow_synthetic_state() {
             + isolated.tables.contracts.len()
             > 32_768
     );
-    let (after, after_stats) = validate_plan_visible_with_stats(&isolated, &viewer, "m")
+    let mut after_stats = ValidateStats::default();
+    let after = validate_plan_visible_instrumented(&isolated, &viewer, "m", &mut after_stats)
         .expect("unrelated global rows in all tables must not break scoped caller");
     assert_eq!(after, before);
     assert_eq!(after_stats, before_stats);
+
+    // F491: a mission with >500 nodes hits INVALID_ARGUMENT after visiting only MAX_VALIDATE_NODES + 1
+    // borrowed IDs (zero cloning of excess IDs).
+    let mut oversized_mission = DaemonState::default();
+    for index in 0..550usize {
+        synth_node(
+            &mut oversized_mission,
+            "big",
+            &format!("n-{index:04}"),
+            PlanNodeKind::Lane,
+        );
+    }
+    let big_actor = Actor::agent("tok", "agent-big", "implementer", "big", 1, 1);
+    let big_viewer = Viewer::new(&big_actor, Some(CanonicalRole::Implementer), None);
+    let mut big_stats = ValidateStats::default();
+    let big_err =
+        validate_plan_visible_instrumented(&oversized_mission, &big_viewer, "big", &mut big_stats)
+            .expect_err("mission > MAX_VALIDATE_NODES rejected");
+    assert_eq!(big_err.code(), Some(IssueCode::InvalidArgument));
+    assert_eq!(big_stats.nodes_visited, MAX_VALIDATE_NODES + 1);
+    assert_eq!(big_stats.edges_visited, 0);
+    assert_eq!(big_stats.locks_visited, 0);
 
     // F462: compacted milestone boundary edges (other endpoint compacted away) are charged to
     // MAX_VALIDATE_INCIDENT_EDGE_VISITS before dedup/live-endpoint filtering.

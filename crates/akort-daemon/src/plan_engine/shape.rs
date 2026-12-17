@@ -296,47 +296,51 @@ pub struct ValidateStats {
 
 /// Validates the plan DAG shape for `mission_id` without a viewer filter (direct/owner callers).
 pub fn validate_plan(state: &DaemonState, mission_id: &str) -> Result<Value, Rejection> {
-    validate_plan_inner(state, None, mission_id).map(|(payload, _)| payload)
+    let mut stats = ValidateStats::default();
+    validate_plan_inner(state, None, mission_id, &mut stats)
 }
 
 /// Single-pass visibility check plus advisory DAG-shape validation for `plan_manage(action="validate")`.
 ///
-/// Uses `state.rs`'s mission/node/holder secondary indexes (`NodeMetaTable`, `IndexedEdgeTable`,
-/// `IndexedFileLockTable`) plus O(log C) contract point lookups so only the requested mission's
-/// nodes, incident edges, and file locks are touched under `state.read()`.
+/// Uses `state.rs`'s lock-free, eagerly maintained secondary indexes (`NodeMetaTable`,
+/// `IndexedEdgeTable`, `IndexedFileLockTable`) plus O(log C) contract point lookups so only the
+/// requested mission's nodes, incident edges, and file locks are touched under `state.read()`.
 pub fn validate_plan_visible(
     state: &DaemonState,
     viewer: &authz::Viewer<'_>,
     mission_id: &str,
 ) -> Result<Value, Rejection> {
-    validate_plan_inner(state, Some(viewer), mission_id).map(|(payload, _)| payload)
+    let mut stats = ValidateStats::default();
+    validate_plan_inner(state, Some(viewer), mission_id, &mut stats)
 }
 
-/// Same as [`validate_plan_visible`], also returning the exact count of node, edge, and lock rows visited.
-pub fn validate_plan_visible_with_stats(
+/// Same as [`validate_plan_visible`], also recording the exact row-visit counts into `stats` even on `Err`.
+pub fn validate_plan_visible_instrumented(
     state: &DaemonState,
     viewer: &authz::Viewer<'_>,
     mission_id: &str,
-) -> Result<(Value, ValidateStats), Rejection> {
-    validate_plan_inner(state, Some(viewer), mission_id)
+    stats: &mut ValidateStats,
+) -> Result<Value, Rejection> {
+    validate_plan_inner(state, Some(viewer), mission_id, stats)
 }
 
 fn validate_plan_inner(
     state: &DaemonState,
     viewer: Option<&authz::Viewer<'_>>,
     mission_id: &str,
-) -> Result<(Value, ValidateStats), Rejection> {
-    let mut stats = ValidateStats::default();
-    let mission_meta_ids = state.internal.nodes.node_ids_for_mission(mission_id);
+    stats: &mut ValidateStats,
+) -> Result<Value, Rejection> {
+    let mut mission_meta_ids: Vec<&str> = Vec::new();
     let mut node_ids: Vec<&str> = Vec::new();
     let mut kinds: Vec<Option<PlanNodeKind>> = Vec::new();
     let mut node_id_bytes = 0usize;
-    for meta_id in &mission_meta_ids {
+    for meta_id in state.internal.nodes.node_ids_for_mission(mission_id) {
         stats.nodes_visited += 1;
-        if stats.nodes_visited > MAX_VALIDATE_NODES * 2 {
+        if stats.nodes_visited > MAX_VALIDATE_NODES {
             return Err(invalid());
         }
-        let Some(node) = state.tables.plan_nodes.get(meta_id.as_str()) else {
+        mission_meta_ids.push(meta_id);
+        let Some(node) = state.tables.plan_nodes.get(meta_id) else {
             continue;
         };
         if let Some(viewer) = viewer
@@ -346,9 +350,6 @@ fn validate_plan_inner(
         }
         node_id_bytes = node_id_bytes.saturating_add(node.id.len());
         if node_id_bytes > MAX_VALIDATE_NODE_ID_BYTES {
-            return Err(invalid());
-        }
-        if node_ids.len() >= MAX_VALIDATE_NODES {
             return Err(invalid());
         }
         node_ids.push(node.id.as_str());
@@ -367,7 +368,7 @@ fn validate_plan_inner(
     let mut contract_bytes = 0usize;
     let mut seen_edges: BTreeSet<&str> = BTreeSet::new();
     let mut incident_edge_visits = 0usize;
-    for mission_node_id in &mission_meta_ids {
+    for &mission_node_id in &mission_meta_ids {
         for edge_key in state.tables.edges.incident_edge_ids(mission_node_id) {
             incident_edge_visits += 1;
             if incident_edge_visits > MAX_VALIDATE_INCIDENT_EDGE_VISITS {
@@ -642,5 +643,5 @@ fn validate_plan_inner(
         payload = build_payload(&diagnostics.items, diagnostics.total);
     }
 
-    Ok((payload, stats))
+    Ok(payload)
 }
