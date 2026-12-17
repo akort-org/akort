@@ -85,6 +85,22 @@ fn target(window: &Option<v1::Window>) -> v1::Target {
         .unwrap_or_default()
 }
 
+/// The daemon's `paging::backward` on SQL-backed lists: unknown directions are invalid, AROUND is unserved.
+fn check_sql_direction(window: Option<&v1::Window>) -> R<()> {
+    let Some(raw) = window.and_then(|w| w.direction) else {
+        return Ok(());
+    };
+    match v1::Direction::try_from(raw) {
+        Err(_) => Err(ClientError::InvalidArgument(
+            "window.direction is unknown".into(),
+        )),
+        Ok(v1::Direction::Around) => Err(ClientError::IncompatibleProtocol(
+            "DIRECTION_AROUND windows are not served yet; page forward from the anchor".into(),
+        )),
+        Ok(_) => Ok(()),
+    }
+}
+
 macro_rules! respond {
     ($resp:ident, $paged:expr) => {{
         let paged = $paged;
@@ -113,14 +129,12 @@ impl Shared {
     }
 
     pub(crate) fn list_imports(&self, req: v1::ListImportsRequest) -> R<v1::ListImportsResponse> {
+        check_sql_direction(req.window.as_ref())?;
         let w = self.world.lock();
+        let rows = w.import_manifest_rows();
         respond!(
             ListImportsResponse,
-            w.page(
-                "imports",
-                req.window.as_ref(),
-                Vec::<Row<v1::ImportManifest>>::new()
-            )?
+            w.page("imports", req.window.as_ref(), rows)?
         )
     }
 
@@ -128,15 +142,19 @@ impl Shared {
         &self,
         req: v1::ListImportItemsRequest,
     ) -> R<v1::ListImportItemsResponse> {
+        let manifest_id = req
+            .manifest_ref
+            .as_ref()
+            .filter(|m| m.kind == "imports" && !m.id.is_empty())
+            .map(|m| m.id.clone())
+            .ok_or_else(|| ClientError::InvalidArgument("manifest_ref is required".into()))?;
+        check_sql_direction(req.window.as_ref())?;
         let w = self.world.lock();
-        let scope = format!("import_items|{}", ref_id(&req.manifest_ref));
+        let scope = format!("import_items|{manifest_id}");
+        let rows = w.import_item_rows(&manifest_id);
         respond!(
             ListImportItemsResponse,
-            w.page(
-                &scope,
-                req.window.as_ref(),
-                Vec::<Row<v1::ImportItem>>::new()
-            )?
+            w.page(&scope, req.window.as_ref(), rows)?
         )
     }
 

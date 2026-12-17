@@ -1342,6 +1342,18 @@ fn seed_requests(world: &mut World) {
     world.recount_mission(MISSION_LIVE);
 }
 
+/// The daemon fixture seeds every check via `observe_check_with` stamped at the epoch, running ones included.
+fn seed_check(
+    world: &mut World,
+    pr_id: &str,
+    name: &str,
+    head: &str,
+    status: v1::CheckStatus,
+    log: &str,
+) {
+    world.observe_check_with(pr_id, name, head, status, log, ts(epoch_time()));
+}
+
 fn node(
     id: &str,
     kind: v1::PlanNodeKind,
@@ -1368,10 +1380,15 @@ fn node(
             gate_ref: Some(rref("lane_gate", id, 1, ENV_LOCAL)),
             title: Some(title.to_owned()),
             evidence_revision: 0,
-            ownership_version: 0,
+            ownership_version: if matches!(id, NODE_MAP_VIEW | NODE_LOCATION_STREAM) {
+                3
+            } else {
+                0
+            },
             requires_pr: None,
         },
         mission_id: MISSION_LIVE.to_owned(),
+        repo_id: "atlas-app".to_owned(),
         ordinal,
         title: title.to_owned(),
         done: false,
@@ -1723,7 +1740,8 @@ fn seed_prs(world: &mut World) {
     ];
     for name in checks_248 {
         let failing = name == CHECK_REPLAY_KEEPS_MARKER;
-        world.add_check(
+        seed_check(
+            world,
             PR_248,
             name,
             HEAD_248,
@@ -1736,11 +1754,19 @@ fn seed_prs(world: &mut World) {
         );
     }
     for name in ["build", "unit"] {
-        world.add_check(PR_193, name, "4e7a913", v1::CheckStatus::Success, "");
-        world.add_check(PR_251, name, "c0ffee1", v1::CheckStatus::Success, "");
+        seed_check(world, PR_193, name, "4e7a913", v1::CheckStatus::Success, "");
+        seed_check(world, PR_251, name, "c0ffee1", v1::CheckStatus::Success, "");
     }
-    world.add_check(PR_92, "build", "7d3e5a2", v1::CheckStatus::Success, "");
-    world.add_check(
+    seed_check(
+        world,
+        PR_92,
+        "build",
+        "7d3e5a2",
+        v1::CheckStatus::Success,
+        "",
+    );
+    seed_check(
+        world,
         PR_92,
         BEACON_FAILING_CHECK,
         "7d3e5a2",

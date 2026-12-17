@@ -79,6 +79,46 @@ pub enum ScenarioInput {
     LoseNextReply,
     /// Every client stream ends with a transport error.
     DisconnectClients,
+    SeedModelApprovalPending {
+        request_id: String,
+        agent_id: String,
+        mission_id: String,
+        role_key: String,
+        model_key: String,
+        account_id: String,
+        account_generation: u64,
+        policy_revision: u64,
+    },
+    ApproveModelWithScope {
+        request_id: String,
+        scope: String,
+    },
+    CheckModelDispatch {
+        mission_id: String,
+        role_key: String,
+        model_key: String,
+        account_id: String,
+    },
+    SetAccountGeneration {
+        account_id: String,
+        generation: u64,
+    },
+    SeedDesignFile {
+        path: String,
+        content_digest: String,
+        valid_json: bool,
+    },
+    SeedImportSource {
+        kind: String,
+        path: String,
+        fingerprint: String,
+        title: String,
+        item_ids: Vec<String>,
+    },
+    SetProjectRoot {
+        project_id: String,
+        root_path: String,
+    },
 }
 
 fn overlay_legal(rec: &super::world::AgentRec) -> bool {
@@ -541,7 +581,7 @@ impl Shared {
                         pr_id: PR_92.to_owned(),
                         check_name: BEACON_FAILING_CHECK.to_owned(),
                         head_sha: head,
-                        log_ref: Some(w.r("log", "src/export.rs:216", 1)),
+                        log_ref: Some(w.r(super::world::LOG_KIND, "src/export.rs:216", 1)),
                         location: Some("src/export.rs:216".to_owned()),
                         excerpt: Some(
                             "assertion `left == right` failed: local day boundary crossed UTC midnight\n  left: \"2026-12-04\"\n right: \"2026-12-05\""
@@ -676,6 +716,7 @@ impl Shared {
                     super::world::NodeRec {
                         node: node.clone(),
                         mission_id,
+                        repo_id: "atlas-app".to_owned(),
                         ordinal,
                         title,
                         done: false,
@@ -688,6 +729,64 @@ impl Shared {
             }
             ScenarioInput::LoseNextReply => w.lose_next_reply = true,
             ScenarioInput::DisconnectClients => w.disconnect_clients(),
+            ScenarioInput::SeedModelApprovalPending {
+                request_id,
+                agent_id,
+                mission_id,
+                role_key,
+                model_key,
+                account_id,
+                account_generation,
+                policy_revision,
+            } => super::wave4_governance::inject_seed_model_approval_pending(
+                w,
+                request_id,
+                agent_id,
+                mission_id,
+                role_key,
+                model_key,
+                account_id,
+                account_generation,
+                policy_revision,
+            )?,
+            ScenarioInput::ApproveModelWithScope { request_id, scope } => {
+                super::wave4_governance::inject_approve_model_with_scope(w, request_id, scope)?
+            }
+            ScenarioInput::CheckModelDispatch {
+                mission_id,
+                role_key,
+                model_key,
+                account_id,
+            } => super::wave4_governance::inject_check_model_dispatch(
+                w, mission_id, role_key, model_key, account_id,
+            )?,
+            ScenarioInput::SetAccountGeneration {
+                account_id,
+                generation,
+            } => super::wave4_governance::inject_set_account_generation(w, account_id, generation)?,
+            ScenarioInput::SeedDesignFile {
+                path,
+                content_digest,
+                valid_json,
+            } => super::wave4_plan::inject_seed_design_file(w, path, content_digest, valid_json)?,
+            ScenarioInput::SeedImportSource {
+                kind,
+                path,
+                fingerprint,
+                title,
+                item_ids,
+            } => super::wave4_plan::inject_seed_import_source(
+                w,
+                kind,
+                path,
+                fingerprint,
+                title,
+                item_ids,
+            )?,
+            ScenarioInput::SetProjectRoot {
+                project_id,
+                root_path,
+            } => super::wave4_plan::inject_set_project_root(w, project_id, root_path)?,
         }
         Ok(())
     }

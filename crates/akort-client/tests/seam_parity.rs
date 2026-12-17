@@ -79,18 +79,25 @@ struct Live {
 }
 
 impl Live {
-    async fn start() -> Self {
+    /// `workspace` backs the Atlas project's workspace, which `AdoptAgent` needs to collect worktree evidence.
+    async fn start_with(workspace: Option<&std::path::Path>) -> Self {
         let dir = std::env::temp_dir().join(format!("akort-seam-{}", uuid::Uuid::now_v7()));
         let clock = Arc::new(ManualClock::new(epoch_time()));
         // The loopback client authenticates as the same device its store stamps on every command.
-        let daemon = AkortDaemon::open(
-            DaemonConfig::new(&dir)
-                .with_clock(clock.clone())
-                .with_atlas_seed()
-                .with_trusted_local_device(Some(common::DEVICE.to_owned()))
-                .with_agent_runner(Arc::new(TestExecutionAdapter::default())),
-        )
-        .expect("open seeded daemon");
+        let mut config = DaemonConfig::new(&dir)
+            .with_clock(clock.clone())
+            .with_atlas_seed()
+            .with_trusted_local_device(Some(common::DEVICE.to_owned()))
+            .with_agent_runner(Arc::new(TestExecutionAdapter::default()));
+        if let Some(root) = workspace {
+            let resolver = akort_daemon::harness::workspace::WorkspaceResolver::new([(
+                ATLAS_WORKSPACE.to_owned(),
+                root.to_path_buf(),
+            )])
+            .expect("workspace resolver");
+            config = config.with_workspaces(Arc::new(resolver));
+        }
+        let daemon = AkortDaemon::open(config).expect("open seeded daemon");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind loopback");
@@ -169,9 +176,13 @@ fn queue_interest() -> InterestSpec {
 
 /// The only difference between the two harnesses is the `BackendMode` handed to `connect`.
 async fn backend(kind: Kind) -> Backend {
+    backend_with(kind, None).await
+}
+
+async fn backend_with(kind: Kind, workspace: Option<&std::path::Path>) -> Backend {
     let live_daemon = match kind {
         Kind::Shadow => None,
-        Kind::Grpc => Some(Live::start().await),
+        Kind::Grpc => Some(Live::start_with(workspace).await),
     };
     let mode = match &live_daemon {
         None => BackendMode::Shadow,
@@ -493,8 +504,144 @@ impl Backend {
         }
     }
 
+    /// Binds `project_id` to `root`: `SetProjectRepo` on the daemon, the simulated binding in Shadow.
+    async fn bind_project_root(&self, project_id: &str, root: &std::path::Path) {
+        let root = root.to_str().expect("utf8 root").to_owned();
+        match &self.driver {
+            Driver::Shadow(controls) => controls
+                .inject(ScenarioInput::SetProjectRoot {
+                    project_id: project_id.into(),
+                    root_path: root,
+                })
+                .await
+                .expect("shadow project root"),
+            Driver::Live(live) => {
+                let bound = live
+                    .daemon
+                    .submit(
+                        &akort_daemon::Actor::owner(),
+                        v1::SetProjectRepoRequest {
+                            meta: Some(v1::CommandMeta {
+                                client_request_id: akort_proto::new_request_id(),
+                                target: Some(common::target()),
+                                expected_revision: 0,
+                                device_id: "desktop-local".into(),
+                            }),
+                            project_id: project_id.into(),
+                            repo_root: root,
+                        },
+                    )
+                    .await
+                    .expect("set project repo");
+                assert_eq!(phase(&bound), v1::ReceiptPhase::Completed, "{bound:?}");
+            }
+        }
+    }
+
+    /// Writes a design file under `root`; Shadow, which has no disk, records its digest instead.
+    async fn put_design_file(&self, root: &std::path::Path, rel: &str, bytes: &[u8]) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("design dir");
+        std::fs::write(&path, bytes).expect("design file");
+        if let Driver::Shadow(controls) = &self.driver {
+            controls
+                .inject(ScenarioInput::SeedDesignFile {
+                    path: path.to_str().expect("utf8 design path").into(),
+                    content_digest: akort_daemon::design::engine::artifact_sha256(bytes),
+                    valid_json: true,
+                })
+                .await
+                .expect("shadow design file");
+        }
+    }
+
+    /// Makes `repo` an import source as the admission scan would see it; `generation` stands for its fingerprint.
+    async fn seed_import_repo(&self, repo: &std::path::Path, generation: u32) {
+        match &self.driver {
+            Driver::Shadow(controls) => controls
+                .inject(ScenarioInput::SeedImportSource {
+                    kind: "repo".into(),
+                    path: repo.to_str().expect("utf8 repo").into(),
+                    fingerprint: format!("fingerprint-{generation}"),
+                    title: "seam".into(),
+                    item_ids: Vec::new(),
+                })
+                .await
+                .expect("shadow import source"),
+            Driver::Live(_) if generation > 1 => {
+                std::fs::write(repo.join(format!("change-{generation}.txt")), "changed\n")
+                    .expect("mutate import source");
+            }
+            Driver::Live(_) => {}
+        }
+    }
+
+    /// Makes `path` a session import source: the JSONL file on the daemon, its parsed turns in Shadow.
+    async fn seed_import_session(&self, path: &std::path::Path, lines: &[String]) {
+        std::fs::write(path, lines.join("\n")).expect("session file");
+        if let Driver::Shadow(controls) = &self.driver {
+            controls
+                .inject(ScenarioInput::SeedImportSource {
+                    kind: "session".into(),
+                    path: path.to_str().expect("utf8 session").into(),
+                    fingerprint: "fingerprint-session".into(),
+                    title: "session".into(),
+                    item_ids: lines.to_vec(),
+                })
+                .await
+                .expect("shadow session source");
+        }
+    }
+
+    /// `$STATE_DIR` as Local account homes see it: the daemon's real state dir, a fixed root in Shadow.
+    fn state_dir(&self) -> PathBuf {
+        match &self.driver {
+            Driver::Shadow(_) => PathBuf::from("/state"),
+            Driver::Live(live) => std::fs::canonicalize(&live.dir).expect("state dir"),
+        }
+    }
+
     fn close(self) {
         self.store.close();
+    }
+}
+
+const ATLAS_WORKSPACE: &str = "atlas-app+atlas-api";
+
+/// A canonical, single-commit git work tree outside every daemon state dir; removed on drop.
+struct TempRepo(PathBuf);
+
+impl TempRepo {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("akort-seam-{tag}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("repo dir");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.email=seam@akort.test",
+                    "-c",
+                    "user.name=seam",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("README.md"), "seam\n").expect("readme");
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        Self(std::fs::canonicalize(&dir).expect("canonical repo"))
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -511,8 +658,19 @@ where
     F: Fn(Backend) -> Fut,
     Fut: Future<Output = O>,
 {
-    let shadow = scenario(backend(Kind::Shadow).await).await;
-    let grpc = scenario(backend(Kind::Grpc).await).await;
+    let scenario = &scenario;
+    parity_by_kind(move |kind| async move { scenario(backend(kind).await).await }).await
+}
+
+/// Like [`parity`] for scenarios that build their own backend, e.g. around a fixture both sides must share.
+async fn parity_by_kind<O, F, Fut>(scenario: F) -> O
+where
+    O: PartialEq + Debug,
+    F: Fn(Kind) -> Fut,
+    Fut: Future<Output = O>,
+{
+    let shadow = scenario(Kind::Shadow).await;
+    let grpc = scenario(Kind::Grpc).await;
     if shadow != grpc {
         let (a, b) = (format!("{shadow:#?}"), format!("{grpc:#?}"));
         let diverged: Vec<String> = a
@@ -6529,4 +6687,2462 @@ mod shadow_mesh {
             "{empty:?}"
         );
     }
+}
+
+// Wave 4 parity: every receipt is compared by phase, revision, result ref and issue code, and every refused
+// call by its `ClientError` variant, so a shadow that drifts from the daemon on either path fails here.
+
+const OTHER_DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+#[derive(Debug, Clone, PartialEq)]
+struct Rc {
+    phase: v1::ReceiptPhase,
+    revision: u64,
+    result: Option<(String, String, u64)>,
+    issue: Option<v1::IssueCode>,
+}
+
+type W4 = Result<Rc, String>;
+
+/// The `ClientError` variant alone; messages are free text that need not match across backends.
+fn variant(error: &ClientError) -> String {
+    format!("{error:?}")
+        .split(['(', ' '])
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn rc(receipt: &v1::Receipt, anonymous: bool) -> Rc {
+    Rc {
+        phase: phase(receipt),
+        revision: receipt.revision,
+        result: receipt.result.as_ref().map(|r| {
+            let id = if anonymous {
+                String::new()
+            } else {
+                r.id.clone()
+            };
+            (r.kind.clone(), id, r.revision)
+        }),
+        issue: issue_code(receipt),
+    }
+}
+
+/// A receipt whose result id is deterministic on both backends.
+fn w4(result: Result<v1::Receipt, ClientError>) -> W4 {
+    result.map(|r| rc(&r, false)).map_err(|e| variant(&e))
+}
+
+/// A receipt whose result id is minted per backend (UUIDs, counters); identity is compared by relation instead.
+fn w4_anon(result: &Result<v1::Receipt, ClientError>) -> W4 {
+    result.as_ref().map(|r| rc(r, true)).map_err(variant)
+}
+
+fn read<T>(result: Result<T, ClientError>) -> Result<T, String> {
+    result.map_err(|e| variant(&e))
+}
+
+fn result_ref(result: &Result<v1::Receipt, ClientError>) -> v1::Ref {
+    result
+        .as_ref()
+        .expect("receipt")
+        .result
+        .clone()
+        .expect("result ref")
+}
+
+fn m(target: v1::Target, expected_revision: u64) -> Option<v1::CommandMeta> {
+    common::meta(target, expected_revision)
+}
+
+fn env() -> v1::Target {
+    common::target()
+}
+
+fn foreign_env() -> v1::Target {
+    v1::Target {
+        environment_id: "env-nowhere".into(),
+        ..Default::default()
+    }
+}
+
+fn node_target(node_id: &str) -> v1::Target {
+    v1::Target {
+        mission_id: Some(MISSION_LIVE.into()),
+        node_id: Some(node_id.into()),
+        ..env()
+    }
+}
+
+fn gate_target(node_id: &str) -> v1::Target {
+    v1::Target {
+        entity_id: Some(node_id.into()),
+        ..env()
+    }
+}
+
+async fn plan_node(b: &Backend, node_id: &str) -> v1::PlanNode {
+    let id = node_id.to_owned();
+    until(&b.store, move |s| s.plan_nodes.contains_key(&id))
+        .await
+        .plan_nodes[node_id]
+        .clone()
+}
+
+async fn add_lane(b: &Backend, node_id: &str) {
+    b.add_plan_node(
+        MISSION_LIVE,
+        v1::PlanNode {
+            id: node_id.into(),
+            kind: Some(v1::PlanNodeKind::Lane as i32),
+            requires_pr: Some(false),
+            ..Default::default()
+        },
+    )
+    .await;
+    plan_node(b, node_id).await;
+}
+
+/// Grants `paths` to `node_id` and waits for the store to see the bumped node.
+async fn grant(b: &Backend, node_id: &str, paths: &[&str]) -> W4 {
+    let node = plan_node(b, node_id).await;
+    let granted = b
+        .client
+        .grant_files(v1::GrantFilesRequest {
+            meta: m(node_target(node_id), node.revision),
+            repo_id: "atlas-app".into(),
+            ownership_version: node.ownership_version,
+            paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+            batch_ref: None,
+        })
+        .await;
+    if granted
+        .as_ref()
+        .is_ok_and(|r| phase(r) != v1::ReceiptPhase::Rejected)
+    {
+        let (id, before) = (node_id.to_owned(), node.revision);
+        until(&b.store, move |s| {
+            s.plan_nodes.get(&id).is_some_and(|n| n.revision > before)
+        })
+        .await;
+    }
+    // GrantFiles is a fixture step here; its result ref kind differs across backends (Shadow `grant`, daemon `grants`).
+    w4_anon(&granted).map(|rc| Rc { result: None, ..rc })
+}
+
+// --- 1. Model approvals ---
+
+type PolicyView = Result<(bool, Option<u32>, u64), String>;
+
+async fn policy(b: &Backend, target: v1::Target, role: &str, model: &str) -> PolicyView {
+    read(
+        b.client
+            .get_model_approval_policy(v1::GetModelApprovalPolicyRequest {
+                target: Some(target),
+                role_key: role.into(),
+                model_key: model.into(),
+            })
+            .await,
+    )
+    .map(|p| {
+        (
+            p.require_owner_approval,
+            p.min_remaining_quota_pct,
+            p.policy_revision,
+        )
+    })
+}
+
+async fn set_policy(
+    b: &Backend,
+    expected_revision: u64,
+    require: bool,
+    pct: Option<u32>,
+    policy_revision: u64,
+) -> W4 {
+    w4(b.client
+        .set_model_approval_policy(v1::SetModelApprovalPolicyRequest {
+            meta: m(env(), expected_revision),
+            policy: Some(v1::ModelApprovalPolicy {
+                role_key: "lead".into(),
+                model_key: MODEL_GPT5.into(),
+                require_owner_approval: require,
+                min_remaining_quota_pct: pct,
+                policy_revision,
+            }),
+        })
+        .await)
+}
+
+fn binding() -> v1::ModelApprovalBinding {
+    v1::ModelApprovalBinding {
+        route_spec: r#"["codex","","unspecified","codex","default"]"#.into(),
+        selected_model: "gpt-6.3-astra".into(),
+        reasoning_effort: "medium".into(),
+        account_id: ACCOUNT_NORTH.into(),
+        account_generation: 1,
+        policy_revision: 1,
+        role_key: "lead".into(),
+    }
+}
+
+async fn approve_model(
+    b: &Backend,
+    request_id: &str,
+    binding: Option<v1::ModelApprovalBinding>,
+) -> W4 {
+    w4(b.client
+        .approve_model(v1::ApproveModelRequest {
+            meta: m(env(), 0),
+            request_id: request_id.into(),
+            binding,
+        })
+        .await)
+}
+
+async fn deny_model(b: &Backend, request_id: &str) -> W4 {
+    w4(b.client
+        .deny_model(v1::DenyModelRequest {
+            meta: m(env(), 0),
+            request_id: request_id.into(),
+        })
+        .await)
+}
+
+#[derive(Debug, PartialEq)]
+struct ModelApprovalsObs {
+    scarce_default: PolicyView,
+    plain_default: PolicyView,
+    empty_key: PolicyView,
+    padded_key: PolicyView,
+    foreign_env: PolicyView,
+    created: W4,
+    after_create: PolicyView,
+    updated: W4,
+    after_update: PolicyView,
+    unchanged: W4,
+    stale: W4,
+    zero_policy_revision: W4,
+    over_quota_pct: W4,
+    approve_empty_id: W4,
+    approve_no_binding: W4,
+    approve_zero_generation: W4,
+    approve_unknown: W4,
+    deny_empty_id: W4,
+    deny_unknown: W4,
+}
+
+async fn model_approvals_scenario(b: Backend) -> ModelApprovalsObs {
+    let scarce_default = policy(&b, env(), "lead", "gpt-6.3-astra").await;
+    let plain_default = policy(&b, env(), "lead", MODEL_GPT5).await;
+    let empty_key = policy(&b, env(), "", MODEL_GPT5).await;
+    let padded_key = policy(&b, env(), " lead", MODEL_GPT5).await;
+    let foreign_env = policy(&b, foreign_env(), "lead", MODEL_GPT5).await;
+    let created = set_policy(&b, 0, true, Some(20), 1).await;
+    let after_create = policy(&b, env(), "lead", MODEL_GPT5).await;
+    let current = after_create.as_ref().map_or(0, |p| p.2);
+    let updated = set_policy(&b, current, false, None, current).await;
+    let after_update = policy(&b, env(), "lead", MODEL_GPT5).await;
+    let current = after_update.as_ref().map_or(0, |p| p.2);
+    let unchanged = set_policy(&b, current, false, None, current).await;
+    let stale = set_policy(&b, 1, true, None, 1).await;
+    let zero_policy_revision = set_policy(&b, 0, true, None, 0).await;
+    let over_quota_pct = set_policy(&b, 0, true, Some(101), 1).await;
+    let approve_empty_id = approve_model(&b, "", Some(binding())).await;
+    let approve_no_binding = approve_model(&b, "req-model-nope", None).await;
+    let approve_zero_generation = approve_model(
+        &b,
+        "req-model-nope",
+        Some(v1::ModelApprovalBinding {
+            account_generation: 0,
+            ..binding()
+        }),
+    )
+    .await;
+    let approve_unknown = approve_model(&b, "req-model-nope", Some(binding())).await;
+    let deny_empty_id = deny_model(&b, "").await;
+    let deny_unknown = deny_model(&b, "req-model-nope").await;
+    b.close();
+    ModelApprovalsObs {
+        scarce_default,
+        plain_default,
+        empty_key,
+        padded_key,
+        foreign_env,
+        created,
+        after_create,
+        updated,
+        after_update,
+        unchanged,
+        stale,
+        zero_policy_revision,
+        over_quota_pct,
+        approve_empty_id,
+        approve_no_binding,
+        approve_zero_generation,
+        approve_unknown,
+        deny_empty_id,
+        deny_unknown,
+    }
+}
+
+/// `(role_key, selected_model, account_id, account_generation, policy_revision)` of a card's binding.
+type CardBinding = (String, String, String, u64, u64);
+
+/// `(request_id, binding)` of `agent_id`'s unresolved model-approval card.
+async fn pending_model_card(b: &Backend, agent_id: &str) -> (String, v1::ModelApprovalBinding) {
+    b.client
+        .list_requests(v1::ListRequestsRequest {
+            window: common::window(200, ""),
+        })
+        .await
+        .expect("list requests")
+        .rows
+        .into_iter()
+        .filter(|r| r.source_id == agent_id && r.resolution.is_none())
+        .find_map(|r| match r.body {
+            Some(v1::owner_request::Body::ModelApproval(body)) => {
+                body.binding.map(|binding| (rid(&r.r#ref), binding))
+            }
+            _ => None,
+        })
+        .expect("pending model approval card")
+}
+
+async fn model_card_decision(b: &Backend, request_id: &str) -> Option<i32> {
+    b.client
+        .list_requests(v1::ListRequestsRequest {
+            window: common::window(200, ""),
+        })
+        .await
+        .expect("list requests")
+        .rows
+        .into_iter()
+        .find(|r| rid(&r.r#ref) == request_id)
+        .and_then(|r| r.resolution)
+        .and_then(|r| r.answer)
+        .and_then(|a| match a.answer {
+            Some(v1::request_answer::Answer::Approval(decision)) => Some(decision),
+            _ => None,
+        })
+}
+
+/// Raises a real pending approval: `SetAgentRoute` onto a gated model on the daemon, the matching seed in Shadow.
+async fn raise_model_approval(b: &Backend, agent_id: &str, account: &str, policy_revision: u64) {
+    match &b.driver {
+        Driver::Shadow(controls) => controls
+            .inject(ScenarioInput::SeedModelApprovalPending {
+                request_id: format!("appr-{agent_id}"),
+                agent_id: agent_id.into(),
+                mission_id: MISSION_LIVE.into(),
+                role_key: "lead".into(),
+                model_key: MODEL_CLAUDE_OPUS.into(),
+                account_id: account.into(),
+                account_generation: 1,
+                policy_revision,
+            })
+            .await
+            .expect("seed pending approval"),
+        Driver::Live(_) => {
+            let switched = b
+                .store
+                .set_agent_route(
+                    agent_id,
+                    local_route(HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, POOL_CLAUDE),
+                    v1::ContextPolicy::Compact,
+                    v1::RouteApplyTiming::Immediate,
+                    Some(account.into()),
+                )
+                .await
+                .expect("gated set_agent_route");
+            assert_ne!(phase(&switched), v1::ReceiptPhase::Rejected, "{switched:?}");
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct LiveModelApprovalObs {
+    gated_policy: W4,
+    approve_card: CardBinding,
+    approved: W4,
+    approved_is_card: bool,
+    approve_resolution: Option<i32>,
+    approve_again: W4,
+    deny_card: CardBinding,
+    denied: W4,
+    denied_is_card: bool,
+    deny_resolution: Option<i32>,
+    approve_after_deny: W4,
+    deny_again: W4,
+}
+
+fn card_binding(binding: &v1::ModelApprovalBinding) -> CardBinding {
+    (
+        binding.role_key.clone(),
+        binding.selected_model.clone(),
+        binding.account_id.clone(),
+        binding.account_generation,
+        binding.policy_revision,
+    )
+}
+
+async fn live_model_approvals_scenario(b: Backend) -> LiveModelApprovalObs {
+    let gated_policy = w4_anon(
+        &b.client
+            .set_model_approval_policy(v1::SetModelApprovalPolicyRequest {
+                meta: m(env(), 0),
+                policy: Some(v1::ModelApprovalPolicy {
+                    role_key: "lead".into(),
+                    model_key: MODEL_CLAUDE_OPUS.into(),
+                    require_owner_approval: true,
+                    min_remaining_quota_pct: None,
+                    policy_revision: 1,
+                }),
+            })
+            .await,
+    );
+    let policy_revision = policy(&b, env(), "lead", MODEL_CLAUDE_OPUS)
+        .await
+        .map_or(0, |p| p.2);
+
+    raise_model_approval(&b, AGENT_MAP_VIEW, ACCOUNT_CLAUDE_MAX, policy_revision).await;
+    let (approve_id, approve_binding) = pending_model_card(&b, AGENT_MAP_VIEW).await;
+    let approved_raw = b
+        .client
+        .approve_model(v1::ApproveModelRequest {
+            meta: m(env(), 0),
+            request_id: approve_id.clone(),
+            binding: Some(approve_binding.clone()),
+        })
+        .await;
+    let approved_is_card = result_ref(&approved_raw).id == approve_id;
+    let approve_resolution = model_card_decision(&b, &approve_id).await;
+    let approve_again = w4_anon(
+        &b.client
+            .approve_model(v1::ApproveModelRequest {
+                meta: m(env(), 0),
+                request_id: approve_id,
+                binding: Some(approve_binding.clone()),
+            })
+            .await,
+    );
+
+    raise_model_approval(&b, AGENT_EVENTS, ACCOUNT_CLAUDE_TEAM, policy_revision).await;
+    let (deny_id, deny_binding) = pending_model_card(&b, AGENT_EVENTS).await;
+    let denied_raw = b
+        .client
+        .deny_model(v1::DenyModelRequest {
+            meta: m(env(), 0),
+            request_id: deny_id.clone(),
+        })
+        .await;
+    let denied_is_card = result_ref(&denied_raw).id == deny_id;
+    let deny_resolution = model_card_decision(&b, &deny_id).await;
+    let approve_after_deny = w4_anon(
+        &b.client
+            .approve_model(v1::ApproveModelRequest {
+                meta: m(env(), 0),
+                request_id: deny_id.clone(),
+                binding: Some(deny_binding.clone()),
+            })
+            .await,
+    );
+    let deny_again = w4_anon(
+        &b.client
+            .deny_model(v1::DenyModelRequest {
+                meta: m(env(), 0),
+                request_id: deny_id,
+            })
+            .await,
+    );
+    b.close();
+    LiveModelApprovalObs {
+        gated_policy,
+        approve_card: card_binding(&approve_binding),
+        approved: w4_anon(&approved_raw),
+        approved_is_card,
+        approve_resolution,
+        approve_again,
+        deny_card: card_binding(&deny_binding),
+        denied: w4_anon(&denied_raw),
+        denied_is_card,
+        deny_resolution,
+        approve_after_deny,
+        deny_again,
+    }
+}
+
+#[tokio::test]
+async fn wave4_live_model_approvals_parity() {
+    let seen = parity(live_model_approvals_scenario).await;
+    let completed = Ok(Rc {
+        phase: v1::ReceiptPhase::Completed,
+        revision: 1,
+        result: Some(("model_approvals".into(), String::new(), 1)),
+        issue: None,
+    });
+    let conflict = |rc: &W4| {
+        rc.as_ref()
+            .is_ok_and(|r| r.issue == Some(v1::IssueCode::RevisionConflict))
+    };
+    assert_eq!(seen.approve_card.0, "lead");
+    assert_eq!(seen.approved, completed);
+    assert!(seen.approved_is_card);
+    assert_eq!(
+        seen.approve_resolution,
+        Some(v1::ApprovalDecision::AllowOnce as i32)
+    );
+    assert!(conflict(&seen.approve_again), "{:?}", seen.approve_again);
+    assert_eq!(seen.denied, completed);
+    assert!(seen.denied_is_card);
+    assert_eq!(
+        seen.deny_resolution,
+        Some(v1::ApprovalDecision::Deny as i32)
+    );
+    assert!(
+        conflict(&seen.approve_after_deny),
+        "{:?}",
+        seen.approve_after_deny
+    );
+    assert!(conflict(&seen.deny_again), "{:?}", seen.deny_again);
+}
+
+#[tokio::test]
+async fn wave4_model_approvals_parity() {
+    let seen = parity(model_approvals_scenario).await;
+    assert_eq!(seen.scarce_default, Ok((true, None, 1)));
+    assert_eq!(seen.plain_default, Ok((false, None, 1)));
+    assert_eq!(seen.empty_key, Err("InvalidArgument".into()));
+    assert_eq!(seen.padded_key, Err("InvalidArgument".into()));
+    assert_eq!(seen.foreign_env, Err("NotFound".into()));
+    assert_eq!(seen.after_create, Ok((true, Some(20), 2)));
+    assert_eq!(seen.after_update, Ok((false, None, 3)));
+    let completed = |rc: &W4| {
+        rc.as_ref()
+            .is_ok_and(|r| r.phase == v1::ReceiptPhase::Completed)
+    };
+    assert!(completed(&seen.created) && completed(&seen.updated) && completed(&seen.unchanged));
+    let rejected = |rc: &W4, code| rc.as_ref().is_ok_and(|r| r.issue == Some(code));
+    assert!(
+        rejected(&seen.stale, v1::IssueCode::RevisionConflict),
+        "{:?}",
+        seen.stale
+    );
+    assert_eq!(seen.zero_policy_revision, Err("InvalidArgument".into()));
+    assert_eq!(seen.over_quota_pct, Err("InvalidArgument".into()));
+    assert_eq!(seen.approve_empty_id, Err("InvalidArgument".into()));
+    assert_eq!(seen.approve_no_binding, Err("InvalidArgument".into()));
+    assert_eq!(seen.approve_zero_generation, Err("InvalidArgument".into()));
+    assert!(rejected(
+        &seen.approve_unknown,
+        v1::IssueCode::RevisionConflict
+    ));
+    assert!(rejected(
+        &seen.deny_empty_id,
+        v1::IssueCode::InvalidArgument
+    ));
+    assert!(rejected(&seen.deny_unknown, v1::IssueCode::NotFound));
+}
+
+// --- 2. Account sources ---
+
+fn custom_source(id: &str, harness: &str, upstream: &str, enabled: bool) -> v1::AccountSource {
+    v1::AccountSource {
+        r#ref: Some(v1::Ref {
+            kind: "account_sources".into(),
+            id: id.into(),
+            ..Default::default()
+        }),
+        kind: Some(v1::AccountSourceKind::Custom as i32),
+        harness_key: harness.into(),
+        label: id.into(),
+        priority: 0,
+        enabled,
+        base_url: Some("http://127.0.0.1:9999".into()),
+        secret_ref: None,
+        upstream_identity: upstream.into(),
+        refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
+        home_path: None,
+        generation: 1,
+    }
+}
+
+fn local_source(id: &str, home: &std::path::Path) -> v1::AccountSource {
+    v1::AccountSource {
+        kind: Some(v1::AccountSourceKind::Local as i32),
+        base_url: None,
+        refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
+        home_path: Some(home.to_str().expect("utf8 home").into()),
+        ..custom_source(id, "codex", &format!("up-{id}"), true)
+    }
+}
+
+async fn add_source(b: &Backend, source: v1::AccountSource) -> W4 {
+    w4(b.client
+        .add_account_source(v1::AddAccountSourceRequest {
+            meta: m(env(), 0),
+            source: Some(source),
+        })
+        .await)
+}
+
+async fn update_source(b: &Backend, source: v1::AccountSource) -> W4 {
+    w4(b.client
+        .update_account_source(v1::UpdateAccountSourceRequest {
+            meta: m(env(), 0),
+            source: Some(source),
+        })
+        .await)
+}
+
+async fn reorder_sources(b: &Backend, harness: &str, ids: &[&str]) -> W4 {
+    w4(b.client
+        .reorder_account_sources(v1::ReorderAccountSourcesRequest {
+            meta: m(env(), 0),
+            harness_key: harness.into(),
+            source_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        })
+        .await)
+}
+
+type SourceRow = (String, String, u32, bool, u64);
+
+async fn list_sources(
+    b: &Backend,
+    filter: &str,
+    page_size: u32,
+    token: &str,
+) -> Result<(Vec<SourceRow>, bool, String), String> {
+    read(
+        b.client
+            .list_account_sources(v1::ListAccountSourcesRequest {
+                window: Some(v1::Window {
+                    filter: filter.into(),
+                    ..common::window(page_size, token).expect("window")
+                }),
+            })
+            .await,
+    )
+    .map(|page| {
+        let info = page.page.unwrap_or_default();
+        let rows = page
+            .rows
+            .into_iter()
+            .map(|s| {
+                (
+                    rid(&s.r#ref),
+                    s.harness_key,
+                    s.priority,
+                    s.enabled,
+                    s.generation,
+                )
+            })
+            .collect();
+        (rows, info.has_more, info.next_page_token)
+    })
+}
+
+#[derive(Debug, PartialEq)]
+struct AccountSourcesObs {
+    added: Vec<W4>,
+    duplicate_id: W4,
+    second_enabled_alias: W4,
+    disabled_alias: W4,
+    unknown_provider: W4,
+    mismatched_refresh_owner: W4,
+    zero_generation: W4,
+    missing_base_url: W4,
+    unfiltered: Result<Vec<SourceRow>, String>,
+    filtered: Result<Vec<SourceRow>, String>,
+    pages: Vec<Vec<SourceRow>>,
+    invalid_cursor: Result<Vec<SourceRow>, String>,
+    rebound: W4,
+    stale_generation: W4,
+    upstream_change: W4,
+    provider_change: W4,
+    unknown_update: W4,
+    disabled: W4,
+    reenabled: W4,
+    reordered: W4,
+    after_reorder: Result<Vec<SourceRow>, String>,
+    reorder_missing: W4,
+    reorder_extra: W4,
+    reorder_duplicate: W4,
+    removed: W4,
+    after_remove: Result<Vec<SourceRow>, String>,
+    remove_unknown: W4,
+    local_added: W4,
+    local_foreign_home: W4,
+    local_escaping_home: W4,
+}
+
+async fn account_sources_scenario(b: Backend) -> AccountSourcesObs {
+    let mut added = Vec::new();
+    for source in [
+        custom_source("src-a", "local_v1", "up-a", true),
+        custom_source("src-b", "local_v1", "up-b", true),
+        custom_source("src-c", "codex", "up-c", true),
+    ] {
+        added.push(add_source(&b, source).await);
+    }
+    let duplicate_id = add_source(&b, custom_source("src-a", "local_v1", "up-z", true)).await;
+    let second_enabled_alias =
+        add_source(&b, custom_source("src-d", "local_v1", "up-a", true)).await;
+    let disabled_alias = add_source(&b, custom_source("src-e", "local_v1", "up-a", false)).await;
+    let unknown_provider = add_source(&b, custom_source("src-x", "nope", "up-x", true)).await;
+    let mismatched_refresh_owner = add_source(
+        &b,
+        v1::AccountSource {
+            refresh_owner: Some(v1::AccountRefreshOwner::Cliproxy as i32),
+            ..custom_source("src-x", "local_v1", "up-x", true)
+        },
+    )
+    .await;
+    let zero_generation = add_source(
+        &b,
+        v1::AccountSource {
+            generation: 0,
+            ..custom_source("src-x", "local_v1", "up-x", true)
+        },
+    )
+    .await;
+    let missing_base_url = add_source(
+        &b,
+        v1::AccountSource {
+            base_url: None,
+            ..custom_source("src-x", "local_v1", "up-x", true)
+        },
+    )
+    .await;
+    let unfiltered = list_sources(&b, "", 50, "").await.map(|p| p.0);
+    let filtered = list_sources(&b, "harness_key=local_v1", 50, "")
+        .await
+        .map(|p| p.0);
+    let mut pages = Vec::new();
+    let mut token = String::new();
+    loop {
+        let (rows, has_more, next) = list_sources(&b, "", 1, &token).await.expect("source page");
+        pages.push(rows);
+        assert!(pages.len() <= 10, "source cursor never cycles");
+        if !has_more {
+            break;
+        }
+        token = next;
+    }
+    let invalid_cursor = list_sources(&b, "", 1, "garbage").await.map(|p| p.0);
+
+    let rebound = update_source(
+        &b,
+        v1::AccountSource {
+            base_url: Some("http://127.0.0.1:9998".into()),
+            ..custom_source("src-b", "local_v1", "up-b", true)
+        },
+    )
+    .await;
+    let stale_generation =
+        update_source(&b, custom_source("src-b", "local_v1", "up-b", true)).await;
+    let current = |enabled| v1::AccountSource {
+        base_url: Some("http://127.0.0.1:9998".into()),
+        generation: 2,
+        ..custom_source("src-b", "local_v1", "up-b", enabled)
+    };
+    let upstream_change = update_source(
+        &b,
+        v1::AccountSource {
+            upstream_identity: "up-moved".into(),
+            ..current(true)
+        },
+    )
+    .await;
+    let provider_change = update_source(
+        &b,
+        v1::AccountSource {
+            harness_key: "codex".into(),
+            ..current(true)
+        },
+    )
+    .await;
+    let unknown_update =
+        update_source(&b, custom_source("src-nope", "local_v1", "up-n", true)).await;
+    let disabled = update_source(&b, current(false)).await;
+    let reenabled = update_source(&b, current(true)).await;
+
+    let reordered = reorder_sources(&b, "local_v1", &["src-e", "src-b", "src-a"]).await;
+    let after_reorder = list_sources(&b, "harness_key=local_v1", 50, "")
+        .await
+        .map(|p| p.0);
+    let reorder_missing = reorder_sources(&b, "local_v1", &["src-b", "src-a"]).await;
+    let reorder_extra =
+        reorder_sources(&b, "local_v1", &["src-e", "src-b", "src-a", "src-x"]).await;
+    let reorder_duplicate =
+        reorder_sources(&b, "local_v1", &["src-e", "src-b", "src-b", "src-a"]).await;
+
+    let removed = w4(b
+        .client
+        .remove_account_source(v1::RemoveAccountSourceRequest {
+            meta: m(env(), 0),
+            source_id: "src-a".into(),
+        })
+        .await);
+    let after_remove = list_sources(&b, "harness_key=local_v1", 50, "")
+        .await
+        .map(|p| p.0);
+    let remove_unknown = w4(b
+        .client
+        .remove_account_source(v1::RemoveAccountSourceRequest {
+            meta: m(env(), 0),
+            source_id: "src-nope".into(),
+        })
+        .await);
+    let accounts = b.state_dir().join("accounts").join("codex");
+    let local_added = add_source(&b, local_source("src-local", &accounts.join("src-local"))).await;
+    let local_foreign_home =
+        add_source(&b, local_source("src-local-b", &accounts.join("src-local"))).await;
+    let local_escaping_home = add_source(
+        &b,
+        local_source(
+            "src-local-c",
+            &accounts.join("..").join("codex").join("src-local-c"),
+        ),
+    )
+    .await;
+    b.close();
+    AccountSourcesObs {
+        added,
+        duplicate_id,
+        second_enabled_alias,
+        disabled_alias,
+        unknown_provider,
+        mismatched_refresh_owner,
+        zero_generation,
+        missing_base_url,
+        unfiltered,
+        filtered,
+        pages,
+        invalid_cursor,
+        rebound,
+        stale_generation,
+        upstream_change,
+        provider_change,
+        unknown_update,
+        disabled,
+        reenabled,
+        reordered,
+        after_reorder,
+        reorder_missing,
+        reorder_extra,
+        reorder_duplicate,
+        removed,
+        after_remove,
+        remove_unknown,
+        local_added,
+        local_foreign_home,
+        local_escaping_home,
+    }
+}
+
+#[tokio::test]
+async fn wave4_account_sources_parity() {
+    let seen = parity(account_sources_scenario).await;
+    let issue = |rc: &W4| rc.as_ref().ok().and_then(|r| r.issue);
+    assert!(seen.added.iter().all(|a| {
+        a.as_ref()
+            .is_ok_and(|r| r.phase == v1::ReceiptPhase::Completed)
+    }));
+    assert_eq!(
+        issue(&seen.duplicate_id),
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!(
+        issue(&seen.second_enabled_alias),
+        Some(v1::IssueCode::GateBlocked)
+    );
+    assert_eq!(issue(&seen.disabled_alias), None);
+    for denied in [
+        &seen.unknown_provider,
+        &seen.mismatched_refresh_owner,
+        &seen.zero_generation,
+        &seen.missing_base_url,
+    ] {
+        assert_eq!(denied, &Err("InvalidArgument".into()));
+    }
+    assert_eq!(seen.unfiltered.as_ref().map(Vec::len), Ok(4));
+    assert_eq!(seen.filtered.as_ref().map(Vec::len), Ok(3));
+    assert_eq!(seen.pages.iter().map(Vec::len).sum::<usize>(), 4);
+    assert_eq!(seen.invalid_cursor, Err("InvalidArgument".into()));
+    assert_eq!(
+        seen.rebound
+            .as_ref()
+            .ok()
+            .and_then(|r| r.result.as_ref())
+            .map(|r| r.2),
+        Some(2)
+    );
+    assert_eq!(
+        issue(&seen.stale_generation),
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!(
+        issue(&seen.upstream_change),
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        issue(&seen.provider_change),
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(issue(&seen.unknown_update), Some(v1::IssueCode::NotFound));
+    assert_eq!(issue(&seen.disabled), None);
+    assert_eq!(issue(&seen.reenabled), None);
+    assert_eq!(
+        seen.reordered,
+        Ok(Rc {
+            phase: v1::ReceiptPhase::Completed,
+            revision: 1,
+            result: None,
+            issue: None
+        })
+    );
+    let order = |rows: &Result<Vec<SourceRow>, String>| -> Vec<String> {
+        rows.as_ref()
+            .map(|r| r.iter().map(|s| s.0.clone()).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(order(&seen.after_reorder), ["src-e", "src-b", "src-a"]);
+    for denied in [
+        &seen.reorder_missing,
+        &seen.reorder_extra,
+        &seen.reorder_duplicate,
+    ] {
+        assert_eq!(issue(denied), Some(v1::IssueCode::InvalidArgument));
+    }
+    assert_eq!(issue(&seen.removed), None);
+    let src_a = seen
+        .after_remove
+        .as_ref()
+        .ok()
+        .and_then(|rows| rows.iter().find(|s| s.0 == "src-a").cloned());
+    assert_eq!(
+        src_a.map(|s| s.3),
+        Some(false),
+        "a removed source stays listed, disabled"
+    );
+    assert_eq!(issue(&seen.remove_unknown), Some(v1::IssueCode::NotFound));
+    assert_eq!(
+        seen.local_added,
+        Ok(Rc {
+            phase: v1::ReceiptPhase::Completed,
+            revision: 1,
+            result: Some(("account_sources".into(), "src-local".into(), 1)),
+            issue: None,
+        })
+    );
+    assert!(
+        seen.local_foreign_home.is_err() || issue(&seen.local_foreign_home).is_some(),
+        "a Local home is only its own $STATE_DIR/accounts/<provider>/<account_id>: {:?}",
+        seen.local_foreign_home
+    );
+    assert!(
+        seen.local_escaping_home.is_err() || issue(&seen.local_escaping_home).is_some(),
+        "{:?}",
+        seen.local_escaping_home
+    );
+}
+
+// --- 3. Thread read grants ---
+
+/// A fixed client request id per call keeps the derived `trg-…` grant ids identical on both backends.
+fn grant_request_id(n: u32) -> String {
+    format!("0190f000-0000-7000-8000-{n:012}")
+}
+
+async fn create_grant(
+    b: &Backend,
+    n: u32,
+    thread: &str,
+    grantee: &str,
+    kind: Option<v1::ThreadReadGranteeKind>,
+) -> Result<v1::Receipt, ClientError> {
+    b.client
+        .create_thread_read_grant(v1::CreateThreadReadGrantRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: grant_request_id(n),
+                ..common::meta(env(), 0).expect("meta")
+            }),
+            thread_id: thread.into(),
+            grantee_id: grantee.into(),
+            grantee_kind: kind.map(|k| k as i32),
+        })
+        .await
+}
+
+async fn revoke_grant(b: &Backend, grant_id: &str) -> W4 {
+    w4_anon(
+        &b.client
+            .revoke_thread_read_grant(v1::RevokeThreadReadGrantRequest {
+                meta: m(env(), 0),
+                grant_id: grant_id.into(),
+            })
+            .await,
+    )
+}
+
+type GrantRow = (String, String, String, Option<i32>, String, bool, bool);
+
+/// One page of grants in wire order, plus its continuation token.
+async fn grant_page(
+    b: &Backend,
+    target: v1::Target,
+    direction: Option<v1::Direction>,
+    page_size: u32,
+    token: &str,
+) -> Result<(Vec<GrantRow>, String), String> {
+    read(
+        b.client
+            .list_thread_read_grants(v1::ListThreadReadGrantsRequest {
+                window: Some(v1::Window {
+                    target: Some(target),
+                    direction: direction.map(|d| d as i32),
+                    ..common::window(page_size, token).expect("window")
+                }),
+            })
+            .await,
+    )
+    .map(|page| {
+        let rows = page
+            .rows
+            .into_iter()
+            .map(|g| {
+                (
+                    rid(&g.r#ref),
+                    g.thread_id,
+                    g.grantee_id,
+                    g.grantee_kind,
+                    g.mission_id,
+                    g.created_at.is_some(),
+                    g.revoked_at.is_some(),
+                )
+            })
+            .collect();
+        let info = page.page.unwrap_or_default();
+        let next = if info.has_more {
+            info.next_page_token
+        } else {
+            String::new()
+        };
+        (rows, next)
+    })
+}
+
+async fn list_grants(
+    b: &Backend,
+    target: v1::Target,
+    direction: Option<v1::Direction>,
+) -> Result<Vec<GrantRow>, String> {
+    grant_page(b, target, direction, 50, "").await.map(|p| p.0)
+}
+
+/// Every page of size one walked to the end in `direction`, as grant ids per page.
+async fn walk_grants(b: &Backend, direction: v1::Direction) -> Result<Vec<Vec<String>>, String> {
+    let mut pages = Vec::new();
+    let mut token = String::new();
+    loop {
+        let (rows, next) = grant_page(
+            b,
+            thread_target(THREAD_MAP_VIEW, None),
+            Some(direction),
+            1,
+            &token,
+        )
+        .await?;
+        pages.push(rows.into_iter().map(|r| r.0).collect());
+        assert!(pages.len() <= 10, "grant cursor never cycles");
+        if next.is_empty() {
+            return Ok(pages);
+        }
+        token = next;
+    }
+}
+
+fn thread_target(thread: &str, entity: Option<&str>) -> v1::Target {
+    v1::Target {
+        thread_id: Some(thread.into()),
+        entity_id: entity.map(str::to_owned),
+        ..env()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct ThreadReadGrantsObs {
+    created: W4,
+    reused: W4,
+    reuse_keeps_id: bool,
+    principal: W4,
+    empty_thread: W4,
+    missing_kind: W4,
+    unknown_thread: W4,
+    unknown_agent: W4,
+    listed: Result<Vec<GrantRow>, String>,
+    forward_pages: Result<Vec<Vec<String>>, String>,
+    backward_pages: Result<Vec<Vec<String>>, String>,
+    disagreeing_target: Result<Vec<GrantRow>, String>,
+    around: Result<Vec<GrantRow>, String>,
+    revoked: W4,
+    revoked_again: W4,
+    after_revoke: Result<Vec<GrantRow>, String>,
+    recreated_is_new: bool,
+    revoke_unknown: W4,
+    revoke_empty: W4,
+    third: W4,
+}
+
+async fn thread_read_grants_scenario(b: Backend) -> ThreadReadGrantsObs {
+    let agent = Some(v1::ThreadReadGranteeKind::Agent);
+    let created_raw = create_grant(&b, 1, THREAD_MAP_VIEW, AGENT_CLIENT, agent).await;
+    let reused_raw = create_grant(&b, 2, THREAD_MAP_VIEW, AGENT_CLIENT, agent).await;
+    let grant_id = result_ref(&created_raw).id;
+    let reuse_keeps_id = result_ref(&reused_raw).id == grant_id;
+    let principal = w4_anon(
+        &create_grant(
+            &b,
+            3,
+            THREAD_MAP_VIEW,
+            "principal-guest",
+            Some(v1::ThreadReadGranteeKind::Principal),
+        )
+        .await,
+    );
+    let third = w4(create_grant(
+        &b,
+        4,
+        THREAD_MAP_VIEW,
+        "principal-auditor",
+        Some(v1::ThreadReadGranteeKind::Principal),
+    )
+    .await);
+    let empty_thread = w4_anon(&create_grant(&b, 5, "", AGENT_CLIENT, agent).await);
+    let missing_kind = w4_anon(&create_grant(&b, 6, THREAD_MAP_VIEW, AGENT_CLIENT, None).await);
+    let unknown_thread = w4_anon(&create_grant(&b, 7, "thread-nope", AGENT_CLIENT, agent).await);
+    let unknown_agent = w4_anon(&create_grant(&b, 8, THREAD_MAP_VIEW, "agent-nope", agent).await);
+    let listed = list_grants(&b, thread_target(THREAD_MAP_VIEW, None), None).await;
+    let forward_pages = walk_grants(&b, v1::Direction::Forward).await;
+    let backward_pages = walk_grants(&b, v1::Direction::Backward).await;
+    let disagreeing_target = list_grants(
+        &b,
+        thread_target(THREAD_MAP_VIEW, Some(THREAD_COORDINATOR)),
+        None,
+    )
+    .await;
+    let around = list_grants(
+        &b,
+        thread_target(THREAD_MAP_VIEW, None),
+        Some(v1::Direction::Around),
+    )
+    .await;
+    let revoked = revoke_grant(&b, &grant_id).await;
+    let revoked_again = revoke_grant(&b, &grant_id).await;
+    let after_revoke = list_grants(&b, thread_target(THREAD_MAP_VIEW, None), None).await;
+    let recreated = create_grant(&b, 9, THREAD_MAP_VIEW, AGENT_CLIENT, agent).await;
+    let recreated_is_new = result_ref(&recreated).id != grant_id;
+    let revoke_unknown = revoke_grant(&b, "trg-nope").await;
+    let revoke_empty = revoke_grant(&b, "").await;
+    b.close();
+    ThreadReadGrantsObs {
+        created: w4_anon(&created_raw),
+        reused: w4_anon(&reused_raw),
+        reuse_keeps_id,
+        principal,
+        empty_thread,
+        missing_kind,
+        unknown_thread,
+        unknown_agent,
+        listed,
+        forward_pages,
+        backward_pages,
+        disagreeing_target,
+        around,
+        third,
+        revoked,
+        revoked_again,
+        after_revoke,
+        recreated_is_new,
+        revoke_unknown,
+        revoke_empty,
+    }
+}
+
+#[tokio::test]
+async fn wave4_thread_read_grants_parity() {
+    let seen = parity(thread_read_grants_scenario).await;
+    let issue = |rc: &W4| rc.as_ref().ok().and_then(|r| r.issue);
+    let rev = |rc: &W4| {
+        rc.as_ref()
+            .ok()
+            .and_then(|r| r.result.as_ref())
+            .map(|r| r.2)
+    };
+    assert_eq!(rev(&seen.created), Some(1));
+    assert_eq!(seen.created, seen.reused);
+    assert!(seen.reuse_keeps_id, "an active grant is reused");
+    assert_eq!(issue(&seen.principal), None);
+    assert_eq!(seen.empty_thread, Err("InvalidArgument".into()));
+    assert_eq!(seen.missing_kind, Err("InvalidArgument".into()));
+    assert_eq!(issue(&seen.unknown_thread), Some(v1::IssueCode::NotFound));
+    assert_eq!(issue(&seen.unknown_agent), Some(v1::IssueCode::NotFound));
+    let ids: Vec<String> = seen
+        .listed
+        .as_ref()
+        .map(|rows| rows.iter().map(|g| g.0.clone()).collect())
+        .unwrap_or_default();
+    assert_eq!(ids.len(), 3);
+    assert!(
+        ids.windows(2).all(|w| w[0] < w[1]),
+        "wire order is by grant id: {ids:?}"
+    );
+    assert!(ids.iter().all(|id| id.starts_with("trg-")));
+    assert_eq!(
+        seen.forward_pages,
+        Ok(ids.iter().map(|id| vec![id.clone()]).collect())
+    );
+    assert_eq!(
+        seen.backward_pages,
+        Ok(ids.iter().rev().map(|id| vec![id.clone()]).collect())
+    );
+    assert_eq!(issue(&seen.third), None);
+    assert_eq!(seen.disagreeing_target, Err("InvalidArgument".into()));
+    assert_eq!(seen.around, Err("IncompatibleProtocol".into()));
+    assert_eq!(rev(&seen.revoked), Some(2));
+    assert_eq!(seen.revoked, seen.revoked_again);
+    assert!(
+        seen.after_revoke
+            .as_ref()
+            .is_ok_and(|rows| rows.iter().any(|g| g.2 == AGENT_CLIENT && g.6))
+    );
+    assert!(seen.recreated_is_new, "a revoked grant is never revived");
+    assert_eq!(issue(&seen.revoke_unknown), Some(v1::IssueCode::NotFound));
+    assert_eq!(issue(&seen.revoke_empty), Some(v1::IssueCode::NotFound));
+}
+
+// --- 4. AdoptAgent ---
+
+async fn adopt(b: &Backend, target: v1::Target, agent_id: &str) -> W4 {
+    w4(b.client
+        .adopt_agent(v1::AdoptAgentRequest {
+            meta: m(target, 0),
+            agent_id: agent_id.into(),
+        })
+        .await)
+}
+
+#[derive(Debug, PartialEq)]
+struct AdoptObs {
+    unknown_node: W4,
+    wrong_mission: W4,
+    done_node: W4,
+    watcher: W4,
+    nested_lead: W4,
+    waiting_lead: W4,
+    ui_grant: W4,
+    ui_scope_blocked: W4,
+    adopted: W4,
+    owner: String,
+    replayed: W4,
+    second_agent: W4,
+    running_ui_grant: W4,
+    running_plain_grant: W4,
+    owned_ui_spawned: bool,
+    owned_ui_blocked: W4,
+}
+
+async fn adopt_scenario(kind: Kind) -> AdoptObs {
+    let repo = TempRepo::new("adopt");
+    let b = backend_with(kind, Some(&repo.0)).await;
+    add_lane(&b, "w4-adopt").await;
+    add_lane(&b, "w4-adopt-ui").await;
+    let unknown_node = adopt(&b, node_target("node-nope"), AGENT_QUALITY).await;
+    let wrong_mission = adopt(
+        &b,
+        v1::Target {
+            mission_id: Some(MISSION_SEARCH.into()),
+            ..node_target("w4-adopt")
+        },
+        AGENT_QUALITY,
+    )
+    .await;
+    let done_node = adopt(&b, node_target(NODE_POSITION_EVENT), AGENT_QUALITY).await;
+    let watcher = adopt(&b, node_target("w4-adopt"), AGENT_PR_WATCH).await;
+    let nested_lead = adopt(&b, node_target("w4-adopt"), AGENT_EVENTS).await;
+    let waiting_lead = adopt(&b, node_target("w4-adopt"), AGENT_CLIENT).await;
+    let ui_grant = grant(&b, "w4-adopt-ui", &["web/src/w4/Map.tsx"]).await;
+    let ui_scope_blocked = adopt(&b, node_target("w4-adopt-ui"), AGENT_QUALITY).await;
+    let adopted = adopt(&b, node_target("w4-adopt"), AGENT_QUALITY).await;
+    let owner = until(&b.store, |s| {
+        s.plan_nodes
+            .get("w4-adopt")
+            .is_some_and(|n| n.owner == AGENT_QUALITY)
+    })
+    .await
+    .plan_nodes["w4-adopt"]
+        .owner
+        .clone();
+    let replayed = adopt(&b, node_target("w4-adopt"), AGENT_QUALITY).await;
+    let second_agent = adopt(&b, node_target("w4-adopt"), AGENT_MAP_VIEW).await;
+    let running_ui_grant = grant(&b, "w4-adopt", &["web/src/w4/Running.tsx"]).await;
+    let running_plain_grant = grant(&b, "w4-adopt", &["server/src/w4_running.rs"]).await;
+    add_lane(&b, "w4-adopt-owned").await;
+    let spawned = b
+        .client
+        .spawn(v1::SpawnRequest {
+            meta: m(env(), 0),
+            parent_id: AGENT_COORDINATOR.into(),
+            role_key: "worker".into(),
+            owned_files: vec!["web/src/w4/Owned.tsx".into()],
+            ..Default::default()
+        })
+        .await;
+    let owned_ui_spawned = spawned
+        .as_ref()
+        .is_ok_and(|r| phase(r) != v1::ReceiptPhase::Rejected);
+    let owned_ui_blocked = match spawned.as_ref().ok().and_then(|r| r.result.clone()) {
+        Some(agent) => adopt(&b, node_target("w4-adopt-owned"), &agent.id).await,
+        None => Err("no spawned agent".into()),
+    };
+    b.close();
+    AdoptObs {
+        unknown_node,
+        wrong_mission,
+        done_node,
+        watcher,
+        nested_lead,
+        waiting_lead,
+        ui_grant,
+        ui_scope_blocked,
+        adopted,
+        owner,
+        replayed,
+        second_agent,
+        running_ui_grant,
+        running_plain_grant,
+        owned_ui_spawned,
+        owned_ui_blocked,
+    }
+}
+
+#[tokio::test]
+async fn wave4_adopt_agent_parity() {
+    let seen = parity_by_kind(adopt_scenario).await;
+    let issue = |rc: &W4| rc.as_ref().ok().and_then(|r| r.issue);
+    assert_eq!(issue(&seen.unknown_node), Some(v1::IssueCode::NotFound));
+    assert_eq!(issue(&seen.wrong_mission), Some(v1::IssueCode::NotFound));
+    assert_eq!(issue(&seen.done_node), Some(v1::IssueCode::GateBlocked));
+    assert_eq!(issue(&seen.watcher), Some(v1::IssueCode::PermissionDenied));
+    assert_eq!(
+        issue(&seen.nested_lead),
+        Some(v1::IssueCode::PermissionDenied)
+    );
+    assert_eq!(issue(&seen.waiting_lead), Some(v1::IssueCode::GateBlocked));
+    assert_eq!(issue(&seen.ui_grant), None);
+    assert_eq!(
+        issue(&seen.ui_scope_blocked),
+        Some(v1::IssueCode::GateBlocked)
+    );
+    let adopted = seen.adopted.as_ref().expect("adopt receipt");
+    assert_eq!(adopted.phase, v1::ReceiptPhase::Completed);
+    assert_eq!(
+        adopted
+            .result
+            .as_ref()
+            .map(|r| (r.0.as_str(), r.1.as_str())),
+        Some(("plan_adoptions", "w4-adopt"))
+    );
+    assert_eq!(seen.owner, AGENT_QUALITY);
+    assert_eq!(seen.replayed, seen.adopted, "a retried adoption replays");
+    assert_eq!(
+        issue(&seen.second_agent),
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!(
+        issue(&seen.running_ui_grant),
+        Some(v1::IssueCode::GateBlocked),
+        "a running lane's UI grant needs the DesignGate"
+    );
+    assert_eq!(issue(&seen.running_plain_grant), None);
+    assert!(seen.owned_ui_spawned);
+    assert_eq!(
+        issue(&seen.owned_ui_blocked),
+        Some(v1::IssueCode::GateBlocked),
+        "an adopter's declared UI files count as UI scope"
+    );
+}
+
+// --- 5. DesignGate ---
+
+type GateView = Result<
+    (
+        Option<i32>,
+        Option<(String, u64, String)>,
+        bool,
+        Option<String>,
+    ),
+    String,
+>;
+
+async fn gate(b: &Backend, target: v1::Target) -> GateView {
+    read(b.client.get_design_gate(target).await).map(|g| {
+        (
+            g.state,
+            g.artifact.map(|a| {
+                (
+                    a.r#ref.map(|r| r.kind).unwrap_or_default(),
+                    a.revision,
+                    a.content_digest,
+                )
+            }),
+            g.decided_by.is_some(),
+            g.reason,
+        )
+    })
+}
+
+async fn attach(b: &Backend, node_id: &str, path: &str, digest: &str) -> W4 {
+    w4(b.client
+        .attach_design(v1::AttachDesignRequest {
+            meta: m(node_target(node_id), 0),
+            source: Some(v1::attach_design_request::Source::Path(path.into())),
+            content_digest: digest.into(),
+        })
+        .await)
+}
+
+async fn approve_design(
+    b: &Backend,
+    node_id: &str,
+    reviewed: u64,
+    revision: u64,
+    digest: &str,
+) -> W4 {
+    w4(b.client
+        .approve_design(v1::ApproveDesignRequest {
+            meta: m(node_target(node_id), reviewed),
+            artifact_revision: revision,
+            content_digest: digest.into(),
+        })
+        .await)
+}
+
+async fn revise_design(b: &Backend, node_id: &str, reviewed: u64, revision: u64) -> W4 {
+    w4(b.client
+        .revise_design(v1::ReviseDesignRequest {
+            meta: m(node_target(node_id), reviewed),
+            artifact_revision: revision,
+            feedback: "tighten spacing".into(),
+        })
+        .await)
+}
+
+async fn waive(b: &Backend, node_id: &str, reviewed: u64, reason: &str) -> W4 {
+    w4(b.client
+        .waive_design_gate(v1::WaiveDesignGateRequest {
+            meta: m(node_target(node_id), reviewed),
+            reason: reason.into(),
+        })
+        .await)
+}
+
+fn minimal_design_json() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "name": "Map",
+        "tokens": {
+            "colors": {"brand": "#3366ff"},
+            "spacing": {"md": 8},
+            "font_sizes": {"body": 16}
+        },
+        "artboards": [{
+            "id": "home", "name": "Home", "x": 0, "y": 0, "width": 400, "height": 800,
+            "fill": "#ffffff", "layout": "column", "gap": 10, "padding": 20,
+            "children": [
+                {"type": "rect", "id": "hero", "width": 100, "height": 50, "fill": "$brand"}
+            ]
+        }]
+    }))
+    .expect("design json")
+}
+
+const DESIGN_PATH: &str = "design/map.akort.design.json";
+const WAIVER_REASON: &str = "backend-only lane, no visual change";
+
+#[derive(Debug, PartialEq)]
+struct DesignGateObs {
+    initial: GateView,
+    unknown_node: GateView,
+    missing_entity: GateView,
+    conflicting_ids: GateView,
+    attach_without_root: W4,
+    attach_bad_suffix: W4,
+    attach_bad_digest_format: W4,
+    attach_missing_file: W4,
+    attach_digest_mismatch: W4,
+    attached: W4,
+    pending: GateView,
+    approve_wrong_reviewed: W4,
+    approve_wrong_artifact: W4,
+    approve_wrong_digest: W4,
+    approved: W4,
+    after_approve: GateView,
+    approve_again: W4,
+    revised: W4,
+    after_revise: GateView,
+    revise_again: W4,
+    waive_empty: W4,
+    waived: W4,
+    after_waive: GateView,
+    revised_from_waiver: W4,
+    after_waiver_revise: GateView,
+    rewaived: W4,
+    structural_bump: W4,
+    after_bump: GateView,
+}
+
+async fn design_gate_scenario(b: Backend) -> DesignGateObs {
+    let repo = TempRepo::new("design");
+    let design = minimal_design_json();
+    let digest = akort_daemon::design::engine::artifact_sha256(&design);
+    let node = "w4-design";
+    add_lane(&b, node).await;
+    let initial = gate(&b, gate_target(node)).await;
+    let unknown_node = gate(&b, gate_target("node-nope")).await;
+    let missing_entity = gate(&b, env()).await;
+    let conflicting_ids = gate(
+        &b,
+        v1::Target {
+            node_id: Some(NODE_MAP_VIEW.into()),
+            ..gate_target(node)
+        },
+    )
+    .await;
+    let attach_without_root = attach(&b, node, DESIGN_PATH, &digest).await;
+    b.put_design_file(&repo.0, DESIGN_PATH, &design).await;
+    b.bind_project_root(PROJECT_ATLAS, &repo.0).await;
+    let attach_bad_suffix = attach(&b, node, "design/map.json", &digest).await;
+    let attach_bad_digest_format = attach(&b, node, DESIGN_PATH, "ABC").await;
+    let attach_missing_file = attach(&b, node, "design/none.akort.design.json", &digest).await;
+    let attach_digest_mismatch = attach(&b, node, DESIGN_PATH, OTHER_DIGEST).await;
+    let attached = attach(&b, node, DESIGN_PATH, &digest).await;
+    let pending = gate(&b, gate_target(node)).await;
+
+    let reviewed = plan_node(&b, node).await.structural_revision;
+    let approve_wrong_reviewed = approve_design(&b, node, reviewed + 1, 1, &digest).await;
+    let approve_wrong_artifact = approve_design(&b, node, reviewed, 9, &digest).await;
+    let approve_wrong_digest = approve_design(&b, node, reviewed, 1, OTHER_DIGEST).await;
+    let approved = approve_design(&b, node, reviewed, 1, &digest).await;
+    let after_approve = gate(&b, gate_target(node)).await;
+    let approve_again = approve_design(&b, node, reviewed, 1, &digest).await;
+    let revised = revise_design(&b, node, reviewed, 1).await;
+    let after_revise = gate(&b, gate_target(node)).await;
+    let revise_again = revise_design(&b, node, reviewed, 2).await;
+    let waive_empty = waive(&b, node, reviewed, "   ").await;
+    let waived = waive(&b, node, reviewed, WAIVER_REASON).await;
+    let after_waive = gate(&b, gate_target(node)).await;
+    let waived_rev = waived.as_ref().map_or(0, |r| r.revision);
+    let revised_from_waiver = revise_design(&b, node, reviewed, waived_rev).await;
+    let after_waiver_revise = gate(&b, gate_target(node)).await;
+    let rewaived = waive(&b, node, reviewed, WAIVER_REASON).await;
+    let structural_bump = grant(&b, node, &["server/src/w4_design.rs"]).await;
+    let after_bump = gate(&b, gate_target(node)).await;
+    b.close();
+    DesignGateObs {
+        initial,
+        unknown_node,
+        missing_entity,
+        conflicting_ids,
+        attach_without_root,
+        attach_bad_suffix,
+        attach_bad_digest_format,
+        attach_missing_file,
+        attach_digest_mismatch,
+        attached,
+        pending,
+        approve_wrong_reviewed,
+        approve_wrong_artifact,
+        approve_wrong_digest,
+        approved,
+        after_approve,
+        approve_again,
+        revised,
+        after_revise,
+        revise_again,
+        waive_empty,
+        waived,
+        after_waive,
+        revised_from_waiver,
+        after_waiver_revise,
+        rewaived,
+        structural_bump,
+        after_bump,
+    }
+}
+
+async fn grant_at(
+    b: &Backend,
+    node_id: &str,
+    ownership_version: u64,
+    path: &str,
+) -> Result<v1::Receipt, ClientError> {
+    let node = plan_node(b, node_id).await;
+    b.client
+        .grant_files(v1::GrantFilesRequest {
+            meta: m(node_target(node_id), node.revision),
+            repo_id: "atlas-app".into(),
+            ownership_version,
+            paths: vec![path.into()],
+            batch_ref: None,
+        })
+        .await
+}
+
+async fn ownership_after(b: &Backend, node_id: &str, before: u64) -> u64 {
+    let id = node_id.to_owned();
+    until(&b.store, move |s| {
+        s.plan_nodes
+            .get(&id)
+            .is_some_and(|n| n.ownership_version > before)
+    })
+    .await
+    .plan_nodes[node_id]
+        .ownership_version
+}
+
+/// A rejected grant's issue code plus the ownership version it reports as current.
+type StaleGrant = Result<(Option<v1::IssueCode>, Option<u64>), String>;
+
+fn stale_grant(result: &Result<v1::Receipt, ClientError>) -> StaleGrant {
+    result
+        .as_ref()
+        .map(|r| {
+            (
+                issue_code(r),
+                r.issue.as_ref().and_then(|i| i.current_revision),
+            )
+        })
+        .map_err(variant)
+}
+
+#[derive(Debug, PartialEq)]
+struct OwnershipObs {
+    seeded: u64,
+    granted: W4,
+    after_grant: u64,
+    lock_versions: Vec<(String, u64)>,
+    stale_before_release: StaleGrant,
+    released: W4,
+    after_release: u64,
+    stale_after_release: StaleGrant,
+}
+
+async fn ownership_scenario(b: Backend) -> OwnershipObs {
+    let node = "w4-ownership";
+    add_lane(&b, node).await;
+    let seeded = plan_node(&b, node).await.ownership_version;
+    let granted_raw = grant_at(&b, node, seeded, "server/src/w4_owned.rs").await;
+    let granted = w4_anon(&granted_raw).map(|rc| Rc { result: None, ..rc });
+    let after_grant = ownership_after(&b, node, seeded).await;
+    let mut lock_versions: Vec<(String, u64)> = read(
+        b.client
+            .list_file_locks(v1::ListFileLocksRequest {
+                window: window(50, ""),
+                repo_id: "atlas-app".into(),
+            })
+            .await,
+    )
+    .expect("file locks")
+    .rows
+    .into_iter()
+    .filter(|l| l.holder_lane_id == node)
+    .map(|l| (l.canonical_path, l.ownership_version))
+    .collect();
+    lock_versions.sort();
+    let stale_before_release =
+        stale_grant(&grant_at(&b, node, seeded, "server/src/w4_stale.rs").await);
+    let released = w4_anon(
+        &b.client
+            .release_files(v1::ReleaseFilesRequest {
+                meta: m(node_target(node), 0),
+                grant_ref: Some(result_ref(&granted_raw)),
+                repo_id: "atlas-app".into(),
+                ownership_version: after_grant,
+            })
+            .await,
+    )
+    .map(|rc| Rc { result: None, ..rc });
+    let after_release = ownership_after(&b, node, after_grant).await;
+    let stale_after_release =
+        stale_grant(&grant_at(&b, node, after_grant, "server/src/w4_stale.rs").await);
+    b.close();
+    OwnershipObs {
+        seeded,
+        granted,
+        after_grant,
+        lock_versions,
+        stale_before_release,
+        released,
+        after_release,
+        stale_after_release,
+    }
+}
+
+#[tokio::test]
+async fn wave4_grant_ownership_version_parity() {
+    let seen = parity(ownership_scenario).await;
+    assert_eq!(seen.after_grant, seen.seeded + 1);
+    assert_eq!(
+        seen.lock_versions,
+        vec![("server/src/w4_owned.rs".to_owned(), seen.after_grant)]
+    );
+    assert_eq!(
+        seen.stale_before_release,
+        Ok((
+            Some(v1::IssueCode::RevisionConflict),
+            Some(seen.after_grant)
+        ))
+    );
+    assert_eq!(seen.after_release, seen.after_grant + 1);
+    assert_eq!(
+        seen.stale_after_release,
+        Ok((
+            Some(v1::IssueCode::RevisionConflict),
+            Some(seen.after_release)
+        ))
+    );
+}
+
+#[tokio::test]
+async fn wave4_design_gate_parity() {
+    let seen = parity(design_gate_scenario).await;
+    let state = |g: &GateView| {
+        g.as_ref()
+            .ok()
+            .and_then(|g| g.0)
+            .and_then(|s| v1::DesignGateState::try_from(s).ok())
+    };
+    let issue = |rc: &W4| rc.as_ref().ok().and_then(|r| r.issue);
+    assert_eq!(state(&seen.initial), Some(v1::DesignGateState::Pending));
+    assert_eq!(seen.unknown_node, Err("InvalidPageCut".into()));
+    assert_eq!(seen.missing_entity, Err("InvalidArgument".into()));
+    assert_eq!(seen.conflicting_ids, Err("InvalidArgument".into()));
+    assert_eq!(
+        issue(&seen.attach_without_root),
+        Some(v1::IssueCode::Unsupported)
+    );
+    assert_eq!(seen.attach_bad_suffix, Err("InvalidArgument".into()));
+    assert_eq!(seen.attach_bad_digest_format, Err("InvalidArgument".into()));
+    assert_eq!(
+        issue(&seen.attach_missing_file),
+        Some(v1::IssueCode::NotFound)
+    );
+    assert_eq!(
+        issue(&seen.attach_digest_mismatch),
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!(seen.attached.as_ref().map(|r| r.revision), Ok(1));
+    assert_eq!(state(&seen.pending), Some(v1::DesignGateState::Pending));
+    for stale in [
+        &seen.approve_wrong_reviewed,
+        &seen.approve_wrong_artifact,
+        &seen.approve_wrong_digest,
+    ] {
+        assert_eq!(issue(stale), Some(v1::IssueCode::RevisionConflict));
+    }
+    assert_eq!(issue(&seen.approved), None);
+    assert_eq!(
+        state(&seen.after_approve),
+        Some(v1::DesignGateState::Approved)
+    );
+    assert_eq!(
+        issue(&seen.approve_again),
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!(issue(&seen.revised), None);
+    assert_eq!(state(&seen.after_revise), Some(v1::DesignGateState::Revise));
+    assert_eq!(
+        issue(&seen.revise_again),
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert!(
+        issue(&seen.waive_empty) == Some(v1::IssueCode::InvalidArgument)
+            || seen.waive_empty == Err("InvalidArgument".into())
+    );
+    assert_eq!(issue(&seen.waived), None);
+    assert_eq!(state(&seen.after_waive), Some(v1::DesignGateState::Waived));
+    let reason = seen
+        .after_waive
+        .as_ref()
+        .ok()
+        .and_then(|g| g.3.clone())
+        .unwrap_or_default();
+    assert!(
+        reason.starts_with("sha256:") && !reason.contains(WAIVER_REASON),
+        "{reason}"
+    );
+    assert_eq!(issue(&seen.revised_from_waiver), None);
+    assert_eq!(
+        state(&seen.after_waiver_revise),
+        Some(v1::DesignGateState::Revise)
+    );
+    assert_eq!(issue(&seen.rewaived), None);
+    assert_eq!(issue(&seen.structural_bump), None);
+    assert_eq!(
+        state(&seen.after_bump),
+        Some(v1::DesignGateState::Pending),
+        "a structural change reopens a waiver"
+    );
+}
+
+#[derive(Debug, PartialEq)]
+struct DesignAdmissionObs {
+    wrong_env: GateView,
+    ui_grant_idle: W4,
+    run_blocked: (v1::ReceiptPhase, u64),
+    waived: W4,
+    run_open: (v1::ReceiptPhase, u64),
+    running_ui_grant: W4,
+    running_plain_grant: W4,
+}
+
+async fn run_lane(b: &Backend, node_id: &str) -> (v1::ReceiptPhase, u64) {
+    let receipt = b
+        .store
+        .run_ready(MISSION_LIVE, vec![node_id.into()])
+        .await
+        .expect("run_ready");
+    (phase(&receipt), receipt.revision)
+}
+
+async fn design_admission_scenario(b: Backend) -> DesignAdmissionObs {
+    let node = "w4-run-ui";
+    add_lane(&b, node).await;
+    let wrong_env = gate(
+        &b,
+        v1::Target {
+            environment_id: "env-nowhere".into(),
+            ..gate_target(node)
+        },
+    )
+    .await;
+    let ui_grant_idle = grant(&b, node, &["web/src/w4/Ready.tsx"]).await;
+    let run_blocked = run_lane(&b, node).await;
+    let reviewed = plan_node(&b, node).await.structural_revision;
+    let waived = waive(&b, node, reviewed, WAIVER_REASON).await;
+    let run_open = run_lane(&b, node).await;
+    let running_ui_grant = grant(&b, node, &["web/src/w4/More.tsx"]).await;
+    let running_plain_grant = grant(&b, node, &["server/src/w4_more.rs"]).await;
+    b.close();
+    DesignAdmissionObs {
+        wrong_env,
+        ui_grant_idle,
+        run_blocked,
+        waived,
+        run_open,
+        running_ui_grant,
+        running_plain_grant,
+    }
+}
+
+#[tokio::test]
+async fn wave4_design_gate_admission_parity() {
+    let seen = parity(design_admission_scenario).await;
+    let issue = |rc: &W4| rc.as_ref().ok().and_then(|r| r.issue);
+    assert_eq!(seen.wrong_env, Err("NotFound".into()));
+    assert_eq!(issue(&seen.ui_grant_idle), None);
+    assert_eq!(
+        seen.run_blocked,
+        (v1::ReceiptPhase::Accepted, 0),
+        "RunReady launches no UI lane without a DesignGate"
+    );
+    assert_eq!(issue(&seen.waived), None);
+    assert_eq!(seen.run_open, (v1::ReceiptPhase::Accepted, 1));
+    assert_eq!(
+        issue(&seen.running_ui_grant),
+        Some(v1::IssueCode::GateBlocked),
+        "a running lane's UI-expanding grant needs a binding at the resulting revision"
+    );
+    assert_eq!(issue(&seen.running_plain_grant), None);
+}
+
+// --- 6. Import pipeline ---
+
+fn import_meta(mission: Option<&str>, expected_revision: u64) -> Option<v1::CommandMeta> {
+    m(
+        v1::Target {
+            mission_id: mission.map(str::to_owned),
+            ..env()
+        },
+        expected_revision,
+    )
+}
+
+async fn preview(
+    b: &Backend,
+    kind: &str,
+    path: &str,
+    mission: Option<&str>,
+) -> Result<v1::Receipt, ClientError> {
+    b.client
+        .preview_import(v1::PreviewImportRequest {
+            meta: import_meta(mission, 0),
+            source_ref: Some(v1::Ref {
+                kind: kind.into(),
+                id: path.into(),
+                ..Default::default()
+            }),
+        })
+        .await
+}
+
+fn manifest(r: &Result<v1::Receipt, ClientError>) -> Option<v1::Ref> {
+    r.as_ref().ok().and_then(|r| r.result.clone())
+}
+
+async fn stage(
+    b: &Backend,
+    manifest: Option<v1::Ref>,
+    expected: u64,
+    policy: Option<v1::DuplicatePolicy>,
+) -> W4 {
+    w4_anon(
+        &b.client
+            .stage_import(v1::StageImportRequest {
+                meta: import_meta(None, expected),
+                manifest_ref: manifest,
+                duplicate_policy: policy.map(|p| p as i32),
+            })
+            .await,
+    )
+}
+
+async fn commit(
+    b: &Backend,
+    manifest: Option<v1::Ref>,
+    expected: u64,
+) -> Result<v1::Receipt, ClientError> {
+    b.client
+        .commit_import(v1::CommitImportRequest {
+            meta: import_meta(None, expected),
+            manifest_ref: manifest,
+        })
+        .await
+}
+
+async fn cancel(b: &Backend, manifest: Option<v1::Ref>, expected: u64) -> W4 {
+    w4_anon(
+        &b.client
+            .cancel_import(v1::CancelImportRequest {
+                meta: import_meta(None, expected),
+                manifest_ref: manifest,
+            })
+            .await,
+    )
+}
+
+async fn remove_import(b: &Backend, copy: v1::Ref, expected: u64) -> W4 {
+    w4_anon(
+        &b.client
+            .remove_import(v1::RemoveImportRequest {
+                meta: import_meta(None, expected),
+                copy_ref: Some(copy),
+            })
+            .await,
+    )
+}
+
+type ImportRows = Result<Vec<(bool, Option<i32>, u64, u64)>, String>;
+type ItemRows = Result<Vec<(bool, Option<i32>, Option<String>)>, String>;
+
+/// `(is_ours, status, item_count, duplicate_count)` per manifest row.
+async fn imports(b: &Backend, ours: &str) -> ImportRows {
+    read(
+        b.client
+            .list_imports(v1::ListImportsRequest {
+                window: common::window(50, ""),
+            })
+            .await,
+    )
+    .map(|page| {
+        page.rows
+            .into_iter()
+            .map(|r| {
+                (
+                    rid(&r.r#ref) == ours,
+                    r.status,
+                    r.item_count,
+                    r.duplicate_count,
+                )
+            })
+            .collect()
+    })
+}
+
+/// `(source_path_is_repo, disposition, copy_ref kind)` per item.
+async fn import_items(b: &Backend, manifest: Option<v1::Ref>, repo: &str) -> ItemRows {
+    read(
+        b.client
+            .list_import_items(v1::ListImportItemsRequest {
+                window: common::window(50, ""),
+                manifest_ref: manifest,
+            })
+            .await,
+    )
+    .map(|page| {
+        page.rows
+            .into_iter()
+            .map(|i| {
+                (
+                    i.source_path == repo,
+                    i.disposition,
+                    i.copy_ref.map(|c| c.kind),
+                )
+            })
+            .collect()
+    })
+}
+
+#[derive(Debug, PartialEq)]
+struct ImportObs {
+    bad_kind: W4,
+    missing_source: W4,
+    unknown_mission: W4,
+    previewed: W4,
+    listed: ImportRows,
+    items: ItemRows,
+    stage_wrong_revision: W4,
+    stage_replace: W4,
+    commit_unstaged: W4,
+    staged: W4,
+    committed: W4,
+    cancel_committed: W4,
+    committed_items: ItemRows,
+    remove_bad_kind: W4,
+    remove_unknown_copy: W4,
+    removed: W4,
+    cancel_previewed: W4,
+    cancelled_listed: ImportRows,
+    mutated_stage: W4,
+    relative_path: W4,
+    parent_path: W4,
+    items_missing_manifest: ItemRows,
+    items_wrong_kind: ItemRows,
+    imports_around: Result<usize, String>,
+    items_around: Result<usize, String>,
+    session: SessionImportObs,
+}
+
+/// `(ordinal, role, label, text)` per imported turn, plus the parsed `import:v1:` scope.
+type SessionTurns = Result<Vec<(u64, Option<i32>, Option<String>, String)>, String>;
+
+#[derive(Debug, PartialEq)]
+struct SessionImportObs {
+    previewed: W4,
+    staged: W4,
+    committed: W4,
+    turns: SessionTurns,
+    scope_matches_manifest: bool,
+    scope: Option<(String, Option<String>, bool)>,
+    removed: W4,
+    after_remove: SessionTurns,
+}
+
+async fn session_turns(b: &Backend, thread_id: &str) -> (SessionTurns, Vec<String>) {
+    let page = read(
+        b.client
+            .list_transcript(v1::ListTranscriptRequest {
+                window: Some(v1::Window {
+                    target: Some(v1::Target {
+                        thread_id: Some(thread_id.into()),
+                        ..env()
+                    }),
+                    ..common::window(50, "").expect("window")
+                }),
+                ..Default::default()
+            })
+            .await,
+    );
+    let mut authors = Vec::new();
+    let turns = page.map(|page| {
+        page.rows
+            .into_iter()
+            .filter_map(|item| match item.body {
+                Some(v1::transcript_item::Body::Text(text)) => {
+                    authors.push(text.author_id);
+                    Some((item.ordinal, text.author_role, text.author_label, text.text))
+                }
+                _ => None,
+            })
+            .collect()
+    });
+    (turns, authors)
+}
+
+async fn session_import_scenario(b: &Backend, dir: &std::path::Path) -> SessionImportObs {
+    let path = dir.join("session.jsonl");
+    let lines = vec![
+        r#"{"role":"user","content":"Plan the map view"}"#.to_owned(),
+        r#"{"type":"system","content":"ignored"}"#.to_owned(),
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Start with tiles"}]}}"#.to_owned(),
+    ];
+    b.seed_import_session(&path, &lines).await;
+    let session_path = path.to_str().expect("utf8 session").to_owned();
+    let previewed_raw = preview(b, "session", &session_path, Some(MISSION_LIVE)).await;
+    let manifest_ref = manifest(&previewed_raw);
+    let staged = stage(b, manifest_ref.clone(), 1, None).await;
+    let committed_raw = commit(b, manifest_ref.clone(), 2).await;
+    let copy = manifest(&committed_raw).unwrap_or_default();
+    let (turns, authors) = session_turns(b, &copy.id).await;
+    let scope = authors.first().and_then(|author| {
+        let json: serde_json::Value =
+            serde_json::from_str(author.strip_prefix("import:v1:")?).ok()?;
+        Some(json)
+    });
+    let scope_matches_manifest = authors.iter().all(|a| Some(a) == authors.first())
+        && scope.as_ref().and_then(|s| s["import_id"].as_str())
+            == manifest_ref.as_ref().map(|m| m.id.as_str());
+    let scope = scope.map(|s| {
+        (
+            s["creator"].as_str().unwrap_or_default().to_owned(),
+            s["mission_id"].as_str().map(str::to_owned),
+            s["scrubbed"].as_bool().unwrap_or_default(),
+        )
+    });
+    let removed = remove_import(b, copy.clone(), 3).await;
+    let (after_remove, _) = session_turns(b, &copy.id).await;
+    SessionImportObs {
+        previewed: w4_anon(&previewed_raw),
+        staged,
+        committed: w4_anon(&committed_raw).map(|rc| Rc {
+            result: rc.result.map(|(kind, _, rev)| (kind, String::new(), rev)),
+            ..rc
+        }),
+        turns,
+        scope_matches_manifest,
+        scope,
+        removed,
+        after_remove,
+    }
+}
+
+fn around_window() -> Option<v1::Window> {
+    Some(v1::Window {
+        direction: Some(v1::Direction::Around as i32),
+        ..common::window(50, "").expect("window")
+    })
+}
+
+async fn import_scenario(b: Backend) -> ImportObs {
+    let repo = TempRepo::new("import");
+    let path = repo.0.to_str().expect("utf8 repo").to_owned();
+    b.seed_import_repo(&repo.0, 1).await;
+    let bad_kind = w4_anon(&preview(&b, "zip", &path, None).await);
+    let missing_source = w4_anon(&preview(&b, "repo", &format!("{path}-missing"), None).await);
+    let unknown_mission = w4_anon(&preview(&b, "repo", &path, Some("mission-nope")).await);
+
+    let previewed_raw = preview(&b, "repo", &path, Some(MISSION_LIVE)).await;
+    let first = manifest(&previewed_raw);
+    let ours = first.as_ref().map(|r| r.id.clone()).unwrap_or_default();
+    let listed = imports(&b, &ours).await;
+    let items = import_items(&b, first.clone(), &path).await;
+    let stage_wrong_revision = stage(&b, first.clone(), 0, None).await;
+    let stage_replace = stage(&b, first.clone(), 1, Some(v1::DuplicatePolicy::Replace)).await;
+    let commit_unstaged = w4_anon(&commit(&b, first.clone(), 1).await);
+    let staged = stage(&b, first.clone(), 1, Some(v1::DuplicatePolicy::Skip)).await;
+    let committed_raw = commit(&b, first.clone(), 2).await;
+    let cancel_committed = cancel(&b, first.clone(), 3).await;
+    let committed_items = import_items(&b, first.clone(), &path).await;
+    let copy = manifest(&committed_raw).unwrap_or_default();
+    let remove_bad_kind = remove_import(
+        &b,
+        v1::Ref {
+            kind: "zip".into(),
+            ..copy.clone()
+        },
+        3,
+    )
+    .await;
+    let remove_unknown_copy = remove_import(
+        &b,
+        v1::Ref {
+            id: "project-nope".into(),
+            ..copy.clone()
+        },
+        3,
+    )
+    .await;
+    let removed = remove_import(&b, copy, 3).await;
+
+    let second = manifest(&preview(&b, "repo", &path, None).await);
+    let cancel_previewed = cancel(&b, second.clone(), 1).await;
+    let cancelled_listed = imports(&b, &second.map(|r| r.id).unwrap_or_default()).await;
+
+    let third = manifest(&preview(&b, "repo", &path, None).await);
+    b.seed_import_repo(&repo.0, 2).await;
+    let mutated_stage = stage(&b, third, 1, None).await;
+    let relative_path = w4_anon(&preview(&b, "repo", "relative/repo", None).await);
+    let parent_path = w4_anon(&preview(&b, "session", &format!("{path}/../x.jsonl"), None).await);
+    let items_missing_manifest = import_items(&b, None, &path).await;
+    let items_wrong_kind = import_items(
+        &b,
+        Some(v1::Ref {
+            kind: "projects".into(),
+            ..first.clone().unwrap_or_default()
+        }),
+        &path,
+    )
+    .await;
+    let imports_around = read(
+        b.client
+            .list_imports(v1::ListImportsRequest {
+                window: around_window(),
+            })
+            .await,
+    )
+    .map(|p| p.rows.len());
+    let items_around = read(
+        b.client
+            .list_import_items(v1::ListImportItemsRequest {
+                window: around_window(),
+                manifest_ref: first.clone(),
+            })
+            .await,
+    )
+    .map(|p| p.rows.len());
+    let session_dir = TempRepo::new("import-session");
+    let session = session_import_scenario(&b, &session_dir.0).await;
+    b.close();
+    ImportObs {
+        bad_kind,
+        missing_source,
+        unknown_mission,
+        previewed: w4_anon(&previewed_raw),
+        listed,
+        items,
+        stage_wrong_revision,
+        stage_replace,
+        commit_unstaged,
+        staged,
+        committed: w4_anon(&committed_raw),
+        cancel_committed,
+        committed_items,
+        remove_bad_kind,
+        remove_unknown_copy,
+        removed,
+        cancel_previewed,
+        cancelled_listed,
+        mutated_stage,
+        relative_path,
+        parent_path,
+        items_missing_manifest,
+        items_wrong_kind,
+        imports_around,
+        items_around,
+        session,
+    }
+}
+
+#[tokio::test]
+async fn wave4_import_pipeline_parity() {
+    let seen = parity(import_scenario).await;
+    let issue = |rc: &W4| rc.as_ref().ok().and_then(|r| r.issue);
+    let rev = |rc: &W4| rc.as_ref().map_or(0, |r| r.revision);
+    assert_eq!(issue(&seen.bad_kind), Some(v1::IssueCode::InvalidArgument));
+    assert_eq!(issue(&seen.missing_source), Some(v1::IssueCode::NotFound));
+    assert_eq!(issue(&seen.unknown_mission), Some(v1::IssueCode::NotFound));
+    assert_eq!((issue(&seen.previewed), rev(&seen.previewed)), (None, 1));
+    assert!(seen.listed.as_ref().is_ok_and(|rows| {
+        rows.iter()
+            .any(|r| r.0 && r.1 == Some(v1::ImportStatus::Previewed as i32))
+    }));
+    assert_eq!(
+        seen.items,
+        Ok(vec![(
+            true,
+            Some(v1::ImportItemDisposition::New as i32),
+            None
+        )])
+    );
+    assert_eq!(
+        issue(&seen.stage_wrong_revision),
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!(issue(&seen.stage_replace), Some(v1::IssueCode::Unsupported));
+    assert_eq!(
+        issue(&seen.commit_unstaged),
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!((issue(&seen.staged), rev(&seen.staged)), (None, 2));
+    assert_eq!((issue(&seen.committed), rev(&seen.committed)), (None, 3));
+    assert_eq!(
+        seen.committed
+            .as_ref()
+            .ok()
+            .and_then(|r| r.result.as_ref())
+            .map(|r| r.0.as_str()),
+        Some("projects")
+    );
+    assert_eq!(
+        issue(&seen.cancel_committed),
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!(
+        seen.committed_items,
+        Ok(vec![(
+            true,
+            Some(v1::ImportItemDisposition::Imported as i32),
+            Some("projects".into())
+        )])
+    );
+    assert_eq!(
+        issue(&seen.remove_bad_kind),
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        issue(&seen.remove_unknown_copy),
+        Some(v1::IssueCode::NotFound)
+    );
+    assert_eq!((issue(&seen.removed), rev(&seen.removed)), (None, 4));
+    assert_eq!(
+        (issue(&seen.cancel_previewed), rev(&seen.cancel_previewed)),
+        (None, 2)
+    );
+    assert!(seen.cancelled_listed.as_ref().is_ok_and(|rows| {
+        rows.iter()
+            .any(|r| r.0 && r.1 == Some(v1::ImportStatus::Cancelled as i32))
+    }));
+    assert_eq!(
+        issue(&seen.mutated_stage),
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!(
+        issue(&seen.relative_path),
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        issue(&seen.parent_path),
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(seen.items_missing_manifest, Err("InvalidArgument".into()));
+    assert_eq!(seen.items_wrong_kind, Err("InvalidArgument".into()));
+    assert_eq!(seen.imports_around, Err("IncompatibleProtocol".into()));
+    assert_eq!(seen.items_around, Err("IncompatibleProtocol".into()));
+    let session = &seen.session;
+    assert_eq!(rev(&session.previewed), 1);
+    assert_eq!(rev(&session.staged), 2);
+    assert_eq!(
+        session
+            .committed
+            .as_ref()
+            .ok()
+            .and_then(|r| r.result.clone()),
+        Some(("threads".into(), String::new(), 0))
+    );
+    assert_eq!(
+        session.turns,
+        Ok(vec![
+            (
+                1,
+                Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
+                Some("Imported user".into()),
+                "Plan the map view".into()
+            ),
+            (
+                2,
+                Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
+                Some("Imported assistant".into()),
+                "Start with tiles".into()
+            ),
+        ])
+    );
+    assert!(session.scope_matches_manifest);
+    assert_eq!(
+        session.scope,
+        Some(("owner".into(), Some(MISSION_LIVE.into()), true))
+    );
+    assert_eq!((issue(&session.removed), rev(&session.removed)), (None, 4));
+    assert_eq!(session.after_remove, Ok(Vec::new()));
+}
+
+// --- 7. UpdateService ---
+
+async fn update_commands(b: &Backend, meta: impl Fn() -> Option<v1::CommandMeta>) -> Vec<W4> {
+    let c = &b.client;
+    vec![
+        w4(c.check_for_update(v1::CheckForUpdateRequest {
+            meta: meta(),
+            manifest_url: None,
+        })
+        .await),
+        w4(c.stage_update(v1::StageUpdateRequest {
+            meta: meta(),
+            version: "1.2.3".into(),
+        })
+        .await),
+        w4(c.apply_update(v1::ApplyUpdateRequest {
+            meta: meta(),
+            version: "1.2.3".into(),
+            ..Default::default()
+        })
+        .await),
+        w4(c.cancel_update(v1::CancelUpdateRequest {
+            meta: meta(),
+            version: None,
+        })
+        .await),
+        w4(c.set_update_policy(v1::SetUpdatePolicyRequest {
+            meta: meta(),
+            policy: Some(v1::UpdatePolicy::default()),
+        })
+        .await),
+    ]
+}
+
+#[derive(Debug, PartialEq)]
+struct UpdateObs {
+    status: Result<(), String>,
+    served: Vec<W4>,
+    missing_meta: Vec<W4>,
+}
+
+async fn update_service_scenario(b: Backend) -> UpdateObs {
+    let status = read(
+        b.client
+            .get_update_status(v1::GetUpdateStatusRequest {
+                target: Some(env()),
+            })
+            .await,
+    )
+    .map(|_| ());
+    let served = update_commands(&b, || m(env(), 0)).await;
+    let missing_meta = update_commands(&b, || None).await;
+    b.close();
+    UpdateObs {
+        status,
+        served,
+        missing_meta,
+    }
+}
+
+#[tokio::test]
+async fn wave4_update_service_parity() {
+    let seen = parity(update_service_scenario).await;
+    assert_eq!(seen.status, Err("IncompatibleProtocol".into()));
+    let rejected = |code| {
+        Ok(Rc {
+            phase: v1::ReceiptPhase::Rejected,
+            revision: 0,
+            result: None,
+            issue: Some(code),
+        })
+    };
+    assert_eq!(seen.served, vec![rejected(v1::IssueCode::Unsupported); 5]);
+    assert_eq!(
+        seen.missing_meta,
+        vec![Err::<Rc, String>("InvalidArgument".into()); 5]
+    );
 }

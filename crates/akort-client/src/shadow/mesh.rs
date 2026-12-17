@@ -705,6 +705,11 @@ impl Shared {
         if canon::sha256(&envelope.command_payload)[..] != envelope.canonical_command_sha256[..] {
             return Err(unauthorized("command digest does not match the payload"));
         }
+        if !is_forwardable(&envelope.method) {
+            return Err(unauthorized(
+                "forwarded method is not a forwardable command",
+            ));
+        }
         let probe = MetaProbe::decode(&envelope.command_payload[..])
             .ok()
             .and_then(|probe| probe.meta)
@@ -872,6 +877,49 @@ impl Shared {
 struct MetaProbe {
     #[prost(message, optional, tag = "1")]
     meta: Option<v1::CommandMeta>,
+}
+
+/// The daemon's `mesh::forward` allowlist; Owner-only, wave/scope and tab-binding commands stay local.
+const FORWARDABLE_METHODS: [&str; 35] = [
+    "/akort.v1.MissionService/StageBatch",
+    "/akort.v1.MissionService/CreateProject",
+    "/akort.v1.MissionService/PreviewImport",
+    "/akort.v1.MissionService/StageImport",
+    "/akort.v1.MissionService/CommitImport",
+    "/akort.v1.MissionService/CancelImport",
+    "/akort.v1.MissionService/RemoveImport",
+    "/akort.v1.MissionService/CreateMission",
+    "/akort.v1.MissionService/ArchiveMission",
+    "/akort.v1.MissionService/Send",
+    "/akort.v1.MissionService/Queue",
+    "/akort.v1.MissionService/EditQueue",
+    "/akort.v1.MissionService/Steer",
+    "/akort.v1.MissionService/AnswerRequest",
+    "/akort.v1.MissionService/UpdateStage",
+    "/akort.v1.MissionService/UpdateTodo",
+    "/akort.v1.MissionService/AskParent",
+    "/akort.v1.MissionService/Escalate",
+    "/akort.v1.MissionService/SetPermissions",
+    "/akort.v1.TreeService/Spawn",
+    "/akort.v1.TreeService/StopAgent",
+    "/akort.v1.TreeService/StopSubtree",
+    "/akort.v1.TreeService/StopAll",
+    "/akort.v1.TreeService/ResumeAgent",
+    "/akort.v1.TreeService/RestartAgent",
+    "/akort.v1.TreeService/PauseTree",
+    "/akort.v1.TreeService/ResumeTree",
+    "/akort.v1.TreeService/SetWatcher",
+    "/akort.v1.TreeService/KillProcess",
+    "/akort.v1.PlanService/EditNode",
+    "/akort.v1.PlanService/ReviewDelta",
+    "/akort.v1.PlanService/RunReady",
+    "/akort.v1.PlanService/GrantFiles",
+    "/akort.v1.PlanService/AdoptAgent",
+    "/akort.v1.PlanService/AttachDesign",
+];
+
+fn is_forwardable(method: &str) -> bool {
+    FORWARDABLE_METHODS.contains(&method)
 }
 
 fn method_path(client: &str, method: &str) -> String {
@@ -1343,5 +1391,370 @@ mod tests {
             assert!(matches!(refused, Err(ClientError::InvalidArgument(_))));
         }
         assert_eq!(client.remote_route("env-remote"), Some(route));
+    }
+
+    macro_rules! receipt_rpcs {
+        ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+            /// `(gRPC path, request type)` for every unary RPC that answers with a `Receipt`.
+            fn receipt_rpcs() -> Vec<(String, &'static str)> {
+                let mut rpcs = Vec::new();
+                $($(
+                    if TypeId::of::<v1::$resp>() == TypeId::of::<v1::Receipt>() {
+                        rpcs.push((method_path(stringify!($client), stringify!($method)), stringify!($req)));
+                    }
+                )*)*
+                rpcs
+            }
+        };
+    }
+    crate::client::for_each_unary_rpc!(receipt_rpcs);
+
+    fn path_of(request_type: &str) -> String {
+        receipt_rpcs()
+            .into_iter()
+            .find(|(_, req)| *req == request_type)
+            .map(|(path, _)| path)
+            .unwrap_or_else(|| panic!("{request_type} is not a Receipt RPC"))
+    }
+
+    #[test]
+    fn forwardability_matches_the_daemon_allowlist_for_every_receipt_rpc() {
+        let rpcs = receipt_rpcs();
+        let mut allowed = 0;
+        for (path, request_type) in &rpcs {
+            let daemon = akort_daemon::mesh::forward::method_path(request_type);
+            assert!(
+                daemon.is_none_or(|daemon| daemon == path),
+                "{request_type}: daemon path {daemon:?} differs from shadow {path}"
+            );
+            assert_eq!(
+                is_forwardable(path),
+                daemon.is_some(),
+                "{request_type} forwardability differs from the daemon"
+            );
+            allowed += usize::from(daemon.is_some());
+        }
+        assert_eq!((rpcs.len(), allowed), (100, 35));
+        assert!(
+            FORWARDABLE_METHODS
+                .iter()
+                .all(|path| rpcs.iter().any(|(p, _)| p == path)),
+            "every allowlisted path is a Receipt RPC"
+        );
+    }
+
+    async fn paired() -> ShadowBackend {
+        let client = backend();
+        let created = offer(&client).await;
+        client
+            .pair_with_offer(PairingInput::Qr(created.qr.unwrap()))
+            .await
+            .unwrap();
+        client
+    }
+
+    fn meta(client: &ShadowBackend, request_id: &str, target: v1::Target) -> v1::CommandMeta {
+        v1::CommandMeta {
+            client_request_id: request_id.into(),
+            device_id: client.caller_device_id().into(),
+            target: Some(v1::Target {
+                environment_id: crate::shadow::atlas::ENV_LOCAL.into(),
+                ..target
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn signed_payload(
+        client: &ShadowBackend,
+        request_type: &str,
+        request_id: &str,
+        owner_epoch: u64,
+        payload: &[u8],
+    ) -> v1::ForwardedCommandEnvelope {
+        let now = client.shared.clock().1;
+        let method = path_of(request_type);
+        let fields = ForwardedCommandFields {
+            device_id: client.caller_device_id(),
+            principal_id: OWNER_PRINCIPAL,
+            target_env_id: crate::shadow::atlas::ENV_LOCAL,
+            method: &method,
+            payload,
+            client_request_id: request_id,
+            owner_epoch,
+            dispatch_fence: 0,
+            operation_scope: "write",
+            expires_at_ms: now + 60_000,
+        };
+        sign_forwarded_fields(&client.device_keys(), &fields, None, now).unwrap()
+    }
+
+    fn signed(
+        client: &ShadowBackend,
+        request_type: &str,
+        request_id: &str,
+    ) -> v1::ForwardedCommandEnvelope {
+        let payload = MetaProbe {
+            meta: Some(meta(client, request_id, v1::Target::default())),
+        }
+        .encode_to_vec();
+        signed_payload(client, request_type, request_id, 0, &payload)
+    }
+
+    async fn receipt_of(client: &ShadowBackend, request_id: &str) -> Option<v1::Receipt> {
+        let lookup = client
+            .get_receipt(v1::ReceiptQuery {
+                client_request_id: request_id.into(),
+                device_id: client.caller_device_id().into(),
+                environment_id: crate::shadow::atlas::ENV_LOCAL.into(),
+            })
+            .await
+            .expect("receipt lookup");
+        match lookup.lookup {
+            Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => Some(receipt),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_only_and_update_commands_are_never_forwarded() {
+        let client = paired().await;
+        for request_type in [
+            "RevokeDeviceRequest",
+            "ApproveModelRequest",
+            "SetModelApprovalPolicyRequest",
+            "AddAccountSourceRequest",
+            "CreateThreadReadGrantRequest",
+            "ApproveDesignRequest",
+            "CheckForUpdateRequest",
+        ] {
+            let request_id = akort_proto::new_request_id();
+            let before = client.shared.world.lock().dispatch_count.clone();
+            let refused = client
+                .forward_signed_command(signed(&client, request_type, &request_id))
+                .await;
+            assert!(
+                matches!(&refused, Err(ClientError::Unauthorized(m)) if m == "forwarded method is not a forwardable command"),
+                "{request_type}: {refused:?}"
+            );
+            assert_eq!(
+                receipt_of(&client, &request_id).await,
+                None,
+                "{request_type} left a receipt"
+            );
+            assert_eq!(
+                client.shared.world.lock().dispatch_count,
+                before,
+                "{request_type} dispatched"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn allowlist_refuses_owner_only_methods_before_decoding_the_payload() {
+        let client = paired().await;
+        let garbage = [0xff, 0xff, 0xff];
+        assert!(MetaProbe::decode(&garbage[..]).is_err());
+        for request_type in [
+            "RevokeDeviceRequest",
+            "ApproveModelRequest",
+            "CheckForUpdateRequest",
+        ] {
+            let request_id = akort_proto::new_request_id();
+            let before = client.shared.world.lock().dispatch_count.clone();
+            let refused = client
+                .forward_signed_command(signed_payload(
+                    &client,
+                    request_type,
+                    &request_id,
+                    0,
+                    &garbage,
+                ))
+                .await;
+            assert!(
+                matches!(&refused, Err(ClientError::Unauthorized(m)) if m == "forwarded method is not a forwardable command"),
+                "{request_type}: {refused:?}"
+            );
+            assert_eq!(receipt_of(&client, &request_id).await, None);
+            assert_eq!(client.shared.world.lock().dispatch_count, before);
+        }
+    }
+
+    fn dispatched(client: &ShadowBackend, method: &str) -> u64 {
+        let w = client.shared.world.lock();
+        w.dispatch_count.get(method).copied().unwrap_or(0)
+    }
+
+    /// Makes `NODE_MAP_VIEW` adoptable: an unlaunched, lock-free node and a running depth-1 lead.
+    fn seed_adoptable(client: &ShadowBackend) -> (String, String, u64) {
+        use crate::shadow::atlas::{NODE_MAP_VIEW, PROJECT_ATLAS};
+        let mut w = client.shared.world.lock();
+        let mission_id = w.nodes[NODE_MAP_VIEW].mission_id.clone();
+        let root = w
+            .agents
+            .iter()
+            .find(|(_, a)| a.mission_id == mission_id && a.agent.parent_id.is_none())
+            .map(|(id, a)| (id.clone(), a.clone()))
+            .expect("mission root agent");
+        let lead_id = "agent-forward-lead".to_owned();
+        let mut lead = root.1;
+        lead.agent.parent_id = Some(root.0);
+        lead.agent.role_key = "lead".into();
+        lead.agent.wave_id = None;
+        lead.agent.state = Some(v1::AgentState::Running as i32);
+        w.agents.insert(lead_id.clone(), lead);
+        let node = w.nodes.get_mut(NODE_MAP_VIEW).unwrap();
+        node.done = false;
+        node.launched = false;
+        node.node.owner = String::new();
+        w.file_locks
+            .retain(|_, lock| lock.holder_lane_id != NODE_MAP_VIEW);
+        let project = w.missions[&mission_id].mission.project_id.clone();
+        assert_eq!(project, PROJECT_ATLAS);
+        crate::shadow::wave4_plan::inject_set_project_root(&mut w, project, "/repo".into())
+            .unwrap();
+        let owner_epoch = w.missions[&mission_id].owner_epoch;
+        (lead_id, mission_id, owner_epoch)
+    }
+
+    #[tokio::test]
+    async fn forwardable_wave4_commands_dispatch_full_payloads() {
+        use crate::shadow::atlas::NODE_MAP_VIEW;
+        let client = paired().await;
+        let (lead_id, mission_id, owner_epoch) = seed_adoptable(&client);
+        let path = "web/map.akort.design.json".to_owned();
+        let digest = "d".repeat(64);
+        {
+            let mut w = client.shared.world.lock();
+            crate::shadow::wave4_plan::inject_seed_design_file(
+                &mut w,
+                path.clone(),
+                digest.clone(),
+                true,
+            )
+            .unwrap();
+            crate::shadow::wave4_plan::inject_seed_import_source(
+                &mut w,
+                "repo".into(),
+                "/src/forwarded".into(),
+                "fp-forwarded".into(),
+                "Forwarded".into(),
+                Vec::new(),
+            )
+            .unwrap();
+        }
+        let node_target = v1::Target {
+            mission_id: Some(mission_id.clone()),
+            node_id: Some(NODE_MAP_VIEW.into()),
+            owner_epoch,
+            ..Default::default()
+        };
+        let forward = async |request_type: &str,
+                             method: &str,
+                             payload: Vec<u8>,
+                             id: &str,
+                             epoch| {
+            let before = dispatched(&client, method);
+            let receipt = client
+                .forward_signed_command(signed_payload(&client, request_type, id, epoch, &payload))
+                .await
+                .unwrap_or_else(|e| panic!("{request_type}: {e:?}"));
+            assert_eq!(
+                receipt.phase,
+                Some(v1::ReceiptPhase::Completed as i32),
+                "{request_type}: {receipt:?}"
+            );
+            assert_eq!(dispatched(&client, method), before + 1, "{request_type}");
+            assert_eq!(receipt_of(&client, id).await.as_ref(), Some(&receipt));
+            receipt.result.expect("result ref")
+        };
+
+        let id = akort_proto::new_request_id();
+        let adopt = v1::AdoptAgentRequest {
+            meta: Some(meta(&client, &id, node_target.clone())),
+            agent_id: lead_id.clone(),
+        };
+        let adopted = forward(
+            "AdoptAgentRequest",
+            "adopt_agent",
+            adopt.encode_to_vec(),
+            &id,
+            owner_epoch,
+        )
+        .await;
+        assert_eq!(
+            (adopted.kind.as_str(), adopted.id.as_str()),
+            ("plan_adoptions", NODE_MAP_VIEW)
+        );
+        {
+            let w = client.shared.world.lock();
+            assert_eq!(w.nodes[NODE_MAP_VIEW].node.owner, lead_id);
+            assert!(w.nodes[NODE_MAP_VIEW].launched);
+        }
+
+        let id = akort_proto::new_request_id();
+        let attach = v1::AttachDesignRequest {
+            meta: Some(meta(&client, &id, node_target.clone())),
+            source: Some(v1::attach_design_request::Source::Path(path.clone())),
+            content_digest: digest.clone(),
+        };
+        let attached = forward(
+            "AttachDesignRequest",
+            "attach_design",
+            attach.encode_to_vec(),
+            &id,
+            owner_epoch,
+        )
+        .await;
+        let artifact_id = format!("{NODE_MAP_VIEW}@1");
+        assert_eq!(
+            (attached.kind.as_str(), attached.id.as_str()),
+            ("design_artifacts", artifact_id.as_str())
+        );
+        let gate = client
+            .get_design_gate(v1::Target {
+                entity_id: Some(NODE_MAP_VIEW.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let artifact = gate.artifact.expect("attached artifact");
+        assert_eq!(artifact.r#ref.map(|r| r.id), Some(artifact_id));
+        assert_eq!(artifact.content_digest, digest);
+        assert_eq!(
+            artifact.source,
+            Some(v1::design_artifact::Source::Path(path))
+        );
+
+        let id = akort_proto::new_request_id();
+        let preview = v1::PreviewImportRequest {
+            meta: Some(meta(&client, &id, v1::Target::default())),
+            source_ref: Some(v1::Ref {
+                kind: "repo".into(),
+                id: "/src/forwarded".into(),
+                ..Default::default()
+            }),
+        };
+        let manifest = forward(
+            "PreviewImportRequest",
+            "preview_import",
+            preview.encode_to_vec(),
+            &id,
+            0,
+        )
+        .await;
+        assert_eq!(manifest.kind, "imports");
+        let imports = client
+            .list_imports(v1::ListImportsRequest::default())
+            .await
+            .unwrap();
+        assert!(
+            imports
+                .rows
+                .iter()
+                .any(|m| m.r#ref.as_ref().map(|r| &r.id) == Some(&manifest.id)
+                    && m.source_ref.as_ref().map(|r| r.id.as_str()) == Some("/src/forwarded")),
+            "{imports:?}"
+        );
     }
 }

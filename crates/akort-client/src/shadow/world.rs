@@ -143,6 +143,13 @@ pub(crate) struct AgentRec {
 }
 
 pub(crate) const CHECKPOINT_KIND: &str = "checkpoints";
+pub(crate) const PR_CHECK_KIND: &str = "pr_checks";
+pub(crate) const LOG_KIND: &str = "logs";
+
+/// The daemon's canonical `PrCheck` key (`pr_sync::check_id`); length-prefixed so distinct `(pr_id, name)` pairs never collide.
+pub(crate) fn pr_check_id(pr_id: &str, name: &str) -> String {
+    format!("check:v2:{}:{pr_id}:{name}", pr_id.len())
+}
 pub(crate) const TRANSFER_ACK_KIND: &str = "transfer_acknowledgment";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +179,7 @@ pub(crate) struct MissionRec {
 pub(crate) struct NodeRec {
     pub node: v1::PlanNode,
     pub mission_id: String,
+    pub repo_id: String,
     pub ordinal: u64,
     pub title: String,
     pub done: bool,
@@ -294,6 +302,8 @@ pub(crate) struct World {
     pub tool_executions: BTreeMap<String, String>,
     pub labels: BTreeMap<String, String>,
     pub blocker_sets: BTreeMap<String, Vec<v1::Blocker>>,
+    pub governance: super::wave4_governance::GovernanceState,
+    pub plan_w4: super::wave4_plan::PlanWave4State,
 }
 
 /// One row of a keyset-ordered collection: `key` sorts, `id` is the immutable tie-break and anchor.
@@ -422,6 +432,7 @@ impl World {
         Some(revision)
     }
 
+    /// A live forge observation like the daemon's `observe_check`: only terminal statuses stamp `completed_at`.
     pub fn add_check(
         &mut self,
         pr_id: &str,
@@ -430,19 +441,51 @@ impl World {
         status: v1::CheckStatus,
         log: &str,
     ) {
-        let id = format!("check-{pr_id}-{name}");
-        self.pr_checks.insert(
-            id.clone(),
-            v1::PrCheck {
-                r#ref: Some(rref("pr_check", &id, 1, &self.env_id)),
+        let terminal = matches!(
+            status,
+            v1::CheckStatus::Success
+                | v1::CheckStatus::Failure
+                | v1::CheckStatus::Skipped
+                | v1::CheckStatus::Cancelled
+        );
+        let completed_at = terminal.then(|| ts(self.now)).flatten();
+        self.observe_check_with(pr_id, name, head, status, log, completed_at);
+    }
+
+    /// Upserts a PR check like the daemon's `observe_check_with`: bumps the revision and keeps the prior log when `log` is empty.
+    pub fn observe_check_with(
+        &mut self,
+        pr_id: &str,
+        name: &str,
+        head: &str,
+        status: v1::CheckStatus,
+        log: &str,
+        completed_at: Option<prost_types::Timestamp>,
+    ) {
+        let id = pr_check_id(pr_id, name);
+        let env_id = self.env_id.clone();
+        let check = self
+            .pr_checks
+            .entry(id.clone())
+            .or_insert_with(|| v1::PrCheck {
+                r#ref: Some(rref(PR_CHECK_KIND, &id, 0, &env_id)),
                 pr_id: pr_id.to_owned(),
                 name: name.to_owned(),
-                status: Some(status as i32),
-                head_sha: head.to_owned(),
-                log_ref: (!log.is_empty()).then(|| rref("log", log, 1, &self.env_id)),
-                completed_at: ts(self.now),
-            },
-        );
+                ..Default::default()
+            });
+        let settled = check.status == Some(status as i32)
+            && check.head_sha == head
+            && check.completed_at.is_some()
+            && completed_at.is_some();
+        check.status = Some(status as i32);
+        check.head_sha = head.to_owned();
+        if !log.is_empty() {
+            check.log_ref = Some(rref(LOG_KIND, log, 1, &env_id));
+        }
+        if !settled {
+            check.completed_at = completed_at;
+        }
+        bump(&mut check.r#ref);
     }
 
     pub fn seed_pin(
@@ -1000,5 +1043,81 @@ pub(crate) fn collection_of_kind(kind: &str) -> Collection {
         "recovery_batch" | "recovery_lead" => Collection::Recovery,
         "pull_request" => Collection::Prs,
         _ => Collection::All,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pr_check_id_matches_daemon_and_upsert_bumps_revision_keeping_log() {
+        for (pr_id, name) in [("pr-a", "b-ci"), ("pr-a-b", "ci"), ("pr-92", "build")] {
+            assert_eq!(
+                pr_check_id(pr_id, name),
+                akort_daemon::pr_sync::check_id(pr_id, name)
+            );
+        }
+        assert_ne!(pr_check_id("pr-a", "b-ci"), pr_check_id("pr-a-b", "ci"));
+
+        let mut world = World {
+            env_id: "env".into(),
+            ..Default::default()
+        };
+        world.add_check("pr-a", "b-ci", "h1", v1::CheckStatus::Failure, "ci.log");
+        world.add_check("pr-a-b", "ci", "h1", v1::CheckStatus::Success, "");
+        assert_eq!(world.pr_checks.len(), 2);
+        let id = pr_check_id("pr-a", "b-ci");
+        assert_eq!(ref_rev(&world.pr_checks[&id].r#ref), 1);
+
+        world.add_check("pr-a", "b-ci", "h2", v1::CheckStatus::Success, "");
+        let check = &world.pr_checks[&id];
+        assert_eq!(
+            (
+                check.r#ref.as_ref().map(|r| (r.kind.as_str(), r.revision)),
+                check.head_sha.as_str(),
+                check
+                    .log_ref
+                    .as_ref()
+                    .map(|r| (r.kind.as_str(), r.id.as_str())),
+            ),
+            (Some((PR_CHECK_KIND, 2)), "h2", Some((LOG_KIND, "ci.log")))
+        );
+        let settled_at = check.completed_at;
+        assert!(settled_at.is_some());
+        world.now += chrono::Duration::minutes(1);
+
+        world.add_check("pr-a", "b-ci", "h2", v1::CheckStatus::Success, "");
+        assert_eq!(world.pr_checks[&id].completed_at, settled_at);
+
+        for (rev, status) in [
+            (4, v1::CheckStatus::Running),
+            (5, v1::CheckStatus::Failure),
+            (6, v1::CheckStatus::Pending),
+        ] {
+            world.add_check("pr-a", "b-ci", "h2", status, "");
+            let check = &world.pr_checks[&id];
+            assert_ne!(check.completed_at, settled_at, "{status:?}");
+            assert_eq!(
+                (
+                    ref_rev(&check.r#ref),
+                    check.completed_at.is_some(),
+                    check.log_ref.as_ref().map(|r| r.id.as_str()),
+                ),
+                (rev, status == v1::CheckStatus::Failure, Some("ci.log")),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn atlas_seed_keeps_the_running_check_completed_at() {
+        use super::super::atlas;
+        let mut world = World::default();
+        atlas::seed(&mut world);
+        let id = pr_check_id(atlas::PR_92, atlas::BEACON_FAILING_CHECK);
+        let check = &world.pr_checks[&id];
+        assert_eq!(check.status, Some(v1::CheckStatus::Running as i32));
+        assert_eq!(check.completed_at, ts(atlas::epoch_time()));
     }
 }
