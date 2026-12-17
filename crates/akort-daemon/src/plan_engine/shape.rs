@@ -282,21 +282,38 @@ fn hopcroft_karp_dfs(
     augmented
 }
 
+/// Exact row counts touched during one mission-scoped `validate_plan_visible_with_stats` call.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ValidateStats {
+    pub nodes_visited: usize,
+    pub edges_visited: usize,
+    pub locks_visited: usize,
+}
+
 /// Validates the plan DAG shape for `mission_id` without a viewer filter (direct/owner callers).
 pub fn validate_plan(state: &DaemonState, mission_id: &str) -> Result<Value, Rejection> {
-    validate_plan_inner(state, None, mission_id)
+    validate_plan_inner(state, None, mission_id).map(|(payload, _)| payload)
 }
 
 /// Single-pass visibility check plus advisory DAG-shape validation for `plan_manage(action="validate")`.
 ///
-/// Enforces all work/byte bounds strictly against `mission_id`'s own nodes, edges, and ownership entries
-/// (with O(log C) point lookups for contracts), so unrelated missions' rows never alter a scoped caller's
-/// response or trigger spurious `INVALID_ARGUMENT` failures.
+/// Uses `state.rs`'s mission/node/holder secondary indexes (`NodeMetaTable`, `IndexedEdgeTable`,
+/// `IndexedFileLockTable`) plus O(log C) contract point lookups so only the requested mission's
+/// nodes, incident edges, and file locks are touched under `state.read()`.
 pub fn validate_plan_visible(
     state: &DaemonState,
     viewer: &authz::Viewer<'_>,
     mission_id: &str,
 ) -> Result<Value, Rejection> {
+    validate_plan_inner(state, Some(viewer), mission_id).map(|(payload, _)| payload)
+}
+
+/// Same as [`validate_plan_visible`], also returning the exact count of node, edge, and lock rows visited.
+pub fn validate_plan_visible_with_stats(
+    state: &DaemonState,
+    viewer: &authz::Viewer<'_>,
+    mission_id: &str,
+) -> Result<(Value, ValidateStats), Rejection> {
     validate_plan_inner(state, Some(viewer), mission_id)
 }
 
@@ -304,19 +321,18 @@ fn validate_plan_inner(
     state: &DaemonState,
     viewer: Option<&authz::Viewer<'_>>,
     mission_id: &str,
-) -> Result<Value, Rejection> {
+) -> Result<(Value, ValidateStats), Rejection> {
+    let mut stats = ValidateStats::default();
+    let mut mission_meta_ids: Vec<&str> = Vec::new();
     let mut node_ids: Vec<&str> = Vec::new();
     let mut kinds: Vec<Option<PlanNodeKind>> = Vec::new();
     let mut node_id_bytes = 0usize;
-    for node in state.tables.plan_nodes.values() {
-        if !state
-            .internal
-            .nodes
-            .get(&node.id)
-            .is_some_and(|meta| meta.mission_id == mission_id)
-        {
+    for meta_id in state.internal.nodes.node_ids_for_mission(mission_id) {
+        stats.nodes_visited += 1;
+        mission_meta_ids.push(meta_id);
+        let Some(node) = state.tables.plan_nodes.get(meta_id) else {
             continue;
-        }
+        };
         if let Some(viewer) = viewer
             && !authz::agent_can_see_node(state, viewer, &node.id)
         {
@@ -343,42 +359,38 @@ fn validate_plan_inner(
     let mut full_in_degree = vec![0usize; node_count];
     let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); node_count];
     let mut contract_bytes = 0usize;
-    for edge in state.tables.edges.values() {
-        let from = index.get(edge.prerequisite_id.as_str()).copied();
-        let to = index.get(edge.dependent_id.as_str()).copied();
-        let touches_mission = from.is_some()
-            || to.is_some()
-            || state
-                .internal
-                .nodes
-                .get(&edge.prerequisite_id)
-                .is_some_and(|meta| meta.mission_id == mission_id)
-            || state
-                .internal
-                .nodes
-                .get(&edge.dependent_id)
-                .is_some_and(|meta| meta.mission_id == mission_id);
-        if !touches_mission {
-            continue;
+    let mut seen_edges: BTreeSet<&str> = BTreeSet::new();
+    for &mission_node_id in &mission_meta_ids {
+        for edge_key in state.tables.edges.incident_edge_ids(mission_node_id) {
+            if !seen_edges.insert(edge_key) {
+                continue;
+            }
+            let Some(edge) = state.tables.edges.get(edge_key) else {
+                continue;
+            };
+            stats.edges_visited += 1;
+            if let Some(viewer) = viewer
+                && !authz::agent_can_see_edge(state, viewer, edge)
+            {
+                return Err(issue(v1::IssueCode::PermissionDenied));
+            }
+            let (Some(&from), Some(&to)) = (
+                index.get(edge.prerequisite_id.as_str()),
+                index.get(edge.dependent_id.as_str()),
+            ) else {
+                continue;
+            };
+            contract_bytes = contract_bytes.saturating_add(edge.required_output.len());
+            if contract_bytes > MAX_VALIDATE_CONTRACT_BYTES {
+                return Err(invalid());
+            }
+            full_in_degree[to] += 1;
+            if full_in_degree[to] > MAX_VALIDATE_DEPS_PER_NODE {
+                return Err(invalid());
+            }
+            adjacency[from].push(to);
+            edges.push((from, to, edge.required_output.as_str()));
         }
-        if let Some(viewer) = viewer
-            && !authz::agent_can_see_edge(state, viewer, edge)
-        {
-            return Err(issue(v1::IssueCode::PermissionDenied));
-        }
-        let (Some(from), Some(to)) = (from, to) else {
-            continue;
-        };
-        contract_bytes = contract_bytes.saturating_add(edge.required_output.len());
-        if contract_bytes > MAX_VALIDATE_CONTRACT_BYTES {
-            return Err(invalid());
-        }
-        full_in_degree[to] += 1;
-        if full_in_degree[to] > MAX_VALIDATE_DEPS_PER_NODE {
-            return Err(invalid());
-        }
-        adjacency[from].push(to);
-        edges.push((from, to, edge.required_output.as_str()));
     }
 
     let mut ownership_entries = 0usize;
@@ -386,22 +398,25 @@ fn validate_plan_inner(
     let mut file_counts = vec![0usize; node_count];
     let mut modules: Vec<BTreeSet<String>> = vec![BTreeSet::new(); node_count];
     let mut paths_by_node: Vec<Vec<&str>> = vec![Vec::new(); node_count];
-    for lock in state.tables.file_locks.values() {
-        let Some(&holder) = index.get(lock.holder_lane_id.as_str()) else {
-            continue;
-        };
-        ownership_entries += 1;
-        if ownership_entries > MAX_VALIDATE_OWNERSHIP_ENTRIES {
-            return Err(invalid());
+    for (holder, &holder_id) in node_ids.iter().enumerate() {
+        for lock_key in state.tables.file_locks.lock_keys_for_holder(holder_id) {
+            let Some(lock) = state.tables.file_locks.get(lock_key) else {
+                continue;
+            };
+            stats.locks_visited += 1;
+            ownership_entries += 1;
+            if ownership_entries > MAX_VALIDATE_OWNERSHIP_ENTRIES {
+                return Err(invalid());
+            }
+            let path = lock.canonical_path.as_str();
+            ownership_bytes = ownership_bytes.saturating_add(path.len());
+            if ownership_bytes > MAX_VALIDATE_OWNERSHIP_BYTES {
+                return Err(invalid());
+            }
+            file_counts[holder] += 1;
+            modules[holder].insert(top_level_module(path));
+            paths_by_node[holder].push(path);
         }
-        let path = lock.canonical_path.as_str();
-        ownership_bytes = ownership_bytes.saturating_add(path.len());
-        if ownership_bytes > MAX_VALIDATE_OWNERSHIP_BYTES {
-            return Err(invalid());
-        }
-        file_counts[holder] += 1;
-        modules[holder].insert(top_level_module(path));
-        paths_by_node[holder].push(path);
     }
 
     let mut indegree = full_in_degree.clone();
@@ -515,43 +530,50 @@ fn validate_plan_inner(
         ) {
             continue;
         }
+        if required_output.len() > MAX_VALIDATE_PATH_BYTES {
+            diagnostics.record(|| {
+                warning(
+                    "contract_requirement_exceeds_bound",
+                    format!(
+                        "required_output is {} bytes (limit {MAX_VALIDATE_PATH_BYTES})",
+                        required_output.len()
+                    ),
+                    json!({
+                        "prerequisite_id": node_ids[from],
+                        "dependent_id": node_ids[to],
+                    }),
+                )
+            });
+        }
         enum EdgeFailure<'a> {
-            Oversized,
             MalformedContract,
             MissingContract,
             Unpublished(&'a str),
             WrongPublisher,
             VersionTooLow(u64, u64),
         }
-        let failure = if required_output.len() > MAX_VALIDATE_PATH_BYTES {
-            Some(EdgeFailure::Oversized)
-        } else {
-            match parse_contract_requirement(required_output) {
-                None if required_output.starts_with(REQUIRED_PREFIX) => {
-                    Some(EdgeFailure::MalformedContract)
-                }
-                None => Some(EdgeFailure::MissingContract),
-                Some((name, minimum)) => {
-                    let id = format!("{mission_id}:{name}");
-                    match state.get::<v1::Contract>(&id) {
-                        None => Some(EdgeFailure::Unpublished(name)),
-                        Some(contract) if contract.publisher_node_id != node_ids[from] => {
-                            Some(EdgeFailure::WrongPublisher)
-                        }
-                        Some(contract) if contract.version < minimum => {
-                            Some(EdgeFailure::VersionTooLow(contract.version, minimum))
-                        }
-                        Some(_) => None,
+        let failure = match parse_contract_requirement(required_output) {
+            None if required_output.starts_with(REQUIRED_PREFIX) => {
+                Some(EdgeFailure::MalformedContract)
+            }
+            None => Some(EdgeFailure::MissingContract),
+            Some((name, minimum)) => {
+                let id = format!("{mission_id}:{name}");
+                match state.get::<v1::Contract>(&id) {
+                    None => Some(EdgeFailure::Unpublished(name)),
+                    Some(contract) if contract.publisher_node_id != node_ids[from] => {
+                        Some(EdgeFailure::WrongPublisher)
                     }
+                    Some(contract) if contract.version < minimum => {
+                        Some(EdgeFailure::VersionTooLow(contract.version, minimum))
+                    }
+                    Some(_) => None,
                 }
             }
         };
         if let Some(failure) = failure {
             diagnostics.record(|| {
                 let detail = match failure {
-                    EdgeFailure::Oversized => {
-                        "required_output exceeds maximum contract requirement bytes".to_owned()
-                    }
                     EdgeFailure::MalformedContract => {
                         "required_output is not a valid contract requirement".to_owned()
                     }
@@ -609,5 +631,5 @@ fn validate_plan_inner(
         payload = build_payload(&diagnostics.items, diagnostics.total);
     }
 
-    Ok(payload)
+    Ok((payload, stats))
 }

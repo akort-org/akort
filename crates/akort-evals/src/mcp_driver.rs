@@ -691,6 +691,18 @@ impl ClaudeMcpAgent {
             ["--resume".to_owned(), session.clone()]
         }
     }
+
+    fn record_assistant_text(&self, turn: usize, text: String) {
+        let mut texts = self.assistant_texts.lock().expect("assistant_texts lock");
+        if turn == 0 {
+            texts.clear();
+        }
+        if text.is_empty() {
+            texts.remove(&turn);
+        } else {
+            texts.insert(turn, text);
+        }
+    }
 }
 
 impl McpAgent for ClaudeMcpAgent {
@@ -705,6 +717,14 @@ impl McpAgent for ClaudeMcpAgent {
         turn: usize,
     ) -> Io<'a, Result<Evidence, String>> {
         Box::pin(async move {
+            {
+                let mut texts = self.assistant_texts.lock().expect("assistant_texts lock");
+                if turn == 0 {
+                    texts.clear();
+                } else {
+                    texts.remove(&turn);
+                }
+            }
             let redactor = Redactor::from_env().with_secret(endpoint.bearer());
             let config =
                 McpConfigFile::write(endpoint).map_err(|e| format!("write mcp config: {e}"))?;
@@ -721,12 +741,7 @@ impl McpAgent for ClaudeMcpAgent {
             drop(config);
             parse_claude_output(&stdout, req, latency_ms)
                 .map(|c| {
-                    if !c.text.is_empty() {
-                        self.assistant_texts
-                            .lock()
-                            .expect("assistant_texts lock")
-                            .insert(turn, c.text);
-                    }
+                    self.record_assistant_text(turn, c.text);
                     c.evidence
                 })
                 .map_err(|e| redactor.scrub(&e.to_string()))
@@ -939,5 +954,32 @@ mod tests {
             "{:?}",
             failed[0].failures
         );
+    }
+
+    #[test]
+    fn empty_turn_response_clears_cached_assistant_text() {
+        let agent = ClaudeMcpAgent::new("/nonexistent/claude");
+        agent.record_assistant_text(0, "stale turn 0 prose".into());
+        agent.record_assistant_text(1, "stale turn 1 prose".into());
+        assert_eq!(
+            agent.assistant_text(0).as_deref(),
+            Some("stale turn 0 prose")
+        );
+        assert_eq!(
+            agent.assistant_text(1).as_deref(),
+            Some("stale turn 1 prose")
+        );
+
+        // Starting a new case at turn 0 with an empty response clears all prior cached turns.
+        agent.record_assistant_text(0, String::new());
+        assert_eq!(agent.assistant_text(0), None);
+        assert_eq!(agent.assistant_text(1), None);
+
+        // An empty response on turn 1 clears turn 1 while leaving turn 0 intact.
+        agent.record_assistant_text(0, "fresh turn 0".into());
+        agent.record_assistant_text(1, "turn 1".into());
+        agent.record_assistant_text(1, String::new());
+        assert_eq!(agent.assistant_text(0).as_deref(), Some("fresh turn 0"));
+        assert_eq!(agent.assistant_text(1), None);
     }
 }

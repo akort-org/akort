@@ -6,7 +6,7 @@ use akort_daemon::mcp::{SPILL_THRESHOLD_BYTES, dispatch_builtin_tool};
 use akort_daemon::plan_engine::shape::{
     HUB_FILE_NAMES, MAX_VALIDATE_CONTRACT_BYTES, MAX_VALIDATE_NODE_ID_BYTES,
     MAX_VALIDATE_OWNERSHIP_BYTES, MAX_VALIDATE_OWNERSHIP_ENTRIES, MAX_VALIDATE_PATH_BYTES,
-    MAX_VALIDATE_RESPONSE_BYTES, validate_plan, validate_plan_visible,
+    MAX_VALIDATE_RESPONSE_BYTES, ValidateStats, validate_plan, validate_plan_visible_with_stats,
 };
 use akort_daemon::state::{DaemonState, NodeMeta};
 use akort_daemon::v1;
@@ -869,8 +869,51 @@ fn ownership_metadata_and_cross_mission_cutoff_bounds_follow_synthetic_state() {
     let empty_ok = validate_plan(&stale_meta, "m").expect("stale internal meta ignored");
     assert_eq!(metric(&empty_ok, "node_count"), 0);
 
-    // F462: scoped callers must not flip to INVALID_ARGUMENT when unrelated missions push
-    // global table counts past 32,768; response must be byte-identical across the cutoff.
+    // P2 #1: a valid published contract requirement > 120B must NOT be mislabelled as
+    // edge_without_contract; emit only a distinct size diagnostic while preserving contract match.
+    let mut long_contract = DaemonState::default();
+    synth_node(&mut long_contract, "m", "seam-long", PlanNodeKind::Seam);
+    synth_node(&mut long_contract, "m", "lane-long", PlanNodeKind::Lane);
+    let long_name = format!("contract_{}", "x".repeat(130));
+    long_contract.tables.edges.insert(
+        "edge-long".into(),
+        v1::Edge {
+            r#ref: Some(v1::Ref {
+                kind: "edges".into(),
+                id: "edge-long".into(),
+                ..Default::default()
+            }),
+            prerequisite_id: "seam-long".into(),
+            dependent_id: "lane-long".into(),
+            required_output: format!("contract:{long_name}@>=1"),
+        },
+    );
+    long_contract.tables.contracts.insert(
+        format!("m:{long_name}"),
+        v1::Contract {
+            r#ref: Some(v1::Ref {
+                kind: "contracts".into(),
+                id: format!("m:{long_name}"),
+                ..Default::default()
+            }),
+            name: long_name,
+            publisher_node_id: "seam-long".into(),
+            version: 1,
+            mission_id: "m".into(),
+            ..Default::default()
+        },
+    );
+    let long_ok = validate_plan(&long_contract, "m").expect("valid >120B published contract");
+    let long_codes = codes(&long_ok);
+    assert!(
+        !long_codes.contains(&"edge_without_contract"),
+        "valid published >120B contract must not be mislabelled: {long_ok}"
+    );
+    assert_eq!(long_codes, vec!["contract_requirement_exceeds_bound"]);
+
+    // F462: scoped callers must only touch their own mission's indexed nodes, incident edges,
+    // and file locks under state.read() — unrelated rows in ALL THREE tables (plus contracts)
+    // must leave both the JSON response AND exact rows-visited counts identical.
     let mut isolated = DaemonState::default();
     synth_node(&mut isolated, "m", "seam-1", PlanNodeKind::Seam);
     synth_node(&mut isolated, "m", "lane-1", PlanNodeKind::Lane);
@@ -905,18 +948,52 @@ fn ownership_metadata_and_cross_mission_cutoff_bounds_follow_synthetic_state() {
     );
     let scoped_actor = Actor::agent("tok", "agent-m", "implementer", "m", 1, 1);
     let viewer = Viewer::new(&scoped_actor, Some(CanonicalRole::Implementer), None);
-    let before = validate_plan_visible(&isolated, &viewer, "m").expect("small mission succeeds");
-    for index in 0..33_000usize {
+    let (before, before_stats) =
+        validate_plan_visible_with_stats(&isolated, &viewer, "m").expect("small mission succeeds");
+    assert_eq!(
+        before_stats,
+        ValidateStats {
+            nodes_visited: 2,
+            edges_visited: 1,
+            locks_visited: 1,
+        }
+    );
+    for index in 0..12_000usize {
+        let other_a = format!("other-a-{index}");
+        let other_b = format!("other-b-{index}");
+        synth_node(&mut isolated, "other", &other_a, PlanNodeKind::Seam);
+        synth_node(&mut isolated, "other", &other_b, PlanNodeKind::Lane);
+        synth_lock(&mut isolated, &other_b, "crates/other/src/lib.rs");
+        let edge_id = format!("other-edge-{index}");
+        isolated.tables.edges.insert(
+            edge_id.clone(),
+            v1::Edge {
+                r#ref: Some(v1::Ref {
+                    kind: "edges".into(),
+                    id: edge_id,
+                    ..Default::default()
+                }),
+                prerequisite_id: other_a,
+                dependent_id: other_b,
+                required_output: String::new(),
+            },
+        );
         isolated
             .tables
             .contracts
             .insert(format!("other:c{index}"), v1::Contract::default());
     }
-    synth_node(&mut isolated, "other", "other-lane", PlanNodeKind::Lane);
-    synth_lock(&mut isolated, "other-lane", "crates/other/src/lib.rs");
-    let after = validate_plan_visible(&isolated, &viewer, "m")
-        .expect("unrelated global rows past 32,768 must not break scoped caller");
+    assert!(
+        isolated.tables.plan_nodes.len()
+            + isolated.tables.edges.len()
+            + isolated.tables.file_locks.len()
+            + isolated.tables.contracts.len()
+            > 32_768
+    );
+    let (after, after_stats) = validate_plan_visible_with_stats(&isolated, &viewer, "m")
+        .expect("unrelated global rows in all tables must not break scoped caller");
     assert_eq!(after, before);
+    assert_eq!(after_stats, before_stats);
 }
 
 async fn agent_actor_for(

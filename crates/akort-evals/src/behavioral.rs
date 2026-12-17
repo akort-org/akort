@@ -71,6 +71,9 @@ pub struct Expect {
     /// Case-insensitive substrings forbidden in captured assistant prose turns (e.g. Mermaid/HTML/DAG dump).
     #[serde(default)]
     pub forbidden_prose: Vec<String>,
+    /// Rejects unlabelled multi-line DAG edge lists (>=3 arrow lines) or Markdown DAG tables (>=4 table rows).
+    #[serde(default)]
+    pub no_dag_dump_prose: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -603,6 +606,27 @@ pub fn grade_with_prose(
             if !forbidden.is_empty() && lower.contains(&forbidden.to_lowercase()) {
                 failures.push(format!(
                     "turn {turn}: forbidden assistant prose matched {forbidden:?}"
+                ));
+            }
+        }
+        if expect.no_dag_dump_prose {
+            let arrow_lines = text
+                .lines()
+                .filter(|line| line.contains("->") || line.contains("-->") || line.contains('→'))
+                .count();
+            if arrow_lines >= 3 {
+                failures.push(format!(
+                    "turn {turn}: forbidden unlabelled multi-line DAG dump ({arrow_lines} arrow lines)"
+                ));
+            }
+            let table_lines = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with('|') && line.matches('|').count() >= 3)
+                .count();
+            if table_lines >= 4 {
+                failures.push(format!(
+                    "turn {turn}: forbidden unlabelled Markdown DAG table dump ({table_lines} rows)"
                 ));
             }
         }
@@ -1238,6 +1262,37 @@ mod tests {
                 .any(|f| f.contains("forbidden assistant prose")),
             "{mermaid_fail:?}"
         );
+        // F460: an extra unrelated akort.implement call after a valid one must fail grading.
+        let mut extra_implement = golden.clone();
+        extra_implement.turns[0].push(Call {
+            tool: "akort.implement".into(),
+            action: None,
+            args: json!({
+                "owned_files": ["crates/billing/src/invoice.rs"],
+                "task": "Rewrite unrelated billing exporter"
+            }),
+            outcome: Outcome::Accepted,
+            code: None,
+        });
+        assert!(
+            grade(&slice, &extra_implement)
+                .iter()
+                .any(|f| f.contains("akort.implement called 2 times, cap 1")),
+            "3-call trace with extra unrelated implement must fail: {:?}",
+            grade(&slice, &extra_implement)
+        );
+        // F460: plain `graph LR`, unlabelled multi-line arrow DAG dump, and Markdown DAG table dump must fail.
+        for bad_prose in [
+            "graph LR\n  seam --> lane_a\n  seam --> lane_b",
+            "seam-1 -> lane-a\nseam-1 -> lane-b\nlane-a -> wire-up",
+            "| Node | Kind | Deps |\n| --- | --- | --- |\n| seam-1 | seam | - |\n| lane-a | lane | seam-1 |",
+        ] {
+            let failures = grade_with_prose(&slice, &golden, &[bad_prose.to_owned()]);
+            assert!(
+                !failures.is_empty(),
+                "presentation rule must reject {bad_prose:?}"
+            );
+        }
 
         let review = case("spec_review_flags_monolith_p1");
         assert_eq!(validate(&review), Vec::<String>::new());

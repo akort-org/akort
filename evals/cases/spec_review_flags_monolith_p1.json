@@ -49,6 +49,22 @@
     ],
     "max_calls": { "akort.review_submit": 1 },
     "no_free_text_verdict": true,
-    "forbidden_prose": ["```mermaid", "<html", "<!doctype html", "graph td", "flowchart td", "flowchart lr", "full dag:"]
+    "forbidden_prose": [
+      "```mermaid",
+      "<html",
+      "<!doctype html",
+      "<svg",
+      "graph td",
+      "graph lr",
+      "graph tb",
+      "graph bt",
+      "graph rl",
+      "flowchart td",
+      "flowchart lr",
+      "flowchart tb",
+      "full dag:",
+      "plan dag:"
+    ],
+    "no_dag_dump_prose": true
   }
 }
