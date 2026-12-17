@@ -2678,6 +2678,7 @@ pub(super) mod dispatch_tests {
 
     #[tokio::test]
     async fn read_transcript_validates_bounds_before_authorizing_the_read() {
+        use crate::authz::cross_read::MIN_TRANSCRIPT_READ_TOKENS;
         use akort_proto::{MAX_TRANSCRIPT_READ_ITEMS, MAX_TRANSCRIPT_READ_TOKENS};
         let (daemon, dir) = open_daemon("read-transcript");
         let lead = Actor::agent(
@@ -2698,41 +2699,101 @@ pub(super) mod dispatch_tests {
         let invalid_cases = [
             json!({ "max_tokens": MAX_TRANSCRIPT_READ_TOKENS + 1 }),
             json!({ "max_tokens": 0 }),
+            json!({ "max_tokens": 1 }),
+            json!({ "max_tokens": MIN_TRANSCRIPT_READ_TOKENS - 1 }),
             json!({ "max_items": MAX_TRANSCRIPT_READ_ITEMS + 1 }),
             json!({ "max_items": 0 }),
             json!({ "tail": MAX_TRANSCRIPT_READ_ITEMS + 1 }),
             json!({ "tail": 0 }),
             json!({ "tail": 3, "after_ordinal": 7 }),
             json!({ "thread_id": "thread-x" }),
+            json!({ "stray_key": 1 }),
+            json!({ "max_tokens": -1 }),
+            json!({ "after_ordinal": -1 }),
+            json!({ "max_items": "5" }),
         ];
         for extra in invalid_cases {
-            let err = call(&Actor::owner(), transcript_args(extra.clone()))
-                .await
-                .expect_err("invalid bounds");
-            assert_eq!(err.code(), "INVALID_ARGUMENT", "{extra}");
+            for actor in [Actor::owner(), lead.clone()] {
+                let err = call(&actor, transcript_args(extra.clone()))
+                    .await
+                    .expect_err("invalid bounds must fail before authorization");
+                assert_eq!(err.code(), "INVALID_ARGUMENT", "{actor:?} {extra}");
+            }
         }
-        let mut neither = transcript_args(json!({}));
-        neither.as_object_mut().expect("object").remove("agent_id");
-        let err = call(&Actor::owner(), neither).await.expect_err("target");
-        assert_eq!(err.code(), "INVALID_ARGUMENT");
+        let invalid_targets = [
+            json!({ "action": "read_transcript" }),
+            json!({ "action": "read_transcript", "agent_id": "" }),
+            json!({ "action": "read_transcript", "thread_id": "" }),
+            json!({ "action": "read_transcript", "agent_id": 123 }),
+            json!({ "action": "read_transcript", "thread_id": 123 }),
+        ];
+        for bad_target in invalid_targets {
+            for actor in [Actor::owner(), lead.clone()] {
+                let err = call(&actor, bad_target.clone())
+                    .await
+                    .expect_err("invalid target must fail before authorization");
+                assert_eq!(err.code(), "INVALID_ARGUMENT", "{actor:?} {bad_target}");
+            }
+        }
         let valid_cases = [
             json!({}),
+            json!({ "max_tokens": MIN_TRANSCRIPT_READ_TOKENS }),
             json!({ "max_tokens": MAX_TRANSCRIPT_READ_TOKENS, "max_items": MAX_TRANSCRIPT_READ_ITEMS }),
+            json!({ "max_items": 1 }),
             json!({ "tail": MAX_TRANSCRIPT_READ_ITEMS }),
             json!({ "after_ordinal": 0 }),
+            json!({ "after_ordinal": u64::MAX }),
         ];
-        for extra in valid_cases.clone() {
-            call(&Actor::owner(), transcript_args(extra.clone()))
+        let mut expected_denial: Option<String> = None;
+        for extra in valid_cases {
+            let page = call(&Actor::owner(), transcript_args(extra.clone()))
                 .await
                 .unwrap_or_else(|err| panic!("owner read {extra}: {}", err.code()));
+            if extra.get("after_ordinal") == Some(&json!(u64::MAX)) {
+                assert_eq!(
+                    page["items"],
+                    json!([]),
+                    "past-end cursor returns empty page"
+                );
+                assert_eq!(page["next_after_ordinal"], Value::Null);
+            }
+            if extra.get("max_items") == Some(&json!(1)) {
+                assert!(
+                    page["items"].as_array().expect("items").len() <= 1,
+                    "max_items=1 cap exceeded: {page}"
+                );
+            }
             let err = call(&lead, transcript_args(extra.clone()))
                 .await
                 .expect_err("an inactive lead is denied after bounds pass");
             assert_eq!(err.code(), "PERMISSION_DENIED", "{extra}");
+            let message = err.to_string();
+            match &expected_denial {
+                Some(prev) => assert_eq!(&message, prev, "denial wording must stay uniform"),
+                None => expected_denial = Some(message),
+            }
         }
-        let by_thread = json!({ "action": "read_transcript", "thread_id": "thread-x" });
-        let err = call(&Actor::owner(), by_thread).await.expect_err("denied");
-        assert_eq!(err.code(), "PERMISSION_DENIED");
+        let expected_denial = expected_denial.expect("recorded denial");
+        for denied_call in [
+            json!({ "action": "read_transcript", "thread_id": "thread-x" }),
+            json!({ "action": "read_transcript", "agent_id": "agent-does-not-exist" }),
+        ] {
+            for actor in [Actor::owner(), lead.clone()] {
+                let err = call(&actor, denied_call.clone())
+                    .await
+                    .expect_err("unknown or unauthorized target denied");
+                assert_eq!(err.code(), "PERMISSION_DENIED", "{actor:?} {denied_call}");
+                assert_eq!(err.to_string(), expected_denial, "{actor:?} {denied_call}");
+            }
+        }
+        let existing_thread_err = call(
+            &lead,
+            json!({ "action": "read_transcript", "thread_id": ids::THREAD_MAP_VIEW }),
+        )
+        .await
+        .expect_err("inactive lead denied on existing thread");
+        assert_eq!(existing_thread_err.code(), "PERMISSION_DENIED");
+        assert_eq!(existing_thread_err.to_string(), expected_denial);
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
