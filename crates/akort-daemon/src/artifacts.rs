@@ -278,26 +278,29 @@ pub async fn fetch_artifact_with_verify_config(
     Ok(Box::pin(stream))
 }
 
-/// Walks `store_root` strictly from `/` using `O_NOFOLLOW | O_DIRECTORY` on every component
-/// with no pre-check `symlink_metadata` or `canonicalize`, eliminating check/use gaps and
-/// ancestor-symlink following.
+/// Walks `store_root` component-by-component using `O_NOFOLLOW | O_DIRECTORY` without any
+/// pre-check `symlink_metadata` or `canonicalize`. Supports both absolute paths (from `/`) and
+/// relative paths (from `base`, e.g. `AT_FDCWD` when `akortd` runs with a relative `--state-dir`),
+/// always refusing `..` parent traversal and symlinks in any component.
 #[cfg(unix)]
-fn open_root_nofollow(store_root: &Path) -> Result<std::os::fd::OwnedFd, Status> {
+fn open_root_nofollow_from(
+    base: rustix::fd::BorrowedFd<'_>,
+    store_root: &Path,
+) -> Result<std::os::fd::OwnedFd, Status> {
     use std::path::Component;
 
-    use rustix::fs::{CWD, Mode, OFlags, openat};
+    use rustix::fs::{Mode, OFlags, openat};
 
-    if store_root.as_os_str().is_empty() || !store_root.is_absolute() {
-        return Err(Status::permission_denied(
-            "artifact store root must be an absolute normalized path",
-        ));
+    if store_root.as_os_str().is_empty() {
+        return Err(Status::not_found("artifact store unavailable"));
     }
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut dir = openat(CWD, "/", dir_flags, Mode::empty())
+    let start_path = if store_root.is_absolute() { "/" } else { "." };
+    let mut dir = openat(base, start_path, dir_flags, Mode::empty())
         .map_err(|_| Status::data_loss("artifact store root unreadable"))?;
     for component in store_root.components() {
         match component {
-            Component::RootDir => {}
+            Component::RootDir | Component::CurDir => {}
             Component::Normal(name) => {
                 dir = match openat(&dir, name, dir_flags, Mode::empty()) {
                     Ok(fd) => fd,
@@ -312,9 +315,9 @@ fn open_root_nofollow(store_root: &Path) -> Result<std::os::fd::OwnedFd, Status>
                     Err(_) => return Err(Status::data_loss("artifact store directory unreadable")),
                 };
             }
-            _ => {
+            Component::ParentDir | Component::Prefix(_) => {
                 return Err(Status::permission_denied(
-                    "artifact store root must be normalized",
+                    "artifact store root must not contain parent traversal",
                 ));
             }
         }
@@ -328,6 +331,16 @@ fn read_store_blob(
     store_segments: &[&str],
     digest_hex: &str,
 ) -> Result<Vec<u8>, Status> {
+    read_store_blob_from(rustix::fs::CWD, store_root, store_segments, digest_hex)
+}
+
+#[cfg(unix)]
+fn read_store_blob_from(
+    base: rustix::fd::BorrowedFd<'_>,
+    store_root: &Path,
+    store_segments: &[&str],
+    digest_hex: &str,
+) -> Result<Vec<u8>, Status> {
     use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
 
     if store_root.as_os_str().is_empty() {
@@ -336,7 +349,7 @@ fn read_store_blob(
     if validate_sha256("digest", digest_hex).is_err() {
         return Err(Status::data_loss("malformed stored artifact digest"));
     }
-    let mut dir = open_root_nofollow(store_root)?;
+    let mut dir = open_root_nofollow_from(base, store_root)?;
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     for segment in store_segments {
         dir = match openat(&dir, *segment, dir_flags, Mode::empty()) {
@@ -400,4 +413,68 @@ fn read_store_blob(
     Err(Status::unimplemented(
         "disk-backed artifact reads require OS handle containment on this platform",
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::fd::AsFd;
+    use std::path::Path;
+
+    use sha2::{Digest, Sha256};
+    use tonic::Code;
+
+    use super::{open_root_nofollow_from, read_store_blob_from};
+    use crate::harness::session_store::test_support::TempDir;
+
+    #[test]
+    fn relative_store_root_opens_with_nofollow_and_blocks_parent_traversal_and_symlinks() {
+        // CWD-relative directory opens cleanly without requiring an absolute path.
+        assert!(open_root_nofollow_from(rustix::fs::CWD, Path::new("src")).is_ok());
+        assert!(open_root_nofollow_from(rustix::fs::CWD, Path::new("./src")).is_ok());
+        assert_eq!(
+            open_root_nofollow_from(rustix::fs::CWD, Path::new("../akort-daemon"))
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+
+        let base = TempDir::new("artifact-rel-root");
+        let manifests = base.0.join("rel/manifests/sha256");
+        std::fs::create_dir_all(&manifests).expect("create relative manifest store");
+        let payload = b"relative-root manifest payload".to_vec();
+        let sha = hex::encode(Sha256::digest(&payload));
+        std::fs::write(manifests.join(&sha), &payload).expect("write manifest");
+
+        let base_dir = std::fs::File::open(&base.0).expect("open temp base");
+        let read = read_store_blob_from(
+            base_dir.as_fd(),
+            Path::new("rel/manifests"),
+            &["sha256"],
+            &sha,
+        )
+        .expect("relative store root must read verified blob");
+        assert_eq!(read, payload);
+
+        // Parent traversal in a relative root is refused.
+        let parent_err = read_store_blob_from(
+            base_dir.as_fd(),
+            Path::new("rel/../rel/manifests"),
+            &["sha256"],
+            &sha,
+        )
+        .unwrap_err();
+        assert_eq!(parent_err.code(), Code::PermissionDenied);
+
+        // Symlink inside a relative root path is refused without following.
+        std::os::unix::fs::symlink(base.0.join("rel"), base.0.join("sym-rel"))
+            .expect("create relative symlink");
+        let sym_err = read_store_blob_from(
+            base_dir.as_fd(),
+            Path::new("sym-rel/manifests"),
+            &["sha256"],
+            &sha,
+        )
+        .unwrap_err();
+        assert_eq!(sym_err.code(), Code::PermissionDenied);
+    }
 }

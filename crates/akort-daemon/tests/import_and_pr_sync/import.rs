@@ -1795,3 +1795,117 @@ async fn session_import_scrubs_multiline_json_password_and_keeps_unparseable_sen
 
     shutdown(daemon);
 }
+
+#[tokio::test]
+async fn session_import_yaml_empty_key_does_not_skip_sibling_password_and_indented_block_fails_closed()
+ {
+    let (_dir, daemon) = seeded("import-scrub-yaml");
+    let source = TestDir::new("import-scrub-yaml-src");
+    let service = AkortService::new(daemon.clone());
+
+    // 1. Empty YAML key followed by sibling `password: secret-value` must NOT swallow `password:`.
+    let sibling = source.path().join("yaml-sibling.jsonl");
+    let sibling_secret = "opaque-yaml-sibling-secret-77";
+    std::fs::write(
+        &sibling,
+        format!(
+            "{{\"role\":\"user\",\"content\":\"api_key:\\npassword: {sibling_secret}\\nlabel: ok\"}}\n"
+        ),
+    )
+    .expect("write yaml sibling");
+
+    let id = import_id(&preview_as(&daemon, &owner(), "session", &canonical(&sibling)).await);
+    assert_accepted(&stage(&daemon, &id).await);
+    let committed = commit(&daemon, &id).await;
+    assert_accepted(&committed);
+    let thread = committed.result.expect("sibling thread ref");
+
+    let owner_rows = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner sees scrubbed sibling yaml")
+        .into_inner()
+        .rows;
+    assert_eq!(owner_rows.len(), 1);
+    let text = match owner_rows[0].body.as_ref() {
+        Some(v1::transcript_item::Body::Text(seg)) => seg.text.as_str(),
+        other => panic!("expected text segment: {other:?}"),
+    };
+    assert!(
+        !text.contains(sibling_secret),
+        "sibling YAML password survived scrubbing: {text}"
+    );
+    assert!(
+        text.contains("password: [redacted]"),
+        "password key must remain intact with redacted value: {text}"
+    );
+    assert!(text.contains("label: ok"), "non-secret line stays: {text}");
+
+    // 2. Indented multiline YAML block under a sensitive key fails closed (scrubbed = false -> private).
+    let block = source.path().join("yaml-block.jsonl");
+    let block_secret = "opaque-yaml-indented-secret-88";
+    std::fs::write(
+        &block,
+        format!("{{\"role\":\"user\",\"content\":\"api_key:\\n  {block_secret}\"}}\n"),
+    )
+    .expect("write yaml block");
+
+    let bid = import_id(&preview_as(&daemon, &owner(), "session", &canonical(&block)).await);
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &bid,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    let block_committed = commit(&daemon, &bid).await;
+    assert_accepted(&block_committed);
+    let block_thread = block_committed.result.expect("block thread ref");
+
+    let stored = daemon.read(|s| {
+        s.rows::<v1::TranscriptItem>()
+            .values()
+            .find(|item| item.thread_id == block_thread.id)
+            .cloned()
+            .expect("stored block row")
+    });
+    let Some(v1::transcript_item::Body::Text(seg)) = stored.body.as_ref() else {
+        panic!("expected text body");
+    };
+    let parsed_scope =
+        akort_daemon::import::parse_imported_author(&seg.author_id).expect("import scope");
+    assert!(
+        !parsed_scope.scrubbed,
+        "indented multiline YAML sensitive value must fail closed with scrubbed=false"
+    );
+
+    let host_wide = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(None),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner list_transcript")
+        .into_inner()
+        .rows;
+    assert!(
+        host_wide
+            .iter()
+            .all(|item| item.thread_id != block_thread.id),
+        "indented multiline YAML sensitive import must stay hidden from transcript visibility"
+    );
+
+    shutdown(daemon);
+}
