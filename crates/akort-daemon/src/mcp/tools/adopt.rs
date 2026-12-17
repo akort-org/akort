@@ -109,11 +109,11 @@ async fn adopt_agent(
                     .await
                     .map_err(|rejection| McpError::from_issue(rejection.issue()))?;
                 let actor = actor.clone();
-                // Retain `_commit_fence` in this outer async frame so the fence drops strictly AFTER SQLite COMMIT.
-                let _commit_fence = std::sync::Arc::clone(&fence);
+                // Move `commit_fence` into the writer job so cancellation after enqueueing cannot release it before COMMIT.
+                let commit_fence = std::sync::Arc::clone(&fence) as std::sync::Arc<dyn Send + Sync>;
                 let fence_for_tx = std::sync::Arc::clone(&fence);
-                let committed = daemon
-                    .host(move |tx| {
+                daemon
+                    .host_with_fence(commit_fence, move |tx| {
                         plan_engine::adopt_agent_fenced(
                             tx,
                             &actor,
@@ -128,9 +128,7 @@ async fn adopt_agent(
                     })
                     .await
                     .map_err(McpError::from)?
-                    .map_err(|rejection| McpError::from_issue(rejection.issue()))?;
-                drop(_commit_fence);
-                committed
+                    .map_err(|rejection| McpError::from_issue(rejection.issue()))?
             }
             Err(evidence_err) => {
                 let actor = actor.clone();

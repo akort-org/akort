@@ -1687,6 +1687,23 @@ impl AkortDaemon {
             .await??)
     }
 
+    /// Runs a host transaction while retaining `commit_fence` inside the writer job strictly past SQLite COMMIT,
+    /// even if the caller's outer async future is cancelled after enqueueing.
+    pub async fn host_with_fence<R: Send + 'static>(
+        &self,
+        commit_fence: Arc<dyn Send + Sync>,
+        decide: impl FnOnce(&mut Tx) -> Result<R, crate::error::Rejection> + Send + 'static,
+    ) -> Result<Result<R, crate::error::Rejection>, Status> {
+        Ok(self
+            .store
+            .run(move |writer| {
+                let result = writer.internal(decide);
+                drop(commit_fence);
+                result
+            })
+            .await??)
+    }
+
     pub async fn get_receipt(
         &self,
         actor: &Actor,

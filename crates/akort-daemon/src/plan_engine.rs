@@ -757,6 +757,8 @@ pub fn adopt_agent(
 
 /// `AdoptAgent` with an active [`crate::mesh::bundle::EditFence`] checked directly inside the writer tx
 /// (zero global registry mutex lookup, O(1) non-blocking inotify event drain).
+/// `inotify` + `AdoptWorkspaceFenceGuard` held strictly through `COMMIT` covers the entire capture-to-commit window;
+/// post-commit edits are bounded by the lane's granted `FileLock`s and verified by `verify/worker.rs` at completion.
 pub fn adopt_agent_fenced(
     tx: &mut Tx,
     actor: &crate::daemon::Actor,
@@ -804,6 +806,7 @@ pub fn adopt_agent_fenced(
         Vec::new()
     };
     let owner_stamp = mission_owner_stamp(tx.state(), request.mission_id);
+    let node_rev = node.revision;
     node.owner = request.agent_id.to_owned();
     let node_id = node.id.clone();
     put_node(tx, node);
@@ -822,6 +825,14 @@ pub fn adopt_agent_fenced(
             params![adopt_epoch_key(&node_id), owner_stamp],
         )
         .map_err(|_| unsupported())?;
+    // Final O(1) non-blocking inotify re-check right before COMMIT so no mutation during the tx callback can slip in.
+    if let Some(edit_fence) = fence {
+        edit_fence
+            .still_held()
+            .map_err(|_| revision_conflict(node_rev))?;
+    } else if evidence.fence_required {
+        return Err(revision_conflict(node_rev));
+    }
     Ok(Adoption {
         node_id,
         agent_id: request.agent_id.to_owned(),
@@ -1153,7 +1164,12 @@ impl crate::mesh::bundle::EditFence for AdoptWorkspaceFenceGuard {
             ));
         }
         #[cfg(target_os = "linux")]
-        if let Some(fd) = self.inotify_fd.as_ref() {
+        {
+            let Some(fd) = self.inotify_fd.as_ref() else {
+                return Err(crate::error::DaemonError::Invalid(
+                    "adopt workspace watcher missing".into(),
+                ));
+            };
             let mut buf = [0u8; 256];
             match rustix::io::read(fd, &mut buf) {
                 Err(err)
@@ -1166,9 +1182,91 @@ impl crate::mesh::bundle::EditFence for AdoptWorkspaceFenceGuard {
                     ));
                 }
             }
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(crate::error::DaemonError::Invalid(
+                "adopt workspace watcher unsupported on this platform".into(),
+            ))
+        }
     }
+}
+
+/// RAII cleanup for the weak worktree fence map entry if setup fails or is cancelled before guard construction.
+struct SlotSetupCleanup {
+    key: (u64, u64),
+    slot: Option<std::sync::Arc<WorktreeFenceSlot>>,
+    armed: bool,
+}
+
+impl Drop for SlotSetupCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            self.slot.take();
+            let mut map = adopt_worktree_fences().lock();
+            if map.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn walk_inotify_watch_dir(
+    inotify_fd: &std::os::fd::OwnedFd,
+    watch_flags: rustix::fs::inotify::WatchFlags,
+    dir_fd: std::os::fd::OwnedFd,
+    dir_path: &std::path::Path,
+    depth: usize,
+    visited: &mut usize,
+) -> Result<(), crate::error::Rejection> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, inotify, openat, statat};
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir_flags =
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    inotify::add_watch(inotify_fd, dir_path, watch_flags).map_err(|_| unsupported())?;
+    let mut subdirs: Vec<std::ffi::CString> = Vec::new();
+    {
+        for entry in rustix::fs::Dir::read_from(&dir_fd).map_err(|_| unsupported())? {
+            let entry = entry.map_err(|_| unsupported())?;
+            let name = entry.file_name();
+            if name == c"." || name == c".." {
+                continue;
+            }
+            if depth == 0 && name == c".git" {
+                continue;
+            }
+            *visited += 1;
+            if *visited > MAX_ADOPT_TREE_ENTRIES {
+                return Err(invalid());
+            }
+            let stat =
+                statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| unsupported())?;
+            if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+                if depth + 1 > MAX_ADOPT_TREE_DEPTH {
+                    return Err(invalid());
+                }
+                subdirs.push(name.to_owned());
+            }
+        }
+    }
+    // `Dir` handle is closed before recursing; at most one FD per depth level (`O(depth <= 32)`).
+    for name in subdirs {
+        let child_fd = openat(&dir_fd, name.as_c_str(), dir_flags, Mode::empty())
+            .map_err(|_| unsupported())?;
+        let child_path = dir_path.join(std::ffi::OsStr::from_bytes(name.as_bytes()));
+        walk_inotify_watch_dir(
+            inotify_fd,
+            watch_flags,
+            child_fd,
+            &child_path,
+            depth + 1,
+            visited,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1178,8 +1276,6 @@ fn init_adopt_inotify_watches(
     common_dir: Option<&std::path::Path>,
 ) -> Result<std::os::fd::OwnedFd, crate::error::Rejection> {
     use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
-    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
-    use std::os::unix::ffi::OsStrExt;
 
     let fd =
         inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).map_err(|_| unsupported())?;
@@ -1195,41 +1291,9 @@ fn init_adopt_inotify_watches(
         | WatchFlags::DONT_FOLLOW
         | WatchFlags::ONLYDIR;
 
-    // Walk every real directory in `worktree` via `O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK` and register watches.
     let root_fd = open_dir_nofollow_from_root(worktree)?;
-    let dir_flags =
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let mut stack: Vec<(std::os::fd::OwnedFd, std::path::PathBuf, usize)> =
-        vec![(root_fd, worktree.to_path_buf(), 0)];
     let mut visited = 0usize;
-    while let Some((dir_fd, dir_path, depth)) = stack.pop() {
-        inotify::add_watch(&fd, &dir_path, watch_flags).map_err(|_| unsupported())?;
-        for entry in rustix::fs::Dir::read_from(&dir_fd).map_err(|_| unsupported())? {
-            let entry = entry.map_err(|_| unsupported())?;
-            let name = entry.file_name();
-            if name == c"." || name == c".." {
-                continue;
-            }
-            if depth == 0 && name == c".git" {
-                continue;
-            }
-            visited += 1;
-            if visited > MAX_ADOPT_TREE_ENTRIES {
-                return Err(invalid());
-            }
-            let stat =
-                statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| unsupported())?;
-            if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-                if depth + 1 > MAX_ADOPT_TREE_DEPTH {
-                    return Err(invalid());
-                }
-                let child_fd =
-                    openat(&dir_fd, name, dir_flags, Mode::empty()).map_err(|_| unsupported())?;
-                let child_path = dir_path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
-                stack.push((child_fd, child_path, depth + 1));
-            }
-        }
-    }
+    walk_inotify_watch_dir(&fd, watch_flags, root_fd, worktree, 0, &mut visited)?;
 
     if let Some(gd) = git_dir {
         inotify::add_watch(&fd, gd, watch_flags).map_err(|_| unsupported())?;
@@ -1262,52 +1326,61 @@ async fn acquire_adopt_workspace_fence_with_git(
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let canon = std::fs::canonicalize(worktree).map_err(|_| unsupported())?;
-    let key = worktree_lock_key(&canon)?;
-    let slot = {
-        let mut map = adopt_worktree_fences().lock();
-        if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade) {
-            existing
-        } else {
-            let fresh = Arc::new(WorktreeFenceSlot {
-                mutex: Arc::new(tokio::sync::Mutex::new(())),
-                waiters: AtomicUsize::new(0),
-                waiter_notify: tokio::sync::Notify::new(),
-            });
-            map.insert(key, Arc::downgrade(&fresh));
-            fresh
-        }
-    };
-    let guard = {
-        slot.waiters.fetch_add(1, Ordering::AcqRel);
-        let _waiter = WaiterCountGuard(Arc::clone(&slot));
-        slot.waiter_notify.notify_waiters();
-        slot.mutex.clone().lock_owned().await
-    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (worktree, git_dir, common_dir);
+        return Err(unsupported());
+    }
     #[cfg(target_os = "linux")]
-    let inotify_fd = {
+    {
+        let canon = std::fs::canonicalize(worktree).map_err(|_| unsupported())?;
+        let key = worktree_lock_key(&canon)?;
+        let slot = {
+            let mut map = adopt_worktree_fences().lock();
+            if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(WorktreeFenceSlot {
+                    mutex: Arc::new(tokio::sync::Mutex::new(())),
+                    waiters: AtomicUsize::new(0),
+                    waiter_notify: tokio::sync::Notify::new(),
+                });
+                map.insert(key, Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        let mut setup_cleanup = SlotSetupCleanup {
+            key,
+            slot: Some(Arc::clone(&slot)),
+            armed: true,
+        };
+        let guard = {
+            slot.waiters.fetch_add(1, Ordering::AcqRel);
+            let _waiter = WaiterCountGuard(Arc::clone(&slot));
+            slot.waiter_notify.notify_waiters();
+            slot.mutex.clone().lock_owned().await
+        };
         let wt = canon.clone();
         let gd = git_dir.map(std::path::Path::to_path_buf);
         let cd = common_dir.map(std::path::Path::to_path_buf);
-        Some(
+        let inotify_fd = Some(
             tokio::task::spawn_blocking(move || {
                 init_adopt_inotify_watches(&wt, gd.as_deref(), cd.as_deref())
             })
             .await
             .map_err(|_| unsupported())??,
-        )
-    };
-    #[cfg(not(target_os = "linux"))]
-    let _ = (git_dir, common_dir);
-    Ok(Arc::new(AdoptWorkspaceFenceGuard {
-        key,
-        _slot: Some(slot),
-        _guard: Some(guard),
-        active: AtomicBool::new(true),
-        tripped: AtomicBool::new(false),
-        #[cfg(target_os = "linux")]
-        inotify_fd,
-    }))
+        );
+        setup_cleanup.armed = false;
+        setup_cleanup.slot.take();
+        Ok(Arc::new(AdoptWorkspaceFenceGuard {
+            key,
+            _slot: Some(slot),
+            _guard: Some(guard),
+            active: AtomicBool::new(true),
+            tripped: AtomicBool::new(false),
+            inotify_fd,
+        }))
+    }
 }
 
 /// Acquires the exclusive per-worktree [`AdoptWorkspaceFenceGuard`] keyed by canonical worktree `(dev, ino)`.
@@ -1898,29 +1971,23 @@ fn worktree_tree_fingerprint(
     worktree_tree_fingerprint_with_cap(worktree, MAX_ADOPT_TREE_ENTRIES, &mut visited)
 }
 
-/// Off-lock `O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK` metadata-only worktree tree fingerprint.
-/// Aborts immediately during `read_dir` enumeration BEFORE pushing or sorting once `max_entries` is exceeded.
-/// Never opens regular files or FIFOs, and never runs inside the SQLite writer tx.
 #[cfg(unix)]
-fn worktree_tree_fingerprint_with_cap(
-    worktree: &std::path::Path,
+fn walk_tree_fingerprint_dir(
+    dir_fd: std::os::fd::OwnedFd,
+    prefix: &std::path::Path,
+    depth: usize,
     max_entries: usize,
-    visited_out: &mut usize,
-) -> Result<String, crate::error::Rejection> {
+    visited: &mut usize,
+    hasher: &mut sha2::Sha256,
+) -> Result<(), crate::error::Rejection> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
     use sha2::Digest;
     use std::os::unix::ffi::OsStrExt;
 
-    let root_fd = open_dir_nofollow_from_root(worktree)?;
     let dir_flags =
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(b"akort-adopt-tree-v2\0");
-    let mut stack: Vec<(std::os::fd::OwnedFd, std::path::PathBuf, usize)> =
-        vec![(root_fd, std::path::PathBuf::new(), 0)];
-    let mut visited = 0usize;
-    while let Some((dir_fd, prefix, depth)) = stack.pop() {
-        let mut names: Vec<std::ffi::CString> = Vec::new();
+    let mut names: Vec<std::ffi::CString> = Vec::new();
+    {
         for entry in rustix::fs::Dir::read_from(&dir_fd).map_err(|_| unsupported())? {
             let entry = entry.map_err(|_| unsupported())?;
             let name = entry.file_name();
@@ -1930,39 +1997,64 @@ fn worktree_tree_fingerprint_with_cap(
             if prefix.as_os_str().is_empty() && name == c".git" {
                 continue;
             }
-            visited += 1;
-            *visited_out = visited;
-            if visited > max_entries {
+            *visited += 1;
+            if *visited > max_entries {
                 return Err(invalid());
             }
             names.push(name.to_owned());
         }
-        names.sort();
-        for name in names {
-            let rel = prefix.join(std::ffi::OsStr::from_bytes(name.as_bytes()));
-            let stat = statat(&dir_fd, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|_| unsupported())?;
-            hasher.update(b"E\0");
-            hasher.update(rel.as_os_str().as_encoded_bytes());
-            hasher.update([0]);
-            hasher.update(stat.st_mode.to_le_bytes());
-            hasher.update(stat.st_size.to_le_bytes());
-            hasher.update(stat.st_mtime.to_le_bytes());
-            hasher.update(stat.st_mtime_nsec.to_le_bytes());
-            hasher.update(stat.st_ctime.to_le_bytes());
-            hasher.update(stat.st_ctime_nsec.to_le_bytes());
-            hasher.update(stat.st_dev.to_le_bytes());
-            hasher.update(stat.st_ino.to_le_bytes());
-            if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-                if depth + 1 > MAX_ADOPT_TREE_DEPTH {
-                    return Err(invalid());
-                }
-                let child_fd = openat(&dir_fd, name.as_c_str(), dir_flags, Mode::empty())
-                    .map_err(|_| unsupported())?;
-                stack.push((child_fd, rel, depth + 1));
+    }
+    names.sort();
+    // `Dir` handle is dropped before recursing; at most one FD per depth level (`O(depth <= 32)`).
+    for name in names {
+        let rel = prefix.join(std::ffi::OsStr::from_bytes(name.as_bytes()));
+        let stat = statat(&dir_fd, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| unsupported())?;
+        hasher.update(b"E\0");
+        hasher.update(rel.as_os_str().as_encoded_bytes());
+        hasher.update([0]);
+        hasher.update(stat.st_mode.to_le_bytes());
+        hasher.update(stat.st_size.to_le_bytes());
+        hasher.update(stat.st_mtime.to_le_bytes());
+        hasher.update(stat.st_mtime_nsec.to_le_bytes());
+        hasher.update(stat.st_ctime.to_le_bytes());
+        hasher.update(stat.st_ctime_nsec.to_le_bytes());
+        hasher.update(stat.st_dev.to_le_bytes());
+        hasher.update(stat.st_ino.to_le_bytes());
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+            if depth + 1 > MAX_ADOPT_TREE_DEPTH {
+                return Err(invalid());
             }
+            let child_fd = openat(&dir_fd, name.as_c_str(), dir_flags, Mode::empty())
+                .map_err(|_| unsupported())?;
+            walk_tree_fingerprint_dir(child_fd, &rel, depth + 1, max_entries, visited, hasher)?;
         }
     }
+    Ok(())
+}
+
+/// Off-lock `O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK` metadata-only worktree tree fingerprint.
+/// Aborts immediately during `read_dir` enumeration BEFORE pushing or sorting once `max_entries` is exceeded.
+/// Keeps at most `O(depth <= 32)` open FDs, never opens regular files or FIFOs, and never runs inside the SQLite writer tx.
+#[cfg(unix)]
+fn worktree_tree_fingerprint_with_cap(
+    worktree: &std::path::Path,
+    max_entries: usize,
+    visited_out: &mut usize,
+) -> Result<String, crate::error::Rejection> {
+    use sha2::Digest;
+
+    let root_fd = open_dir_nofollow_from_root(worktree)?;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"akort-adopt-tree-v2\0");
+    walk_tree_fingerprint_dir(
+        root_fd,
+        std::path::Path::new(""),
+        0,
+        max_entries,
+        visited_out,
+        &mut hasher,
+    )?;
     Ok(hex::encode(hasher.finalize()))
 }
 

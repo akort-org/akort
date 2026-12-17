@@ -2265,13 +2265,15 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
         .expect("adopt after nested ui edit");
     assert_rejected(&adopt_dirty_nested, IssueCode::GateBlocked);
 
-    // Revert the nested UI file, then prove advancing the agent's turn after collection is rejected in writer tx.
+    // Revert the nested UI file, then prove advancing the agent's turn after collection is rejected in writer tx
+    // WITH a live clean fence held (so rejection proves the turn-stamp check, not missing-fence rejection).
+    use akort_daemon::mesh::bundle::EditFence;
     std::fs::write(
         repo.join("web/src/nested/Clean.tsx"),
         "export const clean = 1;\n",
     )
     .expect("revert nested clean");
-    let (clean_ev, _clean_fence) =
+    let (clean_ev, clean_fence) =
         plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("toctou-node"))
             .await
             .expect("clean evidence");
@@ -2287,8 +2289,10 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     })
     .await
     .expect("advance agent turn");
+    assert!(clean_fence.still_held().is_ok());
+    let turn_fence = std::sync::Arc::clone(&clean_fence);
     let turn_err = host(&daemon, move |tx| {
-        plan_engine::adopt_agent(
+        plan_engine::adopt_agent_fenced(
             tx,
             &owner(),
             &AdoptRequest {
@@ -2297,21 +2301,24 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
                 mission_id: ids::MISSION_LIVE,
             },
             &clean_ev,
+            Some(turn_fence.as_ref()),
         )
     })
     .await
     .expect_err("agent turn advancement after collection must be rejected");
     assert_eq!(code(&turn_err), Some(IssueCode::RevisionConflict));
-    drop(_clean_fence);
+    drop(clean_fence);
 
-    // Stale observed_node_revision on real evidence also fails closed inside writer tx.
-    let (mut stale_rev, _stale_fence) =
+    // Stale observed_node_revision on real evidence also fails closed inside writer tx with a live clean fence.
+    let (mut stale_rev, stale_fence) =
         plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("toctou-node"))
             .await
             .expect("real evidence after turn");
     stale_rev.observed_node_revision = Some(999);
+    assert!(stale_fence.still_held().is_ok());
+    let rev_fence = std::sync::Arc::clone(&stale_fence);
     let rev_err = host(&daemon, move |tx| {
-        plan_engine::adopt_agent(
+        plan_engine::adopt_agent_fenced(
             tx,
             &owner(),
             &AdoptRequest {
@@ -2320,12 +2327,13 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
                 mission_id: ids::MISSION_LIVE,
             },
             &stale_rev,
+            Some(rev_fence.as_ref()),
         )
     })
     .await
     .expect_err("stale node revision must be rejected");
     assert_eq!(code(&rev_err), Some(IssueCode::RevisionConflict));
-    drop(_stale_fence);
+    drop(stale_fence);
     daemon.shutdown();
 
     // 3. Linked git worktree: rewriting `.git` pointer file in place after real collection is caught in writer tx.
@@ -2369,18 +2377,19 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     );
     add_node(&daemon_wt, "linked-node", v1::PlanNodeKind::Lane).await;
     let orig_dot_git = std::fs::read(linked_wt.join(".git")).expect("read orig .git");
-    let (linked_ev, _linked_fence) =
+    let (linked_ev, linked_fence) =
         plan_engine::collect_adopt_evidence(&daemon_wt, ids::AGENT_QUALITY, Some("linked-node"))
             .await
             .expect("real linked worktree evidence");
-    // Swap the linked worktree's `.git` pointer file in place to another repo's gitdir.
+    // Swap the linked worktree's `.git` pointer file in place to another repo's gitdir while holding live fence.
     std::fs::write(
         linked_wt.join(".git"),
         format!("gitdir: {}\n", other_git.display()),
     )
     .expect("rewrite .git pointer");
+    let swap_fence = std::sync::Arc::clone(&linked_fence);
     let swap_err = host(&daemon_wt, move |tx| {
-        plan_engine::adopt_agent(
+        plan_engine::adopt_agent_fenced(
             tx,
             &owner(),
             &AdoptRequest {
@@ -2389,13 +2398,14 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
                 mission_id: ids::MISSION_LIVE,
             },
             &linked_ev,
+            Some(swap_fence.as_ref()),
         )
     })
     .await
     .expect_err("rewritten .git pointer must be rejected");
     assert_eq!(code(&swap_err), Some(IssueCode::RevisionConflict));
     assert!(!snapshot(&daemon_wt, "linked-node").1);
-    drop(_linked_fence);
+    drop(linked_fence);
 
     // While `.git` points to `other-repo`, EVEN a fresh collection + AdoptAgent MUST be rejected.
     let fresh_repointed_err =
