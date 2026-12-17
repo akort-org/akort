@@ -1,6 +1,5 @@
 //! Host identity (T4): ed25519, Noise and sealing statics plus the TLS leaf, persisted 0600 under the state dir.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -290,16 +289,12 @@ impl HostKeys {
     /// Loads `<state_dir>/mesh/host_keys`, creating it on first boot; a corrupt or group/world-readable file fails closed.
     pub fn load_or_create(state_dir: &Path) -> Result<Self, DaemonError> {
         let path = Self::path(state_dir);
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let bytes = Zeroizing::new(bytes);
-                check_private(&path)?;
-                Ok(Self {
-                    path: Some(path),
-                    ..Self::decode(&bytes)?
-                })
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        match read_private(&path)? {
+            Some(bytes) => Ok(Self {
+                path: Some(path),
+                ..Self::decode(&bytes)?
+            }),
+            None => {
                 let keys = Self::generate()?;
                 write_private(&path, &keys.encode())?;
                 Ok(Self {
@@ -307,7 +302,662 @@ impl HostKeys {
                     ..keys
                 })
             }
-            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// Reads the key file after verifying it is private; `None` when it does not exist yet.
+#[cfg(unix)]
+fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, DaemonError> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let bytes = Zeroizing::new(bytes);
+            check_private(path)?;
+            Ok(Some(bytes))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(windows)]
+fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, DaemonError> {
+    win_private::read_verified(path)
+}
+
+#[cfg(windows)]
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
+    win_private::write(path, bytes)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_private(_path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, DaemonError> {
+    Err(unsupported_privacy())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn write_private(_path: &Path, _bytes: &[u8]) -> Result<(), DaemonError> {
+    Err(unsupported_privacy())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn unsupported_privacy() -> DaemonError {
+    DaemonError::Unsupported(
+        "persistent host-key file privacy enforcement requires Unix or Windows".into(),
+    )
+}
+
+/// SDDL for a protected (non-inheriting) DACL that grants full access to `sid` alone, owned by `sid`.
+#[cfg(any(windows, test))]
+fn owner_only_sddl(sid: &str, container: bool) -> Result<String, DaemonError> {
+    let well_formed = sid.strip_prefix("S-").is_some_and(|rest| {
+        rest.split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    });
+    if !well_formed {
+        return Err(DaemonError::Invalid(format!(
+            "malformed Windows SID {sid:?}"
+        )));
+    }
+    let inherit = if container { "OICI" } else { "" };
+    Ok(format!("O:{sid}D:P(A;{inherit};FA;;;{sid})"))
+}
+
+/// Byte length of an ACE's SID given its SubAuthorityCount, or `None` when it would overrun the ACE.
+#[cfg(any(windows, test))]
+fn ace_sid_extent(ace_size: usize, sid_offset: usize, sub_authority_count: u8) -> Option<usize> {
+    if sub_authority_count > 15 {
+        return None;
+    }
+    let avail = ace_size.checked_sub(sid_offset)?;
+    let needed = 8 + usize::from(sub_authority_count) * 4;
+    (needed <= avail).then_some(needed)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win_private {
+    use std::ffi::{OsStr, c_void};
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
+
+    use windows_sys::Win32::Foundation::{
+        ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
+        GetSecurityDescriptorControl, GetTokenInformation, IsValidSid, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+        TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfo,
+        GetFileInformationByHandle, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+        OPEN_EXISTING, READ_CONTROL, SetFileInformationByHandle, VOLUME_NAME_DOS,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use zeroize::Zeroizing;
+
+    use super::owner_only_sddl;
+    use crate::error::DaemonError;
+
+    /// `ACCESS_ALLOWED_ACE_TYPE` lives behind the unused `Win32_System_SystemServices` feature.
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    /// `FILE_PERSISTENT_ACLS` lives behind the same unused feature.
+    const FILE_PERSISTENT_ACLS: u32 = 0x8;
+
+    struct LocalGuard(*mut c_void);
+
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: the pointer was LocalAlloc'd by a successful Win32 call and is freed exactly once.
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    /// The current user's SID, both raw (inside the owned `TOKEN_USER` buffer) and as a string.
+    struct CurrentUser {
+        token_user: Vec<u64>,
+        sid_string: String,
+    }
+
+    impl CurrentUser {
+        fn query() -> Result<Self, DaemonError> {
+            let mut raw: HANDLE = std::ptr::null_mut();
+            // SAFETY: GetCurrentProcess returns a pseudo-handle; `raw` is a valid out-pointer.
+            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+                return Err(os_error("OpenProcessToken"));
+            }
+            // SAFETY: OpenProcessToken succeeded, so `raw` is an owned handle closed exactly once.
+            let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+            let mut len = 0u32;
+            // SAFETY: a null buffer with length 0 only queries the required size into `len`.
+            unsafe {
+                GetTokenInformation(
+                    token.as_raw_handle(),
+                    TokenUser,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut len,
+                )
+            };
+            if len == 0 {
+                return Err(os_error("GetTokenInformation(size)"));
+            }
+            let mut token_user = vec![0u64; (len as usize).div_ceil(8)];
+            // SAFETY: `token_user` is 8-aligned and at least `len` bytes, as TOKEN_USER requires.
+            if unsafe {
+                GetTokenInformation(
+                    token.as_raw_handle(),
+                    TokenUser,
+                    token_user.as_mut_ptr().cast(),
+                    len,
+                    &mut len,
+                )
+            } == 0
+            {
+                return Err(os_error("GetTokenInformation(TokenUser)"));
+            }
+            let mut user = Self {
+                token_user,
+                sid_string: String::new(),
+            };
+            let mut text: *mut u16 = std::ptr::null_mut();
+            // SAFETY: `user.sid()` points into the live `token_user` buffer; `text` is a valid out-pointer.
+            if unsafe { ConvertSidToStringSidW(user.sid(), &mut text) } == 0 {
+                return Err(os_error("ConvertSidToStringSidW"));
+            }
+            let _text = LocalGuard(text.cast());
+            // SAFETY: ConvertSidToStringSidW returns a NUL-terminated UTF-16 string.
+            let units = unsafe { std::slice::from_raw_parts(text, wcslen(text)) };
+            user.sid_string = String::from_utf16(units)
+                .map_err(|_| DaemonError::Invalid("SID string is not UTF-16".into()))?;
+            Ok(user)
+        }
+
+        fn sid(&self) -> PSID {
+            // SAFETY: `token_user` holds a TOKEN_USER filled by GetTokenInformation; its SID points into the same buffer.
+            unsafe { (*self.token_user.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        }
+
+        fn owns(&self, sid: PSID) -> bool {
+            // SAFETY: both SIDs are valid for the duration of the call; EqualSid only reads them.
+            !sid.is_null() && unsafe { EqualSid(sid, self.sid()) } != 0
+        }
+    }
+
+    /// A self-relative security descriptor from SDDL, freed on drop.
+    struct Descriptor(LocalGuard);
+
+    impl Descriptor {
+        fn from_sddl(sddl: &str) -> Result<Self, DaemonError> {
+            let sddl = wide(sddl.as_ref());
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            // SAFETY: `sddl` is NUL-terminated; `sd` is a valid out-pointer and the size is optional.
+            if unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(os_error(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                ));
+            }
+            Ok(Self(LocalGuard(sd)))
+        }
+
+        fn attributes(&self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: self.0.0,
+                bInheritHandle: 0,
+            }
+        }
+    }
+
+    fn os_error(what: &str) -> DaemonError {
+        let error = io::Error::last_os_error();
+        DaemonError::Io(io::Error::new(error.kind(), format!("{what}: {error}")))
+    }
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Safety: `text` must point to a NUL-terminated UTF-16 string.
+    unsafe fn wcslen(text: *const u16) -> usize {
+        // SAFETY: the caller guarantees a terminator, so every read up to it is in bounds.
+        (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count()
+    }
+
+    fn invalid(path: &Path, why: &str) -> DaemonError {
+        DaemonError::Invalid(format!(
+            "{}: {why}; host keys must be owner-only",
+            path.display()
+        ))
+    }
+
+    /// Opens `path` itself (never a reparse target) and returns it with its attributes.
+    fn open_no_follow(path: &Path, access: u32, share: u32, flags: u32) -> io::Result<(File, u32)> {
+        let name = wide(path.as_os_str());
+        // SAFETY: `name` is NUL-terminated; no security attributes or template handle are passed.
+        let raw = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                access,
+                share,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | flags,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: CreateFileW succeeded, so `raw` is an owned handle that `File` closes exactly once.
+        let file = unsafe { File::from_raw_handle(raw) };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `file` is a live handle and `info` a valid out-pointer.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((file, info.dwFileAttributes))
+    }
+
+    /// Verifies owner, protection and every ACE of `file`'s DACL against the current user.
+    fn verify_owner_only(file: &File, path: &Path, user: &CurrentUser) -> Result<(), DaemonError> {
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `file` is a live handle opened with READ_CONTROL; all out-pointers are valid.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32).into());
+        }
+        let _sd = LocalGuard(sd);
+        if !user.owns(owner) {
+            return Err(invalid(path, "not owned by the current user"));
+        }
+        let (mut control, mut revision) = (0u16, 0u32);
+        // SAFETY: `sd` is the live descriptor returned above; out-pointers are valid.
+        if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } == 0 {
+            return Err(os_error("GetSecurityDescriptorControl"));
+        }
+        if control & SE_DACL_PRESENT == 0 || dacl.is_null() {
+            return Err(invalid(path, "no DACL grants everyone access"));
+        }
+        if control & SE_DACL_PROTECTED == 0 {
+            return Err(invalid(path, "DACL inherits from its parent"));
+        }
+        let mut size = ACL_SIZE_INFORMATION::default();
+        // SAFETY: `dacl` points into the live descriptor; `size` is a correctly sized out-buffer.
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                (&raw mut size).cast(),
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return Err(os_error("GetAclInformation"));
+        }
+        if size.AceCount == 0 {
+            return Err(invalid(path, "empty DACL"));
+        }
+        let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        for index in 0..size.AceCount {
+            let mut ace: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `index` < AceCount of the live `dacl`; `ace` is a valid out-pointer.
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+                return Err(os_error("GetAce"));
+            }
+            // SAFETY: GetAce returns a pointer to an ACE inside the DACL, which starts with an ACE_HEADER.
+            let header = unsafe { ace.cast::<ACE_HEADER>().read_unaligned() };
+            if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
+                return Err(invalid(path, "DACL holds a non-allow ACE"));
+            }
+            let ace_size = usize::from(header.AceSize);
+            if ace_size < sid_offset + 8 {
+                return Err(invalid(path, "truncated ACE"));
+            }
+            // SAFETY: AceSize >= sid_offset + 8, so the SID's SubAuthorityCount byte lies within this ACE.
+            let sub_authority_count = unsafe { *ace.cast::<u8>().add(sid_offset + 1) };
+            let Some(expected_sid_len) =
+                super::ace_sid_extent(ace_size, sid_offset, sub_authority_count)
+            else {
+                return Err(invalid(path, "ACE SID overruns its ACE"));
+            };
+            // SAFETY: sid_offset < AceSize, so SidStart lies within this ACE.
+            let sid: PSID = unsafe { ace.cast::<u8>().add(sid_offset) }.cast();
+            // SAFETY: ace_sid_extent proved the whole SID (header and sub-authorities) lies within the ACE.
+            let sid_fits = unsafe { IsValidSid(sid) } != 0
+                && unsafe { GetLengthSid(sid) } as usize == expected_sid_len;
+            if !sid_fits {
+                return Err(invalid(path, "malformed ACE SID"));
+            }
+            if !user.owns(sid) {
+                return Err(invalid(path, "DACL grants access to another principal"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies and reads the key file through one handle, so no path swap can slip in between.
+    pub(super) fn read_verified(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, DaemonError> {
+        let (mut file, attributes) =
+            match open_no_follow(path, GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, 0) {
+                Ok(opened) => opened,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+        if attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(invalid(path, "not a regular file"));
+        }
+        verify_volume_persistent_acls(&file, path)?;
+        verify_owner_only(&file, path, &CurrentUser::query()?)?;
+        let mut bytes = Zeroizing::new(Vec::new());
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    /// Creates `dir` with an owner-only DACL if missing, then returns a handle to it once it is a real directory.
+    fn ensure_private_dir(dir: &Path, user: &CurrentUser) -> Result<File, DaemonError> {
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let sd = Descriptor::from_sddl(&owner_only_sddl(&user.sid_string, true)?)?;
+        let sa = sd.attributes();
+        let name = wide(dir.as_os_str());
+        // SAFETY: `name` is NUL-terminated and `sa` with its descriptor outlives the call.
+        if unsafe { CreateDirectoryW(name.as_ptr(), &sa) } == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+                return Err(error.into());
+            }
+        }
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let (handle, attributes) = open_no_follow(dir, 0, share, FILE_FLAG_BACKUP_SEMANTICS)?;
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        {
+            return Err(invalid(dir, "not a real directory"));
+        }
+        Ok(handle)
+    }
+
+    /// The normalized `\\?\`-prefixed path of an open handle, without its NUL.
+    fn final_path(file: &File) -> io::Result<Vec<u16>> {
+        let mut buf = vec![0u16; 260];
+        loop {
+            // SAFETY: `file` is a live handle and `buf` holds `buf.len()` writable UTF-16 units.
+            let len = unsafe {
+                GetFinalPathNameByHandleW(
+                    file.as_raw_handle(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                )
+            } as usize;
+            if len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if len < buf.len() {
+                buf.truncate(len);
+                return Ok(buf);
+            }
+            buf.resize(len, 0);
+        }
+    }
+
+    /// Refuses volumes (e.g. FAT/exFAT) that silently drop the owner-only DACL.
+    fn verify_volume_persistent_acls(file: &File, path: &Path) -> Result<(), DaemonError> {
+        let mut fs_flags = 0u32;
+        // SAFETY: `file` is a live handle; only the flags out-pointer is non-null and every buffer size is 0.
+        if unsafe {
+            GetVolumeInformationByHandleW(
+                file.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut fs_flags,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0
+        {
+            return Err(os_error("GetVolumeInformationByHandleW"));
+        }
+        if fs_flags & FILE_PERSISTENT_ACLS == 0 {
+            return Err(DaemonError::Unsupported(format!(
+                "{} is on a volume without persistent Windows ACL support",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Deletes the file when its last handle closes; needs the DELETE access `create_private` requests.
+    fn mark_delete_on_close(file: &File) -> io::Result<()> {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: `file` is a live handle and `info` a correctly sized FILE_DISPOSITION_INFO.
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Renames the open file to `dir`'s absolute path + `target_name` (a bare name would resolve against the CWD).
+    fn rename_by_handle(file: &File, dir: &File, target_name: &OsStr) -> io::Result<()> {
+        let target: Vec<u16> = target_name.encode_wide().collect();
+        let is_bare = !target.is_empty()
+            && target != [u16::from(b'.')]
+            && target != [u16::from(b'.'); 2]
+            && !target
+                .iter()
+                .any(|&u| u == u16::from(b'\\') || u == u16::from(b'/') || u == u16::from(b':'));
+        if !is_bare {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rename target must be a bare file name",
+            ));
+        }
+        let mut name = final_path(dir)?;
+        if name.last() != Some(&u16::from(b'\\')) {
+            name.push(u16::from(b'\\'));
+        }
+        name.extend_from_slice(&target);
+        let name_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let bytes = (name_offset + (name.len() + 1) * 2).max(size_of::<FILE_RENAME_INFO>());
+        let mut buf = vec![0u64; bytes.div_ceil(8)];
+        let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: `buf` is 8-aligned, zeroed and large enough for the header plus the NUL-terminated name.
+        unsafe {
+            (*info).Anonymous.ReplaceIfExists = true;
+            (*info).RootDirectory = std::ptr::null_mut();
+            (*info).FileNameLength = (name.len() * 2) as u32;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                info.cast::<u8>().add(name_offset).cast::<u16>(),
+                name.len(),
+            );
+        }
+        // SAFETY: `file` is a live handle opened with DELETE; `info` spans `bytes` initialized bytes.
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileRenameInfo,
+                info.cast(),
+                bytes as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Creates `tmp` born private: CREATE_NEW refuses anything already there, links included.
+    fn create_private(tmp: &Path, sd: &Descriptor) -> io::Result<File> {
+        let sa = sd.attributes();
+        let name = wide(tmp.as_os_str());
+        // SAFETY: `name` is NUL-terminated and `sa` with its descriptor outlives the call.
+        let raw = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_WRITE | READ_CONTROL | DELETE | FILE_READ_ATTRIBUTES,
+                0,
+                &sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: CreateFileW succeeded, so `raw` is an owned handle that `File` closes exactly once.
+        Ok(unsafe { File::from_raw_handle(raw) })
+    }
+
+    pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
+        write_with_verify(path, bytes, |file, tmp, user| {
+            verify_volume_persistent_acls(file, tmp)?;
+            verify_owner_only(file, tmp, user)
+        })
+    }
+
+    /// Verifies the exclusively held temp handle before any secret byte, then renames that same handle over `path`.
+    fn write_with_verify(
+        path: &Path,
+        bytes: &[u8],
+        verify: impl FnOnce(&File, &Path, &CurrentUser) -> Result<(), DaemonError>,
+    ) -> Result<(), DaemonError> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| super::corrupt("no parent directory"))?;
+        let target = path
+            .file_name()
+            .ok_or_else(|| super::corrupt("no file name"))?;
+        let user = CurrentUser::query()?;
+        let dir_handle = ensure_private_dir(dir, &user)?;
+        let sd = Descriptor::from_sddl(&owner_only_sddl(&user.sid_string, false)?)?;
+        let tmp = dir.join(format!(
+            "{}.{}.tmp",
+            super::HOST_KEYS_FILE,
+            uuid::Uuid::now_v7()
+        ));
+        let mut file = create_private(&tmp, &sd)?;
+        let published = verify(&file, &tmp, &user).and_then(|()| {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            rename_by_handle(&file, &dir_handle, target)?;
+            Ok(())
+        });
+        if published.is_err() {
+            let _ = mark_delete_on_close(&file);
+        }
+        drop(file);
+        published
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn windows_write_rejects_unverified_acl_before_writing_secret_bytes() {
+            let dir = std::env::temp_dir().join(format!("akort-hk-win-{}", uuid::Uuid::now_v7()));
+            let path = dir
+                .join(super::super::HOST_KEYS_DIR)
+                .join(super::super::HOST_KEYS_FILE);
+            let result = write_with_verify(&path, b"secret", |file, _, _| {
+                assert_eq!(
+                    file.metadata()?.len(),
+                    0,
+                    "no secret bytes before verification"
+                );
+                Err(DaemonError::Unsupported("unverified".into()))
+            });
+            assert!(matches!(result, Err(DaemonError::Unsupported(_))));
+            assert!(!path.exists());
+            let leftovers: Vec<_> = std::fs::read_dir(path.parent().expect("dir"))
+                .expect("read dir")
+                .map(|entry| entry.expect("entry").file_name())
+                .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn windows_write_lands_in_state_dir_not_cwd_and_replaces() {
+            let base = std::env::temp_dir().join(format!("akort-hk-cwd-{}", uuid::Uuid::now_v7()));
+            let (state, cwd) = (base.join("state"), base.join("cwd"));
+            std::fs::create_dir_all(&state).expect("state dir");
+            std::fs::create_dir_all(&cwd).expect("cwd dir");
+            let previous = std::env::current_dir().expect("current dir");
+            std::env::set_current_dir(&cwd).expect("chdir");
+            let path = state
+                .join(super::super::HOST_KEYS_DIR)
+                .join(super::super::HOST_KEYS_FILE);
+            let reload = |path: &Path| read_verified(path).expect("read").expect("exists");
+            write(&path, b"first").expect("create");
+            assert_eq!(&reload(&path)[..], b"first");
+            write(&path, b"second, longer").expect("replace");
+            assert_eq!(&reload(&path)[..], b"second, longer");
+            let names = |dir: &Path| -> Vec<_> {
+                std::fs::read_dir(dir)
+                    .expect("read dir")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect()
+            };
+            assert!(names(&cwd).is_empty(), "CWD got {:?}", names(&cwd));
+            assert_eq!(
+                names(path.parent().expect("mesh")),
+                [std::ffi::OsString::from(super::super::HOST_KEYS_FILE)]
+            );
+            std::env::set_current_dir(previous).expect("restore cwd");
+            let _ = std::fs::remove_dir_all(base);
         }
     }
 }
@@ -326,12 +976,10 @@ fn check_private(path: &Path) -> Result<(), DaemonError> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn check_private(_path: &Path) -> Result<(), DaemonError> {
-    Ok(())
-}
-
+#[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let dir = path
         .parent()
         .ok_or_else(|| corrupt("no parent directory"))?;
@@ -339,23 +987,14 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
     let tmp = path.with_extension("tmp");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        options.mode(0o600);
-    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    options.mode(0o600);
     let mut file = options.open(&tmp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
     std::fs::rename(&tmp, path)?;
-    #[cfg(unix)]
     std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
@@ -666,6 +1305,36 @@ mod tests {
         assert_eq!(first.tls_leaf.spki_sha256, second.tls_leaf.spki_sha256);
         assert_eq!(first.tls_leaf.key_der, second.tls_leaf.key_der);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn owner_only_sddl_is_protected_and_single_principal() {
+        let sid = "S-1-5-21-1004336348-1177238915-682003330-512";
+        assert_eq!(
+            owner_only_sddl(sid, false).expect("file"),
+            format!("O:{sid}D:P(A;;FA;;;{sid})")
+        );
+        assert_eq!(
+            owner_only_sddl(sid, true).expect("dir"),
+            format!("O:{sid}D:P(A;OICI;FA;;;{sid})")
+        );
+        for bad in ["", "S-", "S-1--5", "S-1-5)(A;;FA;;;WD", "WD"] {
+            assert!(owner_only_sddl(bad, false).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ace_sid_extent_rejects_truncated_and_oversized_sids() {
+        assert_eq!(ace_sid_extent(36, 8, 5), Some(28));
+        assert_eq!(ace_sid_extent(16, 8, 0), Some(8));
+        assert_eq!(ace_sid_extent(35, 8, 5), None, "one byte short");
+        assert_eq!(ace_sid_extent(4, 8, 0), None, "ACE smaller than SidStart");
+        assert_eq!(
+            ace_sid_extent(1024, 8, 16),
+            None,
+            "more than 15 sub-authorities"
+        );
+        assert_eq!(ace_sid_extent(1024, 8, 15), Some(68));
     }
 
     #[test]

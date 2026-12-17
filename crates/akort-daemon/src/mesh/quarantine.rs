@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
@@ -517,8 +516,58 @@ fn is_sha(value: &str) -> bool {
 }
 
 fn free_bytes(dir: &Path) -> Result<u64, DaemonError> {
-    let stat = rustix::fs::statvfs(dir).map_err(std::io::Error::from)?;
-    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    #[cfg(unix)]
+    {
+        let stat = rustix::fs::statvfs(dir).map_err(std::io::Error::from)?;
+        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Err(DaemonError::Unsupported(
+            "quarantine free-space statvfs check requires Unix".into(),
+        ))
+    }
+}
+
+/// Positioned read that never leaves the file's cursor moved on platforms where positioned I/O shares it.
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::io::{Seek, SeekFrom};
+        use std::os::windows::fs::FileExt;
+
+        let mut cursor = file;
+        let saved = cursor.stream_position()?;
+        let result = (|| {
+            let mut done = 0usize;
+            while done < buf.len() {
+                let read = FileExt::seek_read(file, &mut buf[done..], offset + done as u64)?;
+                if read == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                done += read;
+            }
+            Ok(())
+        })();
+        let restored = cursor.seek(SeekFrom::Start(saved)).map(drop);
+        result.and(restored)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, offset);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "positioned file reads are unsupported on this platform",
+        ))
+    }
 }
 
 /// Receive precheck: free space ≥ 2 × (bundle + 2 GiB expanded cap) on the `$Q` filesystem.
@@ -634,7 +683,7 @@ fn preflight_bundle(
         return Err(reject("bundle pack is truncated"));
     }
     let mut pack = [0u8; PACK_HEADER as usize];
-    file.read_exact_at(&mut pack, consumed)?;
+    read_exact_at(&file, &mut pack, consumed)?;
     let word = |at: usize| u32::from_be_bytes([pack[at], pack[at + 1], pack[at + 2], pack[at + 3]]);
     if &pack[..4] != b"PACK" || !matches!(word(4), 2 | 3) {
         return Err(reject("bundle payload is not a v2/v3 pack"));
@@ -692,7 +741,7 @@ impl PackIndex {
         if len < IDX_HEADER {
             return Err(reject("pack index is truncated"));
         }
-        file.read_exact_at(&mut head, 0)?;
+        read_exact_at(&file, &mut head, 0)?;
         if head[..8] != [0xff, b't', b'O', b'c', 0, 0, 0, 2] {
             return Err(reject("not a v2 pack index"));
         }
@@ -720,8 +769,7 @@ impl PackIndex {
 
     fn oid(&self, at: u32) -> Result<[u8; 20], DaemonError> {
         let mut oid = [0u8; 20];
-        self.file
-            .read_exact_at(&mut oid, IDX_HEADER + u64::from(at) * 20)?;
+        read_exact_at(&self.file, &mut oid, IDX_HEADER + u64::from(at) * 20)?;
         Ok(oid)
     }
 
@@ -744,8 +792,11 @@ impl PackIndex {
     fn offset(&self, at: u32) -> Result<u64, DaemonError> {
         let count = u64::from(self.count);
         let mut word = [0u8; 4];
-        self.file
-            .read_exact_at(&mut word, IDX_HEADER + count * 24 + u64::from(at) * 4)?;
+        read_exact_at(
+            &self.file,
+            &mut word,
+            IDX_HEADER + count * 24 + u64::from(at) * 4,
+        )?;
         let small = u32::from_be_bytes(word);
         if small & 0x8000_0000 == 0 {
             return Ok(u64::from(small));
@@ -756,13 +807,13 @@ impl PackIndex {
             return Err(reject("pack index large offset is out of range"));
         }
         let mut wide = [0u8; 8];
-        self.file.read_exact_at(&mut wide, table + large * 8)?;
+        read_exact_at(&self.file, &mut wide, table + large * 8)?;
         Ok(u64::from_be_bytes(wide))
     }
 
     fn pack_checksum(&self) -> Result<[u8; 20], DaemonError> {
         let mut sum = [0u8; 20];
-        self.file.read_exact_at(&mut sum, self.len - 2 * CHECKSUM)?;
+        read_exact_at(&self.file, &mut sum, self.len - 2 * CHECKSUM)?;
         Ok(sum)
     }
 }
@@ -800,8 +851,8 @@ fn verify_pair(dir: &Path, sha: &str) -> Result<PackIndex, DaemonError> {
         return Err(reject(format!("pack-{sha}.pack is truncated")));
     }
     let (mut head, mut trailer) = ([0u8; PACK_HEADER as usize], [0u8; 20]);
-    pack.read_exact_at(&mut head, 0)?;
-    pack.read_exact_at(&mut trailer, len - CHECKSUM)?;
+    read_exact_at(&pack, &mut head, 0)?;
+    read_exact_at(&pack, &mut trailer, len - CHECKSUM)?;
     let objects = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
     if &head[..4] != b"PACK" || hex::encode(trailer) != sha {
         return Err(reject(format!("pack-{sha}.pack does not match its name")));
@@ -825,7 +876,7 @@ fn verify_checksums(dir: &Path, sha: &str) -> Result<(), DaemonError> {
             .checked_sub(CHECKSUM)
             .ok_or_else(|| reject(format!("pack-{sha}.{ext} is truncated")))?;
         let mut trailer = [0u8; 20];
-        file.read_exact_at(&mut trailer, body)?;
+        read_exact_at(&file, &mut trailer, body)?;
         let mut hasher = Sha1::default();
         let mut buffer = vec![0u8; 64 * 1024];
         let mut input = (&file).take(body);
@@ -4012,5 +4063,32 @@ mod tests {
             truncated: true,
         };
         assert!(many.failure_reason().expect("reason").len() <= MAX_FAILURE_REASON);
+    }
+}
+
+#[cfg(test)]
+mod positioned_read_tests {
+    use super::read_exact_at;
+
+    #[test]
+    fn read_exact_at_reads_at_offset_and_preserves_cursor() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let path = std::env::temp_dir().join(format!("akort-reat-{}", uuid::Uuid::now_v7()));
+        std::fs::write(&path, b"0123456789").expect("write");
+        let mut file = std::fs::File::open(&path).expect("open");
+        file.seek(SeekFrom::Start(3)).expect("seek");
+        let mut buf = [0u8; 4];
+        read_exact_at(&file, &mut buf, 5).expect("read");
+        assert_eq!(&buf, b"5678");
+        let mut tail = [0u8; 2];
+        file.read_exact(&mut tail).expect("cursor preserved");
+        assert_eq!(&tail, b"34");
+        let saved_pos = file.stream_position().expect("position");
+        let err = read_exact_at(&file, &mut buf, 8).expect_err("short read");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(file.stream_position().expect("position"), saved_pos);
+        drop(file);
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -2,16 +2,30 @@ pub mod egress;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
+#[cfg(unix)]
 use command_fds::{CommandFdExt, FdMapping};
 use tokio::process::{Child, Command};
 use zeroize::Zeroizing;
 
 use crate::daemon::{AkortDaemon, SESSION_TOKEN_FILE, UNIX_SOCKET_FILE};
+use crate::process::cgroup::ProcsFd;
+
+#[cfg(unix)]
+pub type OwnedHandle = std::os::fd::OwnedFd;
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct OwnedHandle(());
+
+#[cfg(not(unix))]
+impl Default for OwnedHandle {
+    fn default() -> Self {
+        Self(())
+    }
+}
 
 pub const DEFAULT_BWRAP_BINARY: &str = "/usr/bin/bwrap";
 pub const ENV_AGENT_ID: &str = "AKORT_AGENT_ID";
@@ -67,6 +81,52 @@ pub enum NetworkMode {
 pub enum ContainmentMode {
     Contained,
     UncontainedOverride,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerPlatform {
+    Linux,
+    MacOs,
+    Windows,
+    Other,
+}
+
+impl WorkerPlatform {
+    pub const fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::Linux
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            Self::Other
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Linux => "Linux",
+            Self::MacOs => "macOS",
+            Self::Windows => "Windows",
+            Self::Other => "this platform",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainmentDecision {
+    /// Linux OS-level bwrap containment is required (probe and launch contained, or explicit override if bwrap unavailable).
+    RequireOsContainment,
+    /// Non-Linux (macOS/Windows) explicit local-trust opt-in is enabled.
+    LocalTrustUncontained { platform: WorkerPlatform },
 }
 
 #[derive(Debug, Clone)]
@@ -144,7 +204,7 @@ pub struct WorkerSandboxSpec {
     pub mcp_sock_path: Option<PathBuf>,
     pub agent_bearer_token: Option<Zeroizing<String>>,
     /// Sealed memfd from [`seal_agent_token`]; stays CLOEXEC in the daemon and is reopened per launch.
-    pub agent_token_fd: Option<Arc<OwnedFd>>,
+    pub agent_token_fd: Option<Arc<OwnedHandle>>,
     /// `akort-mcp-bridge` binary run inside the sandbox as the loopback egress forwarder.
     pub egress_forwarder: Option<PathBuf>,
     pub allow_uncontained_local_workers: bool,
@@ -153,7 +213,7 @@ pub struct WorkerSandboxSpec {
     pub env_allowlist: Vec<String>,
     pub extra_env: BTreeMap<String, String>,
     /// Handed to the program at fd [`INHERITED_CHILD_FD`]; at most one.
-    pub inherited_fds: Vec<Arc<OwnedFd>>,
+    pub inherited_fds: Vec<Arc<OwnedHandle>>,
     pub scope_join: Option<ScopeJoin>,
     /// Argv run in front of bubblewrap that places itself in its own cgroup and gates the exec (S7 `__lane-shim`).
     pub launcher_prefix: Vec<OsString>,
@@ -174,12 +234,12 @@ pub enum JoinOutcome {
 /// the launch records for its caller. One per launch attempt.
 #[derive(Clone)]
 pub struct ScopeJoin {
-    procs: Arc<OwnedFd>,
+    procs: Arc<ProcsFd>,
     outcome: Arc<OnceLock<JoinOutcome>>,
 }
 
 impl ScopeJoin {
-    pub fn new(procs: OwnedFd) -> Self {
+    pub fn new(procs: ProcsFd) -> Self {
         Self {
             procs: Arc::new(procs),
             outcome: Arc::default(),
@@ -268,7 +328,7 @@ impl WorkerSandboxSpec {
         self
     }
 
-    pub fn with_agent_token_fd(mut self, fd: OwnedFd) -> Self {
+    pub fn with_agent_token_fd(mut self, fd: OwnedHandle) -> Self {
         self.agent_token_fd = Some(Arc::new(fd));
         self
     }
@@ -304,7 +364,7 @@ impl WorkerSandboxSpec {
         self
     }
 
-    pub fn with_inherited_fd(mut self, fd: OwnedFd) -> Self {
+    pub fn with_inherited_fd(mut self, fd: OwnedHandle) -> Self {
         self.inherited_fds.push(Arc::new(fd));
         self
     }
@@ -359,11 +419,64 @@ pub struct ContainedChild {
 }
 
 impl ContainedChild {
-    /// SIGKILLs the launch's whole process group; the child leads it (`process_group(0)`).
+    /// Best-effort [`ContainedChild::try_kill_process_group`]; elsewhere than Unix the limitation is logged.
     pub fn kill_process_group(&self) {
-        if let Some(pid) = self.child.id() {
-            kill_process_group(pid);
+        #[cfg(unix)]
+        let _ = self.try_kill_process_group();
+        #[cfg(not(unix))]
+        if let Err(error) = self.try_kill_process_group() {
+            tracing::warn!(%error, "process-group termination is unsupported on this platform");
         }
+    }
+
+    /// SIGKILLs the launch's whole process group; the child leads it (`process_group(0)`).
+    #[cfg(unix)]
+    pub fn try_kill_process_group(&self) -> Result<(), ContainmentError> {
+        let Some(pgid) = self
+            .child
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .and_then(rustix::process::Pid::from_raw)
+        else {
+            return Ok(());
+        };
+        match rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(error) => Err(ContainmentError::Io(error.into())),
+        }
+    }
+
+    /// Terminates only the direct child through its owned handle and reports that descendants survive.
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    pub fn try_kill_process_group(&self) -> Result<(), ContainmentError> {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+        if let Some(handle) = self.child.raw_handle() {
+            // SAFETY: `handle` is the live process handle tokio owns for this child; neither call closes it.
+            if unsafe { TerminateProcess(handle as _, 1) } == 0 {
+                let error = std::io::Error::last_os_error();
+                // SAFETY: as above; a zero timeout only polls whether the process has already exited.
+                if unsafe { WaitForSingleObject(handle as _, 0) } != WAIT_OBJECT_0 {
+                    return Err(ContainmentError::Io(error));
+                }
+            }
+        }
+        Err(windows_group_kill_unsupported())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn try_kill_process_group(&self) -> Result<(), ContainmentError> {
+        Err(ContainmentError::ContainmentUnavailable {
+            reason: "process-group termination is unsupported on this platform".into(),
+        })
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_group_kill_unsupported() -> ContainmentError {
+    ContainmentError::ContainmentUnavailable {
+        reason: "process-group termination is unsupported on Windows without a Job Object; terminated direct child process only".into(),
     }
 }
 
@@ -380,8 +493,13 @@ struct Handshake {
 }
 
 /// The launcher's end of the status socket; dropping it unacked shuts the write side, so the trampoline exits.
+#[cfg(unix)]
 struct Ack(std::os::unix::net::UnixStream);
 
+#[cfg(not(unix))]
+struct Ack(());
+
+#[cfg(unix)]
 impl Ack {
     fn release(&self) -> Result<(), ContainmentError> {
         use std::io::Write;
@@ -393,6 +511,16 @@ impl Ack {
     }
 }
 
+#[cfg(not(unix))]
+impl Ack {
+    fn release(&self) -> Result<(), ContainmentError> {
+        Err(ContainmentError::ContainmentUnavailable {
+            reason: "Unix status socket handshake is unsupported on this platform".into(),
+        })
+    }
+}
+
+#[cfg(unix)]
 impl Drop for Ack {
     fn drop(&mut self) {
         let _ = self.0.shutdown(std::net::Shutdown::Write);
@@ -471,6 +599,7 @@ impl From<ContainedChild> for PendingLaunch {
     }
 }
 
+#[cfg(unix)]
 fn kill_process_group(pid: u32) {
     if let Some(pgid) = i32::try_from(pid)
         .ok()
@@ -482,7 +611,7 @@ fn kill_process_group(pid: u32) {
 
 /// Seals a bearer into a CLOEXEC memfd (offset 0) for [`WorkerSandboxSpec::with_agent_token_fd`].
 #[cfg(target_os = "linux")]
-pub fn seal_agent_token(token: &str) -> Result<OwnedFd, ContainmentError> {
+pub fn seal_agent_token(token: &str) -> Result<OwnedHandle, ContainmentError> {
     use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
     use std::io::{Seek, SeekFrom, Write};
     if token.is_empty() || token.contains(['\n', '\r', '\0']) {
@@ -499,7 +628,7 @@ pub fn seal_agent_token(token: &str) -> Result<OwnedFd, ContainmentError> {
     file.write_all(token.as_bytes())?;
     file.write_all(b"\n")?;
     file.seek(SeekFrom::Start(0))?;
-    let fd = OwnedFd::from(file);
+    let fd = OwnedHandle::from(file);
     fcntl_add_seals(
         &fd,
         SealFlags::SEAL | SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE,
@@ -509,7 +638,7 @@ pub fn seal_agent_token(token: &str) -> Result<OwnedFd, ContainmentError> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn seal_agent_token(_token: &str) -> Result<OwnedFd, ContainmentError> {
+pub fn seal_agent_token(_token: &str) -> Result<OwnedHandle, ContainmentError> {
     Err(ContainmentError::ContainmentUnavailable {
         reason: "sealed token fds require Linux memfd".into(),
     })
@@ -517,7 +646,7 @@ pub fn seal_agent_token(_token: &str) -> Result<OwnedFd, ContainmentError> {
 
 /// A fresh read-only open file description at offset 0, so repeated launches never share a read offset.
 #[cfg(target_os = "linux")]
-fn reopen_token_fd(fd: &OwnedFd) -> Result<OwnedFd, ContainmentError> {
+fn reopen_token_fd(fd: &OwnedHandle) -> Result<OwnedHandle, ContainmentError> {
     use std::os::fd::AsRawFd;
     let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
     rustix::fs::open(
@@ -529,7 +658,7 @@ fn reopen_token_fd(fd: &OwnedFd) -> Result<OwnedFd, ContainmentError> {
 }
 
 #[cfg(target_os = "linux")]
-fn launch_token_fd(spec: &WorkerSandboxSpec) -> Result<Option<OwnedFd>, ContainmentError> {
+fn launch_token_fd(spec: &WorkerSandboxSpec) -> Result<Option<OwnedHandle>, ContainmentError> {
     match (&spec.agent_bearer_token, &spec.agent_token_fd) {
         (Some(_), Some(_)) => Err(ContainmentError::InvalidSpec(
             "agent_bearer_token and agent_token_fd are mutually exclusive".into(),
@@ -555,12 +684,12 @@ fn uncontained_token(
 }
 
 #[cfg(target_os = "linux")]
-fn token_from_fd(fd: &OwnedFd) -> Result<Zeroizing<String>, ContainmentError> {
+fn token_from_fd(fd: &OwnedHandle) -> Result<Zeroizing<String>, ContainmentError> {
     read_token_secret(reopen_token_fd(fd)?)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn token_from_fd(_fd: &OwnedFd) -> Result<Zeroizing<String>, ContainmentError> {
+fn token_from_fd(_fd: &OwnedHandle) -> Result<Zeroizing<String>, ContainmentError> {
     Err(ContainmentError::ContainmentUnavailable {
         reason: "sealed token fds are Linux-only; pass agent_bearer_token for local-trust launches"
             .into(),
@@ -568,7 +697,7 @@ fn token_from_fd(_fd: &OwnedFd) -> Result<Zeroizing<String>, ContainmentError> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_token_secret(fd: OwnedFd) -> Result<Zeroizing<String>, ContainmentError> {
+fn read_token_secret(fd: OwnedHandle) -> Result<Zeroizing<String>, ContainmentError> {
     use std::io::Read;
     let mut raw = Zeroizing::new(String::new());
     std::fs::File::from(fd).read_to_string(&mut raw)?;
@@ -599,6 +728,8 @@ pub fn ensure_agent_socket_dir(
         std::fs::set_permissions(&sockets_root, std::fs::Permissions::from_mode(0o700))?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(not(unix))]
+    let _ = sockets_root;
     Ok(dir)
 }
 
@@ -1586,7 +1717,7 @@ fn scope_join_launcher() -> String {
 
 /// The launcher's `cgroup.procs` copy, refusing a [`ScopeJoin`] an earlier launch already used.
 #[cfg(target_os = "linux")]
-fn scope_join_fd(join: &ScopeJoin) -> Result<OwnedFd, ContainmentError> {
+fn scope_join_fd(join: &ScopeJoin) -> Result<OwnedHandle, ContainmentError> {
     if join.outcome().is_some() {
         return Err(ContainmentError::InvalidSpec(
             "a scope join is single-use".into(),
@@ -1665,6 +1796,7 @@ impl LaunchStatus {
 /// SIGKILLs a launch that never released its program and reaps it; the child leads its process group.
 fn kill_and_reap(mut child: Child) {
     let Some(pid) = child.id() else { return };
+    #[cfg(unix)]
     kill_process_group(pid);
     let _ = child.start_kill();
     await_killed_exit(pid);
@@ -1740,7 +1872,7 @@ fn spawn_bwrap_contained(
         args.push(key.into());
         args.push(value.into());
     }
-    let map = |fd: OwnedFd, child_fd: i32| FdMapping {
+    let map = |fd: OwnedHandle, child_fd: i32| FdMapping {
         parent_fd: fd,
         child_fd,
     };
@@ -1824,19 +1956,23 @@ fn spawn_uncontained(
     program_args: &[OsString],
     io: SpawnIo,
 ) -> Result<Child, ContainmentError> {
+    #[cfg(unix)]
+    let inherited = inherited_fd(spec)?;
+    #[cfg(not(unix))]
+    let _ = inherited_fd(spec)?;
     let mut cmd = prefixed_command(&spec.launcher_prefix, program);
     cmd.env_clear()
         .envs(env)
         .current_dir(&paths.worktree)
-        .args(program_args)
-        .process_group(0)
-        .stdin(io.stdin)
-        .stdout(io.stdout)
-        .stderr(io.stderr);
+        .args(program_args);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd.stdin(io.stdin).stdout(io.stdout).stderr(io.stderr);
     if let Some(token) = uncontained_token(spec)? {
         cmd.env(ENV_AGENT_TOKEN, token.as_str());
     }
-    if let Some(fd) = inherited_fd(spec)? {
+    #[cfg(unix)]
+    if let Some(fd) = inherited {
         cmd.fd_mappings(vec![FdMapping {
             parent_fd: fd,
             child_fd: INHERITED_CHILD_FD,
@@ -1847,12 +1983,24 @@ fn spawn_uncontained(
 }
 
 /// A per-launch duplicate of the inherited fd; command-fds dup2s it into [`INHERITED_CHILD_FD`] in the child.
-fn inherited_fd(spec: &WorkerSandboxSpec) -> Result<Option<OwnedFd>, ContainmentError> {
+#[cfg(unix)]
+fn inherited_fd(spec: &WorkerSandboxSpec) -> Result<Option<OwnedHandle>, ContainmentError> {
     Ok(spec
         .inherited_fds
         .first()
         .map(|fd| fd.try_clone())
         .transpose()?)
+}
+
+#[cfg(not(unix))]
+fn inherited_fd(spec: &WorkerSandboxSpec) -> Result<Option<OwnedHandle>, ContainmentError> {
+    if spec.inherited_fds.is_empty() {
+        Ok(None)
+    } else {
+        Err(ContainmentError::ContainmentUnavailable {
+            reason: "inherited file descriptors are unsupported on this platform".into(),
+        })
+    }
 }
 
 /// Marks every fd this process inherited from its parent CLOEXEC, once, before the first launch.
@@ -1912,14 +2060,83 @@ pub fn spawn_contained(
     args: &[impl AsRef<OsStr>],
     io: SpawnIo,
 ) -> Result<PendingLaunch, ContainmentError> {
-    let launched = spawn_contained_inner(policy, spec, program.as_ref(), args, io);
+    spawn_for_platform(
+        WorkerPlatform::current(),
+        policy,
+        spec,
+        program.as_ref(),
+        args,
+        io,
+    )
+}
+
+fn spawn_for_platform(
+    platform: WorkerPlatform,
+    policy: &ContainmentPolicy,
+    spec: &WorkerSandboxSpec,
+    program: &OsStr,
+    args: &[impl AsRef<OsStr>],
+    io: SpawnIo,
+) -> Result<PendingLaunch, ContainmentError> {
+    let launched = spawn_for_platform_inner(platform, policy, spec, program, args, io);
     if let (Err(_), Some(join)) = (&launched, &spec.scope_join) {
         join.settle(JoinOutcome::Refused);
     }
     launched
 }
 
-fn spawn_contained_inner(
+pub fn evaluate_worker_containment_policy(
+    platform: WorkerPlatform,
+    policy: &ContainmentPolicy,
+    spec: &WorkerSandboxSpec,
+) -> Result<ContainmentDecision, ContainmentError> {
+    if platform == WorkerPlatform::Linux {
+        return Ok(ContainmentDecision::RequireOsContainment);
+    }
+    let allow_local_trust =
+        policy.allow_uncontained_local_workers || spec.allow_uncontained_local_workers;
+    if !allow_local_trust {
+        return Err(ContainmentError::ContainmentUnavailable {
+            reason: format!(
+                "OS worker containment is unsupported on {}; explicitly enable allow_uncontained_local_workers for local-trust execution",
+                platform.label()
+            ),
+        });
+    }
+    if spec.scope_join.is_some() {
+        return Err(ContainmentError::JoinRefused {
+            reason: format!(
+                "lease scope joins require Linux cgroup v2 and bubblewrap, unsupported on {}",
+                platform.label()
+            ),
+        });
+    }
+    if spec.agent_token_fd.is_some() {
+        return Err(ContainmentError::ContainmentUnavailable {
+            reason: format!(
+                "sealed token fds require Linux memfd, unsupported on {}; pass agent_bearer_token for local-trust launches",
+                platform.label()
+            ),
+        });
+    }
+    if platform == WorkerPlatform::Windows && !spec.inherited_fds.is_empty() {
+        return Err(ContainmentError::ContainmentUnavailable {
+            reason: "inherited file descriptors are unsupported on Windows".into(),
+        });
+    }
+    if platform == WorkerPlatform::Windows
+        && (spec.mcp_sock_path.is_some()
+            || matches!(spec.network_mode, NetworkMode::EgressProxy { .. }))
+    {
+        return Err(ContainmentError::ContainmentUnavailable {
+            reason: "Unix agent sockets are unsupported on Windows".into(),
+        });
+    }
+    Ok(ContainmentDecision::LocalTrustUncontained { platform })
+}
+
+fn spawn_for_platform_inner(
+    platform: WorkerPlatform,
     policy: &ContainmentPolicy,
     spec: &WorkerSandboxSpec,
     program: &OsStr,
@@ -1932,9 +2149,40 @@ fn spawn_contained_inner(
                 .into(),
         });
     }
+    let decision = evaluate_worker_containment_policy(platform, policy, spec)?;
     let paths = validate_spec(policy, spec)?;
     let env = collect_sandbox_env(spec, &paths);
     let program_args: Vec<OsString> = args.iter().map(|a| a.as_ref().to_owned()).collect();
+    match decision {
+        ContainmentDecision::LocalTrustUncontained { platform } => {
+            tracing::warn!(
+                audit = true,
+                agent_id = %spec.agent_id,
+                platform = platform.label(),
+                "launching uncontained local-trust worker because allow_uncontained_local_workers is explicitly enabled"
+            );
+            let child = spawn_uncontained(spec, &paths, &env, program, &program_args, io)?;
+            Ok(ContainedChild {
+                child,
+                mode: ContainmentMode::UncontainedOverride,
+            }
+            .into())
+        }
+        ContainmentDecision::RequireOsContainment => {
+            spawn_os_contained(policy, spec, &paths, &env, program, &program_args, io)
+        }
+    }
+}
+
+fn spawn_os_contained(
+    policy: &ContainmentPolicy,
+    spec: &WorkerSandboxSpec,
+    paths: &ValidatedPaths,
+    env: &BTreeMap<String, String>,
+    program: &OsStr,
+    program_args: &[OsString],
+    io: SpawnIo,
+) -> Result<PendingLaunch, ContainmentError> {
     #[cfg(target_os = "linux")]
     mark_inherited_fds_cloexec();
 
@@ -1943,7 +2191,7 @@ fn spawn_contained_inner(
             #[cfg(target_os = "linux")]
             {
                 let (child, status, ack) =
-                    spawn_bwrap_contained(policy, spec, &paths, &env, program, &program_args, io)?;
+                    spawn_bwrap_contained(policy, spec, paths, env, program, program_args, io)?;
                 Ok(PendingLaunch {
                     launched: Some(ContainedChild {
                         child,
@@ -1954,7 +2202,7 @@ fn spawn_contained_inner(
             }
             #[cfg(not(target_os = "linux"))]
             {
-                unreachable!("probe_containment_available only succeeds on Linux")
+                unreachable!("Linux OS containment requires a Linux host")
             }
         }
         Err(unavailable) => {
@@ -1974,7 +2222,7 @@ fn spawn_contained_inner(
                 reason = %unavailable,
                 "launching uncontained local worker because allow_uncontained_local_workers is explicitly enabled"
             );
-            let child = spawn_uncontained(spec, &paths, &env, program, &program_args, io)?;
+            let child = spawn_uncontained(spec, paths, env, program, program_args, io)?;
             Ok(ContainedChild {
                 child,
                 mode: ContainmentMode::UncontainedOverride,
@@ -2842,6 +3090,506 @@ mod tests {
             Err(ContainmentError::ContainmentUnavailable { .. })
         ));
         assert!(require_seccomp_program(build_seccomp_bpf()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod local_trust_policy_tests {
+    use super::*;
+
+    fn fixture() -> (PathBuf, PathBuf, PathBuf) {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let root = std::env::temp_dir().join(format!("aklt-{}", &id[id.len() - 12..]));
+        let state_dir = root.join("state");
+        let worktree = root.join("worktree");
+        let sock_dir = ensure_agent_socket_dir(&state_dir, "agent-w1").expect("sock dir");
+        std::fs::create_dir_all(&worktree).expect("worktree");
+        (root, worktree, sock_dir)
+    }
+
+    fn spec(worktree: &Path, sock_dir: &Path) -> WorkerSandboxSpec {
+        WorkerSandboxSpec::new("agent-w1", worktree, sock_dir)
+    }
+
+    #[test]
+    fn non_linux_platforms_deny_by_default_and_allow_explicit_local_trust() {
+        for platform in [WorkerPlatform::MacOs, WorkerPlatform::Windows] {
+            let default = evaluate_worker_containment_policy(
+                platform,
+                &ContainmentPolicy::new(),
+                &WorkerSandboxSpec::new("agent-w1", "/tmp", "/tmp/agent-sockets/agent-w1"),
+            )
+            .expect_err("default denial");
+            assert!(matches!(
+                default,
+                ContainmentError::ContainmentUnavailable { .. }
+            ));
+            let message = default.to_string();
+            assert!(message.contains(platform.label()), "{message}");
+            assert!(
+                message.contains("allow_uncontained_local_workers"),
+                "{message}"
+            );
+
+            let spec = WorkerSandboxSpec::new("agent-w1", "/tmp", "/tmp/agent-sockets/agent-w1");
+            assert!(matches!(
+                evaluate_worker_containment_policy(
+                    platform,
+                    &ContainmentPolicy::new().with_allow_uncontained_local_workers(true),
+                    &spec,
+                ),
+                Ok(ContainmentDecision::LocalTrustUncontained { platform: p }) if p == platform
+            ));
+            assert!(matches!(
+                evaluate_worker_containment_policy(
+                    platform,
+                    &ContainmentPolicy::new(),
+                    &spec.with_allow_uncontained_local_workers(true),
+                ),
+                Ok(ContainmentDecision::LocalTrustUncontained { platform: p }) if p == platform
+            ));
+        }
+        assert!(matches!(
+            evaluate_worker_containment_policy(
+                WorkerPlatform::Linux,
+                &ContainmentPolicy::new(),
+                &WorkerSandboxSpec::new("agent-w1", "/tmp", "/tmp/agent-sockets/agent-w1"),
+            ),
+            Ok(ContainmentDecision::RequireOsContainment)
+        ));
+    }
+
+    const MARKER_ENV: &str = "AKORT_MARKER";
+
+    fn with_marker(spec: WorkerSandboxSpec, marker: &Path) -> WorkerSandboxSpec {
+        // Windows `cmd.exe /C` rejects nested quote escapes under Wine and breaks on spaces in `%TEMP%`;
+        // `spawn_uncontained` sets `current_dir` to `worktree`, so passing the bare filename works everywhere.
+        #[cfg(windows)]
+        let value = marker
+            .file_name()
+            .expect("marker file name")
+            .to_string_lossy()
+            .into_owned();
+        #[cfg(not(windows))]
+        let value = marker.display().to_string();
+        spec.with_extra_env(MARKER_ENV, value)
+    }
+
+    #[cfg(unix)]
+    fn touch_command() -> (&'static str, Vec<String>) {
+        (
+            "/bin/sh",
+            vec!["-c".into(), "touch \"$AKORT_MARKER\"".into()],
+        )
+    }
+
+    #[cfg(windows)]
+    fn touch_command() -> (&'static str, Vec<String>) {
+        (
+            "cmd.exe",
+            vec!["/C".into(), "echo ran>%AKORT_MARKER%".into()],
+        )
+    }
+
+    #[cfg(unix)]
+    fn print_token_command() -> (&'static str, Vec<String>) {
+        (
+            "/bin/sh",
+            vec!["-c".into(), "printf '%s' \"$AKORT_AGENT_TOKEN\"".into()],
+        )
+    }
+
+    #[cfg(windows)]
+    fn print_token_command() -> (&'static str, Vec<String>) {
+        (
+            "cmd.exe",
+            vec!["/C".into(), "echo %AKORT_AGENT_TOKEN%".into()],
+        )
+    }
+
+    const LOCAL_TRUST_AUDIT: &str = "launching uncontained local-trust worker";
+
+    #[derive(Clone, Default)]
+    struct AuditCapture(Arc<std::sync::Mutex<Vec<(String, bool)>>>);
+
+    impl AuditCapture {
+        fn local_trust_launches(&self) -> usize {
+            self.0
+                .lock()
+                .expect("capture lock")
+                .iter()
+                .filter(|(message, audit)| *audit && message.contains(LOCAL_TRUST_AUDIT))
+                .count()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AuditCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut visitor = AuditVisitor::default();
+            event.record(&mut visitor);
+            self.0
+                .lock()
+                .expect("capture lock")
+                .push((visitor.message, visitor.audit));
+        }
+    }
+
+    #[derive(Default)]
+    struct AuditVisitor {
+        message: String,
+        audit: bool,
+    }
+
+    impl tracing::field::Visit for AuditVisitor {
+        fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+            if field.name() == "audit" {
+                self.audit = value;
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.message = format!("{value:?}");
+            }
+        }
+    }
+
+    fn capture_audit<T>(launch: impl FnOnce() -> T) -> (T, AuditCapture) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let capture = AuditCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let out = tracing::subscriber::with_default(subscriber, launch);
+        (out, capture)
+    }
+
+    #[tokio::test]
+    async fn non_linux_default_denial_never_executes_the_program() {
+        let (root, worktree, sock_dir) = fixture();
+        for platform in [WorkerPlatform::MacOs, WorkerPlatform::Windows] {
+            let marker = worktree.join(format!("ran-{}", platform.label()));
+            let spec = with_marker(spec(&worktree, &sock_dir), &marker);
+            let (program, args) = touch_command();
+            let (launched, audit) = capture_audit(|| {
+                spawn_for_platform(
+                    platform,
+                    &ContainmentPolicy::new(),
+                    &spec,
+                    OsStr::new(program),
+                    &args,
+                    SpawnIo::piped(),
+                )
+            });
+            assert_eq!(audit.local_trust_launches(), 0, "{platform:?}");
+            let error = launched.err().expect("default denial");
+            assert!(matches!(
+                error,
+                ContainmentError::ContainmentUnavailable { .. }
+            ));
+            let message = error.to_string();
+            assert!(message.contains(platform.label()), "{message}");
+            assert!(
+                message.contains("allow_uncontained_local_workers"),
+                "{message}"
+            );
+            assert!(!marker.exists(), "the refused command must not run");
+
+            let launched = spawn_for_platform(
+                platform,
+                &ContainmentPolicy::new(),
+                &spec.with_allow_uncontained_local_workers(true),
+                OsStr::new(program),
+                &args,
+                SpawnIo::piped(),
+            )
+            .unwrap_or_else(|error| panic!("{platform:?}: {error}"));
+            let child = launched.ready_async().await.expect("ready");
+            let output = child.child.wait_with_output().await.expect("wait");
+            assert!(output.status.success(), "{platform:?}: {output:?}");
+            assert!(
+                marker.exists(),
+                "{platform:?}: the allowed command creates the marker"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn non_linux_explicit_opt_in_launches_uncontained_with_agent_token() {
+        let (root, worktree, sock_dir) = fixture();
+        let token = "bearer-local-trust-0123456789";
+        for platform in [WorkerPlatform::MacOs, WorkerPlatform::Windows] {
+            for (label, policy, spec) in [
+                (
+                    "policy",
+                    ContainmentPolicy::new().with_allow_uncontained_local_workers(true),
+                    spec(&worktree, &sock_dir).with_agent_bearer_token(token),
+                ),
+                (
+                    "spec",
+                    ContainmentPolicy::new(),
+                    spec(&worktree, &sock_dir)
+                        .with_agent_bearer_token(token)
+                        .with_allow_uncontained_local_workers(true),
+                ),
+            ] {
+                let (program, args) = print_token_command();
+                let (launched, audit) = capture_audit(|| {
+                    spawn_for_platform(
+                        platform,
+                        &policy,
+                        &spec,
+                        OsStr::new(program),
+                        &args,
+                        SpawnIo::piped(),
+                    )
+                });
+                let launched =
+                    launched.unwrap_or_else(|error| panic!("{platform:?}/{label}: {error}"));
+                assert_eq!(audit.local_trust_launches(), 1, "{platform:?}/{label}");
+                let child = launched
+                    .ready_async()
+                    .await
+                    .unwrap_or_else(|error| panic!("{platform:?}/{label}: {error}"));
+                assert_eq!(child.mode, ContainmentMode::UncontainedOverride);
+                let output = child
+                    .child
+                    .wait_with_output()
+                    .await
+                    .unwrap_or_else(|error| panic!("{platform:?}/{label}: {error}"));
+                assert!(output.status.success(), "{platform:?}/{label}");
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout).trim_end_matches(['\r', '\n']),
+                    token
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn non_linux_local_trust_refuses_scope_join_token_fd_and_windows_inherited_fd() {
+        let (root, worktree, sock_dir) = fixture();
+        for platform in [WorkerPlatform::MacOs, WorkerPlatform::Windows] {
+            let (reader, _writer) = std::io::pipe().expect("pipe");
+            #[cfg(unix)]
+            let join = ScopeJoin::new(reader.into());
+            #[cfg(not(unix))]
+            let join = {
+                let _ = reader;
+                ScopeJoin::new(ProcsFd::default())
+            };
+            let marker = worktree.join(format!("joined-{}", platform.label()));
+            let spec = with_marker(spec(&worktree, &sock_dir), &marker)
+                .with_scope_join(Some(join))
+                .with_allow_uncontained_local_workers(true);
+            let (program, args) = touch_command();
+            let error = spawn_for_platform(
+                platform,
+                &ContainmentPolicy::new(),
+                &spec,
+                OsStr::new(program),
+                &args,
+                SpawnIo::piped(),
+            )
+            .err()
+            .expect("scope join refusal");
+            assert!(
+                matches!(error, ContainmentError::JoinRefused { .. }),
+                "{platform:?}: {error}"
+            );
+            assert_eq!(
+                spec.scope_join.as_ref().unwrap().outcome(),
+                Some(JoinOutcome::Refused)
+            );
+            assert!(
+                !marker.exists(),
+                "{platform:?}: the refused command must not run"
+            );
+
+            for (label, policy, spec) in [
+                (
+                    "policy",
+                    ContainmentPolicy::new().with_allow_uncontained_local_workers(true),
+                    spec_with_token_fd(&worktree, &sock_dir),
+                ),
+                (
+                    "spec",
+                    ContainmentPolicy::new(),
+                    spec_with_token_fd(&worktree, &sock_dir)
+                        .with_allow_uncontained_local_workers(true),
+                ),
+            ] {
+                let error = evaluate_worker_containment_policy(platform, &policy, &spec)
+                    .expect_err("token fd refusal");
+                assert!(
+                    matches!(error, ContainmentError::ContainmentUnavailable { .. }),
+                    "{platform:?}/{label}: {error}"
+                );
+            }
+        }
+
+        let windows_spec = spec(&worktree, &sock_dir)
+            .with_inherited_fd(test_handle())
+            .with_allow_uncontained_local_workers(true);
+        let error = evaluate_worker_containment_policy(
+            WorkerPlatform::Windows,
+            &ContainmentPolicy::new(),
+            &windows_spec,
+        )
+        .expect_err("Windows inherited fd refusal");
+        assert!(matches!(
+            error,
+            ContainmentError::ContainmentUnavailable { .. }
+        ));
+
+        let local_trust = || spec(&worktree, &sock_dir).with_allow_uncontained_local_workers(true);
+        for (label, windows_spec) in [
+            (
+                "mcp socket",
+                local_trust().with_mcp_sock_path(sock_dir.join("mcp.sock")),
+            ),
+            (
+                "egress proxy",
+                local_trust().with_network_mode(NetworkMode::EgressProxy {
+                    egress_sock_path: sock_dir.join("egress.sock"),
+                }),
+            ),
+            (
+                "two inherited fds",
+                local_trust()
+                    .with_inherited_fd(test_handle())
+                    .with_inherited_fd(test_handle()),
+            ),
+        ] {
+            let marker = worktree.join(format!("ran-{}", label.replace(' ', "-")));
+            let (program, args) = touch_command();
+            let error = spawn_for_platform(
+                WorkerPlatform::Windows,
+                &ContainmentPolicy::new(),
+                &with_marker(windows_spec, &marker),
+                OsStr::new(program),
+                &args,
+                SpawnIo::piped(),
+            )
+            .err()
+            .expect("Windows refusal");
+            assert!(
+                matches!(error, ContainmentError::ContainmentUnavailable { .. }),
+                "{label}: {error}"
+            );
+            assert!(
+                !marker.exists(),
+                "{label}: the refused command must not run"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn try_kill_process_group_kills_the_whole_group() {
+        let (root, worktree, sock_dir) = fixture();
+        let launched = spawn_for_platform(
+            WorkerPlatform::MacOs,
+            &ContainmentPolicy::new(),
+            &spec(&worktree, &sock_dir).with_allow_uncontained_local_workers(true),
+            OsStr::new("/bin/sh"),
+            &["-c", "sleep 60 & echo $!; wait"],
+            SpawnIo::piped(),
+        )
+        .expect("launch");
+        let mut child = launched.ready_async().await.expect("ready");
+        let leader = child.child.id().expect("leader pid");
+        let mut stdout = tokio::io::BufReader::new(child.child.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut stdout, &mut line)
+            .await
+            .expect("descendant pid");
+        let descendant: u32 = line.trim().parse().expect("numeric descendant pid");
+        assert_ne!(descendant, leader, "the descendant is a separate process");
+
+        child.try_kill_process_group().expect("group kill");
+        let status = child.child.wait().await.expect("wait");
+        assert!(!status.success());
+        // The descendant holds stdout's write end, so EOF proves it died with the group.
+        let mut rest = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut rest),
+        )
+        .await
+        .expect("the descendant was killed with its group")
+        .expect("read stdout");
+        child
+            .try_kill_process_group()
+            .expect("killing an exited group is not an error");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_try_kill_process_group_terminates_live_child_and_reports_unavailability() {
+        let (root, worktree, sock_dir) = fixture();
+        let launched = spawn_for_platform(
+            WorkerPlatform::Windows,
+            &ContainmentPolicy::new().with_allow_uncontained_local_workers(true),
+            &spec(&worktree, &sock_dir),
+            OsStr::new("ping"),
+            &["-n", "30", "127.0.0.1"],
+            SpawnIo::piped(),
+        )
+        .expect("launch");
+        let mut child = launched.ready_async().await.expect("ready");
+        let error = child
+            .try_kill_process_group()
+            .expect_err("group teardown is unavailable on Windows");
+        assert!(
+            matches!(&error, ContainmentError::ContainmentUnavailable { reason } if reason.contains("Windows") && reason.contains("Job Object")),
+            "{error}"
+        );
+        let exited =
+            tokio::time::timeout(std::time::Duration::from_secs(5), child.child.wait()).await;
+        assert!(
+            matches!(exited, Ok(Ok(_))),
+            "the live child exited: {exited:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn windows_group_kill_reports_typed_unavailability() {
+        let error = windows_group_kill_unsupported();
+        assert!(
+            matches!(&error, ContainmentError::ContainmentUnavailable { reason } if reason.contains("direct child process only")),
+            "{error}"
+        );
+    }
+
+    fn spec_with_token_fd(worktree: &Path, sock_dir: &Path) -> WorkerSandboxSpec {
+        let spec = spec(worktree, sock_dir);
+        #[cfg(target_os = "linux")]
+        {
+            spec.with_agent_token_fd(seal_agent_token("bearer-token").expect("seal"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            spec.with_agent_token_fd(test_handle())
+        }
+    }
+
+    #[cfg(unix)]
+    fn test_handle() -> OwnedHandle {
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        reader.into()
+    }
+
+    #[cfg(not(unix))]
+    fn test_handle() -> OwnedHandle {
+        OwnedHandle::default()
     }
 }
 

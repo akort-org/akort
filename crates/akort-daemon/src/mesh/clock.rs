@@ -17,9 +17,16 @@ impl BootClock for SystemBootClock {
     }
 
     fn boot_id(&self) -> String {
-        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .map(|id| id.trim().to_owned())
-            .unwrap_or_default()
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .map(|id| id.trim().to_owned())
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            String::new()
+        }
     }
 
     /// Armed before returning, so the deadline counts from the call even if first polled later.
@@ -142,20 +149,20 @@ mod sys {
 
     use crate::error::DaemonError;
 
-    pub(super) struct Armed;
+    pub(super) enum Armed {}
 
     pub(super) fn arm_boottime(_after: Duration) -> Result<Armed, DaemonError> {
-        Err(DaemonError::Containment(
+        Err(DaemonError::Unsupported(
             "CLOCK_BOOTTIME timers require Linux".into(),
         ))
     }
 
-    pub(super) async fn wait_boottime(_armed: Armed) -> Result<(), DaemonError> {
-        Ok(())
+    pub(super) async fn wait_boottime(armed: Armed) -> Result<(), DaemonError> {
+        match armed {}
     }
 
     pub(super) async fn realtime_at(_at_ms: i64) -> Result<(), DaemonError> {
-        Err(DaemonError::Containment(
+        Err(DaemonError::Unsupported(
             "CLOCK_REALTIME timerfd requires Linux".into(),
         ))
     }

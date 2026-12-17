@@ -5,17 +5,23 @@
 //! fds to a child without `unsafe`, and the daemon admits only the peer whose `SO_PEERCRED` pid is the shim.
 
 use std::ffi::OsString;
+#[cfg(target_os = "linux")]
 use std::io::{Read, Write};
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
-use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
+
+#[cfg(unix)]
+pub type PidHandle = std::os::fd::OwnedFd;
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct PidHandle(());
+
+use sys::{GateConn, GateListener};
 
 #[cfg(any(test, feature = "mesh-test-hooks"))]
 use super::failpoint::Point;
@@ -27,9 +33,13 @@ use crate::containment::{
 };
 use crate::error::DaemonError;
 
+#[cfg(target_os = "linux")]
 const CGROUP_FS: &str = "/sys/fs/cgroup";
+#[cfg(target_os = "linux")]
 const LEAF: &str = "akortd-leaf";
+#[cfg(target_os = "linux")]
 const RUNS: &str = "akortd-runs";
+#[cfg(target_os = "linux")]
 const CONTROLLERS: [&str; 3] = ["memory", "pids", "cpu"];
 const SHIM_ARG: &str = "__lane-shim";
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -94,11 +104,13 @@ pub struct CgroupRoot {
     pub runs: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 static ROOT: OnceLock<Result<CgroupRoot, String>> = OnceLock::new();
 
 pub const MESH_LANES_DISABLED: &str = "mesh lanes are disabled: start akortd with --mesh-lanes, as the sole \
 member of a systemd unit with Delegate=yes and OOMPolicy=continue";
 
+#[cfg(target_os = "linux")]
 impl CgroupRoot {
     /// Step 0, once per process; without exclusive delegation every launch is refused (no fallback).
     /// Tests need the same exclusivity, so each test binary gets its own scope via
@@ -147,6 +159,22 @@ impl CgroupRoot {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+impl CgroupRoot {
+    pub fn ensure() -> Result<&'static CgroupRoot, DaemonError> {
+        Err(Self::unsupported())
+    }
+
+    pub fn get() -> Result<&'static CgroupRoot, DaemonError> {
+        Err(Self::unsupported())
+    }
+
+    fn unsupported() -> DaemonError {
+        DaemonError::Unsupported("mesh lane cgroup v2 delegation requires Linux".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn own_cgroup() -> Result<PathBuf, DaemonError> {
     let text = std::fs::read_to_string("/proc/self/cgroup")?;
     let relative = text
@@ -156,6 +184,7 @@ fn own_cgroup() -> Result<PathBuf, DaemonError> {
     Ok(Path::new(CGROUP_FS).join(relative.trim_start_matches('/')))
 }
 
+#[cfg(target_os = "linux")]
 fn mkdir_once(path: &Path) -> Result<(), DaemonError> {
     match std::fs::create_dir(path) {
         Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error.into()),
@@ -163,6 +192,7 @@ fn mkdir_once(path: &Path) -> Result<(), DaemonError> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn controllers_enabled(cgroup: &Path) -> Result<bool, DaemonError> {
     let enabled = std::fs::read_to_string(cgroup.join("cgroup.subtree_control"))?;
     Ok(CONTROLLERS
@@ -170,6 +200,7 @@ fn controllers_enabled(cgroup: &Path) -> Result<bool, DaemonError> {
         .all(|c| enabled.split_whitespace().any(|e| e == *c)))
 }
 
+#[cfg(target_os = "linux")]
 fn cgroup_pids(cgroup: &Path) -> Result<Vec<i32>, DaemonError> {
     std::fs::read_to_string(cgroup.join("cgroup.procs"))?
         .lines()
@@ -180,6 +211,7 @@ fn cgroup_pids(cgroup: &Path) -> Result<Vec<i32>, DaemonError> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn not_exclusive(pid: i32, cgroup: &Path) -> DaemonError {
     containment(format!(
         "pid {pid} in {} is not akortd: delegation must be exclusive",
@@ -188,6 +220,7 @@ fn not_exclusive(pid: i32, cgroup: &Path) -> DaemonError {
 }
 
 /// Every pid in the delegated subtree outside the daemon's own runs must be the daemon itself.
+#[cfg(target_os = "linux")]
 fn require_exclusive(cgroup: &Path, runs: &Path, me: i32) -> Result<(), DaemonError> {
     if let Some(foreign) = cgroup_pids(cgroup)?.into_iter().find(|pid| *pid != me) {
         return Err(not_exclusive(foreign, cgroup));
@@ -202,6 +235,7 @@ fn require_exclusive(cgroup: &Path, runs: &Path, me: i32) -> Result<(), DaemonEr
 }
 
 /// No-internal-processes rule: the daemon moves itself out first; any other pid aborts (never migrated).
+#[cfg(target_os = "linux")]
 fn enable_controllers(cgroup: &Path, evacuate_to: Option<(&Path, i32)>) -> Result<(), DaemonError> {
     let wanted = CONTROLLERS.map(|c| format!("+{c}")).join(" ");
     let mut last_error = None;
@@ -366,9 +400,17 @@ fn valid_run_id(id: &str) -> bool {
 
 /// `/proc/<pid>/stat` starttime (field 22), so a reused pid never matches a recorded identity.
 pub fn start_identity(pid: i32) -> Option<String> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, after_comm) = stat.rsplit_once(')')?;
-    after_comm.split_whitespace().nth(19).map(str::to_owned)
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, after_comm) = stat.rsplit_once(')')?;
+        after_comm.split_whitespace().nth(19).map(str::to_owned)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 /// Spawns the shim with the prefix it is handed; runs on the dedicated launcher thread.
@@ -431,7 +473,7 @@ pub struct Launched {
     pub cgroup: RunCgroup,
     pub child: Child,
     /// The shim's pidfd, opened at spawn; the only handle `terminate` signals through.
-    pub pidfd: OwnedFd,
+    pub pidfd: PidHandle,
     _live: LiveRun,
 }
 
@@ -439,16 +481,6 @@ pub struct Launched {
 trait GateStream {
     fn try_write(&self, buf: &[u8]) -> std::io::Result<usize>;
     fn writable(&self) -> impl std::future::Future<Output = std::io::Result<()>>;
-}
-
-impl GateStream for UnixStream {
-    fn try_write(&self, buf: &[u8]) -> std::io::Result<usize> {
-        UnixStream::try_write(self, buf)
-    }
-
-    fn writable(&self) -> impl std::future::Future<Output = std::io::Result<()>> {
-        UnixStream::writable(self)
-    }
 }
 
 /// B0 steps 3-4: the decisive lease check, then a non-blocking write; `WouldBlock` waits (bounded) and rechecks.
@@ -568,7 +600,7 @@ impl LaneLauncher {
         let cgroup = RunCgroup::create(&identity.cgroup_path, limits)?;
 
         let gate = format!("akortd-gate-{:032x}", rand::random::<u128>());
-        let listener = match sys::bind_gate(&gate).and_then(UnixListener::from_std) {
+        let listener = match sys::bind_gate_async(&gate) {
             Ok(listener) => listener,
             Err(error) => {
                 return Err(self
@@ -731,27 +763,18 @@ impl LaneLauncher {
 
     async fn await_ready(
         &self,
-        listener: &UnixListener,
+        listener: &GateListener,
         pid: i32,
-        pidfd: &OwnedFd,
+        pidfd: &PidHandle,
         mode: ContainmentMode,
         hold: bool,
-    ) -> Result<UnixStream, DaemonError> {
+    ) -> Result<GateConn, DaemonError> {
         if mode != ContainmentMode::Contained {
             return Err(containment("refusing an uncontained lane launch"));
         }
         // Not `child.wait()`: tokio closes the child's stdin when `wait` is first polled, even if cancelled.
-        let shim_exit = sys::exited(pidfd.try_clone()?)?;
-        let handshake = async {
-            loop {
-                let (mut stream, _) = listener.accept().await?;
-                if stream.peer_cred()?.pid() != Some(pid) {
-                    continue;
-                }
-                let ack = stream.read_u8().await?;
-                return Ok::<_, DaemonError>((stream, ack));
-            }
-        };
+        let shim_exit = sys::exited(sys::clone_pidfd(pidfd)?)?;
+        let handshake = sys::accept_gate(listener, pid);
         let (stream, ack) = tokio::select! {
             result = handshake => result?,
             _ = shim_exit => return Err(containment("lane shim exited before its ready ack")),
@@ -805,7 +828,7 @@ impl LaneLauncher {
     pub async fn terminate(
         &self,
         identity: &ProcIdentity,
-        pidfd: Option<&OwnedFd>,
+        pidfd: Option<&PidHandle>,
     ) -> Result<(), DaemonError> {
         let cgroup = RunCgroup::at(&identity.cgroup_path)?;
         if rebooted(&identity.boot_id, &self.clock().boot_id()) || !cgroup.populated()? {
@@ -898,6 +921,7 @@ impl LaneLauncher {
     }
 
     /// G4: removes each `run-*` under `runs_root` proven empty and returns the populated ones; `Err` is uninspectable.
+    #[cfg(target_os = "linux")]
     pub fn populated_runs_at(runs_root: &Path) -> std::io::Result<RunsRoot> {
         let entries = match std::fs::read_dir(runs_root) {
             Ok(entries) => entries,
@@ -939,6 +963,15 @@ impl LaneLauncher {
             }
         }
         Ok(RunsRoot::Inspected { populated })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn populated_runs_at(runs_root: &Path) -> std::io::Result<RunsRoot> {
+        let _ = runs_root;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cgroup runs inspection requires Linux",
+        ))
     }
 }
 
@@ -1005,6 +1038,7 @@ fn shim_run(args: impl Iterator<Item = String>, stdout: Option<std::fs::File>) -
     }
 }
 
+#[cfg(target_os = "linux")]
 fn shim(
     mut args: impl Iterator<Item = String>,
     stdout: Option<std::fs::File>,
@@ -1050,18 +1084,35 @@ fn shim(
     Err(format!("exec {program}: {error}"))
 }
 
-#[cfg(any(test, feature = "mesh-test-hooks"))]
+#[cfg(not(target_os = "linux"))]
+fn shim(
+    mut args: impl Iterator<Item = String>,
+    stdout: Option<std::fs::File>,
+) -> Result<std::convert::Infallible, String> {
+    let _ = (
+        args.next(),
+        args.next(),
+        args.next(),
+        args.next(),
+        args.next(),
+        stdout,
+    );
+    Err("unsupported: mesh lane shim requires Linux".into())
+}
+
+#[cfg(all(target_os = "linux", any(test, feature = "mesh-test-hooks")))]
 fn hold_before_join(stream: &mut std::os::unix::net::UnixStream) -> Result<(), String> {
     stream.write_all(b"H").map_err(|e| e.to_string())?;
     let _ = stream.read(&mut [0u8; 1]);
     Err("held before cgroup join; gate closed".into())
 }
 
-#[cfg(not(any(test, feature = "mesh-test-hooks")))]
+#[cfg(all(target_os = "linux", not(any(test, feature = "mesh-test-hooks"))))]
 fn hold_before_join(_stream: &mut std::os::unix::net::UnixStream) -> Result<(), String> {
     Err("hold flag requires mesh-test-hooks".into())
 }
 
+#[cfg(target_os = "linux")]
 fn set_rlimit(resource: rustix::process::Resource, value: &str) -> Result<(), String> {
     if value == "-" {
         return Ok(());
@@ -1089,15 +1140,50 @@ mod sys {
     use std::path::Path;
 
     use rustix::fs::inotify;
-    use tokio::io::Interest;
     use tokio::io::unix::AsyncFd;
+    use tokio::io::{AsyncReadExt, Interest};
 
     use crate::error::DaemonError;
 
-    pub(super) fn bind_gate(name: &str) -> io::Result<UnixListener> {
+    pub(super) type GateListener = tokio::net::UnixListener;
+    pub(super) type GateConn = tokio::net::UnixStream;
+
+    impl super::GateStream for tokio::net::UnixStream {
+        fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+            tokio::net::UnixStream::try_write(self, buf)
+        }
+
+        fn writable(&self) -> impl std::future::Future<Output = io::Result<()>> {
+            tokio::net::UnixStream::writable(self)
+        }
+    }
+
+    fn bind_gate(name: &str) -> io::Result<UnixListener> {
         let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes())?)?;
         listener.set_nonblocking(true)?;
         Ok(listener)
+    }
+
+    pub(super) fn bind_gate_async(name: &str) -> io::Result<GateListener> {
+        bind_gate(name).and_then(tokio::net::UnixListener::from_std)
+    }
+
+    pub(super) async fn accept_gate(
+        listener: &GateListener,
+        pid: i32,
+    ) -> Result<(GateConn, u8), DaemonError> {
+        loop {
+            let (mut stream, _) = listener.accept().await?;
+            if stream.peer_cred()?.pid() != Some(pid) {
+                continue;
+            }
+            let ack = stream.read_u8().await?;
+            return Ok((stream, ack));
+        }
+    }
+
+    pub(super) fn clone_pidfd(fd: &super::PidHandle) -> io::Result<super::PidHandle> {
+        fd.try_clone()
     }
 
     pub(super) fn connect_gate(name: &str) -> io::Result<UnixStream> {
@@ -1105,7 +1191,7 @@ mod sys {
     }
 
     /// Only race-free for an unreaped child: its pid cannot be reused until we reap it.
-    pub(super) fn pidfd(pid: i32) -> Result<OwnedFd, DaemonError> {
+    pub(super) fn pidfd(pid: i32) -> Result<super::PidHandle, DaemonError> {
         let pid = rustix::process::Pid::from_raw(pid)
             .ok_or_else(|| DaemonError::Containment("invalid shim pid".into()))?;
         Ok(
@@ -1114,7 +1200,7 @@ mod sys {
         )
     }
 
-    pub(super) fn terminate(pidfd: &OwnedFd) -> io::Result<()> {
+    pub(super) fn terminate(pidfd: &super::PidHandle) -> io::Result<()> {
         Ok(rustix::process::pidfd_send_signal(
             pidfd,
             rustix::process::Signal::TERM,
@@ -1166,46 +1252,68 @@ mod sys {
 #[cfg(not(target_os = "linux"))]
 mod sys {
     use std::io;
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
 
     use crate::error::DaemonError;
 
+    pub(super) struct GateListener(());
+    pub(super) struct GateConn(());
+
+    impl super::GateStream for GateConn {
+        fn try_write(&self, _buf: &[u8]) -> io::Result<usize> {
+            Err(unsupported())
+        }
+
+        fn writable(&self) -> impl std::future::Future<Output = io::Result<()>> {
+            std::future::ready(Err(unsupported()))
+        }
+    }
+
     fn unsupported() -> io::Error {
         io::Error::new(
             io::ErrorKind::Unsupported,
-            "lane containment requires Linux",
+            "mesh lane containment requires Linux",
         )
     }
 
-    pub(super) fn bind_gate(_name: &str) -> io::Result<UnixListener> {
+    fn unsupported_error() -> DaemonError {
+        DaemonError::Unsupported("mesh lane containment requires Linux".into())
+    }
+
+    pub(super) fn bind_gate_async(_name: &str) -> io::Result<GateListener> {
         Err(unsupported())
     }
 
-    pub(super) fn connect_gate(_name: &str) -> io::Result<UnixStream> {
+    pub(super) async fn accept_gate(
+        _listener: &GateListener,
+        _pid: i32,
+    ) -> Result<(GateConn, u8), DaemonError> {
+        Err(unsupported_error())
+    }
+
+    pub(super) fn clone_pidfd(_fd: &super::PidHandle) -> io::Result<super::PidHandle> {
         Err(unsupported())
     }
 
-    pub(super) fn pidfd(_pid: i32) -> Result<OwnedFd, DaemonError> {
-        Err(unsupported().into())
+    pub(super) fn pidfd(_pid: i32) -> Result<super::PidHandle, DaemonError> {
+        Err(unsupported_error())
     }
 
-    pub(super) fn terminate(_pidfd: &OwnedFd) -> io::Result<()> {
+    pub(super) fn terminate(_pidfd: &super::PidHandle) -> io::Result<()> {
         Err(unsupported())
     }
 
     pub(super) fn exited(
-        _fd: OwnedFd,
+        _fd: super::PidHandle,
     ) -> Result<impl std::future::Future<Output = ()> + use<>, DaemonError> {
-        Err::<std::future::Pending<()>, _>(unsupported().into())
+        Err::<std::future::Pending<()>, _>(unsupported_error())
     }
 
     pub(super) async fn until_modified(
         _file: &Path,
         _done: impl Fn() -> Result<bool, DaemonError>,
     ) -> Result<(), DaemonError> {
-        Err(unsupported().into())
+        Err(unsupported_error())
     }
 }
 
