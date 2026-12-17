@@ -194,6 +194,7 @@ const FORBIDDEN_HTML_PATTERNS = [
   { label: "inline new Function", pattern: /\bnew\s+Function\s*\(/ },
   { label: "localhost URL", pattern: /\b(?:localhost|127\.0\.0\.1)(?::\d+)?\b/ },
   { label: "inline script tag", pattern: /<script\b(?![^>]*\bsrc\s*=)[^>]*>/i },
+  { label: "inline style tag", pattern: /<style\b[^>]*>/i },
   { label: "inline event handler", pattern: /\son[a-z]+\s*=/i },
   { label: "inline style attribute", pattern: /\sstyle\s*=/i },
   { label: "external asset URL", pattern: /(?:src|href)\s*=\s*["']https?:\/\//i },
@@ -230,6 +231,20 @@ export function auditBuiltDirectory(browserDir, version, browser = path.basename
   }
   if (manifest.background?.service_worker === undefined && manifest.background?.scripts === undefined) {
     failures.push("manifest background is missing service_worker/scripts");
+  }
+  if (Array.isArray(manifest.content_scripts)) {
+    for (const contentScript of manifest.content_scripts) {
+      const matches = contentScript?.matches;
+      if (!Array.isArray(matches) || matches.length === 0) {
+        failures.push("content_scripts matches must be a non-empty array");
+        continue;
+      }
+      for (const match of matches) {
+        if (match === "<all_urls>" || (typeof match === "string" && /^file:\/\//i.test(match))) {
+          failures.push(`content_scripts match ${JSON.stringify(match)} is too broad`);
+        }
+      }
+    }
   }
   if (browser === "chrome") {
     if (typeof manifest.key !== "string" || manifest.key.length === 0) {

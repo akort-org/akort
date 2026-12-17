@@ -143,16 +143,6 @@ function attachmentLabel(
   return { text: "Not attached", className: "badge badge-neutral", attached: false };
 }
 
-function activeTabAttachment(active: ActiveTabView | null, activeBindings: BindingIdentity[]): TabAttachment | null {
-  if (active !== null && active.attachment !== undefined && active.attachment !== null) return active.attachment;
-  return activeBindings[0]?.attachment ?? null;
-}
-
-function activeTabBound(active: ActiveTabView | null, activeBindings: BindingIdentity[]): boolean {
-  if (activeBindings.length > 0) return true;
-  return active !== null && active.bound === true;
-}
-
 function stopSummary(response: PopupResponse): string {
   if ("stopped_count" in response) {
     const count = response.stopped_count;
@@ -190,11 +180,7 @@ function renderStatus(status: PopupStatusSnapshot): void {
   }
 
   const active = status.active_tab as ActiveTabView | null;
-  const activeBindings = bindingsForTab(active?.tab_id);
-  const attachment = attachmentLabel(
-    activeTabAttachment(active, activeBindings),
-    activeTabBound(active, activeBindings),
-  );
+  const attachment = attachmentLabel(active?.attachment ?? null, active?.bound === true);
 
   attachmentBadge.textContent = attachment.text;
   attachmentBadge.className = attachment.className;
@@ -319,11 +305,10 @@ reconnectButton.addEventListener("click", () => {
 toggleAttachButton.addEventListener("click", () => {
   const active = lastStatus?.active_tab as ActiveTabView | null;
   if (active === null) return;
-  const activeBindings = bindingsForTab(active.tab_id);
-  if (activeTabAttachment(active, activeBindings) !== null || activeBindings.length > 0) {
+  if ((active.attachment ?? null) !== null || active.bound === true) {
     void runAction({ type: "POPUP_DETACH_TAB", tab_id: active.tab_id }, () => "Detached current tab.");
   } else {
-    void runAction({ type: "POPUP_ATTACH_ACTIVE_TAB" }, () => "Attached current tab. Agents can now bind to it.");
+    void runAction({ type: "POPUP_ATTACH_ACTIVE_TAB", tab_id: active.tab_id }, () => "Attached current tab. Agents can now bind to it.");
   }
 });
 

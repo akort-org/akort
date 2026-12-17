@@ -23,6 +23,7 @@ export const REDACTED_VALUE = "[REDACTED]";
 
 const SENSITIVE_HEADER_PATTERN = /auth|token|secret|cookie|session|api[-_]?key|csrf|xsrf/i;
 const CREDENTIAL_VALUE_PATTERN = /^(?:Bearer|Basic|Digest|Token)\s+\S+/i;
+const URL_VALUED_HEADERS = new Set(["referer", "referrer", "location"]);
 const SENSITIVE_QUERY_PARAMS = new Set([
   "code",
   "id_token",
@@ -53,7 +54,8 @@ const TOP_FRAME_ID = "0";
 const MAX_CAPTURE_DURATION_MS = 15_000;
 const MAX_SCRIPT_LENGTH = 65_536;
 
-export type ToolDispatchResult = { outcome: "ok"; result: JsonValue };
+// `committed` is the live identity a navigate landed on, so the runtime can settle that exact navigation.
+export type ToolDispatchResult = { outcome: "ok"; result: JsonValue; committed?: LiveTabIdentity };
 
 export interface ToolDispatchRequest {
   call_id: string;
@@ -132,7 +134,8 @@ function redactHeaders(headers: Record<string, string>, includeSensitive: boolea
   const out: JsonObject = {};
   for (const [name, value] of Object.entries(headers)) {
     const sensitive = SENSITIVE_HEADER_PATTERN.test(name) || CREDENTIAL_VALUE_PATTERN.test(value.trim());
-    out[name] = !includeSensitive && sensitive ? REDACTED_VALUE : value;
+    if (!includeSensitive && sensitive) out[name] = REDACTED_VALUE;
+    else out[name] = URL_VALUED_HEADERS.has(name.toLowerCase()) ? redactUrl(value, includeSensitive) : value;
   }
   return out;
 }
@@ -238,6 +241,15 @@ function assertOriginAuthorized(
   if (!isOriginAuthorized(binding, approvedOrigins, origin)) {
     throw new ProtocolError("approval_denied", `${tool} to origin ${origin} is not approved`, binding);
   }
+}
+
+// tabs_create opens a fresh tab, so only origins the daemon approved (never the frame's claimed origin) may load.
+function isNewTabOriginAuthorized(
+  binding: BindingIdentity,
+  approvedOrigins: ReadonlySet<string> | undefined,
+  origin: string,
+): boolean {
+  return approvedOrigins?.has(origin) === true && isOriginAuthorized(binding, approvedOrigins, origin);
 }
 
 function landedOrigin(tab: LiveTabIdentity): string | null {
@@ -368,7 +380,9 @@ export class ToolDispatcher {
         if (args.url !== undefined) {
           if (typeof args.url !== "string") throw badArgs('"url" must be a string', binding);
           target = validateNavigationUrl(args.url);
-          assertOriginAuthorized(binding, approvedOrigins, target.origin, tool);
+          if (!isNewTabOriginAuthorized(binding, approvedOrigins, target.origin)) {
+            throw new ProtocolError("approval_denied", `${tool} to origin ${target.origin} is not approved`, binding);
+          }
         }
         assertNotAborted(signal, binding);
         // The tab stays blank until it is inside the Akort group, so no page loads in an unmanaged tab.
@@ -381,7 +395,8 @@ export class ToolDispatcher {
           if (target !== null) {
             tab = await platform.navigateTab(created.tab_id, target.url, signal);
             assertNotAborted(signal, binding);
-            if (landedOrigin(tab) !== target.origin) {
+            const landed = landedOrigin(tab);
+            if (landed === null || (landed !== target.origin && !isNewTabOriginAuthorized(binding, approvedOrigins, landed))) {
               throw new ProtocolError("approval_denied", "New tab redirected away from the approved origin", binding);
             }
           }
@@ -411,7 +426,7 @@ export class ToolDispatcher {
         if (landed === null || (landed !== target.origin && !isOriginAuthorized(binding, approvedOrigins, landed))) {
           throw new ProtocolError("approval_denied", "Navigation redirected to unapproved origin", binding);
         }
-        return { outcome: "ok", result: tabIdentityToJson(navigated) };
+        return { outcome: "ok", result: tabIdentityToJson(navigated), committed: navigated };
       }
 
       case "resize_window": {
@@ -435,9 +450,16 @@ export class ToolDispatcher {
           tool,
           arguments: args,
           binding,
+          ...(req.expectedDocumentToken !== undefined ? { expected_document_token: req.expectedDocumentToken } : {}),
         };
         assertNotAborted(signal, binding);
-        const raw = await platform.sendContentMessage<unknown>(binding.tab_id, binding.frame_id, contentRequest, signal);
+        const raw = await platform.sendContentMessage<unknown>(
+          binding.tab_id,
+          binding.frame_id,
+          contentRequest,
+          signal,
+          binding.document_id,
+        );
         assertNotAborted(signal, binding);
         const verified = verifyContentResponse(raw, callId, binding, req.expectedDocumentToken);
         if (verified.kind === "error") throw new ProtocolError(verified.code, verified.message, binding);
@@ -462,6 +484,7 @@ export class ToolDispatcher {
             ...(quality !== undefined ? { quality: quality as number } : {}),
           },
           signal,
+          binding.document_id,
         );
         assertNotAborted(signal, binding);
         if (shot.data_base64.length > MAX_SCREENSHOT_BASE64_BYTES) {
@@ -553,7 +576,7 @@ export class ToolDispatcher {
         for (let index = 0; index < frameCount; index += 1) {
           if (index > 0) await waitInterval(intervalMs, signal, binding);
           assertNotAborted(signal, binding);
-          const shot = await platform.captureScreenshot(binding.tab_id, { format: "png" }, signal);
+          const shot = await platform.captureScreenshot(binding.tab_id, { format: "png" }, signal, binding.document_id);
           assertNotAborted(signal, binding);
           totalBase64 += shot.data_base64.length;
           if (totalBase64 > MAX_CAPTURE_TOTAL_BASE64_BYTES) {

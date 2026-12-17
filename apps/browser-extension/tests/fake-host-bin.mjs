@@ -2,6 +2,7 @@
 // Frame-faithful fake akort-browser-host used by end-to-end tests; mirrors crates/akort-browser-host/PROTOCOL.md.
 
 import fs from "node:fs";
+import net from "node:net";
 import readline from "node:readline";
 
 const PROTOCOL_VERSION = 1;
@@ -74,6 +75,7 @@ const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const bindings = new Map();
 const transcript = [];
 const controlReplies = new Map();
+const controlClients = new Set();
 const pendingHostInvokes = new Map();
 const pendingHostStops = new Map();
 const invalidReplies = [];
@@ -107,7 +109,17 @@ function unknownField(object, allowed) {
 }
 
 function writeFrame(message, callback) {
-  const payload = Buffer.from(JSON.stringify(message), "utf8");
+  let payload = Buffer.from(JSON.stringify(message), "utf8");
+  if (payload.length > MAX_FRAME_BYTES) {
+    const oversized = payload.length;
+    const id = isPlainObject(message) && (typeof message.id === "string" || message.id === null) ? message.id : undefined;
+    let compact = errorFrame(id, "frame_too_large", `outgoing frame of ${oversized} bytes exceeds ${MAX_FRAME_BYTES} bytes`);
+    payload = Buffer.from(JSON.stringify(compact), "utf8");
+    if (payload.length > MAX_FRAME_BYTES) {
+      compact = errorFrame(undefined, "frame_too_large", `outgoing frame exceeds ${MAX_FRAME_BYTES} bytes`);
+      payload = Buffer.from(JSON.stringify(compact), "utf8");
+    }
+  }
   const header = Buffer.alloc(4);
   header.writeUInt32LE(payload.length, 0);
   const frame = Buffer.concat([header, payload]);
@@ -116,8 +128,15 @@ function writeFrame(message, callback) {
 }
 
 function writeControl(message) {
-  if (controlFd === null) return;
-  fs.writeSync(controlFd, `${JSON.stringify(message)}\n`);
+  const line = `${JSON.stringify(message)}\n`;
+  if (controlFd !== null) fs.writeSync(controlFd, line);
+  for (const client of controlClients) {
+    try {
+      client.write(line);
+    } catch {
+      controlClients.delete(client);
+    }
+  }
 }
 
 function errorFrame(id, code, message, binding) {
@@ -835,6 +854,49 @@ function handleFramePayload(payload) {
     return;
   }
   handleProtocolMessage(msg);
+}
+
+const controlSocketIndex = process.argv.indexOf("--control-socket");
+if (controlSocketIndex >= 0) {
+  const socketPath = process.argv[controlSocketIndex + 1];
+  if (typeof socketPath === "string" && socketPath.length > 0) {
+    try {
+      fs.unlinkSync(socketPath);
+    } catch {
+      // Socket file may not exist yet.
+    }
+    const server = net.createServer((socket) => {
+      controlClients.add(socket);
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString();
+        let newline = buffer.indexOf("\n");
+        while (newline >= 0) {
+          const line = buffer.slice(0, newline);
+          buffer = buffer.slice(newline + 1);
+          newline = buffer.indexOf("\n");
+          if (line.trim().length === 0) continue;
+          controlCounter += 1;
+          const fallbackId = `control-${controlCounter}`;
+          let parsed;
+          try {
+            parsed = JSON.parse(line);
+          } catch {
+            socket.write(`${JSON.stringify({ id: fallbackId, ok: false, error: { code: "bad_json", message: "control line is not valid JSON" } })}\n`);
+            continue;
+          }
+          const replyId =
+            isPlainObject(parsed) && typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : fallbackId;
+          const result = handleControl(parsed);
+          socket.write(`${JSON.stringify({ id: replyId, ...result })}\n`);
+        }
+      });
+      socket.on("close", () => controlClients.delete(socket));
+      socket.on("error", () => controlClients.delete(socket));
+    });
+    server.on("error", () => undefined);
+    server.listen(socketPath);
+  }
 }
 
 const controlFdIndex = process.argv.indexOf("--control-fd");

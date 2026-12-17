@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import {
   StdioNativePort,
@@ -28,6 +29,7 @@ import {
   AKORT_TAB_GROUP_TITLE,
   MAX_FRAME_BYTES,
   ProtocolError,
+  validateBindingIdentity,
   type BindingIdentity,
 } from "../src/core/protocol";
 import { REDACTED_VALUE } from "../src/core/tools";
@@ -239,6 +241,55 @@ describe("Suite A: stdio framed fake host", () => {
       host.close();
     }
   });
+
+  it("replaces oversized outgoing frames with a compact frame_too_large error", async () => {
+    const { runtime, platform, ports } = await startRuntimeWithTab();
+    try {
+      const port = ports[0]!;
+      const messages: unknown[] = [];
+      port.onMessage((message) => messages.push(message));
+      const oversizedDetail = { blob: "x".repeat(MAX_FRAME_BYTES) };
+      const reply = await port.control({
+        action: "host_event",
+        event: "tab_changed",
+        binding: {
+          binding_id: "bind-oversize",
+          actor_id: "actor-1",
+          mission_id: "mission-1",
+          profile_id: "profile-1",
+          tab_id: "12",
+          frame_id: "0",
+          document_id: "doc-oversize",
+          origin: "https://example.com",
+        },
+        detail: oversizedDetail,
+      });
+      expect(reply.ok).toBe(true);
+      await waitUntil(() =>
+        messages.some(
+          (message) =>
+            typeof message === "object" &&
+            message !== null &&
+            (message as Record<string, unknown>).type === "error" &&
+            (message as Record<string, unknown>).code === "frame_too_large",
+        ),
+      );
+      const errorMessage = messages.find(
+        (message) =>
+          typeof message === "object" &&
+          message !== null &&
+          (message as Record<string, unknown>).type === "error" &&
+          (message as Record<string, unknown>).code === "frame_too_large",
+      ) as Record<string, unknown>;
+      expect(errorMessage.message).toContain(String(MAX_FRAME_BYTES));
+      const snapshot = await port.control({ action: "snapshot" });
+      expect(snapshot.snapshot?.invalid_replies).toEqual([]);
+      void platform;
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
 });
 
 interface TestPlatform extends BrowserPlatform {
@@ -253,6 +304,12 @@ interface TestPlatform extends BrowserPlatform {
   stopListeners: Set<(tabId: string) => void>;
   tabChangedListeners: Set<(tab: LiveTabIdentity) => void>;
   networkEntries: NetworkRequestEntry[];
+  closedTabIds: string[];
+  isTabInAkortGroupGate: Promise<void> | null;
+  getTabIdentityGate: Promise<void> | null;
+  createTabGate: Promise<void> | null;
+  attachmentChecks: number;
+  identityChecks: number;
   emitTabChanged(tab: LiveTabIdentity): void;
   emitStopRequested(tabId: string): void;
 }
@@ -278,6 +335,7 @@ function createTestPlatform(portFactory: (hostName: string) => NativePort, optio
   const stopListeners = new Set<(tabId: string) => void>();
   const tabChangedListeners = new Set<(tab: LiveTabIdentity) => void>();
   const networkEntries: NetworkRequestEntry[] = [];
+  const closedTabIds: string[] = [];
 
   const ensureTab = (tabId: string): LiveTabIdentity => {
     let tab = tabs.get(tabId);
@@ -316,8 +374,16 @@ function createTestPlatform(portFactory: (hostName: string) => NativePort, optio
     stopListeners,
     tabChangedListeners,
     networkEntries,
+    closedTabIds,
+    isTabInAkortGroupGate: null,
+    getTabIdentityGate: null,
+    createTabGate: null,
+    attachmentChecks: 0,
+    identityChecks: 0,
     connectNative: (hostName) => portFactory(hostName),
     getTabIdentity: async (tabId) => {
+      if (platform.getTabIdentityGate !== null) await platform.getTabIdentityGate;
+      platform.identityChecks += 1;
       const tab = tabs.get(tabId);
       return tab ? ensureTab(tabId) : null;
     },
@@ -342,9 +408,11 @@ function createTestPlatform(portFactory: (hostName: string) => NativePort, optio
         document_token: `doc-token-create-${tabId}`,
       };
       tabs.set(tabId, tab);
+      if (platform.createTabGate !== null) await platform.createTabGate;
       return tab;
     },
     closeTab: async (tabId) => {
+      closedTabIds.push(tabId);
       tabs.delete(tabId);
       grouped.delete(tabId);
       managedTabIds.delete(tabId);
@@ -355,7 +423,11 @@ function createTestPlatform(portFactory: (hostName: string) => NativePort, optio
       managedTabIds.add(tabId);
       return { groupId: "group-akort", nativeGroupSupported: true };
     },
-    isTabInAkortGroup: async (tabId) => grouped.has(tabId),
+    isTabInAkortGroup: async (tabId) => {
+      if (platform.isTabInAkortGroupGate !== null) await platform.isTabInAkortGroupGate;
+      platform.attachmentChecks += 1;
+      return grouped.has(tabId);
+    },
     navigateTab: async (tabId, url, signal) => {
       if (signal.aborted) throw new ProtocolError("stopped", "Call aborted", undefined);
       navigateUrls.push({ tabId, url });
@@ -502,6 +574,14 @@ function abortableTestCall(signal: AbortSignal | undefined): Promise<void> {
   });
 }
 
+function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
 async function waitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
   const start = Date.now();
   while (!predicate()) {
@@ -625,11 +705,12 @@ async function bootstrapTab(
   url: string,
   callId: string,
 ): Promise<BootstrappedTab> {
+  const blank = url === "" || url === "about:blank";
   const reply = await invokeHost(port, {
     tool: "tabs_create",
     arguments: { url },
     call_id: callId,
-    binding: BOOTSTRAP_BINDING,
+    binding: blank ? BOOTSTRAP_BINDING : { ...BOOTSTRAP_BINDING, external_origin_approval: "approved" },
   });
   if (reply.response_type !== "result") {
     throw new Error(`tabs_create bootstrap failed: ${JSON.stringify(reply)}`);
@@ -733,7 +814,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
         tool: "tabs_create",
         arguments: { url: "https://example.com/new" },
         call_id: "bootstrap-call-1",
-        binding: BOOTSTRAP_BINDING,
+        binding: { ...BOOTSTRAP_BINDING, external_origin_approval: "approved" },
       });
       expect(reply.response_type).toBe("result");
       expect(reply.outcome).toBe("ok");
@@ -1134,6 +1215,204 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
       for (const p of ports) p.disconnect();
     }
   });
+
+  it("bootstrap tabs_create fails closed with approval_denied without approval while about:blank succeeds", async () => {
+    const { runtime, platform, port, ports } = await startRuntimeWithTab();
+    try {
+      const denied = await invokeHost(port, {
+        tool: "tabs_create",
+        arguments: { url: "https://example.com/unapproved" },
+        call_id: "bootstrap-denied-1",
+        binding: BOOTSTRAP_BINDING,
+      });
+      expect(denied.response_type).toBe("error");
+      expect(denied.code).toBe("approval_denied");
+      expect(platform.createdUrls).toEqual([]);
+      expect(platform.navigateUrls).toEqual([]);
+
+      const blank = await invokeHost(port, {
+        tool: "tabs_create",
+        arguments: {},
+        call_id: "bootstrap-blank-1",
+        binding: BOOTSTRAP_BINDING,
+      });
+      expect(blank.response_type).toBe("result");
+      expect(blank.outcome).toBe("ok");
+      const blankResult = blank.response.result as Record<string, unknown>;
+      expect(blankResult.url).toBe("about:blank");
+      expect(platform.createdUrls).toEqual(["about:blank"]);
+      expect(platform.grouped.has(String(blankResult.tab_id))).toBe(true);
+      expect(platform.navigateUrls).toEqual([]);
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
+
+  it("revokes a pending bind when Stop fires during getAttachment before sendBind", async () => {
+    const { runtime, platform, port, ports } = await startRuntimeWithTab();
+    try {
+      const created = await invokeHost(port, {
+        tool: "tabs_create",
+        arguments: {},
+        call_id: "pending-attach-create-1",
+        binding: BOOTSTRAP_BINDING,
+      });
+      expect(created.response_type).toBe("result");
+      const tabId = String((created.response.result as Record<string, unknown>).tab_id);
+      platform.tabs.set(tabId, {
+        tab_id: tabId,
+        frame_id: "0",
+        document_id: "doc-pending-attach",
+        origin: "https://example.com",
+        url: "https://example.com/pending-attach",
+        document_token: "doc-token-pending-attach",
+      });
+      const gate = deferred();
+      platform.isTabInAkortGroupGate = gate.promise;
+      const pending = runtime
+        .bindTab({
+          actor_id: "actor-pending-attach",
+          mission_id: "mission-pending-attach",
+          profile_id: "profile-1",
+          tab_id: tabId,
+          frame_id: "0",
+          document_id: "doc-pending-attach",
+          origin: "https://example.com",
+          attachment: "akort_tab_group",
+        })
+        .then(
+          () => null,
+          (error: unknown) => error,
+        );
+      await waitUntil(() => platform.isTabInAkortGroupGate !== null);
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      runtime.stopTab(tabId);
+      gate.resolve();
+      const pendingError = await pending;
+      expect(pendingError).toMatchObject({ code: "stopped" });
+      const snapshot = await port.control({ action: "snapshot" });
+      expect(snapshot.snapshot?.transcript.some((entry) => entry.type === "bind")).toBe(false);
+      expect(snapshot.snapshot?.bindings).toEqual([]);
+      expect((await popupStatus(runtime)).bindings).toEqual([]);
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
+
+  it("aborts an in-flight bootstrap tabs_create on stopAll, closes the created tab and blocks the ok reply", async () => {
+    const { runtime, platform, port, ports } = await startRuntimeWithTab();
+    try {
+      const gate = deferred();
+      platform.createTabGate = gate.promise;
+      const started = await port.control({
+        action: "invoke",
+        tool: "tabs_create",
+        arguments: {},
+        call_id: "stop-all-create-1",
+        binding: BOOTSTRAP_BINDING,
+      });
+      expect(started.ok).toBe(true);
+      await waitUntil(() => platform.createTabGate !== null);
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      runtime.stopAll();
+      gate.resolve();
+      const event = await port.waitForControlEvent(
+        (candidate) => candidate.event === "host_invoke_reply" && candidate.call_id === "stop-all-create-1",
+      );
+      if (event.event !== "host_invoke_reply") throw new Error("unexpected control event");
+      expect(event.response_type).toBe("error");
+      expect(event.code).toBe("stopped");
+      const status = await popupStatus(runtime);
+      expect(status.bindings).toEqual([]);
+      expect(platform.closedTabIds.length).toBeGreaterThanOrEqual(1);
+      const snapshot = await port.control({ action: "snapshot" });
+      expect(snapshot.snapshot?.transcript.some((entry) => entry.type === "bind")).toBe(false);
+      expect(snapshot.snapshot?.bindings).toEqual([]);
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
+
+  it("invalidates a binding on CONTENT_READY with a mismatched instance_token and emits tab_changed instead of resending STOP_BANNER_SHOW", async () => {
+    const { runtime, platform, port, ports } = await startRuntimeWithTab();
+    try {
+      const boot = await bootstrapTab(platform, port, "https://example.com/ready", "ready-bootstrap-1");
+      const binding = boot.binding;
+      await waitUntil(() => platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_SHOW"));
+      const showCountBefore = platform.contentRequests.filter((entry) => msgType(entry) === "STOP_BANNER_SHOW").length;
+      runtime.handleContentReady(boot.tab.tab_id, "0", "doc-token-mismatched");
+      await waitForTranscript(
+        port,
+        (entry) => entry.type === "event" && entry.event === "tab_changed" && entry.binding_id === binding.binding_id,
+      );
+      expect((await popupStatus(runtime)).bindings).toEqual([]);
+      const showCountAfter = platform.contentRequests.filter((entry) => msgType(entry) === "STOP_BANNER_SHOW").length;
+      expect(showCountAfter).toBe(showCountBefore);
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
+
+  it("revokes the old active binding when the host sends tab_changed with the post-change document_id and origin", async () => {
+    const { runtime, platform, port, ports } = await startRuntimeWithTab();
+    try {
+      const boot = await bootstrapTab(platform, port, "https://example.com/change", "change-bootstrap-1");
+      const binding = boot.binding;
+      const postChange = {
+        ...binding,
+        document_id: "doc-post-change",
+        origin: "https://changed.example",
+      };
+      expect(
+        (await port.control({ action: "host_event", event: "tab_changed", binding: postChange })).ok,
+      ).toBe(true);
+      await waitUntil(() => platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_HIDE"));
+      expect((await popupStatus(runtime)).bindings).toEqual([]);
+      const snapshot = await port.control({ action: "snapshot" });
+      expect(snapshot.snapshot?.transcript.some((entry) => entry.type === "event" && entry.event === "tab_changed")).toBe(true);
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
+
+  it("reports user_attached and bound=false after offline attach and rejects POPUP_ATTACH_ACTIVE_TAB with a mismatched tab_id", async () => {
+    const ports: StdioNativePort[] = [];
+    const platform = createTestPlatform(() => {
+      const port = new StdioNativePort();
+      ports.push(port);
+      return port;
+    });
+    platform.tabs.set("12", {
+      tab_id: "12",
+      frame_id: "0",
+      document_id: "doc-1",
+      origin: "https://example.com",
+      url: "https://example.com/page",
+      title: "Example",
+      document_token: "doc-token-12",
+    });
+    platform.activeTabId = "12";
+    const runtime = createExtensionRuntime(platform);
+    try {
+      const offlineAttach = await runtime.handlePopupMessage({ type: "POPUP_ATTACH_ACTIVE_TAB", tab_id: "12" });
+      expect(offlineAttach).toMatchObject({ ok: true, tab_id: "12", bound: false });
+      const status = await popupStatus(runtime);
+      expect(status.active_tab).toMatchObject({ tab_id: "12", attachment: "user_attached", bound: false });
+
+      const mismatch = await runtime.handlePopupMessage({ type: "POPUP_ATTACH_ACTIVE_TAB", tab_id: "999" });
+      expect(mismatch).toMatchObject({ ok: false, error: "Active tab changed before attach" });
+      const afterMismatch = await popupStatus(runtime);
+      expect(afterMismatch.active_tab).toMatchObject({ tab_id: "12", attachment: "user_attached", bound: false });
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
 });
 
 function findChromiumExecutable(): string | null {
@@ -1300,6 +1579,110 @@ async function waitForTarget(
   throw new Error("timed out waiting for Chromium target");
 }
 
+interface ControlSocketClient {
+  request(message: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown>>;
+  close(): void;
+}
+
+async function connectControlSocket(socketPath: string, timeoutMs = 5_000): Promise<ControlSocketClient> {
+  const deadline = Date.now() + timeoutMs;
+  let socket: net.Socket | null = null;
+  while (socket === null) {
+    try {
+      const candidate = net.createConnection(socketPath);
+      await new Promise<void>((resolve, reject) => {
+        candidate.once("connect", () => resolve());
+        candidate.once("error", (error) => reject(error));
+      });
+      socket = candidate;
+    } catch {
+      if (Date.now() > deadline) throw new Error(`fake host control socket ${socketPath} did not become ready`);
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    }
+  }
+  const activeSocket = socket;
+  let buffer = "";
+  let nextId = 1;
+  const pending = new Map<string, (message: Record<string, unknown>) => void>();
+  const events: Array<Record<string, unknown>> = [];
+  activeSocket.on("data", (chunk: Buffer | string) => {
+    buffer += chunk.toString();
+    let newline = buffer.indexOf("\n");
+    while (newline >= 0) {
+      const line = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      newline = buffer.indexOf("\n");
+      if (line.trim().length === 0) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (typeof parsed !== "object" || parsed === null) continue;
+      const message = parsed as Record<string, unknown>;
+      if (typeof message.id === "string") {
+        const resolver = pending.get(message.id);
+        if (resolver) {
+          pending.delete(message.id);
+          resolver(message);
+          continue;
+        }
+      }
+      events.push(message);
+    }
+  });
+  return {
+    request(message, requestTimeoutMs = 5_000) {
+      const id = `suite-c-${nextId++}`;
+      return new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`timed out waiting for fake host control reply to ${JSON.stringify(message)}`));
+        }, requestTimeoutMs);
+        pending.set(id, (reply) => {
+          clearTimeout(timer);
+          resolve(reply);
+        });
+        activeSocket.write(`${JSON.stringify({ ...message, id })}\n`);
+      });
+    },
+    close() {
+      activeSocket.destroy();
+    },
+  };
+}
+
+async function waitForTranscriptViaControl(
+  control: ControlSocketClient,
+  predicate: (entry: Record<string, unknown>) => boolean,
+  timeoutMs = 5_000,
+): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const snapshot = await control.request({ action: "snapshot" });
+    const transcript = (snapshot.snapshot as { transcript?: Array<Record<string, unknown>> } | undefined)?.transcript ?? [];
+    const match = transcript.find(predicate);
+    if (match) return match;
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error("timed out waiting for fake host transcript via control socket");
+}
+
+async function waitForDevToolsActivePort(userDataDir: string, timeoutMs = 10_000): Promise<number> {
+  const portFile = path.join(userDataDir, "DevToolsActivePort");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(portFile)) {
+      const [firstLine] = fs.readFileSync(portFile, "utf8").split(/\r?\n/);
+      const port = Number(firstLine?.trim());
+      if (Number.isInteger(port) && port > 0) return port;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error("Chromium did not write DevToolsActivePort");
+}
+
 describe("Suite C: Playwright Chromium MV3 real-browser smoke", () => {
   const executablePath = findChromiumExecutable();
   const skipReason = executablePath === null ? "No Chromium binary found (set PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH)" : null;
@@ -1309,6 +1692,8 @@ describe("Suite C: Playwright Chromium MV3 real-browser smoke", () => {
   let server: http.Server | null = null;
   let child: ChildProcess | null = null;
   let cdp: CdpClient | null = null;
+  let control: ControlSocketClient | null = null;
+  const controlSocketPath = path.join(tempBuildDir, "fake-host-control.sock");
   const pageErrors: string[] = [];
 
   beforeAll(async () => {
@@ -1322,7 +1707,11 @@ describe("Suite C: Playwright Chromium MV3 real-browser smoke", () => {
     fs.mkdirSync(nativeHostDir, { recursive: true });
     const hostWrapper = path.join(tempBuildDir, "akort-fake-host");
     const fakeHostScript = path.resolve(import.meta.dirname, "fake-host-bin.mjs");
-    fs.writeFileSync(hostWrapper, `#!/bin/sh\nexec "${process.execPath}" "${fakeHostScript}"\n`, { mode: 0o755 });
+    fs.writeFileSync(
+      hostWrapper,
+      `#!/bin/sh\nexec "${process.execPath}" "${fakeHostScript}" --control-socket "${controlSocketPath}"\n`,
+      { mode: 0o755 },
+    );
     fs.writeFileSync(
       path.join(nativeHostDir, "dev.akort.browser_host.json"),
       `${JSON.stringify(
@@ -1346,6 +1735,7 @@ describe("Suite C: Playwright Chromium MV3 real-browser smoke", () => {
       // Browser may already be closed.
     }
     cdp?.close();
+    control?.close();
     if (child && child.exitCode === null) child.kill("SIGTERM");
     if (server) await new Promise<void>((resolve) => server?.close(() => resolve()));
     removeDirectory(userDataDir);
@@ -1373,11 +1763,10 @@ describe("Suite C: Playwright Chromium MV3 real-browser smoke", () => {
       if (address === null || typeof address === "string") throw new Error("fixture server has no port");
       const fixtureOrigin = `http://127.0.0.1:${address.port}`;
 
-      const debugPort = 9300 + Math.floor(Math.random() * 500);
       child = spawn(
         executablePath as string,
         [
-          `--remote-debugging-port=${debugPort}`,
+          "--remote-debugging-port=0",
           "--headless=new",
           "--no-sandbox",
           "--disable-gpu",
@@ -1390,7 +1779,9 @@ describe("Suite C: Playwright Chromium MV3 real-browser smoke", () => {
         ],
         { stdio: "ignore" },
       );
+      const debugPort = await waitForDevToolsActivePort(userDataDir);
       cdp = await connectCdp(debugPort);
+      control = await connectControlSocket(controlSocketPath);
 
       const runtimeErrors: string[] = [];
       cdp.on("Runtime.exceptionThrown", (params, sessionId) => {
@@ -1571,6 +1962,15 @@ describe("Suite C: Playwright Chromium MV3 real-browser smoke", () => {
       expect(await computedColor(stopButton, "borderTopColor")).toBe("rgb(229, 169, 59)");
       if (badgeNode) expect(await computedColor(badgeNode, "backgroundColor")).toBe("rgb(229, 169, 59)");
 
+      const controlClient = control as ControlSocketClient;
+      const beforeStopSnapshot = await controlClient.request({ action: "snapshot" });
+      const beforeStopData = beforeStopSnapshot.snapshot as {
+        bindings?: Array<{ state?: string; binding?: Record<string, unknown> }>;
+      };
+      const activeBeforeStop = (beforeStopData.bindings ?? []).find((entry) => entry.state === "active");
+      expect(activeBeforeStop).toBeDefined();
+      const stoppedBinding: BindingIdentity = validateBindingIdentity(activeBeforeStop?.binding);
+
       const quads = await cdp.send<{ quads: number[][] }>("DOM.getContentQuads", { nodeId: stopButton.nodeId }, fixtureSession);
       const quad = quads.quads[0];
       if (!quad || quad.length < 8) throw new Error("Stop button has no content quad");
@@ -1587,6 +1987,40 @@ describe("Suite C: Playwright Chromium MV3 real-browser smoke", () => {
       expect(await evaluate<boolean>(cdp, fixtureSession, "document.querySelector('[data-akort-banner]')?.getAttribute('data-akort-banner') === 'stopped'")).toBe(
         true,
       );
+
+      await waitForTranscriptViaControl(
+        controlClient,
+        (entry) =>
+          entry.type === "stop" &&
+          entry.binding_id === stoppedBinding.binding_id,
+      );
+      await waitForTranscriptViaControl(
+        controlClient,
+        (entry) =>
+          entry.type === "event" &&
+          entry.event === "stopped" &&
+          entry.binding_id === stoppedBinding.binding_id,
+      );
+      await waitForTranscriptViaControl(
+        controlClient,
+        (entry) =>
+          entry.type === "unbind" &&
+          entry.binding_id === stoppedBinding.binding_id,
+      );
+      const stoppedInvoke = await controlClient.request({
+        action: "invoke",
+        tool: "read_page",
+        arguments: {},
+        call_id: "smoke-stopped-invoke",
+        binding: stoppedBinding,
+      });
+      expect(stoppedInvoke.ok).toBe(true);
+      const stoppedEvent = await waitForTranscriptViaControl(
+        controlClient,
+        (entry) => entry.type === "host_invoke_reply" && entry.call_id === "smoke-stopped-invoke",
+      );
+      expect(stoppedEvent.response_type).toBe("error");
+      expect(["stopped", "not_bound"]).toContain(stoppedEvent.code);
 
       expect(runtimeErrors).toEqual([]);
       expect(pageErrors).toEqual([]);

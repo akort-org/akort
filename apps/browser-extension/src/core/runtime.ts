@@ -21,6 +21,7 @@ import {
   type JsonObject,
   type ResultMessage,
   type StopMessage,
+  type TabAttachment,
 } from "./protocol";
 import { TabGroupManager } from "./tab-group";
 import { ToolDispatcher, type ToolDispatchResult } from "./tools";
@@ -31,13 +32,13 @@ export interface PopupStatusSnapshot {
   browser: BrowserKind;
   extension_version: string;
   host_name: string;
-  active_tab: LiveTabIdentity | null;
+  active_tab: (LiveTabIdentity & { attachment: TabAttachment | null; bound: boolean }) | null;
   bindings: BindingIdentity[];
 }
 
 export type PopupRequest =
   | { type: "POPUP_GET_STATUS" }
-  | { type: "POPUP_ATTACH_ACTIVE_TAB" }
+  | { type: "POPUP_ATTACH_ACTIVE_TAB"; tab_id?: string }
   | { type: "POPUP_DETACH_TAB"; tab_id: string }
   | { type: "POPUP_STOP_TAB"; tab_id: string }
   | { type: "POPUP_STOP_ALL" }
@@ -87,9 +88,11 @@ type BindTuple = Pick<BindingIdentity, Exclude<(typeof BIND_TUPLE_KEYS)[number],
   attachment: NonNullable<BindingIdentity["attachment"]>;
 };
 
-function liveOriginOf(live: LiveTabIdentity): string | null {
+const liveOriginOf = (live: LiveTabIdentity): string | null => originOrNull(live.origin);
+
+function originOrNull(origin: string): string | null {
   try {
-    return validateOrigin(live.origin);
+    return validateOrigin(origin);
   } catch {
     return null;
   }
@@ -115,10 +118,11 @@ export function isPopupRequest(value: unknown): value is PopupRequest {
   if (!isRecord(value)) return false;
   switch (value.type) {
     case "POPUP_GET_STATUS":
-    case "POPUP_ATTACH_ACTIVE_TAB":
     case "POPUP_STOP_ALL":
     case "POPUP_RECONNECT":
       return true;
+    case "POPUP_ATTACH_ACTIVE_TAB":
+      return value.tab_id === undefined || (typeof value.tab_id === "string" && value.tab_id.length > 0);
     case "POPUP_DETACH_TAB":
     case "POPUP_STOP_TAB":
       return typeof value.tab_id === "string" && value.tab_id.length > 0;
@@ -203,8 +207,10 @@ export class ExtensionCoreRuntime {
   readonly #dispatcher: ToolDispatcher;
   readonly #inFlightContentCalls = new Map<string, Set<string>>();
   readonly #toolAbortSent = new Set<string>();
-  // Binding id -> document token the in-tab Stop banner acknowledged.
-  readonly #bannerAcks = new Map<string, string>();
+  // Binding id -> secret channel token tying MAIN-world console capture to that binding.
+  readonly #consoleTokens = new Map<string, string>();
+  // Bootstrap call id -> controller, kept until delivery is decided so a Stop between completion and reply still drops it.
+  readonly #bootstrapCalls = new Map<string, AbortController>();
   // Navigate calls that invalidated their own binding on success may still deliver that result.
   readonly #completedNavigations = new Set<string>();
   #subscriptions: Array<() => void> = [];
@@ -281,17 +287,25 @@ export class ExtensionCoreRuntime {
     if (tuple.profile_id !== this.#platform.profileId) {
       throw new ProtocolError("identity_mismatch", "bind profile does not match this browser profile", request);
     }
-    const attachment = await this.#tabGroups.getAttachment(tuple.tab_id);
-    if (attachment !== tuple.attachment) {
-      throw new ProtocolError("not_bound", `tab ${tuple.tab_id} is not ${tuple.attachment}`, request);
-    }
-    const preLive = await this.#platform.getTabIdentity(tuple.tab_id, tuple.frame_id);
-    if (!liveMatchesTuple(tuple, preLive)) {
-      throw new ProtocolError("identity_mismatch", "bind does not match the live tab, frame, document or origin", request);
-    }
 
     const epoch = this.#bindings.beginPendingBind(tuple.tab_id);
+    const assertNotCancelled = () => {
+      if (this.#bindings.isPendingBindCancelled(tuple.tab_id, epoch)) {
+        throw new ProtocolError("stopped", "tab was stopped while the bind was pending", request);
+      }
+    };
     try {
+      const attachment = await this.#tabGroups.getAttachment(tuple.tab_id);
+      assertNotCancelled();
+      if (attachment !== tuple.attachment) {
+        throw new ProtocolError("not_bound", `tab ${tuple.tab_id} is not ${tuple.attachment}`, request);
+      }
+      const preLive = await this.#platform.getTabIdentity(tuple.tab_id, tuple.frame_id);
+      assertNotCancelled();
+      if (!liveMatchesTuple(tuple, preLive)) {
+        throw new ProtocolError("identity_mismatch", "bind does not match the live tab, frame, document or origin", request);
+      }
+
       const reply = await this.#client.sendBind({ ...tuple });
       if (reply.outcome === "error") {
         throw new ProtocolError(asErrorCode(reply.error.code), reply.error.message, request);
@@ -357,6 +371,7 @@ export class ExtensionCoreRuntime {
   }
 
   stopAll(): BindingIdentity[] {
+    this.#abortBootstrapCalls();
     const calls = this.#contentCallsFor(this.#bindings.listActiveBindings());
     const stopped = this.#bindings.stopAll();
     this.#afterLocalRevoke(stopped, calls);
@@ -364,28 +379,53 @@ export class ExtensionCoreRuntime {
     return stopped;
   }
 
-  handleContentReady(tabId: string): void {
+  // A content script announcing a different instance token means the bound document was replaced, so its grant ends.
+  handleContentReady(tabId: string, frameId = "0", instanceToken?: string): void {
     for (const binding of this.#bindings.getBindingsForTab(tabId)) {
-      this.#bannerAcks.delete(binding.binding_id);
-      void this.#ensureBanner(binding, undefined).catch(() => undefined);
+      if (binding.frame_id !== frameId) continue;
+      const pinned = this.#bindings.getRecord(binding.binding_id)?.documentToken;
+      if (pinned !== undefined && instanceToken !== undefined && pinned !== instanceToken) {
+        void this.#invalidateReplacedDocument(binding, instanceToken);
+        continue;
+      }
+      void this.#ensureBanner(binding, instanceToken ?? pinned).catch(() => undefined);
     }
+  }
+
+  async #invalidateReplacedDocument(binding: BindingIdentity, instanceToken: string): Promise<void> {
+    const live = await this.#platform.getTabIdentity(binding.tab_id, binding.frame_id).catch(() => null);
+    if (live === null) {
+      this.#stopOne(binding.binding_id, true);
+      return;
+    }
+    await this.#handleTabChanged({ ...live, document_token: instanceToken });
   }
 
   async handlePopupMessage(msg: PopupRequest): Promise<PopupResponse> {
     switch (msg.type) {
-      case "POPUP_GET_STATUS":
+      case "POPUP_GET_STATUS": {
+        const rawActive = await this.#platform.getActiveTab();
+        const active_tab =
+          rawActive === null
+            ? null
+            : {
+                ...rawActive,
+                attachment: await this.#tabGroups.getAttachment(rawActive.tab_id),
+                bound: this.#bindings.getBindingsForTab(rawActive.tab_id).length > 0,
+              };
         return {
           connected: this.#client.isConnected(),
           daemon_connected: this.#client.isDaemonConnected(),
           browser: this.#platform.browser,
           extension_version: this.#platform.extensionVersion,
           host_name: NATIVE_HOST_NAME,
-          active_tab: await this.#platform.getActiveTab(),
+          active_tab,
           bindings: this.#bindings.listActiveBindings(),
         };
+      }
       case "POPUP_ATTACH_ACTIVE_TAB":
         try {
-          return await this.#attachActiveTab();
+          return await this.#attachActiveTab(msg.tab_id);
         } catch (error) {
           return { ok: false, error: errorText(error) };
         }
@@ -411,9 +451,12 @@ export class ExtensionCoreRuntime {
     }
   }
 
-  async #attachActiveTab(): Promise<PopupResponse> {
+  async #attachActiveTab(requestedTabId?: string): Promise<PopupResponse> {
     const tab = await this.#platform.getActiveTab();
     if (!tab) return { ok: false, error: "No active tab" };
+    if (requestedTabId !== undefined && tab.tab_id !== requestedTabId) {
+      return { ok: false, error: "Active tab changed before attach" };
+    }
     this.#tabGroups.attachUserTab(tab.tab_id);
     if (!this.#client.isConnected()) return { ok: true, tab_id: tab.tab_id, bound: false };
     try {
@@ -434,7 +477,8 @@ export class ExtensionCoreRuntime {
   }
 
   async #handleInvoke(msg: InvokeMessage): Promise<ResultMessage | ErrorMessage> {
-    if (BOOTSTRAP_TOOLS.includes(msg.tool)) {
+    const boundCreate = msg.tool === "tabs_create" && this.#bindings.getRecord(msg.binding.binding_id) !== undefined;
+    if (BOOTSTRAP_TOOLS.includes(msg.tool) && !boundCreate) {
       try {
         return await this.#handleBootstrapInvoke(msg);
       } catch (error) {
@@ -483,6 +527,9 @@ export class ExtensionCoreRuntime {
             outcome = await this.#dispatcher.dispatch(request, signal);
           } finally {
             calls.delete(msg.call_id);
+            if (calls.size === 0 && this.#inFlightContentCalls.get(binding.binding_id) === calls) {
+              this.#inFlightContentCalls.delete(binding.binding_id);
+            }
             this.#toolAbortSent.delete(callKey(binding.binding_id, msg.call_id));
           }
         } else {
@@ -496,7 +543,7 @@ export class ExtensionCoreRuntime {
       if (isNavigate) {
         navigating = false;
         this.#completedNavigations.add(callKey(binding.binding_id, msg.call_id));
-        await this.#settleNavigation(binding, msg.call_id);
+        await this.#settleNavigation(binding, msg.call_id, result.committed);
       }
       return resultMessageFor(msg, result);
     } catch (error) {
@@ -508,8 +555,8 @@ export class ExtensionCoreRuntime {
   }
 
   // A navigate ends its binding when the document changed; the host must re-bind the new document.
-  async #settleNavigation(binding: BindingIdentity, callId: string): Promise<void> {
-    const change = this.#bindings.clearNavigationInFlight(binding.binding_id, callId);
+  async #settleNavigation(binding: BindingIdentity, callId: string, committed?: LiveTabIdentity): Promise<void> {
+    const change = this.#bindings.clearNavigationInFlight(binding.binding_id, callId, committed);
     if (change !== null) {
       this.#reportTabChanges([change]);
       return;
@@ -519,21 +566,51 @@ export class ExtensionCoreRuntime {
   }
 
   async #handleBootstrapInvoke(msg: InvokeMessage): Promise<ResultMessage> {
-    const signal = new AbortController().signal;
-    const request = { call_id: msg.call_id, tool: msg.tool, arguments: msg.arguments, binding: msg.binding };
-    if (msg.tool === "tabs_context") return resultMessageFor(msg, await this.#dispatcher.dispatch(request, signal));
+    const controller = new AbortController();
+    this.#bootstrapCalls.get(msg.call_id)?.abort();
+    this.#bootstrapCalls.set(msg.call_id, controller);
+    try {
+      return await this.#runBootstrap(msg, controller.signal);
+    } catch (error) {
+      if (this.#bootstrapCalls.get(msg.call_id) === controller) this.#bootstrapCalls.delete(msg.call_id);
+      throw error;
+    }
+  }
+
+  async #runBootstrap(msg: InvokeMessage, signal: AbortSignal): Promise<ResultMessage> {
+    if (msg.tool === "tabs_context") {
+      const request = { call_id: msg.call_id, tool: msg.tool, arguments: msg.arguments, binding: msg.binding };
+      return resultMessageFor(msg, await this.#dispatcher.dispatch(request, signal));
+    }
 
     if (msg.binding.profile_id !== this.#platform.profileId) {
       throw new ProtocolError("identity_mismatch", "tabs_create profile does not match this browser profile", msg.binding);
     }
+    // Without a binding only a daemon-approved origin may load; otherwise a non-blank url fails closed.
+    const approvedOrigin = msg.binding.external_origin_approval === "approved" ? originOrNull(msg.binding.origin) : null;
+    const request = {
+      call_id: msg.call_id,
+      tool: msg.tool,
+      arguments: msg.arguments,
+      binding: msg.binding,
+      approvedOrigins: new Set(approvedOrigin === null ? [] : [approvedOrigin]),
+    };
     const created = await this.#dispatcher.dispatch(request, signal);
     const tab = created.result as JsonObject;
     const tabId = String(tab.tab_id);
+    const assertNotStopped = async () => {
+      if (!signal.aborted) return;
+      await this.#platform.closeTab(tabId).catch(() => undefined);
+      throw new ProtocolError("stopped", "Stop was requested while the tab was being created", msg.binding);
+    };
+    await assertNotStopped();
     const live = await this.#platform.getTabIdentity(tabId, "0");
+    await assertNotStopped();
     // A blank tab has no http(s) origin to bind yet; the host binds it after navigating.
     if (live === null || liveOriginOf(live) === null) return resultMessageFor(msg, created);
+    let binding: BindingIdentity;
     try {
-      const binding = await this.bindTab({
+      binding = await this.bindTab({
         actor_id: msg.binding.actor_id,
         mission_id: msg.binding.mission_id,
         profile_id: this.#platform.profileId,
@@ -543,31 +620,53 @@ export class ExtensionCoreRuntime {
         origin: live.origin,
         attachment: "akort_tab_group",
       });
-      return resultMessageFor(msg, { outcome: "ok", result: { ...tab, binding_id: binding.binding_id, binding: { ...binding } } });
     } catch (error) {
       await this.#platform.closeTab(tabId).catch(() => undefined);
       throw error;
     }
+    await assertNotStopped();
+    return resultMessageFor(msg, { outcome: "ok", result: { ...tab, binding_id: binding.binding_id, binding: { ...binding } } });
+  }
+
+  #abortBootstrapCalls(): void {
+    const reason = new ProtocolError("stopped", "Stop was requested");
+    for (const controller of this.#bootstrapCalls.values()) controller.abort(reason);
   }
 
   #mayDeliverResult(msg: InvokeMessage): boolean {
-    if (BOOTSTRAP_TOOLS.includes(msg.tool)) return true;
+    const bootstrap = this.#bootstrapCalls.get(msg.call_id);
+    if (bootstrap !== undefined && BOOTSTRAP_TOOLS.includes(msg.tool)) {
+      this.#bootstrapCalls.delete(msg.call_id);
+      return !bootstrap.signal.aborted;
+    }
     if (this.#completedNavigations.delete(callKey(msg.binding.binding_id, msg.call_id))) return true;
     return this.#isActive(msg.binding);
   }
 
-  // Mounts the Stop banner in the bound document and returns the document token it acknowledged.
-  async #ensureBanner(binding: BindingIdentity, liveDocumentToken: string | undefined): Promise<string> {
-    const known = this.#bannerAcks.get(binding.binding_id);
-    if (known !== undefined) return known;
+  // Re-pings the Stop banner in the bound document on every use, so a replaced or detached document fails before the tool runs.
+  async #ensureBanner(binding: BindingIdentity, expectedToken: string | undefined): Promise<string> {
     const unavailable = () => new ProtocolError("tool_unavailable", "In-tab Stop banner could not be mounted", binding);
+    let channelToken = this.#consoleTokens.get(binding.binding_id);
+    if (channelToken === undefined) {
+      channelToken = crypto.randomUUID();
+      this.#consoleTokens.set(binding.binding_id, channelToken);
+      void this.#platform
+        .installConsoleHook?.(binding.tab_id, binding.frame_id, binding.document_id, channelToken)
+        .catch(() => undefined);
+    }
     let ack: unknown;
     try {
       ack = await this.#platform.sendContentMessage(
         binding.tab_id,
         binding.frame_id,
-        { type: "STOP_BANNER_SHOW", binding } satisfies ContentToolRequest,
+        {
+          type: "STOP_BANNER_SHOW",
+          binding,
+          console_channel_token: channelToken,
+          ...(expectedToken !== undefined ? { expected_document_token: expectedToken } : {}),
+        } satisfies ContentToolRequest,
         AbortSignal.timeout(BANNER_ACK_TIMEOUT_MS),
+        binding.document_id,
       );
     } catch {
       throw unavailable();
@@ -580,12 +679,14 @@ export class ExtensionCoreRuntime {
       ack.origin !== binding.origin ||
       typeof ack.document_token !== "string" ||
       ack.document_token.length === 0 ||
-      (liveDocumentToken !== undefined && ack.document_token !== liveDocumentToken)
+      (expectedToken !== undefined && ack.document_token !== expectedToken)
     ) {
       throw unavailable();
     }
     if (!this.#isActive(binding)) throw new ProtocolError("stopped", "binding ended while mounting the banner", binding);
-    this.#bannerAcks.set(binding.binding_id, ack.document_token);
+    if (expectedToken === undefined && !this.#bindings.setDocumentToken(binding.binding_id, ack.document_token)) {
+      throw new ProtocolError("stopped", "binding ended while mounting the banner", binding);
+    }
     return ack.document_token;
   }
 
@@ -594,9 +695,9 @@ export class ExtensionCoreRuntime {
   }
 
   #handleHostEvent(msg: EventMessage): void {
-    if (!this.#isActive(msg.binding)) return;
     switch (msg.event) {
       case "approval_updated": {
+        if (!this.#isActive(msg.binding)) return;
         const approval =
           asApproval(msg.binding.external_origin_approval) ?? asApproval(msg.detail?.external_origin_approval);
         if (approval === null) return;
@@ -608,10 +709,16 @@ export class ExtensionCoreRuntime {
         }
         return;
       }
+      // The host reports the post-change identity, so the old-identity isActive check cannot match it.
       case "tab_changed":
-      case "tab_closed":
+      case "tab_closed": {
+        const calls = this.#contentCallsFor([msg.binding]);
+        const revoked = this.#bindings.revokeHostChangedBinding(msg.binding);
+        if (revoked !== null) this.#afterLocalRevoke([revoked], calls);
+        return;
+      }
       case "stopped":
-        this.#stopOne(msg.binding.binding_id, false);
+        if (this.#isActive(msg.binding)) this.#stopOne(msg.binding.binding_id, false);
         return;
     }
   }
@@ -628,8 +735,7 @@ export class ExtensionCoreRuntime {
 
   #reportTabChanges(changes: TabChange[]): void {
     for (const change of changes) {
-      this.#bannerAcks.delete(change.previous.binding_id);
-      this.#hideBannerIfNoActive(change.previous);
+      this.#forgetBinding(change.previous);
       if (!this.#client.isConnected()) continue;
       try {
         this.#client.sendEvent("tab_changed", change.postChange, {
@@ -645,7 +751,7 @@ export class ExtensionCoreRuntime {
   #handleTabClosed(tabId: string): void {
     const closed = this.#bindings.handleTabClosed(tabId);
     for (const binding of closed) {
-      this.#bannerAcks.delete(binding.binding_id);
+      this.#consoleTokens.delete(binding.binding_id);
       if (!this.#client.isConnected()) continue;
       try {
         this.#client.sendEvent("tab_closed", binding);
@@ -656,6 +762,7 @@ export class ExtensionCoreRuntime {
   }
 
   #revokeAllLocally(): void {
+    this.#abortBootstrapCalls();
     const calls = this.#contentCallsFor(this.#bindings.listActiveBindings());
     this.#afterLocalRevoke(this.#bindings.stopAll(), calls);
   }
@@ -676,8 +783,7 @@ export class ExtensionCoreRuntime {
   #afterLocalRevoke(stopped: BindingIdentity[], calls: Map<string, string[]>): void {
     for (const binding of stopped) {
       for (const callId of calls.get(binding.binding_id) ?? []) this.#sendToolAbort(binding, callId);
-      this.#bannerAcks.delete(binding.binding_id);
-      this.#hideBannerIfNoActive(binding);
+      this.#forgetBinding(binding);
     }
   }
 
@@ -703,14 +809,21 @@ export class ExtensionCoreRuntime {
     void this.#client.sendUnbind(binding.binding_id).catch(() => undefined);
   }
 
-  #hideBannerIfNoActive(binding: BindingIdentity): void {
-    if (this.#bindings.getBindingsForTab(binding.tab_id).length > 0) return;
+  // The content script keeps one banner entry per binding, so each ended binding hides its own.
+  #forgetBinding(binding: BindingIdentity): void {
+    this.#consoleTokens.delete(binding.binding_id);
     void this.#sendContent(binding, { type: "STOP_BANNER_HIDE", binding_id: binding.binding_id });
   }
 
-  async #sendContent(binding: Pick<BindingIdentity, "tab_id" | "frame_id">, message: ContentToolRequest): Promise<void> {
+  async #sendContent(binding: BindingIdentity, message: ContentToolRequest): Promise<void> {
     try {
-      await this.#platform.sendContentMessage(binding.tab_id, binding.frame_id, message, new AbortController().signal);
+      await this.#platform.sendContentMessage(
+        binding.tab_id,
+        binding.frame_id,
+        message,
+        new AbortController().signal,
+        binding.document_id,
+      );
     } catch {
       // Content script may not be mounted in this document yet.
     }

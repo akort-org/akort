@@ -199,14 +199,52 @@ export class BindingManager {
     this.#callableRecord(bindingId).inFlightNavigation.add(callId);
   }
 
-  // Returns the identity change the navigate caused, invalidating the binding, once its last navigate settles.
-  clearNavigationInFlight(bindingId: string, callId: string): TabChange | null {
+  // Once the last navigate settles, invalidates and returns the change; committedLive (the document that actually committed) wins over a deferred event.
+  clearNavigationInFlight(bindingId: string, callId: string, committedLive?: LiveTabIdentity): TabChange | null {
     const record = this.#records.get(bindingId);
     if (!record || !record.inFlightNavigation.delete(callId) || record.inFlightNavigation.size > 0) return null;
-    const change = record.deferredChange;
-    if (change === null || record.state !== "active") return null;
+    if (record.state !== "active") return null;
+    const deferred = record.deferredChange;
+    const previous = deferred?.previous ?? record.binding;
+    if (committedLive === undefined) {
+      if (deferred === null) return null;
+      this.#end(record, "invalidated");
+      return deferred;
+    }
+    const sameDocument =
+      committedLive.document_id === record.binding.document_id && liveOrigin(committedLive) === record.binding.origin;
+    if (deferred === null && sameDocument) return null;
     this.#end(record, "invalidated");
-    return change;
+    return changeFor(previous, committedLive);
+  }
+
+  // Host tab_changed carries the post-change identity, so only the stable ownership tuple must match.
+  revokeHostChangedBinding(postChange: BindingIdentity): BindingIdentity | null {
+    const record = this.#records.get(postChange.binding_id);
+    if (record?.state !== "active") return null;
+    const { binding } = record;
+    if (
+      binding.actor_id !== postChange.actor_id ||
+      binding.mission_id !== postChange.mission_id ||
+      binding.profile_id !== postChange.profile_id ||
+      binding.tab_id !== postChange.tab_id
+    ) {
+      return null;
+    }
+    this.#end(record, "invalidated");
+    return binding;
+  }
+
+  getRecord(bindingId: string): BindingRecord | undefined {
+    return this.#records.get(bindingId);
+  }
+
+  // Pins the first document token reported for an active binding; a different later token is refused.
+  setDocumentToken(bindingId: string, token: string): boolean {
+    const record = this.#records.get(bindingId);
+    if (record?.state !== "active") return false;
+    if (record.documentToken === undefined) record.documentToken = token;
+    return record.documentToken === token;
   }
 
   stopBinding(bindingId: string): BindingIdentity | null {
@@ -249,7 +287,7 @@ export class BindingManager {
         continue;
       }
       const change = changeFor(record.binding, live);
-      if (record.inFlightNavigation.size > 0) {
+      if (record.inFlightNavigation.size > 0 && live.frame_id === record.binding.frame_id) {
         this.#deferUntilNavigationSettles(record, change);
         continue;
       }

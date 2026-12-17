@@ -69,6 +69,7 @@ export interface ChromeTabs {
   sendMessage(tabId: number, message: unknown, options?: { frameId?: number; documentId?: string }): Promise<unknown>;
   captureVisibleTab?(windowId?: number | null, options?: { format?: "png" | "jpeg"; quality?: number }): Promise<string>;
   onRemoved?: ChromeEvent<[tabId: number, removeInfo: { windowId: number; isWindowClosing: boolean }]>;
+  onActivated?: ChromeEvent<[activeInfo: { tabId: number; windowId: number }]>;
   onUpdated?: ChromeEvent<[tabId: number, changeInfo: { url?: string; groupId?: number; title?: string; status?: string }, tab: ChromeTab]>;
 }
 
@@ -119,12 +120,14 @@ export interface ChromeWebNavigationDetails {
   frameId: number;
   url: string;
   documentId?: string;
+  error?: string;
 }
 
 export interface ChromeWebNavigation {
   onCommitted?: ChromeEvent<[details: ChromeWebNavigationDetails]>;
   onCompleted?: ChromeEvent<[details: ChromeWebNavigationDetails]>;
   onHistoryStateUpdated?: ChromeEvent<[details: ChromeWebNavigationDetails]>;
+  onErrorOccurred?: ChromeEvent<[details: ChromeWebNavigationDetails]>;
 }
 
 export interface ChromeHttpHeader {
@@ -186,6 +189,16 @@ interface FrameDocument {
 const MAX_BUFFER_ENTRIES = 200;
 const MAX_PENDING_REQUESTS = 500;
 const PROFILE_ID_STORAGE_KEY = "akort_browser_profile_id";
+const NAVIGATION_COMMIT_TIMEOUT_MS = 15_000;
+
+function subscribeEvent<Args extends unknown[]>(
+  event: ChromeEvent<Args> | undefined,
+  listener: (...args: Args) => void,
+): () => void {
+  if (!event) return () => undefined;
+  event.addListener(listener);
+  return () => event.removeListener(listener);
+}
 
 function isNativeDocumentId(documentId: string | undefined): documentId is string {
   return typeof documentId === "string" && documentId.length > 0;
@@ -305,13 +318,101 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function runPageSource(source: string): unknown {
-  // Indirect eval runs in the target page world, never in the extension context.
-  const scope = globalThis as unknown as { eval?: (input: string) => unknown };
+function runPageSource(source: string, abortEventName: string): unknown {
+  // Runs in the target page's main world via scripting.executeScript, never extension world.
+  const scope = globalThis as unknown as {
+    eval?: (input: string) => unknown;
+    addEventListener?: (type: string, listener: () => void, options?: { once: boolean }) => void;
+    removeEventListener?: (type: string, listener: () => void) => void;
+    AbortController?: new () => AbortController;
+  };
   const evaluate = scope.eval;
   if (typeof evaluate !== "function") throw new Error("page execution is unavailable");
-  const result = evaluate(source);
-  return result === undefined ? null : result;
+  if (typeof scope.AbortController !== "function") throw new Error("AbortController is unavailable");
+  const controller = new scope.AbortController();
+  const onAbort = (): void => controller.abort(new Error("Akort stopped"));
+  scope.addEventListener?.(abortEventName, onAbort, { once: true });
+  const cleanup = (): void => scope.removeEventListener?.(abortEventName, onAbort);
+  try {
+    const fn = evaluate(`(function(akortSignal) { ${source} })`);
+    if (typeof fn !== "function") throw new Error("page execution failed");
+    const value = (fn as (signal: AbortSignal) => unknown)(controller.signal);
+    if (value !== null && typeof value === "object" && typeof (value as { then?: unknown }).then === "function") {
+      return new Promise<unknown>((resolve, reject) => {
+        const onSignalAbort = (): void => reject(new Error("Akort stopped"));
+        if (controller.signal.aborted) onSignalAbort();
+        else controller.signal.addEventListener("abort", onSignalAbort, { once: true });
+        Promise.resolve(value).then(
+          (settled) => {
+            controller.signal.removeEventListener("abort", onSignalAbort);
+            resolve(settled === undefined ? null : settled);
+          },
+          (error: unknown) => {
+            controller.signal.removeEventListener("abort", onSignalAbort);
+            reject(error);
+          },
+        );
+      }).finally(cleanup);
+    }
+    cleanup();
+    return value === undefined ? null : value;
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+function dispatchAbort(eventName: string): void {
+  // Dispatched in the target page's main world so a running script's AbortSignal can observe cancellation.
+  const target = globalThis as unknown as { dispatchEvent?: (event: unknown) => boolean; CustomEvent?: new (type: string) => unknown };
+  if (typeof target.dispatchEvent !== "function" || typeof target.CustomEvent !== "function") return;
+  target.dispatchEvent(new target.CustomEvent(eventName));
+}
+
+function installMainConsoleBridge(channelToken: string): void {
+  // Runs in the target page's MAIN world via scripting.executeScript, so all state must stay inside this function body.
+  const bridgeKey = Symbol.for("akort.console.bridge");
+  const scope = globalThis as unknown as {
+    console?: Record<string, unknown>;
+    dispatchEvent?: (event: unknown) => boolean;
+    CustomEvent?: new (type: string, init?: { detail?: unknown }) => unknown;
+    [bridgeKey]?: boolean;
+  };
+  if (scope[bridgeKey] === true) return;
+  if (typeof scope.dispatchEvent !== "function" || typeof scope.CustomEvent !== "function") return;
+  const pageConsole = scope.console;
+  if (!pageConsole) return;
+  scope[bridgeKey] = true;
+  const eventName = `__akort_console_${channelToken}`;
+  const dispatch = scope.dispatchEvent.bind(scope);
+  const CustomEventCtor = scope.CustomEvent;
+  for (const level of ["log", "info", "warn", "error", "debug"] as const) {
+    const original = pageConsole[level];
+    if (typeof original !== "function") continue;
+    const originalFn = original as (...args: unknown[]) => unknown;
+    pageConsole[level] = (...args: unknown[]): unknown => {
+      const result = originalFn.apply(pageConsole, args);
+      try {
+        const joined = args
+          .map((arg) => {
+            if (typeof arg === "string") return arg;
+            if (arg instanceof Error) return `${arg.name}: ${arg.message}`;
+            try {
+              const encoded = JSON.stringify(arg);
+              return encoded === undefined ? String(arg) : encoded;
+            } catch {
+              return String(arg);
+            }
+          })
+          .join(" ");
+        const text = joined.length > 2048 ? joined.slice(0, 2048) : joined;
+        dispatch(new CustomEventCtor(eventName, { detail: { level, text, timestamp_ms: Date.now() } }));
+      } catch {
+        // A page can make CustomEvent or dispatchEvent throw; console capture stays best-effort.
+      }
+      return result;
+    };
+  }
 }
 
 function wrapNativePort(port: ChromeRuntimePort, runtime: ChromeRuntime): NativePort {
@@ -587,11 +688,9 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     if (!document) return null;
     const initiatorOrigin = originOf(details.initiator) || originOf(details.originUrl) || originOf(details.documentUrl);
     if (initiatorOrigin.length === 0 || document.origin !== initiatorOrigin) return null;
-    if (isNativeDocumentId(details.documentId)) {
-      if (!document.nativeDocumentId || details.documentId !== document.documentId) return null;
-      return { document, documentId: details.documentId };
-    }
-    return { document, documentId: document.documentId };
+    if (!isNativeDocumentId(details.documentId)) return null;
+    if (!document.nativeDocumentId || details.documentId !== document.documentId) return null;
+    return { document, documentId: details.documentId };
   }
 
   #onSendHeaders(details: ChromeWebRequestDetails): void {
@@ -933,24 +1032,93 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     const numericTabId = parseTabId(tabId);
     if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
     const tabs = this.#requireTabs();
-    const tab = await raceAbort(tabs.update(numericTabId, { url }), signal);
-    const targetUrl = tab.url ?? url;
-    this.#setDocument(
-      numericTabId,
-      0,
-      {
-        documentId: this.#nextDocumentId(),
-        url: targetUrl,
-        origin: originOf(targetUrl),
-        nativeDocumentId: false,
-        contentReadyToken: null,
-      },
-      true,
-    );
-    const identity = await this.getTabIdentity(String(numericTabId), "0");
-    if (!identity) throw new Error(`tab not found: ${tabId}`);
-    this.#emitTabChanged(identity);
-    return identity;
+    const navigation = this.#chrome.webNavigation;
+    if (!navigation?.onCommitted) {
+      const tab = await raceAbort(tabs.update(numericTabId, { url }), signal);
+      const targetUrl = tab.url ?? url;
+      this.#setDocument(
+        numericTabId,
+        0,
+        {
+          documentId: this.#nextDocumentId(),
+          url: targetUrl,
+          origin: originOf(targetUrl),
+          nativeDocumentId: false,
+          contentReadyToken: null,
+        },
+        true,
+      );
+      const identity = await this.getTabIdentity(String(numericTabId), "0");
+      if (!identity) throw new Error(`tab not found: ${tabId}`);
+      this.#emitTabChanged(identity);
+      return identity;
+    }
+
+    let committedDetails: ChromeWebNavigationDetails | null = null;
+    let failure: ProtocolError | null = null;
+    let settle: (() => void) | null = null;
+    const finished = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    const finish = (): void => {
+      const resolve = settle;
+      settle = null;
+      resolve?.();
+    };
+    const unsubscribers: Array<() => void> = [
+      subscribeEvent(navigation.onCommitted, (details) => {
+        if (details.tabId !== numericTabId || details.frameId !== 0) return;
+        committedDetails = details;
+        finish();
+      }),
+      subscribeEvent(navigation.onErrorOccurred, (details) => {
+        if (details.tabId !== numericTabId || details.frameId !== 0) return;
+        failure = new ProtocolError("tool_unavailable", `navigation to ${url} failed: ${details.error ?? "unknown"}`);
+        finish();
+      }),
+      subscribeEvent(tabs.onRemoved, (removedTabId) => {
+        if (removedTabId !== numericTabId) return;
+        failure = new ProtocolError("identity_mismatch", `tab ${tabId} closed during navigation`);
+        finish();
+      }),
+    ];
+    const onAbort = (): void => {
+      const reason = abortReason(signal);
+      failure = reason instanceof ProtocolError ? reason : new ProtocolError("stopped", reason instanceof Error ? reason.message : "Call aborted");
+      finish();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    unsubscribers.push(() => signal.removeEventListener("abort", onAbort));
+
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const timeoutDone = new Promise<never>((_, reject) => {
+      timeout = setTimeout(
+        () => reject(new ProtocolError("tool_unavailable", `navigation to ${url} did not commit within ${NAVIGATION_COMMIT_TIMEOUT_MS}ms`)),
+        NAVIGATION_COMMIT_TIMEOUT_MS,
+      );
+    });
+    timeoutDone.catch(() => undefined);
+
+    try {
+      await Promise.race([raceAbort(tabs.update(numericTabId, { url }), signal), timeoutDone]);
+      await Promise.race([finished, timeoutDone]);
+      if (failure !== null) throw failure;
+      if (committedDetails === null) throw new ProtocolError("tool_unavailable", `navigation to ${url} committed without details`);
+      const identity = await this.getTabIdentity(String(numericTabId), "0");
+      if (!identity) throw new Error(`tab not found: ${tabId}`);
+      const committedDetailsRecord = committedDetails as ChromeWebNavigationDetails;
+      if (isNativeDocumentId(committedDetailsRecord.documentId) && identity.document_id !== committedDetailsRecord.documentId) {
+        throw new ProtocolError("identity_mismatch", `navigation committed ${committedDetailsRecord.documentId}, current is ${identity.document_id}`);
+      }
+      this.#emitTabChanged(identity);
+      return identity;
+    } catch (error) {
+      if (signal.aborted) throw new ProtocolError("stopped", "Call aborted");
+      throw error;
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout);
+      for (const unsubscribe of unsubscribers.splice(0)) unsubscribe();
+    }
   }
 
   async resizeWindow(
@@ -975,46 +1143,98 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     };
   }
 
-  async captureScreenshot(tabId: string, options?: ScreenshotOptions, signal?: AbortSignal): Promise<Screenshot> {
+  async captureScreenshot(
+    tabId: string,
+    options?: ScreenshotOptions,
+    signal?: AbortSignal,
+    expectedDocumentId?: string,
+  ): Promise<Screenshot> {
     throwIfAborted(signal);
     const numericTabId = parseTabId(tabId);
     if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
     const tabs = this.#requireTabs();
     if (typeof tabs.captureVisibleTab !== "function") throw new Error("chrome.tabs.captureVisibleTab is unavailable");
-    const tab = await tabs.get(numericTabId);
-    throwIfAborted(signal);
-    if (!tab) throw new Error(`tab not found: ${tabId}`);
-    const windowId = tab.windowId;
-    if (typeof windowId !== "number") throw new Error(`tab has no window: ${tabId}`);
-    if (tab.active === false) {
-      await tabs.update(numericTabId, { active: true });
+    const checkExpectedDocument = (phase: string): void => {
+      if (expectedDocumentId === undefined) return;
+      const current = this.#getDocument(numericTabId, 0);
+      if (current?.documentId !== expectedDocumentId) {
+        throw new ProtocolError(
+          "identity_mismatch",
+          `screenshot document mismatch ${phase}: expected ${expectedDocumentId}, current is ${current?.documentId ?? "none"}`,
+        );
+      }
+    };
+    checkExpectedDocument("before capture");
+
+    const navigation = this.#chrome.webNavigation;
+    let invalidatedReason: string | null = null;
+    const unsubscribers: Array<() => void> = [
+      subscribeEvent(navigation?.onCommitted, (details) => {
+        if (details.tabId === numericTabId && details.frameId === 0) invalidatedReason ??= `tab ${tabId} navigated during screenshot`;
+      }),
+      subscribeEvent(tabs.onRemoved, (removedTabId) => {
+        if (removedTabId === numericTabId) invalidatedReason ??= `tab ${tabId} closed during screenshot`;
+      }),
+    ];
+    let dataUrl: string;
+    let beforeUrl = "";
+    let beforeDocument: FrameDocument | undefined;
+    let selfActivationPending = false;
+    try {
+      const tab = await tabs.get(numericTabId);
       throwIfAborted(signal);
-    }
-    const beforeActive = (await tabs.query({ active: true, windowId })).find((candidate) => candidate.id === numericTabId);
-    throwIfAborted(signal);
-    if (!beforeActive) throw new ProtocolError("identity_mismatch", `tab ${tabId} is not the active tab in window ${windowId}`);
-    const beforeDocument = this.#getDocument(numericTabId, 0);
-    const beforeUrl = beforeActive.url ?? "";
-    const format = options?.format === "jpeg" ? "jpeg" : "png";
-    const captureOptions: { format: "png" | "jpeg"; quality?: number } = { format };
-    if (typeof options?.quality === "number") captureOptions.quality = options.quality;
-    const dataUrl = await tabs.captureVisibleTab(windowId, captureOptions);
-    throwIfAborted(signal);
-    const afterActive = (await tabs.query({ active: true, windowId })).find((candidate) => candidate.id === numericTabId);
-    throwIfAborted(signal);
-    if (!afterActive) throw new ProtocolError("identity_mismatch", `active tab changed during screenshot in window ${windowId}`);
-    if ((afterActive.url ?? "") !== beforeUrl) {
-      throw new ProtocolError("identity_mismatch", `tab ${tabId} navigated during screenshot`);
-    }
-    const afterDocument = this.#getDocument(numericTabId, 0);
-    if (afterDocument && beforeDocument && afterDocument.documentId !== beforeDocument.documentId) {
-      throw new ProtocolError("identity_mismatch", `tab ${tabId} document changed during screenshot`);
+      if (!tab) throw new Error(`tab not found: ${tabId}`);
+      const windowId = tab.windowId;
+      if (typeof windowId !== "number") throw new Error(`tab has no window: ${tabId}`);
+      unsubscribers.push(
+        subscribeEvent(tabs.onActivated, (activeInfo) => {
+          if (activeInfo.windowId !== windowId) return;
+          if (selfActivationPending && activeInfo.tabId === numericTabId) {
+            selfActivationPending = false;
+            return;
+          }
+          invalidatedReason ??= `active tab changed during screenshot in window ${windowId}`;
+        }),
+      );
+      if (tab.active === false) {
+        selfActivationPending = true;
+        await tabs.update(numericTabId, { active: true });
+        selfActivationPending = false;
+        throwIfAborted(signal);
+      }
+      if (invalidatedReason !== null) throw new ProtocolError("identity_mismatch", invalidatedReason);
+      const beforeActive = (await tabs.query({ active: true, windowId })).find((candidate) => candidate.id === numericTabId);
+      throwIfAborted(signal);
+      if (!beforeActive) throw new ProtocolError("identity_mismatch", `tab ${tabId} is not the active tab in window ${windowId}`);
+      beforeDocument = this.#getDocument(numericTabId, 0);
+      checkExpectedDocument("before capture");
+      beforeUrl = beforeActive.url ?? "";
+      const format = options?.format === "jpeg" ? "jpeg" : "png";
+      const captureOptions: { format: "png" | "jpeg"; quality?: number } = { format };
+      if (typeof options?.quality === "number") captureOptions.quality = options.quality;
+      dataUrl = await tabs.captureVisibleTab(windowId, captureOptions);
+      throwIfAborted(signal);
+      if (invalidatedReason !== null) throw new ProtocolError("identity_mismatch", invalidatedReason);
+      checkExpectedDocument("after capture");
+      const afterActive = (await tabs.query({ active: true, windowId })).find((candidate) => candidate.id === numericTabId);
+      throwIfAborted(signal);
+      if (!afterActive) throw new ProtocolError("identity_mismatch", `active tab changed during screenshot in window ${windowId}`);
+      if ((afterActive.url ?? "") !== beforeUrl) {
+        throw new ProtocolError("identity_mismatch", `tab ${tabId} navigated during screenshot`);
+      }
+      const afterDocument = this.#getDocument(numericTabId, 0);
+      if (afterDocument && beforeDocument && afterDocument.documentId !== beforeDocument.documentId) {
+        throw new ProtocolError("identity_mismatch", `tab ${tabId} document changed during screenshot`);
+      }
+      checkExpectedDocument("after capture");
+    } finally {
+      for (const unsubscribe of unsubscribers.splice(0)) unsubscribe();
     }
     const marker = "base64,";
     const markerIndex = dataUrl.indexOf(marker);
     const dataBase64 = markerIndex >= 0 ? dataUrl.slice(markerIndex + marker.length) : dataUrl;
     return {
-      mime_type: format === "jpeg" ? "image/jpeg" : "image/png",
+      mime_type: options?.format === "jpeg" ? "image/jpeg" : "image/png",
       data_base64: dataBase64,
     };
   }
@@ -1024,6 +1244,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     frameId: string,
     message: unknown,
     signal: AbortSignal,
+    expectedDocumentId?: string,
   ): Promise<T> {
     if (signal.aborted) throw abortReason(signal);
     const numericTabId = parseTabId(tabId);
@@ -1032,9 +1253,14 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     if (numericFrameId === null) throw new Error(`invalid frame id: ${frameId}`);
     const tabs = this.#requireTabs();
     const document = this.#getDocument(numericTabId, numericFrameId);
-    const nativeDocId = document?.nativeDocumentId === true ? document.documentId : undefined;
+    if (expectedDocumentId !== undefined && (document === undefined || document.documentId !== expectedDocumentId)) {
+      throw new ProtocolError(
+        "identity_mismatch",
+        `content document mismatch: expected ${expectedDocumentId}, current is ${document?.documentId ?? "none"}`,
+      );
+    }
     const options: { frameId: number; documentId?: string } = { frameId: numericFrameId };
-    if (nativeDocId !== undefined) options.documentId = nativeDocId;
+    if (document?.nativeDocumentId === true) options.documentId = expectedDocumentId ?? document.documentId;
     const response = await raceAbort(tabs.sendMessage(numericTabId, message, options), signal);
     return response as T;
   }
@@ -1061,15 +1287,37 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       throw new ProtocolError("tool_unavailable", "Atomic documentId pinning unavailable for script execution");
     }
 
-    const results = await raceAbort(
-      scripting.executeScript({
-        target: { tabId: numericTabId, documentIds: [documentId] },
-        func: runPageSource,
-        args: [code],
-        world: "MAIN",
-      }),
-      signal,
-    );
+    const abortToken = (globalThis as unknown as { crypto?: { randomUUID?: () => string } }).crypto?.randomUUID?.() ?? generateId("script");
+    const abortEventName = `__akort_stop_${abortToken}`;
+    const dispatchAbortInPage = (): void => {
+      void scripting
+        .executeScript({
+          target: { tabId: numericTabId, documentIds: [documentId] },
+          func: dispatchAbort,
+          args: [abortEventName],
+          world: "MAIN",
+        })
+        .catch(() => undefined);
+    };
+    // WebExtensions cannot preempt synchronous JS loops; this delivers immediate cooperative AbortSignal unwind and discards any post-Stop return.
+    signal.addEventListener("abort", dispatchAbortInPage, { once: true });
+    let results: ChromeInjectionResult[];
+    try {
+      results = await raceAbort(
+        scripting.executeScript({
+          target: { tabId: numericTabId, documentIds: [documentId] },
+          func: runPageSource,
+          args: [code, abortEventName],
+          world: "MAIN",
+        }),
+        signal,
+      );
+    } catch (error) {
+      if (signal.aborted) throw abortReason(signal);
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", dispatchAbortInPage);
+    }
     if (signal.aborted) throw abortReason(signal);
     if (results.length === 0) throw new Error("script execution returned no result");
     const result = results[0];
@@ -1090,6 +1338,31 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       throw new Error(`script document mismatch: expected ${documentId}, got ${result.documentId}`);
     }
     return result.result ?? null;
+  }
+
+  async installConsoleHook(tabId: string, frameId: string, documentId: string, channelToken: string): Promise<void> {
+    const numericTabId = parseTabId(tabId);
+    const numericFrameId = parseFrameId(frameId);
+    if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
+    if (numericFrameId === null) throw new Error(`invalid frame id: ${frameId}`);
+    const current = this.#getDocument(numericTabId, numericFrameId);
+    if (!current) throw new ProtocolError("identity_mismatch", `console hook document mismatch: no tracked document for ${tabId}:${frameId}`);
+    if (current.documentId !== documentId) {
+      throw new ProtocolError(
+        "identity_mismatch",
+        `console hook document mismatch: expected ${documentId}, current is ${current.documentId}`,
+      );
+    }
+    if (current.nativeDocumentId !== true) {
+      throw new ProtocolError("tool_unavailable", "Atomic documentId pinning unavailable for console hook");
+    }
+    const scripting = this.#requireScripting();
+    await scripting.executeScript({
+      target: { tabId: numericTabId, documentIds: [documentId] },
+      func: installMainConsoleBridge,
+      args: [channelToken],
+      world: "MAIN",
+    });
   }
 
   recordConsoleEntry(tabId: string | number, entry: ConsoleEntry): void {

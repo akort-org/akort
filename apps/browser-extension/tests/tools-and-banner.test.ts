@@ -373,6 +373,46 @@ describe("redactNetworkRequests", () => {
     expect(resHeaders["WWW-Authenticate"]).toBe(REDACTED_VALUE);
     expect(resHeaders["Content-Type"]).toBe("application/json");
   });
+
+  it("redacts credentials and sensitive query params inside referer, referrer and location headers (F364)", () => {
+    const entry = networkEntry({
+      request_headers: {
+        Referer: "https://user:pass@example.com/page?page=2&token=tok-r&api_key=key-r",
+        Referrer: "https://example.com/next?session=sess-ref&q=ok",
+      },
+      response_headers: {
+        Location: "https://example.com/landing?code=auth-code&id_token=id-1&page=3",
+        "Content-Type": "text/html",
+      },
+    });
+    const [redacted] = redactNetworkRequests([entry]);
+    const headers = (redacted as JsonObject);
+    const reqHeaders = headers.request_headers as JsonObject;
+    const referer = String(reqHeaders.Referer);
+    expect(referer).toContain("page=2");
+    expect(referer).toContain(`token=${encodeURIComponent(REDACTED_VALUE)}`);
+    expect(referer).toContain(`api_key=${encodeURIComponent(REDACTED_VALUE)}`);
+    expect(referer).not.toContain("user");
+    expect(referer).not.toContain("pass");
+    expect(referer).not.toContain("tok-r");
+    expect(referer).not.toContain("key-r");
+    const referrer = String(reqHeaders.Referrer);
+    expect(referrer).toContain("q=ok");
+    expect(referrer).toContain(`session=${encodeURIComponent(REDACTED_VALUE)}`);
+    expect(referrer).not.toContain("sess-ref");
+    const resHeaders = headers.response_headers as JsonObject;
+    const location = String(resHeaders.Location);
+    expect(location).toContain("page=3");
+    expect(location).toContain(`code=${encodeURIComponent(REDACTED_VALUE)}`);
+    expect(location).toContain(`id_token=${encodeURIComponent(REDACTED_VALUE)}`);
+    expect(location).not.toContain("auth-code");
+    expect(location).not.toContain("id-1");
+    expect(resHeaders["Content-Type"]).toBe("text/html");
+
+    const [raw] = redactNetworkRequests([entry], true);
+    const rawHeaders = (raw as JsonObject).request_headers as JsonObject;
+    expect(String(rawHeaders.Referer)).toContain("tok-r");
+  });
 });
 
 describe("validateNavigationUrl", () => {
@@ -994,6 +1034,40 @@ describe("StopBannerController", () => {
     await drainMicrotasks();
     expect(hostElement()).toBeNull();
   });
+
+  it("re-attaches and re-observes the new root after document.replaceChild(newRoot, documentElement) (#5)", async () => {
+    const controller = openController();
+    controller.mount(binding, () => {});
+    const replacement = document.createElement("html");
+    const body = document.createElement("body");
+    replacement.appendChild(body);
+    document.replaceChild(replacement, document.documentElement);
+    await drainMicrotasks();
+    const host = hostElement();
+    expect(host).not.toBeNull();
+    expect(host?.parentNode).toBe(replacement);
+    expect(controller.isMounted()).toBe(true);
+
+    // The new root must be observed too: removing the host from it restores it again.
+    host?.remove();
+    expect(hostElement()).toBeNull();
+    await drainMicrotasks();
+    expect(hostElement()).not.toBeNull();
+    expect(hostElement()?.parentNode).toBe(replacement);
+    expect(controller.isMounted()).toBe(true);
+    controller.unmount();
+    expect(hostElement()).toBeNull();
+  });
+
+  it("isMounted returns false when the host is disconnected (#5)", () => {
+    const controller = openController();
+    controller.mount(binding, () => {});
+    const host = hostElement();
+    expect(controller.isMounted()).toBe(true);
+    host?.remove();
+    expect(controller.isMounted()).toBe(false);
+    controller.unmount();
+  });
 });
 
 function makeEvent<Args extends unknown[]>() {
@@ -1029,7 +1103,14 @@ interface ShellFakeOptions {
   onNavigate?: (tabId: number, url: string) => FakeTab;
   failGrouping?: boolean;
   onGroup?: (tabId: number) => void;
-  onExecuteScript?: (injection: { target: { tabId: number; frameIds?: number[]; documentIds?: string[] } }) => void;
+  onExecuteScript?: (injection: {
+    target: { tabId: number; frameIds?: number[]; documentIds?: string[] };
+    func?: unknown;
+    args?: unknown[];
+    world?: "ISOLATED" | "MAIN";
+  }) => void;
+  withCaptureTab?: boolean;
+  holdFirstExecuteScript?: boolean;
 }
 
 function createShellFake(options: ShellFakeOptions) {
@@ -1039,7 +1120,15 @@ function createShellFake(options: ShellFakeOptions) {
   const grouped: number[] = [];
   const groupsTouched: Array<{ groupId: number; title?: string }> = [];
   const sentMessages: Array<{ tabId: number; message: unknown; options?: unknown }> = [];
-  const scriptInjections: Array<{ target: { tabId: number; frameIds?: number[]; documentIds?: string[] } }> = [];
+  const scriptInjections: Array<{
+    target: { tabId: number; frameIds?: number[]; documentIds?: string[] };
+    func?: unknown;
+    args?: unknown[];
+    world?: "ISOLATED" | "MAIN";
+  }> = [];
+  const captureTabCalls: Array<{ tabId: number; options?: unknown }> = [];
+  const captureVisibleTabCalls: number[] = [];
+  let holdNextExecuteScript = options.holdFirstExecuteScript === true;
   let nextTabId = 100;
   let nextGroupId = 1;
 
@@ -1094,12 +1183,23 @@ function createShellFake(options: ShellFakeOptions) {
       sentMessages.push({ tabId, message, options: msgOptions });
       return undefined;
     },
-    captureVisibleTab: async () => {
+    captureVisibleTab: async (windowId?: number | null) => {
+      captureVisibleTabCalls.push(windowId ?? -1);
       options.onCapture?.();
       return "data:image/png;base64,aGVsbG8=";
     },
+    ...(options.withCaptureTab
+      ? {
+          captureTab: async (tabId: number, captureOptions?: unknown) => {
+            captureTabCalls.push({ tabId, options: captureOptions });
+            options.onCapture?.();
+            return "data:image/png;base64,aGVsbG8=";
+          },
+        }
+      : {}),
     onRemoved: makeEvent<[number, unknown]>(),
     onUpdated: makeEvent<[number, { url?: string; groupId?: number }]>(),
+    onActivated: makeEvent<[{ tabId: number; windowId: number }]>(),
   };
 
   const tabGroupsApi = {
@@ -1132,9 +1232,18 @@ function createShellFake(options: ShellFakeOptions) {
   };
 
   const scripting = {
-    executeScript: async (injection: { target: { tabId: number; frameIds?: number[]; documentIds?: string[] }; func?: unknown; args?: unknown[] }) => {
-      scriptInjections.push(injection as { target: { tabId: number; frameIds?: number[]; documentIds?: string[] } });
+    executeScript: async (injection: {
+      target: { tabId: number; frameIds?: number[]; documentIds?: string[] };
+      func?: unknown;
+      args?: unknown[];
+      world?: "ISOLATED" | "MAIN";
+    }) => {
+      scriptInjections.push(injection);
       options.onExecuteScript?.(injection);
+      if (holdNextExecuteScript) {
+        holdNextExecuteScript = false;
+        return new Promise<never>(() => undefined);
+      }
       return [{ result: { ran: true }, frameId: 0, documentId: injection.target.documentIds?.[0] }];
     },
   };
@@ -1174,6 +1283,8 @@ function createShellFake(options: ShellFakeOptions) {
     groupsTouched,
     sentMessages,
     scriptInjections,
+    captureTabCalls,
+    captureVisibleTabCalls,
     webNavigation,
     webRequest,
     runtime,
@@ -1220,6 +1331,60 @@ describe("ChromePlatformAdapter hardening", () => {
     expect(fake.scriptInjections).toHaveLength(1);
   });
 
+  it("navigateTab waits for webNavigation.onCommitted instead of resolving when tabs.update returns pending (#3/#8/F372)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "chrome" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
+    await adapter.getTabIdentity("1", "0");
+    let settled = false;
+    const navigation = adapter.navigateTab("1", "https://example.com/next", new AbortController().signal).then((identity) => {
+      settled = true;
+      return identity;
+    });
+    await drainMicrotasks();
+    expect(settled).toBe(false);
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/next", documentId: "chrome-doc-next" });
+    const identity = await navigation;
+    expect(settled).toBe(true);
+    expect(identity.document_id).toBe("chrome-doc-next");
+    expect(identity.origin).toBe("https://example.com");
+  });
+
+  it("captureScreenshot discards pixels on an A→B→A active tab switch during captureVisibleTab (#7/F375)", async () => {
+    const { fake, adapter } = createShellAdapter({
+      kind: "chrome",
+      onCapture: () => {
+        for (const tab of fake.tabs.values()) tab.active = tab.id === 2;
+        fake.api.tabs.onActivated.emit({ tabId: 2, windowId: 1 });
+        for (const tab of fake.tabs.values()) tab.active = tab.id === 1;
+        fake.api.tabs.onActivated.emit({ tabId: 1, windowId: 1 });
+      },
+    });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/a", active: true });
+    fake.addTab({ id: 2, windowId: 1, url: "https://example.com/b", active: false });
+    await expectProtocolErrorAsync(() => adapter.captureScreenshot("1", { format: "png" }), "identity_mismatch");
+  });
+
+  it("executePageScript dispatches the MAIN-world abort event via scripting.executeScript on signal abort (#4/F374)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "chrome", holdFirstExecuteScript: true });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/page", documentId: "chrome-doc-abort" });
+    await drainMicrotasks();
+    await adapter.getTabIdentity("1", "0");
+    const controller = new AbortController();
+    const run = adapter.executePageScript("1", "0", "chrome-doc-abort", "return 1", controller.signal);
+    expect(fake.scriptInjections).toHaveLength(1);
+    const abortReason = new ProtocolError("stopped", "Call aborted");
+    controller.abort(abortReason);
+    await expectProtocolErrorAsync(() => run, "stopped");
+    await drainMicrotasks();
+    expect(fake.scriptInjections).toHaveLength(2);
+    const abortInjection = fake.scriptInjections[1]!;
+    expect(abortInjection.world).toBe("MAIN");
+    expect(abortInjection.target).toEqual({ tabId: 1, documentIds: ["chrome-doc-abort"] });
+    expect(typeof abortInjection.args?.[0]).toBe("string");
+    expect(String(abortInjection.args?.[0])).toContain("__akort_stop_");
+  });
+
   it("captureScreenshot discards pixels and throws identity_mismatch if the active tab switches mid-capture", async () => {
     const { fake, adapter } = createShellAdapter({
       kind: "chrome",
@@ -1242,6 +1407,9 @@ describe("ChromePlatformAdapter hardening", () => {
     const { fake, adapter } = createShellAdapter({ kind: "chrome" });
     fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
     fake.addTab({ id: 2, windowId: 1, url: "https://example.com/managed", active: false });
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/page", documentId: "chrome-doc-1" });
+    fake.webNavigation.onCommitted.emit({ tabId: 2, frameId: 0, url: "https://example.com/managed", documentId: "chrome-doc-2" });
+    await drainMicrotasks();
     await adapter.getTabIdentity("1", "0");
     await adapter.getTabIdentity("2", "0");
     adapter.setManagedTabs(new Set(["2"]));
@@ -1254,6 +1422,7 @@ describe("ChromePlatformAdapter hardening", () => {
       method: "GET",
       initiator: "https://example.com",
       documentUrl: "https://example.com/page",
+      documentId: "chrome-doc-1",
     });
     fake.webRequest.onSendHeaders.emit({
       requestId: "child-unattributed",
@@ -1272,6 +1441,16 @@ describe("ChromePlatformAdapter hardening", () => {
       method: "GET",
       initiator: "https://cdn.example",
       documentUrl: "https://cdn.example/frame",
+      documentId: "chrome-doc-2",
+    });
+    fake.webRequest.onSendHeaders.emit({
+      requestId: "missing-document-id",
+      tabId: 2,
+      frameId: 0,
+      url: "https://example.com/no-doc-id",
+      method: "GET",
+      initiator: "https://example.com",
+      documentUrl: "https://example.com/managed",
     });
     fake.webRequest.onSendHeaders.emit({
       requestId: "ok",
@@ -1281,6 +1460,7 @@ describe("ChromePlatformAdapter hardening", () => {
       method: "GET",
       initiator: "https://example.com",
       documentUrl: "https://example.com/managed",
+      documentId: "chrome-doc-2",
     });
     fake.webRequest.onErrorOccurred.emit({
       requestId: "ok",
@@ -1290,6 +1470,7 @@ describe("ChromePlatformAdapter hardening", () => {
       method: "GET",
       initiator: "https://example.com",
       documentUrl: "https://example.com/managed",
+      documentId: "chrome-doc-2",
     });
 
     const unmanaged = await adapter.getNetworkRequests("1");
@@ -1297,8 +1478,32 @@ describe("ChromePlatformAdapter hardening", () => {
 
     const requests = await adapter.getNetworkRequests("2");
     expect(requests.map((r) => r.request_id)).toEqual(["ok"]);
-    expect(requests[0]?.document_id).toBe((await adapter.getTabIdentity("2", "0"))?.document_id);
+    expect(requests.map((r) => r.request_id)).not.toContain("missing-document-id");
+    expect(requests[0]?.document_id).toBe("chrome-doc-2");
     expect(requests[0]?.request_id).not.toBe("child-unattributed");
+
+    // A request without details.documentId is never attributed to the current frame's document.
+    const isolated = createShellAdapter({ kind: "chrome" });
+    isolated.fake.addTab({ id: 2, windowId: 1, url: "https://example.com/managed", active: true });
+    isolated.fake.webNavigation.onCommitted.emit({
+      tabId: 2,
+      frameId: 0,
+      url: "https://example.com/managed",
+      documentId: "chrome-doc-isolated",
+    });
+    await drainMicrotasks();
+    await isolated.adapter.getTabIdentity("2", "0");
+    isolated.adapter.setManagedTabs(new Set(["2"]));
+    isolated.fake.webRequest.onSendHeaders.emit({
+      requestId: "no-document-id",
+      tabId: 2,
+      frameId: 0,
+      url: "https://example.com/secret",
+      method: "GET",
+      initiator: "https://example.com",
+      documentUrl: "https://example.com/managed",
+    });
+    expect(await isolated.adapter.getNetworkRequests("2")).toEqual([]);
 
     // After onErrorOccurred the pending entry is gone, so a later onCompleted cannot stamp a status.
     fake.webRequest.onCompleted.emit({
@@ -1309,6 +1514,7 @@ describe("ChromePlatformAdapter hardening", () => {
       method: "GET",
       initiator: "https://example.com",
       documentUrl: "https://example.com/managed",
+      documentId: "chrome-doc-2",
       statusCode: 500,
     });
     const after = await adapter.getNetworkRequests("2");
@@ -1341,6 +1547,55 @@ describe("FirefoxPlatformAdapter hardening", () => {
     expect(fake.scriptInjections).toHaveLength(1);
   });
 
+  it("navigateTab waits for webNavigation.onCommitted instead of resolving when tabs.update returns pending (#3/#8/F372)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "firefox" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
+    await adapter.getTabIdentity("1", "0");
+    let settled = false;
+    const navigation = adapter.navigateTab("1", "https://example.com/next", new AbortController().signal).then((identity) => {
+      settled = true;
+      return identity;
+    });
+    await drainMicrotasks();
+    expect(settled).toBe(false);
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/next", documentId: "ff-doc-next" });
+    const identity = await navigation;
+    expect(settled).toBe(true);
+    expect(identity.document_id).toBe("ff-doc-next");
+    expect(identity.origin).toBe("https://example.com");
+  });
+
+  it("captureScreenshot prefers tab-pinned tabs.captureTab(tabId, ...) (#7/F375)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "firefox", withCaptureTab: true });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/a", active: false });
+    fake.addTab({ id: 2, windowId: 1, url: "https://example.com/b", active: true });
+    await adapter.getTabIdentity("1", "0");
+    const shot = await adapter.captureScreenshot("1", { format: "png" });
+    expect(shot).toMatchObject({ mime_type: "image/png", data_base64: "aGVsbG8=" });
+    expect(fake.captureTabCalls).toEqual([{ tabId: 1, options: { format: "png" } }]);
+    expect(fake.captureVisibleTabCalls).toEqual([]);
+  });
+
+  it("executePageScript dispatches the MAIN-world abort event via scripting.executeScript on signal abort (#4/F374)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "firefox", holdFirstExecuteScript: true });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/page", documentId: "ff-doc-abort" });
+    await drainMicrotasks();
+    await adapter.getTabIdentity("1", "0");
+    const controller = new AbortController();
+    const run = adapter.executePageScript("1", "0", "ff-doc-abort", "return 1", controller.signal);
+    expect(fake.scriptInjections).toHaveLength(1);
+    controller.abort(new ProtocolError("stopped", "Call aborted"));
+    await expectProtocolErrorAsync(() => run, "stopped");
+    await drainMicrotasks();
+    expect(fake.scriptInjections).toHaveLength(2);
+    const abortInjection = fake.scriptInjections[1]!;
+    expect(abortInjection.world).toBe("MAIN");
+    expect(abortInjection.target).toEqual({ tabId: 1, documentIds: ["ff-doc-abort"] });
+    expect(typeof abortInjection.args?.[0]).toBe("string");
+    expect(String(abortInjection.args?.[0])).toContain("__akort_abort_");
+  });
+
   it("captureScreenshot rejects a mid-capture active tab switch with identity_mismatch", async () => {
     const { fake, adapter } = createShellAdapter({
       kind: "firefox",
@@ -1357,6 +1612,9 @@ describe("FirefoxPlatformAdapter hardening", () => {
     const { fake, adapter } = createShellAdapter({ kind: "firefox" });
     fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
     fake.addTab({ id: 2, windowId: 1, url: "https://example.com/managed", active: false });
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/page", documentId: "ff-doc-1" });
+    fake.webNavigation.onCommitted.emit({ tabId: 2, frameId: 0, url: "https://example.com/managed", documentId: "ff-doc-2" });
+    await drainMicrotasks();
     await adapter.getTabIdentity("1", "0");
     await adapter.getTabIdentity("2", "0");
     adapter.setManagedTabs(new Set(["2"]));
@@ -1368,6 +1626,7 @@ describe("FirefoxPlatformAdapter hardening", () => {
       url: "https://example.com/unmanaged",
       method: "GET",
       originUrl: "https://example.com/page",
+      documentId: "ff-doc-1",
     });
     fake.webRequest.onSendHeaders.emit({
       requestId: "child-unattributed",
@@ -1378,12 +1637,30 @@ describe("FirefoxPlatformAdapter hardening", () => {
       originUrl: "https://cdn.example/frame",
     });
     fake.webRequest.onSendHeaders.emit({
+      requestId: "attributed-child",
+      tabId: 2,
+      frameId: 5,
+      url: "https://cdn.example/y.js",
+      method: "GET",
+      originUrl: "https://cdn.example/frame",
+      documentId: "ff-doc-2",
+    });
+    fake.webRequest.onSendHeaders.emit({
+      requestId: "missing-document-id",
+      tabId: 2,
+      frameId: 0,
+      url: "https://example.com/no-doc-id",
+      method: "GET",
+      originUrl: "https://example.com/managed",
+    });
+    fake.webRequest.onSendHeaders.emit({
       requestId: "ok",
       tabId: 2,
       frameId: 0,
       url: "https://example.com/ok",
       method: "GET",
       originUrl: "https://example.com/managed",
+      documentId: "ff-doc-2",
     });
     fake.webRequest.onErrorOccurred.emit({
       requestId: "ok",
@@ -1392,12 +1669,36 @@ describe("FirefoxPlatformAdapter hardening", () => {
       url: "https://example.com/ok",
       method: "GET",
       originUrl: "https://example.com/managed",
+      documentId: "ff-doc-2",
     });
 
     expect(await adapter.getNetworkRequests("1")).toEqual([]);
     const firefoxRequests = await adapter.getNetworkRequests("2");
     expect(firefoxRequests.map((r) => r.request_id)).toEqual(["ok"]);
-    expect(firefoxRequests[0]?.document_id).toBe((await adapter.getTabIdentity("2", "0"))?.document_id);
+    expect(firefoxRequests.map((r) => r.request_id)).not.toContain("missing-document-id");
+    expect(firefoxRequests[0]?.document_id).toBe("ff-doc-2");
+
+    // A request without details.documentId is never attributed to the current frame's document.
+    const isolated = createShellAdapter({ kind: "firefox" });
+    isolated.fake.addTab({ id: 2, windowId: 1, url: "https://example.com/managed", active: true });
+    isolated.fake.webNavigation.onCommitted.emit({
+      tabId: 2,
+      frameId: 0,
+      url: "https://example.com/managed",
+      documentId: "ff-doc-isolated",
+    });
+    await drainMicrotasks();
+    await isolated.adapter.getTabIdentity("2", "0");
+    isolated.adapter.setManagedTabs(new Set(["2"]));
+    isolated.fake.webRequest.onSendHeaders.emit({
+      requestId: "no-document-id",
+      tabId: 2,
+      frameId: 0,
+      url: "https://example.com/secret",
+      method: "GET",
+      originUrl: "https://example.com/managed",
+    });
+    expect(await isolated.adapter.getNetworkRequests("2")).toEqual([]);
 
     // After onErrorOccurred the pending entry is gone, so a later onCompleted cannot stamp a status.
     fake.webRequest.onCompleted.emit({
@@ -1407,6 +1708,7 @@ describe("FirefoxPlatformAdapter hardening", () => {
       url: "https://example.com/ok",
       method: "GET",
       originUrl: "https://example.com/managed",
+      documentId: "ff-doc-2",
       statusCode: 500,
     });
     const after = await adapter.getNetworkRequests("2");
@@ -1634,6 +1936,177 @@ describe("content script hardening", () => {
     expect(entry?.document_id).toBe(binding.document_id);
     expect((entry?.text ?? "").length).toBeLessThanOrEqual(2048);
     await mod.handleContentRequest({ type: "STOP_BANNER_HIDE", binding_id: consoleBinding.binding_id });
+  });
+
+  it("rejects TOOL_EXEC with identity_mismatch before mutating the DOM on expected_document_token mismatch (#6/F373)", async () => {
+    history.replaceState(null, "", "/");
+    const { mod, runtimeListeners } = await loadContentScript("firefox");
+    document.body.innerHTML = '<input id="field" type="text" value="original" />';
+    const tokenBinding = { ...binding, binding_id: "token-bind", origin: "http://localhost:3000" };
+    const ack = await dispatchContentRequest(runtimeListeners, { type: "STOP_BANNER_SHOW", binding: tokenBinding });
+    const expectedToken = (ack as { document_token: string }).document_token;
+    expect(expectedToken).toBeTruthy();
+
+    const mismatch = await mod.handleContentRequest({
+      type: "TOOL_EXEC",
+      call_id: "bad-token",
+      tool: "form_input",
+      arguments: { selector: "#field", value: "mutated" },
+      binding: tokenBinding,
+      expected_document_token: "wrong-token",
+    });
+    expect(mismatch).toMatchObject({ type: "TOOL_ERROR", call_id: "bad-token", code: "identity_mismatch" });
+    expect((document.getElementById("field") as HTMLInputElement).value).toBe("original");
+
+    const ok = await mod.handleContentRequest({
+      type: "TOOL_EXEC",
+      call_id: "right-token",
+      tool: "form_input",
+      arguments: { selector: "#field", value: "updated" },
+      binding: tokenBinding,
+      expected_document_token: expectedToken,
+    });
+    expect(ok).toMatchObject({ type: "TOOL_RESULT", call_id: "right-token" });
+    expect((document.getElementById("field") as HTMLInputElement).value).toBe("updated");
+    await mod.handleContentRequest({ type: "STOP_BANNER_HIDE", binding_id: tokenBinding.binding_id });
+  });
+
+  it("rejects STOP_BANNER_SHOW and TOOL_EXEC with a mismatched expected_document_token (#6/F373)", async () => {
+    history.replaceState(null, "", "/");
+    const { mod, runtimeListeners } = await loadContentScript("firefox");
+    const tokenBinding = { ...binding, binding_id: "show-token-bind", origin: "http://localhost:3000" };
+    const rejectedShow = await dispatchContentRequest(runtimeListeners, {
+      type: "STOP_BANNER_SHOW",
+      binding: tokenBinding,
+      expected_document_token: "mismatched-token",
+    });
+    expect(rejectedShow).toBeNull();
+    expect(document.querySelector("[data-akort-banner]")).toBeNull();
+    const notBound = await mod.handleContentRequest({
+      type: "TOOL_EXEC",
+      call_id: "not-shown",
+      tool: "get_page_text",
+      arguments: {},
+      binding: tokenBinding,
+    });
+    expect(notBound).toMatchObject({ type: "TOOL_ERROR", code: "not_bound" });
+  });
+
+  it("rejects TOOL_EXEC with tool_unavailable when the Stop banner is not mounted/active (#6/F373)", async () => {
+    history.replaceState(null, "", "/");
+    const { mod, runtimeListeners } = await loadContentScript("firefox");
+    const bannerBinding = { ...binding, binding_id: "banner-bind", origin: "http://localhost:3000" };
+    await dispatchContentRequest(runtimeListeners, { type: "STOP_BANNER_SHOW", binding: bannerBinding });
+    const host = document.querySelector<HTMLElement>("[data-akort-banner]");
+    expect(host).not.toBeNull();
+    host!.remove();
+    const result = await mod.handleContentRequest({
+      type: "TOOL_EXEC",
+      call_id: "no-banner",
+      tool: "get_page_text",
+      arguments: {},
+      binding: bannerBinding,
+    });
+    expect(result).toMatchObject({ type: "TOOL_ERROR", call_id: "no-banner", code: "tool_unavailable" });
+    await mod.handleContentRequest({ type: "STOP_BANNER_HIDE", binding_id: bannerBinding.binding_id });
+  });
+
+  it("forwards MAIN-world __akort_console_<channelToken> CustomEvent logs and cleans up listeners on hide/stop (#11/F384)", async () => {
+    history.replaceState(null, "", "/");
+    const { mod, runtimeListeners, sent } = await loadContentScript("firefox");
+    const consoleBinding = { ...binding, binding_id: "bridge-bind", origin: "http://localhost:3000" };
+    await dispatchContentRequest(runtimeListeners, {
+      type: "STOP_BANNER_SHOW",
+      binding: consoleBinding,
+      console_channel_token: "chan-1",
+    });
+    const entries = () =>
+      sent
+        .map((c) => c.messages[0] as { type?: string; entry?: { level?: string; text?: string; document_id?: string; origin?: string; timestamp_ms?: number } })
+        .filter((m) => m.type === "CONSOLE_ENTRY");
+
+    window.dispatchEvent(
+      new CustomEvent("__akort_console_chan-1", {
+        detail: { level: "error", text: "from-main-world", timestamp_ms: 4242 },
+      }),
+    );
+    const forwarded = entries();
+    expect(forwarded).toHaveLength(1);
+    expect(forwarded[0]?.entry).toMatchObject({
+      level: "error",
+      text: "from-main-world",
+      timestamp_ms: 4242,
+      document_id: consoleBinding.document_id,
+      origin: "http://localhost:3000",
+    });
+
+    // Unrelated channel names and malformed details are ignored.
+    window.dispatchEvent(
+      new CustomEvent("__akort_console_other", { detail: { level: "log", text: "wrong-channel", timestamp_ms: 1 } }),
+    );
+    window.dispatchEvent(new CustomEvent("__akort_console_chan-1", { detail: { level: "bogus", text: "bad-level" } }));
+    expect(entries()).toHaveLength(1);
+
+    await mod.handleContentRequest({ type: "STOP_BANNER_HIDE", binding_id: consoleBinding.binding_id });
+    window.dispatchEvent(
+      new CustomEvent("__akort_console_chan-1", {
+        detail: { level: "error", text: "after-hide", timestamp_ms: 5000 },
+      }),
+    );
+    expect(entries()).toHaveLength(1);
+
+    // Re-show with a new channel and stop via the banner click; listener must be removed too.
+    await dispatchContentRequest(runtimeListeners, {
+      type: "STOP_BANNER_SHOW",
+      binding: consoleBinding,
+      console_channel_token: "chan-2",
+    });
+    window.dispatchEvent(
+      new CustomEvent("__akort_console_chan-2", { detail: { level: "warn", text: "chan-2-msg", timestamp_ms: 6000 } }),
+    );
+    expect(entries().map((e) => e.entry?.text)).toEqual(["from-main-world", "chan-2-msg"]);
+    await mod.handleContentRequest({ type: "STOP_BANNER_HIDE", binding_id: consoleBinding.binding_id });
+    window.dispatchEvent(
+      new CustomEvent("__akort_console_chan-2", { detail: { level: "warn", text: "after-hide-2", timestamp_ms: 7000 } }),
+    );
+    expect(entries().map((e) => e.entry?.text)).toEqual(["from-main-world", "chan-2-msg"]);
+
+    // Listener is actually detached from window on hide and on Stop, not only ignored.
+    const originalAttachShadow = Element.prototype.attachShadow;
+    const attachShadowSpy = vi
+      .spyOn(Element.prototype, "attachShadow")
+      .mockImplementation(function (this: Element, init: ShadowRootInit) {
+        return originalAttachShadow.call(this, { ...init, mode: "open" });
+      });
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+    try {
+      await dispatchContentRequest(runtimeListeners, {
+        type: "STOP_BANNER_SHOW",
+        binding: consoleBinding,
+        console_channel_token: "chan-3",
+      });
+      await mod.handleContentRequest({ type: "STOP_BANNER_HIDE", binding_id: consoleBinding.binding_id });
+      expect(removeSpy).toHaveBeenCalledWith("__akort_console_chan-3", expect.any(Function));
+
+      await dispatchContentRequest(runtimeListeners, {
+        type: "STOP_BANNER_SHOW",
+        binding: consoleBinding,
+        console_channel_token: "chan-4",
+      });
+      const stopButton = document
+        .querySelector<HTMLElement>("[data-akort-banner]")
+        ?.shadowRoot?.querySelector<HTMLButtonElement>('button[data-akort-stop="true"]');
+      expect(stopButton).not.toBeNull();
+      stopButton?.click();
+      expect(removeSpy).toHaveBeenCalledWith("__akort_console_chan-4", expect.any(Function));
+      window.dispatchEvent(
+        new CustomEvent("__akort_console_chan-4", { detail: { level: "warn", text: "after-stop", timestamp_ms: 8000 } }),
+      );
+      expect(entries().map((e) => e.entry?.text)).toEqual(["from-main-world", "chan-2-msg"]);
+    } finally {
+      removeSpy.mockRestore();
+      attachShadowSpy.mockRestore();
+    }
   });
 });
 

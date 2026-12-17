@@ -75,10 +75,11 @@ backgroundApi.runtime.onMessage?.addListener((message, sender) => {
     case "CONTENT_READY":
       if (tabId !== undefined) {
         const fields = contentReadyFields(message);
+        const frameId = String(sender.frameId ?? 0);
         if (fields.instance_token !== undefined && fields.origin !== undefined) {
-          adapter.recordContentReady(String(tabId), sender.frameId ?? 0, fields.instance_token, fields.origin);
+          adapter.recordContentReady(String(tabId), frameId, fields.instance_token, fields.origin);
         }
-        runtime.handleContentReady(String(tabId));
+        runtime.handleContentReady(String(tabId), frameId, fields.instance_token);
       }
       return Promise.resolve({ ok: true });
   }

@@ -128,8 +128,11 @@ export class NativeMessagingClient {
 
   async sendInvoke(callId: string, tool: BrowserTool, args: JsonObject, binding: BindingIdentity): Promise<ResultMessage> {
     const reply = await this.#request((id) => ({ v: 1, id, type: "invoke", call_id: callId, tool, arguments: args, binding }));
-    if (reply.call_id !== callId || (reply.binding !== undefined && !bindingIdentitiesEqual(binding, reply.binding))) {
-      throw new ProtocolError("identity_mismatch", `invoke reply does not echo call ${callId} and its binding`, binding);
+    if (reply.binding === undefined || !bindingIdentitiesEqual(binding, reply.binding)) {
+      throw new ProtocolError("identity_mismatch", "invoke result omitted or mismatched binding identity", binding);
+    }
+    if (reply.call_id !== callId) {
+      throw new ProtocolError("identity_mismatch", `invoke reply does not echo call ${callId}`, binding);
     }
     return reply;
   }

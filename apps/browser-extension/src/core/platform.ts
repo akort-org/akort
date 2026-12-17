@@ -45,9 +45,16 @@ export interface NetworkRequestEntry {
 
 // Background → content script.
 export type ContentToolRequest =
-  | { type: "TOOL_EXEC"; call_id: string; tool: BrowserTool; arguments: JsonObject; binding: BindingIdentity }
+  | {
+      type: "TOOL_EXEC";
+      call_id: string;
+      tool: BrowserTool;
+      arguments: JsonObject;
+      binding: BindingIdentity;
+      expected_document_token?: string;
+    }
   | { type: "TOOL_ABORT"; call_id: string }
-  | { type: "STOP_BANNER_SHOW"; binding: BindingIdentity }
+  | { type: "STOP_BANNER_SHOW"; binding: BindingIdentity; expected_document_token?: string; console_channel_token?: string }
   | { type: "STOP_BANNER_HIDE"; binding_id: string };
 
 // Content script → background; document_id and origin let the background reject a reply from a replaced document.
@@ -91,13 +98,20 @@ export interface BrowserPlatform {
   isTabInAkortGroup(tabId: string): Promise<boolean>;
   navigateTab(tabId: string, url: string, signal: AbortSignal): Promise<LiveTabIdentity>;
   resizeWindow(tabId: string, width: number, height: number, signal?: AbortSignal): Promise<{ width: number; height: number }>;
-  captureScreenshot(tabId: string, options?: ScreenshotOptions, signal?: AbortSignal): Promise<Screenshot>;
-  sendContentMessage<T = unknown>(tabId: string, frameId: string, message: unknown, signal: AbortSignal): Promise<T>;
+  captureScreenshot(tabId: string, options?: ScreenshotOptions, signal?: AbortSignal, expectedDocumentId?: string): Promise<Screenshot>;
+  sendContentMessage<T = unknown>(
+    tabId: string,
+    frameId: string,
+    message: unknown,
+    signal: AbortSignal,
+    expectedDocumentId?: string,
+  ): Promise<T>;
   executePageScript(tabId: string, frameId: string, documentId: string, code: string, signal: AbortSignal): Promise<unknown>;
   getConsoleMessages(tabId: string, limit?: number): Promise<ConsoleEntry[]>;
   getNetworkRequests(tabId: string, limit?: number): Promise<NetworkRequestEntry[]>;
   // Adapters capture console and network traffic only for these Akort-managed tabs.
   setManagedTabs?(tabIds: ReadonlySet<string>): void;
+  installConsoleHook?(tabId: string, frameId: string, documentId: string, channelToken: string): Promise<void>;
   onTabChanged(cb: (tab: LiveTabIdentity) => void): () => void;
   onTabClosed(cb: (tabId: string) => void): () => void;
   onStopRequested(cb: (tabId: string) => void): () => void;

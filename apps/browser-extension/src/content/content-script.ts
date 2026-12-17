@@ -35,6 +35,20 @@ interface InFlightCall {
   controller: AbortController;
 }
 const inFlightCalls = new Map<string, InFlightCall>();
+interface ConsoleChannelBinding {
+  eventName: string;
+  listener: (event: Event) => void;
+}
+interface RecentConsoleEntry {
+  level: ConsoleLevel;
+  text: string;
+  timestamp_ms: number;
+  source: "isolated" | "bridge";
+  forwarded_at: number;
+}
+const consoleChannels = new Map<string, ConsoleChannelBinding>();
+const recentConsoleEntries: RecentConsoleEntry[] = [];
+const CONSOLE_DEDUP_WINDOW_MS = 100;
 let initialized = false;
 let consoleCaptureInstalled = false;
 
@@ -813,6 +827,7 @@ function showBanner(binding: BindingIdentity): void {
     abortAllInFlight();
     const stoppedIds = [...activeBindings.keys()];
     activeBindings.clear();
+    for (const bindingId of stoppedIds) removeConsoleChannel(bindingId);
     banner.markStopped();
     for (const bindingId of stoppedIds) sendToBackground({ type: "STOP_CLICKED", binding_id: bindingId });
   };
@@ -823,6 +838,7 @@ function showBanner(binding: BindingIdentity): void {
 function hideBanner(bindingId: string): void {
   if (!activeBindings.has(bindingId)) return;
   activeBindings.delete(bindingId);
+  removeConsoleChannel(bindingId);
   abortAllInFlight(bindingId);
   if (activeBindings.size === 0 && stopBanner !== null) stopBanner.unmount();
 }
@@ -839,14 +855,19 @@ function isContentRequest(raw: unknown): raw is ContentToolRequest {
 
 export async function handleContentRequest(raw: ContentToolRequest): Promise<ContentToolResponse | null> {
   switch (raw.type) {
-    case "STOP_BANNER_SHOW":
+    case "STOP_BANNER_SHOW": {
+      if (raw.expected_document_token !== undefined && raw.expected_document_token !== documentToken) return null;
       showBanner(raw.binding);
+      if (typeof raw.console_channel_token === "string" && raw.console_channel_token.length > 0) {
+        registerConsoleChannel(raw.binding, raw.console_channel_token);
+      }
       return {
         type: "STOP_BANNER_ACK",
         binding_id: raw.binding.binding_id,
         document_token: documentToken,
         origin: liveOrigin(),
       };
+    }
     case "STOP_BANNER_HIDE":
       hideBanner(raw.binding_id);
       return null;
@@ -867,6 +888,9 @@ export async function handleContentRequest(raw: ContentToolRequest): Promise<Con
       if (bound.document_id !== binding.document_id) {
         return errorResponse(callId, bound.document_id, "identity_mismatch", "binding document does not match registered grant");
       }
+      if (raw.expected_document_token !== undefined && raw.expected_document_token !== documentToken) {
+        return errorResponse(callId, bound.document_id, "identity_mismatch", "document token does not match this document");
+      }
       let expectedOrigin: string;
       try {
         expectedOrigin = validateOrigin(bound.origin);
@@ -878,6 +902,9 @@ export async function handleContentRequest(raw: ContentToolRequest): Promise<Con
       }
       if ((bound.frame_id === "0") !== isTopFrame()) {
         return errorResponse(callId, bound.document_id, "identity_mismatch", "binding frame does not match this frame");
+      }
+      if (stopBanner === null || !stopBanner.isMounted() || stopBanner.getState() !== "active") {
+        return errorResponse(callId, bound.document_id, "tool_unavailable", "In-tab Stop banner is not mounted");
       }
       if (inFlightCalls.has(callId)) {
         return errorResponse(callId, bound.document_id, "internal", `call ${callId} is already in flight`);
@@ -929,6 +956,67 @@ function formatConsoleArgs(args: unknown[]): string {
   return text.length > MAX_CONSOLE_TEXT_CHARS ? text.slice(0, MAX_CONSOLE_TEXT_CHARS) : text;
 }
 
+function emitConsoleEntry(
+  bindingId: string,
+  level: ConsoleLevel,
+  text: string,
+  timestampMs: number,
+  source: "isolated" | "bridge",
+): void {
+  const bound = activeBindings.get(bindingId);
+  if (bound === undefined) return;
+  const now = Date.now();
+  const boundedText = text.length > MAX_CONSOLE_TEXT_CHARS ? text.slice(0, MAX_CONSOLE_TEXT_CHARS) : text;
+  // The isolated console wrapper and the MAIN-world bridge can both see the same page log.
+  const duplicate = recentConsoleEntries.some(
+    (entry) =>
+      entry.source !== source &&
+      entry.level === level &&
+      entry.text === boundedText &&
+      Math.abs(entry.timestamp_ms - timestampMs) <= CONSOLE_DEDUP_WINDOW_MS &&
+      now - entry.forwarded_at <= CONSOLE_DEDUP_WINDOW_MS,
+  );
+  recentConsoleEntries.push({ level, text: boundedText, timestamp_ms: timestampMs, source, forwarded_at: now });
+  if (recentConsoleEntries.length > 32) recentConsoleEntries.shift();
+  if (duplicate) return;
+  sendToBackground({
+    type: "CONSOLE_ENTRY",
+    entry: {
+      level,
+      text: boundedText,
+      timestamp_ms: timestampMs,
+      document_id: bound.document_id,
+      origin: liveOrigin(),
+    },
+  });
+}
+
+function removeConsoleChannel(bindingId: string): void {
+  const channel = consoleChannels.get(bindingId);
+  if (channel === undefined) return;
+  consoleChannels.delete(bindingId);
+  if (typeof window !== "undefined") window.removeEventListener(channel.eventName, channel.listener);
+}
+
+function registerConsoleChannel(binding: BindingIdentity, channelToken: string): void {
+  removeConsoleChannel(binding.binding_id);
+  if (typeof window === "undefined") return;
+  const eventName = `__akort_console_${channelToken}`;
+  const listener = (event: Event): void => {
+    if (!activeBindings.has(binding.binding_id)) return;
+    const detail = (event as CustomEvent<unknown>).detail;
+    if (!isRecord(detail)) return;
+    const level = detail.level;
+    if (typeof level !== "string" || !(CONSOLE_LEVELS as readonly string[]).includes(level)) return;
+    const text = detail.text;
+    if (typeof text !== "string") return;
+    const timestampMs = typeof detail.timestamp_ms === "number" && Number.isFinite(detail.timestamp_ms) ? detail.timestamp_ms : Date.now();
+    emitConsoleEntry(binding.binding_id, level as ConsoleLevel, text, timestampMs, "bridge");
+  };
+  window.addEventListener(eventName, listener);
+  consoleChannels.set(binding.binding_id, { eventName, listener });
+}
+
 function installConsoleCapture(): void {
   if (consoleCaptureInstalled) return;
   consoleCaptureInstalled = true;
@@ -938,17 +1026,9 @@ function installConsoleCapture(): void {
     if (typeof original !== "function") continue;
     pageConsole[level] = (...args: unknown[]) => {
       original.apply(console, args);
-      if (activeBindings.size === 0) return;
-      const first = activeBindings.values().next().value as BindingIdentity | undefined;
+      const first = activeBindings.keys().next().value as string | undefined;
       if (first === undefined) return;
-      const entry = {
-        level: level satisfies ConsoleLevel,
-        text: formatConsoleArgs(args),
-        timestamp_ms: Date.now(),
-        document_id: first.document_id,
-        origin: liveOrigin(),
-      };
-      sendToBackground({ type: "CONSOLE_ENTRY", entry });
+      emitConsoleEntry(first, level satisfies ConsoleLevel, formatConsoleArgs(args), Date.now(), "isolated");
     };
   }
 }

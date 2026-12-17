@@ -93,11 +93,12 @@ api.runtime.onMessage?.addListener((message, sender, sendResponse) => {
       return false;
     case "CONTENT_READY":
       if (tabId !== undefined) {
+        const frameId = String(sender.frameId ?? 0);
         const meta = readContentReadyMeta(message);
         if (meta !== null) {
-          adapter.recordContentReady(String(tabId), String(sender.frameId ?? 0), meta.instanceToken, meta.origin);
+          adapter.recordContentReady(String(tabId), frameId, meta.instanceToken, meta.origin);
         }
-        runtime.handleContentReady(String(tabId));
+        runtime.handleContentReady(String(tabId), frameId, meta?.instanceToken);
       }
       respond(sendResponse, { ok: true });
       return false;

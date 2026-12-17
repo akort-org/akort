@@ -109,6 +109,8 @@ export class StopBannerController {
   #missionNode: HTMLElement | null = null;
   #stopButton: HTMLButtonElement | null = null;
   #observer: MutationObserver | null = null;
+  #observedRoot: Element | null = null;
+  #documentObserver: MutationObserver | null = null;
   #hostObserver: MutationObserver | null = null;
   #state: StopBannerState = "idle";
   #binding: BindingIdentity | null = null;
@@ -178,11 +180,12 @@ export class StopBannerController {
     root.appendChild(host);
 
     if (typeof MutationObserver !== "undefined") {
-      this.#observer = new MutationObserver(() => {
-        if (this.#state === "idle" || this.#host === null) return;
-        if (!this.#host.isConnected) this.#document.documentElement.appendChild(this.#host);
-      });
+      this.#observer = new MutationObserver(() => this.#restoreHost());
       this.#observer.observe(root, { childList: true });
+      this.#observedRoot = root;
+      // A hostile page can swap out documentElement itself, which the root observer cannot see.
+      this.#documentObserver = new MutationObserver(() => this.#restoreHost());
+      this.#documentObserver.observe(this.#document, { childList: true });
       const hostObserver = new MutationObserver(() => {
         if (this.#state === "idle" || this.#host !== host) return;
         hardenHost(host);
@@ -210,10 +213,15 @@ export class StopBannerController {
       this.#observer.disconnect();
       this.#observer = null;
     }
+    if (this.#documentObserver !== null) {
+      this.#documentObserver.disconnect();
+      this.#documentObserver = null;
+    }
     if (this.#hostObserver !== null) {
       this.#hostObserver.disconnect();
       this.#hostObserver = null;
     }
+    this.#observedRoot = null;
     if (this.#host !== null && this.#host.isConnected) this.#host.remove();
     this.#host = null;
     this.#actorNode = null;
@@ -225,7 +233,22 @@ export class StopBannerController {
   }
 
   isMounted(): boolean {
-    return this.#host !== null && this.#state !== "idle";
+    return this.#host !== null && this.#host.isConnected && this.#state !== "idle";
+  }
+
+  #restoreHost(): void {
+    const host = this.#host;
+    if (this.#state === "idle" || host === null) return;
+    const root = this.#document.documentElement;
+    if (root === null) return;
+    if (root !== this.#observedRoot && this.#observer !== null) {
+      this.#observer.disconnect();
+      this.#observer.observe(root, { childList: true });
+      this.#observedRoot = root;
+    }
+    if (host.parentNode === root) return;
+    root.appendChild(host);
+    hardenHost(host);
   }
 
   getState(): StopBannerState {

@@ -357,6 +357,7 @@ describe("packaged browser extension artifacts", () => {
         ["inline script", "<script>alert(1)</script>"],
         ["inline event handler", '<button onclick="alert(1)">Click</button>'],
         ["inline style attribute", '<div style="color: red">Styled</div>'],
+        ["inline style tag", "<style>.x { color: red; }</style>"],
       ];
       for (const [label, snippet] of cases) {
         const copyDir = path.join(tempRoot, `audit-${label.replace(/\s+/g, "-")}`);
@@ -365,6 +366,24 @@ describe("packaged browser extension artifacts", () => {
         const original = fs.readFileSync(popupPath, "utf8");
         fs.writeFileSync(popupPath, original.replace("<body>", `<body>${snippet}`));
         expect(() => buildModule.auditBuiltDirectory(copyDir, version, "chrome"), label).toThrow(/Static audit failed/);
+      }
+
+      const manifestBroadMatchCases: Array<[string, string]> = [
+        ["all urls", "<all_urls>"],
+        ["file pattern", "file:///*"],
+      ];
+      for (const [label, match] of manifestBroadMatchCases) {
+        const copyDir = path.join(tempRoot, `audit-manifest-${label.replace(/\s+/g, "-")}`);
+        fs.cpSync(chromeDir, copyDir, { recursive: true });
+        const manifestPath = path.join(copyDir, "manifest.json");
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as {
+          content_scripts?: Array<{ matches?: string[] }>;
+        };
+        manifest.content_scripts![0]!.matches = [match];
+        fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+        expect(() => buildModule.auditBuiltDirectory(copyDir, version, "chrome"), label).toThrow(
+          /content_scripts match .* is too broad/,
+        );
       }
     } finally {
       removeDirectory(tempRoot);

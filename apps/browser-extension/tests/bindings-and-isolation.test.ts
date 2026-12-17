@@ -472,6 +472,96 @@ describe("BindingManager", () => {
       expect(bindings.listActiveBindings()).toEqual([]);
     });
   });
+
+  describe("clearNavigationInFlight", () => {
+    it("returns null when navigation settles on the same committed document with no deferral", () => {
+      bindings.markNavigationInFlight("b1", "nav-call");
+      expect(bindings.clearNavigationInFlight("b1", "nav-call", liveOf(bound, { url: "https://example.com/other" }))).toBeNull();
+      expect(bindings.listActiveBindings()).toEqual([bound]);
+      // Also returns null when committedLive is omitted and no deferred change exists.
+      bindings.markNavigationInFlight("b1", "nav-call-2");
+      expect(bindings.clearNavigationInFlight("b1", "nav-call-2")).toBeNull();
+      expect(bindings.listActiveBindings()).toEqual([bound]);
+    });
+
+    it("correlates against committedLive and returns the TabChange for the real committed document", async () => {
+      bindings.markNavigationInFlight("b1", "nav-call");
+      const deferred = await bindings.handleTabChanged(liveOf(bound, { document_id: "doc-2", origin: "https://next.example" }));
+      expect(deferred).toEqual([]);
+      // committedLive is a different document than what was deferred; the real committed doc wins.
+      const settled = bindings.clearNavigationInFlight(
+        "b1",
+        "nav-call",
+        liveOf(bound, { document_id: "doc-real", origin: "https://real.example" }),
+      );
+      expect(settled).toEqual({
+        previous: bound,
+        postChange: { ...bound, document_id: "doc-real", origin: "https://real.example" },
+      });
+      expect(bindings.listActiveBindings()).toEqual([]);
+    });
+
+    it("returns a change for a committedLive document even when no tab_changed was deferred", async () => {
+      bindings.markNavigationInFlight("b1", "nav-call");
+      const committed = liveOf(bound, { document_id: "doc-3", origin: "https://committed.example" });
+      const settled = bindings.clearNavigationInFlight("b1", "nav-call", committed);
+      expect(settled).toEqual({
+        previous: bound,
+        postChange: { ...bound, document_id: "doc-3", origin: "https://committed.example" },
+      });
+      expect(bindings.listActiveBindings()).toEqual([]);
+      await expectCode(() => bindings.beginCall("b1", "after"), "identity_mismatch");
+    });
+  });
+
+  describe("revokeHostChangedBinding", () => {
+    it("revokes by stable ownership tuple even when document_id and origin changed", () => {
+      const controller = bindings.beginCall("b1", "c1");
+      const changed = { ...bound, document_id: "doc-9", origin: "https://changed.example", frame_id: "4" };
+      const revoked = bindings.revokeHostChangedBinding(changed);
+      expect(revoked).toEqual(bound);
+      expect(controller.signal.aborted).toBe(true);
+      expect((controller.signal.reason as ProtocolError).code).toBe("identity_mismatch");
+      expect(bindings.listActiveBindings()).toEqual([]);
+      expect(bindings.revokeHostChangedBinding(changed)).toBeNull();
+    });
+
+    it("ignores a postChange with mismatched ownership", () => {
+      const controller = bindings.beginCall("b1", "c1");
+      for (const mismatch of [
+        { actor_id: "other-actor" },
+        { mission_id: "other-mission" },
+        { profile_id: "other-profile" },
+        { tab_id: "99" },
+      ]) {
+        expect(bindings.revokeHostChangedBinding({ ...bound, document_id: "doc-2", ...mismatch })).toBeNull();
+      }
+      expect(controller.signal.aborted).toBe(false);
+      expect(bindings.listActiveBindings()).toEqual([bound]);
+      expect(bindings.revokeHostChangedBinding({ ...bound, binding_id: "missing" })).toBeNull();
+    });
+
+    it("revokes only once and returns null for a stopped or unknown binding", () => {
+      expect(bindings.revokeHostChangedBinding(bound)).toEqual(bound);
+      expect(bindings.revokeHostChangedBinding(bound)).toBeNull();
+      bindings.stopBinding("b1");
+      expect(bindings.revokeHostChangedBinding(bound)).toBeNull();
+    });
+  });
+
+  describe("setDocumentToken", () => {
+    it("pins the first token once and rejects a conflicting token", () => {
+      expect(bindings.getRecord("b1")?.documentToken).toBeUndefined();
+      expect(bindings.setDocumentToken("b1", "tok-1")).toBe(true);
+      expect(bindings.getRecord("b1")?.documentToken).toBe("tok-1");
+      expect(bindings.setDocumentToken("b1", "tok-1")).toBe(true);
+      expect(bindings.setDocumentToken("b1", "tok-2")).toBe(false);
+      expect(bindings.getRecord("b1")?.documentToken).toBe("tok-1");
+      expect(bindings.setDocumentToken("missing", "tok-1")).toBe(false);
+      bindings.stopBinding("b1");
+      expect(bindings.setDocumentToken("b1", "tok-1")).toBe(false);
+    });
+  });
 });
 
 class FakePort implements NativePort {
@@ -768,6 +858,10 @@ describe("NativeMessagingClient", () => {
       v: 1, id: "3", type: "result", call_id: "c2", outcome: "ok", result: { ok: true }, binding: identity({ document_id: "doc-other" }),
     });
     await expectCode(wrongBinding, "identity_mismatch");
+
+    const omittedBinding = client.sendInvoke("c3", "navigate", { url: "https://example.com" }, identity());
+    port.receive({ v: 1, id: "4", type: "result", call_id: "c3", outcome: "ok", result: { ok: true } });
+    await expectCode(omittedBinding, "identity_mismatch");
   });
 
   it("converts a revoked result reply to a stopped error via shouldSendReply", async () => {
