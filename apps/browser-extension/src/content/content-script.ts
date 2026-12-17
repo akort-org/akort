@@ -1004,7 +1004,15 @@ function registerConsoleChannel(binding: BindingIdentity, channelToken: string):
   const eventName = `__akort_console_${channelToken}`;
   const listener = (event: Event): void => {
     if (!activeBindings.has(binding.binding_id)) return;
-    const detail = (event as CustomEvent<unknown>).detail;
+    const rawDetail = (event as CustomEvent<unknown>).detail;
+    let detail: unknown = rawDetail;
+    if (typeof rawDetail === "string") {
+      try {
+        detail = JSON.parse(rawDetail);
+      } catch {
+        return;
+      }
+    }
     if (!isRecord(detail)) return;
     const level = detail.level;
     if (typeof level !== "string" || !(CONSOLE_LEVELS as readonly string[]).includes(level)) return;

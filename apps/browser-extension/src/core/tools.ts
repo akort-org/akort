@@ -53,6 +53,7 @@ const DEFAULT_CAPTURE_INTERVAL_MS = 600;
 const TOP_FRAME_ID = "0";
 const MAX_CAPTURE_DURATION_MS = 15_000;
 const MAX_SCRIPT_LENGTH = 65_536;
+const BLANK_URL = "about:blank";
 
 // `committed` is the live identity a navigate landed on, so the runtime can settle that exact navigation.
 export type ToolDispatchResult = { outcome: "ok"; result: JsonValue; committed?: LiveTabIdentity };
@@ -377,8 +378,8 @@ export class ToolDispatcher {
 
       case "tabs_create": {
         let target: { url: string; origin: string } | null = null;
-        if (args.url !== undefined) {
-          if (typeof args.url !== "string") throw badArgs('"url" must be a string', binding);
+        if (args.url !== undefined && typeof args.url !== "string") throw badArgs('"url" must be a string', binding);
+        if (args.url !== undefined && args.url !== "" && args.url !== BLANK_URL) {
           target = validateNavigationUrl(args.url);
           if (!isNewTabOriginAuthorized(binding, approvedOrigins, target.origin)) {
             throw new ProtocolError("approval_denied", `${tool} to origin ${target.origin} is not approved`, binding);
@@ -386,7 +387,7 @@ export class ToolDispatcher {
         }
         assertNotAborted(signal, binding);
         // The tab stays blank until it is inside the Akort group, so no page loads in an unmanaged tab.
-        const created = await platform.createTab("about:blank");
+        const created = await platform.createTab(BLANK_URL);
         try {
           assertNotAborted(signal, binding);
           const group = await this.#deps.ensureAkortTabGroup(created.tab_id);

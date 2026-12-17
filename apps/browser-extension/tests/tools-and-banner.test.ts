@@ -31,8 +31,18 @@ import {
   type ToolDispatcherDeps,
 } from "../src/core/tools";
 import { StopBannerController } from "../src/core/stop-banner";
-import { ChromePlatformAdapter, type ChromeApi, type ChromeWebRequestDetails } from "../src/shells/chrome/adapter";
-import { FirefoxPlatformAdapter, type FirefoxApi, type FirefoxWebRequestDetails } from "../src/shells/firefox/adapter";
+import {
+  ChromePlatformAdapter,
+  runPageSource as chromeRunPageSource,
+  type ChromeApi,
+  type ChromeWebRequestDetails,
+} from "../src/shells/chrome/adapter";
+import {
+  FirefoxPlatformAdapter,
+  runPageSource as firefoxRunPageSource,
+  type FirefoxApi,
+  type FirefoxWebRequestDetails,
+} from "../src/shells/firefox/adapter";
 
 const binding: BindingIdentity = {
   binding_id: "b1",
@@ -465,6 +475,23 @@ describe("tool dispatch", () => {
     expect(result.tab_id).toBe("20");
     expect(result.group_id).toBe("group-20");
     expect(result.native_group_supported).toBe(true);
+  });
+
+  it("tabs_create accepts an explicit about:blank url alongside an omitted url", async () => {
+    const omitted = createFakePlatform();
+    const omittedResult = okObject(await dispatch(omitted, "tabs_create", {}));
+    expect(omitted.createdUrls).toEqual(["about:blank"]);
+    expect(omitted.navigated).toEqual([]);
+    expect(omitted.groupedTabs).toEqual([String(omittedResult.tab_id)]);
+    expect(omittedResult.url).toBe("about:blank");
+
+    const explicit = createFakePlatform();
+    const explicitResult = okObject(await dispatch(explicit, "tabs_create", { url: "about:blank" }));
+    expect(explicit.createdUrls).toEqual(["about:blank"]);
+    expect(explicit.navigated).toEqual([]);
+    expect(explicit.groupedTabs).toEqual([String(explicitResult.tab_id)]);
+    expect(explicitResult.url).toBe("about:blank");
+    expect(explicitResult).toEqual(omittedResult);
   });
 
   it("tabs_create validates an explicit url and rejects javascript:", async () => {
@@ -1111,6 +1138,7 @@ interface ShellFakeOptions {
   }) => void;
   withCaptureTab?: boolean;
   holdFirstExecuteScript?: boolean;
+  onQuery?: (queryInfo: { active?: boolean; windowId?: number; groupId?: number }) => void;
 }
 
 function createShellFake(options: ShellFakeOptions) {
@@ -1135,6 +1163,7 @@ function createShellFake(options: ShellFakeOptions) {
   const tabsApi = {
     get: async (tabId: number) => tabs.get(tabId),
     query: async (queryInfo: { active?: boolean; windowId?: number; groupId?: number }) => {
+      options.onQuery?.(queryInfo);
       let out = [...tabs.values()];
       if (queryInfo.groupId !== undefined) out = out.filter((t) => t.groupId === queryInfo.groupId);
       if (queryInfo.active) out = out.filter((t) => t.active === true);
@@ -1222,6 +1251,7 @@ function createShellFake(options: ShellFakeOptions) {
     onCommitted: makeEvent<[{ tabId: number; frameId: number; url: string; documentId?: string }]>(),
     onCompleted: makeEvent<[{ tabId: number; frameId: number; url: string; documentId?: string }]>(),
     onHistoryStateUpdated: makeEvent<[{ tabId: number; frameId: number; url: string; documentId?: string }]>(),
+    onReferenceFragmentUpdated: makeEvent<[{ tabId: number; frameId: number; url: string; documentId?: string }]>(),
   };
 
   const webRequest = {
@@ -1362,6 +1392,69 @@ describe("ChromePlatformAdapter hardening", () => {
     fake.addTab({ id: 1, windowId: 1, url: "https://example.com/a", active: true });
     fake.addTab({ id: 2, windowId: 1, url: "https://example.com/b", active: false });
     await expectProtocolErrorAsync(() => adapter.captureScreenshot("1", { format: "png" }), "identity_mismatch");
+  });
+
+  it("captureScreenshot rejects when tabs.onActivated fires during the final await tabs.query after captureVisibleTab resolved (#7/F375)", async () => {
+    let queryCount = 0;
+    let fakeRef: ReturnType<typeof createShellFake> | null = null;
+    const { fake, adapter } = createShellAdapter({
+      kind: "chrome",
+      onQuery: (queryInfo) => {
+        if (!queryInfo.active) return;
+        queryCount += 1;
+        // First query is before captureVisibleTab; the second is the post-capture await.
+        if (queryCount === 2) {
+          fakeRef?.api.tabs.onActivated.emit({ tabId: 2, windowId: 1 });
+        }
+      },
+    });
+    fakeRef = fake;
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/a", active: true });
+    fake.addTab({ id: 2, windowId: 1, url: "https://example.com/b", active: false });
+    const error = await expectProtocolErrorAsync(
+      () => adapter.captureScreenshot("1", { format: "png" }),
+      "identity_mismatch",
+    );
+    expect(error.message).toContain("active tab changed");
+    expect(fake.captureVisibleTabCalls).toHaveLength(1);
+    expect(queryCount).toBe(2);
+  });
+
+  it("rejects a concurrent navigateTab on the same tab with ProtocolError(internal) without stealing the first navigation commit (#8)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "chrome" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
+    await adapter.getTabIdentity("1", "0");
+    const first = adapter.navigateTab("1", "https://example.com/first", new AbortController().signal);
+    await drainMicrotasks();
+    await expectProtocolErrorAsync(
+      () => adapter.navigateTab("1", "https://example.com/second", new AbortController().signal),
+      "internal",
+    );
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/first", documentId: "chrome-doc-first" });
+    const identity = await first;
+    expect(identity.url).toBe("https://example.com/first");
+    expect(identity.document_id).toBe("chrome-doc-first");
+  });
+
+  it("navigateTab completes a same-document #hash fragment navigation via onReferenceFragmentUpdated (#8)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "chrome" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/page", documentId: "chrome-doc-hash" });
+    await drainMicrotasks();
+    const before = await adapter.getTabIdentity("1", "0");
+    expect(before?.native_document_id).toBe(true);
+    const navigation = adapter.navigateTab("1", "https://example.com/page#section", new AbortController().signal);
+    await drainMicrotasks();
+    fake.webNavigation.onReferenceFragmentUpdated.emit({
+      tabId: 1,
+      frameId: 0,
+      url: "https://example.com/page#section",
+      documentId: "chrome-doc-hash",
+    });
+    const identity = await navigation;
+    expect(identity.url).toBe("https://example.com/page#section");
+    expect(identity.document_id).toBe("chrome-doc-hash");
+    expect(identity.origin).toBe("https://example.com");
   });
 
   it("executePageScript dispatches the MAIN-world abort event via scripting.executeScript on signal abort (#4/F374)", async () => {
@@ -1728,6 +1821,68 @@ describe("FirefoxPlatformAdapter hardening", () => {
     expect(second?.document_id).not.toBe(first?.document_id);
     expect(second?.origin).toBe("https://example.com");
   });
+
+  it("sendContentMessage passes native documentId to tabs.sendMessage when tracked natively (#6/F373)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "firefox" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/page", documentId: "ff-native-doc-1" });
+    await drainMicrotasks();
+    const identity = await adapter.getTabIdentity("1", "0");
+    expect(identity?.native_document_id).toBe(true);
+    expect(identity?.document_id).toBe("ff-native-doc-1");
+    await adapter.sendContentMessage("1", "0", { type: "PING" }, new AbortController().signal, "ff-native-doc-1");
+    expect(fake.sentMessages).toHaveLength(1);
+    expect(fake.sentMessages[0]).toMatchObject({
+      tabId: 1,
+      message: { type: "PING" },
+      options: { frameId: 0, documentId: "ff-native-doc-1" },
+    });
+
+    // A synthetic Firefox document omits documentId from the sendMessage options.
+    fake.addTab({ id: 2, windowId: 1, url: "https://example.com/synth", active: false });
+    const synth = await adapter.getTabIdentity("2", "0");
+    expect(synth?.native_document_id).toBe(false);
+    await adapter.sendContentMessage("2", "0", { type: "PING" }, new AbortController().signal, synth!.document_id);
+    expect(fake.sentMessages[1]).toMatchObject({ tabId: 2, options: { frameId: 0 } });
+    expect(fake.sentMessages[1]?.options).toEqual({ frameId: 0 });
+  });
+
+  it("rejects a concurrent navigateTab on the same tab with ProtocolError(internal) without stealing the first navigation commit (#8)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "firefox" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
+    await adapter.getTabIdentity("1", "0");
+    const first = adapter.navigateTab("1", "https://example.com/first", new AbortController().signal);
+    await drainMicrotasks();
+    await expectProtocolErrorAsync(
+      () => adapter.navigateTab("1", "https://example.com/second", new AbortController().signal),
+      "internal",
+    );
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/first", documentId: "ff-doc-first" });
+    const identity = await first;
+    expect(identity.url).toBe("https://example.com/first");
+    expect(identity.document_id).toBe("ff-doc-first");
+  });
+
+  it("navigateTab completes a same-document #hash fragment navigation via onReferenceFragmentUpdated (#8)", async () => {
+    const { fake, adapter } = createShellAdapter({ kind: "firefox" });
+    fake.addTab({ id: 1, windowId: 1, url: "https://example.com/page", active: true });
+    fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://example.com/page", documentId: "ff-doc-hash" });
+    await drainMicrotasks();
+    const before = await adapter.getTabIdentity("1", "0");
+    expect(before?.native_document_id).toBe(true);
+    const navigation = adapter.navigateTab("1", "https://example.com/page#section", new AbortController().signal);
+    await drainMicrotasks();
+    fake.webNavigation.onReferenceFragmentUpdated.emit({
+      tabId: 1,
+      frameId: 0,
+      url: "https://example.com/page#section",
+      documentId: "ff-doc-hash",
+    });
+    const identity = await navigation;
+    expect(identity.url).toBe("https://example.com/page#section");
+    expect(identity.document_id).toBe("ff-doc-hash");
+    expect(identity.origin).toBe("https://example.com");
+  });
 });
 
 describe("Firefox popup sender validation (F376)", () => {
@@ -1802,6 +1957,81 @@ describe("Firefox popup sender validation (F376)", () => {
       { id: "other-extension", url: popupUrl },
     );
     expect(wrongId).toBeUndefined();
+  });
+});
+
+describe("runPageSource (#4/F374)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    delete (globalThis as { __akortSideEffect?: unknown }).__akortSideEffect;
+  });
+
+  it.each([
+    ["chrome", chromeRunPageSource],
+    ["firefox", firefoxRunPageSource],
+  ] as const)("%s: returns bare expressions and statement block results", async (_kind, runPageSource) => {
+    const abortEventName = `__akort_stop_expr_${Math.random().toString(36).slice(2)}`;
+    expect(await runPageSource("40 + 2", abortEventName)).toBe(42);
+    expect(await runPageSource("(function () { return 'x'; })()", abortEventName)).toBe("x");
+    expect(await runPageSource("const x = 1; return x + 2;", abortEventName)).toBe(3);
+    expect(await runPageSource("const y = 5; return y * 2;", abortEventName)).toBe(10);
+  });
+
+  it.each([
+    ["chrome", chromeRunPageSource],
+    ["firefox", firefoxRunPageSource],
+  ] as const)(
+    "%s: abort event cancels pending scoped timers and aborts fetch AbortSignal without reading akortSignal",
+    async (kind, runPageSource) => {
+      vi.useFakeTimers();
+      const originalFetch = globalThis.fetch;
+      let capturedSignal: AbortSignal | undefined;
+      const fetchMock = ((_input: unknown, init?: RequestInit) => {
+        capturedSignal = init?.signal ?? undefined;
+        return new Promise(() => undefined);
+      }) as typeof fetch;
+      globalThis.fetch = fetchMock;
+      try {
+        const abortEventName = `__akort_stop_abort_${kind}_${Math.random().toString(36).slice(2)}`;
+        const source = `
+          setTimeout(() => { globalThis.__akortSideEffect = true; }, 10);
+          fetch("https://example.com/slow").catch(() => undefined);
+          await new Promise(() => {});
+        `;
+        const run = runPageSource(source, abortEventName);
+        await drainMicrotasks();
+        expect(capturedSignal).toBeDefined();
+        expect(capturedSignal?.aborted).toBe(false);
+        expect((globalThis as { __akortSideEffect?: unknown }).__akortSideEffect).toBeUndefined();
+
+        window.dispatchEvent(new CustomEvent(abortEventName));
+        await expect(run).rejects.toMatchObject({ name: "AbortError" });
+        expect(capturedSignal?.aborted).toBe(true);
+
+        await vi.advanceTimersByTimeAsync(100);
+        expect((globalThis as { __akortSideEffect?: unknown }).__akortSideEffect).toBeUndefined();
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    },
+  );
+
+  it("cancels a pending scoped interval on abort", async () => {
+    vi.useFakeTimers();
+    const abortEventName = `__akort_stop_interval_${Math.random().toString(36).slice(2)}`;
+    const sideEffect = () => (globalThis as { __akortSideEffect?: number }).__akortSideEffect ?? 0;
+    const run = chromeRunPageSource(
+      `setInterval(() => { globalThis.__akortSideEffect = (globalThis.__akortSideEffect ?? 0) + 1; }, 5); await new Promise(() => {});`,
+      abortEventName,
+    );
+    await drainMicrotasks();
+    await vi.advanceTimersByTimeAsync(12);
+    expect(sideEffect()).toBeGreaterThan(0);
+    window.dispatchEvent(new CustomEvent(abortEventName));
+    await expect(run).rejects.toMatchObject({ name: "AbortError" });
+    const afterAbort = sideEffect();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sideEffect()).toBe(afterAbort);
   });
 });
 
@@ -2040,12 +2270,28 @@ describe("content script hardening", () => {
       origin: "http://localhost:3000",
     });
 
+    // Firefox Xray-safe JSON-string detail must parse identically.
+    window.dispatchEvent(
+      new CustomEvent("__akort_console_chan-1", {
+        detail: JSON.stringify({ level: "log", text: "json-string-detail", timestamp_ms: 4300 }),
+      }),
+    );
+    expect(entries()).toHaveLength(2);
+    expect(entries()[1]?.entry).toMatchObject({
+      level: "log",
+      text: "json-string-detail",
+      timestamp_ms: 4300,
+      document_id: consoleBinding.document_id,
+      origin: "http://localhost:3000",
+    });
+
     // Unrelated channel names and malformed details are ignored.
     window.dispatchEvent(
       new CustomEvent("__akort_console_other", { detail: { level: "log", text: "wrong-channel", timestamp_ms: 1 } }),
     );
     window.dispatchEvent(new CustomEvent("__akort_console_chan-1", { detail: { level: "bogus", text: "bad-level" } }));
-    expect(entries()).toHaveLength(1);
+    window.dispatchEvent(new CustomEvent("__akort_console_chan-1", { detail: "not-json" }));
+    expect(entries()).toHaveLength(2);
 
     await mod.handleContentRequest({ type: "STOP_BANNER_HIDE", binding_id: consoleBinding.binding_id });
     window.dispatchEvent(
@@ -2053,7 +2299,7 @@ describe("content script hardening", () => {
         detail: { level: "error", text: "after-hide", timestamp_ms: 5000 },
       }),
     );
-    expect(entries()).toHaveLength(1);
+    expect(entries()).toHaveLength(2);
 
     // Re-show with a new channel and stop via the banner click; listener must be removed too.
     await dispatchContentRequest(runtimeListeners, {
@@ -2064,12 +2310,12 @@ describe("content script hardening", () => {
     window.dispatchEvent(
       new CustomEvent("__akort_console_chan-2", { detail: { level: "warn", text: "chan-2-msg", timestamp_ms: 6000 } }),
     );
-    expect(entries().map((e) => e.entry?.text)).toEqual(["from-main-world", "chan-2-msg"]);
+    expect(entries().map((e) => e.entry?.text)).toEqual(["from-main-world", "json-string-detail", "chan-2-msg"]);
     await mod.handleContentRequest({ type: "STOP_BANNER_HIDE", binding_id: consoleBinding.binding_id });
     window.dispatchEvent(
       new CustomEvent("__akort_console_chan-2", { detail: { level: "warn", text: "after-hide-2", timestamp_ms: 7000 } }),
     );
-    expect(entries().map((e) => e.entry?.text)).toEqual(["from-main-world", "chan-2-msg"]);
+    expect(entries().map((e) => e.entry?.text)).toEqual(["from-main-world", "json-string-detail", "chan-2-msg"]);
 
     // Listener is actually detached from window on hide and on Stop, not only ignored.
     const originalAttachShadow = Element.prototype.attachShadow;
@@ -2102,11 +2348,64 @@ describe("content script hardening", () => {
       window.dispatchEvent(
         new CustomEvent("__akort_console_chan-4", { detail: { level: "warn", text: "after-stop", timestamp_ms: 8000 } }),
       );
-      expect(entries().map((e) => e.entry?.text)).toEqual(["from-main-world", "chan-2-msg"]);
+      expect(entries().map((e) => e.entry?.text)).toEqual(["from-main-world", "json-string-detail", "chan-2-msg"]);
     } finally {
       removeSpy.mockRestore();
       attachShadowSpy.mockRestore();
     }
+  });
+
+  it("reattaching the console bridge with a second channel delivers logs to the new channel without double-wrapping console.* (#11/F384)", async () => {
+    history.replaceState(null, "", "/");
+    const { mod, runtimeListeners, sent } = await loadContentScript("firefox");
+    const consoleBinding = { ...binding, binding_id: "reattach-bind", origin: "http://localhost:3000" };
+    await dispatchContentRequest(runtimeListeners, {
+      type: "STOP_BANNER_SHOW",
+      binding: consoleBinding,
+      console_channel_token: "chan-first",
+    });
+    const entries = () =>
+      sent
+        .map((c) => c.messages[0] as { type?: string; entry?: { level?: string; text?: string } })
+        .filter((m) => m.type === "CONSOLE_ENTRY");
+
+    window.dispatchEvent(
+      new CustomEvent("__akort_console_chan-first", {
+        detail: JSON.stringify({ level: "log", text: "first-channel", timestamp_ms: 100 }),
+      }),
+    );
+    expect(entries().map((e) => e.entry?.text)).toEqual(["first-channel"]);
+
+    // Register a second channel for the same binding (simulating Stop + reattach).
+    await dispatchContentRequest(runtimeListeners, {
+      type: "STOP_BANNER_SHOW",
+      binding: consoleBinding,
+      console_channel_token: "chan-second",
+    });
+    window.dispatchEvent(
+      new CustomEvent("__akort_console_chan-second", {
+        detail: JSON.stringify({ level: "warn", text: "second-channel", timestamp_ms: 200 }),
+      }),
+    );
+    expect(entries().map((e) => e.entry?.text)).toEqual(["first-channel", "second-channel"]);
+
+    // The old channel listener is replaced and never receives logs again.
+    const countAfterSecond = entries().length;
+    window.dispatchEvent(
+      new CustomEvent("__akort_console_chan-first", {
+        detail: JSON.stringify({ level: "log", text: "stale-channel", timestamp_ms: 300 }),
+      }),
+    );
+    expect(entries().length).toBe(countAfterSecond);
+
+    // Console capture was installed exactly once: console.log forwards a single entry.
+    const installs = sent.filter((c) => (c.messages[0] as { type?: string }).type === "CONSOLE_ENTRY").length;
+    expect(installs).toBe(2);
+    console.log("page-console-once");
+    expect(entries().length).toBe(installs + 1);
+    expect(entries().at(-1)?.entry).toMatchObject({ level: "log", text: "page-console-once" });
+
+    await mod.handleContentRequest({ type: "STOP_BANNER_HIDE", binding_id: consoleBinding.binding_id });
   });
 });
 

@@ -127,6 +127,7 @@ export interface ChromeWebNavigation {
   onCommitted?: ChromeEvent<[details: ChromeWebNavigationDetails]>;
   onCompleted?: ChromeEvent<[details: ChromeWebNavigationDetails]>;
   onHistoryStateUpdated?: ChromeEvent<[details: ChromeWebNavigationDetails]>;
+  onReferenceFragmentUpdated?: ChromeEvent<[details: ChromeWebNavigationDetails]>;
   onErrorOccurred?: ChromeEvent<[details: ChromeWebNavigationDetails]>;
 }
 
@@ -318,47 +319,146 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function runPageSource(source: string, abortEventName: string): unknown {
-  // Runs in the target page's main world via scripting.executeScript, never extension world.
-  const scope = globalThis as unknown as {
-    eval?: (input: string) => unknown;
-    addEventListener?: (type: string, listener: () => void, options?: { once: boolean }) => void;
-    removeEventListener?: (type: string, listener: () => void) => void;
-    AbortController?: new () => AbortController;
+export async function runPageSource(source: string, abortEventName: string): Promise<unknown> {
+  // Serialized into the page MAIN world by scripting.executeScript, so it must not reference module scope.
+  type TimerHandler = string | ((...args: unknown[]) => void);
+  const page = globalThis as unknown as {
+    addEventListener(type: string, listener: () => void, options?: { once: boolean }): void;
+    removeEventListener(type: string, listener: () => void): void;
+    setTimeout(handler: TimerHandler, ms?: number, ...args: unknown[]): number;
+    clearTimeout(id?: number): void;
+    setInterval(handler: TimerHandler, ms?: number, ...args: unknown[]): number;
+    clearInterval(id?: number): void;
+    requestAnimationFrame?(callback: (time: number) => void): number;
+    cancelAnimationFrame?(id: number): void;
+    fetch(input: unknown, init?: RequestInit): Promise<unknown>;
   };
-  const evaluate = scope.eval;
-  if (typeof evaluate !== "function") throw new Error("page execution is unavailable");
-  if (typeof scope.AbortController !== "function") throw new Error("AbortController is unavailable");
-  const controller = new scope.AbortController();
-  const onAbort = (): void => controller.abort(new Error("Akort stopped"));
-  scope.addEventListener?.(abortEventName, onAbort, { once: true });
-  const cleanup = (): void => scope.removeEventListener?.(abortEventName, onAbort);
-  try {
-    const fn = evaluate(`(function(akortSignal) { ${source} })`);
-    if (typeof fn !== "function") throw new Error("page execution failed");
-    const value = (fn as (signal: AbortSignal) => unknown)(controller.signal);
-    if (value !== null && typeof value === "object" && typeof (value as { then?: unknown }).then === "function") {
-      return new Promise<unknown>((resolve, reject) => {
-        const onSignalAbort = (): void => reject(new Error("Akort stopped"));
-        if (controller.signal.aborted) onSignalAbort();
-        else controller.signal.addEventListener("abort", onSignalAbort, { once: true });
-        Promise.resolve(value).then(
-          (settled) => {
-            controller.signal.removeEventListener("abort", onSignalAbort);
-            resolve(settled === undefined ? null : settled);
-          },
-          (error: unknown) => {
-            controller.signal.removeEventListener("abort", onSignalAbort);
-            reject(error);
-          },
-        );
-      }).finally(cleanup);
+  const ctrl = new AbortController();
+  const timeouts = new Set<number>();
+  const intervals = new Set<number>();
+  const rafs = new Set<number>();
+  const stopped = (): Error => new DOMException("Akort stopped", "AbortError");
+  const cancelAll = (): void => {
+    for (const id of timeouts) page.clearTimeout(id);
+    for (const id of intervals) page.clearInterval(id);
+    for (const id of rafs) page.cancelAnimationFrame?.(id);
+    timeouts.clear();
+    intervals.clear();
+    rafs.clear();
+  };
+  const onAbort = (): void => {
+    ctrl.abort(stopped());
+    cancelAll();
+  };
+  page.addEventListener(abortEventName, onAbort, { once: true });
+
+  const scopedSetTimeout = (handler: TimerHandler, ms?: number, ...args: unknown[]): number => {
+    if (ctrl.signal.aborted) return 0;
+    let id = 0;
+    const run =
+      typeof handler === "function"
+        ? (...callArgs: unknown[]): void => {
+            timeouts.delete(id);
+            handler(...callArgs);
+          }
+        : handler;
+    id = page.setTimeout(run, ms, ...args);
+    timeouts.add(id);
+    return id;
+  };
+  const scopedClearTimeout = (id?: number): void => {
+    if (id !== undefined) timeouts.delete(id);
+    page.clearTimeout(id);
+  };
+  const scopedSetInterval = (handler: TimerHandler, ms?: number, ...args: unknown[]): number => {
+    if (ctrl.signal.aborted) return 0;
+    const id = page.setInterval(handler, ms, ...args);
+    intervals.add(id);
+    return id;
+  };
+  const scopedClearInterval = (id?: number): void => {
+    if (id !== undefined) intervals.delete(id);
+    page.clearInterval(id);
+  };
+  const scopedRaf = (callback: (time: number) => void): number => {
+    if (ctrl.signal.aborted || typeof page.requestAnimationFrame !== "function") return 0;
+    let id = 0;
+    id = page.requestAnimationFrame((time) => {
+      rafs.delete(id);
+      callback(time);
+    });
+    rafs.add(id);
+    return id;
+  };
+  const scopedCancelRaf = (id: number): void => {
+    rafs.delete(id);
+    page.cancelAnimationFrame?.(id);
+  };
+  const scopedFetch = (input: unknown, init?: RequestInit): Promise<unknown> => {
+    if (ctrl.signal.aborted) return Promise.reject(stopped());
+    const userSignal = init?.signal ?? null;
+    let signal: AbortSignal = ctrl.signal;
+    if (userSignal) {
+      const anyFn = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
+      if (typeof anyFn === "function") {
+        signal = anyFn.call(AbortSignal, [ctrl.signal, userSignal]);
+      } else {
+        const linked = new AbortController();
+        const forward = (from: AbortSignal) => (): void => linked.abort(from.reason);
+        if (userSignal.aborted) linked.abort(userSignal.reason);
+        else userSignal.addEventListener("abort", forward(userSignal), { once: true });
+        ctrl.signal.addEventListener("abort", forward(ctrl.signal), { once: true });
+        signal = linked.signal;
+      }
     }
-    cleanup();
+    const pageFetch = page.fetch.bind(page);
+    return pageFetch(input, { ...init, signal });
+  };
+
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (
+    ...args: string[]
+  ) => (...args: unknown[]) => Promise<unknown>;
+  const params = [
+    "akortSignal",
+    "signal",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+    "fetch",
+  ];
+  const aborted = new Promise<never>((_, reject) => {
+    ctrl.signal.addEventListener("abort", () => reject(stopped()), { once: true });
+  });
+  aborted.catch(() => undefined);
+  try {
+    let fn: (...args: unknown[]) => Promise<unknown>;
+    try {
+      fn = new AsyncFunction(...params, `return (${source}\n);`);
+    } catch (error) {
+      if ((error as { name?: unknown } | null)?.name !== "SyntaxError") throw error;
+      fn = new AsyncFunction(...params, source);
+    }
+    const value = await Promise.race([
+      fn(
+        ctrl.signal,
+        ctrl.signal,
+        scopedSetTimeout,
+        scopedClearTimeout,
+        scopedSetInterval,
+        scopedClearInterval,
+        scopedRaf,
+        scopedCancelRaf,
+        scopedFetch,
+      ),
+      aborted,
+    ]);
     return value === undefined ? null : value;
-  } catch (error) {
-    cleanup();
-    throw error;
+  } finally {
+    page.removeEventListener(abortEventName, onAbort);
+    if (ctrl.signal.aborted) cancelAll();
   }
 }
 
@@ -370,20 +470,31 @@ function dispatchAbort(eventName: string): void {
 }
 
 function installMainConsoleBridge(channelToken: string): void {
-  // Runs in the target page's MAIN world via scripting.executeScript, so all state must stay inside this function body.
-  const bridgeKey = Symbol.for("akort.console.bridge");
+  // Runs in the page MAIN world; details are JSON strings so they cross Firefox's Xray boundary intact.
+  const hookKey = Symbol.for("akort.console.bridge");
+  const maxChannels = 16;
   const scope = globalThis as unknown as {
     console?: Record<string, unknown>;
     dispatchEvent?: (event: unknown) => boolean;
     CustomEvent?: new (type: string, init?: { detail?: unknown }) => unknown;
-    [bridgeKey]?: boolean;
+    [hookKey]?: { channels: Set<string> };
   };
-  if (scope[bridgeKey] === true) return;
+  const existing = scope[hookKey];
+  if (existing !== undefined && existing !== null && existing.channels instanceof Set) {
+    existing.channels.delete(channelToken);
+    existing.channels.add(channelToken);
+    while (existing.channels.size > maxChannels) {
+      const oldest = existing.channels.values().next();
+      if (oldest.done) break;
+      existing.channels.delete(oldest.value);
+    }
+    return;
+  }
   if (typeof scope.dispatchEvent !== "function" || typeof scope.CustomEvent !== "function") return;
   const pageConsole = scope.console;
   if (!pageConsole) return;
-  scope[bridgeKey] = true;
-  const eventName = `__akort_console_${channelToken}`;
+  const state = { channels: new Set<string>([channelToken]) };
+  scope[hookKey] = state;
   const dispatch = scope.dispatchEvent.bind(scope);
   const CustomEventCtor = scope.CustomEvent;
   for (const level of ["log", "info", "warn", "error", "debug"] as const) {
@@ -406,7 +517,10 @@ function installMainConsoleBridge(channelToken: string): void {
           })
           .join(" ");
         const text = joined.length > 2048 ? joined.slice(0, 2048) : joined;
-        dispatch(new CustomEventCtor(eventName, { detail: { level, text, timestamp_ms: Date.now() } }));
+        const payload = JSON.stringify({ level, text, timestamp_ms: Date.now() });
+        for (const token of state.channels) {
+          dispatch(new CustomEventCtor(`__akort_console_${token}`, { detail: payload }));
+        }
       } catch {
         // A page can make CustomEvent or dispatchEvent throw; console capture stays best-effort.
       }
@@ -454,6 +568,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
   readonly #networkBuffers = new Map<number, RingBuffer<NetworkRequestEntry>>();
   readonly #pendingRequests = new Map<string, NetworkRequestEntry>();
   readonly #lastIdentityKeys = new Map<string, string>();
+  readonly #navigatingTabs = new Set<number>();
 
   readonly #tabChangedListeners = new Set<(tab: LiveTabIdentity) => void>();
   readonly #tabClosedListeners = new Set<(tabId: string) => void>();
@@ -811,6 +926,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     navigation?.onCommitted?.addListener((details) => this.#recordNavigation(details, "committed"));
     navigation?.onCompleted?.addListener((details) => this.#recordNavigation(details, "completed"));
     navigation?.onHistoryStateUpdated?.addListener((details) => this.#recordNavigation(details, "history"));
+    navigation?.onReferenceFragmentUpdated?.addListener((details) => this.#recordNavigation(details, "history"));
 
     const webRequest = this.#chrome.webRequest;
     const filter = { urls: ["http://*/*", "https://*/*"] };
@@ -1031,6 +1147,18 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     if (signal.aborted) throw abortReason(signal);
     const numericTabId = parseTabId(tabId);
     if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
+    if (this.#navigatingTabs.has(numericTabId)) {
+      throw new ProtocolError("internal", "Another navigation is already in flight on this tab");
+    }
+    this.#navigatingTabs.add(numericTabId);
+    try {
+      return await this.#navigateTabExclusive(tabId, numericTabId, url, signal);
+    } finally {
+      this.#navigatingTabs.delete(numericTabId);
+    }
+  }
+
+  async #navigateTabExclusive(tabId: string, numericTabId: number, url: string, signal: AbortSignal): Promise<LiveTabIdentity> {
     const tabs = this.#requireTabs();
     const navigation = this.#chrome.webNavigation;
     if (!navigation?.onCommitted) {
@@ -1039,13 +1167,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       this.#setDocument(
         numericTabId,
         0,
-        {
-          documentId: this.#nextDocumentId(),
-          url: targetUrl,
-          origin: originOf(targetUrl),
-          nativeDocumentId: false,
-          contentReadyToken: null,
-        },
+        { documentId: this.#nextDocumentId(), url: targetUrl, origin: originOf(targetUrl), nativeDocumentId: false, contentReadyToken: null },
         true,
       );
       const identity = await this.getTabIdentity(String(numericTabId), "0");
@@ -1054,7 +1176,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       return identity;
     }
 
-    let committedDetails: ChromeWebNavigationDetails | null = null;
+    let completedDetails: ChromeWebNavigationDetails | null = null;
     let failure: ProtocolError | null = null;
     let settle: (() => void) | null = null;
     const finished = new Promise<void>((resolve) => {
@@ -1065,31 +1187,16 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       settle = null;
       resolve?.();
     };
-    const unsubscribers: Array<() => void> = [
-      subscribeEvent(navigation.onCommitted, (details) => {
-        if (details.tabId !== numericTabId || details.frameId !== 0) return;
-        committedDetails = details;
-        finish();
-      }),
-      subscribeEvent(navigation.onErrorOccurred, (details) => {
-        if (details.tabId !== numericTabId || details.frameId !== 0) return;
-        failure = new ProtocolError("tool_unavailable", `navigation to ${url} failed: ${details.error ?? "unknown"}`);
-        finish();
-      }),
-      subscribeEvent(tabs.onRemoved, (removedTabId) => {
-        if (removedTabId !== numericTabId) return;
-        failure = new ProtocolError("identity_mismatch", `tab ${tabId} closed during navigation`);
-        finish();
-      }),
-    ];
+    const onCompleted = (details: ChromeWebNavigationDetails): void => {
+      if (details.tabId !== numericTabId || details.frameId !== 0) return;
+      completedDetails = details;
+      finish();
+    };
     const onAbort = (): void => {
       const reason = abortReason(signal);
       failure = reason instanceof ProtocolError ? reason : new ProtocolError("stopped", reason instanceof Error ? reason.message : "Call aborted");
       finish();
     };
-    signal.addEventListener("abort", onAbort, { once: true });
-    unsubscribers.push(() => signal.removeEventListener("abort", onAbort));
-
     let timeout: ReturnType<typeof setTimeout> | undefined;
     const timeoutDone = new Promise<never>((_, reject) => {
       timeout = setTimeout(
@@ -1099,16 +1206,35 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     });
     timeoutDone.catch(() => undefined);
 
+    const unsubscribers: Array<() => void> = [];
     try {
-      await Promise.race([raceAbort(tabs.update(numericTabId, { url }), signal), timeoutDone]);
+      // Completion listeners attach synchronously after tabs.update starts so commits from earlier navigations are ignored.
+      const update = raceAbort(tabs.update(numericTabId, { url }), signal);
+      unsubscribers.push(
+        subscribeEvent(navigation.onCommitted, onCompleted),
+        subscribeEvent(navigation.onReferenceFragmentUpdated, onCompleted),
+        subscribeEvent(navigation.onErrorOccurred, (details) => {
+          if (details.tabId !== numericTabId || details.frameId !== 0) return;
+          failure = new ProtocolError("tool_unavailable", `navigation to ${url} failed: ${details.error ?? "unknown"}`);
+          finish();
+        }),
+        subscribeEvent(tabs.onRemoved, (removedTabId) => {
+          if (removedTabId !== numericTabId) return;
+          failure = new ProtocolError("identity_mismatch", `tab ${tabId} closed during navigation`);
+          finish();
+        }),
+      );
+      signal.addEventListener("abort", onAbort, { once: true });
+      unsubscribers.push(() => signal.removeEventListener("abort", onAbort));
+      await Promise.race([update, timeoutDone]);
       await Promise.race([finished, timeoutDone]);
       if (failure !== null) throw failure;
-      if (committedDetails === null) throw new ProtocolError("tool_unavailable", `navigation to ${url} committed without details`);
+      if (completedDetails === null) throw new ProtocolError("tool_unavailable", `navigation to ${url} committed without details`);
       const identity = await this.getTabIdentity(String(numericTabId), "0");
       if (!identity) throw new Error(`tab not found: ${tabId}`);
-      const committedDetailsRecord = committedDetails as ChromeWebNavigationDetails;
-      if (isNativeDocumentId(committedDetailsRecord.documentId) && identity.document_id !== committedDetailsRecord.documentId) {
-        throw new ProtocolError("identity_mismatch", `navigation committed ${committedDetailsRecord.documentId}, current is ${identity.document_id}`);
+      const completedDocumentId = (completedDetails as ChromeWebNavigationDetails).documentId;
+      if (isNativeDocumentId(completedDocumentId) && identity.document_id !== completedDocumentId) {
+        throw new ProtocolError("identity_mismatch", `navigation committed ${completedDocumentId}, current is ${identity.document_id}`);
       }
       this.#emitTabChanged(identity);
       return identity;
@@ -1218,6 +1344,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       checkExpectedDocument("after capture");
       const afterActive = (await tabs.query({ active: true, windowId })).find((candidate) => candidate.id === numericTabId);
       throwIfAborted(signal);
+      if (invalidatedReason !== null) throw new ProtocolError("identity_mismatch", invalidatedReason);
       if (!afterActive) throw new ProtocolError("identity_mismatch", `active tab changed during screenshot in window ${windowId}`);
       if ((afterActive.url ?? "") !== beforeUrl) {
         throw new ProtocolError("identity_mismatch", `tab ${tabId} navigated during screenshot`);

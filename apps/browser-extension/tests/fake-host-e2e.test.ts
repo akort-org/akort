@@ -698,8 +698,9 @@ interface BootstrappedTab {
   binding: BindingIdentity;
 }
 
-// Drives the host-issued tabs_create bootstrap: the only path that puts a tab in the Akort group.
+// Drives the host-issued blank tabs_create bootstrap, then binds the Akort-grouped tab.
 async function bootstrapTab(
+  runtime: ReturnType<typeof createExtensionRuntime>,
   platform: TestPlatform,
   port: StdioNativePort,
   url: string,
@@ -708,19 +709,31 @@ async function bootstrapTab(
   const blank = url === "" || url === "about:blank";
   const reply = await invokeHost(port, {
     tool: "tabs_create",
-    arguments: { url },
+    arguments: { url: "about:blank" },
     call_id: callId,
-    binding: blank ? BOOTSTRAP_BINDING : { ...BOOTSTRAP_BINDING, external_origin_approval: "approved" },
+    binding: BOOTSTRAP_BINDING,
   });
   if (reply.response_type !== "result") {
     throw new Error(`tabs_create bootstrap failed: ${JSON.stringify(reply)}`);
   }
   const result = reply.response.result as Record<string, unknown>;
   const tabId = String(result.tab_id);
-  const tab = platform.tabs.get(tabId);
-  if (!tab) throw new Error(`bootstrap tab ${tabId} was not created`);
-  const binding = result.binding as BindingIdentity | undefined;
-  if (!binding) throw new Error(`tabs_create result did not include a binding: ${JSON.stringify(result)}`);
+  const created = platform.tabs.get(tabId);
+  if (!created) throw new Error(`bootstrap tab ${tabId} was not created`);
+  const tab: LiveTabIdentity = blank
+    ? { ...created, url: "about:blank", origin: "" }
+    : { ...created, url, origin: new URL(url).origin };
+  platform.tabs.set(tabId, tab);
+  const binding = await runtime.bindTab({
+    actor_id: BOOTSTRAP_BINDING.actor_id,
+    mission_id: BOOTSTRAP_BINDING.mission_id,
+    profile_id: platform.profileId,
+    tab_id: tab.tab_id,
+    frame_id: tab.frame_id,
+    document_id: tab.document_id,
+    origin: tab.origin,
+    attachment: "akort_tab_group",
+  });
   return { tab, binding };
 }
 
@@ -794,7 +807,176 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
     }
   });
 
-  it("bootstraps a host-issued tabs_create: about:blank, Akort tab group, navigate, daemon bind and assigned binding_id", async () => {
+  it("unbound bootstrap tabs_create fails closed on a claimed approval and only opens about:blank in the Akort group (#3)", async () => {
+    const { runtime, platform, port, ports } = await startRuntimeWithTab();
+    try {
+      const claimed = await invokeHost(port, {
+        tool: "tabs_create",
+        arguments: { url: "https://example.com/unverified" },
+        call_id: "bootstrap-claimed-1",
+        binding: { ...BOOTSTRAP_BINDING, external_origin_approval: "approved" },
+      });
+      expect(claimed.response_type).toBe("error");
+      expect(claimed.code).toBe("approval_denied");
+      expect(platform.createdUrls).toEqual([]);
+      expect(platform.navigateUrls).toEqual([]);
+
+      const blank = await invokeHost(port, {
+        tool: "tabs_create",
+        arguments: { url: "about:blank" },
+        call_id: "bootstrap-blank-1",
+        binding: { ...BOOTSTRAP_BINDING, external_origin_approval: "approved" },
+      });
+      expect(blank.response_type).toBe("result");
+      expect(blank.outcome).toBe("ok");
+      const result = blank.response.result as Record<string, unknown>;
+      expect(result.url).toBe("about:blank");
+      expect(platform.createdUrls).toEqual(["about:blank"]);
+      expect(platform.grouped.has(String(result.tab_id))).toBe(true);
+      expect(platform.navigateUrls).toEqual([]);
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
+
+  it("bound tabs_create binds the destination in the Akort group and the returned binding serves invokes (F372)", async () => {
+    const { runtime, platform, port, ports } = await startRuntimeWithTab();
+    try {
+      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/start", "bound-create-bootstrap");
+      const created = await invokeHost(port, {
+        tool: "tabs_create",
+        arguments: { url: "https://example.com/next" },
+        call_id: "bound-create-1",
+        binding: boot.binding,
+      });
+      expect(created.response_type).toBe("result");
+      expect(created.outcome).toBe("ok");
+      const result = created.response.result as Record<string, unknown>;
+      const newTabId = String(result.tab_id);
+      expect(result).toMatchObject({ url: "https://example.com/next", origin: "https://example.com", group_id: "group-akort" });
+      expect(result.binding_id).toBeTruthy();
+      const binding = result.binding as BindingIdentity;
+      expect(binding).toMatchObject({
+        tab_id: newTabId,
+        origin: "https://example.com",
+        attachment: "akort_tab_group",
+        actor_id: boot.binding.actor_id,
+        mission_id: boot.binding.mission_id,
+      });
+      expect(platform.grouped.has(newTabId)).toBe(true);
+      expect(platform.navigateUrls).toEqual([{ tabId: newTabId, url: "https://example.com/next" }]);
+      const snapshot = await port.control({ action: "snapshot" });
+      expect(snapshot.snapshot?.bindings.some((entry) => entry.binding.binding_id === binding.binding_id)).toBe(true);
+
+      const followUp = await invokeHost(port, {
+        tool: "read_page",
+        arguments: {},
+        call_id: "bound-create-2",
+        binding,
+      });
+      expect(followUp.response_type).toBe("result");
+      expect(followUp.outcome).toBe("ok");
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
+
+  it("fails closed with identity_mismatch on the first banner without native documentId or a pre-established token (#6/F373)", async () => {
+    const ports: StdioNativePort[] = [];
+    const platform = createTestPlatform(() => {
+      const port = new StdioNativePort();
+      ports.push(port);
+      return port;
+    });
+    const syntheticTab: LiveTabIdentity = {
+      tab_id: "31",
+      frame_id: "0",
+      document_id: "doc-synthetic-31",
+      origin: "https://example.com",
+      url: "https://example.com/page",
+      title: "Synthetic",
+      native_document_id: false,
+    };
+    platform.tabs.set("31", syntheticTab);
+    platform.activeTabId = "31";
+    // Model a browser whose adapter reports no content-ready document_token yet.
+    const tokenlessIdentity = async (tabId: string): Promise<LiveTabIdentity | null> =>
+      tabId === "31" ? { ...syntheticTab } : null;
+    platform.getTabIdentity = tokenlessIdentity;
+    platform.getActiveTab = async () => ({ ...syntheticTab });
+    const runtime = createExtensionRuntime(platform);
+    try {
+      runtime.start();
+      await waitUntil(() => ports.length === 1);
+      const port = ports[0]!;
+      await waitForHello(port);
+      const attached = await runtime.handlePopupMessage({ type: "POPUP_ATTACH_ACTIVE_TAB" });
+      expect(attached).toMatchObject({ ok: true, tab_id: "31", bound: true });
+      const binding = (await popupStatus(runtime)).bindings[0] as BindingIdentity;
+      const reply = await invokeHost(port, {
+        tool: "read_page",
+        arguments: {},
+        call_id: "synthetic-banner-1",
+        binding,
+      });
+      expect(reply.response_type).toBe("error");
+      expect(reply.code).toBe("identity_mismatch");
+      expect(platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_SHOW")).toBe(false);
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
+
+  it("retries installConsoleHook on the next page tool after an install failure", async () => {
+    const ports: StdioNativePort[] = [];
+    const platform = createTestPlatform(() => {
+      const port = new StdioNativePort();
+      ports.push(port);
+      return port;
+    });
+    let installCalls = 0;
+    platform.tabs.set("12", {
+      tab_id: "12",
+      frame_id: "0",
+      document_id: "doc-6",
+      origin: "https://example.com",
+      url: "https://example.com/page",
+      title: "Example",
+      document_token: "doc-token-12",
+      native_document_id: true,
+    });
+    (platform as TestPlatform & { installConsoleHook?: unknown }).installConsoleHook = async () => {
+      installCalls += 1;
+      if (installCalls === 1) throw new Error("first install failed");
+    };
+    platform.activeTabId = "12";
+    const runtime = createExtensionRuntime(platform);
+    try {
+      runtime.start();
+      await waitUntil(() => ports.length === 1);
+      const port = ports[0]!;
+      await waitForHello(port);
+      const attached = await runtime.handlePopupMessage({ type: "POPUP_ATTACH_ACTIVE_TAB" });
+      expect(attached).toMatchObject({ ok: true, tab_id: "12", bound: true });
+      const binding = (await popupStatus(runtime)).bindings[0] as BindingIdentity;
+
+      const first = await invokeHost(port, { tool: "read_page", arguments: {}, call_id: "console-retry-1", binding });
+      expect(first.response_type).toBe("result");
+      expect(first.outcome).toBe("ok");
+      const third = await invokeHost(port, { tool: "read_page", arguments: {}, call_id: "console-retry-2", binding });
+      expect(third.response_type).toBe("result");
+      expect(third.outcome).toBe("ok");
+      expect(installCalls).toBeGreaterThanOrEqual(2);
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
+
+  it("bootstraps a host-issued tabs_create in the Akort group: unbound opens about:blank and a bound grant binds the destination", async () => {
     const ports: StdioNativePort[] = [];
     const platform = createTestPlatform(() => {
       const port = new StdioNativePort();
@@ -810,28 +992,63 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
       await waitForHello(port);
       expect(platform.grouped.size).toBe(0);
 
+      const unbound = await invokeHost(port, {
+        tool: "tabs_create",
+        arguments: {},
+        call_id: "bootstrap-call-1",
+        binding: BOOTSTRAP_BINDING,
+      });
+      expect(unbound.response_type).toBe("result");
+      expect(unbound.outcome).toBe("ok");
+      const blankResult = unbound.response.result as Record<string, unknown>;
+      const blankTabId = String(blankResult.tab_id);
+      expect(blankResult).toMatchObject({ url: "about:blank", group_id: "group-akort" });
+      expect(platform.createdUrls).toEqual(["about:blank"]);
+      expect(platform.grouped.has(blankTabId)).toBe(true);
+      expect(platform.navigateUrls).toEqual([]);
+      expect((await popupStatus(runtime)).bindings).toEqual([]);
+
+      // The host binds the grouped tab to a real origin, then creates a destination via that bound grant.
+      const live: LiveTabIdentity = {
+        ...(platform.tabs.get(blankTabId) as LiveTabIdentity),
+        url: "https://example.com/start",
+        origin: "https://example.com",
+        document_token: "doc-token-bound-start",
+      };
+      platform.tabs.set(blankTabId, live);
+      const parentBinding = await runtime.bindTab({
+        actor_id: BOOTSTRAP_BINDING.actor_id,
+        mission_id: BOOTSTRAP_BINDING.mission_id,
+        profile_id: platform.profileId,
+        tab_id: live.tab_id,
+        frame_id: live.frame_id,
+        document_id: live.document_id,
+        origin: live.origin,
+        attachment: "akort_tab_group",
+      });
       const reply = await invokeHost(port, {
         tool: "tabs_create",
         arguments: { url: "https://example.com/new" },
-        call_id: "bootstrap-call-1",
-        binding: { ...BOOTSTRAP_BINDING, external_origin_approval: "approved" },
+        call_id: "bootstrap-call-2",
+        binding: parentBinding,
       });
       expect(reply.response_type).toBe("result");
       expect(reply.outcome).toBe("ok");
       const result = reply.response.result as Record<string, unknown>;
-      expect(result.binding_id).toBe("bind-1");
+      expect(result.binding_id).toBe("bind-2");
       expect(result).toMatchObject({ origin: "https://example.com", url: "https://example.com/new", group_id: "group-akort" });
-      expect(platform.createdUrls).toEqual(["about:blank"]);
       const tabId = String(result.tab_id);
+      expect(platform.createdUrls).toEqual(["about:blank", "about:blank"]);
       expect(platform.navigateUrls).toEqual([{ tabId, url: "https://example.com/new" }]);
       expect(platform.grouped.has(tabId)).toBe(true);
       expect(platform.managedTabIds.has(tabId)).toBe(true);
       const snapshot = await port.control({ action: "snapshot" });
       expect(snapshot.snapshot?.bindings).toMatchObject([
+        { state: "active", binding: { binding_id: "bind-1", attachment: "akort_tab_group" } },
         {
           state: "active",
           binding: {
-            binding_id: "bind-1",
+            binding_id: "bind-2",
             actor_id: "actor-bootstrap",
             mission_id: "mission-bootstrap",
             attachment: "akort_tab_group",
@@ -843,7 +1060,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
       const followUp = await invokeHost(port, {
         tool: "read_page",
         arguments: {},
-        call_id: "bootstrap-call-2",
+        call_id: "bootstrap-call-3",
         binding,
       });
       expect(followUp.outcome).toBe("ok");
@@ -920,7 +1137,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
   it("completes navigate while a live onTabChanged fires mid-navigation and invalidates the old binding", async () => {
     const { runtime, platform, port, ports } = await startRuntimeWithTab({ emitTabChangedOnNavigate: true });
     try {
-      const boot = await bootstrapTab(platform, port, "https://example.com/start", "nav-bootstrap-1");
+      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/start", "nav-bootstrap-1");
       const bound = boot.binding;
       const tabId = boot.tab.tab_id;
 
@@ -957,7 +1174,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
   it("revokes all active grants when the native host disconnects so reconnect cannot reuse stale grants", async () => {
     const { runtime, platform, port, ports } = await startRuntimeWithTab();
     try {
-      const boot = await bootstrapTab(platform, port, "https://example.com/grant", "disc-bootstrap-1");
+      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/grant", "disc-bootstrap-1");
       expect((await popupStatus(runtime)).bindings.map((binding) => binding.binding_id)).toEqual([boot.binding.binding_id]);
 
       port.disconnect();
@@ -993,7 +1210,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
   it("revokes an in-tab Stop immediately and rejects a still-registered stopped binding with stopped", async () => {
     const { runtime, platform, port, ports } = await startRuntimeWithTab();
     try {
-      const boot = await bootstrapTab(platform, port, "https://example.com/stop", "stop-bootstrap-1");
+      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/stop", "stop-bootstrap-1");
       const binding = boot.binding;
       await waitUntil(() => platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_SHOW"));
 
@@ -1014,7 +1231,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
       expect(platform.contentAborts.length === 0 || platform.contentAborts.includes("stop-race-1")).toBe(true);
 
       // Host-issued stop keeps the binding registered and stopped so later calls still report stopped.
-      const second = await bootstrapTab(platform, port, "https://example.com/stop2", "stop-bootstrap-2");
+      const second = await bootstrapTab(runtime, platform, port, "https://example.com/stop2", "stop-bootstrap-2");
       expect((await port.control({ action: "host_stop", binding_id: second.binding.binding_id })).ok).toBe(true);
       await waitUntil(() => platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_HIDE"));
       const stillStopped = await invokeHost(port, {
@@ -1051,7 +1268,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
         document_id: "doc-6",
         origin: "https://example.com",
       });
-      const boot = await bootstrapTab(platform, port, "https://example.com/net", "net-bootstrap-1");
+      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/net", "net-bootstrap-1");
       // Network entries are scoped to the binding document; point the entry at the bootstrapped document.
       platform.networkEntries[0] = { ...platform.networkEntries[0]!, document_id: boot.tab.document_id };
       const reply = await invokeHost(port, {
@@ -1086,7 +1303,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
   it("denies an external origin with approval_denied until approval_updated approves it", async () => {
     const { runtime, platform, port, ports } = await startRuntimeWithTab();
     try {
-      const boot = await bootstrapTab(platform, port, "https://example.com/approval", "approval-bootstrap-1");
+      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/approval", "approval-bootstrap-1");
       const bound = boot.binding;
 
       const denied = await invokeHost(port, {
@@ -1153,7 +1370,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
       const port = ports[0];
       if (!port) throw new Error("runtime did not connect");
       await waitForHello(port);
-      const boot = await bootstrapTab(platform, port, "https://example.com/receipt", "receipt-bootstrap-1");
+      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/receipt", "receipt-bootstrap-1");
       expect(boot.binding.binding_id).toBe("bind-1");
       const snapshot = await port.control({ action: "snapshot" });
       expect(snapshot.snapshot?.bind_mode).toBe("receipt_result_id");
@@ -1187,7 +1404,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
       if (!port) throw new Error("runtime did not connect");
       await waitForHello(port);
 
-      const boot = await bootstrapTab(platform, port, "https://example.com/e2e", "e2e-bootstrap-1");
+      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/e2e", "e2e-bootstrap-1");
       expect(AKORT_TAB_GROUP_TITLE).toBe("Akort");
       expect(AKORT_TAB_GROUP_COLOR_HEX).toBe("#E5A93B");
       const readReply = await invokeHost(port, {
@@ -1339,7 +1556,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
   it("invalidates a binding on CONTENT_READY with a mismatched instance_token and emits tab_changed instead of resending STOP_BANNER_SHOW", async () => {
     const { runtime, platform, port, ports } = await startRuntimeWithTab();
     try {
-      const boot = await bootstrapTab(platform, port, "https://example.com/ready", "ready-bootstrap-1");
+      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/ready", "ready-bootstrap-1");
       const binding = boot.binding;
       await waitUntil(() => platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_SHOW"));
       const showCountBefore = platform.contentRequests.filter((entry) => msgType(entry) === "STOP_BANNER_SHOW").length;
@@ -1360,7 +1577,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
   it("revokes the old active binding when the host sends tab_changed with the post-change document_id and origin", async () => {
     const { runtime, platform, port, ports } = await startRuntimeWithTab();
     try {
-      const boot = await bootstrapTab(platform, port, "https://example.com/change", "change-bootstrap-1");
+      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/change", "change-bootstrap-1");
       const binding = boot.binding;
       const postChange = {
         ...binding,
