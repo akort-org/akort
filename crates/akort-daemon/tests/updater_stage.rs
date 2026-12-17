@@ -1995,6 +1995,27 @@ async fn desktop_only_apply_signed_anchor_exclusive_claim_and_settle() {
         "recovery must re-materialize desktop-handoff.json"
     );
 
+    // Superseded handoff reconciliation (F620): if Apply A's stale file remains on disk after
+    // Apply B commits (interrupted publication), recovery replaces it with Apply B's committed record.
+    let stale_a_record = claimed[0].clone();
+    assert_ne!(
+        stale_a_record.update_id, recovered.update_id,
+        "Apply A and Apply B must have distinct update_ids"
+    );
+    std::fs::write(
+        &handoff_path,
+        serde_json::to_vec_pretty(&stale_a_record).unwrap(),
+    )
+    .expect("plant superseded Apply A file");
+    let reconciled_b = read_desktop_handoff(daemon.state_dir())
+        .await
+        .expect("reconcile superseded file")
+        .expect("Apply B handoff returned");
+    assert_eq!(
+        reconciled_b.update_id, recovered.update_id,
+        "recovery must replace superseded Apply A file with committed Apply B"
+    );
+
     // Now forge desktop-handoff.json + staged.json + artifact.bin consistently with an unsigned payload:
     // consumption MUST reject because signed_manifest_json does not authenticate the forged digest!
     let forged_bytes = b"attacker-substituted-desktop-binary".to_vec();
@@ -2072,6 +2093,26 @@ async fn desktop_only_apply_signed_anchor_exclusive_claim_and_settle() {
     assert_eq!(cancel.phase, Some(v1::ReceiptPhase::Completed as i32));
     wait_for_post_commit(daemon.state_dir()).await;
     assert!(!version_dir.exists());
+
+    // If a stale desktop-handoff.json remains on disk when SQLite has no pending desktop handoff
+    // (e.g. cleanup interrupted after Cancel/Settle), recovery removes it and returns None.
+    std::fs::write(
+        &handoff_path,
+        serde_json::to_vec_pretty(&stale_a_record).unwrap(),
+    )
+    .expect("plant stale file after cancel");
+    assert!(
+        read_desktop_handoff(daemon.state_dir())
+            .await
+            .expect("stale file removed when no pending handoff")
+            .is_none(),
+        "stale desktop handoff must be removed when committed pending_desktop_handoff is None"
+    );
+    assert!(
+        !handoff_path.exists(),
+        "stale desktop-handoff.json must be deleted on reconciliation"
+    );
+
     let final_status = daemon
         .read_update_status(&owner, v1::GetUpdateStatusRequest::default())
         .await

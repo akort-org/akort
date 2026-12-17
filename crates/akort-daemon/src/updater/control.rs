@@ -380,7 +380,10 @@ fn cleanup_orphaned_claim_files_locked(updates_dir: &Path) {
     }
 }
 
-/// Recovers an unmaterialized or claim-interrupted desktop handoff from the committed SQLite intent.
+/// Reconciles `$STATE_DIR/updates/desktop-handoff.json` against the committed SQLite intent:
+/// cleans up orphaned claims, removes stale files when no handoff is pending or the pending
+/// `update_id` was already consumed, replaces superseded `update_id` files, and materializes
+/// missing handoffs while leaving same-`update_id` files intact for tamper verification.
 fn recover_pending_desktop_handoff_locked(
     state_dir: &Path,
     db_path: &Path,
@@ -388,20 +391,50 @@ fn recover_pending_desktop_handoff_locked(
     let updates_dir = state_dir.join(UPDATES_DIR_NAME);
     cleanup_orphaned_claim_files_locked(&updates_dir);
 
-    let handoff_path = desktop_handoff_path(state_dir);
-    if handoff_path.exists() || !db_path.is_file() {
+    if !db_path.is_file() {
         return Ok(false);
     }
     let Ok(committed) = read_committed_state_from_path(db_path) else {
         return Ok(false);
     };
+
+    let handoff_path = desktop_handoff_path(state_dir);
     let Some(record) = committed.pending_desktop_handoff else {
+        if handoff_path.exists() {
+            reject_if_symlink(&handoff_path)?;
+            if let Err(err) = std::fs::remove_file(&handoff_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
+            fsync_dir(&updates_dir)?;
+            return Ok(true);
+        }
         return Ok(false);
     };
+
     let consumed = read_consumed_handoff_ids_locked(state_dir)?;
     if consumed.iter().any(|id| id == &record.update_id) {
+        if handoff_path.exists() {
+            reject_if_symlink(&handoff_path)?;
+            let _ = std::fs::remove_file(&handoff_path);
+            let _ = fsync_dir(&updates_dir);
+        }
         return Ok(false);
     }
+
+    if handoff_path.exists() {
+        let Ok(raw) = read_file_bounded_nofollow_sync(&handoff_path, MAX_METADATA_BYTES) else {
+            return Ok(false);
+        };
+        let Ok(existing) = serde_json::from_slice::<DesktopHandoffRecord>(&raw) else {
+            return Ok(false);
+        };
+        if existing.update_id == record.update_id {
+            return Ok(false);
+        }
+    }
+
     let encoded = serde_json::to_vec_pretty(&record)?;
     atomic_write_secure_file(&handoff_path, &encoded)?;
     Ok(true)
@@ -1447,7 +1480,7 @@ pub async fn get_update_status(
     wait_for_post_commit(&state_dir).await;
 
     let persisted = daemon.store.read_sql(read_persisted_state).await?;
-    if persisted.pending_desktop_handoff.is_some() {
+    if persisted.pending_desktop_handoff.is_some() || desktop_handoff_path(&state_dir).exists() {
         let recover_dir = state_dir.clone();
         let recover_db = daemon.store.path.clone();
         let _ = tokio::task::spawn_blocking(move || {
