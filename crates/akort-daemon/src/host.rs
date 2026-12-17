@@ -188,7 +188,7 @@ impl AkortDaemon {
         status: v1::CheckStatus,
     ) -> Result<(), Status> {
         let (pr, check, head) = (pr_id.to_owned(), name.to_owned(), head_sha.to_owned());
-        self.host_call(move |tx| plan_engine::observe_check(tx, &pr, &check, &head, status))
+        self.host_call(move |tx| crate::pr_sync::observe_check(tx, &pr, &check, &head, status))
             .await
     }
 

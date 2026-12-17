@@ -226,7 +226,7 @@ pub fn seed(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
     seed_coordinator(tx);
     seed_requests(tx);
     seed_plan(tx)?;
-    seed_prs(tx);
+    seed_prs(tx)?;
     seed_routing(tx);
     for mission_id in [MISSION_LIVE, MISSION_SEARCH, MISSION_IMPORT, MISSION_USAGE] {
         refresh_mission(tx, mission_id);
@@ -1427,7 +1427,7 @@ fn seed_plan(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
     Ok(())
 }
 
-fn seed_prs(tx: &mut Tx) {
+fn seed_prs(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
     let prs = [
         (
             PR_248,
@@ -1475,17 +1475,17 @@ fn seed_prs(tx: &mut Tx) {
             ..Default::default()
         });
     }
-    let mut check = |pr: &str, name: &str, head: &str, status: CheckStatus, log: &str| {
-        let id = format!("check-{pr}-{name}");
-        tx.put(v1::PrCheck {
-            r#ref: r(tx, "pr_checks", &id),
-            pr_id: pr.to_owned(),
-            name: name.to_owned(),
-            status: Some(status as i32),
-            head_sha: head.to_owned(),
-            log_ref: (!log.is_empty()).then(|| tx.make_ref("logs", log, 1)),
-            completed_at: Some(ts(epoch_time())),
-        });
+    let check = |tx: &mut Tx, pr: &str, name: &str, head: &str, status: CheckStatus, log: &str| {
+        let log_ref = (!log.is_empty()).then(|| tx.make_ref("logs", log, 1));
+        crate::pr_sync::observe_check_with(
+            tx,
+            pr,
+            name,
+            head,
+            status,
+            log_ref,
+            Some(ts(epoch_time())),
+        )
     };
     for name in [
         "build",
@@ -1499,28 +1499,30 @@ fn seed_prs(tx: &mut Tx) {
     ] {
         if name == "replay_keeps_marker" {
             check(
+                tx,
                 PR_248,
                 name,
                 HEAD_248,
                 CheckStatus::Failure,
                 "tests/replay.rs:184",
-            );
+            )?;
         } else {
-            check(PR_248, name, HEAD_248, CheckStatus::Success, "");
+            check(tx, PR_248, name, HEAD_248, CheckStatus::Success, "")?;
         }
     }
     for name in ["build", "unit"] {
-        check(PR_193, name, "4e7a913", CheckStatus::Success, "");
-        check(PR_251, name, "c0ffee1", CheckStatus::Success, "");
+        check(tx, PR_193, name, "4e7a913", CheckStatus::Success, "")?;
+        check(tx, PR_251, name, "c0ffee1", CheckStatus::Success, "")?;
     }
-    check(PR_92, "build", "7d3e5a2", CheckStatus::Success, "");
+    check(tx, PR_92, "build", "7d3e5a2", CheckStatus::Success, "")?;
     check(
+        tx,
         PR_92,
         "export::tests::preserves_local_day",
         "7d3e5a2",
         CheckStatus::Running,
         "",
-    );
+    )?;
     let quote = |tx: &Tx, path: &str, start: u32, end: u32| v1::CodeQuote {
         repo_id: "atlas-app".to_owned(),
         sha: HEAD_248.to_owned(),
@@ -1550,6 +1552,7 @@ fn seed_prs(tx: &mut Tx) {
             comments_ref: r(tx, "comments", id),
         });
     }
+    Ok(())
 }
 
 fn seed_routing(tx: &mut Tx) {

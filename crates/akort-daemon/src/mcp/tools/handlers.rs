@@ -52,6 +52,7 @@ const PLAN_ACTIONS: &[ActionSpec] = &[
     read_action("list_milestones"),
     read_action("get_lane_gate"),
     read_action("lane_inspect"),
+    read_action("validate"),
     write_action("edit_node"),
     write_action("run_ready"),
     full_action("review_delta"),
@@ -326,6 +327,7 @@ async fn dispatch_plan_manage(
     }
     match action {
         "lane_inspect" => wave3c::scope::plan_lane_inspect(daemon, actor, args).await,
+        "validate" => dispatch_plan_validate(daemon, actor, args).await,
         "compact_plan" => {
             dispatch_plan_compact(daemon, actor, &without(args, &["action"]), request_id).await
         }
@@ -729,6 +731,63 @@ pub(super) async fn dispatch_plan_read(
             )));
         }
     };
+    Ok((payload, false))
+}
+
+pub(super) async fn dispatch_plan_validate(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    args: &Map<String, Value>,
+) -> Result<(Value, bool), McpError> {
+    reject_unknown_keys(args, &["action", "mission_id", "client_request_id"])?;
+    let mission_override = opt_str(args, "mission_id")?;
+    let target = default_target(daemon, actor, mission_override, None, None, None, None);
+    let mission_id = target
+        .mission_id
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| McpError::InvalidArgument("mission_id is required".into()))?;
+    let scope = ReadScope::Plan {
+        mission_id: Some(mission_id.clone()),
+        node_id: None,
+    };
+    let payload = daemon
+        .read_visible(actor, scope, move |state, viewer| {
+            let visible_nodes = state
+                .tables
+                .plan_nodes
+                .values()
+                .filter(|node| {
+                    state
+                        .internal
+                        .nodes
+                        .get(&node.id)
+                        .is_some_and(|meta| meta.mission_id == mission_id)
+                })
+                .all(|node| authz::agent_can_see_node(state, viewer, &node.id));
+            let visible_edges = state
+                .tables
+                .edges
+                .values()
+                .filter(|edge| {
+                    state
+                        .internal
+                        .nodes
+                        .get(&edge.prerequisite_id)
+                        .is_some_and(|meta| meta.mission_id == mission_id)
+                        || state
+                            .internal
+                            .nodes
+                            .get(&edge.dependent_id)
+                            .is_some_and(|meta| meta.mission_id == mission_id)
+                })
+                .all(|edge| authz::agent_can_see_edge(state, viewer, edge));
+            if !visible_nodes || !visible_edges {
+                return Err(crate::error::issue(v1::IssueCode::PermissionDenied));
+            }
+            plan_engine::shape::validate_plan(state, &mission_id)
+        })
+        .await?
+        .map_err(|rejection| McpError::from_issue(rejection.issue()))?;
     Ok((payload, false))
 }
 
@@ -1985,6 +2044,107 @@ pub(super) mod dispatch_tests {
         .await
         .expect_err("missing lane");
         assert_eq!(missing.code(), "NOT_FOUND");
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plan_manage_validate_denies_scoped_caller_with_hidden_lane() {
+        use crate::mcp::auth::{McpTokenAuthority, MintTokenSpec};
+        let (daemon, dir) = open_daemon("plan-validate-hidden");
+        let hidden_lane = "f354-hidden-cross-mission-lane";
+        daemon
+            .plan_add_node(
+                ids::MISSION_SEARCH,
+                "atlas-app",
+                v1::PlanNode {
+                    id: hidden_lane.into(),
+                    kind: Some(v1::PlanNodeKind::Lane as i32),
+                    requires_pr: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("add hidden lane in another mission");
+        daemon
+            .plan_add_edge(ids::NODE_MAP_VIEW, hidden_lane)
+            .await
+            .expect("edge reaching the hidden lane");
+
+        let authority = McpTokenAuthority::new().expect("authority");
+        let mint_actor =
+            |agent_id: &'static str, role_key: &'static str, mission_id: &'static str| {
+                let (daemon, authority) = (daemon.clone(), authority.clone());
+                async move {
+                    crate::mcp::tools::tests::install_live_pin(&daemon, agent_id).await;
+                    let pin = daemon
+                        .read(|state| state.get::<v1::Pin>(agent_id).map(|pin| pin.generation))
+                        .expect("live pin");
+                    let minted = authority
+                        .mint_agent_token(
+                            &daemon,
+                            MintTokenSpec {
+                                agent_id: agent_id.into(),
+                                role_key: role_key.into(),
+                                mission_id: mission_id.into(),
+                                owner_epoch: 1,
+                                pin_generation: pin,
+                            },
+                        )
+                        .await
+                        .expect("mint");
+                    authority
+                        .verify_agent_token(&daemon, minted.bearer())
+                        .await
+                        .expect("verify")
+                }
+            };
+        let scoped = mint_actor(ids::AGENT_OFFLINE_SUITE, "worker", ids::MISSION_LIVE).await;
+        let owner_args = json!({ "action": "validate", "mission_id": ids::MISSION_LIVE });
+        let denied = dispatch_mcp_tool(
+            &daemon,
+            &scoped,
+            McpTool::PlanManage,
+            Access::ReadOnly,
+            &owner_args,
+        )
+        .await
+        .expect_err("scoped caller cannot see the hidden lane");
+        assert_eq!(denied.code(), "PERMISSION_DENIED", "{denied}");
+
+        let cross_mission = dispatch_mcp_tool(
+            &daemon,
+            &scoped,
+            McpTool::PlanManage,
+            Access::ReadOnly,
+            &json!({ "action": "validate", "mission_id": ids::MISSION_SEARCH }),
+        )
+        .await
+        .expect_err("validate denies another mission");
+        assert_eq!(cross_mission.code(), "PERMISSION_DENIED", "{cross_mission}");
+
+        let rejected = dispatch_mcp_tool(
+            &daemon,
+            &Actor::owner(),
+            McpTool::PlanManage,
+            Access::ReadOnly,
+            &owner_args,
+        )
+        .await
+        .expect_err("full visibility reaches the validate_plan stub");
+        assert_eq!(rejected.code(), "UNSUPPORTED", "{rejected}");
+
+        let root = mint_actor("agent-ai-root", "coordinator", ids::MISSION_IMPORT).await;
+        let stub = dispatch_mcp_tool(
+            &daemon,
+            &root,
+            McpTool::PlanManage,
+            Access::ReadOnly,
+            &json!({ "action": "validate", "mission_id": ids::MISSION_IMPORT }),
+        )
+        .await
+        .expect_err("full-mission coordinator reaches the validate_plan stub");
+        assert_eq!(stub.code(), "UNSUPPORTED", "{stub}");
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }

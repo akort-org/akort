@@ -50,53 +50,11 @@ pub struct DaemonConfig {
     pub credentials: mesh::credentials::CredentialConfig,
     /// Pattern A work dirs (quarantine, WIP, mirrors); must sit outside `state_dir`.
     pub mesh_work_root: Option<PathBuf>,
+    pub workspaces: Option<Arc<crate::harness::workspace::WorkspaceResolver>>,
 }
 
-/// One daemon process, verifiable later: its pid and procfs start identity (boot id + start ticks).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DaemonInstance {
-    pub pid: u32,
-    pub start_identity: String,
-}
-
-impl DaemonInstance {
-    pub fn of(pid: u32) -> Option<Self> {
-        Some(Self {
-            pid,
-            start_identity: process::ProcfsHost::start_identity(pid)?,
-        })
-    }
-
-    pub fn current() -> Option<Self> {
-        static CURRENT: std::sync::OnceLock<Option<DaemonInstance>> = std::sync::OnceLock::new();
-        CURRENT.get_or_init(|| Self::of(std::process::id())).clone()
-    }
-
-    pub fn parse(encoded: &str) -> Option<Self> {
-        let (pid, start_identity) = encoded.split_once('@')?;
-        Some(Self {
-            pid: pid.parse().ok()?,
-            start_identity: start_identity.to_owned(),
-        })
-    }
-
-    pub fn encode(&self) -> String {
-        format!("{}@{}", self.pid, self.start_identity)
-    }
-
-    /// Only an exited pid, a reused pid or another boot proves the process gone; anything unreadable is alive.
-    pub fn verifiably_gone(&self, host: &dyn process::ProcessHost) -> bool {
-        matches!(
-            host.inspect(self.pid, &self.start_identity),
-            process::Liveness::Exited | process::Liveness::Reused
-        )
-    }
-}
-
-/// Whether `encoded` names a daemon process verifiably gone; an unparseable (pre-upgrade) instance never is.
-pub fn instance_gone(encoded: &str, host: &dyn process::ProcessHost) -> bool {
-    DaemonInstance::parse(encoded).is_some_and(|instance| instance.verifiably_gone(host))
-}
+mod instance;
+pub use instance::{DaemonInstance, instance_gone};
 
 impl DaemonConfig {
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
@@ -121,6 +79,7 @@ impl DaemonConfig {
             mesh_clock: Arc::new(mesh::clock::SystemBootClock),
             credentials: Default::default(),
             mesh_work_root: None,
+            workspaces: None,
         }
     }
 
@@ -189,6 +148,14 @@ impl DaemonConfig {
 
     pub fn with_mesh_work_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.mesh_work_root = Some(root.into());
+        self
+    }
+
+    pub fn with_workspaces(
+        mut self,
+        workspaces: Arc<crate::harness::workspace::WorkspaceResolver>,
+    ) -> Self {
+        self.workspaces = Some(workspaces);
         self
     }
 
@@ -503,7 +470,7 @@ mod admit {
     }
 }
 
-fn not_served<R>(_tx: &mut Tx, _request: &R) -> Decision {
+fn requires_admission<R>(_tx: &mut Tx, _request: &R) -> Decision {
     Err(unsupported())
 }
 
@@ -552,9 +519,9 @@ macro_rules! commands {
 commands! {
     StageBatchRequest => staging::stage_batch, auth |_r, _id| CommandAction::StageBatch, redact chunk;
     CreateProjectRequest => mission::create_project;
-    PreviewImportRequest => not_served, admit crate::import::admit_preview => crate::import::preview_import;
-    StageImportRequest => not_served, admit crate::import::admit_stage => crate::import::stage_import;
-    CommitImportRequest => not_served, admit crate::import::admit_commit => crate::import::commit_import;
+    PreviewImportRequest => requires_admission, admit crate::import::admit_preview => crate::import::preview_import;
+    StageImportRequest => requires_admission, admit crate::import::admit_stage => crate::import::stage_import;
+    CommitImportRequest => requires_admission, admit crate::import::admit_commit => crate::import::commit_import;
     CancelImportRequest => crate::import::cancel_import;
     RemoveImportRequest => crate::import::remove_import;
     CreateMissionRequest => mission::create_mission;
@@ -672,11 +639,11 @@ commands! {
         selection: r.selection.clone(),
         selection_ref: r.selection_ref.clone(),
     };
-    AdoptAgentRequest => not_served;
-    AttachDesignRequest => not_served, redact source, validate admit::attach_design;
-    ApproveDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ApproveDesignRequest"), validate admit::approve_design;
-    ReviseDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ReviseDesignRequest"), redact feedback, validate admit::revise_design;
-    WaiveDesignGateRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("WaiveDesignGateRequest"), redact reason, validate admit::waive_design_gate;
+    AdoptAgentRequest => requires_admission, admit crate::design::gate::admit_adopt_agent => crate::design::gate::adopt_agent_command;
+    AttachDesignRequest => requires_admission, redact source, validate admit::attach_design, admit crate::design::gate::admit_attach_design => crate::design::gate::attach_design_command;
+    ApproveDesignRequest => crate::design::gate::approve_design_command, auth |_r, _id| CommandAction::OwnerOnly("ApproveDesignRequest"), validate admit::approve_design;
+    ReviseDesignRequest => crate::design::gate::revise_design_command, auth |_r, _id| CommandAction::OwnerOnly("ReviseDesignRequest"), redact feedback, validate admit::revise_design;
+    WaiveDesignGateRequest => crate::design::gate::waive_design_gate_command, auth |_r, _id| CommandAction::OwnerOnly("WaiveDesignGateRequest"), redact reason, validate admit::waive_design_gate;
     UpdateScopeRequest => plan_engine::scope::update_scope, auth |r, _id| CommandAction::UpdateScope {
         criteria: r.patch.as_ref().map(|p| p.criteria.clone()).unwrap_or_default(),
     };
@@ -718,15 +685,15 @@ commands! {
     UpdateRoleRequest => harness::update_role, auth |_r, _id| CommandAction::OwnerOnly("UpdateRoleRequest");
     SetMcpServerRequest => harness::set_mcp_server, redact config, validate harness::admit_set_mcp_server;
     SetAgentRouteRequest => scheduler::set_agent_route;
-    SetModelApprovalPolicyRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("SetModelApprovalPolicyRequest"), validate admit::set_model_approval_policy;
-    ApproveModelRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ApproveModelRequest"), validate admit::approve_model;
-    DenyModelRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("DenyModelRequest");
-    AddAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("AddAccountSourceRequest"), redact source, validate admit::add_account_source;
-    UpdateAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("UpdateAccountSourceRequest"), redact source, validate admit::update_account_source;
-    RemoveAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("RemoveAccountSourceRequest");
-    ReorderAccountSourcesRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ReorderAccountSourcesRequest");
-    BindTabRequest => not_served, validate admit::bind_tab;
-    UnbindTabRequest => not_served;
+    SetModelApprovalPolicyRequest => crate::routing::governance::set_model_approval_policy, auth |_r, _id| CommandAction::OwnerOnly("SetModelApprovalPolicyRequest"), validate admit::set_model_approval_policy;
+    ApproveModelRequest => crate::routing::governance::approve_model, auth |_r, _id| CommandAction::OwnerOnly("ApproveModelRequest"), validate admit::approve_model;
+    DenyModelRequest => crate::routing::governance::deny_model, auth |_r, _id| CommandAction::OwnerOnly("DenyModelRequest");
+    AddAccountSourceRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("AddAccountSourceRequest"), redact source, validate admit::add_account_source, admit crate::routing::accounts::admit_add_account_source => crate::routing::accounts::add_account_source;
+    UpdateAccountSourceRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("UpdateAccountSourceRequest"), redact source, validate admit::update_account_source, admit crate::routing::accounts::admit_update_account_source => crate::routing::accounts::update_account_source;
+    RemoveAccountSourceRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("RemoveAccountSourceRequest"), admit crate::routing::accounts::admit_remove_account_source => crate::routing::accounts::remove_account_source;
+    ReorderAccountSourcesRequest => crate::routing::accounts::reorder_account_sources, auth |_r, _id| CommandAction::OwnerOnly("ReorderAccountSourcesRequest");
+    BindTabRequest => requires_admission, validate admit::bind_tab, admit crate::browser::admit_bind_tab => crate::browser::bind_tab;
+    UnbindTabRequest => requires_admission, admit crate::browser::admit_unbind_tab => crate::browser::unbind_tab;
 
     BeginPairingRequest => remote::begin_pairing, auth |_r, _id| CommandAction::OwnerOnly("BeginPairingRequest"), canonical identity;
     PairDeviceRequest => remote::pair_device, auth |_r, _id| CommandAction::OwnerOnly("PairDeviceRequest"), canonical identity;
@@ -798,6 +765,7 @@ pub struct AkortDaemon {
     allow_insecure_plaintext_remote: bool,
     mesh: mesh::MeshRuntime,
     mesh_work_root: Option<PathBuf>,
+    workspaces: Option<Arc<crate::harness::workspace::WorkspaceResolver>>,
 }
 
 /// Contained git refuses sandbox paths that overlap the state dir, so the work root never may.
@@ -1001,6 +969,8 @@ impl AkortDaemon {
                         remote::backfill_reservations(tx)?;
                         let report = mesh::boot_reconcile(tx, &mesh_boot)?;
                         mesh::host_keys::converge_rotation(tx, &mesh_boot)?;
+                        // Sync local/fence phase; the async CLIProxy probe + transactional settle runs in akortd boot before Mode 2 / live refreshes.
+                        crate::routing::accounts::recover_moves_at_boot(tx)?;
                         mesh::credentials::settle_interrupted_refreshes(tx)?;
                         mesh::dispatch::record_roots(tx, &boot_state_dir, boot_work_root.as_deref())?;
                         tracing::info!(device_grants = report.device_grants, reserved_promotions = ?report.reserved_promotions, "mesh boot reconcile");
@@ -1059,6 +1029,7 @@ impl AkortDaemon {
             allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
             mesh,
             mesh_work_root,
+            workspaces: config.workspaces,
         }))
     }
 
@@ -1074,6 +1045,10 @@ impl AkortDaemon {
 
     pub fn mesh(&self) -> &mesh::MeshRuntime {
         &self.mesh
+    }
+
+    pub fn workspaces(&self) -> Option<&Arc<crate::harness::workspace::WorkspaceResolver>> {
+        self.workspaces.as_ref()
     }
 
     pub fn owner_session_token(&self) -> &str {
@@ -1465,6 +1440,128 @@ impl AkortDaemon {
     ) -> Result<R, Status> {
         self.read_authorized(actor, scope, |_| ()).await?;
         self.query_ledger(read).await
+    }
+
+    /// Authorizes `scope` and runs `read` against a single coherent `(DaemonState, &Connection)`
+    /// snapshot under the projection read lock and one SQLite read transaction.
+    pub async fn read_state_and_sql_authorized<R: Send + 'static>(
+        &self,
+        actor: &Actor,
+        scope: ReadScope,
+        read: impl FnOnce(&DaemonState, &rusqlite::Connection) -> Result<R, DaemonError>
+        + Send
+        + 'static,
+    ) -> Result<R, Status> {
+        let state_arc = self.store.state.clone();
+        let actor = actor.clone();
+        self.store
+            .read_sql(move |conn| {
+                let tx = conn.unchecked_transaction()?;
+                let state = state_arc.read();
+                let result = authz::verify_actor_active_in_tx(&tx, &state, &actor).and_then(|()| {
+                    let (role, allow) = match &actor.kind {
+                        ActorKind::Agent { role_key, .. } => (
+                            authz::effective_role_class(&tx, role_key),
+                            authz::role_allowlist(&tx, role_key),
+                        ),
+                        _ => (None, None),
+                    };
+                    let viewer = authz::Viewer::new(&actor, role, allow);
+                    authz::authorize_read(&state, &viewer, &scope)?;
+                    read(&state, &tx).map_err(Status::from)
+                });
+                tx.rollback()?;
+                Ok(result)
+            })
+            .await?
+    }
+
+    pub async fn read_thread_read_grants(
+        &self,
+        actor: &Actor,
+        request: v1::ListThreadReadGrantsRequest,
+    ) -> Result<v1::ListThreadReadGrantsResponse, Status> {
+        let scope = ReadScope::Thread {
+            thread_id: request
+                .window
+                .as_ref()
+                .and_then(|window| window.target.as_ref())
+                .and_then(|target| target.entity_id.clone()),
+        };
+        let actor_for_read = actor.clone();
+        self.read_state_and_sql_authorized(actor, scope, move |_state, sql| {
+            crate::authz::cross_read::list_thread_read_grants(sql, &actor_for_read, &request)
+        })
+        .await
+    }
+
+    pub async fn read_design_gate(
+        &self,
+        actor: &Actor,
+        target: v1::Target,
+    ) -> Result<v1::DesignGate, Status> {
+        let scope = ReadScope::Plan {
+            mission_id: target.mission_id.clone(),
+            node_id: target.entity_id.clone(),
+        };
+        self.read_state_and_sql_authorized(actor, scope, move |state, sql| {
+            crate::design::gate::get_design_gate(state, sql, &target)
+        })
+        .await
+    }
+
+    pub async fn read_model_approval_policy(
+        &self,
+        actor: &Actor,
+        request: v1::GetModelApprovalPolicyRequest,
+    ) -> Result<v1::ModelApprovalPolicy, Status> {
+        self.read_sql_authorized(actor, authz::ReadScope::HostAdmin, move |sql| {
+            crate::routing::governance::get_model_approval_policy(sql, &request)
+        })
+        .await
+    }
+
+    pub async fn read_account_sources(
+        &self,
+        actor: &Actor,
+        request: v1::ListAccountSourcesRequest,
+    ) -> Result<v1::ListAccountSourcesResponse, Status> {
+        self.read_sql_authorized(actor, authz::ReadScope::OwnerOnly, move |sql| {
+            crate::routing::accounts::list_account_sources(sql, &request)
+        })
+        .await
+    }
+
+    pub async fn read_tab_bindings(
+        &self,
+        actor: &Actor,
+        request: v1::ListTabBindingsRequest,
+    ) -> Result<v1::ListTabBindingsResponse, Status> {
+        let scope = ReadScope::Plan {
+            mission_id: request
+                .window
+                .as_ref()
+                .and_then(|window| window.target.as_ref())
+                .and_then(|target| target.mission_id.clone()),
+            node_id: request
+                .window
+                .as_ref()
+                .and_then(|window| window.target.as_ref())
+                .and_then(|target| target.entity_id.clone()),
+        };
+        let actor_for_read = actor.clone();
+        self.read_state_and_sql_authorized(actor, scope, move |_state, sql| {
+            crate::browser::list_tab_bindings(sql, &actor_for_read, &request)
+        })
+        .await
+    }
+
+    pub async fn read_artifact(
+        &self,
+        actor: &Actor,
+        request: &v1::FetchArtifactRequest,
+    ) -> Result<crate::artifacts::ArtifactChunkStream, Status> {
+        crate::artifacts::fetch_artifact(self, actor, request).await
     }
 
     pub async fn submit<C: Command>(

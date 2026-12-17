@@ -1,4 +1,6 @@
+pub mod artifacts;
 pub mod authz;
+pub mod browser;
 pub mod clock;
 pub mod containment;
 pub mod daemon;

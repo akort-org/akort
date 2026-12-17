@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use akort_proto::v1;
-use akort_proto::v1::{CheckStatus, IssueCode, PlanNodeKind};
+use akort_proto::v1::{IssueCode, PlanNodeKind};
 use prost::Message;
 use rusqlite::{OptionalExtension, params};
 
@@ -24,6 +24,7 @@ pub mod contracts;
 mod grants;
 pub mod review_gates;
 pub mod scope;
+pub mod shape;
 pub mod verify;
 
 use grants::unsettled_claims;
@@ -999,37 +1000,6 @@ pub(crate) fn resolve_thread(tx: &mut Tx, request: &v1::ResolveThreadRequest) ->
         tx.put(pr);
     }
     Ok(Accepted::completed(rev, result))
-}
-
-/// Forge observation of a check result on a PR head.
-pub(crate) fn observe_check(
-    tx: &mut Tx,
-    pr_id: &str,
-    name: &str,
-    head_sha: &str,
-    status: CheckStatus,
-) -> Result<(), crate::error::Rejection> {
-    tx.get::<v1::PullRequest>(pr_id).ok_or_else(not_found)?;
-    let id = format!("check-{pr_id}-{name}");
-    let mut check = tx
-        .get::<v1::PrCheck>(&id)
-        .cloned()
-        .unwrap_or_else(|| v1::PrCheck {
-            r#ref: Some(tx.make_ref("pr_checks", &id, 0)),
-            pr_id: pr_id.to_owned(),
-            name: name.to_owned(),
-            ..Default::default()
-        });
-    check.status = Some(status as i32);
-    check.head_sha = head_sha.to_owned();
-    check.completed_at = matches!(
-        status,
-        CheckStatus::Success | CheckStatus::Failure | CheckStatus::Skipped | CheckStatus::Cancelled
-    )
-    .then(|| ts(tx.now));
-    bump(&mut check.r#ref);
-    tx.put(check);
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

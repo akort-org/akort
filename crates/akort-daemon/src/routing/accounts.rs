@@ -1519,6 +1519,87 @@ fn io_error(error: std::io::Error) -> AccountError {
     AccountError::Daemon(DaemonError::Invalid(format!("account home: {error}")))
 }
 
+/// Local/native boot-time move settlement hook (filled by `w4b-int-accounts`); runs synchronously
+/// inside `AkortDaemon::open` before `settle_interrupted_refreshes` for pending-move fencing.
+pub(crate) fn recover_moves_at_boot(
+    _tx: &mut crate::storage::Tx,
+) -> Result<usize, crate::error::Rejection> {
+    Ok(0)
+}
+
+/// Async boot-time move recovery seam (filled by `w4b-int-accounts`): performs upstream
+/// CLIProxy probes then settles pending moves transactionally via `daemon.host(...)`
+/// before Mode 2, outbox workers, and live refresh tasks start.
+pub async fn recover_moves_async(_daemon: &crate::daemon::AkortDaemon) -> Result<usize, String> {
+    Ok(0)
+}
+
+pub(crate) struct AdmittedAccountOp;
+
+pub(crate) async fn admit_add_account_source(
+    _daemon: &crate::daemon::AkortDaemon,
+    _actor: &crate::daemon::Actor,
+    _request: &akort_proto::v1::AddAccountSourceRequest,
+) -> AdmittedAccountOp {
+    AdmittedAccountOp
+}
+
+pub(crate) fn add_account_source(
+    _tx: &mut crate::storage::Tx,
+    _request: &akort_proto::v1::AddAccountSourceRequest,
+    _admitted: AdmittedAccountOp,
+) -> crate::storage::Decision {
+    Err(crate::error::unsupported())
+}
+
+pub(crate) async fn admit_update_account_source(
+    _daemon: &crate::daemon::AkortDaemon,
+    _actor: &crate::daemon::Actor,
+    _request: &akort_proto::v1::UpdateAccountSourceRequest,
+) -> AdmittedAccountOp {
+    AdmittedAccountOp
+}
+
+pub(crate) fn update_account_source(
+    _tx: &mut crate::storage::Tx,
+    _request: &akort_proto::v1::UpdateAccountSourceRequest,
+    _admitted: AdmittedAccountOp,
+) -> crate::storage::Decision {
+    Err(crate::error::unsupported())
+}
+
+pub(crate) async fn admit_remove_account_source(
+    _daemon: &crate::daemon::AkortDaemon,
+    _actor: &crate::daemon::Actor,
+    _request: &akort_proto::v1::RemoveAccountSourceRequest,
+) -> AdmittedAccountOp {
+    AdmittedAccountOp
+}
+
+pub(crate) fn remove_account_source(
+    _tx: &mut crate::storage::Tx,
+    _request: &akort_proto::v1::RemoveAccountSourceRequest,
+    _admitted: AdmittedAccountOp,
+) -> crate::storage::Decision {
+    Err(crate::error::unsupported())
+}
+
+pub(crate) fn reorder_account_sources(
+    _tx: &mut crate::storage::Tx,
+    _request: &akort_proto::v1::ReorderAccountSourcesRequest,
+) -> crate::storage::Decision {
+    Err(crate::error::unsupported())
+}
+
+pub fn list_account_sources(
+    _sql: &rusqlite::Connection,
+    _request: &akort_proto::v1::ListAccountSourcesRequest,
+) -> Result<akort_proto::v1::ListAccountSourcesResponse, crate::error::DaemonError> {
+    Err(crate::error::DaemonError::Unsupported(
+        "ListAccountSources".into(),
+    ))
+}
+
 /// Nests in the caller's transaction (or opens one), so a rejection rolls back every write it made.
 fn atomic<T>(
     sql: &Connection,

@@ -468,3 +468,79 @@ fn reason_digest(reason: &str) -> String {
         hex::encode(sha2::Sha256::digest(reason.as_bytes()))
     )
 }
+
+/// `DesignGate` admission check for MCP `Implement` spawns (F316.2; filled by `w4b-int-adopt-gate`).
+pub(crate) fn check_design_gate_for_implement(
+    _tx: &Tx,
+    _mission_id: &str,
+    _request: &v1::SpawnRequest,
+) -> Result<(), Rejection> {
+    Ok(())
+}
+
+pub(crate) struct AdmittedAdopt;
+
+pub(crate) async fn admit_adopt_agent(
+    _daemon: &crate::daemon::AkortDaemon,
+    _actor: &crate::daemon::Actor,
+    _request: &v1::AdoptAgentRequest,
+) -> AdmittedAdopt {
+    AdmittedAdopt
+}
+
+pub(crate) fn adopt_agent_command(
+    _tx: &mut Tx,
+    _request: &v1::AdoptAgentRequest,
+    _admitted: AdmittedAdopt,
+) -> crate::storage::Decision {
+    Err(crate::error::unsupported())
+}
+
+pub(crate) struct AdmittedDesignAttachment;
+
+pub(crate) async fn admit_attach_design(
+    _daemon: &crate::daemon::AkortDaemon,
+    _actor: &crate::daemon::Actor,
+    _request: &v1::AttachDesignRequest,
+) -> AdmittedDesignAttachment {
+    AdmittedDesignAttachment
+}
+
+pub(crate) fn attach_design_command(
+    _tx: &mut Tx,
+    _request: &v1::AttachDesignRequest,
+    _admitted: AdmittedDesignAttachment,
+) -> crate::storage::Decision {
+    Err(crate::error::unsupported())
+}
+
+pub(crate) fn approve_design_command(
+    _tx: &mut Tx,
+    _request: &v1::ApproveDesignRequest,
+) -> crate::storage::Decision {
+    Err(crate::error::unsupported())
+}
+
+pub(crate) fn revise_design_command(
+    _tx: &mut Tx,
+    _request: &v1::ReviseDesignRequest,
+) -> crate::storage::Decision {
+    Err(crate::error::unsupported())
+}
+
+pub(crate) fn waive_design_gate_command(
+    _tx: &mut Tx,
+    _request: &v1::WaiveDesignGateRequest,
+) -> crate::storage::Decision {
+    Err(crate::error::unsupported())
+}
+
+pub fn get_design_gate(
+    _state: &DaemonState,
+    _sql: &rusqlite::Connection,
+    _target: &v1::Target,
+) -> Result<v1::DesignGate, crate::error::DaemonError> {
+    Err(crate::error::DaemonError::Unsupported(
+        "GetDesignGate".into(),
+    ))
+}
