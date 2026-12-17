@@ -1196,6 +1196,7 @@ impl crate::mesh::bundle::EditFence for AdoptWorkspaceFenceGuard {
 /// RAII cleanup for the weak worktree fence map entry if setup fails or is cancelled before guard construction.
 struct SlotSetupCleanup {
     key: (u64, u64),
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     slot: Option<std::sync::Arc<WorktreeFenceSlot>>,
     armed: bool,
 }
@@ -1203,6 +1204,7 @@ struct SlotSetupCleanup {
 impl Drop for SlotSetupCleanup {
     fn drop(&mut self) {
         if self.armed {
+            self.guard.take();
             self.slot.take();
             let mut map = adopt_worktree_fences().lock();
             if map.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
@@ -1335,31 +1337,33 @@ async fn acquire_adopt_workspace_fence_with_git(
     {
         let canon = std::fs::canonicalize(worktree).map_err(|_| unsupported())?;
         let key = worktree_lock_key(&canon)?;
-        let slot = {
-            let mut map = adopt_worktree_fences().lock();
-            if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade) {
-                existing
-            } else {
-                let fresh = Arc::new(WorktreeFenceSlot {
-                    mutex: Arc::new(tokio::sync::Mutex::new(())),
-                    waiters: AtomicUsize::new(0),
-                    waiter_notify: tokio::sync::Notify::new(),
-                });
-                map.insert(key, Arc::downgrade(&fresh));
-                fresh
-            }
-        };
         let mut setup_cleanup = SlotSetupCleanup {
             key,
-            slot: Some(Arc::clone(&slot)),
+            guard: None,
+            slot: Some({
+                let mut map = adopt_worktree_fences().lock();
+                if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade) {
+                    existing
+                } else {
+                    let fresh = Arc::new(WorktreeFenceSlot {
+                        mutex: Arc::new(tokio::sync::Mutex::new(())),
+                        waiters: AtomicUsize::new(0),
+                        waiter_notify: tokio::sync::Notify::new(),
+                    });
+                    map.insert(key, Arc::downgrade(&fresh));
+                    fresh
+                }
+            }),
             armed: true,
         };
         let guard = {
-            slot.waiters.fetch_add(1, Ordering::AcqRel);
-            let _waiter = WaiterCountGuard(Arc::clone(&slot));
-            slot.waiter_notify.notify_waiters();
-            slot.mutex.clone().lock_owned().await
+            let slot_ref = setup_cleanup.slot.as_ref().ok_or_else(unsupported)?;
+            slot_ref.waiters.fetch_add(1, Ordering::AcqRel);
+            let _waiter = WaiterCountGuard(Arc::clone(slot_ref));
+            slot_ref.waiter_notify.notify_waiters();
+            slot_ref.mutex.clone().lock_owned().await
         };
+        setup_cleanup.guard = Some(guard);
         let wt = canon.clone();
         let gd = git_dir.map(std::path::Path::to_path_buf);
         let cd = common_dir.map(std::path::Path::to_path_buf);
@@ -1371,11 +1375,12 @@ async fn acquire_adopt_workspace_fence_with_git(
             .map_err(|_| unsupported())??,
         );
         setup_cleanup.armed = false;
-        setup_cleanup.slot.take();
+        let slot = setup_cleanup.slot.take();
+        let guard = setup_cleanup.guard.take();
         Ok(Arc::new(AdoptWorkspaceFenceGuard {
             key,
-            _slot: Some(slot),
-            _guard: Some(guard),
+            _slot: slot,
+            _guard: guard,
             active: AtomicBool::new(true),
             tripped: AtomicBool::new(false),
             inotify_fd,
@@ -3398,6 +3403,26 @@ mod adopt_evidence_tests {
         assert_eq!(
             visited, 65,
             "must abort immediately on entry cap+1 during enumeration before reading or sorting remaining entries"
+        );
+        let _ = std::fs::remove_dir_all(&canon);
+    }
+
+    #[tokio::test]
+    async fn adopt_fence_failed_setup_cleans_up_weak_slot() {
+        let dir = std::env::temp_dir().join(format!("akort-fence-fail-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let canon = std::fs::canonicalize(&dir).expect("canon");
+        let missing_git = canon.join("does-not-exist-git");
+        let err = super::acquire_adopt_workspace_fence_with_git(&canon, Some(&missing_git), None)
+            .await
+            .expect_err("watch setup on missing git_dir must fail");
+        assert_eq!(
+            err.issue().code,
+            Some(akort_proto::v1::IssueCode::Unsupported as i32)
+        );
+        assert!(
+            !super::adopt_fence_slot_present(&canon),
+            "failed fence setup must immediately drop slot and remove weak map entry"
         );
         let _ = std::fs::remove_dir_all(&canon);
     }

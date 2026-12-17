@@ -2381,13 +2381,19 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
         plan_engine::collect_adopt_evidence(&daemon_wt, ids::AGENT_QUALITY, Some("linked-node"))
             .await
             .expect("real linked worktree evidence");
-    // Swap the linked worktree's `.git` pointer file in place to another repo's gitdir while holding live fence.
+    // Swap the linked worktree's `.git` pointer file in place to another repo's gitdir, then acquire a fresh
+    // clean fence AFTER the rewrite so we prove writer Git-directory validation itself rejects the rewritten pointer.
     std::fs::write(
         linked_wt.join(".git"),
         format!("gitdir: {}\n", other_git.display()),
     )
     .expect("rewrite .git pointer");
-    let swap_fence = std::sync::Arc::clone(&linked_fence);
+    drop(linked_fence);
+    let post_rewrite_fence = plan_engine::acquire_adopt_workspace_fence(&linked_wt)
+        .await
+        .expect("fresh clean fence after rewrite");
+    assert!(post_rewrite_fence.still_held().is_ok());
+    let swap_fence = std::sync::Arc::clone(&post_rewrite_fence);
     let swap_err = host(&daemon_wt, move |tx| {
         plan_engine::adopt_agent_fenced(
             tx,
@@ -2402,10 +2408,10 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
         )
     })
     .await
-    .expect_err("rewritten .git pointer must be rejected");
+    .expect_err("writer Git-directory validation must reject rewritten .git pointer");
     assert_eq!(code(&swap_err), Some(IssueCode::RevisionConflict));
     assert!(!snapshot(&daemon_wt, "linked-node").1);
-    drop(linked_fence);
+    drop(post_rewrite_fence);
 
     // While `.git` points to `other-repo`, EVEN a fresh collection + AdoptAgent MUST be rejected.
     let fresh_repointed_err =
