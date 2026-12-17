@@ -99,6 +99,9 @@ async fn adopt_agent(
         Some(adoption) => adoption,
         None => match adopt_evidence(daemon, args.agent_id, args.node_id).await {
             Ok(evidence) => {
+                plan_engine::verify_adopt_evidence_off_lock(&evidence)
+                    .await
+                    .map_err(|rejection| McpError::from_issue(rejection.issue()))?;
                 let actor = actor.clone();
                 daemon
                     .host(move |tx| {
@@ -212,7 +215,9 @@ mod tests {
                         workspace_path: None,
                         git_dir: None,
                         snapshot_fingerprint: None,
+                        tree_fingerprint: None,
                         observed_node_revision: None,
+                        observed_agent_stamp: None,
                     },
                 )
             })
@@ -368,7 +373,9 @@ mod tests {
                         workspace_path: None,
                         git_dir: None,
                         snapshot_fingerprint: None,
+                        tree_fingerprint: None,
                         observed_node_revision: None,
+                        observed_agent_stamp: None,
                     },
                 )
             })

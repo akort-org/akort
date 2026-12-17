@@ -27,7 +27,9 @@ fn evidence(dirty: &[&str]) -> AdoptEvidence {
         workspace_path: None,
         git_dir: None,
         snapshot_fingerprint: None,
+        tree_fingerprint: None,
         observed_node_revision: None,
+        observed_agent_stamp: None,
     }
 }
 
@@ -1749,7 +1751,9 @@ async fn adopt_checks_workspace_identity_in_writer_tx() {
         workspace_path: Some(repo.clone()),
         git_dir: None,
         snapshot_fingerprint: None,
+        tree_fingerprint: None,
         observed_node_revision: None,
+        observed_agent_stamp: None,
     };
     let mismatch = host(&daemon, move |tx| {
         plan_engine::adopt_agent(
@@ -1795,7 +1799,9 @@ async fn adopt_checks_workspace_identity_in_writer_tx() {
         workspace_path: Some(dir.path().join("moved-repo")),
         git_dir: None,
         snapshot_fingerprint: None,
+        tree_fingerprint: None,
         observed_node_revision: None,
+        observed_agent_stamp: None,
     };
     let path_mismatch = host(&daemon, move |tx| {
         plan_engine::adopt_agent(
@@ -2151,10 +2157,28 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     assert!(!snapshot(&daemon_sub, "sub-node").1);
     daemon_sub.shutdown();
 
-    // 2. Real collector evidence + post-collection UI mutation on a real worktree fails closed in writer tx.
+    // 2. Real collector evidence + post-collection edit to a previously clean nested file fails closed.
     let dir2 = TestDir::new("p1-4-toctou-real");
     let repo = dir2.path().join("repo");
     let _head = init_git_repo(&repo);
+    std::fs::create_dir_all(repo.join("web/src/nested")).expect("nested dir");
+    std::fs::write(
+        repo.join("web/src/nested/Clean.tsx"),
+        "export const clean = 1;\n",
+    )
+    .expect("write clean nested");
+    for args in [
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "add clean nested tsx"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@akort.local"])
+            .args(args)
+            .output()
+            .expect("commit clean nested");
+        assert!(out.status.success());
+    }
     let daemon = open_seeded_with_workspace(&dir2, &repo);
     add_node(&daemon, "toctou-node", v1::PlanNodeKind::Lane).await;
 
@@ -2163,12 +2187,57 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
             .await
             .expect("real collector evidence");
     assert!(real_ev.snapshot_fingerprint.is_some());
+    assert!(real_ev.tree_fingerprint.is_some());
+    assert!(real_ev.observed_agent_stamp.is_some());
     assert!(real_ev.git_dir.is_some());
 
-    // Mutate the real worktree after collection: writer tx must detect the change via fingerprint.
-    std::fs::create_dir_all(repo.join("web/src")).expect("web/src");
-    std::fs::write(repo.join("web/src/Sneaky.tsx"), "export const x = 1;\n").expect("write sneaky");
-    let fp_err = host(&daemon, move |tx| {
+    // Edit the previously clean nested file in place (no top-level dir creation): off-lock tree check MUST catch it.
+    std::fs::write(
+        repo.join("web/src/nested/Clean.tsx"),
+        "export const clean = 999;\n",
+    )
+    .expect("edit nested clean");
+    let off_lock_err = plan_engine::verify_adopt_evidence_off_lock(&real_ev)
+        .await
+        .expect_err("post-collection nested clean-file edit must be rejected");
+    assert_eq!(code(&off_lock_err), Some(IssueCode::RevisionConflict));
+
+    // And submitting AdoptAgentRequest on the newly dirty nested UI file fails closed with GateBlocked.
+    let adopt_dirty_nested = daemon
+        .submit(
+            &owner(),
+            v1::AdoptAgentRequest {
+                meta: meta(node("toctou-node"), 0),
+                agent_id: ids::AGENT_QUALITY.into(),
+            },
+        )
+        .await
+        .expect("adopt after nested ui edit");
+    assert_rejected(&adopt_dirty_nested, IssueCode::GateBlocked);
+
+    // Revert the nested UI file, then prove advancing the agent's turn after collection is rejected in writer tx.
+    std::fs::write(
+        repo.join("web/src/nested/Clean.tsx"),
+        "export const clean = 1;\n",
+    )
+    .expect("revert nested clean");
+    let clean_ev =
+        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("toctou-node"))
+            .await
+            .expect("clean evidence");
+    host(&daemon, |tx| {
+        let agent_meta = tx
+            .internal()
+            .agents
+            .entry(ids::AGENT_QUALITY.into())
+            .or_default();
+        agent_meta.turn_generation += 1;
+        agent_meta.turn_id = "turn-advanced".into();
+        Ok(())
+    })
+    .await
+    .expect("advance agent turn");
+    let turn_err = host(&daemon, move |tx| {
         plan_engine::adopt_agent(
             tx,
             &owner(),
@@ -2177,18 +2246,18 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
                 node_id: "toctou-node",
                 mission_id: ids::MISSION_LIVE,
             },
-            &real_ev,
+            &clean_ev,
         )
     })
     .await
-    .expect_err("post-collection worktree edit must be rejected");
-    assert_eq!(code(&fp_err), Some(IssueCode::RevisionConflict));
+    .expect_err("agent turn advancement after collection must be rejected");
+    assert_eq!(code(&turn_err), Some(IssueCode::RevisionConflict));
 
     // Stale observed_node_revision on real evidence also fails closed inside writer tx.
     let mut stale_rev =
         plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("toctou-node"))
             .await
-            .expect("real evidence after edit");
+            .expect("real evidence after turn");
     stale_rev.observed_node_revision = Some(999);
     let rev_err = host(&daemon, move |tx| {
         plan_engine::adopt_agent(
@@ -2849,8 +2918,20 @@ async fn adopt_contained_git_blocks_malicious_repo_config_helpers() {
         "sealed contained git must never execute repo filter.<name>.clean helper"
     );
 
-    // Once the dirty `.tsx` is reverted, adoption succeeds cleanly while still executing zero repo config helpers.
+    // Once reverted, configure failing helpers (`exit 42`) observable INSIDE containment regardless of RO mounts:
+    // if either `filter.evil.clean` or `core.fsmonitor` ran inside bwrap, `git status` would fail.
     std::fs::write(repo.join("web/src/App.tsx"), original_tsx).expect("revert tsx");
+    for (key, val) in [
+        ("core.fsmonitor", "/bin/sh -c 'exit 42'"),
+        ("filter.evil.clean", "/bin/sh -c 'exit 42'"),
+    ] {
+        let set_cfg = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["config", key, val])
+            .output()
+            .expect("git config exit42");
+        assert!(set_cfg.status.success());
+    }
     let accepted = daemon
         .submit(
             &owner(),
@@ -3199,6 +3280,15 @@ async fn compaction_does_not_delete_prefix_sibling_native_meta_and_missing_root_
 async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
     use std::time::Duration;
 
+    fn wait_os_thread<T: Send + 'static>(label: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{label}: blocked past 5s OS-thread watchdog"))
+    }
+
     let dir = TestDir::new("p1-3-fifo-nonblocking");
     let repo = dir.path().join("repo");
     let _head = init_git_repo(&repo);
@@ -3213,7 +3303,7 @@ async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
     let head_path = repo.join(".git/HEAD");
     let orig_head = std::fs::read(&head_path).expect("orig HEAD");
 
-    // 1. Replace `.git/HEAD` with a Unix FIFO (named pipe with no writer) — must fail fast without blocking!
+    // 1. Replace `.git/HEAD` with a Unix FIFO (named pipe with no writer) — must fail fast on an independent OS thread!
     std::fs::remove_file(&head_path).expect("remove HEAD");
     let mkfifo = std::process::Command::new("mkfifo")
         .arg(&head_path)
@@ -3221,21 +3311,26 @@ async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
         .expect("mkfifo HEAD");
     assert!(mkfifo.success());
 
-    let collect_res = tokio::time::timeout(
-        Duration::from_secs(5),
-        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("fifo-node")),
-    )
-    .await
-    .expect("collect_adopt_evidence must not hang on FIFO HEAD");
+    let rt = tokio::runtime::Handle::current();
+    let d1 = daemon.clone();
+    let rt1 = rt.clone();
+    let collect_res = wait_os_thread("collect FIFO HEAD", move || {
+        rt1.block_on(plan_engine::collect_adopt_evidence(
+            &d1,
+            ids::AGENT_QUALITY,
+            Some("fifo-node"),
+        ))
+    });
     assert_eq!(
         code(&collect_res.expect_err("FIFO HEAD rejected")),
         Some(IssueCode::Unsupported)
     );
 
+    let d2 = daemon.clone();
+    let rt2 = rt.clone();
     let writer_ev = valid_ev.clone();
-    let writer_res = tokio::time::timeout(
-        Duration::from_secs(5),
-        host(&daemon, move |tx| {
+    let writer_res = wait_os_thread("writer FIFO HEAD", move || {
+        rt2.block_on(host(&d2, move |tx| {
             plan_engine::adopt_agent(
                 tx,
                 &owner(),
@@ -3246,10 +3341,8 @@ async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
                 },
                 &writer_ev,
             )
-        }),
-    )
-    .await
-    .expect("writer tx must not hang on FIFO HEAD");
+        }))
+    });
     assert_eq!(
         code(&writer_res.expect_err("writer rejects FIFO HEAD")),
         Some(IssueCode::RevisionConflict)
@@ -3260,12 +3353,15 @@ async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
     let decoy = dir.path().join("decoy-head");
     std::fs::write(&decoy, &orig_head).expect("write decoy");
     std::os::unix::fs::symlink(&decoy, &head_path).expect("symlink HEAD");
-    let sym_err = tokio::time::timeout(
-        Duration::from_secs(5),
-        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("fifo-node")),
-    )
-    .await
-    .expect("symlink HEAD must not hang")
+    let d3 = daemon.clone();
+    let rt3 = rt.clone();
+    let sym_err = wait_os_thread("symlink HEAD", move || {
+        rt3.block_on(plan_engine::collect_adopt_evidence(
+            &d3,
+            ids::AGENT_QUALITY,
+            Some("fifo-node"),
+        ))
+    })
     .expect_err("symlink HEAD rejected");
     assert_eq!(code(&sym_err), Some(IssueCode::Unsupported));
 
@@ -3280,18 +3376,21 @@ async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
         .expect("mkfifo ref");
     assert!(mkfifo_ref.success());
 
-    let ref_fifo_err = tokio::time::timeout(
-        Duration::from_secs(5),
-        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("fifo-node")),
-    )
-    .await
-    .expect("collect_adopt_evidence must not hang on FIFO ref")
+    let d4 = daemon.clone();
+    let rt4 = rt.clone();
+    let ref_fifo_err = wait_os_thread("collect FIFO ref", move || {
+        rt4.block_on(plan_engine::collect_adopt_evidence(
+            &d4,
+            ids::AGENT_QUALITY,
+            Some("fifo-node"),
+        ))
+    })
     .expect_err("FIFO ref rejected");
     assert_eq!(code(&ref_fifo_err), Some(IssueCode::Unsupported));
 
-    let writer_ref_res = tokio::time::timeout(
-        Duration::from_secs(5),
-        host(&daemon, move |tx| {
+    let d5 = daemon.clone();
+    let writer_ref_res = wait_os_thread("writer FIFO ref", move || {
+        rt.block_on(host(&d5, move |tx| {
             plan_engine::adopt_agent(
                 tx,
                 &owner(),
@@ -3302,13 +3401,219 @@ async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
                 },
                 &valid_ev,
             )
-        }),
-    )
-    .await
-    .expect("writer tx must not hang on FIFO ref");
+        }))
+    });
     assert_eq!(
         code(&writer_ref_res.expect_err("writer rejects FIFO ref")),
         Some(IssueCode::RevisionConflict)
     );
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn adopt_rejects_submodules_and_never_executes_submodule_config() {
+    let dir = TestDir::new("f494-submodules");
+    let sub_src = dir.path().join("sub-src");
+    let _sub_head = init_git_repo(&sub_src);
+    std::fs::write(sub_src.join(".gitattributes"), "*.txt filter=subevil\n")
+        .expect("sub gitattributes");
+    std::fs::write(sub_src.join("file.txt"), "clean\n").expect("sub file");
+    for args in [&["add", "-A"][..], &["commit", "-q", "-m", "sub"][..]] {
+        let out = std::process::Command::new("git")
+            .current_dir(&sub_src)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@akort.local"])
+            .args(args)
+            .output()
+            .expect("commit sub");
+        assert!(out.status.success());
+    }
+
+    let repo = dir.path().join("repo");
+    let _head = init_git_repo(&repo);
+    let add_sub = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "-c",
+            "protocol.file.allow=always",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@akort.local",
+            "submodule",
+            "add",
+            "-q",
+        ])
+        .arg(&sub_src)
+        .arg("sub")
+        .output()
+        .expect("git submodule add");
+    assert!(
+        add_sub.status.success(),
+        "submodule add failed: {}",
+        String::from_utf8_lossy(&add_sub.stderr)
+    );
+    let commit_sub = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@akort.local",
+            "commit",
+            "-q",
+            "-m",
+            "add submodule",
+        ])
+        .output()
+        .expect("commit submodule");
+    assert!(commit_sub.status.success());
+
+    let sub_canary = dir.path().join("sub-pwned");
+    let sub_evil = format!("/bin/sh -c 'touch {}; exit 42'", sub_canary.display());
+    for (key, val) in [
+        ("core.fsmonitor", sub_evil.as_str()),
+        ("filter.subevil.clean", sub_evil.as_str()),
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(repo.join("sub"))
+            .args(["config", key, val])
+            .output()
+            .expect("config submodule");
+        assert!(out.status.success());
+    }
+    std::fs::write(repo.join("sub/file.txt"), "dirty\n").expect("dirty sub");
+
+    let daemon = open_seeded_with_workspace(&dir, &repo);
+    add_node(&daemon, "sub-lane", v1::PlanNodeKind::Lane).await;
+
+    // 1. With `.gitmodules` present: fails closed (Unsupported) without executing submodule config.
+    let res1 = daemon
+        .submit(
+            &owner(),
+            v1::AdoptAgentRequest {
+                meta: meta(node("sub-lane"), 0),
+                agent_id: ids::AGENT_QUALITY.into(),
+            },
+        )
+        .await
+        .expect("adopt with submodule");
+    assert_rejected(&res1, IssueCode::Unsupported);
+    assert!(!sub_canary.exists());
+
+    // 2. Even after deleting `.gitmodules` (raw 160000 gitlink remains in index): still fails closed via `ls-files --stage`!
+    std::fs::remove_file(repo.join(".gitmodules")).expect("remove .gitmodules");
+    let res2 = daemon
+        .submit(
+            &owner(),
+            v1::AdoptAgentRequest {
+                meta: meta(node("sub-lane"), 0),
+                agent_id: ids::AGENT_QUALITY.into(),
+            },
+        )
+        .await
+        .expect("adopt with gitlink only");
+    assert_rejected(&res2, IssueCode::Unsupported);
+    assert!(!sub_canary.exists());
+    daemon.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn adopt_rejects_symlinked_binding_anchors() {
+    let dir = TestDir::new("p1-3-symlink-anchors");
+    let main_repo = dir.path().join("main-repo");
+    let _head = init_git_repo(&main_repo);
+    let linked_wt = dir.path().join("linked-wt");
+    let add_wt = std::process::Command::new("git")
+        .current_dir(&main_repo)
+        .args(["worktree", "add", "-q", "-b", "sym-anchor-branch"])
+        .arg(&linked_wt)
+        .output()
+        .expect("git worktree add");
+    assert!(add_wt.status.success());
+
+    let daemon = open_seeded_with_workspace(&dir, &linked_wt);
+    let proj_target = v1::Target {
+        environment_id: ids::ENV_LOCAL.into(),
+        entity_id: Some(ids::PROJECT_ATLAS.into()),
+        ..Default::default()
+    };
+    assert_accepted(
+        &daemon
+            .submit(
+                &owner(),
+                v1::SetProjectRepoRequest {
+                    meta: meta(proj_target, 0),
+                    project_id: ids::PROJECT_ATLAS.into(),
+                    repo_root: main_repo.to_string_lossy().into_owned(),
+                },
+            )
+            .await
+            .expect("bind main repo"),
+    );
+    add_node(&daemon, "sym-anchor-lane", v1::PlanNodeKind::Lane).await;
+
+    // 1. Replace `<common_dir>/worktrees` with a symlink to a real directory holding the worktree gitdir -> MUST reject!
+    let orig_wt_dir = main_repo.join(".git/worktrees");
+    let relocated_wt_dir = dir.path().join("relocated-worktrees");
+    std::fs::rename(&orig_wt_dir, &relocated_wt_dir).expect("relocate worktrees");
+    std::os::unix::fs::symlink(&relocated_wt_dir, &orig_wt_dir).expect("symlink worktrees");
+    let err_wt_sym =
+        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("sym-anchor-lane"))
+            .await
+            .expect_err("symlinked <common_dir>/worktrees must be rejected");
+    assert_eq!(code(&err_wt_sym), Some(IssueCode::Unsupported));
+    let res_wt_sym = daemon
+        .submit(
+            &owner(),
+            v1::AdoptAgentRequest {
+                meta: meta(node("sym-anchor-lane"), 0),
+                agent_id: ids::AGENT_QUALITY.into(),
+            },
+        )
+        .await
+        .expect("submit with symlinked worktrees");
+    assert_rejected(&res_wt_sym, IssueCode::Unsupported);
+
+    // Restore real `<common_dir>/worktrees`.
+    std::fs::remove_file(&orig_wt_dir).expect("remove worktrees symlink");
+    std::fs::rename(&relocated_wt_dir, &orig_wt_dir).expect("restore worktrees");
+
+    // 2. Replace `<bound_root>/.git` with a symlink to a real `.git` directory -> MUST reject!
+    let orig_git_dir = main_repo.join(".git");
+    let relocated_git_dir = dir.path().join("relocated-dot-git");
+    std::fs::rename(&orig_git_dir, &relocated_git_dir).expect("relocate .git");
+    std::os::unix::fs::symlink(&relocated_git_dir, &orig_git_dir).expect("symlink .git");
+    let err_git_sym =
+        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("sym-anchor-lane"))
+            .await
+            .expect_err("symlinked <bound_root>/.git must be rejected");
+    assert_eq!(code(&err_git_sym), Some(IssueCode::Unsupported));
+    let res_git_sym = daemon
+        .submit(
+            &owner(),
+            v1::AdoptAgentRequest {
+                meta: meta(node("sym-anchor-lane"), 0),
+                agent_id: ids::AGENT_QUALITY.into(),
+            },
+        )
+        .await
+        .expect("submit with symlinked .git");
+    assert_rejected(&res_git_sym, IssueCode::Unsupported);
+
+    // Restore real `<bound_root>/.git` and verify legitimate adoption succeeds.
+    std::fs::remove_file(&orig_git_dir).expect("remove .git symlink");
+    std::fs::rename(&relocated_git_dir, &orig_git_dir).expect("restore .git");
+    let ok = daemon
+        .submit(
+            &owner(),
+            v1::AdoptAgentRequest {
+                meta: meta(node("sym-anchor-lane"), 0),
+                agent_id: ids::AGENT_QUALITY.into(),
+            },
+        )
+        .await
+        .expect("submit after restoring real anchors");
+    assert_accepted(&ok);
     daemon.shutdown();
 }

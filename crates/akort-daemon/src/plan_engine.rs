@@ -474,10 +474,14 @@ pub struct AdoptEvidence {
     pub workspace_path: Option<std::path::PathBuf>,
     /// Exact canonical `.git` directory of the worktree (no parent-repo discovery).
     pub git_dir: Option<std::path::PathBuf>,
-    /// SHA-256 fingerprint of the worktree + git HEAD/index captured around git collection; rechecked in writer tx.
+    /// O(1) non-blocking fingerprint of the worktree root + git HEAD/ref/index + dirty paths; rechecked in writer tx.
     pub snapshot_fingerprint: Option<String>,
+    /// Full off-lock `O_NOFOLLOW` recursive worktree fingerprint; verified off-lock before entering the SQLite writer tx.
+    pub tree_fingerprint: Option<String>,
     /// Target `PlanNode.revision` observed before git collection; catches concurrent node edits.
     pub observed_node_revision: Option<u64>,
+    /// Agent revision + turn stamp observed before git collection; catches concurrent turn advancement in writer tx.
+    pub observed_agent_stamp: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -643,6 +647,21 @@ pub fn replay_adoption(
     }))
 }
 
+fn agent_adopt_stamp(state: &DaemonState, agent_id: &str) -> Option<String> {
+    let agent = state.get::<v1::Agent>(agent_id)?;
+    let rev = agent.r#ref.as_ref().map_or(0, |r| r.revision);
+    let (turn_id, turn_gen, turn_settled) = state
+        .internal
+        .agents
+        .get(agent_id)
+        .map(|m| (m.turn_id.as_str(), m.turn_generation, m.turn_settled))
+        .unwrap_or(("", 0, false));
+    Some(format!(
+        "{rev}:{}:{turn_id}:{turn_gen}:{turn_settled}",
+        turn_id.len()
+    ))
+}
+
 fn verify_adopt_workspace_in_tx(
     tx: &Tx,
     request: &AdoptRequest<'_>,
@@ -662,6 +681,11 @@ fn verify_adopt_workspace_in_tx(
     if evidence
         .observed_node_revision
         .is_some_and(|rev| rev != node.revision)
+    {
+        return Err(revision_conflict(node.revision));
+    }
+    if let Some(expected_agent) = evidence.observed_agent_stamp.as_deref()
+        && agent_adopt_stamp(tx.state(), request.agent_id).as_deref() != Some(expected_agent)
     {
         return Err(revision_conflict(node.revision));
     }
@@ -933,6 +957,8 @@ pub async fn read_adopt_evidence(
 ) -> Result<AdoptEvidence, crate::error::Rejection> {
     let worktree = std::fs::canonicalize(worktree).map_err(|_| unsupported())?;
     let dirs = resolve_validated_git_dirs(&worktree, None)?;
+    reject_submodules_root(&worktree)?;
+    let fence_before = adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir, &[])?;
     let wt_for_tree_before = worktree.clone();
     let tree_before =
         tokio::task::spawn_blocking(move || worktree_tree_fingerprint(&wt_for_tree_before))
@@ -983,24 +1009,29 @@ pub async fn read_adopt_evidence(
         }
     };
     let head = run(&["rev-parse", "--verify", "HEAD"]).await?;
+    let staged = run(&["ls-files", "--stage", "-z"]).await?;
+    reject_gitlinks_in_stage(&staged)?;
     let status = run(&[
         "--no-optional-locks",
         "status",
         "--porcelain=v1",
         "-z",
         "--untracked-files=all",
+        "--ignore-submodules=all",
     ])
     .await?;
     let head = std::str::from_utf8(&head)
         .map_err(|_| unsupported())?
         .trim();
     let dirty_paths = parse_adopt_status(&status)?;
+    let fence_after_base =
+        adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir, &[])?;
     let wt_for_tree_after = worktree.clone();
     let tree_after =
         tokio::task::spawn_blocking(move || worktree_tree_fingerprint(&wt_for_tree_after))
             .await
             .map_err(|_| unsupported())??;
-    if tree_before != tree_after {
+    if fence_before != fence_after_base || tree_before != tree_after {
         return Err(revision_conflict(0));
     }
     let fence_fp =
@@ -1012,7 +1043,9 @@ pub async fn read_adopt_evidence(
         workspace_path: Some(worktree),
         git_dir: Some(dirs.git_dir),
         snapshot_fingerprint: Some(fence_fp),
+        tree_fingerprint: Some(tree_after),
         observed_node_revision: None,
+        observed_agent_stamp: None,
     })
 }
 
@@ -1187,133 +1220,276 @@ fn read_optional_regular_under_dir(
     }
 }
 
-fn require_real_dir(path: &std::path::Path) -> Result<(), crate::error::Rejection> {
-    let meta = std::fs::symlink_metadata(path).map_err(|_| unsupported())?;
-    if meta.file_type().is_dir() {
-        Ok(())
+fn reject_submodules_root(worktree: &std::path::Path) -> Result<(), crate::error::Rejection> {
+    if std::fs::symlink_metadata(worktree.join(".gitmodules")).is_ok() {
+        return Err(unsupported());
+    }
+    Ok(())
+}
+
+fn reject_gitlinks_in_stage(staged: &[u8]) -> Result<(), crate::error::Rejection> {
+    for entry in staged.split(|&b| b == 0) {
+        if entry.starts_with(b"160000 ") {
+            return Err(unsupported());
+        }
+    }
+    Ok(())
+}
+
+fn normalize_lexical(
+    base: &std::path::Path,
+    raw: &str,
+) -> Result<std::path::PathBuf, crate::error::Rejection> {
+    let raw_path = std::path::Path::new(raw);
+    let combined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
     } else {
-        Err(unsupported())
+        base.join(raw_path)
+    };
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut is_abs = false;
+    for comp in combined.components() {
+        match comp {
+            std::path::Component::RootDir => {
+                is_abs = true;
+                parts.clear();
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop().ok_or_else(unsupported)?;
+            }
+            std::path::Component::Normal(name) => parts.push(name.to_os_string()),
+            std::path::Component::Prefix(_) => return Err(unsupported()),
+        }
+    }
+    if !is_abs {
+        return Err(unsupported());
+    }
+    let mut out = std::path::PathBuf::from("/");
+    for part in parts {
+        out.push(part);
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow_from_root(
+    path: &std::path::Path,
+) -> Result<std::os::fd::OwnedFd, crate::error::Rejection> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    if !path.is_absolute() {
+        return Err(unsupported());
+    }
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = openat(CWD, "/", dir_flags, Mode::empty()).map_err(|_| unsupported())?;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(name) => {
+                dir = openat(&dir, name, dir_flags, Mode::empty()).map_err(|_| unsupported())?;
+            }
+            _ => return Err(unsupported()),
+        }
+    }
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn open_child_dir_nofollow(
+    parent: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+) -> Result<std::os::fd::OwnedFd, crate::error::Rejection> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    openat(parent, name, dir_flags, Mode::empty()).map_err(|_| unsupported())
+}
+
+#[cfg(unix)]
+fn read_regular_file_at(
+    parent: &std::os::fd::OwnedFd,
+    name: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, crate::error::Rejection> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+    use std::io::Read;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = openat(parent, name, flags, Mode::empty()).map_err(|_| unsupported())?;
+    let stat = fstat(&fd).map_err(|_| unsupported())?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(unsupported());
+    }
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata().map_err(|_| unsupported())?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
+        return Err(unsupported());
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(max_bytes));
+    file.take((max_bytes as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| unsupported())?;
+    if buf.len() > max_bytes {
+        return Err(unsupported());
+    }
+    Ok(buf)
+}
+
+#[cfg(unix)]
+fn same_inode(
+    a: &std::os::fd::OwnedFd,
+    b: &std::os::fd::OwnedFd,
+) -> Result<bool, crate::error::Rejection> {
+    let sa = rustix::fs::fstat(a).map_err(|_| unsupported())?;
+    let sb = rustix::fs::fstat(b).map_err(|_| unsupported())?;
+    Ok(sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino)
+}
+
+fn require_real_dir(path: &std::path::Path) -> Result<(), crate::error::Rejection> {
+    #[cfg(unix)]
+    {
+        let _ = open_dir_nofollow_from_root(path)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path).map_err(|_| unsupported())?;
+        if meta.file_type().is_dir() {
+            Ok(())
+        } else {
+            Err(unsupported())
+        }
     }
 }
 
 /// Strictly validates `worktree/.git` (standalone dir or linked worktree with bidirectional `gitdir`/`commondir`
-/// registration under `<common_dir>/worktrees/<name>`), enforces `bound_root` when set, and never walks up to parent repos.
+/// registration under `<common_dir>/worktrees/<name>`), opening every binding anchor (`<bound-root>/.git`,
+/// `<common-dir>/worktrees`, `<common-dir>/worktrees/<name>`) with `O_NOFOLLOW | O_DIRECTORY` (never following symlinks).
+#[cfg(unix)]
 fn resolve_validated_git_dirs(
     worktree: &std::path::Path,
     bound_root: Option<&std::path::Path>,
 ) -> Result<ValidatedGitDirs, crate::error::Rejection> {
-    let canon_wt = std::fs::canonicalize(worktree).map_err(|_| unsupported())?;
-    if canon_wt != worktree {
-        return Err(unsupported());
+    use rustix::fs::{AtFlags, FileType, statat};
+    let wt_fd = open_dir_nofollow_from_root(worktree)?;
+    let dot_git_stat =
+        statat(&wt_fd, ".git", AtFlags::SYMLINK_NOFOLLOW).map_err(|_| unsupported())?;
+    match FileType::from_raw_mode(dot_git_stat.st_mode) {
+        FileType::Directory => {
+            let git_fd = open_child_dir_nofollow(&wt_fd, std::ffi::OsStr::new(".git"))?;
+            match statat(&git_fd, "commondir", AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => {}
+                _ => return Err(unsupported()),
+            }
+            let _ = open_child_dir_nofollow(&git_fd, std::ffi::OsStr::new("objects"))?;
+            let _ = open_child_dir_nofollow(&git_fd, std::ffi::OsStr::new("refs"))?;
+            let _ = read_regular_file_at(&git_fd, "HEAD", MAX_GIT_META_BYTES)?;
+            if let Some(bound) = bound_root {
+                let bound_fd = open_dir_nofollow_from_root(bound)?;
+                let bound_git_fd =
+                    open_child_dir_nofollow(&bound_fd, std::ffi::OsStr::new(".git"))?;
+                if !same_inode(&wt_fd, &bound_fd)? || !same_inode(&git_fd, &bound_git_fd)? {
+                    return Err(unsupported());
+                }
+            }
+            let git_dir = worktree.join(".git");
+            Ok(ValidatedGitDirs {
+                common_dir: git_dir.clone(),
+                git_dir,
+            })
+        }
+        FileType::RegularFile => {
+            let bytes = read_regular_file_at(&wt_fd, ".git", MAX_GIT_META_BYTES)?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| unsupported())?;
+            let raw = text
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("gitdir:"))
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .ok_or_else(unsupported)?;
+            let git_dir = normalize_lexical(worktree, raw)?;
+            let git_fd = open_dir_nofollow_from_root(&git_dir)?;
+            if git_dir.starts_with(worktree) {
+                return Err(unsupported());
+            }
+            // Linked worktrees MUST carry `commondir`, live directly inside `<common_dir>/worktrees/<name>`
+            // (with zero symlinked binding anchors), and carry a `gitdir` back-pointer referencing `worktree/.git`.
+            let common_bytes = read_regular_file_at(&git_fd, "commondir", MAX_GIT_META_BYTES)?;
+            let common_raw = std::str::from_utf8(&common_bytes)
+                .map_err(|_| unsupported())?
+                .trim();
+            if common_raw.is_empty() {
+                return Err(unsupported());
+            }
+            let common_dir = normalize_lexical(&git_dir, common_raw)?;
+            let common_fd = open_dir_nofollow_from_root(&common_dir)?;
+            if common_dir.starts_with(worktree) {
+                return Err(unsupported());
+            }
+            let worktrees_fd =
+                open_child_dir_nofollow(&common_fd, std::ffi::OsStr::new("worktrees"))?;
+            let wt_name = git_dir.file_name().ok_or_else(unsupported)?;
+            let registered_git_fd = open_child_dir_nofollow(&worktrees_fd, wt_name)?;
+            if !same_inode(&git_fd, &registered_git_fd)? {
+                return Err(unsupported());
+            }
+            let back_bytes = read_regular_file_at(&git_fd, "gitdir", MAX_GIT_META_BYTES)?;
+            let back_raw = std::str::from_utf8(&back_bytes)
+                .map_err(|_| unsupported())?
+                .trim();
+            if back_raw.is_empty() {
+                return Err(unsupported());
+            }
+            let back_resolved = normalize_lexical(&git_dir, back_raw)?;
+            if back_resolved.file_name() != Some(std::ffi::OsStr::new(".git")) {
+                return Err(unsupported());
+            }
+            let back_parent = back_resolved.parent().ok_or_else(unsupported)?;
+            let back_parent_fd = open_dir_nofollow_from_root(back_parent)?;
+            if !same_inode(&back_parent_fd, &wt_fd)? {
+                return Err(unsupported());
+            }
+            let _ = open_child_dir_nofollow(&common_fd, std::ffi::OsStr::new("objects"))?;
+            let _ = open_child_dir_nofollow(&common_fd, std::ffi::OsStr::new("refs"))?;
+            let _ = read_regular_file_at(&git_fd, "HEAD", MAX_GIT_META_BYTES)?;
+            if let Some(bound) = bound_root {
+                let bound_fd = open_dir_nofollow_from_root(bound)?;
+                let bound_git_fd =
+                    open_child_dir_nofollow(&bound_fd, std::ffi::OsStr::new(".git"))?;
+                if !same_inode(&common_fd, &bound_git_fd)? {
+                    return Err(unsupported());
+                }
+            }
+            Ok(ValidatedGitDirs {
+                git_dir,
+                common_dir,
+            })
+        }
+        _ => Err(unsupported()),
     }
-    let dot_git = canon_wt.join(".git");
+}
+
+#[cfg(not(unix))]
+fn resolve_validated_git_dirs(
+    worktree: &std::path::Path,
+    bound_root: Option<&std::path::Path>,
+) -> Result<ValidatedGitDirs, crate::error::Rejection> {
+    let dot_git = worktree.join(".git");
     let meta = std::fs::symlink_metadata(&dot_git).map_err(|_| unsupported())?;
     if meta.file_type().is_dir() {
-        let git_dir = std::fs::canonicalize(&dot_git).map_err(|_| unsupported())?;
-        if git_dir != dot_git {
+        if std::fs::symlink_metadata(dot_git.join("commondir")).is_ok() {
             return Err(unsupported());
         }
-        if std::fs::symlink_metadata(git_dir.join("commondir")).is_ok() {
+        require_real_dir(&dot_git.join("objects"))?;
+        require_real_dir(&dot_git.join("refs"))?;
+        let _ = read_regular_file_bounded(&dot_git.join("HEAD"), MAX_GIT_META_BYTES)?;
+        if let Some(bound) = bound_root
+            && (worktree != bound || dot_git != bound.join(".git"))
+        {
             return Err(unsupported());
-        }
-        require_real_dir(&git_dir.join("objects"))?;
-        require_real_dir(&git_dir.join("refs"))?;
-        let _ = read_regular_file_bounded(&git_dir.join("HEAD"), MAX_GIT_META_BYTES)?;
-        if let Some(bound) = bound_root {
-            let canon_bound = std::fs::canonicalize(bound).map_err(|_| unsupported())?;
-            if canon_wt != canon_bound || git_dir != canon_bound.join(".git") {
-                return Err(unsupported());
-            }
         }
         return Ok(ValidatedGitDirs {
-            common_dir: git_dir.clone(),
-            git_dir,
-        });
-    }
-    if meta.file_type().is_file() {
-        let bytes = read_regular_file_bounded(&dot_git, MAX_GIT_META_BYTES)?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| unsupported())?;
-        let raw = text
-            .lines()
-            .next()
-            .and_then(|line| line.strip_prefix("gitdir:"))
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .ok_or_else(unsupported)?;
-        let candidate = std::path::Path::new(raw);
-        let resolved = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            canon_wt.join(candidate)
-        };
-        let git_dir = std::fs::canonicalize(&resolved).map_err(|_| unsupported())?;
-        require_real_dir(&git_dir)?;
-        if git_dir.starts_with(&canon_wt) {
-            return Err(unsupported());
-        }
-        // Linked worktrees MUST carry `commondir`, live directly inside `<common_dir>/worktrees/<name>`,
-        // and carry a `gitdir` back-pointer referencing this exact `worktree/.git`.
-        let common_bytes =
-            read_regular_file_bounded(&git_dir.join("commondir"), MAX_GIT_META_BYTES)?;
-        let common_raw = std::str::from_utf8(&common_bytes)
-            .map_err(|_| unsupported())?
-            .trim();
-        if common_raw.is_empty() {
-            return Err(unsupported());
-        }
-        let common_path = std::path::Path::new(common_raw);
-        let common_resolved = if common_path.is_absolute() {
-            common_path.to_path_buf()
-        } else {
-            git_dir.join(common_path)
-        };
-        let common_dir = std::fs::canonicalize(&common_resolved).map_err(|_| unsupported())?;
-        require_real_dir(&common_dir)?;
-        if common_dir.starts_with(&canon_wt) {
-            return Err(unsupported());
-        }
-        let worktrees_dir =
-            std::fs::canonicalize(common_dir.join("worktrees")).map_err(|_| unsupported())?;
-        if git_dir.parent() != Some(worktrees_dir.as_path()) {
-            return Err(unsupported());
-        }
-        let back_bytes = read_regular_file_bounded(&git_dir.join("gitdir"), MAX_GIT_META_BYTES)?;
-        let back_raw = std::str::from_utf8(&back_bytes)
-            .map_err(|_| unsupported())?
-            .trim();
-        if back_raw.is_empty() {
-            return Err(unsupported());
-        }
-        let back_path = std::path::Path::new(back_raw);
-        let back_resolved = if back_path.is_absolute() {
-            back_path.to_path_buf()
-        } else {
-            git_dir.join(back_path)
-        };
-        if back_resolved.file_name() != Some(std::ffi::OsStr::new(".git")) {
-            return Err(unsupported());
-        }
-        let back_parent = back_resolved
-            .parent()
-            .and_then(|p| std::fs::canonicalize(p).ok())
-            .ok_or_else(unsupported)?;
-        if back_parent != canon_wt {
-            return Err(unsupported());
-        }
-        require_real_dir(&common_dir.join("objects"))?;
-        require_real_dir(&common_dir.join("refs"))?;
-        let _ = read_regular_file_bounded(&git_dir.join("HEAD"), MAX_GIT_META_BYTES)?;
-        if let Some(bound) = bound_root {
-            let canon_bound = std::fs::canonicalize(bound).map_err(|_| unsupported())?;
-            let expected_common =
-                std::fs::canonicalize(canon_bound.join(".git")).map_err(|_| unsupported())?;
-            if common_dir != expected_common {
-                return Err(unsupported());
-            }
-        }
-        return Ok(ValidatedGitDirs {
-            git_dir,
-            common_dir,
+            common_dir: dot_git.clone(),
+            git_dir: dot_git,
         });
     }
     Err(unsupported())
@@ -1437,14 +1613,72 @@ fn adopt_fence_fingerprint(
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Full recursive worktree tree fingerprint; runs ONLY off the SQLite writer lock (`spawn_blocking`)
-/// before and after contained git collection.
+/// Full `O_NOFOLLOW`, non-blocking recursive worktree tree fingerprint; runs ONLY off the SQLite writer lock (`spawn_blocking`).
+#[cfg(unix)]
+fn worktree_tree_fingerprint(
+    worktree: &std::path::Path,
+) -> Result<String, crate::error::Rejection> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+    use sha2::Digest;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root_fd = open_dir_nofollow_from_root(worktree)?;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"akort-adopt-tree-v2\0");
+    let mut stack: Vec<(std::os::fd::OwnedFd, std::path::PathBuf)> =
+        vec![(root_fd, std::path::PathBuf::new())];
+    let mut visited = 0usize;
+    while let Some((dir_fd, prefix)) = stack.pop() {
+        let mut names: Vec<std::ffi::CString> = Vec::new();
+        for entry in rustix::fs::Dir::read_from(&dir_fd).map_err(|_| unsupported())? {
+            let entry = entry.map_err(|_| unsupported())?;
+            let name = entry.file_name();
+            if name == c"." || name == c".." {
+                continue;
+            }
+            if prefix.as_os_str().is_empty() && name == c".git" {
+                continue;
+            }
+            names.push(name.to_owned());
+        }
+        names.sort();
+        for name in names {
+            visited += 1;
+            if visited > MAX_FINGERPRINT_ENTRIES {
+                return Err(invalid());
+            }
+            let rel = prefix.join(std::ffi::OsStr::from_bytes(name.as_bytes()));
+            let stat = statat(&dir_fd, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|_| unsupported())?;
+            hasher.update(b"E\0");
+            hasher.update(rel.as_os_str().as_encoded_bytes());
+            hasher.update([0]);
+            hasher.update(stat.st_mode.to_le_bytes());
+            hasher.update(stat.st_size.to_le_bytes());
+            hasher.update(stat.st_mtime.to_le_bytes());
+            hasher.update(stat.st_mtime_nsec.to_le_bytes());
+            hasher.update(stat.st_ctime.to_le_bytes());
+            hasher.update(stat.st_ctime_nsec.to_le_bytes());
+            hasher.update(stat.st_dev.to_le_bytes());
+            hasher.update(stat.st_ino.to_le_bytes());
+            if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+                let child_fd = openat(&dir_fd, name.as_c_str(), dir_flags, Mode::empty())
+                    .map_err(|_| unsupported())?;
+                stack.push((child_fd, rel));
+            }
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+#[cfg(not(unix))]
 fn worktree_tree_fingerprint(
     worktree: &std::path::Path,
 ) -> Result<String, crate::error::Rejection> {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
-    hasher.update(b"akort-adopt-tree-v1\0");
+    hasher.update(b"akort-adopt-tree-v2\0");
     let mut stack = vec![worktree.to_path_buf()];
     let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
@@ -1475,6 +1709,30 @@ fn worktree_tree_fingerprint(
         }
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Off-lock verification of `AdoptEvidence.tree_fingerprint` before entering the SQLite writer tx
+/// (catches post-collection edits to previously clean nested files without scanning inside the writer tx).
+pub async fn verify_adopt_evidence_off_lock(
+    evidence: &AdoptEvidence,
+) -> Result<(), crate::error::Rejection> {
+    let Some(expected_tree) = evidence.tree_fingerprint.clone() else {
+        return Ok(());
+    };
+    let Some(worktree) = evidence.workspace_path.clone() else {
+        return Err(revision_conflict(
+            evidence.observed_node_revision.unwrap_or(0),
+        ));
+    };
+    let rev = evidence.observed_node_revision.unwrap_or(0);
+    let current_tree = tokio::task::spawn_blocking(move || worktree_tree_fingerprint(&worktree))
+        .await
+        .map_err(|_| revision_conflict(rev))?
+        .map_err(|_| revision_conflict(rev))?;
+    if current_tree != expected_tree {
+        return Err(revision_conflict(rev));
+    }
+    Ok(())
 }
 
 /// Builds a sealed scratch `GIT_DIR` with a static trusted `config` (zero repo config bytes read),
@@ -1782,29 +2040,31 @@ pub async fn collect_adopt_evidence(
     let Some(workspaces) = daemon.workspaces().cloned() else {
         return Err(unsupported());
     };
-    let (workspace_id, worktree, project_id, observed_node_revision) = daemon.read(|state| {
-        let Some(ws_id) = crate::harness::workspace::agent_workspace_id(state, agent_id) else {
-            return Err(unsupported());
-        };
-        let path = workspaces
-            .resolve_agent(state, agent_id)
-            .map_err(|_| unsupported())?;
-        let mission_id = node_id
-            .and_then(|id| state.internal.nodes.get(id).map(|m| m.mission_id.as_str()))
-            .or_else(|| {
-                state
-                    .internal
-                    .agents
-                    .get(agent_id)
-                    .map(|m| m.mission_id.as_str())
-            });
-        let project_id = mission_id
-            .and_then(|mid| state.get::<v1::Mission>(mid))
-            .map(|m| m.project_id.clone())
-            .filter(|id| !id.is_empty());
-        let node_rev = node_id.and_then(|id| state.get::<v1::PlanNode>(id).map(|n| n.revision));
-        Ok((ws_id, path, project_id, node_rev))
-    })?;
+    let (workspace_id, worktree, project_id, observed_node_revision, observed_agent_stamp) = daemon
+        .read(|state| {
+            let Some(ws_id) = crate::harness::workspace::agent_workspace_id(state, agent_id) else {
+                return Err(unsupported());
+            };
+            let path = workspaces
+                .resolve_agent(state, agent_id)
+                .map_err(|_| unsupported())?;
+            let mission_id = node_id
+                .and_then(|id| state.internal.nodes.get(id).map(|m| m.mission_id.as_str()))
+                .or_else(|| {
+                    state
+                        .internal
+                        .agents
+                        .get(agent_id)
+                        .map(|m| m.mission_id.as_str())
+                });
+            let project_id = mission_id
+                .and_then(|mid| state.get::<v1::Mission>(mid))
+                .map(|m| m.project_id.clone())
+                .filter(|id| !id.is_empty());
+            let node_rev = node_id.and_then(|id| state.get::<v1::PlanNode>(id).map(|n| n.revision));
+            let agent_stamp = agent_adopt_stamp(state, agent_id);
+            Ok((ws_id, path, project_id, node_rev, agent_stamp))
+        })?;
     let bound_root = match project_id {
         Some(pid) => daemon
             .query_ledger(move |sql| Ok(crate::docs::bound_root(sql, &pid)?))
@@ -1814,6 +2074,8 @@ pub async fn collect_adopt_evidence(
     };
     let worktree = std::fs::canonicalize(&worktree).map_err(|_| unsupported())?;
     let dirs = resolve_validated_git_dirs(&worktree, bound_root.as_deref())?;
+    reject_submodules_root(&worktree)?;
+    let fence_before = adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir, &[])?;
     let wt_for_tree_before = worktree.clone();
     let tree_before =
         tokio::task::spawn_blocking(move || worktree_tree_fingerprint(&wt_for_tree_before))
@@ -1843,6 +2105,16 @@ pub async fn collect_adopt_evidence(
         return Err(unsupported());
     }
 
+    let staged = run_contained_adopt_git(
+        daemon,
+        &worktree,
+        &dirs.common_dir,
+        &sandbox_dir,
+        &["ls-files", "--stage", "-z"],
+    )
+    .await?;
+    reject_gitlinks_in_stage(&staged)?;
+
     let status = run_contained_adopt_git(
         daemon,
         &worktree,
@@ -1854,17 +2126,20 @@ pub async fn collect_adopt_evidence(
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
+            "--ignore-submodules=all",
         ],
     )
     .await?;
     let dirty_paths = parse_adopt_status(&status)?;
 
+    let fence_after_base =
+        adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir, &[])?;
     let wt_for_tree_after = worktree.clone();
     let tree_after =
         tokio::task::spawn_blocking(move || worktree_tree_fingerprint(&wt_for_tree_after))
             .await
             .map_err(|_| unsupported())??;
-    if tree_before != tree_after {
+    if fence_before != fence_after_base || tree_before != tree_after {
         return Err(revision_conflict(observed_node_revision.unwrap_or(0)));
     }
     let fence_fp =
@@ -1876,7 +2151,9 @@ pub async fn collect_adopt_evidence(
         workspace_path: Some(worktree),
         git_dir: Some(dirs.git_dir),
         snapshot_fingerprint: Some(fence_fp),
+        tree_fingerprint: Some(tree_after),
         observed_node_revision,
+        observed_agent_stamp,
     })
 }
 

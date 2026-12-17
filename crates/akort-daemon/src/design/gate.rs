@@ -1096,9 +1096,19 @@ pub(crate) async fn admit_adopt_agent(
             evidence: None,
         }
     } else {
-        let evidence =
-            crate::plan_engine::collect_adopt_evidence(daemon, &request.agent_id, Some(&node_id))
-                .await;
+        let evidence = match crate::plan_engine::collect_adopt_evidence(
+            daemon,
+            &request.agent_id,
+            Some(&node_id),
+        )
+        .await
+        {
+            Ok(ev) => match crate::plan_engine::verify_adopt_evidence_off_lock(&ev).await {
+                Ok(()) => Ok(ev),
+                Err(rejection) => Err(rejection),
+            },
+            Err(rejection) => Err(rejection),
+        };
         AdmittedAdopt {
             actor: actor.clone(),
             evidence: Some(evidence),
