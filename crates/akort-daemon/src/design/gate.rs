@@ -1034,6 +1034,7 @@ fn owner_actor_from_tx(tx: &Tx) -> Result<Actor, Rejection> {
 pub(crate) struct AdmittedAdopt {
     actor: Actor,
     evidence: Option<Result<crate::plan_engine::AdoptEvidence, Rejection>>,
+    fence: Option<crate::plan_engine::AdoptWorkspaceFenceGuard>,
 }
 
 pub(crate) async fn admit_adopt_agent(
@@ -1047,6 +1048,7 @@ pub(crate) async fn admit_adopt_agent(
             return AdmittedAdopt {
                 actor: actor.clone(),
                 evidence: Some(Err(rejection)),
+                fence: None,
             };
         }
     };
@@ -1072,6 +1074,7 @@ pub(crate) async fn admit_adopt_agent(
             return AdmittedAdopt {
                 actor: actor.clone(),
                 evidence: Some(Err(rejection)),
+                fence: None,
             };
         }
     };
@@ -1094,24 +1097,31 @@ pub(crate) async fn admit_adopt_agent(
         AdmittedAdopt {
             actor: actor.clone(),
             evidence: None,
+            fence: None,
         }
     } else {
-        let evidence = match crate::plan_engine::collect_adopt_evidence(
-            daemon,
-            &request.agent_id,
-            Some(&node_id),
-        )
-        .await
+        match crate::plan_engine::collect_adopt_evidence(daemon, &request.agent_id, Some(&node_id))
+            .await
         {
-            Ok(ev) => match crate::plan_engine::verify_adopt_evidence_off_lock(&ev).await {
-                Ok(()) => Ok(ev),
-                Err(rejection) => Err(rejection),
+            Ok((ev, fence)) => {
+                match crate::plan_engine::verify_adopt_evidence_off_lock(&ev, &fence).await {
+                    Ok(()) => AdmittedAdopt {
+                        actor: actor.clone(),
+                        evidence: Some(Ok(ev)),
+                        fence: Some(fence),
+                    },
+                    Err(rejection) => AdmittedAdopt {
+                        actor: actor.clone(),
+                        evidence: Some(Err(rejection)),
+                        fence: None,
+                    },
+                }
+            }
+            Err(rejection) => AdmittedAdopt {
+                actor: actor.clone(),
+                evidence: Some(Err(rejection)),
+                fence: None,
             },
-            Err(rejection) => Err(rejection),
-        };
-        AdmittedAdopt {
-            actor: actor.clone(),
-            evidence: Some(evidence),
         }
     }
 }
@@ -1121,6 +1131,7 @@ pub(crate) fn adopt_agent_command(
     request: &v1::AdoptAgentRequest,
     admitted: AdmittedAdopt,
 ) -> Decision {
+    use crate::mesh::bundle::EditFence;
     let (node_id, meta) = command_node_and_mission(tx, &request.meta)?;
     let adopt_req = crate::plan_engine::AdoptRequest {
         agent_id: &request.agent_id,
@@ -1140,6 +1151,13 @@ pub(crate) fn adopt_agent_command(
     let evidence = admitted
         .evidence
         .ok_or_else(|| revision_conflict(current_rev))??;
+    let fence = admitted
+        .fence
+        .as_ref()
+        .ok_or_else(|| revision_conflict(current_rev))?;
+    fence
+        .still_held()
+        .map_err(|_| revision_conflict(current_rev))?;
     let adoption = crate::plan_engine::adopt_agent(tx, &admitted.actor, &adopt_req, &evidence)?;
     let rev = tx
         .get::<v1::PlanNode>(&adoption.node_id)

@@ -39,12 +39,18 @@ pub(super) async fn dispatch_adopt(
     adopt_agent(daemon, actor, adopt).await
 }
 
-/// Resolves the agent's workspace and runs `plan_engine::collect_adopt_evidence` before the tx.
+/// Resolves the agent's workspace and runs `plan_engine::collect_adopt_evidence` under an exclusive worktree fence.
 async fn adopt_evidence(
     daemon: &AkortDaemon,
     agent_id: &str,
     node_id: &str,
-) -> Result<plan_engine::AdoptEvidence, McpError> {
+) -> Result<
+    (
+        plan_engine::AdoptEvidence,
+        plan_engine::AdoptWorkspaceFenceGuard,
+    ),
+    McpError,
+> {
     if daemon.workspaces().is_none() {
         return Err(not_served());
     }
@@ -98,13 +104,21 @@ async fn adopt_agent(
     let adoption = match replay {
         Some(adoption) => adoption,
         None => match adopt_evidence(daemon, args.agent_id, args.node_id).await {
-            Ok(evidence) => {
-                plan_engine::verify_adopt_evidence_off_lock(&evidence)
+            Ok((evidence, fence)) => {
+                plan_engine::verify_adopt_evidence_off_lock(&evidence, &fence)
                     .await
                     .map_err(|rejection| McpError::from_issue(rejection.issue()))?;
                 let actor = actor.clone();
+                // Hold `fence` across the entire SQLite writer queue and commit; release only after commit returns.
                 daemon
                     .host(move |tx| {
+                        use crate::mesh::bundle::EditFence;
+                        let _keep_fence = &fence;
+                        fence.still_held().map_err(|_| {
+                            crate::error::revision_conflict(
+                                evidence.observed_node_revision.unwrap_or(0),
+                            )
+                        })?;
                         plan_engine::adopt_agent(
                             tx,
                             &actor,
@@ -218,6 +232,7 @@ mod tests {
                         tree_fingerprint: None,
                         observed_node_revision: None,
                         observed_agent_stamp: None,
+                        fence_token: None,
                     },
                 )
             })
@@ -376,6 +391,7 @@ mod tests {
                         tree_fingerprint: None,
                         observed_node_revision: None,
                         observed_agent_stamp: None,
+                        fence_token: None,
                     },
                 )
             })

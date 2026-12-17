@@ -30,6 +30,7 @@ fn evidence(dirty: &[&str]) -> AdoptEvidence {
         tree_fingerprint: None,
         observed_node_revision: None,
         observed_agent_stamp: None,
+        fence_token: None,
     }
 }
 
@@ -1754,6 +1755,7 @@ async fn adopt_checks_workspace_identity_in_writer_tx() {
         tree_fingerprint: None,
         observed_node_revision: None,
         observed_agent_stamp: None,
+        fence_token: None,
     };
     let mismatch = host(&daemon, move |tx| {
         plan_engine::adopt_agent(
@@ -1802,6 +1804,7 @@ async fn adopt_checks_workspace_identity_in_writer_tx() {
         tree_fingerprint: None,
         observed_node_revision: None,
         observed_agent_stamp: None,
+        fence_token: None,
     };
     let path_mismatch = host(&daemon, move |tx| {
         plan_engine::adopt_agent(
@@ -2182,18 +2185,19 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     let daemon = open_seeded_with_workspace(&dir2, &repo);
     add_node(&daemon, "toctou-node", v1::PlanNodeKind::Lane).await;
 
-    let real_ev =
+    let (real_ev, real_fence) =
         plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("toctou-node"))
             .await
             .expect("real collector evidence");
     assert!(real_ev.snapshot_fingerprint.is_some());
     assert!(real_ev.tree_fingerprint.is_some());
     assert!(real_ev.observed_agent_stamp.is_some());
+    assert!(real_ev.fence_token.is_some());
     assert!(real_ev.git_dir.is_some());
 
-    // First prove off-lock precheck passes on unmodified repo, THEN edit the previously clean nested file
-    // in place (no top-level dir creation): BOTH off-lock AND writer-tx `verify_adopt_workspace_in_tx` MUST reject it!
-    plan_engine::verify_adopt_evidence_off_lock(&real_ev)
+    // First prove off-lock precheck passes on unmodified repo while fence is held, THEN edit the previously clean
+    // nested file in place (no top-level dir creation): off-lock precheck MUST reject it!
+    plan_engine::verify_adopt_evidence_off_lock(&real_ev, &real_fence)
         .await
         .expect("off-lock passes before mutation");
     std::fs::write(
@@ -2201,15 +2205,16 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
         "export const clean = 999;\n",
     )
     .expect("edit nested clean");
-    let off_lock_err = plan_engine::verify_adopt_evidence_off_lock(&real_ev)
+    let off_lock_err = plan_engine::verify_adopt_evidence_off_lock(&real_ev, &real_fence)
         .await
         .expect_err("post-collection nested clean-file edit must be rejected off-lock");
     assert_eq!(code(&off_lock_err), Some(IssueCode::RevisionConflict));
 
-    // Even if the nested file mutates AFTER `verify_adopt_evidence_off_lock` passed (while queued for the writer),
-    // `verify_adopt_workspace_in_tx` catches it inside the writer tx via bounded metadata-only tree verification!
-    let writer_ev = real_ev.clone();
-    let writer_nested_err = host(&daemon, move |tx| {
+    // Dropping the workspace fence before writer commit MUST also fail closed in `verify_adopt_workspace_in_tx`
+    // (O(1) fence check, zero directory walk inside SQLite writer tx!).
+    drop(real_fence);
+    let dropped_fence_ev = real_ev.clone();
+    let dropped_fence_err = host(&daemon, move |tx| {
         plan_engine::adopt_agent(
             tx,
             &owner(),
@@ -2218,12 +2223,12 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
                 node_id: "toctou-node",
                 mission_id: ids::MISSION_LIVE,
             },
-            &writer_ev,
+            &dropped_fence_ev,
         )
     })
     .await
-    .expect_err("writer tx must reject nested clean-file edit after off-lock check");
-    assert_eq!(code(&writer_nested_err), Some(IssueCode::RevisionConflict));
+    .expect_err("writer tx must reject evidence whose workspace fence was dropped");
+    assert_eq!(code(&dropped_fence_err), Some(IssueCode::RevisionConflict));
 
     // And submitting AdoptAgentRequest on the newly dirty nested UI file fails closed with GateBlocked.
     let adopt_dirty_nested = daemon
@@ -2244,7 +2249,7 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
         "export const clean = 1;\n",
     )
     .expect("revert nested clean");
-    let clean_ev =
+    let (clean_ev, _clean_fence) =
         plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("toctou-node"))
             .await
             .expect("clean evidence");
@@ -2275,9 +2280,10 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     .await
     .expect_err("agent turn advancement after collection must be rejected");
     assert_eq!(code(&turn_err), Some(IssueCode::RevisionConflict));
+    drop(_clean_fence);
 
     // Stale observed_node_revision on real evidence also fails closed inside writer tx.
-    let mut stale_rev =
+    let (mut stale_rev, _stale_fence) =
         plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("toctou-node"))
             .await
             .expect("real evidence after turn");
@@ -2297,6 +2303,7 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     .await
     .expect_err("stale node revision must be rejected");
     assert_eq!(code(&rev_err), Some(IssueCode::RevisionConflict));
+    drop(_stale_fence);
     daemon.shutdown();
 
     // 3. Linked git worktree: rewriting `.git` pointer file in place after real collection is caught in writer tx.
@@ -2340,7 +2347,7 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     );
     add_node(&daemon_wt, "linked-node", v1::PlanNodeKind::Lane).await;
     let orig_dot_git = std::fs::read(linked_wt.join(".git")).expect("read orig .git");
-    let linked_ev =
+    let (linked_ev, _linked_fence) =
         plan_engine::collect_adopt_evidence(&daemon_wt, ids::AGENT_QUALITY, Some("linked-node"))
             .await
             .expect("real linked worktree evidence");
@@ -2366,6 +2373,7 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     .expect_err("rewritten .git pointer must be rejected");
     assert_eq!(code(&swap_err), Some(IssueCode::RevisionConflict));
     assert!(!snapshot(&daemon_wt, "linked-node").1);
+    drop(_linked_fence);
 
     // While `.git` points to `other-repo`, EVEN a fresh collection + AdoptAgent MUST be rejected.
     let fresh_repointed_err =
@@ -2407,9 +2415,9 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
             .expect_err("forged external worktree must fail closed against project repo binding");
     assert_eq!(code(&forged_err), Some(IssueCode::Unsupported));
 
-    // Only after restoring the legitimate `.git` pointer does fresh collection + adoption succeed.
+    // Only after restoring the legitimate `.git` pointer does fresh collection + adoption succeed while holding fence.
     std::fs::write(linked_wt.join(".git"), &orig_dot_git).expect("restore orig .git");
-    let fresh_ev =
+    let (fresh_ev, _fresh_fence) =
         plan_engine::collect_adopt_evidence(&daemon_wt, ids::AGENT_QUALITY, Some("linked-node"))
             .await
             .expect("fresh linked evidence after restore");
@@ -2428,6 +2436,7 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     })
     .await
     .expect("fresh restored evidence succeeds");
+    drop(_fresh_fence);
     assert!(snapshot(&daemon_wt, "linked-node").1);
     daemon_wt.shutdown();
 }
@@ -3319,11 +3328,14 @@ async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
     let daemon = open_seeded_with_workspace(&dir, &repo);
     add_node(&daemon, "fifo-node", v1::PlanNodeKind::Lane).await;
 
-    // Collect valid baseline evidence before replacing HEAD with a FIFO.
-    let valid_ev =
+    // Collect valid baseline evidence before replacing HEAD with a FIFO; clear fence_token and drop fence
+    // so writer tx actually exercises non-blocking HEAD/ref validation against the FIFOs.
+    let (mut valid_ev, valid_fence) =
         plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_QUALITY, Some("fifo-node"))
             .await
             .expect("baseline evidence");
+    valid_ev.fence_token = None;
+    drop(valid_fence);
     let head_path = repo.join(".git/HEAD");
     let orig_head = std::fs::read(&head_path).expect("orig HEAD");
 
@@ -3666,5 +3678,80 @@ async fn adopt_rejects_symlinked_binding_anchors() {
         .await
         .expect("submit after restoring real anchors");
     assert_accepted(&ok);
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn adopt_workspace_fence_serializes_concurrent_adoptions_and_rejects_dropped_fence() {
+    use akort_daemon::mesh::bundle::EditFence;
+    use std::time::Duration;
+
+    let dir = TestDir::new("f493-workspace-fence");
+    let repo = dir.path().join("repo");
+    let _head = init_git_repo(&repo);
+    let daemon = open_seeded_with_workspace(&dir, &repo);
+    add_node(&daemon, "fence-lane", v1::PlanNodeKind::Lane).await;
+
+    // 1. Holding `AdoptWorkspaceFenceGuard` externally serializes a concurrent `AdoptAgentRequest` until released.
+    let held_fence = plan_engine::acquire_adopt_workspace_fence(&repo)
+        .await
+        .expect("acquire external fence");
+    assert!(held_fence.still_held().is_ok());
+
+    let daemon_bg = daemon.clone();
+    let mut pending_adopt = tokio::spawn(async move {
+        daemon_bg
+            .submit(
+                &owner(),
+                v1::AdoptAgentRequest {
+                    meta: meta(node("fence-lane"), 0),
+                    agent_id: ids::AGENT_QUALITY.into(),
+                },
+            )
+            .await
+    });
+
+    // While `held_fence` is held, the concurrent adoption MUST stay fenced (must not commit).
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), &mut pending_adopt)
+            .await
+            .is_err(),
+        "concurrent AdoptAgentRequest must wait on the exclusive AdoptWorkspaceFenceGuard"
+    );
+    assert!(!snapshot(&daemon, "fence-lane").1);
+
+    // Releasing `held_fence` unblocks the serialized adoption cleanly.
+    drop(held_fence);
+    let receipt = tokio::time::timeout(Duration::from_secs(10), pending_adopt)
+        .await
+        .expect("adoption finishes after fence drop")
+        .expect("join adopt task")
+        .expect("submit adopt");
+    assert_accepted(&receipt);
+    assert!(snapshot(&daemon, "fence-lane").1);
+
+    // 2. Evidence whose `AdoptWorkspaceFenceGuard` was dropped before commit is rejected in writer tx (`RevisionConflict`).
+    add_node(&daemon, "fence-lane-2", v1::PlanNodeKind::Lane).await;
+    run_client_lead(&daemon).await;
+    let (ev, fence) =
+        plan_engine::collect_adopt_evidence(&daemon, ids::AGENT_CLIENT, Some("fence-lane-2"))
+            .await
+            .expect("collect fenced evidence");
+    drop(fence);
+    let err = host(&daemon, move |tx| {
+        plan_engine::adopt_agent(
+            tx,
+            &owner(),
+            &AdoptRequest {
+                agent_id: ids::AGENT_CLIENT,
+                node_id: "fence-lane-2",
+                mission_id: ids::MISSION_LIVE,
+            },
+            &ev,
+        )
+    })
+    .await
+    .expect_err("dropped workspace fence must fail closed in writer tx");
+    assert_eq!(code(&err), Some(IssueCode::RevisionConflict));
     daemon.shutdown();
 }
