@@ -203,6 +203,15 @@ interface PendingNavigationChain {
   timeStamp: number;
 }
 
+interface NavigationWaiter {
+  onBeforeNavigate(details: FirefoxWebNavigationDetails, createdChain: PendingNavigationChain | null): void;
+  onBeforeRedirect(details: FirefoxWebRequestDetails): void;
+  onCommitted(details: FirefoxWebNavigationDetails, retiredChain: PendingNavigationChain | null): void;
+  onReferenceFragmentUpdated(details: FirefoxWebNavigationDetails): void;
+  onErrorOccurred(details: FirefoxWebNavigationDetails, retiredChain: PendingNavigationChain | null): void;
+  onRemoved(): void;
+}
+
 function subscribeEvent<Args extends unknown[]>(
   event: BrowserEvent<Args> | undefined,
   listener: (...args: Args) => void,
@@ -644,7 +653,7 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
   readonly #lastIdentityKeys = new Map<string, string>();
   readonly #navigatingTabs = new Set<number>();
   readonly #pendingNavigations = new Map<number, PendingNavigationChain[]>();
-  #lastCommittedChain: { details: FirefoxWebNavigationDetails; chain: PendingNavigationChain } | null = null;
+  readonly #navigationWaiters = new Map<number, NavigationWaiter>();
 
   readonly #tabChangedListeners = new Set<(tab: LiveTabIdentity) => void>();
   readonly #tabClosedListeners = new Set<(tabId: string) => void>();
@@ -959,7 +968,6 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
     this.#managedTabs.delete(String(tabId));
     this.#frameDocuments.delete(tabId);
     this.#pendingNavigations.delete(tabId);
-    if (this.#lastCommittedChain?.details.tabId === tabId) this.#lastCommittedChain = null;
     this.#consoleBuffers.get(tabId)?.clear();
     this.#consoleBuffers.delete(tabId);
     this.#networkBuffers.get(tabId)?.clear();
@@ -977,17 +985,20 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
         // A listener failure must not break browser event handling.
       }
     }
+    this.#navigationWaiters.get(tabId)?.onRemoved();
   }
 
-  #beginPendingNavigation(details: FirefoxWebNavigationDetails): void {
-    if (details.frameId !== 0) return;
+  #recordPendingNavigation(details: FirefoxWebNavigationDetails): PendingNavigationChain | null {
+    if (details.frameId !== 0) return null;
     const chains = this.#pendingNavigations.get(details.tabId) ?? [];
-    chains.push({ urls: new Set([normalizeComparableUrl(details.url)]), timeStamp: typeof details.timeStamp === "number" ? details.timeStamp : 0 });
+    const chain = { urls: new Set([normalizeComparableUrl(details.url)]), timeStamp: typeof details.timeStamp === "number" ? details.timeStamp : 0 };
+    chains.push(chain);
     if (chains.length > MAX_PENDING_NAVIGATIONS_PER_TAB) chains.shift();
     this.#pendingNavigations.set(details.tabId, chains);
+    return chain;
   }
 
-  #redirectPendingNavigation(details: FirefoxWebRequestDetails): void {
+  #recordPendingRedirect(details: FirefoxWebRequestDetails): void {
     if (details.frameId !== 0 || typeof details.tabId !== "number" || typeof details.redirectUrl !== "string") return;
     const chains = this.#pendingNavigations.get(details.tabId);
     if (!chains) return;
@@ -999,11 +1010,10 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
     }
   }
 
-  #retirePendingNavigation(details: FirefoxWebNavigationDetails, reason: "committed" | "errored"): void {
-    if (details.frameId !== 0) return;
-    if (reason === "committed") this.#lastCommittedChain = null;
+  #retirePendingNavigation(details: FirefoxWebNavigationDetails): PendingNavigationChain | null {
+    if (details.frameId !== 0) return null;
     const chains = this.#pendingNavigations.get(details.tabId);
-    if (!chains) return;
+    if (!chains) return null;
     const href = normalizeComparableUrl(details.url);
     let index = chains.findIndex((chain) => chain.urls.has(href));
     if (index < 0) {
@@ -1011,9 +1021,9 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
       const settledAt = typeof details.timeStamp === "number" ? details.timeStamp : 0;
       index = chains.findIndex((chain) => chain.timeStamp === 0 || settledAt === 0 || chain.timeStamp <= settledAt);
     }
-    const retired = index >= 0 ? chains.splice(index, 1)[0] : undefined;
-    if (reason === "committed") this.#lastCommittedChain = retired ? { details, chain: retired } : null;
+    const retired = index >= 0 ? chains.splice(index, 1)[0]! : null;
     if (chains.length === 0) this.#pendingNavigations.delete(details.tabId);
+    return retired;
   }
 
   #registerListeners(): void {
@@ -1037,19 +1047,37 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
     });
 
     const navigation = this.#browser.webNavigation;
+    // One browser listener per event dispatches to the tab's waiter: Firefox clones details per listener, so identity never crosses listeners.
+    const waiterFor = (details: { tabId?: number; frameId?: number }): NavigationWaiter | undefined =>
+      details.frameId === 0 && typeof details.tabId === "number" ? this.#navigationWaiters.get(details.tabId) : undefined;
     if (navigation?.onBeforeNavigate) {
-      navigation.onBeforeNavigate.addListener((details) => this.#beginPendingNavigation(details));
-      navigation.onCommitted?.addListener((details) => this.#retirePendingNavigation(details, "committed"));
-      navigation.onErrorOccurred?.addListener((details) => this.#retirePendingNavigation(details, "errored"));
-      this.#browser.webRequest?.onBeforeRedirect?.addListener((details) => this.#redirectPendingNavigation(details), {
-        urls: ["http://*/*", "https://*/*"],
-        types: ["main_frame"],
+      navigation.onBeforeNavigate.addListener((details) => {
+        const created = this.#recordPendingNavigation(details);
+        waiterFor(details)?.onBeforeNavigate(details, created);
       });
+      this.#browser.webRequest?.onBeforeRedirect?.addListener(
+        (details) => {
+          this.#recordPendingRedirect(details);
+          waiterFor(details)?.onBeforeRedirect(details);
+        },
+        { urls: ["http://*/*", "https://*/*"], types: ["main_frame"] },
+      );
     }
-    navigation?.onCommitted?.addListener((details) => this.#recordNavigation(details, "committed"));
+    navigation?.onCommitted?.addListener((details) => {
+      const retired = this.#retirePendingNavigation(details);
+      this.#recordNavigation(details, "committed");
+      waiterFor(details)?.onCommitted(details, retired);
+    });
+    navigation?.onErrorOccurred?.addListener((details) => {
+      const retired = this.#retirePendingNavigation(details);
+      waiterFor(details)?.onErrorOccurred(details, retired);
+    });
     navigation?.onCompleted?.addListener((details) => this.#recordNavigation(details, "completed"));
     navigation?.onHistoryStateUpdated?.addListener((details) => this.#recordNavigation(details, "history"));
-    navigation?.onReferenceFragmentUpdated?.addListener((details) => this.#recordNavigation(details, "history"));
+    navigation?.onReferenceFragmentUpdated?.addListener((details) => {
+      this.#recordNavigation(details, "history");
+      waiterFor(details)?.onReferenceFragmentUpdated(details);
+    });
 
     const webRequest = this.#browser.webRequest;
     const filter = { urls: ["http://*/*", "https://*/*"] };
@@ -1278,9 +1306,8 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
       resolve?.();
     };
     const targetHref = normalizeComparableUrl(url);
-    const isTopFrame = (details: { tabId?: number; frameId?: number }): boolean => details.tabId === numericTabId && details.frameId === 0;
-    const isTargetTopFrame = (details: FirefoxWebNavigationDetails): boolean => isTopFrame(details) && normalizeComparableUrl(details.url) === targetHref;
     const attributesNavigation = typeof navigation.onBeforeNavigate?.addListener === "function";
+    const tracksRedirects = attributesNavigation && typeof this.#browser.webRequest?.onBeforeRedirect?.addListener === "function";
     const expectedUrls = new Set<string>([targetHref]);
     const existingTab = await raceAbort(tabs.get(numericTabId), signal);
     const priorChains = new Set<PendingNavigationChain>(this.#pendingNavigations.get(numericTabId) ?? []);
@@ -1289,59 +1316,61 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
       const existingPendingHref = normalizeComparableUrl(existingTab.pendingUrl);
       if (existingPendingHref !== targetHref && ![...priorChains].some((chain) => chain.urls.has(existingPendingHref))) pendingTabUrl = existingPendingHref;
     }
-    const redirects = attributesNavigation ? this.#browser.webRequest?.onBeforeRedirect : undefined;
-    const tracksRedirects = typeof redirects?.addListener === "function";
     const baselineDocId = this.#getDocument(numericTabId, 0)?.documentId;
     // Commits or errors from a navigation already pending before ours must not settle this call.
     let navigationArmed = false;
     let armedTimestamp = 0;
     const predatesArming = (details: FirefoxWebNavigationDetails): boolean =>
       typeof details.timeStamp === "number" && armedTimestamp > 0 && details.timeStamp < armedTimestamp;
-    const onBeforeNavigate = (details: FirefoxWebNavigationDetails): void => {
-      if (!isTopFrame(details)) return;
-      const eventHref = normalizeComparableUrl(details.url);
-      if (!navigationArmed) {
-        if (eventHref !== targetHref) {
-          const newestChain = this.#pendingNavigations.get(numericTabId)?.at(-1);
-          if (newestChain) priorChains.add(newestChain);
+    const waiter: NavigationWaiter = {
+      onBeforeNavigate: (details, createdChain) => {
+        const eventHref = normalizeComparableUrl(details.url);
+        if (!navigationArmed) {
+          if (eventHref !== targetHref) {
+            if (createdChain !== null) priorChains.add(createdChain);
+            return;
+          }
+          navigationArmed = true;
+          armedTimestamp = typeof details.timeStamp === "number" ? details.timeStamp : 0;
           return;
         }
-        navigationArmed = true;
-        armedTimestamp = typeof details.timeStamp === "number" ? details.timeStamp : 0;
-        return;
-      }
-      if (eventHref === targetHref) return;
-      failure = new ProtocolError("identity_mismatch", "Navigation was superseded by another navigation");
-      finish();
-    };
-    const onBeforeRedirect = (details: FirefoxWebRequestDetails): void => {
-      if (!navigationArmed || !isTopFrame(details) || typeof details.redirectUrl !== "string") return;
-      if (expectedUrls.has(normalizeComparableUrl(details.url))) expectedUrls.add(normalizeComparableUrl(details.redirectUrl));
-    };
-    const onCommitted = (details: FirefoxWebNavigationDetails): void => {
-      if (!navigationArmed || !isTopFrame(details) || predatesArming(details)) return;
-      if (isNativeDocumentId(details.documentId) && details.documentId === baselineDocId) return;
-      if (this.#lastCommittedChain?.details === details && priorChains.has(this.#lastCommittedChain.chain)) return;
-      const eventHref = normalizeComparableUrl(details.url);
-      if (pendingTabUrl !== null && eventHref === pendingTabUrl && !expectedUrls.has(eventHref)) {
-        pendingTabUrl = null;
-        return;
-      }
-      if (tracksRedirects && !expectedUrls.has(eventHref)) return;
-      completedDetails = details;
-      finish();
-    };
-    const onErrorOccurred = (details: FirefoxWebNavigationDetails): void => {
-      if (pendingTabUrl !== null && isTopFrame(details) && typeof details.url === "string" && normalizeComparableUrl(details.url) === pendingTabUrl) pendingTabUrl = null;
-      if (!navigationArmed || !isTopFrame(details) || predatesArming(details)) return;
-      if (details.url && !expectedUrls.has(normalizeComparableUrl(details.url))) return;
-      failure = new ProtocolError("tool_unavailable", `navigation to ${url} failed: ${details.error ?? "unknown"}`);
-      finish();
-    };
-    const onReferenceFragmentUpdated = (details: FirefoxWebNavigationDetails): void => {
-      if (!isTargetTopFrame(details)) return;
-      completedDetails = details;
-      finish();
+        if (eventHref === targetHref) return;
+        failure = new ProtocolError("identity_mismatch", "Navigation was superseded by another navigation");
+        finish();
+      },
+      onBeforeRedirect: (details) => {
+        if (!tracksRedirects || !navigationArmed || typeof details.redirectUrl !== "string") return;
+        if (expectedUrls.has(normalizeComparableUrl(details.url))) expectedUrls.add(normalizeComparableUrl(details.redirectUrl));
+      },
+      onCommitted: (details, retiredChain) => {
+        if (!navigationArmed || predatesArming(details)) return;
+        if (isNativeDocumentId(details.documentId) && details.documentId === baselineDocId) return;
+        if (retiredChain !== null && priorChains.has(retiredChain)) return;
+        const eventHref = normalizeComparableUrl(details.url);
+        if (pendingTabUrl !== null && eventHref === pendingTabUrl && !expectedUrls.has(eventHref)) {
+          pendingTabUrl = null;
+          return;
+        }
+        if (tracksRedirects && !expectedUrls.has(eventHref)) return;
+        completedDetails = details;
+        finish();
+      },
+      onErrorOccurred: (details) => {
+        if (pendingTabUrl !== null && typeof details.url === "string" && normalizeComparableUrl(details.url) === pendingTabUrl) pendingTabUrl = null;
+        if (!navigationArmed || predatesArming(details)) return;
+        if (details.url && !expectedUrls.has(normalizeComparableUrl(details.url))) return;
+        failure = new ProtocolError("tool_unavailable", `navigation to ${url} failed: ${details.error ?? "unknown"}`);
+        finish();
+      },
+      onReferenceFragmentUpdated: (details) => {
+        if (normalizeComparableUrl(details.url) !== targetHref) return;
+        completedDetails = details;
+        finish();
+      },
+      onRemoved: () => {
+        failure = new ProtocolError("identity_mismatch", `tab ${tabId} closed during navigation`);
+        finish();
+      },
     };
     const onAbort = (): void => {
       const reason = abortReason(signal);
@@ -1357,25 +1386,9 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
     });
     timeoutDone.catch(() => undefined);
 
-    const unsubscribers: Array<() => void> = [];
+    this.#navigationWaiters.set(numericTabId, waiter);
+    signal.addEventListener("abort", onAbort, { once: true });
     try {
-      unsubscribers.push(
-        subscribeEvent(navigation.onBeforeNavigate, onBeforeNavigate),
-        subscribeEvent(navigation.onCommitted, onCommitted),
-        subscribeEvent(navigation.onReferenceFragmentUpdated, onReferenceFragmentUpdated),
-        subscribeEvent(navigation.onErrorOccurred, onErrorOccurred),
-        subscribeEvent(tabs.onRemoved, (removedTabId) => {
-          if (removedTabId !== numericTabId) return;
-          failure = new ProtocolError("identity_mismatch", `tab ${tabId} closed during navigation`);
-          finish();
-        }),
-      );
-      if (tracksRedirects && redirects) {
-        redirects.addListener(onBeforeRedirect, { urls: ["http://*/*", "https://*/*"], tabId: numericTabId, types: ["main_frame"] });
-        unsubscribers.push(() => redirects.removeListener(onBeforeRedirect));
-      }
-      signal.addEventListener("abort", onAbort, { once: true });
-      unsubscribers.push(() => signal.removeEventListener("abort", onAbort));
       const update = raceAbort(tabs.update(numericTabId, { url }), signal);
       if (!attributesNavigation) navigationArmed = true;
       await Promise.race([update, timeoutDone]);
@@ -1395,7 +1408,8 @@ export class FirefoxPlatformAdapter implements BrowserPlatform {
       throw error;
     } finally {
       if (timeout !== undefined) clearTimeout(timeout);
-      for (const unsubscribe of unsubscribers.splice(0)) unsubscribe();
+      signal.removeEventListener("abort", onAbort);
+      if (this.#navigationWaiters.get(numericTabId) === waiter) this.#navigationWaiters.delete(numericTabId);
     }
   }
 

@@ -1097,7 +1097,7 @@ describe("StopBannerController", () => {
   });
 });
 
-function makeEvent<Args extends unknown[]>() {
+function makeEvent<Args extends unknown[]>(cloneDelivery = false) {
   const listeners = new Set<(...args: Args) => void>();
   return {
     addListener: (listener: (...args: Args) => void) => {
@@ -1107,7 +1107,7 @@ function makeEvent<Args extends unknown[]>() {
       listeners.delete(listener);
     },
     emit: (...args: Args) => {
-      for (const listener of [...listeners]) listener(...args);
+      for (const listener of [...listeners]) listener(...(cloneDelivery ? structuredClone(args) : args));
     },
     get size() {
       return listeners.size;
@@ -1140,6 +1140,7 @@ interface ShellFakeOptions {
   withCaptureTab?: boolean;
   holdFirstExecuteScript?: boolean;
   onQuery?: (queryInfo: { active?: boolean; windowId?: number; groupId?: number }) => void;
+  cloneEventDetails?: boolean;
 }
 
 function createShellFake(options: ShellFakeOptions) {
@@ -1256,21 +1257,22 @@ function createShellFake(options: ShellFakeOptions) {
     error?: string;
     timeStamp?: number;
   };
+  const clone = options.cloneEventDetails === true;
   const webNavigation = {
-    onBeforeNavigate: makeEvent<[FakeNavigationDetails]>(),
-    onCommitted: makeEvent<[FakeNavigationDetails]>(),
-    onCompleted: makeEvent<[FakeNavigationDetails]>(),
-    onHistoryStateUpdated: makeEvent<[FakeNavigationDetails]>(),
-    onReferenceFragmentUpdated: makeEvent<[FakeNavigationDetails]>(),
-    onErrorOccurred: makeEvent<[FakeNavigationDetails]>(),
+    onBeforeNavigate: makeEvent<[FakeNavigationDetails]>(clone),
+    onCommitted: makeEvent<[FakeNavigationDetails]>(clone),
+    onCompleted: makeEvent<[FakeNavigationDetails]>(clone),
+    onHistoryStateUpdated: makeEvent<[FakeNavigationDetails]>(clone),
+    onReferenceFragmentUpdated: makeEvent<[FakeNavigationDetails]>(clone),
+    onErrorOccurred: makeEvent<[FakeNavigationDetails]>(clone),
   };
 
   const webRequest = {
-    onSendHeaders: makeEvent<[ChromeWebRequestDetails | FirefoxWebRequestDetails]>(),
-    onHeadersReceived: makeEvent<[ChromeWebRequestDetails | FirefoxWebRequestDetails]>(),
-    onCompleted: makeEvent<[ChromeWebRequestDetails | FirefoxWebRequestDetails]>(),
-    onErrorOccurred: makeEvent<[ChromeWebRequestDetails | FirefoxWebRequestDetails]>(),
-    onBeforeRedirect: makeEvent<[ChromeWebRequestDetails | FirefoxWebRequestDetails]>(),
+    onSendHeaders: makeEvent<[ChromeWebRequestDetails | FirefoxWebRequestDetails]>(clone),
+    onHeadersReceived: makeEvent<[ChromeWebRequestDetails | FirefoxWebRequestDetails]>(clone),
+    onCompleted: makeEvent<[ChromeWebRequestDetails | FirefoxWebRequestDetails]>(clone),
+    onErrorOccurred: makeEvent<[ChromeWebRequestDetails | FirefoxWebRequestDetails]>(clone),
+    onBeforeRedirect: makeEvent<[ChromeWebRequestDetails | FirefoxWebRequestDetails]>(clone),
   };
 
   type Injection = {
@@ -1412,6 +1414,33 @@ async function replayF517CancelledPriorTrace(kind: "chrome" | "firefox", mode: (
   fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://app.example/current", timeStamp: 200 });
   emitRedirect("https://app.example/current", "https://app.example/shared");
   fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://app.example/shared", documentId: "doc-shared", timeStamp: 220 });
+  const probe = await Promise.race([navigation.then(() => "settled"), drainMicrotasks().then(() => "pending")]);
+  expect(probe).toBe("settled");
+  return navigation;
+}
+
+// Firefox 161 ext-webNavigation.js hands every listener its own cloned details object.
+async function replayClonedDeliveryTrace(kind: "chrome" | "firefox"): Promise<LiveTabIdentity> {
+  const fake = createShellFake({ kind, cloneEventDetails: true });
+  const adapter =
+    kind === "chrome" ? new ChromePlatformAdapter(fake.api as unknown as ChromeApi) : new FirefoxPlatformAdapter(fake.api as unknown as FirefoxApi);
+  const emitRedirect = (url: string, redirectUrl: string): void => {
+    fake.webRequest.onBeforeRedirect.emit({ tabId: 1, frameId: 0, url, redirectUrl, requestId: `redirect-${url}`, method: "GET" });
+  };
+  fake.addTab({ id: 1, windowId: 1, url: "https://example.com/old", active: true });
+  await adapter.getTabIdentity("1", "0");
+
+  fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://app.example/older", timeStamp: 100 });
+  emitRedirect("https://app.example/older", "https://app.example/shared");
+
+  const navigation = adapter.navigateTab("1", "https://app.example/current", new AbortController().signal);
+  await drainMicrotasks();
+  fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://app.example/current", timeStamp: 200 });
+  emitRedirect("https://app.example/current", "https://app.example/shared");
+  fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://app.example/shared", documentId: "doc-older", timeStamp: 210 });
+  const early = await Promise.race([navigation.then(() => "settled", () => "rejected"), drainMicrotasks().then(() => "pending")]);
+  expect(early).toBe("pending");
+  fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://app.example/shared", documentId: "doc-current", timeStamp: 220 });
   const probe = await Promise.race([navigation.then(() => "settled"), drainMicrotasks().then(() => "pending")]);
   expect(probe).toBe("settled");
   return navigation;
@@ -1734,6 +1763,11 @@ describe("ChromePlatformAdapter hardening", () => {
     expect(identity.document_id).toBe("doc-shared");
   });
 
+  it("navigateTab ignores an older prior commit under cloned per-listener event delivery (Firefox 161)", async () => {
+    const identity = await replayClonedDeliveryTrace("chrome");
+    expect(identity.document_id).toBe("doc-current");
+  });
+
   it("navigateTab rejects with identity_mismatch when a competing navigation arms after ours (#8/F486)", async () => {
     const { fake, adapter } = createShellAdapter({ kind: "chrome" });
     fake.addTab({ id: 1, windowId: 1, url: "https://example.com/old", active: true });
@@ -2042,6 +2076,11 @@ describe("FirefoxPlatformAdapter hardening", () => {
     const identity = await replayF517CancelledPriorTrace("firefox", mode);
     expect(identity.url).toBe("https://app.example/shared");
     expect(identity.document_id).toBe("doc-shared");
+  });
+
+  it("navigateTab ignores an older prior commit under cloned per-listener event delivery (Firefox 161)", async () => {
+    const identity = await replayClonedDeliveryTrace("firefox");
+    expect(identity.document_id).toBe("doc-current");
   });
 
   it("navigateTab rejects with identity_mismatch when a competing navigation arms after ours (#8/F486)", async () => {
