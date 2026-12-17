@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'" />
+    <title>Akort</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="header">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <h1 class="brand-title">Akort</h1>
+        </div>
+        <div class="host-status">
+          <span id="connection-pill" class="pill pill-neutral" role="status">Connecting…</span>
+          <button id="reconnect-button" type="button" class="button button-secondary button-small">Reconnect</button>
+        </div>
+      </header>
+
+      <section class="card" aria-labelledby="current-tab-heading">
+        <div class="section-head">
+          <h2 id="current-tab-heading" class="section-title">Current tab</h2>
+          <span id="attachment-badge" class="badge badge-neutral">Not attached</span>
+        </div>
+        <p id="tab-title" class="tab-title">No active tab</p>
+        <p id="tab-origin" class="tab-origin">—</p>
+        <div class="actions">
+          <button id="toggle-attach-button" type="button" class="button button-primary">Attach current tab</button>
+          <button id="stop-tab-button" type="button" class="button button-danger" hidden>Stop tab</button>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="bindings-heading">
+        <div class="section-head">
+          <h2 id="bindings-heading" class="section-title">Active bindings</h2>
+          <span id="bindings-count" class="count" aria-label="Active binding count">0</span>
+        </div>
+        <ul id="bindings-list" class="bindings-list"></ul>
+        <p id="bindings-empty" class="empty">No agents are bound to tabs right now.</p>
+      </section>
+
+      <div id="status-message" class="status-message" role="status" aria-live="polite"></div>
+
+      <footer class="footer">
+        <button id="stop-all-button" type="button" class="button button-danger button-block" disabled>Stop all agents</button>
+      </footer>
+    </main>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

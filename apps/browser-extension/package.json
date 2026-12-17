@@ -1,0 +1,21 @@
+{
+  "name": "@akort/browser-extension",
+  "private": true,
+  "version": "0.1.0",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "vitest run",
+    "package": "node scripts/package.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.3",
+    "esbuild": "0.28.2",
+    "jsdom": "26.1.0",
+    "playwright-core": "1.52.0",
+    "typescript": "5.8.3",
+    "vitest": "3.1.3"
+  }
+}

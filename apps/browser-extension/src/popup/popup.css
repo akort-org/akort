@@ -1,0 +1,359 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+:root {
+  color-scheme: dark;
+  --akort-amber: #e5a93b;
+  --akort-amber-strong: #f0bd5a;
+  --akort-bg: #14110c;
+  --akort-surface: #1d1811;
+  --akort-surface-raised: #262016;
+  --akort-border: #3b3122;
+  --akort-text: #f4efe4;
+  --akort-muted: #b9ad98;
+  --akort-danger: #e06c5a;
+  --akort-danger-bg: #3a1f1a;
+  --akort-ok: #7fc98b;
+  --akort-warn: #f0a85b;
+  --akort-focus: #ffffff;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  width: 340px;
+  margin: 0;
+  padding: 0;
+  background: var(--akort-bg);
+  color: var(--akort-text);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell, "Noto Sans", sans-serif;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+body {
+  overflow-x: hidden;
+}
+
+.popup {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: var(--akort-bg);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.brand-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--akort-amber);
+  box-shadow: 0 0 0 3px rgba(229, 169, 59, 0.18);
+}
+
+.brand-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: var(--akort-text);
+}
+
+.host-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pill {
+  max-width: 130px;
+  overflow: hidden;
+  padding: 2px 7px;
+  border: 1px solid var(--akort-border);
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.pill-neutral {
+  background: var(--akort-surface-raised);
+  color: var(--akort-muted);
+}
+
+.pill-ok {
+  border-color: rgba(127, 201, 139, 0.45);
+  background: rgba(127, 201, 139, 0.12);
+  color: var(--akort-ok);
+}
+
+.pill-warn {
+  border-color: rgba(240, 168, 91, 0.45);
+  background: rgba(240, 168, 91, 0.12);
+  color: var(--akort-warn);
+}
+
+.pill-error {
+  border-color: rgba(224, 108, 90, 0.5);
+  background: var(--akort-danger-bg);
+  color: var(--akort-danger);
+}
+
+.card {
+  padding: 10px;
+  border: 1px solid var(--akort-border);
+  border-radius: 8px;
+  background: var(--akort-surface);
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.section-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--akort-muted);
+}
+
+.badge {
+  flex: none;
+  padding: 2px 7px;
+  border: 1px solid var(--akort-border);
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.badge-neutral {
+  background: var(--akort-surface-raised);
+  color: var(--akort-muted);
+}
+
+.badge-amber {
+  border-color: rgba(229, 169, 59, 0.5);
+  background: rgba(229, 169, 59, 0.16);
+  color: var(--akort-amber);
+}
+
+.badge-blue {
+  border-color: rgba(133, 180, 255, 0.45);
+  background: rgba(133, 180, 255, 0.12);
+  color: #a8c7ff;
+}
+
+.tab-title {
+  margin: 0;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--akort-text);
+}
+
+.tab-origin {
+  margin: 2px 0 8px;
+  overflow: hidden;
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--akort-muted);
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.count {
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--akort-surface-raised);
+  color: var(--akort-muted);
+  font-size: 11px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.bindings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 210px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.binding-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 1px solid var(--akort-border);
+  border-radius: 6px;
+  background: var(--akort-surface-raised);
+}
+
+.binding-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.binding-actor {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--akort-text);
+}
+
+.binding-meta {
+  overflow: hidden;
+  font-size: 11px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--akort-muted);
+}
+
+.empty {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--akort-muted);
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 5px 10px;
+  border: 1px solid var(--akort-border);
+  border-radius: 6px;
+  background: var(--akort-surface-raised);
+  color: var(--akort-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.button:hover:not(:disabled) {
+  border-color: #5a4a33;
+  background: #2f281c;
+}
+
+.button:focus-visible {
+  outline: 2px solid var(--akort-focus);
+  outline-offset: 2px;
+}
+
+.button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.button-small {
+  min-height: 24px;
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
+.button-primary {
+  border-color: var(--akort-amber);
+  background: var(--akort-amber);
+  color: #1a140a;
+}
+
+.button-primary:hover:not(:disabled) {
+  border-color: var(--akort-amber-strong);
+  background: var(--akort-amber-strong);
+}
+
+.button-secondary {
+  color: var(--akort-muted);
+}
+
+.button-danger {
+  border-color: rgba(224, 108, 90, 0.55);
+  background: var(--akort-danger-bg);
+  color: #ffb3a7;
+}
+
+.button-danger:hover:not(:disabled) {
+  border-color: var(--akort-danger);
+  background: #4a2620;
+}
+
+.button-block {
+  width: 100%;
+  min-height: 34px;
+  font-size: 13px;
+}
+
+.status-message {
+  min-height: 16px;
+  padding: 0 2px;
+  font-size: 12px;
+  color: var(--akort-muted);
+}
+
+.status-message:empty {
+  min-height: 0;
+}
+
+.status-ok {
+  color: var(--akort-ok);
+}
+
+.status-error {
+  color: var(--akort-danger);
+}
+
+.status-info {
+  color: var(--akort-muted);
+}
+
+.footer {
+  padding-top: 2px;
+}

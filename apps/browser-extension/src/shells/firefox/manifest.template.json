@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "Akort Browser Control",
+  "version": "__VERSION__",
+  "description": "Containment-first browser control for Akort agents via Native Messaging.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "browser-extension@akort.dev",
+      "strict_min_version": "128.0"
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'"
+  },
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "activeTab",
+    "scripting",
+    "webNavigation",
+    "webRequest",
+    "storage"
+  ],
+  "optional_permissions": ["tabGroups"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": {
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Akort Browser Control"
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}
