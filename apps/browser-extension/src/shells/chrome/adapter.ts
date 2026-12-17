@@ -196,6 +196,12 @@ const MAX_BUFFER_ENTRIES = 200;
 const MAX_PENDING_REQUESTS = 500;
 const PROFILE_ID_STORAGE_KEY = "akort_browser_profile_id";
 const NAVIGATION_COMMIT_TIMEOUT_MS = 15_000;
+const MAX_PENDING_NAVIGATIONS_PER_TAB = 16;
+
+interface PendingNavigationChain {
+  urls: Set<string>;
+  timeStamp: number;
+}
 
 function subscribeEvent<Args extends unknown[]>(
   event: ChromeEvent<Args> | undefined,
@@ -640,7 +646,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
   readonly #pendingRequests = new Map<string, NetworkRequestEntry>();
   readonly #lastIdentityKeys = new Map<string, string>();
   readonly #navigatingTabs = new Set<number>();
-  readonly #pendingNavigations = new Map<number, Set<string>>();
+  readonly #pendingNavigations = new Map<number, PendingNavigationChain[]>();
 
   readonly #tabChangedListeners = new Set<(tab: LiveTabIdentity) => void>();
   readonly #tabClosedListeners = new Set<(tabId: string) => void>();
@@ -969,17 +975,39 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     }
   }
 
-  #trackPendingNavigation(details: ChromeWebNavigationDetails, pending: boolean): void {
+  #beginPendingNavigation(details: ChromeWebNavigationDetails): void {
     if (details.frameId !== 0) return;
+    const chains = this.#pendingNavigations.get(details.tabId) ?? [];
+    chains.push({ urls: new Set([normalizeComparableUrl(details.url)]), timeStamp: typeof details.timeStamp === "number" ? details.timeStamp : 0 });
+    if (chains.length > MAX_PENDING_NAVIGATIONS_PER_TAB) chains.shift();
+    this.#pendingNavigations.set(details.tabId, chains);
+  }
+
+  #redirectPendingNavigation(details: ChromeWebRequestDetails): void {
+    if (details.frameId !== 0 || typeof details.tabId !== "number" || typeof details.redirectUrl !== "string") return;
+    const chains = this.#pendingNavigations.get(details.tabId);
+    if (!chains) return;
     const href = normalizeComparableUrl(details.url);
-    const urls = this.#pendingNavigations.get(details.tabId);
-    if (pending) {
-      if (urls) urls.add(href);
-      else this.#pendingNavigations.set(details.tabId, new Set([href]));
+    for (let index = chains.length - 1; index >= 0; index--) {
+      if (!chains[index]!.urls.has(href)) continue;
+      chains[index]!.urls.add(normalizeComparableUrl(details.redirectUrl));
       return;
     }
-    urls?.delete(href);
-    if (urls?.size === 0) this.#pendingNavigations.delete(details.tabId);
+  }
+
+  #retirePendingNavigation(details: ChromeWebNavigationDetails): void {
+    if (details.frameId !== 0) return;
+    const chains = this.#pendingNavigations.get(details.tabId);
+    if (!chains) return;
+    const href = normalizeComparableUrl(details.url);
+    let index = chains.findIndex((chain) => chain.urls.has(href));
+    if (index < 0) {
+      // An unobserved redirect settled this navigation under a URL no chain recorded; retire the oldest chain that started before it.
+      const settledAt = typeof details.timeStamp === "number" ? details.timeStamp : 0;
+      index = chains.findIndex((chain) => chain.timeStamp === 0 || settledAt === 0 || chain.timeStamp <= settledAt);
+    }
+    if (index >= 0) chains.splice(index, 1);
+    if (chains.length === 0) this.#pendingNavigations.delete(details.tabId);
   }
 
   #registerListeners(): void {
@@ -1010,9 +1038,13 @@ export class ChromePlatformAdapter implements BrowserPlatform {
 
     const navigation = this.#chrome.webNavigation;
     if (navigation?.onBeforeNavigate) {
-      navigation.onBeforeNavigate.addListener((details) => this.#trackPendingNavigation(details, true));
-      navigation.onCommitted?.addListener((details) => this.#trackPendingNavigation(details, false));
-      navigation.onErrorOccurred?.addListener((details) => this.#trackPendingNavigation(details, false));
+      navigation.onBeforeNavigate.addListener((details) => this.#beginPendingNavigation(details));
+      navigation.onCommitted?.addListener((details) => this.#retirePendingNavigation(details));
+      navigation.onErrorOccurred?.addListener((details) => this.#retirePendingNavigation(details));
+      this.#chrome.webRequest?.onBeforeRedirect?.addListener((details) => this.#redirectPendingNavigation(details), {
+        urls: ["http://*/*", "https://*/*"],
+        types: ["main_frame"],
+      });
     }
     navigation?.onCommitted?.addListener((details) => this.#recordNavigation(details, "committed"));
     navigation?.onCompleted?.addListener((details) => this.#recordNavigation(details, "completed"));
@@ -1289,8 +1321,10 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       const existingPendingHref = normalizeComparableUrl(existingTab.pendingUrl);
       if (existingPendingHref !== targetHref) priorPendingUrls.add(existingPendingHref);
     }
-    for (const pendingHref of this.#pendingNavigations.get(numericTabId) ?? []) {
-      if (pendingHref !== targetHref) priorPendingUrls.add(pendingHref);
+    for (const chain of this.#pendingNavigations.get(numericTabId) ?? []) {
+      for (const pendingHref of chain.urls) {
+        if (pendingHref !== targetHref) priorPendingUrls.add(pendingHref);
+      }
     }
     const redirects = attributesNavigation ? this.#chrome.webRequest?.onBeforeRedirect : undefined;
     const tracksRedirects = typeof redirects?.addListener === "function";

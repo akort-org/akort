@@ -1345,6 +1345,42 @@ function createShellAdapter(options: ShellFakeOptions) {
   return { fake, adapter };
 }
 
+const F512_REDIRECT_MODES = [
+  { name: "webRequest observes both redirects", webRequest: true, observePriorRedirect: true },
+  { name: "webRequest misses the prior redirect", webRequest: true, observePriorRedirect: false },
+  { name: "no webRequest.onBeforeRedirect", webRequest: false, observePriorRedirect: false },
+] as const;
+
+async function replayF512RedirectTrace(kind: "chrome" | "firefox", mode: (typeof F512_REDIRECT_MODES)[number]): Promise<LiveTabIdentity> {
+  const fake = createShellFake({ kind });
+  if (!mode.webRequest) {
+    const webRequest: Partial<typeof fake.webRequest> = fake.webRequest;
+    delete webRequest.onBeforeRedirect;
+  }
+  const adapter =
+    kind === "chrome" ? new ChromePlatformAdapter(fake.api as unknown as ChromeApi) : new FirefoxPlatformAdapter(fake.api as unknown as FirefoxApi);
+  const emitRedirect = (url: string, redirectUrl: string): void => {
+    if (!mode.webRequest) return;
+    fake.webRequest.onBeforeRedirect.emit({ tabId: 1, frameId: 0, url, redirectUrl, requestId: `redirect-${url}`, method: "GET" });
+  };
+  fake.addTab({ id: 1, windowId: 1, url: "https://example.com/old", active: true });
+  await adapter.getTabIdentity("1", "0");
+
+  fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://app.example/landing", timeStamp: 100 });
+  if (mode.observePriorRedirect) emitRedirect("https://app.example/landing", "https://app.example/setup");
+  fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://app.example/setup", documentId: "doc-setup", timeStamp: 120 });
+  await drainMicrotasks();
+
+  const navigation = adapter.navigateTab("1", "https://app.example/entry", new AbortController().signal);
+  await drainMicrotasks();
+  fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://app.example/entry", timeStamp: 200 });
+  emitRedirect("https://app.example/entry", "https://app.example/landing");
+  fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://app.example/landing", documentId: "doc-landing", timeStamp: 220 });
+  const probe = await Promise.race([navigation.then(() => "settled"), drainMicrotasks().then(() => "pending")]);
+  expect(probe).toBe("settled");
+  return navigation;
+}
+
 describe("ChromePlatformAdapter hardening", () => {
   it("executePageScript uses documentIds only for native documents and fails closed for synthetic ids", async () => {
     const { fake, adapter } = createShellAdapter({ kind: "chrome" });
@@ -1650,6 +1686,12 @@ describe("ChromePlatformAdapter hardening", () => {
     expect(identity.document_id).toBe("chrome-doc-redirected");
   });
 
+  it.each(F512_REDIRECT_MODES)("navigateTab resolves on a redirect to a URL a completed prior navigation started from ($name) (F512)", async (mode) => {
+    const identity = await replayF512RedirectTrace("chrome", mode);
+    expect(identity.url).toBe("https://app.example/landing");
+    expect(identity.document_id).toBe("doc-landing");
+  });
+
   it("navigateTab rejects with identity_mismatch when a competing navigation arms after ours (#8/F486)", async () => {
     const { fake, adapter } = createShellAdapter({ kind: "chrome" });
     fake.addTab({ id: 1, windowId: 1, url: "https://example.com/old", active: true });
@@ -1946,6 +1988,12 @@ describe("FirefoxPlatformAdapter hardening", () => {
     expect(settled).toBe(true);
     expect(identity.url).toBe("https://target.example/page");
     expect(identity.document_id).toBe("ff-doc-target");
+  });
+
+  it.each(F512_REDIRECT_MODES)("navigateTab resolves on a redirect to a URL a completed prior navigation started from ($name) (F512)", async (mode) => {
+    const identity = await replayF512RedirectTrace("firefox", mode);
+    expect(identity.url).toBe("https://app.example/landing");
+    expect(identity.document_id).toBe("doc-landing");
   });
 
   it("navigateTab rejects with identity_mismatch when a competing navigation arms after ours (#8/F486)", async () => {
