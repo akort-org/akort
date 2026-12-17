@@ -74,11 +74,6 @@ macro_rules! unsupported {
 
 unsupported!(
     create_project(CreateProjectRequest),
-    preview_import(PreviewImportRequest),
-    stage_import(StageImportRequest),
-    commit_import(CommitImportRequest),
-    cancel_import(CancelImportRequest),
-    remove_import(RemoveImportRequest),
     update_stage(UpdateStageRequest),
     ask_parent(AskParentRequest),
     escalate(EscalateRequest),
@@ -382,13 +377,26 @@ impl World {
         })
     }
 
-    fn emit_node(&mut self, node_id: &str) -> Option<v1::Ref> {
+    pub(crate) fn emit_node(&mut self, node_id: &str) -> Option<v1::Ref> {
         let rec = self.nodes.get_mut(node_id)?;
         rec.node.revision += 1;
         let node = rec.node.clone();
         let r = rref("plan_node", node_id, node.revision, &self.env_id);
         self.emit(Change::PlanNode(node));
         Some(r)
+    }
+
+    /// Mirrors daemon `grants::bump_scope`: a lock-scope change advances ownership, evidence and structure.
+    fn bump_scope(&mut self, node_id: &str) -> u64 {
+        let Some(rec) = self.nodes.get_mut(node_id) else {
+            return 0;
+        };
+        rec.node.evidence_revision += 1;
+        rec.node.structural_revision += 1;
+        rec.node.ownership_version += 1;
+        let version = rec.node.ownership_version;
+        self.emit_node(node_id);
+        version
     }
 
     fn emit_finding(&mut self, id: &str) -> Option<v1::Ref> {
@@ -1562,11 +1570,28 @@ impl Shared {
                 .nodes
                 .get_mut(&node_id)
                 .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+            let structure = |n: &v1::PlanNode| {
+                (
+                    n.owner.clone(),
+                    n.exclusive_resource.clone(),
+                    n.worktree_ref.clone(),
+                )
+            };
+            let before = structure(&rec.node);
             if !patch.owner.is_empty() {
                 rec.node.owner = patch.owner;
             }
             if patch.exclusive_resource.is_some() {
                 rec.node.exclusive_resource = patch.exclusive_resource;
+            }
+            if patch.worktree_ref.is_some() {
+                rec.node.worktree_ref = patch.worktree_ref;
+            }
+            if structure(&rec.node) != before {
+                rec.node.structural_revision += 1;
+            }
+            if rec.node.owner != before.0 || rec.node.worktree_ref != before.2 {
+                w.plan_w4.clear_adoption(&node_id);
             }
             let r = w.emit_node(&node_id).unwrap_or_default();
             Ok(Committed::completed(r))
@@ -1578,10 +1603,16 @@ impl Shared {
         self.command("grant_files", &req, req.meta.as_ref(), |w, ctx| {
             let node_id = w.node_target(ctx)?;
             let mut paths: Vec<String> = req.paths.clone();
+            if req.batch_ref.is_some() && !paths.is_empty() {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            let lane = &w.nodes[&node_id].node;
+            if req.ownership_version != lane.ownership_version {
+                let mut out = revision_conflict(lane.ownership_version);
+                out.winner = Some(w.r("plan_node", &node_id, lane.revision));
+                return Err(out);
+            }
             if req.batch_ref.is_some() {
-                if !paths.is_empty() {
-                    return Err(issue(v1::IssueCode::InvalidArgument));
-                }
                 let body = w.body_of_scoped(
                     &req.batch_ref,
                     v1::StagePurpose::FileGrantPaths,
@@ -1592,19 +1623,25 @@ impl Shared {
                     .map(str::to_owned)
                     .collect();
             }
-            paths.retain(|p| !p.is_empty());
-            paths.sort();
-            paths.dedup();
             if paths.is_empty() {
                 return Err(issue(v1::IssueCode::InvalidArgument));
             }
+            let mut paths = paths
+                .iter()
+                .map(|p| super::wave4_plan::canonical_scope(p))
+                .collect::<Option<Vec<String>>>()
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            paths.sort();
+            paths.dedup();
             let conflicts: Vec<v1::FileLock> = w
                 .file_locks
                 .values()
                 .filter(|l| {
                     l.repo_id == req.repo_id
-                        && paths.contains(&l.canonical_path)
                         && l.holder_lane_id != node_id
+                        && paths
+                            .iter()
+                            .any(|p| super::wave4_plan::paths_overlap(p, &l.canonical_path))
                 })
                 .cloned()
                 .collect();
@@ -1628,9 +1665,24 @@ impl Shared {
                 out.winner = first.r#ref.clone();
                 return Err(out);
             }
+            let new_paths: Vec<String> = paths
+                .iter()
+                .filter(|p| {
+                    !w.file_locks
+                        .values()
+                        .any(|l| l.repo_id == req.repo_id && &l.canonical_path == *p)
+                })
+                .cloned()
+                .collect();
             let grant = w.next_id("grant");
             let grant_ref = w.r("grant", &grant, 1);
-            for path in paths {
+            if new_paths.is_empty() {
+                return Ok(Committed::completed(grant_ref));
+            }
+            let structural = w.nodes[&node_id].node.structural_revision;
+            w.check_design_gate_for_grant(&node_id, &new_paths, structural + 1)?;
+            let version = w.bump_scope(&node_id);
+            for path in new_paths {
                 let id = w.next_id("lock");
                 w.file_locks.insert(
                     id.clone(),
@@ -1639,7 +1691,7 @@ impl Shared {
                         repo_id: req.repo_id.clone(),
                         canonical_path: path,
                         holder_lane_id: node_id.clone(),
-                        ownership_version: req.ownership_version,
+                        ownership_version: version,
                         grant_ref: Some(grant_ref.clone()),
                         acquired_at: ts(w.now),
                     },
@@ -1659,12 +1711,16 @@ impl Shared {
                 .filter(|(_, l)| ref_id(&l.grant_ref) == grant)
                 .map(|(id, _)| id.clone())
                 .collect();
-            if ids.is_empty() {
+            let Some(lane) = ids
+                .first()
+                .map(|id| w.file_locks[id].holder_lane_id.clone())
+            else {
                 return Err(issue(v1::IssueCode::NotFound));
-            }
+            };
             for id in ids {
                 w.file_locks.remove(&id);
             }
+            w.bump_scope(&lane);
             let r = w.r("grant", &grant, 2);
             w.emit(Change::Invalidated(w.r("file_lock", &grant, 2)));
             Ok(Committed::completed(r))
@@ -2166,6 +2222,7 @@ impl Shared {
                         .values()
                         .filter(|e| e.dependent_id == **id)
                         .all(|e| w.nodes.get(&e.prerequisite_id).is_none_or(|p| p.done))
+                        && w.check_design_gate(id).is_ok()
                 })
                 .map(|(id, _)| id.clone())
                 .collect();

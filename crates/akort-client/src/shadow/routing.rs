@@ -905,6 +905,7 @@ impl Shared {
                     turn_settled: false,
                 },
             );
+            w.plan_w4.record_owned_files(&id, &req.owned_files);
             w.update_agent(&req.parent_id, |rec| rec.agent.child_count += 1);
             w.repin(
                 &id,

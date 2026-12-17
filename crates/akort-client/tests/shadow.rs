@@ -90,12 +90,55 @@ async fn cursor_pagination_covers_every_collection() {
     walk!(c, list_imports, v1::ListImportsRequest::default(), |r| rid(
         &r.r#ref
     ));
+    let manifest_ref = Some(v1::Ref {
+        kind: "imports".into(),
+        id: "import-unknown".into(),
+        ..Default::default()
+    });
     walk!(
         c,
         list_import_items,
-        v1::ListImportItemsRequest::default(),
+        v1::ListImportItemsRequest {
+            manifest_ref: manifest_ref.clone(),
+            ..Default::default()
+        },
         |r| rid(&r.r#ref)
     );
+    for bad in [
+        None,
+        Some(v1::Ref {
+            kind: "projects".into(),
+            id: "import-unknown".into(),
+            ..Default::default()
+        }),
+    ] {
+        assert!(matches!(
+            c.list_import_items(v1::ListImportItemsRequest {
+                window: window(3, ""),
+                manifest_ref: bad,
+            })
+            .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+    }
+    let around = || {
+        let mut w = window(3, "").unwrap();
+        w.direction = Some(v1::Direction::Around as i32);
+        Some(w)
+    };
+    assert!(matches!(
+        c.list_imports(v1::ListImportsRequest { window: around() })
+            .await,
+        Err(ClientError::IncompatibleProtocol(_))
+    ));
+    assert!(matches!(
+        c.list_import_items(v1::ListImportItemsRequest {
+            window: around(),
+            manifest_ref,
+        })
+        .await,
+        Err(ClientError::IncompatibleProtocol(_))
+    ));
     assert_eq!(
         walk!(c, list_missions, v1::ListMissionsRequest::default(), |r| {
             rid(&r.r#ref)
@@ -1427,7 +1470,7 @@ async fn file_grants_and_compaction_are_atomic() {
                 0,
             ),
             repo_id: "atlas-app".into(),
-            ownership_version: 4,
+            ownership_version: 0,
             paths: vec![STREAM_RS.into(), "src/location/marker.rs".into()],
             batch_ref: None,
         })
@@ -3349,4 +3392,652 @@ async fn mark_done_refuses_any_attestation_it_cannot_persist() {
             .unwrap();
         assert_eq!(issue_code(&receipt), Some(v1::IssueCode::Unsupported));
     }
+}
+
+fn model_approval_binding(
+    role: &str,
+    model: &str,
+    account: &str,
+    generation: u64,
+    policy_revision: u64,
+) -> v1::ModelApprovalBinding {
+    v1::ModelApprovalBinding {
+        route_spec: r#"["shadow","","unspecified","shadow","default"]"#.into(),
+        selected_model: model.into(),
+        reasoning_effort: "<absent>".into(),
+        account_id: account.into(),
+        account_generation: generation,
+        policy_revision,
+        role_key: role.into(),
+    }
+}
+
+async fn request_resolution(
+    c: &std::sync::Arc<dyn AkortClient>,
+    request_id: &str,
+) -> Option<v1::RequestResolution> {
+    let rows = c
+        .list_requests(v1::ListRequestsRequest {
+            window: window(100, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    rows.into_iter()
+        .find(|r| rid(&r.r#ref) == request_id)
+        .and_then(|r| r.resolution)
+}
+
+#[tokio::test]
+async fn model_approval_once_scope_resolves_the_card_and_is_consumed() {
+    let (c, controls) = shadow();
+    let (role, model, account) = ("builder", "gpt-6.3-astra", "acct-shadow-once");
+    inject(
+        &controls,
+        ScenarioInput::SeedModelApprovalPending {
+            request_id: "appr-once-wire".into(),
+            agent_id: AGENT_MAP_VIEW.into(),
+            mission_id: MISSION_LIVE.into(),
+            role_key: role.into(),
+            model_key: model.into(),
+            account_id: account.into(),
+            account_generation: 1,
+            policy_revision: 1,
+        },
+    )
+    .await;
+    let dispatch = || {
+        controls.inject(ScenarioInput::CheckModelDispatch {
+            mission_id: MISSION_LIVE.into(),
+            role_key: role.into(),
+            model_key: model.into(),
+            account_id: account.into(),
+        })
+    };
+    assert!(
+        dispatch().await.is_err(),
+        "a pending approval does not authorize dispatch"
+    );
+    let approved = c
+        .approve_model(v1::ApproveModelRequest {
+            meta: meta(target(), 0),
+            request_id: "appr-once-wire".into(),
+            binding: Some(model_approval_binding(role, model, account, 1, 1)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&approved), v1::ReceiptPhase::Completed);
+    let resolution = request_resolution(&c, "appr-once-wire")
+        .await
+        .expect("resolution");
+    assert_eq!(
+        resolution.answer.and_then(|a| a.answer),
+        Some(v1::request_answer::Answer::Approval(
+            v1::ApprovalDecision::AllowOnce as i32
+        ))
+    );
+    dispatch()
+        .await
+        .expect("first dispatch consumes the once approval");
+    assert!(
+        dispatch().await.is_err(),
+        "a once approval is consumed after the first dispatch"
+    );
+
+    // The scenario-driver `once` scope behaves the same: one dispatch, no reusable grant.
+    inject(
+        &controls,
+        ScenarioInput::SeedModelApprovalPending {
+            request_id: "appr-once-scope".into(),
+            agent_id: AGENT_EVENTS.into(),
+            mission_id: MISSION_LIVE.into(),
+            role_key: role.into(),
+            model_key: model.into(),
+            account_id: "acct-shadow-once-scope".into(),
+            account_generation: 1,
+            policy_revision: 1,
+        },
+    )
+    .await;
+    inject(
+        &controls,
+        ScenarioInput::ApproveModelWithScope {
+            request_id: "appr-once-scope".into(),
+            scope: "once".into(),
+        },
+    )
+    .await;
+    controls
+        .inject(ScenarioInput::CheckModelDispatch {
+            mission_id: MISSION_LIVE.into(),
+            role_key: role.into(),
+            model_key: model.into(),
+            account_id: "acct-shadow-once-scope".into(),
+        })
+        .await
+        .expect("first dispatch succeeds");
+    assert!(
+        controls
+            .inject(ScenarioInput::CheckModelDispatch {
+                mission_id: MISSION_LIVE.into(),
+                role_key: role.into(),
+                model_key: model.into(),
+                account_id: "acct-shadow-once-scope".into(),
+            })
+            .await
+            .is_err(),
+        "once-scope grant is consumed"
+    );
+}
+
+#[tokio::test]
+async fn model_approval_mission_scope_is_mission_bound_and_staled_by_generation_and_policy() {
+    let (c, controls) = shadow();
+    let (role, model, account) = ("builder", "gpt-6.3-astra", "acct-shadow-mission");
+    inject(
+        &controls,
+        ScenarioInput::SeedModelApprovalPending {
+            request_id: "appr-mission".into(),
+            agent_id: AGENT_CLIENT.into(),
+            mission_id: MISSION_LIVE.into(),
+            role_key: role.into(),
+            model_key: model.into(),
+            account_id: account.into(),
+            account_generation: 1,
+            policy_revision: 1,
+        },
+    )
+    .await;
+    inject(
+        &controls,
+        ScenarioInput::ApproveModelWithScope {
+            request_id: "appr-mission".into(),
+            scope: "mission".into(),
+        },
+    )
+    .await;
+    let dispatch = |mission: &'static str, account: &'static str| {
+        controls.inject(ScenarioInput::CheckModelDispatch {
+            mission_id: mission.into(),
+            role_key: role.into(),
+            model_key: model.into(),
+            account_id: account.into(),
+        })
+    };
+    for _ in 0..3 {
+        dispatch(MISSION_LIVE, account)
+            .await
+            .expect("mission grant is reusable within its mission");
+    }
+    assert!(
+        dispatch(MISSION_SEARCH, account).await.is_err(),
+        "another mission is not covered"
+    );
+
+    // Bumping the account generation stales the grant.
+    inject(
+        &controls,
+        ScenarioInput::SetAccountGeneration {
+            account_id: account.into(),
+            generation: 2,
+        },
+    )
+    .await;
+    assert!(
+        dispatch(MISSION_LIVE, account).await.is_err(),
+        "a new account generation stales a mission grant"
+    );
+
+    // A fresh grant at generation 2 is staled by a policy revision bump.
+    let account2 = "acct-shadow-mission-policy";
+    inject(
+        &controls,
+        ScenarioInput::SeedModelApprovalPending {
+            request_id: "appr-mission-policy".into(),
+            agent_id: AGENT_CLIENT.into(),
+            mission_id: MISSION_LIVE.into(),
+            role_key: role.into(),
+            model_key: model.into(),
+            account_id: account2.into(),
+            account_generation: 1,
+            policy_revision: 1,
+        },
+    )
+    .await;
+    inject(
+        &controls,
+        ScenarioInput::ApproveModelWithScope {
+            request_id: "appr-mission-policy".into(),
+            scope: "mission".into(),
+        },
+    )
+    .await;
+    dispatch(MISSION_LIVE, account2)
+        .await
+        .expect("live grant at the current policy revision");
+    let bumped = c
+        .set_model_approval_policy(v1::SetModelApprovalPolicyRequest {
+            meta: meta(target(), 0),
+            policy: Some(v1::ModelApprovalPolicy {
+                role_key: role.into(),
+                model_key: model.into(),
+                require_owner_approval: true,
+                min_remaining_quota_pct: None,
+                policy_revision: 1,
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&bumped), v1::ReceiptPhase::Completed);
+    assert_eq!(bumped.revision, 2);
+    assert!(
+        dispatch(MISSION_LIVE, account2).await.is_err(),
+        "a new policy revision stales a mission grant"
+    );
+}
+
+#[tokio::test]
+async fn model_approval_role_scope_crosses_missions_and_is_staled_by_generation_and_policy() {
+    let (c, controls) = shadow();
+    let (role, model, account) = ("reviewer", "gpt-6.3-astra", "acct-shadow-role");
+    inject(
+        &controls,
+        ScenarioInput::SeedModelApprovalPending {
+            request_id: "appr-role".into(),
+            agent_id: AGENT_QUALITY.into(),
+            mission_id: MISSION_LIVE.into(),
+            role_key: role.into(),
+            model_key: model.into(),
+            account_id: account.into(),
+            account_generation: 1,
+            policy_revision: 1,
+        },
+    )
+    .await;
+    inject(
+        &controls,
+        ScenarioInput::ApproveModelWithScope {
+            request_id: "appr-role".into(),
+            scope: "role".into(),
+        },
+    )
+    .await;
+    let dispatch = |mission: &'static str, role: &'static str, account: &'static str| {
+        controls.inject(ScenarioInput::CheckModelDispatch {
+            mission_id: mission.into(),
+            role_key: role.into(),
+            model_key: model.into(),
+            account_id: account.into(),
+        })
+    };
+    for mission in [MISSION_LIVE, MISSION_SEARCH, MISSION_IMPORT] {
+        dispatch(mission, role, account)
+            .await
+            .expect("a role grant covers every mission");
+    }
+    assert!(
+        dispatch(MISSION_LIVE, "builder", account).await.is_err(),
+        "a different role is not covered"
+    );
+
+    inject(
+        &controls,
+        ScenarioInput::SetAccountGeneration {
+            account_id: account.into(),
+            generation: 2,
+        },
+    )
+    .await;
+    assert!(
+        dispatch(MISSION_LIVE, role, account).await.is_err(),
+        "a new account generation stales a role grant"
+    );
+
+    let account2 = "acct-shadow-role-policy";
+    inject(
+        &controls,
+        ScenarioInput::SeedModelApprovalPending {
+            request_id: "appr-role-policy".into(),
+            agent_id: AGENT_QUALITY.into(),
+            mission_id: MISSION_LIVE.into(),
+            role_key: role.into(),
+            model_key: model.into(),
+            account_id: account2.into(),
+            account_generation: 1,
+            policy_revision: 1,
+        },
+    )
+    .await;
+    inject(
+        &controls,
+        ScenarioInput::ApproveModelWithScope {
+            request_id: "appr-role-policy".into(),
+            scope: "role".into(),
+        },
+    )
+    .await;
+    dispatch(MISSION_SEARCH, role, account2)
+        .await
+        .expect("live role grant");
+    let bumped = c
+        .set_model_approval_policy(v1::SetModelApprovalPolicyRequest {
+            meta: meta(target(), 0),
+            policy: Some(v1::ModelApprovalPolicy {
+                role_key: role.into(),
+                model_key: model.into(),
+                require_owner_approval: true,
+                min_remaining_quota_pct: Some(10),
+                policy_revision: 1,
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&bumped), v1::ReceiptPhase::Completed);
+    assert_eq!(bumped.revision, 2);
+    assert!(
+        dispatch(MISSION_SEARCH, role, account2).await.is_err(),
+        "a new policy revision stales a role grant"
+    );
+}
+
+#[tokio::test]
+async fn model_approval_deny_resolves_card_and_later_decisions_conflict() {
+    let (c, controls) = shadow();
+    let (role, model, account) = ("builder", "gpt-6.3-astra", "acct-shadow-deny");
+    inject(
+        &controls,
+        ScenarioInput::SeedModelApprovalPending {
+            request_id: "appr-deny".into(),
+            agent_id: AGENT_PR_WATCH.into(),
+            mission_id: MISSION_LIVE.into(),
+            role_key: role.into(),
+            model_key: model.into(),
+            account_id: account.into(),
+            account_generation: 1,
+            policy_revision: 1,
+        },
+    )
+    .await;
+    let denied = c
+        .deny_model(v1::DenyModelRequest {
+            meta: meta(target(), 0),
+            request_id: "appr-deny".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&denied), v1::ReceiptPhase::Completed);
+    let resolution = request_resolution(&c, "appr-deny")
+        .await
+        .expect("resolution");
+    assert_eq!(
+        resolution.answer.and_then(|a| a.answer),
+        Some(v1::request_answer::Answer::Approval(
+            v1::ApprovalDecision::Deny as i32
+        ))
+    );
+    assert!(
+        controls
+            .inject(ScenarioInput::CheckModelDispatch {
+                mission_id: MISSION_LIVE.into(),
+                role_key: role.into(),
+                model_key: model.into(),
+                account_id: account.into(),
+            })
+            .await
+            .is_err(),
+        "a denied approval authorizes no dispatch"
+    );
+    let reapprove = c
+        .approve_model(v1::ApproveModelRequest {
+            meta: meta(target(), 0),
+            request_id: "appr-deny".into(),
+            binding: Some(model_approval_binding(role, model, account, 1, 1)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&reapprove), v1::ReceiptPhase::Rejected);
+    assert_eq!(
+        issue_code(&reapprove),
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    let redeny = c
+        .deny_model(v1::DenyModelRequest {
+            meta: meta(target(), 0),
+            request_id: "appr-deny".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&redeny), v1::ReceiptPhase::Rejected);
+    assert_eq!(issue_code(&redeny), Some(v1::IssueCode::RevisionConflict));
+}
+
+#[tokio::test]
+async fn pr_check_ids_are_collision_free_and_upserts_bump_revision_and_keep_log() {
+    let (c, controls) = shadow();
+    let beacon = c
+        .list_pr_checks(v1::ListPrChecksRequest {
+            window: window(20, ""),
+            pr_id: PR_92.into(),
+        })
+        .await
+        .unwrap()
+        .rows;
+    let ids: BTreeSet<String> = beacon.iter().map(|r| rid(&r.r#ref)).collect();
+    assert_eq!(
+        ids,
+        BTreeSet::from([
+            format!("check:v2:5:{PR_92}:build"),
+            format!("check:v2:5:{PR_92}:{BEACON_FAILING_CHECK}"),
+        ])
+    );
+    assert!(ids.iter().all(|id| !id.starts_with("check-")));
+    assert!(ids.iter().all(|id| id.starts_with("check:v2:5:pr-92:")));
+
+    let marker = |rows: &[v1::PrCheck]| {
+        rows.iter()
+            .find(|r| r.name == CHECK_REPLAY_KEEPS_MARKER)
+            .expect("marker check")
+            .clone()
+    };
+    let before = marker(
+        &c.list_pr_checks(v1::ListPrChecksRequest {
+            window: window(20, ""),
+            pr_id: PR_248.into(),
+        })
+        .await
+        .unwrap()
+        .rows,
+    );
+    assert_eq!(
+        rid(&before.r#ref),
+        format!("check:v2:6:{PR_248}:{CHECK_REPLAY_KEEPS_MARKER}")
+    );
+    assert_eq!(before.r#ref.as_ref().unwrap().revision, 1);
+    assert_eq!(rid(&before.log_ref), "tests/replay.rs:184");
+    inject(
+        &controls,
+        ScenarioInput::CiCheck {
+            pr_id: PR_92.into(),
+            check_name: "build".into(),
+            status: v1::CheckStatus::Success,
+        },
+    )
+    .await;
+    let bumped = c
+        .list_pr_checks(v1::ListPrChecksRequest {
+            window: window(20, ""),
+            pr_id: PR_92.into(),
+        })
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|r| r.name == "build")
+        .unwrap();
+    assert_eq!(rid(&bumped.r#ref), format!("check:v2:5:{PR_92}:build"));
+    assert_eq!(bumped.r#ref.as_ref().unwrap().revision, 2);
+    inject(
+        &controls,
+        ScenarioInput::CiCheck {
+            pr_id: PR_248.into(),
+            check_name: CHECK_REPLAY_KEEPS_MARKER.into(),
+            status: v1::CheckStatus::Failure,
+        },
+    )
+    .await;
+    let after = marker(
+        &c.list_pr_checks(v1::ListPrChecksRequest {
+            window: window(20, ""),
+            pr_id: PR_248.into(),
+        })
+        .await
+        .unwrap()
+        .rows,
+    );
+    assert_eq!(after.r#ref.as_ref().unwrap().revision, 2);
+    assert_eq!(rid(&after.log_ref), "tests/replay.rs:184");
+}
+
+#[tokio::test]
+async fn update_service_commands_are_owner_only_unsupported_and_replayable() {
+    let (c, _controls) = shadow();
+    assert!(matches!(
+        c.get_update_status(v1::GetUpdateStatusRequest {
+            target: Some(target()),
+        })
+        .await,
+        Err(ClientError::IncompatibleProtocol(_))
+    ));
+
+    macro_rules! assert_update_command {
+        ($method:ident, $request:expr) => {{
+            let request = $request;
+            let first = c.$method(request.clone()).await.unwrap();
+            assert_eq!(phase(&first), v1::ReceiptPhase::Rejected);
+            assert_eq!(issue_code(&first), Some(v1::IssueCode::Unsupported));
+            let replay = c.$method(request.clone()).await.unwrap();
+            assert_eq!(replay, first, "same id and payload replays identically");
+
+            let mut spoofed = request.clone();
+            spoofed.meta.as_mut().unwrap().device_id = "device-spoofed".into();
+            let denied = c.$method(spoofed).await;
+            assert!(
+                matches!(denied, Err(ClientError::Unauthorized(_))),
+                "spoofed device rejected: {denied:?}"
+            );
+
+            let mut unknown_env = request.clone();
+            let fresh = meta(target(), 0).unwrap().client_request_id;
+            let m = unknown_env.meta.as_mut().unwrap();
+            m.client_request_id = fresh;
+            m.target = Some(v1::Target {
+                environment_id: "env-unknown".into(),
+                ..Default::default()
+            });
+            let missing = c.$method(unknown_env).await.unwrap();
+            assert_eq!(phase(&missing), v1::ReceiptPhase::Rejected);
+            assert_eq!(issue_code(&missing), Some(v1::IssueCode::NotFound));
+        }};
+    }
+
+    assert_update_command!(
+        check_for_update,
+        v1::CheckForUpdateRequest {
+            meta: meta(target(), 0),
+            manifest_url: None,
+        }
+    );
+    assert_update_command!(
+        stage_update,
+        v1::StageUpdateRequest {
+            meta: meta(target(), 0),
+            version: "1.2.3".into(),
+        }
+    );
+    assert_update_command!(
+        apply_update,
+        v1::ApplyUpdateRequest {
+            meta: meta(target(), 0),
+            version: "1.2.3".into(),
+            apply_target: None,
+            drain_mode: None,
+            grace_secs: None,
+        }
+    );
+    assert_update_command!(
+        cancel_update,
+        v1::CancelUpdateRequest {
+            meta: meta(target(), 0),
+            version: None,
+        }
+    );
+    assert_update_command!(
+        set_update_policy,
+        v1::SetUpdatePolicyRequest {
+            meta: meta(target(), 0),
+            policy: Some(v1::UpdatePolicy {
+                auto_check: true,
+                auto_stage: false,
+                channel: Some(v1::UpdateChannel::Stable as i32),
+                drain_grace_secs: 30,
+                manifest_url: None,
+            }),
+        }
+    );
+}
+
+#[tokio::test]
+async fn signed_forwarding_refuses_owner_only_paths_without_recording_a_receipt() {
+    use akort_client::mesh::{ForwardOptions, sign_forwarded_command};
+    use akort_client::{Command, DeviceSigner, PairingInput, ShadowBackend};
+
+    let (backend, controls) = ShadowBackend::atlas();
+    let client = backend.with_device_id(DEVICE);
+    let offer = client
+        .create_pairing_offer(v1::CreatePairingOfferRequest {
+            requested_scopes: vec!["forward".into(), "read".into(), "write".into()],
+            ..Default::default()
+        })
+        .await
+        .expect("offer");
+    client
+        .pair_with_offer(PairingInput::Qr(offer.qr.expect("qr")))
+        .await
+        .expect("pair");
+    let signer = DeviceSigner::new(client.device_keys(), DEVICE, "principal-owner", ENV_LOCAL);
+    let now = controls.now().timestamp_millis() as u64;
+    let command = Command::RevokeDevice(v1::RevokeDeviceRequest {
+        meta: meta(target(), 0),
+        device_id: "device-someone-else".into(),
+    });
+    let request_id = command.client_request_id().to_owned();
+    let envelope = sign_forwarded_command(
+        &signer,
+        &command,
+        ForwardOptions {
+            operation_scope: "write",
+            dispatch_fence: 0,
+            expires_at_ms: now + 60_000,
+        },
+        now,
+    )
+    .expect("sign");
+    let refused = client.forward_signed_command(envelope).await;
+    assert!(
+        matches!(&refused, Err(ClientError::Unauthorized(message)) if message.contains("forwardable")),
+        "owner-only path must be refused by the forward allowlist: {refused:?}"
+    );
+    assert_eq!(controls.dispatch_count("revoke_device"), 0);
+    let lookup = client
+        .get_receipt(v1::ReceiptQuery {
+            environment_id: ENV_LOCAL.into(),
+            device_id: DEVICE.into(),
+            client_request_id: request_id,
+        })
+        .await
+        .expect("receipt lookup");
+    assert!(
+        matches!(lookup.lookup, Some(v1::receipt_lookup::Lookup::Absent(_))),
+        "refused forward records no receipt: {lookup:?}"
+    );
 }

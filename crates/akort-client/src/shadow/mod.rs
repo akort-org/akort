@@ -8,6 +8,8 @@ mod mesh;
 mod recovery;
 mod routing;
 mod search;
+mod wave4_governance;
+mod wave4_plan;
 mod world;
 
 use std::collections::BTreeMap;
@@ -78,6 +80,7 @@ pub(crate) struct Ctx {
 /// A handler's committed result; rejections are returned as `Err(Issue)` before any mutation.
 pub(crate) struct Committed {
     pub phase: v1::ReceiptPhase,
+    pub revision: u64,
     pub result: Option<v1::Ref>,
 }
 
@@ -85,13 +88,23 @@ impl Committed {
     pub fn completed(result: v1::Ref) -> Self {
         Self {
             phase: v1::ReceiptPhase::Completed,
+            revision: result.revision,
             result: Some(result),
+        }
+    }
+
+    pub fn completed_without_result(revision: u64) -> Self {
+        Self {
+            phase: v1::ReceiptPhase::Completed,
+            revision,
+            result: None,
         }
     }
 
     pub fn accepted(result: v1::Ref) -> Self {
         Self {
             phase: v1::ReceiptPhase::Accepted,
+            revision: result.revision,
             result: Some(result),
         }
     }
@@ -406,7 +419,7 @@ impl Shared {
                     client_request_id: ctx.request_id.clone(),
                     target: Some(ctx.target.clone()),
                     phase: Some(committed.phase as i32),
-                    revision: committed.result.as_ref().map_or(0, |r| r.revision),
+                    revision: committed.revision,
                     committed_at: None,
                     result: committed.result,
                     issue: None,
@@ -513,7 +526,7 @@ impl Shared {
     }
 }
 
-fn shadow_stub<T>(method: &'static str) -> Result<T, ClientError> {
+pub(super) fn shadow_stub<T>(method: &'static str) -> Result<T, ClientError> {
     Err(ClientError::IncompatibleProtocol(format!(
         "{method} unsupported by shadow"
     )))
@@ -532,9 +545,6 @@ macro_rules! impl_shadow_stubs {
 }
 
 impl_shadow_stubs! {
-    list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
-    create_thread_read_grant(CreateThreadReadGrantRequest) -> Receipt;
-    revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt;
     open_wave(OpenWaveRequest) -> Receipt;
     seal_wave(SealWaveRequest) -> Receipt;
     notify_watcher_parent(NotifyWatcherParentRequest) -> Receipt;
@@ -542,21 +552,6 @@ impl_shadow_stubs! {
     get_scope(Target) -> LeadScope;
     check_scope_criteria(Target) -> ScopeCriteriaReport;
     update_scope(UpdateScopeRequest) -> Receipt;
-    adopt_agent(AdoptAgentRequest) -> Receipt;
-    attach_design(AttachDesignRequest) -> Receipt;
-    get_design_gate(Target) -> DesignGate;
-    approve_design(ApproveDesignRequest) -> Receipt;
-    revise_design(ReviseDesignRequest) -> Receipt;
-    waive_design_gate(WaiveDesignGateRequest) -> Receipt;
-    get_model_approval_policy(GetModelApprovalPolicyRequest) -> ModelApprovalPolicy;
-    set_model_approval_policy(SetModelApprovalPolicyRequest) -> Receipt;
-    approve_model(ApproveModelRequest) -> Receipt;
-    deny_model(DenyModelRequest) -> Receipt;
-    list_account_sources(ListAccountSourcesRequest) -> ListAccountSourcesResponse;
-    add_account_source(AddAccountSourceRequest) -> Receipt;
-    update_account_source(UpdateAccountSourceRequest) -> Receipt;
-    remove_account_source(RemoveAccountSourceRequest) -> Receipt;
-    reorder_account_sources(ReorderAccountSourcesRequest) -> Receipt;
     declare_resource(DeclareResourceRequest) -> Receipt;
     list_tab_bindings(ListTabBindingsRequest) -> ListTabBindingsResponse;
     bind_tab(BindTabRequest) -> Receipt;
@@ -564,12 +559,6 @@ impl_shadow_stubs! {
     invoke_browser_tool(BrowserToolRequest) -> BrowserToolResponse;
     mint_bridge_token(MintBridgeTokenRequest) -> MintBridgeTokenResponse;
     revoke_bridge_token(RevokeBridgeTokenRequest) -> Receipt;
-    get_update_status(GetUpdateStatusRequest) -> UpdateStatus;
-    check_for_update(CheckForUpdateRequest) -> Receipt;
-    stage_update(StageUpdateRequest) -> Receipt;
-    apply_update(ApplyUpdateRequest) -> Receipt;
-    cancel_update(CancelUpdateRequest) -> Receipt;
-    set_update_policy(SetUpdatePolicyRequest) -> Receipt;
 }
 
 macro_rules! impl_shadow_client {
