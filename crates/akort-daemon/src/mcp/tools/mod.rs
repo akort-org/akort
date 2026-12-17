@@ -18,6 +18,7 @@ mod cross_read;
 mod handlers;
 pub(crate) mod next_step;
 mod schema;
+pub(crate) mod spawn;
 #[cfg(test)]
 mod tests;
 mod wave3c;
