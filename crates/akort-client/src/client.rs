@@ -330,6 +330,12 @@ pub fn fetch_artifact_request(
     expected_sha256: impl Into<String>,
     offset: u64,
 ) -> Result<v1::FetchArtifactRequest, ClientError> {
+    if offset > 0 {
+        return Err(ClientError::InvalidArgument(
+            "fetch_artifact requires offset == 0; resumed fetches require retained prefix verification"
+                .into(),
+        ));
+    }
     let artifact_id = crate::command::require_nonempty("artifact_id", artifact_id)?;
     let expected_sha256 = expected_sha256.into();
     akort_proto::validate_sha256("expected_sha256", &expected_sha256)?;
@@ -345,6 +351,19 @@ pub fn list_transcript_bounded_request(
     window: v1::Window,
     bounds: v1::TranscriptReadBounds,
 ) -> Result<v1::ListTranscriptRequest, ClientError> {
+    let target = window.target.as_ref();
+    let thread_id = target
+        .and_then(|t| t.thread_id.as_deref())
+        .filter(|id| !id.trim().is_empty());
+    let entity_id = target
+        .and_then(|t| t.entity_id.as_deref())
+        .filter(|id| !id.trim().is_empty());
+    if thread_id.is_some() == entity_id.is_some() {
+        return Err(ClientError::InvalidArgument(
+            "exactly one non-empty window.target.thread_id or window.target.entity_id is required"
+                .into(),
+        ));
+    }
     akort_proto::validate_transcript_read(&bounds)?;
     Ok(v1::ListTranscriptRequest {
         window: Some(window),
@@ -424,9 +443,10 @@ pub fn list_import_items_request(
 ) -> Result<v1::ListImportItemsRequest, ClientError> {
     Ok(v1::ListImportItemsRequest {
         window: Some(window),
-        manifest_ref: Some(crate::command::require_ref_id(
+        manifest_ref: Some(crate::command::require_ref_kind(
             "manifest_ref",
             manifest_ref,
+            &["imports"],
         )?),
     })
 }
@@ -723,10 +743,14 @@ mod tests {
 
     #[test]
     fn wave4_request_builders_validate_their_inputs() {
-        let fetch = fetch_artifact_request(target(), "artifact-1", digest(), 7).unwrap();
+        let fetch = fetch_artifact_request(target(), "artifact-1", digest(), 0).unwrap();
         assert_eq!(fetch.artifact_id, "artifact-1");
         assert_eq!(fetch.expected_sha256, digest());
-        assert_eq!(fetch.offset, 7);
+        assert_eq!(fetch.offset, 0);
+        assert!(matches!(
+            fetch_artifact_request(target(), "artifact-1", digest(), 7),
+            Err(ClientError::InvalidArgument(_))
+        ));
         assert!(matches!(
             fetch_artifact_request(target(), "", digest(), 0),
             Err(ClientError::InvalidArgument(_))
@@ -737,19 +761,55 @@ mod tests {
         ));
 
         let window = v1::Window::default();
-        let bounded = list_transcript_bounded_request(
-            window.clone(),
-            v1::TranscriptReadBounds {
-                start: Some(v1::transcript_read_bounds::Start::Tail(2)),
-                max_tokens: Some(100),
-                max_items: Some(10),
-            },
-        )
-        .unwrap();
+        let thread_window = v1::Window {
+            target: Some(v1::Target {
+                thread_id: Some("thread-1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let entity_window = v1::Window {
+            target: Some(v1::Target {
+                entity_id: Some("agent-1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let both_window = v1::Window {
+            target: Some(v1::Target {
+                thread_id: Some("thread-1".into()),
+                entity_id: Some("agent-1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let empty_thread_window = v1::Window {
+            target: Some(v1::Target {
+                thread_id: Some("  ".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let valid_bounds = || v1::TranscriptReadBounds {
+            start: Some(v1::transcript_read_bounds::Start::Tail(2)),
+            max_tokens: Some(100),
+            max_items: Some(10),
+        };
+        let bounded = list_transcript_bounded_request(thread_window, valid_bounds()).unwrap();
         assert_eq!(bounded.bounds.unwrap().max_items, Some(10));
+        assert!(list_transcript_bounded_request(entity_window, valid_bounds()).is_ok());
+        assert!(list_transcript_bounded_request(window.clone(), valid_bounds()).is_err());
+        assert!(list_transcript_bounded_request(both_window, valid_bounds()).is_err());
+        assert!(list_transcript_bounded_request(empty_thread_window, valid_bounds()).is_err());
         assert!(
             list_transcript_bounded_request(
-                window.clone(),
+                v1::Window {
+                    target: Some(v1::Target {
+                        thread_id: Some("thread-1".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
                 v1::TranscriptReadBounds {
                     max_items: Some(akort_proto::MAX_TRANSCRIPT_READ_ITEMS + 1),
                     ..Default::default()
@@ -759,7 +819,13 @@ mod tests {
         );
         assert!(
             list_transcript_bounded_request(
-                window.clone(),
+                v1::Window {
+                    target: Some(v1::Target {
+                        thread_id: Some("thread-1".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
                 v1::TranscriptReadBounds {
                     max_tokens: Some(0),
                     ..Default::default()
@@ -814,6 +880,28 @@ mod tests {
         assert!(list_review_guide_request(window.clone(), "").is_err());
         assert!(list_import_items_request(window.clone(), import_ref()).is_ok());
         assert!(list_import_items_request(window.clone(), v1::Ref::default()).is_err());
+        assert!(
+            list_import_items_request(
+                window.clone(),
+                v1::Ref {
+                    kind: "projects".into(),
+                    id: "import-1".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            list_import_items_request(
+                window.clone(),
+                v1::Ref {
+                    kind: "imports".into(),
+                    id: "  ".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
         assert_eq!(
             list_account_sources_request(window.clone()).window,
             Some(window.clone())

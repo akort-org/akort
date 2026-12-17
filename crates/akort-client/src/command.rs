@@ -209,6 +209,41 @@ pub(crate) fn require_ref_id(
     Ok(reference)
 }
 
+pub(crate) fn require_ref_kind(
+    field: &'static str,
+    reference: v1::Ref,
+    allowed: &[&str],
+) -> Result<v1::Ref, ClientError> {
+    let reference = require_ref_id(field, reference)?;
+    if !allowed.contains(&reference.kind.as_str()) {
+        return Err(ClientError::InvalidArgument(format!(
+            "{field}.kind must be one of: {}",
+            allowed.join(", ")
+        )));
+    }
+    Ok(reference)
+}
+
+fn require_meta_entity_id(meta: &Option<v1::CommandMeta>) -> Result<(), ClientError> {
+    let meta = meta
+        .as_ref()
+        .ok_or_else(|| ClientError::InvalidArgument("meta is required".into()))?;
+    let target = meta
+        .target
+        .as_ref()
+        .ok_or_else(|| ClientError::InvalidArgument("meta.target is required".into()))?;
+    if target
+        .entity_id
+        .as_deref()
+        .is_none_or(|id| id.trim().is_empty())
+    {
+        return Err(ClientError::InvalidArgument(
+            "meta.target.entity_id is required".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Command {
     pub fn update_scope(
         meta: Option<v1::CommandMeta>,
@@ -661,7 +696,11 @@ impl Command {
     ) -> Result<Self, ClientError> {
         Ok(Self::StageImport(v1::StageImportRequest {
             meta,
-            manifest_ref: Some(require_ref_id("manifest_ref", manifest_ref)?),
+            manifest_ref: Some(require_ref_kind(
+                "manifest_ref",
+                manifest_ref,
+                &["imports"],
+            )?),
             duplicate_policy: Some(duplicate_policy as i32),
         }))
     }
@@ -672,7 +711,11 @@ impl Command {
     ) -> Result<Self, ClientError> {
         Ok(Self::CommitImport(v1::CommitImportRequest {
             meta,
-            manifest_ref: Some(require_ref_id("manifest_ref", manifest_ref)?),
+            manifest_ref: Some(require_ref_kind(
+                "manifest_ref",
+                manifest_ref,
+                &["imports"],
+            )?),
         }))
     }
 
@@ -682,7 +725,11 @@ impl Command {
     ) -> Result<Self, ClientError> {
         Ok(Self::CancelImport(v1::CancelImportRequest {
             meta,
-            manifest_ref: Some(require_ref_id("manifest_ref", manifest_ref)?),
+            manifest_ref: Some(require_ref_kind(
+                "manifest_ref",
+                manifest_ref,
+                &["imports"],
+            )?),
         }))
     }
 
@@ -692,7 +739,27 @@ impl Command {
     ) -> Result<Self, ClientError> {
         Ok(Self::RemoveImport(v1::RemoveImportRequest {
             meta,
-            copy_ref: Some(require_ref_id("copy_ref", copy_ref)?),
+            copy_ref: Some(require_ref_kind(
+                "copy_ref",
+                copy_ref,
+                &["projects", "threads"],
+            )?),
+        }))
+    }
+
+    pub fn unlink_pr(meta: Option<v1::CommandMeta>) -> Result<Self, ClientError> {
+        require_meta_entity_id(&meta)?;
+        Ok(Self::UnlinkPr(v1::UnlinkPrRequest { meta }))
+    }
+
+    pub fn withdraw_merge(
+        meta: Option<v1::CommandMeta>,
+        head_sha: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        require_meta_entity_id(&meta)?;
+        Ok(Self::WithdrawMerge(v1::WithdrawMergeRequest {
+            meta,
+            head_sha: require_nonempty("head_sha", head_sha)?,
         }))
     }
 
@@ -769,6 +836,18 @@ mod tests {
     fn meta() -> Option<v1::CommandMeta> {
         Some(v1::CommandMeta {
             expected_revision: 3,
+            ..Default::default()
+        })
+    }
+
+    fn entity_meta(entity_id: &str) -> Option<v1::CommandMeta> {
+        Some(v1::CommandMeta {
+            expected_revision: 3,
+            target: Some(v1::Target {
+                environment_id: "env-1".into(),
+                entity_id: Some(entity_id.into()),
+                ..Default::default()
+            }),
             ..Default::default()
         })
     }
@@ -859,6 +938,14 @@ mod tests {
         v1::Ref {
             kind: "imports".into(),
             id: "import-1".into(),
+            ..Default::default()
+        }
+    }
+
+    fn copy_ref(kind: &str) -> v1::Ref {
+        v1::Ref {
+            kind: kind.into(),
+            id: "copy-1".into(),
             ..Default::default()
         }
     }
@@ -985,7 +1072,10 @@ mod tests {
         );
         assert_round_trip(Command::commit_import(meta(), import_ref()).unwrap());
         assert_round_trip(Command::cancel_import(meta(), import_ref()).unwrap());
-        assert_round_trip(Command::remove_import(meta(), import_ref()).unwrap());
+        assert_round_trip(Command::remove_import(meta(), copy_ref("projects")).unwrap());
+        assert_round_trip(Command::remove_import(meta(), copy_ref("threads")).unwrap());
+        assert_round_trip(Command::unlink_pr(entity_meta("pr-1")).unwrap());
+        assert_round_trip(Command::withdraw_merge(entity_meta("pr-1"), git_sha()).unwrap());
         assert_round_trip(Command::generate_guide(meta(), git_sha()).unwrap());
         assert_round_trip(Command::generate_guide(meta(), "").unwrap());
         let answer =
@@ -1076,6 +1166,45 @@ mod tests {
         assert!(Command::commit_import(meta(), empty_ref.clone()).is_err());
         assert!(Command::cancel_import(meta(), empty_ref.clone()).is_err());
         assert!(Command::remove_import(meta(), empty_ref).is_err());
+        let wrong_kind_import = v1::Ref {
+            kind: "projects".into(),
+            id: "import-1".into(),
+            ..Default::default()
+        };
+        assert!(
+            Command::stage_import(meta(), wrong_kind_import.clone(), v1::DuplicatePolicy::Skip)
+                .is_err()
+        );
+        assert!(Command::commit_import(meta(), wrong_kind_import.clone()).is_err());
+        assert!(Command::cancel_import(meta(), wrong_kind_import).is_err());
+        let wrong_kind_copy = v1::Ref {
+            kind: "imports".into(),
+            id: "copy-1".into(),
+            ..Default::default()
+        };
+        assert!(Command::remove_import(meta(), wrong_kind_copy).is_err());
+        let empty_id_copy = v1::Ref {
+            kind: "projects".into(),
+            id: "  ".into(),
+            ..Default::default()
+        };
+        assert!(Command::remove_import(meta(), empty_id_copy).is_err());
+        assert!(Command::unlink_pr(None).is_err());
+        assert!(Command::unlink_pr(meta()).is_err());
+        assert!(
+            Command::unlink_pr(Some(v1::CommandMeta {
+                target: Some(v1::Target {
+                    entity_id: Some(" ".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .is_err()
+        );
+        assert!(Command::withdraw_merge(entity_meta("pr-1"), "").is_err());
+        assert!(Command::withdraw_merge(entity_meta("pr-1"), " ").is_err());
+        assert!(Command::withdraw_merge(meta(), git_sha()).is_err());
+        assert!(Command::withdraw_merge(None, git_sha()).is_err());
         assert!(Command::generate_guide(meta(), "not-a-sha").is_err());
         let mut patch = v1::LeadScopePatch {
             clear_plan_node_id: true,

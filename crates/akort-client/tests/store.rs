@@ -656,8 +656,8 @@ mod wave4 {
 
     use akort_client::shadow::atlas::*;
     use akort_client::{
-        AkortClient, AkortStore, ArtifactStream, ClientError, Command, ConnectionState,
-        DeviceScope, DeviceStorage, Inbound, InterestPhase, LocalBatch, LocalState,
+        AkortClient, AkortStore, ArtifactStream, ClientError, Collection, Command, ConnectionState,
+        DeviceScope, DeviceStorage, Inbound, InterestPhase, InterestSpec, LocalBatch, LocalState,
         MemoryDeviceStorage, PendingIntent, Rpc, ShadowBackend, StoreSnapshot, v1,
     };
     use parking_lot::Mutex;
@@ -699,11 +699,15 @@ mod wave4 {
         silent_resubscribe: AtomicBool,
         responses: Mutex<MockResponses>,
         fetch_calls: AtomicUsize,
+        call_seq: watch::Sender<usize>,
+        read_holds: Mutex<Vec<(String, oneshot::Receiver<()>)>>,
+        page_size: AtomicUsize,
     }
 
     impl Default for MockState {
         fn default() -> Self {
             let (subscribe_count, _) = watch::channel(0);
+            let (call_seq, _) = watch::channel(0);
             Self {
                 calls: Mutex::new(Vec::new()),
                 subscribes: Mutex::new(Vec::new()),
@@ -713,15 +717,76 @@ mod wave4 {
                 silent_resubscribe: AtomicBool::new(false),
                 responses: Mutex::new(MockResponses::default()),
                 fetch_calls: AtomicUsize::new(0),
+                call_seq,
+                read_holds: Mutex::new(Vec::new()),
+                page_size: AtomicUsize::new(0),
             }
         }
     }
 
     impl MockState {
         fn record(&self, method: &str, payload: &[u8]) {
-            self.calls
-                .lock()
-                .push((method.to_owned(), payload.to_vec()));
+            let len = {
+                let mut calls = self.calls.lock();
+                calls.push((method.to_owned(), payload.to_vec()));
+                calls.len()
+            };
+            self.call_seq.send_replace(len);
+        }
+
+        /// Parks the next `method` read until the returned sender fires; the response is captured at call time.
+        fn hold_read(&self, method: &str) -> oneshot::Sender<()> {
+            let (tx, rx) = oneshot::channel();
+            self.read_holds.lock().push((method.to_owned(), rx));
+            tx
+        }
+
+        async fn wait_held(&self, method: &str) {
+            let held = {
+                let mut holds = self.read_holds.lock();
+                holds
+                    .iter()
+                    .position(|(name, _)| name == method)
+                    .map(|i| holds.remove(i).1)
+            };
+            if let Some(rx) = held {
+                let _ = rx.await;
+            }
+        }
+
+        /// Serves `rows` one `page_size` slice at a time, keyed by a numeric offset token.
+        fn page<T>(&self, mut rows: Vec<T>, token: &str) -> (Vec<T>, Option<v1::PageInfo>) {
+            let size = self.page_size.load(Ordering::SeqCst);
+            if size == 0 {
+                return (rows, None);
+            }
+            let start = token.parse::<usize>().unwrap_or(0).min(rows.len());
+            let end = (start + size).min(rows.len());
+            let has_more = end < rows.len();
+            let page: Vec<T> = rows.drain(start..end).collect();
+            let info = v1::PageInfo {
+                next_page_token: if has_more {
+                    end.to_string()
+                } else {
+                    String::new()
+                },
+                has_more,
+                total_count_hint: None,
+            };
+            (page, Some(info))
+        }
+
+        async fn wait_for_calls(&self, method: &str, count: usize) {
+            let mut rx = self.call_seq.subscribe();
+            loop {
+                rx.borrow_and_update();
+                if self.call_count(method) >= count {
+                    return;
+                }
+                within(rx.changed())
+                    .await
+                    .expect("mock call sender dropped");
+            }
         }
 
         fn recorded(&self, method: &str) -> Vec<Vec<u8>> {
@@ -820,6 +885,13 @@ mod wave4 {
         "a".repeat(64)
     }
 
+    fn thread_target() -> v1::Target {
+        v1::Target {
+            thread_id: Some(THREAD_COORDINATOR.into()),
+            ..target()
+        }
+    }
+
     fn account_source(id: &str, generation: u64, priority: u32) -> v1::AccountSource {
         v1::AccountSource {
             r#ref: ref_of("account_source", id, generation),
@@ -882,7 +954,7 @@ mod wave4 {
 
     fn manifest(id: &str) -> v1::ImportManifest {
         v1::ImportManifest {
-            r#ref: ref_of("import_manifest", id, 1),
+            r#ref: ref_of("imports", id, 1),
             source_ref: ref_of("imports", "src-1", 1),
             status: Some(v1::ImportStatus::Previewed as i32),
             item_count: 2,
@@ -1015,6 +1087,40 @@ mod wave4 {
         };
     }
 
+    macro_rules! mock_paged_methods {
+        ($( $method:ident($req:ident) -> $resp:ident; )*) => {
+            $(
+                fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
+                    let state = self.state.clone();
+                    let payload = request.encode_to_vec();
+                    let token = request
+                        .window
+                        .as_ref()
+                        .and_then(|w| w.page.as_ref())
+                        .map(|p| p.page_token.clone())
+                        .unwrap_or_default();
+                    let response = state.responses.lock().$method.clone();
+                    state.record(stringify!($method), &payload);
+                    Box::pin(async move {
+                        state.wait_held(stringify!($method)).await;
+                        match response {
+                            Some(Ok(mut full)) => {
+                                let (rows, page) = state.page(std::mem::take(&mut full.rows), &token);
+                                full.rows = rows;
+                                if page.is_some() {
+                                    full.page = page;
+                                }
+                                Ok(full)
+                            }
+                            Some(Err(error)) => Err(error),
+                            None => Ok(Default::default()),
+                        }
+                    })
+                }
+            )*
+        };
+    }
+
     impl AkortClient for MockClient {
         delegate_unary! {
             list_projects(ListProjectsRequest) -> ListProjectsResponse; list_missions(ListMissionsRequest) -> ListMissionsResponse; list_waves(ListWavesRequest) -> ListWavesResponse; list_markers(ListMarkersRequest) -> ListMarkersResponse;
@@ -1091,14 +1197,17 @@ mod wave4 {
             generate_guide(GenerateGuideRequest);
         }
 
+        mock_paged_methods! {
+            list_account_sources(ListAccountSourcesRequest) -> ListAccountSourcesResponse;
+            list_imports(ListImportsRequest) -> ListImportsResponse;
+            list_import_items(ListImportItemsRequest) -> ListImportItemsResponse;
+            list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse;
+            list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
+            list_tab_bindings(ListTabBindingsRequest) -> ListTabBindingsResponse;
+        }
+
         mock_response_methods! {
-            list_account_sources(ListAccountSourcesRequest) -> ListAccountSourcesResponse, Ok(v1::ListAccountSourcesResponse::default());
-            list_imports(ListImportsRequest) -> ListImportsResponse, Ok(v1::ListImportsResponse::default());
-            list_import_items(ListImportItemsRequest) -> ListImportItemsResponse, Ok(v1::ListImportItemsResponse::default());
-            list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse, Ok(v1::ListReviewGuideResponse::default());
-            list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse, Ok(v1::ListThreadReadGrantsResponse::default());
-            list_tab_bindings(ListTabBindingsRequest) -> ListTabBindingsResponse, Ok(v1::ListTabBindingsResponse::default());
-            get_update_status(GetUpdateStatusRequest) -> UpdateStatus, Ok(v1::UpdateStatus::default());
+            get_update_status(GetUpdateStatusRequest) -> UpdateStatus, Ok(update_status());
             get_model_approval_policy(GetModelApprovalPolicyRequest) -> ModelApprovalPolicy, Ok(v1::ModelApprovalPolicy::default());
             list_transcript(ListTranscriptRequest) -> ListTranscriptResponse, Ok(v1::ListTranscriptResponse::default());
             lane_inspect(Target) -> LaneInspection, Ok(v1::LaneInspection::default());
@@ -1290,8 +1399,8 @@ mod wave4 {
     #[tokio::test]
     async fn wave4_hydration_rebases_on_real_errors() {
         for error in [
-            ClientError::Unauthorized("denied".into()),
             ClientError::Transport("offline".into()),
+            ClientError::NotFound("gone".into()),
         ] {
             let (client, state) = mock_with_state();
             state.responses.lock().list_imports = Some(Err(error.clone()));
@@ -1492,6 +1601,7 @@ mod wave4 {
         done(store.set_model_approval_policy(new_policy.clone())).await;
         let request: v1::SetModelApprovalPolicyRequest =
             last_decoded(&state, "set_model_approval_policy");
+        assert_eq!(request.meta.unwrap().expected_revision, 2);
         assert_eq!(request.policy.unwrap(), new_policy);
 
         let binding = model_binding();
@@ -1602,6 +1712,7 @@ mod wave4 {
 
         done(store.update_scope(
             AGENT_LOCATION_STREAM,
+            MISSION_LIVE,
             3,
             v1::LeadScopePatch {
                 objective: Some("Ship the map".into()),
@@ -1617,10 +1728,12 @@ mod wave4 {
         );
         let meta = request.meta.unwrap();
         assert_eq!(meta.expected_revision, 3);
+        let scope_target = meta.target.unwrap();
         assert_eq!(
-            meta.target.unwrap().entity_id.as_deref(),
+            scope_target.entity_id.as_deref(),
             Some(AGENT_LOCATION_STREAM)
         );
+        assert_eq!(scope_target.mission_id.as_deref(), Some(MISSION_LIVE));
 
         done(store.open_wave(
             AGENT_LOCATION_STREAM,
@@ -1842,7 +1955,7 @@ mod wave4 {
         assert_eq!(manifests.len(), 2);
         assert_eq!(store.snapshot().import_manifests.len(), 2);
 
-        let manifest_ref = ref_of("import_manifest", "imp-1", 1).unwrap();
+        let manifest_ref = ref_of("imports", "imp-1", 1).unwrap();
         let rejected_before = store.snapshot().rejected_malformed_events;
         let items = store.import_items(manifest_ref.clone()).await.unwrap();
         assert_eq!(items.len(), 1);
@@ -1862,6 +1975,7 @@ mod wave4 {
         done(store.stage_import(manifest_ref.clone(), v1::DuplicatePolicy::Skip)).await;
         let request: v1::StageImportRequest = last_decoded(&state, "stage_import");
         assert_eq!(request.manifest_ref.unwrap().id, "imp-1");
+        assert_eq!(request.meta.unwrap().expected_revision, 1);
         assert_eq!(
             request.duplicate_policy,
             Some(v1::DuplicatePolicy::Skip as i32)
@@ -1870,15 +1984,18 @@ mod wave4 {
         done(store.commit_import(manifest_ref.clone())).await;
         let request: v1::CommitImportRequest = last_decoded(&state, "commit_import");
         assert_eq!(request.manifest_ref.unwrap().id, "imp-1");
+        assert_eq!(request.meta.unwrap().expected_revision, 1);
 
         done(store.cancel_import(manifest_ref)).await;
         let request: v1::CancelImportRequest = last_decoded(&state, "cancel_import");
         assert_eq!(request.manifest_ref.unwrap().id, "imp-1");
+        assert_eq!(request.meta.unwrap().expected_revision, 1);
 
-        let copy_ref = ref_of("imports", "copy-1", 1).unwrap();
-        done(store.remove_import(copy_ref)).await;
+        let copy_ref = ref_of("projects", "copy-1", 1).unwrap();
+        done(store.remove_import(copy_ref, 4)).await;
         let request: v1::RemoveImportRequest = last_decoded(&state, "remove_import");
         assert_eq!(request.copy_ref.unwrap().id, "copy-1");
+        assert_eq!(request.meta.unwrap().expected_revision, 4);
 
         done(store.generate_guide(PR_248, &"b".repeat(40))).await;
         let request: v1::GenerateGuideRequest = last_decoded(&state, "generate_guide");
@@ -1936,17 +2053,17 @@ mod wave4 {
         let (client, state) = mock_with_state();
         state.responses.lock().fetch_artifact = Some(vec![
             v1::ArtifactChunk {
-                offset: 7,
+                offset: 0,
                 data: b"hello".to_vec(),
                 final_chunk: false,
-                total_bytes: 12,
+                total_bytes: 10,
                 sha256: digest(),
             },
             v1::ArtifactChunk {
-                offset: 12,
+                offset: 5,
                 data: b"world".to_vec(),
                 final_chunk: true,
-                total_bytes: 12,
+                total_bytes: 10,
                 sha256: digest(),
             },
         ]);
@@ -1954,7 +2071,7 @@ mod wave4 {
         let before = store.snapshot();
 
         let mut stream = store
-            .fetch_artifact(target(), "artifact-1", &digest(), 7)
+            .fetch_artifact(target(), "artifact-1", &digest(), 0)
             .await
             .unwrap();
         let mut chunks = Vec::new();
@@ -1970,8 +2087,17 @@ mod wave4 {
         let request: v1::FetchArtifactRequest = last_decoded(&state, "fetch_artifact");
         assert_eq!(request.artifact_id, "artifact-1");
         assert_eq!(request.expected_sha256, digest());
-        assert_eq!(request.offset, 7);
+        assert_eq!(request.offset, 0);
         assert_eq!(request.target.unwrap().environment_id, ENV_LOCAL);
+        assert!(
+            matches!(
+                store
+                    .fetch_artifact(target(), "artifact-1", &digest(), 7)
+                    .await,
+                Err(ClientError::InvalidArgument(_))
+            ),
+            "offset resume is not served"
+        );
         assert!(Arc::ptr_eq(&before, &store.snapshot()));
         assert!(store.snapshot().transcript.is_empty());
         assert!(store.snapshot().design_artifacts.is_empty());
@@ -2012,9 +2138,30 @@ mod wave4 {
             },
         ] {
             assert!(matches!(
-                store.list_transcript_bounded(target(), bounds).await,
+                store.list_transcript_bounded(thread_target(), bounds).await,
                 Err(ClientError::InvalidArgument(_))
             ));
+        }
+        for selector in [
+            target(),
+            v1::Target {
+                entity_id: Some("agent-a".into()),
+                ..thread_target()
+            },
+            v1::Target {
+                thread_id: Some(" ".into()),
+                ..target()
+            },
+        ] {
+            assert!(
+                matches!(
+                    store
+                        .list_transcript_bounded(selector.clone(), valid_bounds())
+                        .await,
+                    Err(ClientError::InvalidArgument(_))
+                ),
+                "exactly one non-empty thread_id or entity_id: {selector:?}"
+            );
         }
         assert_eq!(
             state.call_count("list_transcript"),
@@ -2036,7 +2183,7 @@ mod wave4 {
         }));
         assert!(matches!(
             store
-                .list_transcript_bounded(target(), valid_bounds())
+                .list_transcript_bounded(thread_target(), valid_bounds())
                 .await,
             Err(ClientError::InvalidArgument(_))
         ));
@@ -2052,7 +2199,7 @@ mod wave4 {
         }));
         assert!(matches!(
             store
-                .list_transcript_bounded(target(), valid_bounds())
+                .list_transcript_bounded(thread_target(), valid_bounds())
                 .await,
             Err(ClientError::InvalidArgument(_))
         ));
@@ -2065,7 +2212,7 @@ mod wave4 {
             ..Default::default()
         }));
         let response = store
-            .list_transcript_bounded(target(), valid_bounds())
+            .list_transcript_bounded(thread_target(), valid_bounds())
             .await
             .unwrap();
         assert_eq!(response.rows.len(), 1);
@@ -2312,6 +2459,7 @@ mod wave4 {
             store
                 .update_scope(
                     AGENT_MAP_VIEW,
+                    MISSION_LIVE,
                     1,
                     v1::LeadScopePatch {
                         plan_node_id: Some(NODE_MAP_VIEW.into()),
@@ -2421,7 +2569,7 @@ mod wave4 {
             Err(ClientError::InvalidArgument(_))
         ));
         assert!(matches!(
-            store.remove_import(v1::Ref::default()).await,
+            store.remove_import(v1::Ref::default(), 1).await,
             Err(ClientError::InvalidArgument(_))
         ));
         assert!(matches!(
@@ -2459,5 +2607,1024 @@ mod wave4 {
             0,
             "no malformed rows were touched"
         );
+    }
+
+    fn grants_response(
+        rows: Vec<v1::ThreadReadGrant>,
+    ) -> Option<Result<v1::ListThreadReadGrantsResponse, ClientError>> {
+        Some(Ok(v1::ListThreadReadGrantsResponse {
+            rows,
+            ..Default::default()
+        }))
+    }
+
+    fn revoked_grant(id: &str, thread_id: &str, grantee_id: &str) -> v1::ThreadReadGrant {
+        v1::ThreadReadGrant {
+            r#ref: ref_of("thread_read_grant", id, 2),
+            revoked_at: Some(Default::default()),
+            ..grant(id, thread_id, grantee_id)
+        }
+    }
+
+    fn keys<V>(map: &std::collections::BTreeMap<String, V>) -> Vec<&str> {
+        map.keys().map(String::as_str).collect()
+    }
+
+    fn assert_untouched(state: &MockState, storage: &RecordingStorage, store: &AkortStore) {
+        assert!(
+            state.calls.lock().is_empty(),
+            "rejected before transport: {:?}",
+            state
+                .calls
+                .lock()
+                .iter()
+                .map(|(method, _)| method.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            storage.inner.commit_count(),
+            0,
+            "rejected before the outbox"
+        );
+        assert!(storage.intents.lock().is_empty());
+        assert!(store.snapshot().pending.is_empty());
+    }
+
+    fn expected_revision(state: &MockState, method: &str) -> u64 {
+        let payload = state.recorded(method);
+        let payload = payload.last().expect("recorded command");
+        let meta = match method {
+            "stage_import" => decode::<v1::StageImportRequest>(payload).meta,
+            "commit_import" => decode::<v1::CommitImportRequest>(payload).meta,
+            "cancel_import" => decode::<v1::CancelImportRequest>(payload).meta,
+            "remove_import" => decode::<v1::RemoveImportRequest>(payload).meta,
+            "approve_design" => decode::<v1::ApproveDesignRequest>(payload).meta,
+            "revise_design" => decode::<v1::ReviseDesignRequest>(payload).meta,
+            "waive_design_gate" => decode::<v1::WaiveDesignGateRequest>(payload).meta,
+            "attach_design" => decode::<v1::AttachDesignRequest>(payload).meta,
+            "set_model_approval_policy" => {
+                decode::<v1::SetModelApprovalPolicyRequest>(payload).meta
+            }
+            other => panic!("no meta decoder for {other}"),
+        };
+        meta.expect("command meta").expected_revision
+    }
+
+    #[tokio::test]
+    async fn f707_owner_only_wave4_reads_never_block_paired_device_hydration() {
+        let (client, state) = mock_with_state();
+        let denied =
+            || ClientError::Unauthorized("owner-only read denied for paired device".into());
+        {
+            let mut r = state.responses.lock();
+            r.list_account_sources = Some(Err(denied()));
+            r.get_update_status = Some(Err(denied()));
+            r.list_tab_bindings = Some(Err(denied()));
+            r.list_thread_read_grants = Some(Err(denied()));
+            r.list_imports = Some(Err(denied()));
+        }
+
+        let store = started(client).await;
+        let s = store.snapshot();
+        assert_eq!(s.connection, ConnectionState::Live);
+        assert!(!s.missions.is_empty(), "core collections still hydrate");
+        assert!(s.account_sources.is_empty());
+        assert!(s.update_status.is_none());
+        assert!(s.tab_bindings.is_empty());
+        assert!(s.thread_read_grants.is_empty());
+        assert!(s.import_manifests.is_empty());
+        assert_eq!(s.rejected_malformed_events, 0);
+        let subs = state.subscribes.lock().clone();
+        assert_eq!(
+            subs.len(),
+            1,
+            "no rebase loop on PermissionDenied: {subs:?}"
+        );
+        for method in [
+            "list_account_sources",
+            "get_update_status",
+            "list_tab_bindings",
+            "list_thread_read_grants",
+            "list_imports",
+        ] {
+            assert_eq!(state.call_count(method), 1, "{method} read exactly once");
+        }
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f708_import_transitions_send_the_manifest_cas_revision() {
+        let (client, state) = mock_with_state();
+        let storage = RecordingStorage::default();
+        let store = AkortStore::with_storage(client, scope(), Arc::new(storage.clone()));
+
+        let uncached = ref_of("imports", "imp-9", 0).unwrap();
+        let copy = ref_of("projects", "copy-1", 1).unwrap();
+        for result in [
+            store
+                .stage_import(uncached.clone(), v1::DuplicatePolicy::Skip)
+                .await,
+            store.commit_import(uncached.clone()).await,
+            store.cancel_import(uncached.clone()).await,
+            store.remove_import(copy.clone(), 0).await,
+            store
+                .stage_import(
+                    ref_of("import_manifest", "imp-9", 2).unwrap(),
+                    v1::DuplicatePolicy::Skip,
+                )
+                .await,
+            store
+                .remove_import(ref_of("imports", "copy-1", 1).unwrap(), 2)
+                .await,
+        ] {
+            assert!(
+                matches!(result, Err(ClientError::InvalidArgument(_))),
+                "{result:?}"
+            );
+        }
+        assert_untouched(&state, &storage, &store);
+
+        done(store.stage_import(
+            ref_of("imports", "imp-1", 5).unwrap(),
+            v1::DuplicatePolicy::Skip,
+        ))
+        .await;
+        assert_eq!(expected_revision(&state, "stage_import"), 5);
+        done(store.commit_import(ref_of("imports", "imp-1", 6).unwrap())).await;
+        assert_eq!(expected_revision(&state, "commit_import"), 6);
+        done(store.cancel_import(ref_of("imports", "imp-1", 7).unwrap())).await;
+        assert_eq!(expected_revision(&state, "cancel_import"), 7);
+        done(store.remove_import(copy.clone(), 8)).await;
+        assert_eq!(expected_revision(&state, "remove_import"), 8);
+        let threads_copy = ref_of("threads", "copy-t", 1).unwrap();
+        done(store.remove_import(threads_copy, 8)).await;
+        assert_eq!(state.call_count("remove_import"), 2);
+
+        {
+            let mut r = state.responses.lock();
+            r.list_imports = Some(Ok(v1::ListImportsResponse {
+                rows: vec![v1::ImportManifest {
+                    r#ref: ref_of("imports", "imp-1", 3),
+                    ..manifest("imp-1")
+                }],
+                ..Default::default()
+            }));
+            r.list_import_items = Some(Ok(v1::ListImportItemsResponse {
+                rows: vec![v1::ImportItem {
+                    copy_ref: Some(copy.clone()),
+                    ..import_item("ii-1", "imp-1")
+                }],
+                ..Default::default()
+            }));
+        }
+        store.refresh_imports().await.unwrap();
+        store
+            .import_items(ref_of("imports", "imp-1", 3).unwrap())
+            .await
+            .unwrap();
+        let cached = ref_of("imports", "imp-1", 0).unwrap();
+        done(store.stage_import(cached.clone(), v1::DuplicatePolicy::Replace)).await;
+        assert_eq!(expected_revision(&state, "stage_import"), 3);
+        done(store.commit_import(cached.clone())).await;
+        assert_eq!(expected_revision(&state, "commit_import"), 3);
+        done(store.cancel_import(cached)).await;
+        assert_eq!(expected_revision(&state, "cancel_import"), 3);
+        done(store.remove_import(copy, 0)).await;
+        assert_eq!(expected_revision(&state, "remove_import"), 3);
+
+        done(store.stage_import(
+            ref_of("imports", "imp-1", 9).unwrap(),
+            v1::DuplicatePolicy::Skip,
+        ))
+        .await;
+        assert_eq!(
+            expected_revision(&state, "stage_import"),
+            9,
+            "an explicit revision wins over the cache"
+        );
+
+        let staged = storage
+            .intents
+            .lock()
+            .iter()
+            .filter(|intent| intent.method == "stage_import")
+            .map(
+                |intent| match Command::decode(&intent.method, &intent.payload) {
+                    Some(Command::StageImport(request)) => request.meta.unwrap().expected_revision,
+                    other => panic!("unexpected {other:?}"),
+                },
+            )
+            .collect::<Vec<_>>();
+        assert_eq!(staged, [5, 3, 9], "the outbox persists the CAS revision");
+        assert!(store.snapshot().pending.is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f709_design_decisions_guard_the_node_structural_revision() {
+        let (client, state) = mock_with_state();
+        let store = started(client).await;
+        let node = store.snapshot().plan_nodes[NODE_MAP_VIEW].clone();
+        assert_ne!(
+            node.revision, node.structural_revision,
+            "the fixture separates the two revisions"
+        );
+        assert!(node.structural_revision > 0);
+
+        done(store.approve_design(NODE_MAP_VIEW, 2, &digest())).await;
+        assert_eq!(
+            expected_revision(&state, "approve_design"),
+            node.structural_revision
+        );
+        done(store.revise_design(NODE_MAP_VIEW, 2, "tighten spacing")).await;
+        assert_eq!(
+            expected_revision(&state, "revise_design"),
+            node.structural_revision
+        );
+        done(store.waive_design_gate(NODE_MAP_VIEW, "owner approved")).await;
+        assert_eq!(
+            expected_revision(&state, "waive_design_gate"),
+            node.structural_revision
+        );
+        done(store.attach_design_external(NODE_MAP_VIEW, ".figma/flow", &digest())).await;
+        assert_eq!(
+            expected_revision(&state, "attach_design"),
+            node.structural_revision
+        );
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f710_model_policy_writes_guard_the_policy_revision() {
+        let (client, state) = mock_with_state();
+        let store = AkortStore::new(client, scope());
+        let cached = v1::ModelApprovalPolicy {
+            policy_revision: 4,
+            ..model_policy("reviewer", MODEL_GPT5)
+        };
+        state.responses.lock().get_model_approval_policy = Some(Ok(cached.clone()));
+        store
+            .model_approval_policy("reviewer", MODEL_GPT5)
+            .await
+            .unwrap();
+
+        let update = v1::ModelApprovalPolicy {
+            require_owner_approval: false,
+            ..cached.clone()
+        };
+        done(store.set_model_approval_policy(update.clone())).await;
+        assert_eq!(expected_revision(&state, "set_model_approval_policy"), 4);
+
+        done(store.set_model_approval_policy(v1::ModelApprovalPolicy {
+            policy_revision: 3,
+            ..update.clone()
+        }))
+        .await;
+        assert_eq!(
+            expected_revision(&state, "set_model_approval_policy"),
+            3,
+            "the caller's stale revision is sent as-is so the daemon can reject it"
+        );
+
+        let before = state.call_count("set_model_approval_policy");
+        assert!(matches!(
+            store
+                .set_model_approval_policy(v1::ModelApprovalPolicy {
+                    policy_revision: 0,
+                    ..update
+                })
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert_eq!(state.call_count("set_model_approval_policy"), before);
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f712_wave4_refreshes_and_hydration_follow_every_page() {
+        const ROWS: usize = 55;
+        let (client, state) = mock_with_state();
+        state.page_size.store(20, Ordering::SeqCst);
+        let grants: Vec<_> = (0..ROWS)
+            .map(|i| {
+                grant(
+                    &format!("g-{i:03}"),
+                    THREAD_COORDINATOR,
+                    &format!("agent-{i}"),
+                )
+            })
+            .collect();
+        {
+            let mut r = state.responses.lock();
+            r.list_thread_read_grants = grants_response(grants.clone());
+            r.list_account_sources = Some(Ok(v1::ListAccountSourcesResponse {
+                rows: (0..ROWS)
+                    .map(|i| account_source(&format!("src-{i:03}"), 1, i as u32))
+                    .collect(),
+                ..Default::default()
+            }));
+            r.list_imports = Some(Ok(v1::ListImportsResponse {
+                rows: (0..ROWS)
+                    .map(|i| manifest(&format!("imp-{i:03}")))
+                    .collect(),
+                ..Default::default()
+            }));
+            r.list_tab_bindings = Some(Ok(v1::ListTabBindingsResponse {
+                rows: (0..ROWS)
+                    .map(|i| tab_binding(&format!("tab-{i:03}"), MISSION_LIVE))
+                    .collect(),
+                ..Default::default()
+            }));
+        }
+
+        let store = started(client).await;
+        let s = store.snapshot();
+        assert_eq!(s.thread_read_grants.len(), ROWS);
+        assert_eq!(s.account_sources.len(), ROWS);
+        assert_eq!(s.import_manifests.len(), ROWS);
+        assert_eq!(s.tab_bindings.len(), ROWS);
+        for method in [
+            "list_thread_read_grants",
+            "list_account_sources",
+            "list_imports",
+            "list_tab_bindings",
+        ] {
+            assert_eq!(state.call_count(method), 3, "{method} pages");
+        }
+        let tokens = |state: &MockState| {
+            state
+                .recorded("list_thread_read_grants")
+                .iter()
+                .map(|payload| {
+                    decode::<v1::ListThreadReadGrantsRequest>(payload)
+                        .window
+                        .and_then(|w| w.page)
+                        .map(|p| p.page_token)
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tokens(&state), ["", "20", "40"]);
+
+        let mut remaining = grants;
+        remaining.truncate(51);
+        state.responses.lock().list_thread_read_grants = grants_response(remaining);
+        let rows = store.refresh_thread_read_grants().await.unwrap();
+        assert_eq!(rows.len(), 51);
+        let s = store.snapshot();
+        assert_eq!(
+            s.thread_read_grants.len(),
+            51,
+            "a complete refresh replaces"
+        );
+        assert!(!s.thread_read_grants.contains_key("g-054"));
+        assert_eq!(tokens(&state)[3..], ["", "20", "40"]);
+
+        assert_eq!(store.refresh_account_sources().await.unwrap().len(), ROWS);
+        assert_eq!(store.refresh_imports().await.unwrap().len(), ROWS);
+        assert_eq!(store.refresh_tab_bindings().await.unwrap().len(), ROWS);
+        for method in ["list_account_sources", "list_imports", "list_tab_bindings"] {
+            assert_eq!(state.call_count(method), 6, "{method} refresh pages");
+        }
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f713_an_older_refresh_never_overwrites_a_newer_one() {
+        let (client, state) = mock_with_state();
+        let store = AkortStore::new(client, scope());
+        let active = grant("g-1", THREAD_COORDINATOR, "agent-a");
+        let revoked = revoked_grant("g-1", THREAD_COORDINATOR, "agent-a");
+
+        state.responses.lock().list_thread_read_grants = grants_response(vec![active.clone()]);
+        let release = state.hold_read("list_thread_read_grants");
+        let older = tokio::spawn({
+            let store = store.clone();
+            async move { store.refresh_thread_read_grants().await }
+        });
+        state.wait_for_calls("list_thread_read_grants", 1).await;
+
+        state.responses.lock().list_thread_read_grants = grants_response(vec![revoked.clone()]);
+        let newer = store.refresh_thread_read_grants().await.unwrap();
+        assert_eq!(newer, vec![revoked.clone()]);
+        assert!(
+            store
+                .snapshot()
+                .active_thread_read_grants(THREAD_COORDINATOR)
+                .is_empty()
+        );
+
+        release.send(()).unwrap();
+        let older_rows = older.await.unwrap().unwrap();
+        assert_eq!(
+            older_rows,
+            vec![active],
+            "the late caller still sees its own rows"
+        );
+        let s = store.snapshot();
+        assert_eq!(
+            s.thread_read_grants["g-1"], revoked,
+            "the newer refresh wins"
+        );
+        assert!(s.active_thread_read_grants(THREAD_COORDINATOR).is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f713_a_delayed_snapshot_never_overwrites_a_newer_refresh() {
+        let (client, state) = mock_with_state();
+        let active = grant("g-1", THREAD_COORDINATOR, "agent-a");
+        let revoked = revoked_grant("g-1", THREAD_COORDINATOR, "agent-a");
+        state.responses.lock().list_thread_read_grants = grants_response(vec![active]);
+        let release = state.hold_read("list_thread_read_grants");
+
+        let store = AkortStore::new(client, scope());
+        store.open_environment_interest();
+        store.start();
+        state.wait_for_calls("list_thread_read_grants", 1).await;
+
+        state.responses.lock().list_thread_read_grants = grants_response(vec![revoked.clone()]);
+        store.refresh_thread_read_grants().await.unwrap();
+        release.send(()).unwrap();
+        let s = until(&store, |s| live(s, "environment")).await;
+        assert_eq!(
+            s.thread_read_grants["g-1"], revoked,
+            "the snapshot cut before the refresh must not resurrect the grant"
+        );
+        assert!(s.active_thread_read_grants(THREAD_COORDINATOR).is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f713_scoped_interests_merge_instead_of_wiping_grants() {
+        let (client, state) = mock_with_state();
+        state.responses.lock().list_thread_read_grants = grants_response(vec![
+            grant("g-1", THREAD_COORDINATOR, "agent-a"),
+            grant("g-2", "thread-other", "agent-b"),
+        ]);
+        let store = started(client).await;
+        assert_eq!(keys(&store.snapshot().thread_read_grants), ["g-1", "g-2"]);
+
+        state.responses.lock().list_thread_read_grants =
+            grants_response(vec![grant("g-3", THREAD_COORDINATOR, "agent-c")]);
+        for (interest_id, target) in [
+            (
+                "scoped-mission",
+                v1::Target {
+                    mission_id: Some(MISSION_LIVE.into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "scoped-thread",
+                v1::Target {
+                    thread_id: Some(THREAD_COORDINATOR.into()),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            store.open_interest(InterestSpec {
+                interest_id: interest_id.into(),
+                collection: Collection::Missions,
+                target,
+                filter: String::new(),
+                page_size: 0,
+            });
+        }
+        let s = until(&store, |s| {
+            live(s, "scoped-mission") && live(s, "scoped-thread")
+        })
+        .await;
+        assert_eq!(
+            keys(&s.thread_read_grants),
+            ["g-1", "g-2", "g-3"],
+            "a scoped listing is partial and merges"
+        );
+
+        store.refresh_thread_read_grants().await.unwrap();
+        assert_eq!(
+            keys(&store.snapshot().thread_read_grants),
+            ["g-3"],
+            "an unscoped complete refresh stays authoritative"
+        );
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f721_update_scope_needs_an_explicit_or_cached_mission() {
+        let (client, state) = mock_with_state();
+        let storage = RecordingStorage::default();
+        let store = AkortStore::with_storage(client, scope(), Arc::new(storage.clone()));
+        let patch = || v1::LeadScopePatch {
+            objective: Some("Ship the map".into()),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .snapshot()
+                .agent_mission(AGENT_LOCATION_STREAM)
+                .is_none()
+        );
+        assert!(matches!(
+            store
+                .update_scope(AGENT_LOCATION_STREAM, "", 2, patch())
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert_untouched(&state, &storage, &store);
+
+        done(store.update_scope(AGENT_LOCATION_STREAM, MISSION_SEARCH, 2, patch())).await;
+        let request: v1::UpdateScopeRequest = last_decoded(&state, "update_scope");
+        let meta = request.meta.unwrap();
+        assert_eq!(meta.expected_revision, 2);
+        let scope_target = meta.target.unwrap();
+        assert_eq!(scope_target.mission_id.as_deref(), Some(MISSION_SEARCH));
+        assert_eq!(
+            scope_target.entity_id.as_deref(),
+            Some(AGENT_LOCATION_STREAM)
+        );
+        store.close();
+
+        let (client, state) = mock_with_state();
+        let store = AkortStore::new(client, scope());
+        store.open_interest(InterestSpec {
+            interest_id: "tree-live".into(),
+            collection: Collection::Agents,
+            target: v1::Target {
+                mission_id: Some(MISSION_LIVE.into()),
+                entity_id: Some(AGENT_COORDINATOR.into()),
+                ..Default::default()
+            },
+            filter: String::new(),
+            page_size: 200,
+        });
+        store.open_environment_interest();
+        store.start();
+        let s = until(&store, |s| live(s, "tree-live") && live(s, "environment")).await;
+        assert_eq!(
+            s.agent_mission(AGENT_LOCATION_STREAM).as_deref(),
+            Some(MISSION_LIVE)
+        );
+        done(store.update_scope(AGENT_LOCATION_STREAM, "", 2, patch())).await;
+        let request: v1::UpdateScopeRequest = last_decoded(&state, "update_scope");
+        assert_eq!(
+            request.meta.unwrap().target.unwrap().mission_id.as_deref(),
+            Some(MISSION_LIVE),
+            "falls back to the cached agent ancestry"
+        );
+        store.close();
+    }
+}
+
+/// Wave 4 review fixes against an in-process `akortd` over loopback gRPC (`GrpcTransport` + `AkortStore`).
+mod real_daemon {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use akort_client::shadow::atlas::{ENV_LOCAL, NODE_MAP_VIEW};
+    use akort_client::{
+        AkortClient, AkortStore, BackendMode, ClientError, ConnectionState, DeviceScope, GrpcAuth,
+        InterestPhase, StoreSnapshot, connect_with_auth, v1,
+    };
+    use akort_daemon::fixture::ids;
+    use akort_daemon::{AkortDaemon, DaemonConfig, DaemonError};
+    use tokio::sync::oneshot;
+    use tokio::task::JoinHandle;
+
+    use crate::common::{DEVICE, issue_code, phase, scope, target, until};
+
+    const ROLE: &str = "implementer";
+    const MODEL: &str = "gpt-6.3-astra";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("akort-{label}-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&path).expect("temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Live {
+        daemon: Arc<AkortDaemon>,
+        endpoint: String,
+        stop: Option<oneshot::Sender<()>>,
+        server: Option<JoinHandle<Result<(), DaemonError>>>,
+        _dir: TempDir,
+    }
+
+    impl Live {
+        async fn start() -> Self {
+            let dir = TempDir::new("store-live");
+            let daemon = AkortDaemon::open(
+                DaemonConfig::new(&dir.0)
+                    .with_atlas_seed()
+                    .with_trusted_local_device(Some(DEVICE.to_owned())),
+            )
+            .expect("open seeded daemon");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let endpoint = format!("grpc://{}", listener.local_addr().expect("local addr"));
+            let (stop, stopped) = oneshot::channel::<()>();
+            let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+                listener,
+                daemon.clone(),
+                async {
+                    let _ = stopped.await;
+                },
+            ));
+            Self {
+                daemon,
+                endpoint,
+                stop: Some(stop),
+                server: Some(server),
+                _dir: dir,
+            }
+        }
+
+        async fn client(&self, auth: GrpcAuth) -> Arc<dyn AkortClient> {
+            let connected = connect_with_auth(
+                BackendMode::parse(&self.endpoint).expect("grpc endpoint"),
+                Some(auth),
+            )
+            .await
+            .expect("connect");
+            assert!(connected.shadow.is_none(), "gRPC never carries Shadow");
+            connected.client
+        }
+
+        fn node(&self, node_id: &str) -> v1::PlanNode {
+            self.daemon
+                .read(|s| s.get::<v1::PlanNode>(node_id).cloned())
+                .expect("plan node")
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+            if let Some(server) = self.server.take() {
+                server.abort();
+            }
+            self.daemon.shutdown();
+        }
+    }
+
+    fn live(snapshot: &StoreSnapshot, interest: &str) -> bool {
+        snapshot
+            .interest(interest)
+            .is_some_and(|i| i.phase == InterestPhase::Live && i.applied_cursor.is_some())
+    }
+
+    async fn environment_store(client: Arc<dyn AkortClient>, scope: DeviceScope) -> AkortStore {
+        let store = AkortStore::new(client, scope);
+        store.open_environment_interest();
+        store.start();
+        until(&store, |s| live(s, "environment")).await;
+        store
+    }
+
+    fn completed(result: Result<v1::Receipt, ClientError>, what: &str) -> v1::Receipt {
+        let receipt = result.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+        assert_eq!(
+            phase(&receipt),
+            v1::ReceiptPhase::Completed,
+            "{what}: {receipt:?}"
+        );
+        receipt
+    }
+
+    fn revision_conflict(result: Result<v1::Receipt, ClientError>, what: &str) {
+        match result {
+            Ok(receipt) => {
+                assert_ne!(
+                    phase(&receipt),
+                    v1::ReceiptPhase::Completed,
+                    "{what}: {receipt:?}"
+                );
+                assert_eq!(
+                    issue_code(&receipt),
+                    Some(v1::IssueCode::RevisionConflict),
+                    "{what}: {receipt:?}"
+                );
+            }
+            Err(ClientError::Conflict(_)) => {}
+            Err(other) => panic!("{what}: expected a revision conflict, got {other:?}"),
+        }
+    }
+
+    fn make_repo(root: &Path) -> String {
+        std::fs::create_dir_all(root.join(".git")).expect("git dir");
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("source file");
+        std::fs::canonicalize(root)
+            .expect("canonical repo")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn manifest_revision(store: &AkortStore, manifest_id: &str) -> u64 {
+        store
+            .snapshot()
+            .import_manifests
+            .get(manifest_id)
+            .and_then(|m| m.r#ref.as_ref())
+            .map_or(0, |r| r.revision)
+    }
+
+    async fn preview(store: &AkortStore, repo: &str) -> v1::Ref {
+        let receipt = completed(
+            store
+                .preview_import(v1::Ref {
+                    kind: "repo".into(),
+                    id: repo.into(),
+                    ..Default::default()
+                })
+                .await,
+            "preview_import",
+        );
+        let manifest = receipt.result.expect("manifest ref");
+        assert_eq!(manifest.kind, "imports");
+        manifest
+    }
+
+    #[tokio::test]
+    async fn f707_paired_non_owner_device_reaches_live_against_a_real_daemon() {
+        let live_daemon = Live::start().await;
+        let client = live_daemon
+            .client(GrpcAuth::new(
+                "principal-owner",
+                ids::DEVICE_PHONE,
+                ids::DEVICE_PHONE_CREDENTIAL,
+            ))
+            .await;
+        let window = || {
+            Some(v1::Window {
+                target: Some(target()),
+                ..Default::default()
+            })
+        };
+        let denied = client
+            .list_account_sources(v1::ListAccountSourcesRequest { window: window() })
+            .await;
+        assert!(
+            matches!(denied, Err(ClientError::Unauthorized(_))),
+            "the daemon keeps account sources owner-only: {denied:?}"
+        );
+        let denied = client
+            .get_update_status(v1::GetUpdateStatusRequest {
+                target: Some(target()),
+            })
+            .await;
+        assert!(
+            matches!(denied, Err(ClientError::Unauthorized(_))),
+            "the daemon keeps update status owner-only: {denied:?}"
+        );
+
+        let store = environment_store(
+            client,
+            DeviceScope {
+                environment_id: ENV_LOCAL.to_owned(),
+                principal_id: "principal-owner".to_owned(),
+                device_id: ids::DEVICE_PHONE.to_owned(),
+            },
+        )
+        .await;
+        let s = store.snapshot();
+        assert_eq!(s.connection, ConnectionState::Live);
+        assert!(!s.missions.is_empty(), "core collections hydrate");
+        assert!(s.account_sources.is_empty());
+        assert!(s.update_status.is_none());
+        let paired_generation = s.interest("environment").unwrap().generation;
+
+        let owner = GrpcAuth::owner(DEVICE, live_daemon.daemon.owner_session_token());
+        let control = environment_store(live_daemon.client(owner).await, scope()).await;
+        assert_eq!(
+            paired_generation,
+            control
+                .snapshot()
+                .interest("environment")
+                .unwrap()
+                .generation,
+            "the paired device went live in the owner's first generation: no PermissionDenied rebase"
+        );
+        control.close();
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f708_f709_f710_owner_cas_transitions_succeed_against_a_real_daemon() {
+        let live_daemon = Live::start().await;
+        let owner = GrpcAuth::owner(DEVICE, live_daemon.daemon.owner_session_token());
+        let client = live_daemon.client(owner).await;
+        let store = environment_store(client.clone(), scope()).await;
+
+        // F710: the store guards `policy.policy_revision` as `meta.expected_revision`.
+        let initial = store.model_approval_policy(ROLE, MODEL).await.unwrap();
+        assert_eq!(initial.policy_revision, 1);
+        completed(
+            store
+                .set_model_approval_policy(v1::ModelApprovalPolicy {
+                    require_owner_approval: false,
+                    min_remaining_quota_pct: Some(20),
+                    ..initial.clone()
+                })
+                .await,
+            "set policy at revision 1",
+        );
+        let second = store.model_approval_policy(ROLE, MODEL).await.unwrap();
+        assert_eq!(second.policy_revision, 2);
+        assert!(!second.require_owner_approval);
+        revision_conflict(
+            store
+                .set_model_approval_policy(v1::ModelApprovalPolicy {
+                    require_owner_approval: true,
+                    ..initial
+                })
+                .await,
+            "stale policy revision 1",
+        );
+        let unchanged = store.model_approval_policy(ROLE, MODEL).await.unwrap();
+        assert_eq!(unchanged, second, "the stale write changed nothing");
+        completed(
+            store
+                .set_model_approval_policy(v1::ModelApprovalPolicy {
+                    require_owner_approval: true,
+                    min_remaining_quota_pct: None,
+                    ..second
+                })
+                .await,
+            "set policy at revision 2",
+        );
+        assert_eq!(
+            store
+                .model_approval_policy(ROLE, MODEL)
+                .await
+                .unwrap()
+                .policy_revision,
+            3
+        );
+
+        // F709: design decisions guard `structural_revision`, never the node's `revision`.
+        let seeded = live_daemon.node(NODE_MAP_VIEW);
+        assert_ne!(
+            seeded.revision, seeded.structural_revision,
+            "the seed separates the node's revisions"
+        );
+        let digest = "c".repeat(64);
+        completed(
+            store
+                .attach_design_external(NODE_MAP_VIEW, "figma:map-view", &digest)
+                .await,
+            "attach design",
+        );
+        let gate = store.design_gate(NODE_MAP_VIEW).await.unwrap();
+        assert_eq!(gate.state, Some(v1::DesignGateState::Pending as i32));
+        let artifact_revision = gate.artifact.as_ref().expect("artifact").revision;
+        let node = live_daemon.node(NODE_MAP_VIEW);
+        assert_ne!(node.revision, node.structural_revision);
+        let structural = node.structural_revision;
+        until(&store, move |s| {
+            s.plan_nodes
+                .get(NODE_MAP_VIEW)
+                .is_some_and(|n| n.structural_revision == structural)
+        })
+        .await;
+
+        let wrong_guard = client
+            .approve_design(v1::ApproveDesignRequest {
+                meta: crate::common::meta(
+                    v1::Target {
+                        node_id: Some(NODE_MAP_VIEW.into()),
+                        entity_id: Some(NODE_MAP_VIEW.into()),
+                        ..target()
+                    },
+                    node.revision,
+                ),
+                artifact_revision,
+                content_digest: digest.clone(),
+            })
+            .await;
+        revision_conflict(wrong_guard, "approve guarded by node.revision");
+        completed(
+            store
+                .approve_design(NODE_MAP_VIEW, artifact_revision, &digest)
+                .await,
+            "approve design",
+        );
+        let gate = store.design_gate(NODE_MAP_VIEW).await.unwrap();
+        assert_eq!(gate.state, Some(v1::DesignGateState::Approved as i32));
+
+        let revised_digest = "d".repeat(64);
+        completed(
+            store
+                .attach_design_external(NODE_MAP_VIEW, "figma:map-view-2", &revised_digest)
+                .await,
+            "attach second design",
+        );
+        let gate = store.design_gate(NODE_MAP_VIEW).await.unwrap();
+        let revised_revision = gate.artifact.as_ref().expect("artifact").revision;
+        assert!(revised_revision > artifact_revision);
+        let structural = live_daemon.node(NODE_MAP_VIEW).structural_revision;
+        until(&store, move |s| {
+            s.plan_nodes
+                .get(NODE_MAP_VIEW)
+                .is_some_and(|n| n.structural_revision == structural)
+        })
+        .await;
+        completed(
+            store
+                .revise_design(NODE_MAP_VIEW, revised_revision, "tighten spacing")
+                .await,
+            "revise design",
+        );
+        completed(
+            store
+                .waive_design_gate(NODE_MAP_VIEW, "owner accepts the current map")
+                .await,
+            "waive design gate",
+        );
+
+        // F708: import transitions carry the manifest revision, explicit or cached.
+        let source = TempDir::new("store-import-src");
+        let repo = make_repo(&source.0.join("repo-a"));
+        let manifest = preview(&store, &repo).await;
+        store.refresh_imports().await.unwrap();
+        assert_eq!(manifest_revision(&store, &manifest.id), 1);
+        let cached = v1::Ref {
+            revision: 0,
+            environment_id: String::new(),
+            ..manifest.clone()
+        };
+        completed(
+            store
+                .stage_import(cached.clone(), v1::DuplicatePolicy::Skip)
+                .await,
+            "stage import (cached revision)",
+        );
+        store.refresh_imports().await.unwrap();
+        assert_eq!(manifest_revision(&store, &manifest.id), 2);
+        revision_conflict(
+            store
+                .commit_import(v1::Ref {
+                    revision: 1,
+                    ..cached.clone()
+                })
+                .await,
+            "commit with a stale explicit revision",
+        );
+        let committed = completed(
+            store.commit_import(cached.clone()).await,
+            "commit import (cached revision)",
+        );
+        let copy = committed.result.expect("copy ref");
+        assert!(
+            ["projects", "threads"].contains(&copy.kind.as_str()),
+            "{copy:?}"
+        );
+        store.refresh_imports().await.unwrap();
+        let revision = manifest_revision(&store, &manifest.id);
+        assert_eq!(revision, 3);
+        completed(
+            store.remove_import(copy, revision).await,
+            "remove import (explicit revision)",
+        );
+
+        let repo_b = make_repo(&source.0.join("repo-b"));
+        let second = preview(&store, &repo_b).await;
+        completed(
+            store
+                .stage_import(
+                    v1::Ref {
+                        revision: 1,
+                        ..second.clone()
+                    },
+                    v1::DuplicatePolicy::Skip,
+                )
+                .await,
+            "stage import (explicit revision)",
+        );
+        store.refresh_imports().await.unwrap();
+        completed(
+            store
+                .cancel_import(v1::Ref {
+                    revision: 0,
+                    ..second
+                })
+                .await,
+            "cancel import (cached revision)",
+        );
+        assert!(store.snapshot().pending.is_empty());
+        store.close();
     }
 }
