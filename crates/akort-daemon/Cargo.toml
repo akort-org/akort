@@ -60,6 +60,9 @@ ed25519-dalek.workspace = true
 x25519-dalek.workspace = true
 tokio-rustls.workspace = true
 webpki-roots = "1"
+taffy = { version = "=0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout"] }
+resvg = { version = "=0.50.0", default-features = false }
+tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", "simd"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
