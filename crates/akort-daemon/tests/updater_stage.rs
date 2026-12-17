@@ -1234,12 +1234,125 @@ async fn repeated_check_while_auto_staging_does_not_strand_verified_download() {
         )
         .await
         .expect("apply after repeated check");
-    assert_eq!(apply.phase, Some(v1::ReceiptPhase::Completed as i32));
+    assert_eq!(apply.phase, Some(v1::ReceiptPhase::Accepted as i32));
     let handoff = read_desktop_handoff(daemon.state_dir())
         .await
         .expect("read handoff")
         .expect("handoff published");
     assert_eq!(handoff.version, "1.5.1");
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn stage_update_waiting_on_background_download_cannot_undo_cancel() {
+    let dir = TempDir::new("stage-cancel-race");
+    let daemon = open_daemon(&dir);
+    let owner = Actor::owner();
+    let (signing_key, pub_b64) = test_keypair(83);
+
+    let payload = b"raced-stage-vs-cancel-payload-bytes".to_vec();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let server = start_mock_server(
+        Vec::new(),
+        ArtifactBehavior::GatedStream {
+            full: payload.clone(),
+            started: started.clone(),
+            release: release.clone(),
+        },
+    )
+    .await;
+    let artifact_url = format!("{}/akort-release.tar.gz", server.base_url);
+    let manifest_url = format!("{}/release-manifest.json", server.base_url);
+    *server.state.manifest_bytes.lock() = build_signed_manifest(
+        &signing_key,
+        "1.5.3",
+        14,
+        &artifact_url,
+        &sha256_hex(&payload),
+        payload.len() as u64,
+    );
+
+    let _guard = install_runtime_overrides(
+        daemon.state_dir(),
+        UpdaterRuntimeOverrides {
+            public_key_b64url: Some(pub_b64),
+            current_version: Some("1.0.0".into()),
+            allow_http_loopback: true,
+            ..Default::default()
+        },
+    );
+
+    let started_wait = started.notified();
+    let check = daemon
+        .submit(
+            &owner,
+            v1::CheckForUpdateRequest {
+                meta: cmd_meta(&owner, daemon.environment_id()),
+                manifest_url: Some(manifest_url),
+            },
+        )
+        .await
+        .expect("check");
+    assert_eq!(check.phase, Some(v1::ReceiptPhase::Completed as i32));
+    started_wait.await;
+
+    // Launch StageUpdate (expected_revision = 0) which joins the active background stage and waits.
+    let daemon_for_stage = daemon.clone();
+    let owner_for_stage = owner.clone();
+    let stage_task = tokio::spawn(async move {
+        daemon_for_stage
+            .submit(
+                &owner_for_stage,
+                v1::StageUpdateRequest {
+                    meta: cmd_meta(&owner_for_stage, daemon_for_stage.environment_id()),
+                    version: "1.5.3".into(),
+                },
+            )
+            .await
+    });
+    // Yield once so StageUpdate enters `admit_stage_update` and joins the active stage's `done_rx`.
+    tokio::task::yield_now().await;
+
+    // CancelUpdate cancels the background download and increments `cancel_epoch`.
+    let cancel = daemon
+        .submit(
+            &owner,
+            v1::CancelUpdateRequest {
+                meta: cmd_meta(&owner, daemon.environment_id()),
+                version: Some("1.5.3".into()),
+            },
+        )
+        .await
+        .expect("cancel");
+    assert_eq!(cancel.phase, Some(v1::ReceiptPhase::Completed as i32));
+
+    let stage_receipt = stage_task
+        .await
+        .expect("stage join")
+        .expect("stage receipt");
+    assert_eq!(
+        stage_receipt.phase,
+        Some(v1::ReceiptPhase::Rejected as i32),
+        "StageUpdate waking after Cancel must reject rather than undo Cancel"
+    );
+    assert_eq!(
+        stage_receipt.issue.and_then(|i| i.code),
+        Some(v1::IssueCode::NotFound as i32)
+    );
+    assert_eq!(
+        server.state.artifact_hits.load(Ordering::SeqCst),
+        1,
+        "StageUpdate must not restart download after Cancel"
+    );
+    wait_for_post_commit(daemon.state_dir()).await;
+    assert!(!daemon.state_dir().join("updates").join("1.5.3").exists());
+    let status = daemon
+        .read_update_status(&owner, v1::GetUpdateStatusRequest::default())
+        .await
+        .expect("status");
+    assert_eq!(status.phase, Some(v1::UpdatePhase::Idle as i32));
+    assert!(status.staged.is_none());
     daemon.shutdown();
 }
 
@@ -1633,7 +1746,7 @@ async fn stale_revision_and_replayed_commands_never_leak_side_effects() {
         .submit(&owner, apply_req.clone())
         .await
         .expect("valid desktop apply");
-    assert_eq!(apply.phase, Some(v1::ReceiptPhase::Completed as i32));
+    assert_eq!(apply.phase, Some(v1::ReceiptPhase::Accepted as i32));
     let winning_update_id = apply
         .result
         .as_ref()
@@ -1763,7 +1876,7 @@ async fn desktop_only_apply_signed_anchor_exclusive_claim_and_settle() {
         )
         .await
         .expect("desktop apply");
-    assert_eq!(apply.phase, Some(v1::ReceiptPhase::Completed as i32));
+    assert_eq!(apply.phase, Some(v1::ReceiptPhase::Accepted as i32));
     assert_eq!(
         activation_calls.load(Ordering::SeqCst),
         0,
@@ -1819,6 +1932,15 @@ async fn desktop_only_apply_signed_anchor_exclusive_claim_and_settle() {
     assert!(!claimed[0].daemon_disruption);
     assert_eq!(claimed[0].sha256, expected_sha);
 
+    // Recovery must never resurrect an already-consumed handoff even before `settle_desktop_handoff`.
+    assert!(
+        read_desktop_handoff(daemon.state_dir())
+            .await
+            .expect("read after consume before settle")
+            .is_none(),
+        "consumed handoff update_id must not be resurrected by SQLite recovery"
+    );
+
     // Settle Applying -> Idle after the desktop swap completes.
     assert!(
         settle_desktop_handoff(&daemon, &expected_update_id)
@@ -1847,9 +1969,34 @@ async fn desktop_only_apply_signed_anchor_exclusive_claim_and_settle() {
         )
         .await
         .expect("second apply");
-    assert_eq!(apply2.phase, Some(v1::ReceiptPhase::Completed as i32));
+    assert_eq!(apply2.phase, Some(v1::ReceiptPhase::Accepted as i32));
     wait_for_post_commit(daemon.state_dir()).await;
 
+    // Simulate interrupted publication / crashed claim: delete desktop-handoff.json and leave an orphan claim.
+    let updates_dir = daemon.state_dir().join("updates");
+    let handoff_path = updates_dir.join("desktop-handoff.json");
+    let orphan_claim = updates_dir.join(".desktop-handoff.claim.crashed");
+    std::fs::rename(&handoff_path, &orphan_claim).expect("simulate crashed claim");
+    assert!(!handoff_path.exists());
+    let recovered = read_desktop_handoff(daemon.state_dir())
+        .await
+        .expect("recover desktop handoff from SQLite")
+        .expect("recovered handoff present");
+    assert_eq!(
+        recovered.update_id,
+        apply2.result.as_ref().expect("apply2 ref").id
+    );
+    assert!(
+        !orphan_claim.exists(),
+        "recovery must clean up orphaned claim files"
+    );
+    assert!(
+        handoff_path.exists(),
+        "recovery must re-materialize desktop-handoff.json"
+    );
+
+    // Now forge desktop-handoff.json + staged.json + artifact.bin consistently with an unsigned payload:
+    // consumption MUST reject because signed_manifest_json does not authenticate the forged digest!
     let forged_bytes = b"attacker-substituted-desktop-binary".to_vec();
     let forged_sha = sha256_hex(&forged_bytes);
     let version_dir = daemon.state_dir().join("updates").join("1.7.0");
@@ -1863,10 +2010,6 @@ async fn desktop_only_apply_signed_anchor_exclusive_claim_and_settle() {
         serde_json::to_vec(&staged_meta).unwrap(),
     )
     .expect("forge staged.json");
-    let handoff_path = daemon
-        .state_dir()
-        .join("updates")
-        .join("desktop-handoff.json");
     let mut handoff_json: DesktopHandoffRecord =
         serde_json::from_slice(&std::fs::read(&handoff_path).unwrap()).unwrap();
     handoff_json.sha256 = forged_sha;

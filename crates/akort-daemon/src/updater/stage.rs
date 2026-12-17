@@ -649,6 +649,145 @@ async fn inspect_partial_file(
     Ok((hashed, hasher))
 }
 
+pub(crate) fn read_file_bounded_nofollow_sync(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, DaemonError> {
+    use std::io::Read;
+    reject_if_symlink(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(DaemonError::QuarantineRejected(format!(
+            "updater metadata path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(DaemonError::QuarantineRejected(format!(
+            "updater metadata file exceeds {max_bytes} byte cap: {}",
+            path.display()
+        )));
+    }
+    let mut out = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut out)?;
+    if out.len() as u64 > max_bytes {
+        return Err(DaemonError::QuarantineRejected(format!(
+            "updater metadata file exceeded {max_bytes} byte cap during read: {}",
+            path.display()
+        )));
+    }
+    Ok(out)
+}
+
+pub(crate) fn verify_staged_update_sync(
+    state_dir: &Path,
+    version: &str,
+    expected_sha256: &str,
+    expected_size_bytes: u64,
+) -> Result<StagedUpdate, DaemonError> {
+    use std::io::Read;
+    validate_safe_version(version)?;
+    if !is_lowercase_hex(expected_sha256, 64) {
+        return Err(DaemonError::QuarantineRejected(
+            "expected sha256 must be 64 lowercase hex chars".into(),
+        ));
+    }
+    let updates_root = state_dir.join(UPDATES_DIR_NAME);
+    reject_if_symlink(&updates_root)?;
+    let version_dir = updates_root.join(version);
+    reject_if_symlink(&version_dir)?;
+
+    let meta_path = version_dir.join(METADATA_FILE_NAME);
+    let final_path = version_dir.join(ARTIFACT_FILE_NAME);
+    reject_if_symlink(&meta_path)?;
+    reject_if_symlink(&final_path)?;
+
+    let raw_meta = read_file_bounded_nofollow_sync(&meta_path, MAX_METADATA_BYTES).map_err(
+        |err| match err {
+            DaemonError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                DaemonError::QuarantineRejected(format!(
+                    "staged update metadata missing for version {version}"
+                ))
+            }
+            other => other,
+        },
+    )?;
+    let mut staged: StagedUpdate = serde_json::from_slice(&raw_meta).map_err(|err| {
+        DaemonError::QuarantineRejected(format!("corrupt staged.json for {version}: {err}"))
+    })?;
+    if staged.version != version
+        || !constant_time_eq_hex(&staged.sha256, expected_sha256)
+        || staged.size_bytes != expected_size_bytes
+    {
+        return Err(DaemonError::QuarantineRejected(format!(
+            "staged metadata mismatch for version {version}"
+        )));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let mut file = opts.open(&final_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            DaemonError::QuarantineRejected(format!(
+                "staged artifact binary missing for version {version}"
+            ))
+        } else {
+            DaemonError::Io(err)
+        }
+    })?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(DaemonError::QuarantineRejected(
+            "staged artifact path is not a regular file".into(),
+        ));
+    }
+    if meta.len() != expected_size_bytes {
+        return Err(DaemonError::QuarantineRejected(format!(
+            "staged artifact size mismatch: expected {expected_size_bytes}, found {}",
+            meta.len()
+        )));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_READ_BUF_BYTES];
+    let mut actual_len = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        actual_len = actual_len.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    if actual_len != expected_size_bytes {
+        return Err(DaemonError::QuarantineRejected(format!(
+            "staged artifact length changed during verification: expected {expected_size_bytes}, read {actual_len}"
+        )));
+    }
+    let actual_sha256 = hex::encode(hasher.finalize());
+    if !constant_time_eq_hex(&actual_sha256, expected_sha256) {
+        return Err(DaemonError::QuarantineRejected(format!(
+            "staged artifact digest verification failed: expected {expected_sha256}, got {actual_sha256}"
+        )));
+    }
+    staged.artifact_path = final_path;
+    staged.metadata_path = meta_path;
+    Ok(staged)
+}
+
 pub(crate) async fn read_file_bounded_nofollow(
     path: &Path,
     max_bytes: u64,
@@ -874,6 +1013,11 @@ fn check_cancelled(cancel: Option<&watch::Receiver<bool>>) -> Result<(), DaemonE
 }
 
 fn resolve_redirect(base: &Uri, location: &str) -> Result<String, DaemonError> {
+    if location.is_empty() {
+        return Err(DaemonError::QuarantineRejected(
+            "empty redirect Location header".into(),
+        ));
+    }
     if location.starts_with("https://") || location.starts_with("http://") {
         return Ok(location.to_owned());
     }
@@ -886,34 +1030,68 @@ fn resolve_redirect(base: &Uri, location: &str) -> Result<String, DaemonError> {
     if let Some(rest) = location.strip_prefix("//") {
         return Ok(format!("{scheme}://{rest}"));
     }
+    if location.starts_with('?') {
+        return Ok(format!("{scheme}://{authority}{}{location}", base.path()));
+    }
     if location.starts_with('/') {
         return Ok(format!("{scheme}://{authority}{location}"));
     }
-    // Resolve relative path against base directory (RFC 3986 §5.2.3).
+    // Resolve relative path against base directory per RFC 3986 §5.2.3 & §5.2.4.
     let (rel_path, rel_query) = match location.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (location, None),
     };
-    let base_dir = match base.path().rfind('/') {
-        Some(idx) => &base.path()[..=idx],
-        None => "/",
+    let merged = if base.path().is_empty() {
+        format!("/{rel_path}")
+    } else if let Some(idx) = base.path().rfind('/') {
+        format!("{}{rel_path}", &base.path()[..=idx])
+    } else {
+        format!("/{rel_path}")
     };
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in base_dir.split('/').chain(rel_path.split('/')) {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            other => segments.push(other),
-        }
-    }
-    let mut resolved = format!("{scheme}://{authority}/{}", segments.join("/"));
+    let normalized = remove_dot_segments(&merged);
+    let mut resolved = format!("{scheme}://{authority}{normalized}");
     if let Some(query) = rel_query {
         resolved.push('?');
         resolved.push_str(query);
     }
     Ok(resolved)
+}
+
+/// RFC 3986 §5.2.4 dot-segment removal preserving non-dot empty segments and trailing slashes.
+fn remove_dot_segments(input: &str) -> String {
+    let mut buf = input;
+    let mut out: Vec<&str> = Vec::new();
+    let mut leading_slash = false;
+    let mut trailing_slash = false;
+
+    if let Some(rest) = buf.strip_prefix('/') {
+        leading_slash = true;
+        buf = rest;
+    }
+    for seg in buf.split('/') {
+        match seg {
+            "." => {
+                trailing_slash = true;
+            }
+            ".." => {
+                out.pop();
+                trailing_slash = true;
+            }
+            other => {
+                out.push(other);
+                trailing_slash = false;
+            }
+        }
+    }
+    let mut result = String::new();
+    if leading_slash {
+        result.push('/');
+    }
+    result.push_str(&out.join("/"));
+    if trailing_slash && !result.ends_with('/') {
+        result.push('/');
+    }
+    result
 }
 
 fn parse_content_length(headers: &http::HeaderMap) -> Result<Option<u64>, DaemonError> {
@@ -1088,6 +1266,14 @@ mod tests {
         assert_eq!(
             resolve_redirect(&base, "mirror.tar.gz?token=1").unwrap(),
             "https://releases.akort.dev/v1/sub/mirror.tar.gz?token=1"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "?sig=abc").unwrap(),
+            "https://releases.akort.dev/v1/sub/akort.tar.gz?sig=abc"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "dir//file.tar.gz").unwrap(),
+            "https://releases.akort.dev/v1/sub/dir//file.tar.gz"
         );
     }
 }

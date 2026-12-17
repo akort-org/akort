@@ -18,7 +18,7 @@ use tokio::sync::{oneshot, watch};
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{DaemonError, Rejection, invalid, issue, not_found, revision_conflict};
 use crate::state::DaemonState;
-use crate::storage::{self, Accepted, Decision, Tx};
+use crate::storage::{self, Accepted, DATABASE_FILE, Decision, Tx};
 use crate::updater::activate::{ActivationPlan, begin_daemon_activation};
 use crate::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, MAX_MANIFEST_BYTES, ManifestVerifyOptions,
@@ -29,15 +29,20 @@ use crate::updater::manifest::{
 use crate::updater::stage::{
     ARTIFACT_FILE_NAME, DEFAULT_CHUNK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, MAX_METADATA_BYTES,
     METADATA_FILE_NAME, PARTIAL_FILE_NAME, StageOutcome, StagePolicy, StageProgress, StagedUpdate,
-    UPDATES_DIR_NAME, atomic_write_secure_file, fetch_bytes_capped, fsync_dir,
-    read_file_bounded_nofollow, reject_if_symlink, remove_staged_version,
-    stage_background_if_enabled, stage_candidate, verify_staged_update,
+    UPDATES_DIR_NAME, atomic_write_secure_file, ensure_secure_dir, fetch_bytes_capped, fsync_dir,
+    read_file_bounded_nofollow, read_file_bounded_nofollow_sync, reject_if_symlink,
+    remove_staged_version, stage_background_if_enabled, stage_candidate, verify_staged_update,
+    verify_staged_update_sync,
 };
 
 /// All `UpdateService` RPCs are implemented; none remain pending.
 pub const PENDING_RPCS: &[&str] = &[];
 
 pub const DESKTOP_HANDOFF_FILE: &str = "desktop-handoff.json";
+const DESKTOP_HANDOFF_LOCK_FILE: &str = ".desktop-handoff.lock";
+const DESKTOP_HANDOFF_CONSUMED_FILE: &str = ".desktop-handoff.consumed";
+const DESKTOP_HANDOFF_CLAIM_PREFIX: &str = ".desktop-handoff.claim.";
+const MAX_CONSUMED_HANDOFF_IDS: usize = 64;
 pub const DESKTOP_HANDOFF_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_STABLE_MANIFEST_URL: &str =
     "https://github.com/akort-org/akort/releases/latest/download/release-manifest.json";
@@ -176,25 +181,54 @@ pub async fn wait_for_active_stage(state_dir: &Path) {
 }
 
 /// Reads and cryptographically verifies the pending desktop-only update handoff record
-/// against the release verifying key and installed desktop version floor.
+/// against the release verifying key and installed desktop version floor, recovering from the
+/// committed SQLite intent if a prior publication or claim was interrupted.
 pub async fn read_desktop_handoff_with(
     state_dir: &Path,
     options: &DesktopHandoffVerifyOptions<'_>,
 ) -> Result<Option<DesktopHandoffRecord>, DaemonError> {
     wait_for_post_commit(state_dir).await;
-    let path = desktop_handoff_path(state_dir);
-    reject_if_symlink(&state_dir.join(UPDATES_DIR_NAME))?;
-    reject_if_symlink(&path)?;
-    let raw = match read_file_bounded_nofollow(&path, MAX_METADATA_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(DaemonError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    let record: DesktopHandoffRecord = serde_json::from_slice(&raw).map_err(|err| {
-        DaemonError::QuarantineRejected(format!("corrupt desktop handoff record: {err}"))
-    })?;
-    verify_desktop_handoff_record(state_dir, &record, options).await?;
-    Ok(Some(record))
+    let state_dir = state_dir.to_path_buf();
+    let pubkey = options.public_key_b64url.to_owned();
+    let current_desktop_version = options.current_desktop_version.to_owned();
+    let current_schema_version = options.current_schema_version;
+    let target = options.target.to_owned();
+    let allow_http_loopback = options.allow_http_loopback;
+
+    tokio::task::spawn_blocking(move || {
+        let updates_dir = state_dir.join(UPDATES_DIR_NAME);
+        let db_path = state_dir.join(DATABASE_FILE);
+        if !updates_dir.exists() && !db_path.exists() {
+            return Ok(None);
+        }
+        reject_if_symlink(&updates_dir)?;
+        let _lock = acquire_desktop_handoff_lock(&state_dir)?;
+        recover_pending_desktop_handoff_locked(&state_dir, &db_path)?;
+
+        let path = desktop_handoff_path(&state_dir);
+        reject_if_symlink(&path)?;
+        let raw = match read_file_bounded_nofollow_sync(&path, MAX_METADATA_BYTES) {
+            Ok(bytes) => bytes,
+            Err(DaemonError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let record: DesktopHandoffRecord = serde_json::from_slice(&raw).map_err(|err| {
+            DaemonError::QuarantineRejected(format!("corrupt desktop handoff record: {err}"))
+        })?;
+        let opts = DesktopHandoffVerifyOptions {
+            public_key_b64url: &pubkey,
+            current_desktop_version: &current_desktop_version,
+            current_schema_version,
+            target: &target,
+            allow_http_loopback,
+        };
+        verify_desktop_handoff_record_sync(&state_dir, &record, &opts)?;
+        Ok(Some(record))
+    })
+    .await
+    .map_err(|err| DaemonError::Invalid(format!("desktop handoff read task failed: {err}")))?
 }
 
 /// Convenience wrapper for [`read_desktop_handoff_with`] using the embedded key / runtime overrides.
@@ -218,38 +252,159 @@ pub async fn read_desktop_handoff(
 }
 
 /// Atomically claims and cryptographically verifies the pending desktop-only update handoff
-/// record via exclusive rename so concurrent consumers never double-consume or unlink a newer handoff.
+/// record under a cross-process lock + exclusive rename so concurrent consumers never double-consume,
+/// interrupted publications or claims recover from SQLite, and consumed IDs are never resurrected.
 pub async fn consume_desktop_handoff_with(
     state_dir: &Path,
     options: &DesktopHandoffVerifyOptions<'_>,
 ) -> Result<Option<DesktopHandoffRecord>, DaemonError> {
     wait_for_post_commit(state_dir).await;
+    let state_dir = state_dir.to_path_buf();
+    let pubkey = options.public_key_b64url.to_owned();
+    let current_desktop_version = options.current_desktop_version.to_owned();
+    let current_schema_version = options.current_schema_version;
+    let target = options.target.to_owned();
+    let allow_http_loopback = options.allow_http_loopback;
+
+    tokio::task::spawn_blocking(move || {
+        let updates_dir = state_dir.join(UPDATES_DIR_NAME);
+        let db_path = state_dir.join(DATABASE_FILE);
+        if !updates_dir.exists() && !db_path.exists() {
+            return Ok(None);
+        }
+        reject_if_symlink(&updates_dir)?;
+        let _lock = acquire_desktop_handoff_lock(&state_dir)?;
+        recover_pending_desktop_handoff_locked(&state_dir, &db_path)?;
+
+        let handoff_path = desktop_handoff_path(&state_dir);
+        reject_if_symlink(&handoff_path)?;
+
+        let claim_path = updates_dir.join(format!(
+            "{DESKTOP_HANDOFF_CLAIM_PREFIX}{}",
+            uuid::Uuid::now_v7()
+        ));
+        match std::fs::rename(&handoff_path, &claim_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+        fsync_dir(&updates_dir)?;
+
+        let opts = DesktopHandoffVerifyOptions {
+            public_key_b64url: &pubkey,
+            current_desktop_version: &current_desktop_version,
+            current_schema_version,
+            target: &target,
+            allow_http_loopback,
+        };
+        let verified = (|| {
+            let raw = read_file_bounded_nofollow_sync(&claim_path, MAX_METADATA_BYTES)?;
+            let record: DesktopHandoffRecord = serde_json::from_slice(&raw).map_err(|err| {
+                DaemonError::QuarantineRejected(format!("corrupt desktop handoff record: {err}"))
+            })?;
+            verify_desktop_handoff_record_sync(&state_dir, &record, &opts)?;
+            record_consumed_handoff_id_locked(&state_dir, &record.update_id)?;
+            Ok::<DesktopHandoffRecord, DaemonError>(record)
+        })();
+
+        let _ = std::fs::remove_file(&claim_path);
+        let _ = fsync_dir(&updates_dir);
+        verified.map(Some)
+    })
+    .await
+    .map_err(|err| DaemonError::Invalid(format!("desktop handoff consume task failed: {err}")))?
+}
+
+fn acquire_desktop_handoff_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
     let updates_dir = state_dir.join(UPDATES_DIR_NAME);
-    reject_if_symlink(&updates_dir)?;
+    ensure_secure_dir(&updates_dir)?;
+    let lock_path = updates_dir.join(DESKTOP_HANDOFF_LOCK_FILE);
+    reject_if_symlink(&lock_path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let file = opts.open(&lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn read_consumed_handoff_ids_locked(state_dir: &Path) -> Result<Vec<String>, DaemonError> {
+    let path = state_dir
+        .join(UPDATES_DIR_NAME)
+        .join(DESKTOP_HANDOFF_CONSUMED_FILE);
+    match read_file_bounded_nofollow_sync(&path, MAX_METADATA_BYTES) {
+        Ok(raw) => Ok(serde_json::from_slice::<Vec<String>>(&raw).unwrap_or_default()),
+        Err(DaemonError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+fn record_consumed_handoff_id_locked(state_dir: &Path, update_id: &str) -> Result<(), DaemonError> {
+    let mut ids = read_consumed_handoff_ids_locked(state_dir)?;
+    if !ids.iter().any(|existing| existing == update_id) {
+        ids.push(update_id.to_owned());
+        if ids.len() > MAX_CONSUMED_HANDOFF_IDS {
+            let drain = ids.len() - MAX_CONSUMED_HANDOFF_IDS;
+            ids.drain(..drain);
+        }
+    }
+    let encoded = serde_json::to_vec(&ids)?;
+    let path = state_dir
+        .join(UPDATES_DIR_NAME)
+        .join(DESKTOP_HANDOFF_CONSUMED_FILE);
+    atomic_write_secure_file(&path, &encoded)
+}
+
+fn cleanup_orphaned_claim_files_locked(updates_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(updates_dir) else {
+        return;
+    };
+    let mut removed = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|s| s.starts_with(DESKTOP_HANDOFF_CLAIM_PREFIX))
+        {
+            let _ = std::fs::remove_file(entry.path());
+            removed = true;
+        }
+    }
+    if removed {
+        let _ = fsync_dir(updates_dir);
+    }
+}
+
+/// Recovers an unmaterialized or claim-interrupted desktop handoff from the committed SQLite intent.
+fn recover_pending_desktop_handoff_locked(
+    state_dir: &Path,
+    db_path: &Path,
+) -> Result<bool, DaemonError> {
+    let updates_dir = state_dir.join(UPDATES_DIR_NAME);
+    cleanup_orphaned_claim_files_locked(&updates_dir);
+
     let handoff_path = desktop_handoff_path(state_dir);
-    reject_if_symlink(&handoff_path)?;
-
-    let claim_path = updates_dir.join(format!(".desktop-handoff.claim.{}", uuid::Uuid::now_v7()));
-    match std::fs::rename(&handoff_path, &claim_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+    if handoff_path.exists() || !db_path.is_file() {
+        return Ok(false);
     }
-    fsync_dir(&updates_dir)?;
-
-    let verified = async {
-        let raw = read_file_bounded_nofollow(&claim_path, MAX_METADATA_BYTES).await?;
-        let record: DesktopHandoffRecord = serde_json::from_slice(&raw).map_err(|err| {
-            DaemonError::QuarantineRejected(format!("corrupt desktop handoff record: {err}"))
-        })?;
-        verify_desktop_handoff_record(state_dir, &record, options).await?;
-        Ok::<DesktopHandoffRecord, DaemonError>(record)
+    let Ok(committed) = read_committed_state_from_path(db_path) else {
+        return Ok(false);
+    };
+    let Some(record) = committed.pending_desktop_handoff else {
+        return Ok(false);
+    };
+    let consumed = read_consumed_handoff_ids_locked(state_dir)?;
+    if consumed.iter().any(|id| id == &record.update_id) {
+        return Ok(false);
     }
-    .await;
-
-    let _ = std::fs::remove_file(&claim_path);
-    let _ = fsync_dir(&updates_dir);
-    verified.map(Some)
+    let encoded = serde_json::to_vec_pretty(&record)?;
+    atomic_write_secure_file(&handoff_path, &encoded)?;
+    Ok(true)
 }
 
 /// Convenience wrapper for [`consume_desktop_handoff_with`] using the embedded key / runtime overrides.
@@ -415,7 +570,7 @@ pub async fn dispatch_pending_activation(
     }
 }
 
-async fn verify_desktop_handoff_record(
+fn verify_desktop_handoff_record_sync(
     state_dir: &Path,
     record: &DesktopHandoffRecord,
     options: &DesktopHandoffVerifyOptions<'_>,
@@ -447,13 +602,12 @@ async fn verify_desktop_handoff_record(
         ));
     }
     // Verify the artifact on disk strictly against the signed manifest's digest and size.
-    let staged = verify_staged_update(
+    let staged = verify_staged_update_sync(
         state_dir,
         &verified.manifest.version,
         &verified.artifact.sha256,
         verified.artifact.size_bytes,
-    )
-    .await?;
+    )?;
     if staged.source_sha != verified.manifest.source_sha
         || staged.target != verified.target
         || staged.min_schema_version != verified.manifest.min_schema_version
@@ -1036,15 +1190,29 @@ fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommitArm {
 
         // Acquiring `state_lock.read()` waits until `writer.command_checked` drops its write lock
         // strictly after `sql.commit()` (or rollback), then reads committed state from SQLite.
+        let db_path_for_read = db_path.clone();
         let committed_res = tokio::task::spawn_blocking(move || {
             let _barrier = state_lock.read();
             drop(_barrier);
-            read_committed_state_from_path(&db_path)
+            read_committed_state_from_path(&db_path_for_read)
         })
         .await;
 
-        let Ok(Ok(committed)) = committed_res else {
-            return;
+        let committed = match committed_res {
+            Ok(Ok(committed)) => committed,
+            Ok(Err(err)) => {
+                if let PostCommitJob::PublishDesktopHandoff { committed_rev, .. } = &job {
+                    record_runtime_error(
+                        &state_dir,
+                        *committed_rev,
+                        format!(
+                            "post-commit desktop handoff read failed (will recover on read/claim): {err}"
+                        ),
+                    );
+                }
+                return;
+            }
+            Err(_) => return,
         };
 
         match job {
@@ -1062,8 +1230,24 @@ fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommitArm {
                 if !still_pending {
                     return;
                 }
-                if let Ok(encoded) = serde_json::to_vec_pretty(&record) {
-                    let _ = atomic_write_secure_file(&desktop_handoff_path(&state_dir), &encoded);
+                let publish_dir = state_dir.clone();
+                let publish_res =
+                    tokio::task::spawn_blocking(move || -> Result<(), DaemonError> {
+                        let _lock = acquire_desktop_handoff_lock(&publish_dir)?;
+                        let consumed = read_consumed_handoff_ids_locked(&publish_dir)?;
+                        if consumed.iter().any(|id| id == &record.update_id) {
+                            return Ok(());
+                        }
+                        let encoded = serde_json::to_vec_pretty(&record)?;
+                        atomic_write_secure_file(&desktop_handoff_path(&publish_dir), &encoded)
+                    })
+                    .await;
+                if let Ok(Err(err)) = publish_res {
+                    record_runtime_error(
+                        &state_dir,
+                        committed_rev,
+                        format!("desktop handoff publish failed (recoverable): {err}"),
+                    );
                 }
             }
             PostCommitJob::CleanupCancel {
@@ -1125,7 +1309,8 @@ fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommitArm {
                     return;
                 }
                 let identity = candidate.identity();
-                let still_wanted = committed.phase == v1::UpdatePhase::Staging as i32
+                let still_wanted = committed.policy.auto_stage
+                    && committed.phase == v1::UpdatePhase::Staging as i32
                     && committed
                         .available
                         .as_ref()
@@ -1217,6 +1402,7 @@ enum AdmittedUpdateOpKind {
         state_dir: PathBuf,
         candidate: PersistedCandidate,
         size_bytes: u64,
+        cancel_epoch: u64,
     },
     ApplyDesktopReady {
         state_dir: PathBuf,
@@ -1261,6 +1447,16 @@ pub async fn get_update_status(
     wait_for_post_commit(&state_dir).await;
 
     let persisted = daemon.store.read_sql(read_persisted_state).await?;
+    if persisted.pending_desktop_handoff.is_some() {
+        let recover_dir = state_dir.clone();
+        let recover_db = daemon.store.path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(_lock) = acquire_desktop_handoff_lock(&recover_dir) {
+                let _ = recover_pending_desktop_handoff_locked(&recover_dir, &recover_db);
+            }
+        })
+        .await;
+    }
     let overrides = effective_overrides(&state_dir);
 
     let avail_identity = persisted
@@ -1724,6 +1920,28 @@ pub(crate) async fn admit_stage_update(
                         break;
                     }
                 }
+                wait_for_post_commit(&state_dir).await;
+                // Re-check persisted cancel_epoch and candidate before reusing or reacquiring the lease.
+                let refreshed = match daemon.store.read_sql(read_persisted_state).await {
+                    Ok(st) => st,
+                    Err(_) => {
+                        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                            IssueCode::GateBlocked,
+                        )));
+                    }
+                };
+                let still_live = refreshed.cancel_epoch == cancel_epoch
+                    && (refreshed
+                        .available
+                        .as_ref()
+                        .is_some_and(|c| c.identity() == identity)
+                        || refreshed
+                            .staged
+                            .as_ref()
+                            .is_some_and(|c| c.identity() == identity));
+                if !still_live {
+                    return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(not_found()));
+                }
                 if verify_staged_update(
                     &state_dir,
                     &candidate.version,
@@ -1737,6 +1955,7 @@ pub(crate) async fn admit_stage_update(
                         state_dir,
                         size_bytes: candidate.size_bytes,
                         candidate,
+                        cancel_epoch,
                     });
                 }
                 match try_begin_stage(&state_dir, identity, cancel_epoch) {
@@ -1774,6 +1993,7 @@ pub(crate) async fn admit_stage_update(
             state_dir,
             size_bytes: staged.size_bytes,
             candidate,
+            cancel_epoch,
         }),
         Err(err) => {
             record_runtime_error(&state_dir, persisted.revision, err.to_string());
@@ -1799,7 +2019,21 @@ pub(crate) fn stage_update(
             state_dir,
             candidate,
             size_bytes,
+            cancel_epoch,
         } => {
+            let identity = candidate.identity();
+            let still_live = state.cancel_epoch == cancel_epoch
+                && (state
+                    .available
+                    .as_ref()
+                    .is_some_and(|c| c.identity() == identity)
+                    || state
+                        .staged
+                        .as_ref()
+                        .is_some_and(|c| c.identity() == identity));
+            if !still_live {
+                return Err(not_found());
+            }
             let version = candidate.version.clone();
             state.phase = v1::UpdatePhase::Staged as i32;
             state.staged = Some(candidate);
@@ -2011,7 +2245,7 @@ pub(crate) fn apply_update(
                 committed_rev: state.revision,
                 record,
             });
-            Ok(Accepted::completed(
+            Ok(Accepted::intent(
                 state.revision,
                 Some(update_ref(tx.env, &update_id, state.revision)),
             ))
