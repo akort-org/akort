@@ -939,6 +939,50 @@ async fn empty_rows_around_page_do_not_break_or_bridge_redaction() {
 }
 
 #[tokio::test]
+async fn empty_row_from_different_speaker_does_not_bridge_across_single_row_pages() {
+    use v1::transcript_item::Body;
+    let dir = TestDir::new("cross-read-f438-empty-speaker");
+    let daemon = open_seeded(&dir, clock());
+    let text_row = |author: &str, text: &str| v1::TranscriptItem {
+        turn_id: "turn-1".to_owned(),
+        body: Some(Body::Text(v1::TextSegment {
+            author_id: author.to_owned(),
+            text: text.to_owned(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    seed_raw_items(
+        &daemon,
+        THREAD_EVENTS,
+        vec![
+            text_row("agent-events", "token akort-agent:tok-sep:0123"),
+            text_row("other-speaker", ""),
+            text_row("agent-events", "independent-text"),
+        ],
+    )
+    .await;
+
+    let root = agent_actor(&daemon, "tok-root", ids::AGENT_COORDINATOR, "coordinator").await;
+    let whole = read(&daemon, &root, json!({ "thread_id": THREAD_EVENTS }))
+        .await
+        .expect("whole page");
+    assert_eq!(whole["items"][0]["text"], "token [redacted]");
+    assert_eq!(whole["items"][1]["text"], "");
+    assert_eq!(whole["items"][2]["text"], "independent-text");
+
+    let single = read(
+        &daemon,
+        &root,
+        json!({ "thread_id": THREAD_EVENTS, "after_ordinal": 2, "max_items": 1 }),
+    )
+    .await
+    .expect("1-row page at ordinal 3");
+    assert_eq!(single["items"][0]["text"], "independent-text");
+    shutdown(daemon);
+}
+
+#[tokio::test]
 async fn bounded_pagination_and_direct_service_bounds_enforcement() {
     use akort_proto::{MAX_TRANSCRIPT_READ_ITEMS, MAX_TRANSCRIPT_READ_TOKENS};
     use v1::transcript_read_bounds::Start;

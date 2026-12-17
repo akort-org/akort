@@ -16,9 +16,9 @@ use serde_json::{Map, Value, json};
 use tonic::Status;
 
 use super::{
-    ActorKind, BuiltInTool, ReadScope, Viewer, agent_can_see_agent, authorize_read,
-    canonical_agent_mission, canonical_thread_agent, effective_role_class, role_allowlist,
-    verify_actor_active_in_tx,
+    ActorKind, BuiltInTool, ReadScope, Viewer, authorize_read, canonical_agent_mission,
+    canonical_thread_agent, effective_role_class, is_direct_child, is_direct_scope_role,
+    role_allowlist, verify_actor_active_in_tx,
 };
 use crate::DaemonError;
 use crate::clock::fnv64;
@@ -146,29 +146,40 @@ pub async fn read_transcript(
 const DUMMY_TARGET_AGENT: &str = "__akort_unknown_agent__";
 const DUMMY_TARGET_THREAD: &str = "__akort_unknown_thread__";
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AuthzWork {
+    agent_map_lookups: usize,
+    thread_comparisons: usize,
+    mission_lookups: usize,
+    parent_lookups: usize,
+    grant_queries: usize,
+}
+
 fn resolve_target_counted<'a>(
     state: &'a DaemonState,
     target: &'a TranscriptTarget,
-) -> (Option<(String, &'a str)>, usize) {
+    work: &mut AuthzWork,
+) -> Option<(String, &'a str)> {
     match target {
         TranscriptTarget::Agent(agent_id) => {
-            let found = state
+            work.agent_map_lookups += 1;
+            state
                 .get::<v1::Agent>(agent_id)
                 .filter(|agent| !agent.thread_id.is_empty())
-                .map(|agent| (agent.thread_id.clone(), agent_id.as_str()));
-            (found, 0)
+                .map(|agent| (agent.thread_id.clone(), agent_id.as_str()))
         }
         TranscriptTarget::Thread(thread_id) => {
-            // Full scan without early return so agent-table position never leaks existence.
+            // Compare every agent's thread_id unconditionally (never short-circuit after a hit)
+            // so table position and existence do not change comparison work.
             let mut owner = None;
-            let mut visited = 0usize;
             for (id, agent) in &state.tables.agents {
-                visited += 1;
-                if owner.is_none() && agent.thread_id == *thread_id {
+                work.thread_comparisons += 1;
+                let matched = agent.thread_id == *thread_id;
+                if matched && owner.is_none() {
                     owner = Some(id.as_str());
                 }
             }
-            (owner.map(|owner| (thread_id.clone(), owner)), visited)
+            owner.map(|owner| (thread_id.clone(), owner))
         }
     }
 }
@@ -176,17 +187,29 @@ fn resolve_target_counted<'a>(
 /// Resolves `target` to its canonical thread id if `actor` may read it.
 ///
 /// For agent callers, caller-only token/fence/capability checks run before target resolution,
-/// `Thread` target resolution scans all agents once without short-circuiting, same-mission
-/// visibility uses O(log N) `agent_can_see_agent` (never repeating `canonical_thread_agent`), and
-/// unknown-target denials execute the same visibility and SQLite grant lookups using dummy target
-/// identifiers so denials cannot leak target existence through timing.
+/// `Thread` target resolution compares every agent's `thread_id` unconditionally without
+/// short-circuiting, and mission, parent (`is_direct_child`), and both SQLite grant lookups always
+/// execute on real or dummy target metadata before deciding so denials cannot leak target
+/// existence through timing.
 pub fn authorize_cross_mission_read(
     conn: &rusqlite::Connection,
     state: &DaemonState,
     actor: &Actor,
     target: &TranscriptTarget,
 ) -> Result<String, Status> {
-    verify_actor_active_in_tx(conn, state, actor).map_err(|_| denied())?;
+    authorize_cross_mission_read_with_work(conn, state, actor, target).0
+}
+
+fn authorize_cross_mission_read_with_work(
+    conn: &rusqlite::Connection,
+    state: &DaemonState,
+    actor: &Actor,
+    target: &TranscriptTarget,
+) -> (Result<String, Status>, AuthzWork) {
+    let mut work = AuthzWork::default();
+    if verify_actor_active_in_tx(conn, state, actor).is_err() {
+        return (Err(denied()), work);
+    }
     let ActorKind::Agent {
         agent_id,
         role_key,
@@ -194,8 +217,11 @@ pub fn authorize_cross_mission_read(
         ..
     } = &actor.kind
     else {
-        let (found, _) = resolve_target_counted(state, target);
-        return found.map(|(thread_id, _)| thread_id).ok_or_else(denied);
+        let found = resolve_target_counted(state, target, &mut work);
+        return (
+            found.map(|(thread_id, _)| thread_id).ok_or_else(denied),
+            work,
+        );
     };
     let viewer = Viewer::new(
         actor,
@@ -203,39 +229,60 @@ pub fn authorize_cross_mission_read(
         role_allowlist(conn, role_key),
     );
     // Caller-only fence verification (thread_id: None never invokes canonical_thread_agent).
-    authorize_read(state, &viewer, &ReadScope::Thread { thread_id: None }).map_err(|_| denied())?;
+    if authorize_read(state, &viewer, &ReadScope::Thread { thread_id: None }).is_err() {
+        return (Err(denied()), work);
+    }
     // Re-read in this snapshot: an `UpdateRole` that lands after MCP admission must still deny.
     if !viewer.has(BuiltInTool::SubtreeRead) {
-        return Err(denied());
+        return (Err(denied()), work);
     }
-    let (resolved, _) = resolve_target_counted(state, target);
+    let resolved = resolve_target_counted(state, target, &mut work);
     let candidate_owner = resolved
         .as_ref()
         .map_or(DUMMY_TARGET_AGENT, |(_, owner)| *owner);
     let probe_thread = resolved
         .as_ref()
         .map_or(DUMMY_TARGET_THREAD, |(thread_id, _)| thread_id.as_str());
+    // Always execute mission lookup, parent lookup, and both SQL grant lookups regardless of
+    // hit/miss or mission match so unknown, same-mission, and cross-mission denials perform
+    // identical work.
+    work.mission_lookups += 1;
     let target_mission = canonical_agent_mission(state, candidate_owner);
-    let same_mission_visible = agent_can_see_agent(state, &viewer, candidate_owner);
-    // Always execute both SQL grant lookups so unknown, same-mission, and cross-mission denials
-    // perform identical SQL work.
-    let agent_grant = active_thread_read_grant(conn, "agent", agent_id, probe_thread)?;
-    let principal_grant =
-        active_thread_read_grant(conn, "principal", &actor.principal, probe_thread)?;
-    let Some((thread_id, _)) = resolved else {
-        return Err(denied());
+    work.parent_lookups += 1;
+    let direct_child = is_direct_child(state, agent_id, candidate_owner);
+    let is_self = candidate_owner == agent_id;
+    let role_permits_peer = match viewer.role {
+        Some(role) if is_direct_scope_role(role) => direct_child,
+        Some(_) => true,
+        None => false,
     };
-    let Some(target_mission) = target_mission else {
-        return Err(denied());
+    let same_mission_visible =
+        target_mission == Some(mission_id.as_str()) && (is_self || role_permits_peer);
+    work.grant_queries += 1;
+    let agent_grant = match active_thread_read_grant(conn, "agent", agent_id, probe_thread) {
+        Ok(grant) => grant,
+        Err(err) => return (Err(err.into()), work),
+    };
+    work.grant_queries += 1;
+    let principal_grant =
+        match active_thread_read_grant(conn, "principal", &actor.principal, probe_thread) {
+            Ok(grant) => grant,
+            Err(err) => return (Err(err.into()), work),
+        };
+    let (Some((thread_id, _)), Some(target_mission)) = (resolved, target_mission) else {
+        return (Err(denied()), work);
     };
     if target_mission == mission_id {
-        return same_mission_visible.then_some(thread_id).ok_or_else(denied);
+        return (
+            same_mission_visible.then_some(thread_id).ok_or_else(denied),
+            work,
+        );
     }
     let granted = [agent_grant, principal_grant]
         .into_iter()
         .flatten()
         .any(|grant| grant.target_mission_id == target_mission);
-    granted.then_some(thread_id).ok_or_else(denied)
+    (granted.then_some(thread_id).ok_or_else(denied), work)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -730,6 +777,105 @@ fn select_transcript_window_sql(
     select_transcript_window_sql_with_stats(sql, thread_id, bounds).map(|(window, _)| window)
 }
 
+/// Tracks the top-2 distinct `RowClass`es with the largest `(ordinal, idx)` keys among empty
+/// `Body::Text` rows preceding the page. By pigeonhole, for any anchor `RowClass`, at least one
+/// slot gives the exact highest-key foreign empty-row barrier in strict O(1) memory (`F314`/`F438`).
+#[derive(Default)]
+struct EmptyBarrierMax {
+    slots: [Option<(RowClass, (u64, usize))>; 2],
+}
+
+impl EmptyBarrierMax {
+    fn might_improve(&self, key: (u64, usize)) -> bool {
+        self.slots[1].as_ref().is_none_or(|(_, k)| key > *k)
+    }
+
+    fn record(&mut self, class: RowClass, key: (u64, usize)) {
+        for slot in &mut self.slots {
+            if let Some((c, k)) = slot
+                && *c == class
+            {
+                if key > *k {
+                    *k = key;
+                }
+                self.sort_desc();
+                return;
+            }
+        }
+        if self.slots[1].as_ref().is_none_or(|(_, k)| key > *k) {
+            self.slots[1] = Some((class, key));
+            self.sort_desc();
+        }
+    }
+
+    fn sort_desc(&mut self) {
+        if let (Some((_, k0)), Some((_, k1))) = (&self.slots[0], &self.slots[1]) {
+            if k1 > k0 {
+                self.slots.swap(0, 1);
+            }
+        } else if self.slots[0].is_none() && self.slots[1].is_some() {
+            self.slots.swap(0, 1);
+        }
+    }
+
+    fn barrier_for(&self, anchor: &RowClass) -> Option<(u64, usize)> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|(class, _)| class != anchor)
+            .map(|(_, key)| *key)
+    }
+}
+
+/// Mirror of [`EmptyBarrierMax`] tracking the bottom-2 distinct `RowClass`es with the smallest
+/// keys among empty `Body::Text` rows following the page.
+#[derive(Default)]
+struct EmptyBarrierMin {
+    slots: [Option<(RowClass, (u64, usize))>; 2],
+}
+
+impl EmptyBarrierMin {
+    fn might_improve(&self, key: (u64, usize)) -> bool {
+        self.slots[1].as_ref().is_none_or(|(_, k)| key < *k)
+    }
+
+    fn record(&mut self, class: RowClass, key: (u64, usize)) {
+        for slot in &mut self.slots {
+            if let Some((c, k)) = slot
+                && *c == class
+            {
+                if key < *k {
+                    *k = key;
+                }
+                self.sort_asc();
+                return;
+            }
+        }
+        if self.slots[1].as_ref().is_none_or(|(_, k)| key < *k) {
+            self.slots[1] = Some((class, key));
+            self.sort_asc();
+        }
+    }
+
+    fn sort_asc(&mut self) {
+        if let (Some((_, k0)), Some((_, k1))) = (&self.slots[0], &self.slots[1]) {
+            if k1 < k0 {
+                self.slots.swap(0, 1);
+            }
+        } else if self.slots[0].is_none() && self.slots[1].is_some() {
+            self.slots.swap(0, 1);
+        }
+    }
+
+    fn barrier_for(&self, anchor: &RowClass) -> Option<(u64, usize)> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|(class, _)| class != anchor)
+            .map(|(_, key)| *key)
+    }
+}
+
 fn select_transcript_window_sql_with_stats(
     sql: &rusqlite::Connection,
     thread_id: &str,
@@ -742,7 +888,30 @@ fn select_transcript_window_sql_with_stats(
     let mut page_blobs: Vec<KeyedBlob>;
     let mut before_heap: BinaryHeap<Reverse<KeyedBlob>> = BinaryHeap::new();
     let mut after_heap: BinaryHeap<KeyedBlob> = BinaryHeap::new();
+    let mut before_empty = EmptyBarrierMax::default();
+    let mut after_empty = EmptyBarrierMin::default();
     let mut tail_after_blobs: Option<Vec<KeyedBlob>> = None;
+
+    let record_before_empty = |tracker: &mut EmptyBarrierMax,
+                               key: (u64, usize),
+                               blob: &[u8]|
+     -> Result<(), DaemonError> {
+        if tracker.might_improve(key) {
+            let item = v1::TranscriptItem::decode(blob)?;
+            tracker.record(classify_row(&item), key);
+        }
+        Ok(())
+    };
+    let record_after_empty = |tracker: &mut EmptyBarrierMin,
+                              key: (u64, usize),
+                              blob: &[u8]|
+     -> Result<(), DaemonError> {
+        if tracker.might_improve(key) {
+            let item = v1::TranscriptItem::decode(blob)?;
+            tracker.record(classify_row(&item), key);
+        }
+        Ok(())
+    };
 
     let mut stmt = sql.prepare_cached(
         "SELECT id, body FROM entities WHERE kind = 'transcript' ORDER BY id ASC",
@@ -780,11 +949,16 @@ fn select_transcript_window_sql_with_stats(
                             key,
                             blob: blob.to_vec(),
                         },
-                    ) && !peek_transcript_header(&evicted.blob).is_some_and(|(_, _, e)| e)
-                    {
-                        push_largest_evict(&mut before_heap, MAX_AGENT_BEARER_LEN, evicted);
+                    ) {
+                        if peek_transcript_header(&evicted.blob).is_some_and(|(_, _, e)| e) {
+                            record_before_empty(&mut before_empty, evicted.key, &evicted.blob)?;
+                        } else {
+                            push_largest_evict(&mut before_heap, MAX_AGENT_BEARER_LEN, evicted);
+                        }
                     }
-                } else if !empty_text {
+                } else if empty_text {
+                    record_before_empty(&mut before_empty, key, blob)?;
+                } else {
                     let enters_before = before_heap.len() < MAX_AGENT_BEARER_LEN
                         || before_heap.peek().is_some_and(|Reverse(top)| key > top.key);
                     if enters_before {
@@ -829,7 +1003,9 @@ fn select_transcript_window_sql_with_stats(
                 newest = Some(newest.map_or(ordinal, |n| n.max(ordinal)));
                 let key = (ordinal, cur_idx);
                 if ordinal <= after {
-                    if !empty_text {
+                    if empty_text {
+                        record_before_empty(&mut before_empty, key, blob)?;
+                    } else {
                         let enters_before = before_heap.len() < MAX_AGENT_BEARER_LEN
                             || before_heap.peek().is_some_and(|Reverse(top)| key > top.key);
                         if enters_before {
@@ -855,11 +1031,16 @@ fn select_transcript_window_sql_with_stats(
                             key,
                             blob: blob.to_vec(),
                         },
-                    ) && !peek_transcript_header(&evicted.blob).is_some_and(|(_, _, e)| e)
-                    {
-                        push_smallest_evict(&mut after_heap, MAX_AGENT_BEARER_LEN, evicted);
+                    ) {
+                        if peek_transcript_header(&evicted.blob).is_some_and(|(_, _, e)| e) {
+                            record_after_empty(&mut after_empty, evicted.key, &evicted.blob)?;
+                        } else {
+                            push_smallest_evict(&mut after_heap, MAX_AGENT_BEARER_LEN, evicted);
+                        }
                     }
-                } else if !empty_text {
+                } else if empty_text {
+                    record_after_empty(&mut after_empty, key, blob)?;
+                } else {
                     let enters_after = after_heap.len() < MAX_AGENT_BEARER_LEN
                         || after_heap.peek().is_some_and(|top| key < top.key);
                     if enters_after {
@@ -906,11 +1087,16 @@ fn select_transcript_window_sql_with_stats(
                             key,
                             blob: blob.to_vec(),
                         },
-                    ) && !peek_transcript_header(&evicted.blob).is_some_and(|(_, _, e)| e)
-                    {
-                        push_smallest_evict(&mut after_heap, MAX_AGENT_BEARER_LEN, evicted);
+                    ) {
+                        if peek_transcript_header(&evicted.blob).is_some_and(|(_, _, e)| e) {
+                            record_after_empty(&mut after_empty, evicted.key, &evicted.blob)?;
+                        } else {
+                            push_smallest_evict(&mut after_heap, MAX_AGENT_BEARER_LEN, evicted);
+                        }
                     }
-                } else if !empty_text {
+                } else if empty_text {
+                    record_after_empty(&mut after_empty, key, blob)?;
+                } else {
                     let enters_after = after_heap.len() < MAX_AGENT_BEARER_LEN
                         || after_heap.peek().is_some_and(|top| key < top.key);
                     if enters_after {
@@ -955,12 +1141,17 @@ fn select_transcript_window_sql_with_stats(
     }
 
     // Only decode bounded adjacent lookaround rows when the leading/trailing row is an `Adjacent`
-    // row (Attempt rows use O(log N) PK lookups and Independent rows need zero lookaround).
-    let adjacent_before = if rows
-        .first()
-        .is_some_and(|r| matches!(classify_row(r), RowClass::Adjacent(_)))
+    // row (Attempt rows use O(log N) PK lookups and Independent rows need zero lookaround),
+    // stopping at any foreign-speaker/turn/role empty-row barrier.
+    let adjacent_before = if let Some(first) = rows.first()
+        && let class @ RowClass::Adjacent(_) = classify_row(first)
     {
-        let mut blobs: Vec<KeyedBlob> = before_heap.into_iter().map(|Reverse(k)| k).collect();
+        let barrier = before_empty.barrier_for(&class);
+        let mut blobs: Vec<KeyedBlob> = before_heap
+            .into_iter()
+            .map(|Reverse(k)| k)
+            .filter(|k| barrier.is_none_or(|b| k.key > b))
+            .collect();
         blobs.sort_unstable_by_key(|k| k.key);
         let mut decoded = Vec::with_capacity(blobs.len());
         for entry in &blobs {
@@ -971,14 +1162,17 @@ fn select_transcript_window_sql_with_stats(
         Vec::new()
     };
 
-    let adjacent_after = if rows
-        .last()
-        .is_some_and(|r| matches!(classify_row(r), RowClass::Adjacent(_)))
+    let adjacent_after = if let Some(last) = rows.last()
+        && let class @ RowClass::Adjacent(_) = classify_row(last)
     {
         let blobs: Vec<KeyedBlob> = match tail_after_blobs {
             Some(extra) => extra,
             None => {
-                let mut items = after_heap.into_vec();
+                let barrier = after_empty.barrier_for(&class);
+                let mut items: Vec<KeyedBlob> = after_heap
+                    .into_iter()
+                    .filter(|k| barrier.is_none_or(|b| k.key < b))
+                    .collect();
                 items.sort_unstable_by_key(|k| k.key);
                 items
             }
@@ -2738,34 +2932,34 @@ mod tests {
             );
         }
 
-        // F437: verify Thread resolution visits every agent on BOTH hit (first entry) and miss.
+        // F437: assert exact comparisons and lookups performed across unknown, hidden same-mission,
+        // and hidden cross-mission targets (first entry in BTreeMap).
         let total_agents = state.tables.agents.len();
-        let hit_target = TranscriptTarget::Thread("thread-000-hidden".into());
-        let miss_target = TranscriptTarget::Thread("thread-unknown".into());
-        let (hit, hit_visited) = resolve_target_counted(&state, &hit_target);
-        let (miss, miss_visited) = resolve_target_counted(&state, &miss_target);
-        assert!(hit.is_some());
-        assert!(miss.is_none());
-        assert_eq!(hit_visited, total_agents);
-        assert_eq!(miss_visited, total_agents);
-
-        // Agent target lookup uses O(log N) map lookup without scanning the agent table.
-        let (_, agent_hit_visited) =
-            resolve_target_counted(&state, &TranscriptTarget::Agent("agent-000-hidden".into()));
-        let (_, agent_miss_visited) =
-            resolve_target_counted(&state, &TranscriptTarget::Agent("agent-unknown".into()));
-        assert_eq!(agent_hit_visited, 0);
-        assert_eq!(agent_miss_visited, 0);
-
         let actor = Actor::agent("tok-caller", "agent-caller", "lead", "mission-a", 1, 1);
-        let targets = [
-            TranscriptTarget::Agent("agent-unknown".into()),
+        let thread_targets = [
             TranscriptTarget::Thread("thread-unknown".into()),
-            TranscriptTarget::Agent("agent-same-hidden".into()),
             TranscriptTarget::Thread("thread-same-hidden".into()),
-            TranscriptTarget::Agent("agent-000-hidden".into()),
             TranscriptTarget::Thread("thread-000-hidden".into()),
         ];
+        let agent_targets = [
+            TranscriptTarget::Agent("agent-unknown".into()),
+            TranscriptTarget::Agent("agent-same-hidden".into()),
+            TranscriptTarget::Agent("agent-000-hidden".into()),
+        ];
+        let expected_thread_work = AuthzWork {
+            agent_map_lookups: 0,
+            thread_comparisons: total_agents,
+            mission_lookups: 1,
+            parent_lookups: 1,
+            grant_queries: 2,
+        };
+        let expected_agent_work = AuthzWork {
+            agent_map_lookups: 1,
+            thread_comparisons: 0,
+            mission_lookups: 1,
+            parent_lookups: 1,
+            grant_queries: 2,
+        };
         crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
             tx.sql
                 .execute(
@@ -2775,21 +2969,37 @@ mod tests {
                 )
                 .expect("seed token");
             let mut denied_msg: Option<String> = None;
-            for target in &targets {
-                let err = authorize_cross_mission_read(tx.sql, tx.state(), &actor, target)
-                    .expect_err("all targets denied");
+            for target in &thread_targets {
+                let (result, work) =
+                    authorize_cross_mission_read_with_work(tx.sql, tx.state(), &actor, target);
+                let err = result.expect_err("all thread targets denied");
                 assert_eq!(err.code(), tonic::Code::PermissionDenied, "{target:?}");
+                assert_eq!(
+                    work, expected_thread_work,
+                    "thread denial work diverged for {target:?}"
+                );
                 match &denied_msg {
                     Some(prev) => assert_eq!(err.message(), prev, "{target:?}"),
                     None => denied_msg = Some(err.message().to_owned()),
                 }
+            }
+            for target in &agent_targets {
+                let (result, work) =
+                    authorize_cross_mission_read_with_work(tx.sql, tx.state(), &actor, target);
+                let err = result.expect_err("all agent targets denied");
+                assert_eq!(err.code(), tonic::Code::PermissionDenied, "{target:?}");
+                assert_eq!(
+                    work, expected_agent_work,
+                    "agent denial work diverged for {target:?}"
+                );
+                assert_eq!(err.message(), denied_msg.as_deref().unwrap(), "{target:?}");
             }
             // Drop thread_read_grants to prove every denial path executes the SQL grant lookup
             // uniformly rather than short-circuiting on unknown or same-mission targets.
             tx.sql
                 .execute("DROP TABLE thread_read_grants", [])
                 .expect("drop grants table");
-            for target in &targets {
+            for target in thread_targets.iter().chain(agent_targets.iter()) {
                 let err = authorize_cross_mission_read(tx.sql, tx.state(), &actor, target)
                     .expect_err("must reach SQL grant query");
                 assert_eq!(
@@ -2798,6 +3008,110 @@ mod tests {
                     "{target:?} short-circuited before SQL grant lookup: {err:?}"
                 );
             }
+            Ok(())
+        })
+        .expect("detached")
+        .expect("ok");
+    }
+
+    #[test]
+    fn empty_row_from_different_speaker_separates_text_across_pages() {
+        let mut state = DaemonState::default();
+        crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            let legacy_text = |ordinal: u64, author: &str, text: &str| v1::TranscriptItem {
+                r#ref: Some(v1::Ref {
+                    kind: "transcript".into(),
+                    id: format!("ti-{ordinal:04}"),
+                    revision: 1,
+                    environment_id: "env".into(),
+                }),
+                thread_id: "thread-empty-sep".into(),
+                turn_id: "turn-1".into(),
+                ordinal,
+                body: Some(Body::Text(v1::TextSegment {
+                    author_id: author.into(),
+                    text: text.into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            // Ordinal 1 (agent-a) ends with bearer; ordinal 2 (agent-b) is EMPTY (different
+            // speaker!); ordinal 3 (agent-a) is independent text; ordinal 4 (agent-a) is EMPTY
+            // (same speaker); ordinal 5 (agent-a) carries a split bearer tail from ordinal 3's
+            // sibling test below.
+            insert_entity(
+                tx.sql,
+                &legacy_text(1, "agent-a", "leak akort-agent:tok-sep:0123"),
+            );
+            insert_entity(tx.sql, &legacy_text(2, "agent-b", ""));
+            insert_entity(tx.sql, &legacy_text(3, "agent-a", "independent-word"));
+            insert_entity(
+                tx.sql,
+                &legacy_text(4, "agent-a", "split akort-agent:tok-same:0123"),
+            );
+            insert_entity(tx.sql, &legacy_text(5, "agent-a", ""));
+            insert_entity(tx.sql, &legacy_text(6, "agent-a", "4567 tail"));
+
+            let (full_win, _) = select_transcript_window_sql_with_stats(
+                tx.sql,
+                "thread-empty-sep",
+                &v1::TranscriptReadBounds::default(),
+            )
+            .expect("full page");
+            let full = redact_window_groups(&full_win.rows, &full_win.groups);
+            assert_eq!(full[0], "leak [redacted]");
+            assert_eq!(full[1], "");
+            assert_eq!(
+                full[2], "independent-word",
+                "empty row from different speaker must separate row 1 and row 3"
+            );
+            assert_eq!(full[3], "split [redacted]");
+            assert_eq!(full[4], "");
+            assert_eq!(
+                full[5], "[redacted] tail",
+                "empty row from same speaker still links split bearer"
+            );
+
+            // Every 1-row page (AfterOrdinal, None, and Tail) must match full-page output exactly.
+            for (idx, expected) in full.iter().enumerate() {
+                let bounds = if idx == 0 {
+                    v1::TranscriptReadBounds {
+                        start: None,
+                        max_items: Some(1),
+                        max_tokens: None,
+                    }
+                } else {
+                    v1::TranscriptReadBounds {
+                        start: Some(Start::AfterOrdinal(idx as u64)),
+                        max_items: Some(1),
+                        max_tokens: None,
+                    }
+                };
+                let (win, _) =
+                    select_transcript_window_sql_with_stats(tx.sql, "thread-empty-sep", &bounds)
+                        .expect("1-row page");
+                let got = redact_window_groups(&win.rows, &win.groups);
+                assert_eq!(
+                    &got[0],
+                    expected,
+                    "1-row page at ordinal {} diverged from full page",
+                    idx + 1
+                );
+            }
+
+            // Also verify Start::Tail(4) starting right at ordinal 3 (after agent-b's empty row).
+            let (tail_win, _) = select_transcript_window_sql_with_stats(
+                tx.sql,
+                "thread-empty-sep",
+                &v1::TranscriptReadBounds {
+                    start: Some(Start::Tail(4)),
+                    max_items: Some(1),
+                    max_tokens: None,
+                },
+            )
+            .expect("tail page at ordinal 3");
+            let tail_got = redact_window_groups(&tail_win.rows, &tail_win.groups);
+            assert_eq!(tail_got, ["independent-word"]);
             Ok(())
         })
         .expect("detached")
