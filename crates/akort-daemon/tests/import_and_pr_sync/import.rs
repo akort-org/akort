@@ -1909,3 +1909,267 @@ async fn session_import_yaml_empty_key_does_not_skip_sibling_password_and_indent
 
     shutdown(daemon);
 }
+
+#[tokio::test]
+async fn session_import_quoted_yaml_block_incomplete_redacted_and_inline_comments() {
+    let (_dir, daemon) = seeded("import-scrub-yaml-quoted");
+    let source = TestDir::new("import-scrub-yaml-quoted-src");
+    let service = AkortService::new(daemon.clone());
+
+    // 1. Quoted YAML block scalar (`"password": |\n  secret`) must fail closed without turning
+    //    `|` into `[redacted]` and must NOT be visible in transcript reads.
+    let quoted_block = source.path().join("quoted-yaml-block.jsonl");
+    let block_secret = "opaque-quoted-yaml-block-secret-91";
+    std::fs::write(
+        &quoted_block,
+        format!("{{\"role\":\"user\",\"content\":\"\\\"password\\\": |\\n  {block_secret}\"}}\n"),
+    )
+    .expect("write quoted yaml block");
+
+    let qid = import_id(&preview_as(&daemon, &owner(), "session", &canonical(&quoted_block)).await);
+    assert_accepted(&stage(&daemon, &qid).await);
+    let q_thread = commit(&daemon, &qid)
+        .await
+        .result
+        .expect("quoted block thread");
+
+    let q_stored = daemon.read(|s| {
+        s.rows::<v1::TranscriptItem>()
+            .values()
+            .find(|item| item.thread_id == q_thread.id)
+            .cloned()
+            .expect("stored quoted block row")
+    });
+    let Some(v1::transcript_item::Body::Text(q_seg)) = q_stored.body.as_ref() else {
+        panic!("expected text body");
+    };
+    assert!(
+        !q_seg.text.contains("[redacted]"),
+        "block scalar indicator `|` must not be replaced by `[redacted]`: {}",
+        q_seg.text
+    );
+    let q_scope =
+        akort_daemon::import::parse_imported_author(&q_seg.author_id).expect("import scope");
+    assert!(
+        !q_scope.scrubbed,
+        "quoted YAML block scalar under sensitive key must fail closed with scrubbed=false"
+    );
+    let q_direct_rows = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&q_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner direct list_transcript")
+        .into_inner()
+        .rows;
+    assert!(
+        q_direct_rows.is_empty(),
+        "unscrubbed quoted YAML block must not be visible on direct transcript read: {q_direct_rows:?}"
+    );
+
+    // 2. `[redacted]` followed by a deeper-indented continuation or trailing token on the same line
+    //    must NOT be accepted as complete redaction.
+    let fake_redacted = source.path().join("fake-redacted.jsonl");
+    std::fs::write(
+        &fake_redacted,
+        "{\"role\":\"user\",\"content\":\"\\\"password\\\": [redacted]\\n  sneaky-body-secret\"}\n",
+    )
+    .expect("write fake redacted");
+    let fid =
+        import_id(&preview_as(&daemon, &owner(), "session", &canonical(&fake_redacted)).await);
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &fid,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    let f_thread = commit(&daemon, &fid)
+        .await
+        .result
+        .expect("fake redacted thread");
+    let f_stored = daemon.read(|s| {
+        s.rows::<v1::TranscriptItem>()
+            .values()
+            .find(|item| item.thread_id == f_thread.id)
+            .cloned()
+            .expect("stored fake redacted row")
+    });
+    let Some(v1::transcript_item::Body::Text(f_seg)) = f_stored.body.as_ref() else {
+        panic!("expected text body");
+    };
+    let f_scope =
+        akort_daemon::import::parse_imported_author(&f_seg.author_id).expect("import scope");
+    assert!(
+        !f_scope.scrubbed,
+        "`[redacted]` followed by indented continuation must fail closed"
+    );
+
+    let trailing_redacted = source.path().join("trailing-redacted.jsonl");
+    std::fs::write(
+        &trailing_redacted,
+        "{\"role\":\"user\",\"content\":\"password: [redacted] trailing-secret-token\"}\n",
+    )
+    .expect("write trailing redacted");
+    let tid =
+        import_id(&preview_as(&daemon, &owner(), "session", &canonical(&trailing_redacted)).await);
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &tid,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    let t_thread = commit(&daemon, &tid)
+        .await
+        .result
+        .expect("trailing redacted thread");
+    let t_stored = daemon.read(|s| {
+        s.rows::<v1::TranscriptItem>()
+            .values()
+            .find(|item| item.thread_id == t_thread.id)
+            .cloned()
+            .expect("stored trailing redacted row")
+    });
+    let Some(v1::transcript_item::Body::Text(t_seg)) = t_stored.body.as_ref() else {
+        panic!("expected text body");
+    };
+    let t_scope =
+        akort_daemon::import::parse_imported_author(&t_seg.author_id).expect("import scope");
+    assert!(
+        !t_scope.scrubbed,
+        "`[redacted]` followed by trailing secret on the same line must fail closed"
+    );
+
+    // 3. YAML inline `# comment` handling (F477):
+    //    (a) empty key with inline comment followed by sibling password + trailing comment scrubs
+    //        cleanly and stays visible.
+    let comment_ok = source.path().join("yaml-comment-ok.jsonl");
+    let inline_secret = "opaque-yaml-inline-comment-secret-55";
+    std::fs::write(
+        &comment_ok,
+        format!(
+            "{{\"role\":\"user\",\"content\":\"api_key: # empty key comment\\npassword: {inline_secret} # trailing comment\\nlabel: comment-visible-ok\"}}\n"
+        ),
+    )
+    .expect("write yaml comment ok");
+    let cid = import_id(&preview_as(&daemon, &owner(), "session", &canonical(&comment_ok)).await);
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &cid,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    let c_thread = commit(&daemon, &cid)
+        .await
+        .result
+        .expect("comment ok thread");
+    let c_rows = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&c_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner sees scrubbed YAML with inline comments")
+        .into_inner()
+        .rows;
+    assert_eq!(c_rows.len(), 1);
+    let c_text = match c_rows[0].body.as_ref() {
+        Some(v1::transcript_item::Body::Text(seg)) => seg.text.as_str(),
+        other => panic!("expected text segment: {other:?}"),
+    };
+    assert!(
+        !c_text.contains(inline_secret),
+        "inline YAML password survived scrubbing: {c_text}"
+    );
+    assert!(
+        c_text.contains("api_key: # empty key comment"),
+        "inline comment on empty key should be preserved without swallowing sibling: {c_text}"
+    );
+    assert!(
+        c_text.contains("password: [redacted] # trailing comment"),
+        "trailing comment after scrubbed password should be preserved: {c_text}"
+    );
+    assert!(
+        c_text.contains("label: comment-visible-ok"),
+        "non-secret line stays: {c_text}"
+    );
+
+    //    (b) sensitive key with inline comment followed by an indented child fails closed.
+    let comment_block = source.path().join("yaml-comment-block.jsonl");
+    std::fs::write(
+        &comment_block,
+        "{\"role\":\"user\",\"content\":\"api_key: # comment before block\\n  indented-after-comment-secret\"}\n",
+    )
+    .expect("write yaml comment block");
+    let cbid =
+        import_id(&preview_as(&daemon, &owner(), "session", &canonical(&comment_block)).await);
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &cbid,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    let cb_thread = commit(&daemon, &cbid)
+        .await
+        .result
+        .expect("comment block thread");
+    let cb_stored = daemon.read(|s| {
+        s.rows::<v1::TranscriptItem>()
+            .values()
+            .find(|item| item.thread_id == cb_thread.id)
+            .cloned()
+            .expect("stored comment block row")
+    });
+    let Some(v1::transcript_item::Body::Text(cb_seg)) = cb_stored.body.as_ref() else {
+        panic!("expected text body");
+    };
+    let cb_scope =
+        akort_daemon::import::parse_imported_author(&cb_seg.author_id).expect("import scope");
+    assert!(
+        !cb_scope.scrubbed,
+        "YAML key with inline comment + indented child must fail closed"
+    );
+
+    let host_wide = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(None),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner list_transcript")
+        .into_inner()
+        .rows;
+    for hidden_id in [&q_thread.id, &f_thread.id, &t_thread.id, &cb_thread.id] {
+        assert!(
+            host_wide.iter().all(|item| item.thread_id != *hidden_id),
+            "unscrubbed thread {hidden_id} must stay hidden from host-wide transcript visibility"
+        );
+    }
+
+    shutdown(daemon);
+}
