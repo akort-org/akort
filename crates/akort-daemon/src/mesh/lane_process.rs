@@ -260,12 +260,7 @@ impl RunCgroup {
 
     fn create(path: &Path, limits: &RunLimits) -> Result<Self, DaemonError> {
         let cgroup = Self::at(path)?;
-        // Registered before it exists, so a sweep that lists it already knows this process owns it.
-        owned_runs().insert(cgroup.path.clone());
-        if let Err(error) = std::fs::create_dir(&cgroup.path) {
-            owned_runs().remove(&cgroup.path);
-            return Err(error.into());
-        }
+        std::fs::create_dir(&cgroup.path)?;
         let applied = cgroup.apply(limits);
         if applied.is_err() {
             let _ = cgroup.remove();
@@ -327,20 +322,38 @@ impl RunCgroup {
         match std::fs::remove_dir(&self.path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => {
-                owned_runs().remove(&self.path);
+                live_runs().remove(&self.path);
                 Ok(())
             }
         }
     }
 }
 
-/// Run cgroups this process created and has not removed: never an earlier instance's orphan.
-fn owned_runs() -> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> {
-    static OWNED: OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
-    OWNED
-        .get_or_init(Default::default)
+/// Run cgroups held by an in-flight launch or live [`Launched`]; released ones become reapable in-process.
+fn live_runs() -> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> {
+    static LIVE: OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    LIVE.get_or_init(Default::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Removes its run cgroup from [`live_runs`] when the launch or live process lets go of it.
+#[derive(Debug)]
+struct LiveRun {
+    path: PathBuf,
+}
+
+impl LiveRun {
+    fn new(path: PathBuf) -> Self {
+        live_runs().insert(path.clone());
+        Self { path }
+    }
+}
+
+impl Drop for LiveRun {
+    fn drop(&mut self) {
+        live_runs().remove(&self.path);
+    }
 }
 
 fn valid_run_id(id: &str) -> bool {
@@ -419,6 +432,7 @@ pub struct Launched {
     pub child: Child,
     /// The shim's pidfd, opened at spawn; the only handle `terminate` signals through.
     pub pidfd: OwnedFd,
+    _live: LiveRun,
 }
 
 /// The shim end of the gate socket, as far as the byte write needs it.
@@ -550,6 +564,7 @@ impl LaneLauncher {
             exited_at_ms: None,
         };
         ledger.record(&identity).await?;
+        let live = LiveRun::new(identity.cgroup_path.clone());
         let cgroup = RunCgroup::create(&identity.cgroup_path, limits)?;
 
         let gate = format!("akortd-gate-{:032x}", rand::random::<u128>());
@@ -710,6 +725,7 @@ impl LaneLauncher {
             cgroup,
             child,
             pidfd,
+            _live: live,
         })
     }
 
@@ -876,7 +892,7 @@ impl LaneLauncher {
         ledgered: &std::collections::HashSet<PathBuf>,
     ) -> Result<usize, DaemonError> {
         reap_runs(|path, name| {
-            name.starts_with("run-git-") && !ledgered.contains(path) && !owned_runs().contains(path)
+            name.starts_with("run-git-") && !ledgered.contains(path) && !live_runs().contains(path)
         })
         .await
     }

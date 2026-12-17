@@ -1364,6 +1364,13 @@ pub(crate) fn candidate_prefixes(paths: &[String]) -> Result<Vec<String>, DocErr
     Ok(out)
 }
 
+/// Deterministic work totals for one [`docs_for_paths_counted`] call: prefix probes and SQLite VM steps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct QueryWork {
+    pub prefixes: usize,
+    pub vm_steps: i64,
+}
+
 /// Docs whose `owns_paths` prefix-match any path (or the project's invariants when `paths` is empty), invariants first.
 pub(crate) fn docs_for_paths(
     sql: &Connection,
@@ -1371,21 +1378,38 @@ pub(crate) fn docs_for_paths(
     paths: &[String],
     limit: usize,
 ) -> Result<(Vec<v1::DocMeta>, bool), crate::error::DaemonError> {
+    let (rows, truncated, _) = docs_for_paths_counted(sql, project_id, paths, limit)?;
+    Ok((rows, truncated))
+}
+
+/// [`docs_for_paths`], also reporting deterministic work (`StatementStatus::VmStep`) for budget tests.
+pub(crate) fn docs_for_paths_counted(
+    sql: &Connection,
+    project_id: &str,
+    paths: &[String],
+    limit: usize,
+) -> Result<(Vec<v1::DocMeta>, bool, QueryWork), crate::error::DaemonError> {
     let fetch = (limit + 1) as i64;
     let mut rows = Vec::new();
+    let mut work = QueryWork::default();
     if paths.is_empty() {
         let mut stmt = sql.prepare_cached(&format!(
             "SELECT {META_COLUMNS} FROM project_docs WHERE project_id = ?1 AND kind = 'invariant'
              ORDER BY doc_id LIMIT ?2"
         ))?;
-        let mut query = stmt.query(params![project_id, fetch])?;
-        while let Some(row) = query.next()? {
-            rows.push(meta_from_row(sql, project_id, row)?);
+        stmt.reset_status(rusqlite::StatementStatus::VmStep);
+        {
+            let mut query = stmt.query(params![project_id, fetch])?;
+            while let Some(row) = query.next()? {
+                rows.push(meta_from_row(sql, project_id, row)?);
+            }
         }
+        work.vm_steps = i64::from(stmt.get_status(rusqlite::StatementStatus::VmStep));
     } else {
         let prefixes = candidate_prefixes(paths).map_err(|e| e.rejection())?;
+        work.prefixes = prefixes.len();
         if prefixes.is_empty() {
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), false, work));
         }
         let holders = vec!["?"; prefixes.len()].join(",");
         let mut stmt = sql.prepare(&format!(
@@ -1393,20 +1417,24 @@ pub(crate) fn docs_for_paths(
                (SELECT doc_id FROM project_doc_paths WHERE path_prefix IN ({holders}))
              ORDER BY kind <> 'invariant', doc_id LIMIT ?"
         ))?;
-        let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(prefixes.len() + 2);
-        values.push(&project_id);
-        for prefix in &prefixes {
-            values.push(prefix);
+        stmt.reset_status(rusqlite::StatementStatus::VmStep);
+        {
+            let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(prefixes.len() + 2);
+            values.push(&project_id);
+            for prefix in &prefixes {
+                values.push(prefix);
+            }
+            values.push(&fetch);
+            let mut query = stmt.query(values.as_slice())?;
+            while let Some(row) = query.next()? {
+                rows.push(meta_from_row(sql, project_id, row)?);
+            }
         }
-        values.push(&fetch);
-        let mut query = stmt.query(values.as_slice())?;
-        while let Some(row) = query.next()? {
-            rows.push(meta_from_row(sql, project_id, row)?);
-        }
+        work.vm_steps = i64::from(stmt.get_status(rusqlite::StatementStatus::VmStep));
     }
     let truncated = rows.len() > limit;
     rows.truncate(limit);
-    Ok((rows, truncated))
+    Ok((rows, truncated, work))
 }
 
 // ---------------------------------------------------------------- hints
@@ -1919,6 +1947,11 @@ mod tests {
         root.join(".akort/docs")
     }
 
+    #[cfg(unix)]
+    fn symlink(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("symlink");
+    }
+
     fn temp_files(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir)
             .map(|entries| {
@@ -2065,37 +2098,39 @@ mod tests {
                 "{rel:?}"
             );
         }
-        let outside = dir.0.join("outside");
-        std::fs::create_dir_all(&outside).expect("outside");
-        std::fs::create_dir_all(docs_dir(&root)).expect("docs dir");
-        std::os::unix::fs::symlink(&outside, docs_dir(&root).join("linkdir")).expect("dir link");
-        std::os::unix::fs::symlink(outside.join("t.md"), docs_dir(&root).join("file.md"))
-            .expect("file link");
-        assert_eq!(
-            code(put(&daemon, PROJECT_ATLAS, "linkdir/a.md", &body, 0).await),
-            Some(IssueCode::InvalidArgument)
-        );
-        assert_eq!(
-            code(put(&daemon, PROJECT_ATLAS, "file.md", &body, 0).await),
-            Some(IssueCode::InvalidArgument)
-        );
-        assert_eq!(
-            std::fs::read_dir(&outside).expect("outside").count(),
-            0,
-            "nothing written outside"
-        );
+        #[cfg(unix)]
+        {
+            let outside = dir.0.join("outside");
+            std::fs::create_dir_all(&outside).expect("outside");
+            std::fs::create_dir_all(docs_dir(&root)).expect("docs dir");
+            symlink(&outside, &docs_dir(&root).join("linkdir"));
+            symlink(&outside.join("t.md"), &docs_dir(&root).join("file.md"));
+            assert_eq!(
+                code(put(&daemon, PROJECT_ATLAS, "linkdir/a.md", &body, 0).await),
+                Some(IssueCode::InvalidArgument)
+            );
+            assert_eq!(
+                code(put(&daemon, PROJECT_ATLAS, "file.md", &body, 0).await),
+                Some(IssueCode::InvalidArgument)
+            );
+            assert_eq!(
+                std::fs::read_dir(&outside).expect("outside").count(),
+                0,
+                "nothing written outside"
+            );
 
-        let root2 = repo(&dir, "repo2");
-        std::os::unix::fs::symlink(&outside, root2.join(".akort")).expect(".akort link");
-        bind(&daemon, PROJECT_BEACON, &root2)
-            .await
-            .expect("bind beacon");
-        assert_eq!(
-            code(put(&daemon, PROJECT_BEACON, "a.md", &body, 0).await),
-            Some(IssueCode::InvalidArgument)
-        );
-        assert_eq!(std::fs::read_dir(&outside).expect("outside").count(), 0);
-        assert!(row(&daemon, PROJECT_ATLAS, "file.md").await.is_none());
+            let root2 = repo(&dir, "repo2");
+            symlink(&outside, &root2.join(".akort"));
+            bind(&daemon, PROJECT_BEACON, &root2)
+                .await
+                .expect("bind beacon");
+            assert_eq!(
+                code(put(&daemon, PROJECT_BEACON, "a.md", &body, 0).await),
+                Some(IssueCode::InvalidArgument)
+            );
+            assert_eq!(std::fs::read_dir(&outside).expect("outside").count(), 0);
+            assert!(row(&daemon, PROJECT_ATLAS, "file.md").await.is_none());
+        }
     }
 
     #[tokio::test]
@@ -2826,6 +2861,7 @@ mod tests {
         assert!(row(&daemon, PROJECT_ATLAS, &rel).await.is_none());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn symlinked_parent_binds_canonical_root_and_later_ancestor_swap_is_refused() {
         let dir = TempDir::new("ancestor");
@@ -2833,7 +2869,7 @@ mod tests {
         let real = dir.0.join("anc-real");
         std::fs::create_dir_all(&real).expect("anc");
         let link = dir.0.join("anc");
-        std::os::unix::fs::symlink(&real, &link).expect("ancestor link");
+        symlink(&real, &link);
         let repo_in_real = real.join("repo");
         std::fs::create_dir_all(repo_in_real.join(".git")).expect("repo");
         let canonical = std::fs::canonicalize(&repo_in_real).expect("canonical");
@@ -2869,7 +2905,7 @@ mod tests {
             })
             .expect("victim");
         std::fs::rename(&anc, dir.0.join("anc2-real")).expect("move ancestor");
-        std::os::unix::fs::symlink(dir.0.join("evil"), &anc).expect("swap ancestor");
+        symlink(&dir.0.join("evil"), &anc);
         reconcile(&daemon).await.expect("reconcile");
         assert!(
             victim.exists(),
@@ -3232,6 +3268,7 @@ mod tests {
         assert_eq!(stale, 1, "a rename out of an owned path marks it stale");
     }
 
+    /// Deterministic work budget (no wall clock) for `ForFiles`: N=257 prefix probes over 300 docs at <=64 VM steps/item = 35,648 max (actual ~10k); an O(docs*prefixes) scan exceeds it.
     #[tokio::test]
     async fn budgets_at_target_scale() {
         let dir = TempDir::new("scale");
@@ -3286,7 +3323,7 @@ mod tests {
             .collect();
         let request = v1::DocsForFilesRequest {
             target: Some(target(PROJECT_ATLAS)),
-            paths,
+            paths: paths.clone(),
         };
         let for_files_time = ledger(&daemon, move |sql| {
             let start = Instant::now();
@@ -3294,6 +3331,30 @@ mod tests {
             Ok(start.elapsed())
         })
         .await;
+        const PREFIXES: usize = 64 * 4 + 1;
+        const MAX_VM_STEPS_PER_ITEM: i64 = 64;
+        const DOCS: i64 = 300;
+        let work = ledger(&daemon, move |sql| {
+            let (_, _, work) = docs_for_paths_counted(sql, PROJECT_ATLAS, &paths, FOR_FILES_CAP)?;
+            Ok(work)
+        })
+        .await;
+        let total_budget = (PREFIXES as i64 + DOCS) * MAX_VM_STEPS_PER_ITEM;
+        eprintln!(
+            "for_files work: N={} prefixes, item_cap={} vm steps, budget={} vm steps, actual={} vm steps",
+            work.prefixes, MAX_VM_STEPS_PER_ITEM, total_budget, work.vm_steps
+        );
+        assert_eq!(work.prefixes, PREFIXES);
+        assert!(work.vm_steps > 0, "VM step counter must be live: {work:?}");
+        assert!(
+            work.vm_steps <= total_budget,
+            "for_files work {} vm steps exceeds budget {} (N={} prefixes, {} docs, cap {} steps/item): {work:?}",
+            work.vm_steps,
+            total_budget,
+            work.prefixes,
+            DOCS,
+            MAX_VM_STEPS_PER_ITEM
+        );
         let body = doc_text("leaf", "domain", "src", &"z".repeat(5_000));
         let request = v1::DocsUpsertRequest {
             meta: meta(PROJECT_ATLAS),
@@ -3321,6 +3382,5 @@ mod tests {
             search_times[37], for_files_time, hold, reindex
         );
         assert!(search_times[37] < Duration::from_millis(200));
-        assert!(for_files_time < Duration::from_millis(50));
     }
 }

@@ -5,12 +5,20 @@ mod common;
 #[path = "support/lane_gate.rs"]
 mod lane_gate;
 
+use std::collections::HashSet;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 
+use akort_daemon::containment::{ContainedChild, ContainmentMode};
+use akort_daemon::mesh::MeshRuntime;
+use akort_daemon::mesh::clock::SystemBootClock;
 use akort_daemon::mesh::failpoint::Point;
-use akort_daemon::mesh::lane_process::{self, CgroupRoot};
+use akort_daemon::mesh::git::NoLedger;
+use akort_daemon::mesh::lane_process::{
+    self, CgroupRoot, LaneLauncher, RunCgroup, RunLimits, ShimSpawn,
+};
 use akort_daemon::v1;
 use lane_gate::{Gate, commit_script};
 
@@ -127,4 +135,90 @@ async fn a_ledgered_promotion_cgroup_survives_a_boot_whose_recovery_failed() {
         !ledgered.exists(),
         "recovery removes the cgroup it proved empty"
     );
+}
+
+/// F162: a same-process boot sweep reaps a cancelled unledgered git cgroup; skips (asserted) without delegated cgroup v2.
+#[tokio::test]
+async fn a_same_process_boot_reaps_a_cancelled_unledgered_git_cgroup_it_created() {
+    let root = match CgroupRoot::ensure() {
+        Ok(root) => root,
+        Err(error) => {
+            let message = error.to_string();
+            assert!(
+                message.contains("cgroup v2 delegation unavailable"),
+                "unexpected cgroup setup failure: {message}"
+            );
+            eprintln!("SKIP orphan_git_runs F162: {message}");
+            return;
+        }
+    };
+    let runtime = MeshRuntime::new(Arc::new(SystemBootClock));
+    let launcher = LaneLauncher::new(&runtime)
+        .expect("launcher")
+        .with_shim(vec![
+            env!("CARGO_BIN_EXE_akortd").into(),
+            "__lane-shim".into(),
+        ]);
+    let run_id = format!("git-{}", uuid::Uuid::now_v7().simple());
+    let cgroup = root.runs.join(format!("run-{run_id}"));
+    let control = run("ctl-");
+    let _control_child = occupied(&control);
+
+    let barrier = runtime
+        .failpoints()
+        .barrier(Point::LaneProcessAfterSpawnBeforeGate);
+    let spawn: ShimSpawn = Box::new(|prefix| {
+        let (shim, rest) = prefix.split_first().expect("shim prefix");
+        let child = tokio::process::Command::new(shim)
+            .args(rest)
+            .args(["/bin/sh", "-c", "exec sleep 600"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(ContainedChild {
+            child,
+            mode: ContainmentMode::Contained,
+        }
+        .into())
+    });
+    let limits = RunLimits {
+        memory_bytes: 256 * 1024 * 1024,
+        pids: 64,
+        cpu_millicores: 1000,
+        fsize_bytes: None,
+        nofile: Some(256),
+    };
+    // Cancelled after the shim joined its cgroup and before the gate: unledgered, yet once unreapable in-process.
+    {
+        let launch = launcher.launch(&NoLedger, &run_id, &limits, spawn);
+        tokio::pin!(launch);
+        tokio::select! {
+            result = &mut launch => panic!("launch settled past the barrier: {result:?}"),
+            () = barrier.reached() => {}
+        }
+        assert!(
+            cgroup.is_dir(),
+            "the cancelled launch never made its cgroup"
+        );
+    }
+    let run_cgroup = RunCgroup::at(&cgroup).expect("run cgroup");
+
+    let reaped = LaneLauncher::reap_orphan_git_runs(&HashSet::new())
+        .await
+        .expect("same-process boot sweep");
+    assert!(
+        reaped >= 1,
+        "the same-process boot sweep did not reap the cancelled git cgroup"
+    );
+    assert!(
+        !run_cgroup.exists(),
+        "the cancelled unledgered git cgroup survived a same-process boot"
+    );
+    assert!(
+        control.exists(),
+        "the sweep touched a foreign non-git cgroup"
+    );
+    drop(_control_child);
+    std::fs::remove_dir(&control).expect("rmdir control");
 }
