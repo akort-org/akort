@@ -155,6 +155,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "akort-browser-host"
+version = "0.1.0"
+
+[[package]]
 name = "akort-client"
 version = "0.1.0"
 dependencies = [
@@ -184,6 +188,7 @@ dependencies = [
  "tower",
  "uuid",
  "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -236,6 +241,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
  "x25519-dalek",
  "zeroize",
 ]
@@ -296,6 +302,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

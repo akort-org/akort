@@ -39,6 +39,9 @@ ed25519-dalek.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 akort-daemon.workspace = true
 tokio-tungstenite.workspace = true

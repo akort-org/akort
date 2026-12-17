@@ -64,6 +64,9 @@ taffy = { version = "=0.16.1", default-features = false, features = ["std", "taf
 resvg = { version = "=0.50.0", default-features = false }
 tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", "simd"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 command-fds = { version = "0.3", features = ["tokio"] }

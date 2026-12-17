@@ -23,3 +23,6 @@ serde_json = { workspace = true, features = ["raw_value"] }
 zeroize.workspace = true
 # Safe O_TMPFILE for staging large responses (the crate forbids unsafe).
 rustix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
