@@ -2365,3 +2365,201 @@ async fn session_import_multiline_json_number_and_yaml_punctuation_never_leak() 
 
     shutdown(daemon);
 }
+
+#[tokio::test]
+async fn session_import_quoted_yaml_punctuation_and_json_whitespace_before_delims() {
+    let (_dir, daemon) = seeded("import-scrub-json-vs-yaml");
+    let source = TestDir::new("import-scrub-json-vs-yaml-src");
+    let service = AkortService::new(daemon.clone());
+
+    // 1. Plain YAML scalars under a quoted key (outside any JSON `{ ... }` object) with JSON-like
+    //    punctuation must scrub the entire line through EOL and never leak the tail.
+    let quoted_yaml = source.path().join("quoted-yaml-punct.jsonl");
+    std::fs::write(
+        &quoted_yaml,
+        concat!(
+            "{\"role\":\"user\",\"content\":\"\\\"password\\\": yaml-secret, \\\"other\\\": leaked-val\"}\n",
+            "{\"role\":\"assistant\",\"content\":\"\\\"password\\\": brace-secret}tail-leak\"}\n",
+        ),
+    )
+    .expect("write quoted yaml punct");
+    let qid = import_id(&preview_as(&daemon, &owner(), "session", &canonical(&quoted_yaml)).await);
+    assert_accepted(&stage(&daemon, &qid).await);
+    let q_thread = commit(&daemon, &qid)
+        .await
+        .result
+        .expect("quoted yaml thread");
+
+    let q_rows = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&q_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner sees scrubbed quoted YAML scalars")
+        .into_inner()
+        .rows;
+    assert_eq!(q_rows.len(), 2);
+    let q_combined: String = q_rows
+        .iter()
+        .filter_map(|row| match row.body.as_ref() {
+            Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for secret in ["yaml-secret", "leaked-val", "brace-secret", "tail-leak"] {
+        assert!(
+            !q_combined.contains(secret),
+            "quoted YAML scalar tail {secret:?} leaked: {q_combined}"
+        );
+    }
+
+    // 2. Outside a JSON object, `"password": [redacted], "other": 1` must NOT treat `,` as a JSON
+    //    terminator — it fails closed and stays hidden from transcript reads.
+    let fake_json_comma = source.path().join("quoted-yaml-fake-redacted.jsonl");
+    std::fs::write(
+        &fake_json_comma,
+        "{\"role\":\"user\",\"content\":\"\\\"password\\\": [redacted], \\\"other\\\": 1\"}\n",
+    )
+    .expect("write fake json comma");
+    let fid =
+        import_id(&preview_as(&daemon, &owner(), "session", &canonical(&fake_json_comma)).await);
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &fid,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    let f_thread = commit(&daemon, &fid)
+        .await
+        .result
+        .expect("fake json comma thread");
+    let f_stored = daemon.read(|s| {
+        s.rows::<v1::TranscriptItem>()
+            .values()
+            .find(|item| item.thread_id == f_thread.id)
+            .cloned()
+            .expect("stored fake json comma row")
+    });
+    let Some(v1::transcript_item::Body::Text(f_seg)) = f_stored.body.as_ref() else {
+        panic!("expected text body");
+    };
+    let f_scope =
+        akort_daemon::import::parse_imported_author(&f_seg.author_id).expect("import scope");
+    assert!(
+        !f_scope.scrubbed,
+        "YAML quoted key with `[redacted],` outside JSON object must fail closed"
+    );
+
+    // 3. Valid JSON with whitespace before `,` and `}` (F492): numeric credential is scrubbed
+    //    without eating adjacent fields (`"visible": "keep-me"` stays intact).
+    let json_ws = source.path().join("json-ws-delim.jsonl");
+    std::fs::write(
+        &json_ws,
+        concat!(
+            "{\"role\":\"user\",\"content\":\"{\\\"password\\\": 123456 , \\\"visible\\\": \\\"keep-me\\\"}\"}\n",
+            "{\"role\":\"assistant\",\"content\":\"{\\\"password\\\": 654321 }\"}\n",
+        ),
+    )
+    .expect("write json ws delim");
+    let jid = import_id(&preview_as(&daemon, &owner(), "session", &canonical(&json_ws)).await);
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &jid,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    let j_thread = commit(&daemon, &jid).await.result.expect("json ws thread");
+    let j_rows = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&j_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner sees scrubbed JSON with whitespace before delimiters")
+        .into_inner()
+        .rows;
+    assert_eq!(j_rows.len(), 2);
+    let j_combined: String = j_rows
+        .iter()
+        .filter_map(|row| match row.body.as_ref() {
+            Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !j_combined.contains("123456"),
+        "123456 leaked: {j_combined}"
+    );
+    assert!(
+        !j_combined.contains("654321"),
+        "654321 leaked: {j_combined}"
+    );
+    assert!(
+        j_combined.contains("\"visible\": \"keep-me\""),
+        "whitespace before `,` must not eat adjacent JSON field (F492): {j_combined}"
+    );
+
+    // 4. Malformed unquoted non-primitive inside a JSON object fails closed.
+    let malformed_json = source.path().join("malformed-json-unquoted.jsonl");
+    std::fs::write(
+        &malformed_json,
+        "{\"role\":\"user\",\"content\":\"{\\\"password\\\": bare-secret, \\\"other\\\": \\\"x\\\"}\"}\n",
+    )
+    .expect("write malformed json");
+    let mid =
+        import_id(&preview_as(&daemon, &owner(), "session", &canonical(&malformed_json)).await);
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &mid,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    let m_thread = commit(&daemon, &mid)
+        .await
+        .result
+        .expect("malformed json thread");
+    let m_stored = daemon.read(|s| {
+        s.rows::<v1::TranscriptItem>()
+            .values()
+            .find(|item| item.thread_id == m_thread.id)
+            .cloned()
+            .expect("stored malformed json row")
+    });
+    let Some(v1::transcript_item::Body::Text(m_seg)) = m_stored.body.as_ref() else {
+        panic!("expected text body");
+    };
+    assert!(
+        !m_seg.text.contains("bare-secret"),
+        "malformed unquoted value should still be redacted in storage: {}",
+        m_seg.text
+    );
+    let m_scope =
+        akort_daemon::import::parse_imported_author(&m_seg.author_id).expect("import scope");
+    assert!(
+        !m_scope.scrubbed,
+        "malformed unquoted token inside JSON object must fail closed"
+    );
+
+    shutdown(daemon);
+}

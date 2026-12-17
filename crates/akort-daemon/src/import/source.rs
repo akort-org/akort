@@ -607,6 +607,56 @@ fn starts_unquoted_mapping_key(bytes: &[u8], pos: usize) -> bool {
     k < bytes.len() && bytes[k] == b':'
 }
 
+/// Last non-JSON-whitespace byte strictly before `pos`, if any.
+fn prev_non_ws_byte(bytes: &[u8], pos: usize) -> Option<u8> {
+    bytes[..pos].iter().rev().copied().find(|&b| !is_json_ws(b))
+}
+
+/// Matches RFC 8259 JSON number grammar: `-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?`.
+fn is_json_number(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    if i < b.len() && b[i] == b'-' {
+        i += 1;
+    }
+    if i >= b.len() {
+        return false;
+    }
+    if b[i] == b'0' {
+        i += 1;
+    } else if b[i].is_ascii_digit() {
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else {
+        return false;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    if i < b.len() && matches!(b[i], b'e' | b'E') {
+        i += 1;
+        if i < b.len() && matches!(b[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
 /// True when `bytes[delim_pos]` is a valid JSON structural terminator after an unquoted JSON
 /// value (`,` followed by JSON whitespace and a quoted key, or `}`/`]` followed only by
 /// horizontal whitespace and EOF/newline/`,`/`}`/`]`).
@@ -634,8 +684,8 @@ fn is_valid_json_value_terminator(bytes: &[u8], delim_pos: usize) -> bool {
 }
 
 /// True when `text[val_start..]` is the complete `[redacted]` marker (terminated by EOF, newline,
-/// whitespace + `# comment`, or — when `allow_json_delims` is true — a valid JSON structural
-/// terminator), with no deeper-indented YAML continuation line beneath it.
+/// whitespace + `# comment`, or — when `allow_json_delims` is true — optional JSON whitespace and
+/// a valid JSON structural terminator), with no deeper-indented YAML continuation line beneath it.
 fn is_complete_redacted_value(
     text: &str,
     bytes: &[u8],
@@ -650,8 +700,14 @@ fn is_complete_redacted_value(
     if after == bytes.len() {
         return true;
     }
-    if allow_json_delims && is_valid_json_value_terminator(bytes, after) {
-        return true;
+    if allow_json_delims {
+        let mut delim = after;
+        while delim < bytes.len() && is_json_ws(bytes[delim]) {
+            delim += 1;
+        }
+        if is_valid_json_value_terminator(bytes, delim) {
+            return true;
+        }
     }
     if !matches!(bytes[after], b' ' | b'\t' | b'\r' | b'\n') {
         return false;
@@ -661,9 +717,6 @@ fn is_complete_redacted_value(
         k += 1;
     }
     if k == bytes.len() {
-        return true;
-    }
-    if allow_json_delims && is_valid_json_value_terminator(bytes, k) {
         return true;
     }
     let eol = if bytes[k] == b'#' {
@@ -712,6 +765,7 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut fully_scrubbed = true;
+    let mut brace_depth: usize = 0;
     let mut i = 0;
 
     while i < bytes.len() {
@@ -727,6 +781,8 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
                 }
                 if j < bytes.len() && bytes[j] == b':' && is_sensitive_key_name(key) {
                     let key_indent = line_indent_at(bytes, i);
+                    let in_json_object =
+                        brace_depth > 0 && matches!(prev_non_ws_byte(bytes, i), Some(b'{' | b','));
                     let mut same_line_start = j + 1;
                     while same_line_start < bytes.len()
                         && matches!(bytes[same_line_start], b' ' | b'\t')
@@ -735,7 +791,8 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
                     }
 
                     // YAML inline `# comment` on an empty quoted key (`"api_key": # comment`).
-                    if same_line_start < bytes.len()
+                    if !in_json_object
+                        && same_line_start < bytes.len()
                         && same_line_start > j + 1
                         && bytes[same_line_start] == b'#'
                     {
@@ -760,16 +817,22 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
                         break;
                     }
 
-                    if is_complete_redacted_value(text, bytes, val_start, key_indent, true) {
+                    if is_complete_redacted_value(
+                        text,
+                        bytes,
+                        val_start,
+                        key_indent,
+                        in_json_object,
+                    ) {
                         out.push_str(&text[i..val_start + REDACTED.len()]);
                         i = val_start + REDACTED.len();
                         continue;
                     }
 
                     if matches!(bytes[val_start], b'"' | b'\'') {
-                        // Across a newline, distinguish multiline JSON `"key":\n  "val"` from a
-                        // sibling/nested YAML quoted key `"key":\n"other": "val"`.
-                        if crossed_newline {
+                        // Across a newline outside a JSON object, distinguish multiline quoted
+                        // values from a sibling/nested YAML quoted key (`"key":\n"other": "val"`).
+                        if crossed_newline && !in_json_object {
                             let q_end = scan_quoted_value(bytes, val_start, bytes[val_start]);
                             let mut after_q = q_end;
                             while after_q < bytes.len() && matches!(bytes[after_q], b' ' | b'\t') {
@@ -814,14 +877,50 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
                         if !(k < bytes.len() && bytes[k] == closing) {
                             fully_scrubbed = false;
                         }
+                        if bytes[val_start] == b'{' {
+                            brace_depth += 1;
+                        }
                         out.push_str(&text[i..=val_start]);
                         i = val_start + 1;
                         continue;
+                    } else if in_json_object {
+                        // Inside a JSON object: only strict JSON primitives (`null`/`true`/`false`
+                        // or RFC 8259 numbers) followed by optional whitespace + valid JSON
+                        // terminator are clean; anything else is malformed and fails closed.
+                        let json_end = scan_unquoted_value(bytes, val_start, true);
+                        let mut delim_pos = json_end;
+                        while delim_pos < bytes.len() && is_json_ws(bytes[delim_pos]) {
+                            delim_pos += 1;
+                        }
+                        let raw_val = &text[val_start..json_end];
+                        if json_end > val_start && is_valid_json_value_terminator(bytes, delim_pos)
+                        {
+                            if matches!(raw_val, "null" | "true" | "false") {
+                                out.push_str(&text[i..json_end]);
+                            } else {
+                                if !is_json_number(raw_val) {
+                                    fully_scrubbed = false;
+                                }
+                                out.push_str(&text[i..val_start]);
+                                out.push_str(REDACTED);
+                            }
+                            i = json_end;
+                            continue;
+                        }
+                        fully_scrubbed = false;
+                        if json_end > val_start {
+                            out.push_str(&text[i..val_start]);
+                            out.push_str(REDACTED);
+                            i = json_end;
+                        } else {
+                            out.push_str(&text[i..val_start]);
+                            i = val_start;
+                        }
+                        continue;
                     } else {
+                        // Outside a JSON object (YAML quoted key): never split plain scalars at
+                        // JSON punctuation; scan through end-of-line (stopping before `<ws>#`).
                         if crossed_newline {
-                            // Only treat the next line as a YAML sibling/comment/sequence when it
-                            // actually starts one; otherwise fall through and redact the JSON/YAML
-                            // primitive value (e.g. `"password":\n123456`).
                             if bytes[val_start] == b'#'
                                 || starts_unquoted_mapping_key(bytes, val_start)
                             {
@@ -841,24 +940,6 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
                                 i = j + 1;
                                 continue;
                             }
-                        }
-                        if matches!(bytes[val_start], b',' | b'}' | b']') {
-                            fully_scrubbed = false;
-                            out.push_str(&text[i..val_start]);
-                            i = val_start;
-                            continue;
-                        }
-                        let json_end = scan_unquoted_value(bytes, val_start, true);
-                        if json_end > val_start && is_valid_json_value_terminator(bytes, json_end) {
-                            let raw_val = &text[val_start..json_end];
-                            if matches!(raw_val, "null" | "true" | "false") {
-                                out.push_str(&text[i..json_end]);
-                            } else {
-                                out.push_str(&text[i..val_start]);
-                                out.push_str(REDACTED);
-                            }
-                            i = json_end;
-                            continue;
                         }
                         let yaml_end = scan_yaml_plain_value(bytes, val_start);
                         let raw_val = &text[val_start..yaml_end];
@@ -981,6 +1062,9 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
                             if !(k < bytes.len() && bytes[k] == closing) {
                                 fully_scrubbed = false;
                             }
+                            if bytes[val_start] == b'{' {
+                                brace_depth += 1;
+                            }
                             out.push_str(&text[i..=val_start]);
                             i = val_start + 1;
                             continue;
@@ -1051,6 +1135,11 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
             continue;
         }
 
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+        } else if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+        }
         let ch = text[i..].chars().next().expect("valid utf-8 boundary");
         out.push(ch);
         i += ch.len_utf8();
