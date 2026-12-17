@@ -3,6 +3,7 @@ syntax = "proto3";
 
 package akort.v1;
 
+import "google/protobuf/timestamp.proto";
 import "akort/v1/artifact.proto";
 import "akort/v1/common.proto";
 
@@ -12,6 +13,8 @@ service BrowserService {
   rpc BindTab(BindTabRequest) returns (Receipt);
   rpc UnbindTab(UnbindTabRequest) returns (Receipt);
   rpc InvokeBrowserTool(BrowserToolRequest) returns (BrowserToolResponse);
+  rpc MintBridgeToken(MintBridgeTokenRequest) returns (MintBridgeTokenResponse);
+  rpc RevokeBridgeToken(RevokeBridgeTokenRequest) returns (Receipt);
 }
 
 enum BrowserTool {
@@ -109,4 +112,22 @@ message BrowserOriginApprovalBody {
   optional BrowserTool tool = 2;
   string target_origin = 3;
   string summary = 4;
+}
+
+message MintBridgeTokenRequest {
+  CommandMeta meta = 1;
+  string profile_id = 2;
+  optional uint32 ttl_secs = 3;
+}
+
+message MintBridgeTokenResponse {
+  string token_id = 1;
+  string token_path = 2;
+  google.protobuf.Timestamp expires_at = 3;
+  Receipt receipt = 4;
+}
+
+message RevokeBridgeTokenRequest {
+  CommandMeta meta = 1;
+  string token_id = 2;
 }

@@ -14,6 +14,11 @@ pub type Inbound = Pin<
     Box<dyn tokio_stream::Stream<Item = Result<v1::ServerFrame, ClientError>> + Send + 'static>,
 >;
 
+/// Inbound server stream of `ArtifactService.FetchArtifact`.
+pub type ArtifactStream = Pin<
+    Box<dyn tokio_stream::Stream<Item = Result<v1::ArtifactChunk, ClientError>> + Send + 'static>,
+>;
+
 /// What a joiner holds when it starts pairing. `Debug` redacts the QR secret and typed code, and both
 /// are zeroized on drop.
 #[derive(Clone, PartialEq)]
@@ -115,7 +120,7 @@ fn unsupported<T: Send + 'static>(method: &'static str) -> Rpc<T> {
     })
 }
 
-/// Calls `$callback!` with every unary RPC of the eight `akort.v1` services, grouped by generated client.
+/// Calls `$callback!` with every unary RPC of the `akort.v1` services, grouped by generated client.
 macro_rules! for_each_unary_rpc {
     ($callback:ident) => {
         $callback! {
@@ -135,6 +140,7 @@ macro_rules! for_each_unary_rpc {
                 list_blockers(ListBlockersRequest) -> ListBlockersResponse;
                 list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse;
                 list_chunks(ListChunksRequest) -> ListChunksResponse;
+                list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
                 stage_batch(StageBatchRequest) -> Receipt;
                 get_receipt(ReceiptQuery) -> ReceiptLookup;
                 create_project(CreateProjectRequest) -> Receipt;
@@ -155,6 +161,8 @@ macro_rules! for_each_unary_rpc {
                 ask_parent(AskParentRequest) -> Receipt;
                 escalate(EscalateRequest) -> Receipt;
                 set_permissions(SetPermissionsRequest) -> Receipt;
+                create_thread_read_grant(CreateThreadReadGrantRequest) -> Receipt;
+                revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt;
             }
             tree_service_client::TreeServiceClient {
                 list_subtree(ListSubtreeRequest) -> ListSubtreeResponse;
@@ -175,6 +183,9 @@ macro_rules! for_each_unary_rpc {
                 resume_tree(ResumeTreeRequest) -> Receipt;
                 set_watcher(SetWatcherRequest) -> Receipt;
                 kill_process(KillProcessRequest) -> Receipt;
+                open_wave(OpenWaveRequest) -> Receipt;
+                seal_wave(SealWaveRequest) -> Receipt;
+                notify_watcher_parent(NotifyWatcherParentRequest) -> Receipt;
                 list_recovery_batches(ListRecoveryBatchesRequest) -> ListRecoveryBatchesResponse;
                 list_recovery_leads(ListRecoveryLeadsRequest) -> ListRecoveryLeadsResponse;
                 resume_all(ResumeAllRequest) -> ResumeAllResponse;
@@ -191,6 +202,9 @@ macro_rules! for_each_unary_rpc {
                 list_contracts(ListContractsRequest) -> ListContractsResponse;
                 list_landing_stages(ListLandingStagesRequest) -> ListLandingStagesResponse;
                 get_lane_gate(Target) -> LaneGate;
+                lane_inspect(Target) -> LaneInspection;
+                get_scope(Target) -> LeadScope;
+                check_scope_criteria(Target) -> ScopeCriteriaReport;
                 edit_node(EditNodeRequest) -> Receipt;
                 review_delta(ReviewDeltaRequest) -> Receipt;
                 run_ready(RunReadyRequest) -> Receipt;
@@ -205,6 +219,13 @@ macro_rules! for_each_unary_rpc {
                 land_lane(LandLaneRequest) -> Receipt;
                 retry_landing(RetryLandingRequest) -> Receipt;
                 compact_plan(CompactPlanRequest) -> Receipt;
+                update_scope(UpdateScopeRequest) -> Receipt;
+                adopt_agent(AdoptAgentRequest) -> Receipt;
+                attach_design(AttachDesignRequest) -> Receipt;
+                get_design_gate(Target) -> DesignGate;
+                approve_design(ApproveDesignRequest) -> Receipt;
+                revise_design(ReviseDesignRequest) -> Receipt;
+                waive_design_gate(WaiveDesignGateRequest) -> Receipt;
             }
             pr_service_client::PrServiceClient {
                 list_prs(ListPrsRequest) -> ListPrsResponse;
@@ -246,6 +267,15 @@ macro_rules! for_each_unary_rpc {
                 set_mcp_server(SetMcpServerRequest) -> Receipt;
                 set_account_status(SetAccountStatusRequest) -> Receipt;
                 set_agent_route(SetAgentRouteRequest) -> Receipt;
+                get_model_approval_policy(GetModelApprovalPolicyRequest) -> ModelApprovalPolicy;
+                set_model_approval_policy(SetModelApprovalPolicyRequest) -> Receipt;
+                approve_model(ApproveModelRequest) -> Receipt;
+                deny_model(DenyModelRequest) -> Receipt;
+                list_account_sources(ListAccountSourcesRequest) -> ListAccountSourcesResponse;
+                add_account_source(AddAccountSourceRequest) -> Receipt;
+                update_account_source(UpdateAccountSourceRequest) -> Receipt;
+                remove_account_source(RemoveAccountSourceRequest) -> Receipt;
+                reorder_account_sources(ReorderAccountSourcesRequest) -> Receipt;
             }
             environment_service_client::EnvironmentServiceClient {
                 list_environments(ListEnvironmentsRequest) -> ListEnvironmentsResponse;
@@ -268,9 +298,26 @@ macro_rules! for_each_unary_rpc {
                 release_lease(ReleaseLeaseRequest) -> Receipt;
                 cancel_wait(CancelWaitRequest) -> Receipt;
                 force_release(ForceReleaseRequest) -> Receipt;
+                declare_resource(DeclareResourceRequest) -> Receipt;
             }
             search_service_client::SearchServiceClient {
                 search(SearchRequest) -> SearchResponse;
+            }
+            browser_service_client::BrowserServiceClient {
+                list_tab_bindings(ListTabBindingsRequest) -> ListTabBindingsResponse;
+                bind_tab(BindTabRequest) -> Receipt;
+                unbind_tab(UnbindTabRequest) -> Receipt;
+                invoke_browser_tool(BrowserToolRequest) -> BrowserToolResponse;
+                mint_bridge_token(MintBridgeTokenRequest) -> MintBridgeTokenResponse;
+                revoke_bridge_token(RevokeBridgeTokenRequest) -> Receipt;
+            }
+            update_service_client::UpdateServiceClient {
+                get_update_status(GetUpdateStatusRequest) -> UpdateStatus;
+                check_for_update(CheckForUpdateRequest) -> Receipt;
+                stage_update(StageUpdateRequest) -> Receipt;
+                apply_update(ApplyUpdateRequest) -> Receipt;
+                cancel_update(CancelUpdateRequest) -> Receipt;
+                set_update_policy(SetUpdatePolicyRequest) -> Receipt;
             }
         }
     };
@@ -318,6 +365,11 @@ macro_rules! define_client_trait {
 
             /// Bidirectional SyncEvents; dropping the outbound sender closes only this stream, never an agent.
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound>;
+
+            /// Authenticated server-streaming fetch of out-of-band artifact bytes with strict byte caps.
+            fn fetch_artifact(&self, _request: v1::FetchArtifactRequest) -> Rpc<ArtifactStream> {
+                unsupported("fetch_artifact")
+            }
 
             /// Owner-side offer creation (`CreatePairingOffer`).
             fn create_pairing_offer(
@@ -405,6 +457,10 @@ macro_rules! impl_shutdown_probe {
                 self.inner.sync_events(outbound)
             }
 
+            fn fetch_artifact(&self, request: v1::FetchArtifactRequest) -> Rpc<ArtifactStream> {
+                self.inner.fetch_artifact(request)
+            }
+
             fn create_pairing_offer(
                 &self,
                 request: v1::CreatePairingOfferRequest,
@@ -462,6 +518,8 @@ mod tests {
             v1::routing_service_server::SERVICE_NAME,
             v1::environment_service_server::SERVICE_NAME,
             v1::search_service_server::SERVICE_NAME,
+            v1::browser_service_server::SERVICE_NAME,
+            v1::update_service_server::SERVICE_NAME,
         ] {
             let rpcs_in_service = {
                 let mut n = 0;
@@ -478,6 +536,14 @@ mod tests {
         assert_eq!(
             grpc_path("answer_request").as_deref(),
             Some("/akort.v1.MissionService/AnswerRequest")
+        );
+        assert_eq!(
+            grpc_path("apply_update").as_deref(),
+            Some("/akort.v1.UpdateService/ApplyUpdate")
+        );
+        assert_eq!(
+            grpc_path("mint_bridge_token").as_deref(),
+            Some("/akort.v1.BrowserService/MintBridgeToken")
         );
         assert_eq!(grpc_path("AnswerRequest"), None);
     }

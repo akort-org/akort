@@ -12,6 +12,7 @@ use akort_proto::v1::pr_service_server::PrService;
 use akort_proto::v1::routing_service_server::RoutingService;
 use akort_proto::v1::search_service_server::SearchService;
 use akort_proto::v1::tree_service_server::TreeService;
+use akort_proto::v1::update_service_server::UpdateService;
 use tonic::{Request, Response, Status};
 
 use crate::authz::{self, ActorKind, ReadScope};
@@ -902,15 +903,41 @@ service! {
     commands {
         bind_tab(BindTabRequest);
         unbind_tab(UnbindTabRequest);
+        revoke_bridge_token(RevokeBridgeTokenRequest);
     }
     lists {}
     owned {}
     custom {
+        async fn mint_bridge_token(&self, request: Request<v1::MintBridgeTokenRequest>) -> Result<Response<v1::MintBridgeTokenResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingCommand)?;
+            self.daemon.mint_bridge_token(&actor, request.into_inner()).await.map(Response::new)
+        }
         async fn list_tab_bindings(&self, request: Request<v1::ListTabBindingsRequest>) -> Result<Response<v1::ListTabBindingsResponse>, Status> {
             self.not_served(&request, Rpc::ExistingRead, "ListTabBindings").await
         }
         async fn invoke_browser_tool(&self, request: Request<v1::BrowserToolRequest>) -> Result<Response<v1::BrowserToolResponse>, Status> {
             self.not_served(&request, Rpc::ExistingCommand, "InvokeBrowserTool").await
+        }
+    }
+}
+
+service! {
+    UpdateService;
+    commands {
+        check_for_update(CheckForUpdateRequest);
+        stage_update(StageUpdateRequest);
+        apply_update(ApplyUpdateRequest);
+        cancel_update(CancelUpdateRequest);
+        set_update_policy(SetUpdatePolicyRequest);
+    }
+    lists {}
+    owned {}
+    custom {
+        async fn get_update_status(&self, request: Request<v1::GetUpdateStatusRequest>) -> Result<Response<v1::UpdateStatus>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            self.daemon.read_update_status(&actor, request.into_inner()).await.map(Response::new)
         }
     }
 }
