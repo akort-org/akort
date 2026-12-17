@@ -2711,5 +2711,66 @@ async fn session_import_json_ast_handles_braces_in_comments_and_strings() {
     assert_eq!(second_val["visible"], "keep-tight");
     assert!(!second_text.contains("654321"), "{second_text}");
 
+    // 3. Inline `#` before a valid JSON object (e.g. `note #1 {"\u0070assword": "..."}`) must
+    //    still parse via `serde_json` and scrub JSON-escaped keys, AND standalone YAML/fallback
+    //    quoted keys with `\uXXXX` escapes (`"\u0070assword": "..."`) must also be decoded and
+    //    redacted.
+    let escaped_keys = source.path().join("escaped-keys.jsonl");
+    std::fs::write(
+        &escaped_keys,
+        concat!(
+            "{\"role\":\"user\",\"content\":\"note #1 {\\\"\\\\u0070assword\\\": \\\"escaped-inline-secret-99\\\"}\"}\n",
+            "{\"role\":\"assistant\",\"content\":\"\\\"\\\\u0070assword\\\": \\\"escaped-yaml-secret-88\\\"\"}\n",
+        ),
+    )
+    .expect("write escaped keys");
+    let eid = import_id(&preview_as(&daemon, &owner(), "session", &canonical(&escaped_keys)).await);
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &eid,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    let e_thread = commit(&daemon, &eid)
+        .await
+        .result
+        .expect("escaped keys thread");
+    let e_rows = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&e_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner sees scrubbed escaped-key credentials")
+        .into_inner()
+        .rows;
+    assert_eq!(e_rows.len(), 2);
+    let e_first = match e_rows[0].body.as_ref() {
+        Some(v1::transcript_item::Body::Text(seg)) => seg.text.as_str(),
+        other => panic!("expected text segment: {other:?}"),
+    };
+    assert!(
+        !e_first.contains("escaped-inline-secret-99"),
+        "JSON object after inline `#` with escaped key leaked: {e_first}"
+    );
+    assert!(e_first.contains("note #1 "), "{e_first}");
+
+    let e_second = match e_rows[1].body.as_ref() {
+        Some(v1::transcript_item::Body::Text(seg)) => seg.text.as_str(),
+        other => panic!("expected text segment: {other:?}"),
+    };
+    assert!(
+        !e_second.contains("escaped-yaml-secret-88"),
+        "fallback quoted key with `\\u0070` escape leaked: {e_second}"
+    );
+    assert!(e_second.contains("[redacted]"), "{e_second}");
+
     shutdown(daemon);
 }
