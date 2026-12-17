@@ -5,8 +5,6 @@
 //! its `pool-<n>.lock` beside (not inside) the slot, so code running in the slot can never forge or drop a claim.
 //! Every host-side write goes through the pool root's fd with `O_NOFOLLOW`, and each claim rebuilds its slot from scratch.
 
-use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -52,7 +50,7 @@ pub struct WorktreePool {
     pub capacity: u32,
     sandbox: GitSandbox,
     ro_dir: PathBuf,
-    root_fd: Arc<OwnedFd>,
+    root_fd: Arc<fs_at::DirHandle>,
 }
 
 /// The `pool-<n>.owner` marker: `<claim> <dispatch_id>\n`, then `<run_id>\n` once the lane run is bound.
@@ -99,8 +97,23 @@ fn owner_name(index: u32) -> String {
     format!("pool-{index}.owner")
 }
 
+fn os_str_bytes(value: &std::ffi::OsStr) -> Result<&[u8], DaemonError> {
+    #[cfg(unix)]
+    {
+        Ok(std::os::unix::ffi::OsStrExt::as_bytes(value))
+    }
+    #[cfg(not(unix))]
+    {
+        value.to_str().map(str::as_bytes).ok_or_else(|| {
+            DaemonError::Unsupported(
+                "non-UTF-8 worktree paths are unsupported on this platform".into(),
+            )
+        })
+    }
+}
+
 /// Drops the slot tree (its `slot.git` included) and then the claim, in that order.
-fn unclaim(root: &OwnedFd, index: u32) -> Result<(), DaemonError> {
+fn unclaim(root: &fs_at::DirHandle, index: u32) -> Result<(), DaemonError> {
     fs_at::remove(root, slot_name(index))?;
     fs_at::remove(root, owner_name(index))?;
     Ok(())
@@ -109,6 +122,22 @@ fn unclaim(root: &OwnedFd, index: u32) -> Result<(), DaemonError> {
 impl WorktreePool {
     /// `pool_root` is the final per-`(repo_id, trust_profile)` directory (`LaneLayout::pool_root`), used as is;
     /// its last component must be a plain directory, never a symlink.
+    #[cfg(not(unix))]
+    pub fn open(
+        _sandbox: &GitSandbox,
+        _pool_root: &Path,
+        _mirror: &Path,
+        _ro_dir: &Path,
+        _capacity: u32,
+    ) -> Result<Self, DaemonError> {
+        Err(DaemonError::Unsupported(
+            "worktree pool requires Unix O_NOFOLLOW filesystem support".into(),
+        ))
+    }
+
+    /// `pool_root` is the final per-`(repo_id, trust_profile)` directory (`LaneLayout::pool_root`), used as is;
+    /// its last component must be a plain directory, never a symlink.
+    #[cfg(unix)]
     pub fn open(
         sandbox: &GitSandbox,
         pool_root: &Path,
@@ -191,7 +220,7 @@ impl WorktreePool {
             dispatch_id: dispatch_id.to_owned(),
             claim,
         };
-        let gitfile = [b"gitdir: ", slot.slot_git.as_os_str().as_bytes(), b"\n"].concat();
+        let gitfile = [b"gitdir: ", os_str_bytes(slot.slot_git.as_os_str())?, b"\n"].concat();
         let prepared = match self
             .with_claim(&slot, move |root, _| rebuild(root, index, &gitfile))
             .await
@@ -285,7 +314,7 @@ impl WorktreePool {
     async fn with_slot_lock<T: Send + 'static>(
         &self,
         slot: &Slot,
-        f: impl FnOnce(&OwnedFd, Option<Claim>) -> Result<T, DaemonError> + Send + 'static,
+        f: impl FnOnce(&fs_at::DirHandle, Option<Claim>) -> Result<T, DaemonError> + Send + 'static,
     ) -> Result<T, DaemonError> {
         if slot.path != self.root.join(slot_name(slot.index)) {
             return Err(containment("slot is not from this pool"));
@@ -309,7 +338,7 @@ impl WorktreePool {
     async fn with_claim<T: Send + 'static>(
         &self,
         slot: &Slot,
-        f: impl FnOnce(&OwnedFd, Claim) -> Result<T, DaemonError> + Send + 'static,
+        f: impl FnOnce(&fs_at::DirHandle, Claim) -> Result<T, DaemonError> + Send + 'static,
     ) -> Result<T, DaemonError> {
         self.with_slot_lock(slot, move |root, claim| match claim {
             Some(claim) => f(root, claim),
@@ -376,7 +405,7 @@ impl WorktreePool {
     async fn staged(
         &self,
         slot: &Slot,
-        anchor: &OwnedFd,
+        anchor: &fs_at::DirHandle,
     ) -> Result<Vec<StagedRecord>, DaemonError> {
         let git_dir = fs_at::open_dir(anchor, Path::new("slot.git"))?;
         let entries = tokio::task::spawn_blocking(move || {
@@ -520,7 +549,7 @@ fn subdirs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 
 /// A fresh `pool-<n>/{slot.git, tree}` with the lane's `tree/.git` gitfile; nothing a previous run left survives.
 /// Daemon-side git never reads that gitfile: it always runs with an explicit `GIT_DIR`.
-fn rebuild(root: &OwnedFd, index: u32, gitfile: &[u8]) -> Result<(), DaemonError> {
+fn rebuild(root: &fs_at::DirHandle, index: u32, gitfile: &[u8]) -> Result<(), DaemonError> {
     fs_at::remove(root, slot_name(index))?;
     let slot = fs_at::ensure_dir(root, Path::new(&slot_name(index)))?;
     fs_at::ensure_dir(&slot, Path::new("slot.git"))?;

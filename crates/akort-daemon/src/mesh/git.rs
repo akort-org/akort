@@ -5,7 +5,6 @@
 //! agent can write into a slot's `slot.git` between commands.
 
 use std::ffi::OsString;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -257,14 +256,14 @@ impl ContainedGit {
         for dir in ["objects/info", "objects/pack", "refs/heads", "refs/tags"] {
             fs_at::ensure_dir(&git_dir, Path::new(dir))?;
         }
-        if !fs_at::is_file(&git_dir, "HEAD") {
+        if !fs_at::is_file(&git_dir, "HEAD")? {
             fs_at::replace_file(&git_dir, "HEAD", b"ref: refs/heads/main\n")?;
         }
         self.seal(&git_dir)
     }
 
     /// Walks `git_dir` down from its `rw_dir` anchor with `O_NOFOLLOW`, so a planted symlink is refused.
-    fn open_git_dir(&self, create: bool) -> Result<OwnedFd, DaemonError> {
+    fn open_git_dir(&self, create: bool) -> Result<fs_at::DirHandle, DaemonError> {
         let relative = self.git_dir.strip_prefix(&self.rw_dir).map_err(|_| {
             DaemonError::Containment("an owned git dir must sit inside its writable path".into())
         })?;
@@ -287,7 +286,7 @@ impl ContainedGit {
     }
 
     /// Rewrites everything git would read from an owned `GIT_DIR` besides objects and refs, all through `git_dir`'s fd.
-    fn seal(&self, git_dir: &OwnedFd) -> Result<(), DaemonError> {
+    fn seal(&self, git_dir: &fs_at::DirHandle) -> Result<(), DaemonError> {
         let bare = self.work_tree.is_none();
         let config = format!(
             "[core]\n\trepositoryformatversion = 1\n\tbare = {bare}\n\tfilemode = true\n\
@@ -466,190 +465,309 @@ impl ContainedGit {
 
 /// Host-side writes into owned repos and pool slots: fd-relative `openat` with `O_NOFOLLOW`, never a re-resolved path.
 pub(crate) mod fs_at {
-    use std::ffi::{CStr, CString, OsStr};
-    use std::io::{self, Read, Write};
-    use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::{Component, Path};
+    #[cfg(unix)]
+    pub(crate) use unix::{
+        DirHandle, DirRef, anchor, append, create_new, ensure_dir, is_file, lock, open_dir,
+        open_regular, read_to_string, remove, replace_file,
+    };
+    #[cfg(not(unix))]
+    pub(crate) use windows::{
+        DirHandle, DirRef, anchor, append, create_new, ensure_dir, is_file, lock, open_dir,
+        open_regular, read_to_string, remove, replace_file,
+    };
 
-    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
-    use rustix::io::Errno;
+    #[cfg(unix)]
+    mod unix {
+        use std::ffi::{CStr, CString, OsStr};
+        use std::io::{self, Read, Write};
+        use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::{Component, Path};
 
-    fn dir_flags() -> OFlags {
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
-    }
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+        use rustix::io::Errno;
 
-    fn c_name(name: &OsStr) -> io::Result<CString> {
-        CString::new(name.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
-    }
+        pub(crate) type DirHandle = OwnedFd;
 
-    fn names(relative: &Path) -> io::Result<Vec<&OsStr>> {
-        relative
-            .components()
-            .filter_map(|component| match component {
-                Component::CurDir => None,
-                Component::Normal(name) => Some(Ok(name)),
-                _ => Some(Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "path escapes its directory fd",
-                ))),
-            })
-            .collect()
-    }
+        pub(crate) trait DirRef: AsFd {}
+        impl<T: AsFd> DirRef for T {}
 
-    /// A daemon-owned directory that everything below is walked from.
-    pub fn anchor(path: &Path) -> io::Result<OwnedFd> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        Ok(rustix::fs::open(path, flags, Mode::empty())?)
-    }
-
-    pub fn open_dir(dir: impl AsFd, relative: &Path) -> io::Result<OwnedFd> {
-        let mut current = dir.as_fd().try_clone_to_owned()?;
-        for name in names(relative)? {
-            current = rustix::fs::openat(&current, name, dir_flags(), Mode::empty())?;
+        fn dir_flags() -> OFlags {
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
         }
-        Ok(current)
-    }
 
-    pub fn ensure_dir(dir: impl AsFd, relative: &Path) -> io::Result<OwnedFd> {
-        let mut current = dir.as_fd().try_clone_to_owned()?;
-        for name in names(relative)? {
-            match rustix::fs::mkdirat(&current, name, Mode::from_bits_truncate(0o755)) {
-                Ok(()) | Err(Errno::EXIST) => {}
-                Err(error) => return Err(error.into()),
+        fn c_name(name: &OsStr) -> io::Result<CString> {
+            CString::new(name.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+        }
+
+        fn names(relative: &Path) -> io::Result<Vec<&OsStr>> {
+            relative
+                .components()
+                .filter_map(|component| match component {
+                    Component::CurDir => None,
+                    Component::Normal(name) => Some(Ok(name)),
+                    _ => Some(Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "path escapes its directory fd",
+                    ))),
+                })
+                .collect()
+        }
+
+        /// A daemon-owned directory that everything below is walked from.
+        pub(crate) fn anchor(path: &Path) -> io::Result<DirHandle> {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+            Ok(rustix::fs::open(path, flags, Mode::empty())?)
+        }
+
+        pub(crate) fn open_dir(dir: impl DirRef, relative: &Path) -> io::Result<DirHandle> {
+            let mut current = dir.as_fd().try_clone_to_owned()?;
+            for name in names(relative)? {
+                current = rustix::fs::openat(&current, name, dir_flags(), Mode::empty())?;
             }
-            current = rustix::fs::openat(&current, name, dir_flags(), Mode::empty())?;
+            Ok(current)
         }
-        Ok(current)
-    }
 
-    pub fn is_file(dir: impl AsFd, name: impl AsRef<Path>) -> bool {
-        rustix::fs::statat(dir, name.as_ref(), AtFlags::SYMLINK_NOFOLLOW)
-            .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
-    }
-
-    /// Removes `name` (a whole tree, iteratively); symlinks are unlinked, never followed, and missing is fine.
-    pub fn remove(dir: impl AsFd, name: impl AsRef<Path>) -> io::Result<()> {
-        struct Level {
-            fd: OwnedFd,
-            name: CString,
-            pending: Vec<CString>,
-        }
-        fn subdir(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<Option<OwnedFd>> {
-            match rustix::fs::openat(dir, name, dir_flags(), Mode::empty()) {
-                Ok(fd) => Ok(Some(fd)),
-                Err(Errno::LOOP | Errno::NOTDIR | Errno::NOENT) => Ok(None),
-                Err(error) => Err(error.into()),
+        pub(crate) fn ensure_dir(dir: impl DirRef, relative: &Path) -> io::Result<DirHandle> {
+            let mut current = dir.as_fd().try_clone_to_owned()?;
+            for name in names(relative)? {
+                match rustix::fs::mkdirat(&current, name, Mode::from_bits_truncate(0o755)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                current = rustix::fs::openat(&current, name, dir_flags(), Mode::empty())?;
             }
+            Ok(current)
         }
-        fn level(fd: OwnedFd, name: CString) -> io::Result<Level> {
-            let mut pending = Vec::new();
-            for entry in rustix::fs::Dir::read_from(&fd)? {
-                let entry = entry?;
-                let entry = entry.file_name();
-                if entry != c"." && entry != c".." {
-                    pending.push(entry.to_owned());
+
+        pub(crate) fn is_file(dir: impl DirRef, name: impl AsRef<Path>) -> io::Result<bool> {
+            Ok(
+                rustix::fs::statat(dir, name.as_ref(), AtFlags::SYMLINK_NOFOLLOW).is_ok_and(
+                    |stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
+                ),
+            )
+        }
+
+        /// Removes `name` (a whole tree, iteratively); symlinks are unlinked, never followed, and missing is fine.
+        pub(crate) fn remove(dir: impl DirRef, name: impl AsRef<Path>) -> io::Result<()> {
+            struct Level {
+                fd: OwnedFd,
+                name: CString,
+                pending: Vec<CString>,
+            }
+            fn subdir(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<Option<OwnedFd>> {
+                match rustix::fs::openat(dir, name, dir_flags(), Mode::empty()) {
+                    Ok(fd) => Ok(Some(fd)),
+                    Err(Errno::LOOP | Errno::NOTDIR | Errno::NOENT) => Ok(None),
+                    Err(error) => Err(error.into()),
                 }
             }
-            Ok(Level { fd, name, pending })
-        }
-        fn unlink(dir: BorrowedFd<'_>, name: &CStr, flags: AtFlags) -> io::Result<()> {
-            match rustix::fs::unlinkat(dir, name, flags) {
-                Ok(()) | Err(Errno::NOENT) => Ok(()),
-                Err(error) => Err(error.into()),
-            }
-        }
-
-        let dir = dir.as_fd();
-        let name = c_name(name.as_ref().as_os_str())?;
-        let Some(top) = subdir(dir, &name)? else {
-            return unlink(dir, &name, AtFlags::empty());
-        };
-        let mut stack = vec![level(top, name)?];
-        while let Some(current) = stack.last_mut() {
-            if let Some(entry) = current.pending.pop() {
-                match subdir(current.fd.as_fd(), &entry)? {
-                    Some(fd) => stack.push(level(fd, entry)?),
-                    None => unlink(current.fd.as_fd(), &entry, AtFlags::empty())?,
+            fn level(fd: OwnedFd, name: CString) -> io::Result<Level> {
+                let mut pending = Vec::new();
+                for entry in rustix::fs::Dir::read_from(&fd)? {
+                    let entry = entry?;
+                    let entry = entry.file_name();
+                    if entry != c"." && entry != c".." {
+                        pending.push(entry.to_owned());
+                    }
                 }
-                continue;
+                Ok(Level { fd, name, pending })
             }
-            let Some(done) = stack.pop() else { break };
-            let parent = stack.last().map_or(dir, |level| level.fd.as_fd());
-            unlink(parent, &done.name, AtFlags::REMOVEDIR)?;
+            fn unlink(dir: BorrowedFd<'_>, name: &CStr, flags: AtFlags) -> io::Result<()> {
+                match rustix::fs::unlinkat(dir, name, flags) {
+                    Ok(()) | Err(Errno::NOENT) => Ok(()),
+                    Err(error) => Err(error.into()),
+                }
+            }
+
+            let dir = dir.as_fd();
+            let name = c_name(name.as_ref().as_os_str())?;
+            let Some(top) = subdir(dir, &name)? else {
+                return unlink(dir, &name, AtFlags::empty());
+            };
+            let mut stack = vec![level(top, name)?];
+            while let Some(current) = stack.last_mut() {
+                if let Some(entry) = current.pending.pop() {
+                    match subdir(current.fd.as_fd(), &entry)? {
+                        Some(fd) => stack.push(level(fd, entry)?),
+                        None => unlink(current.fd.as_fd(), &entry, AtFlags::empty())?,
+                    }
+                    continue;
+                }
+                let Some(done) = stack.pop() else { break };
+                let parent = stack.last().map_or(dir, |level| level.fd.as_fd());
+                unlink(parent, &done.name, AtFlags::REMOVEDIR)?;
+            }
+            Ok(())
         }
-        Ok(())
-    }
 
-    /// Unlinks whatever sits at `name` (a planted symlink included) and writes a fresh regular file.
-    pub fn replace_file(dir: impl AsFd, name: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
-        let dir = dir.as_fd();
-        remove(dir, name.as_ref())?;
-        create_new(dir, name, bytes)
-    }
-
-    /// `O_CREAT | O_EXCL`; fails with `AlreadyExists` when anything is at `name`.
-    pub fn create_new(dir: impl AsFd, name: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
-        let dir = dir.as_fd();
-        let name = name.as_ref();
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(dir, name, flags, Mode::from_bits_truncate(0o644))?;
-        let mut file = std::fs::File::from(fd);
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
-        if written.is_err() {
-            let _ = rustix::fs::unlinkat(dir, name, AtFlags::empty());
+        /// Unlinks whatever sits at `name` (a planted symlink included) and writes a fresh regular file.
+        pub(crate) fn replace_file(
+            dir: impl DirRef,
+            name: impl AsRef<Path>,
+            bytes: &[u8],
+        ) -> io::Result<()> {
+            let dir = dir.as_fd();
+            remove(dir, name.as_ref())?;
+            create_new(dir, name, bytes)
         }
-        written
-    }
 
-    pub fn append(dir: impl AsFd, name: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
-        let flags = OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(dir, name.as_ref(), flags, Mode::empty())?;
-        let mut file = std::fs::File::from(fd);
-        file.write_all(bytes)?;
-        file.sync_all()
-    }
-
-    pub fn read_to_string(dir: impl AsFd, name: impl AsRef<Path>) -> io::Result<String> {
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(dir, name.as_ref(), flags, Mode::empty())?;
-        let mut text = String::new();
-        std::fs::File::from(fd).read_to_string(&mut text)?;
-        Ok(text)
-    }
-
-    /// Opens `name` for reading only if it is a regular file (never a symlink, fifo or device), with its size.
-    pub fn open_regular(
-        dir: impl AsFd,
-        name: impl AsRef<Path>,
-    ) -> io::Result<(std::fs::File, u64)> {
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(dir, name.as_ref(), flags, Mode::empty())?;
-        let stat = rustix::fs::fstat(&fd)?;
-        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "not a regular file",
-            ));
+        /// `O_CREAT | O_EXCL`; fails with `AlreadyExists` when anything is at `name`.
+        pub(crate) fn create_new(
+            dir: impl DirRef,
+            name: impl AsRef<Path>,
+            bytes: &[u8],
+        ) -> io::Result<()> {
+            let dir = dir.as_fd();
+            let name = name.as_ref();
+            let flags =
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let fd = rustix::fs::openat(dir, name, flags, Mode::from_bits_truncate(0o644))?;
+            let mut file = std::fs::File::from(fd);
+            let written = file.write_all(bytes).and_then(|()| file.sync_all());
+            if written.is_err() {
+                let _ = rustix::fs::unlinkat(dir, name, AtFlags::empty());
+            }
+            written
         }
-        let size = u64::try_from(stat.st_size).map_err(io::Error::other)?;
-        Ok((std::fs::File::from(fd), size))
+
+        pub(crate) fn append(
+            dir: impl DirRef,
+            name: impl AsRef<Path>,
+            bytes: &[u8],
+        ) -> io::Result<()> {
+            let flags = OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let fd = rustix::fs::openat(dir, name.as_ref(), flags, Mode::empty())?;
+            let mut file = std::fs::File::from(fd);
+            file.write_all(bytes)?;
+            file.sync_all()
+        }
+
+        pub(crate) fn read_to_string(
+            dir: impl DirRef,
+            name: impl AsRef<Path>,
+        ) -> io::Result<String> {
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let fd = rustix::fs::openat(dir, name.as_ref(), flags, Mode::empty())?;
+            let mut text = String::new();
+            std::fs::File::from(fd).read_to_string(&mut text)?;
+            Ok(text)
+        }
+
+        /// Opens `name` for reading only if it is a regular file (never a symlink, fifo or device), with its size.
+        pub(crate) fn open_regular(
+            dir: impl DirRef,
+            name: impl AsRef<Path>,
+        ) -> io::Result<(std::fs::File, u64)> {
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let fd = rustix::fs::openat(dir, name.as_ref(), flags, Mode::empty())?;
+            let stat = rustix::fs::fstat(&fd)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "not a regular file",
+                ));
+            }
+            let size = u64::try_from(stat.st_size).map_err(io::Error::other)?;
+            Ok((std::fs::File::from(fd), size))
+        }
+
+        /// An exclusive `flock` on `name` (created if missing), held until the returned fd is dropped.
+        pub(crate) fn lock(dir: impl DirRef, name: impl AsRef<Path>) -> io::Result<DirHandle> {
+            let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let fd =
+                rustix::fs::openat(dir, name.as_ref(), flags, Mode::from_bits_truncate(0o600))?;
+            rustix::fs::flock(&fd, rustix::fs::FlockOperation::LockExclusive)?;
+            Ok(fd)
+        }
     }
 
-    /// An exclusive `flock` on `name` (created if missing), held until the returned fd is dropped.
-    pub fn lock(dir: impl AsFd, name: impl AsRef<Path>) -> io::Result<OwnedFd> {
-        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(dir, name.as_ref(), flags, Mode::from_bits_truncate(0o600))?;
-        rustix::fs::flock(&fd, rustix::fs::FlockOperation::LockExclusive)?;
-        Ok(fd)
+    #[cfg(not(unix))]
+    mod windows {
+        use std::io;
+        use std::path::Path;
+
+        #[derive(Debug)]
+        pub(crate) struct DirHandle(());
+
+        pub(crate) trait DirRef {}
+        impl DirRef for DirHandle {}
+        impl<T: DirRef + ?Sized> DirRef for &T {}
+
+        fn unsupported() -> io::Error {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "fd-relative O_NOFOLLOW filesystem operations require Unix",
+            )
+        }
+
+        pub(crate) fn anchor(_path: &Path) -> io::Result<DirHandle> {
+            Err(unsupported())
+        }
+
+        pub(crate) fn open_dir(_dir: impl DirRef, _relative: &Path) -> io::Result<DirHandle> {
+            Err(unsupported())
+        }
+
+        pub(crate) fn ensure_dir(_dir: impl DirRef, _relative: &Path) -> io::Result<DirHandle> {
+            Err(unsupported())
+        }
+
+        pub(crate) fn is_file(_dir: impl DirRef, _name: impl AsRef<Path>) -> io::Result<bool> {
+            Err(unsupported())
+        }
+
+        pub(crate) fn remove(_dir: impl DirRef, _name: impl AsRef<Path>) -> io::Result<()> {
+            Err(unsupported())
+        }
+
+        pub(crate) fn replace_file(
+            _dir: impl DirRef,
+            _name: impl AsRef<Path>,
+            _bytes: &[u8],
+        ) -> io::Result<()> {
+            Err(unsupported())
+        }
+
+        pub(crate) fn create_new(
+            _dir: impl DirRef,
+            _name: impl AsRef<Path>,
+            _bytes: &[u8],
+        ) -> io::Result<()> {
+            Err(unsupported())
+        }
+
+        pub(crate) fn append(
+            _dir: impl DirRef,
+            _name: impl AsRef<Path>,
+            _bytes: &[u8],
+        ) -> io::Result<()> {
+            Err(unsupported())
+        }
+
+        pub(crate) fn read_to_string(
+            _dir: impl DirRef,
+            _name: impl AsRef<Path>,
+        ) -> io::Result<String> {
+            Err(unsupported())
+        }
+
+        pub(crate) fn open_regular(
+            _dir: impl DirRef,
+            _name: impl AsRef<Path>,
+        ) -> io::Result<(std::fs::File, u64)> {
+            Err(unsupported())
+        }
+
+        pub(crate) fn lock(_dir: impl DirRef, _name: impl AsRef<Path>) -> io::Result<DirHandle> {
+            Err(unsupported())
+        }
     }
 }
 
 /// A lane-written git index read strictly and checksummed here (git skips both); only entries, never the cache-tree.
 pub(crate) mod index {
     use std::io::{self, Read};
-    use std::os::fd::AsFd;
     use std::path::Path;
 
     use super::super::quarantine::Sha1;
@@ -683,7 +801,7 @@ pub(crate) mod index {
 
     /// Reads the regular file `name`; past `cap` file bytes or `budget` decoded bytes, or any framing fault, is an error.
     pub fn read(
-        dir: impl AsFd,
+        dir: impl fs_at::DirRef,
         name: impl AsRef<Path>,
         cap: u64,
         budget: usize,

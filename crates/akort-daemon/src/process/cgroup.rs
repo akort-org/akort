@@ -3,9 +3,22 @@
 //! One [`ScopeFs`] over the current delegated root is the only authority that opens, joins or removes a scope.
 
 use std::future::Future;
-use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::pin::Pin;
+
+#[cfg(unix)]
+pub type ProcsFd = std::os::fd::OwnedFd;
+
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct ProcsFd(());
+
+#[cfg(not(unix))]
+impl Default for ProcsFd {
+    fn default() -> Self {
+        Self(())
+    }
+}
 
 use akort_proto::v1;
 use serde::{Deserialize, Serialize};
@@ -41,6 +54,8 @@ pub enum Removal {
     ForeignParent,
     /// Transient (kill, wait or `rmdir` failed); the revocation retries.
     Failed(String),
+    /// Permanent platform unavailability: never retried, the revocation parks for Owner confirmation.
+    Unsupported(String),
 }
 
 pub type RemovalFuture<'a> = Pin<Box<dyn Future<Output = Removal> + Send + 'a>>;
@@ -54,7 +69,7 @@ pub trait ScopeFs: Send + Sync {
     fn remove<'a>(&'a self, parent: &'a ScopeParent, scope_id: &'a str) -> RemovalFuture<'a>;
 
     /// The scope's `cgroup.procs` for a join (L11b opens it before fork and hands the fd to the launcher).
-    fn open_procs(&self, parent: &ScopeParent, scope_id: &str) -> std::io::Result<OwnedFd>;
+    fn open_procs(&self, parent: &ScopeParent, scope_id: &str) -> std::io::Result<ProcsFd>;
 }
 
 /// No delegated subtree: scopes are never made, so every revocation stays Owner-confirm.
@@ -70,7 +85,7 @@ impl ScopeFs for Undelegated {
         Box::pin(async { Removal::ForeignParent })
     }
 
-    fn open_procs(&self, _parent: &ScopeParent, _scope_id: &str) -> std::io::Result<OwnedFd> {
+    fn open_procs(&self, _parent: &ScopeParent, _scope_id: &str) -> std::io::Result<ProcsFd> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }
@@ -117,7 +132,7 @@ impl ScopeFs for CgroupFs {
         Box::pin(real::remove(&self.root, parent, scope_id, self.deadline))
     }
 
-    fn open_procs(&self, parent: &ScopeParent, scope_id: &str) -> std::io::Result<OwnedFd> {
+    fn open_procs(&self, parent: &ScopeParent, scope_id: &str) -> std::io::Result<ProcsFd> {
         real::open_procs(&self.root, parent, scope_id)
     }
 }
@@ -125,15 +140,18 @@ impl ScopeFs for CgroupFs {
 #[cfg(not(target_os = "linux"))]
 impl ScopeFs for CgroupFs {
     fn create(&self, _scope_id: &str) -> Result<Created, String> {
-        Err("cgroup v2 scopes need Linux".to_owned())
+        Err("unsupported: cgroup v2 scopes require Linux".to_owned())
     }
 
     fn remove<'a>(&'a self, _parent: &'a ScopeParent, _scope_id: &'a str) -> RemovalFuture<'a> {
-        Box::pin(async { Removal::ForeignParent })
+        Box::pin(async { Removal::Unsupported("cgroup v2 scopes require Linux".to_owned()) })
     }
 
-    fn open_procs(&self, _parent: &ScopeParent, _scope_id: &str) -> std::io::Result<OwnedFd> {
-        Err(std::io::ErrorKind::Unsupported.into())
+    fn open_procs(&self, _parent: &ScopeParent, _scope_id: &str) -> std::io::Result<ProcsFd> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cgroup v2 scopes require Linux",
+        ))
     }
 }
 
@@ -142,6 +160,14 @@ impl ScopeFs for CgroupFs {
 pub fn join_current(procs: impl rustix::fd::AsFd) -> std::io::Result<()> {
     rustix::io::write(procs, b"0")?;
     Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn join_current(_procs: ProcsFd) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "cgroup v2 join requires Linux",
+    ))
 }
 
 #[cfg(target_os = "linux")]

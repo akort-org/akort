@@ -1,13 +1,14 @@
 //! Per-agent sockets under `agent-sockets/<agent_id>/`: the gateway's `mcp.sock` and, when enabled, the `egress.sock` proxy sandboxed runtimes reach the network through.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::watch;
+#[cfg(unix)]
 use tokio::task::JoinHandle;
 
 use super::CapabilitySupport;
+#[cfg(unix)]
 use super::adapters::claude::EGRESS_SOCKET_FILE;
 use super::pool::{
     CancelOutcome, PoolError, Prepared, ProbeOutcome, ReattachRefused, Reattached, RuntimeAdapter,
@@ -15,13 +16,16 @@ use super::pool::{
     TurnAttempt, TurnReconcile, TurnRequest,
 };
 use crate::Io;
-use crate::containment::egress::{
-    EgressPolicy, EgressProxyHandle, SystemDnsResolver, spawn_egress_proxy,
-};
+use crate::containment::egress::EgressPolicy;
+#[cfg(unix)]
+use crate::containment::egress::{EgressProxyHandle, SystemDnsResolver, spawn_egress_proxy};
 use crate::harness::pool::LaunchSpec;
-use crate::mcp::gateway::{McpGateway, bind_agent_mcp_uds, serve_mcp_uds_with_shutdown};
+use crate::mcp::gateway::McpGateway;
+#[cfg(unix)]
+use crate::mcp::gateway::{bind_agent_mcp_uds, serve_mcp_uds_with_shutdown};
 
 /// One agent's live listeners.
+#[cfg(unix)]
 struct Served {
     mcp: JoinHandle<()>,
     egress: Option<EgressProxyHandle>,
@@ -29,11 +33,15 @@ struct Served {
 
 /// Per-agent listeners, bound on an agent's first launch and kept for the daemon's lifetime (a relaunch reuses them).
 pub struct AgentSockets {
+    #[cfg(unix)]
     state_dir: PathBuf,
+    #[cfg(unix)]
     gateway: Arc<McpGateway>,
     /// `Some` serves `egress.sock` under this policy; `None` leaves sessions offline.
+    #[cfg(unix)]
     egress: Option<EgressPolicy>,
-    served: tokio::sync::Mutex<HashMap<String, Served>>,
+    #[cfg(unix)]
+    served: tokio::sync::Mutex<std::collections::HashMap<String, Served>>,
     stop: watch::Sender<bool>,
 }
 
@@ -43,16 +51,23 @@ impl AgentSockets {
         gateway: Arc<McpGateway>,
         egress: Option<EgressPolicy>,
     ) -> Arc<Self> {
+        #[cfg(not(unix))]
+        let _ = (state_dir, gateway, egress);
         Arc::new(Self {
+            #[cfg(unix)]
             state_dir,
+            #[cfg(unix)]
             gateway,
+            #[cfg(unix)]
             egress,
-            served: tokio::sync::Mutex::new(HashMap::new()),
+            #[cfg(unix)]
+            served: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             stop: watch::Sender::new(false),
         })
     }
 
     /// Binds and serves `agent_id`'s sockets unless its live listeners already do; idempotent.
+    #[cfg(unix)]
     pub async fn ensure(&self, agent_id: &str) -> Result<(), PoolError> {
         let mut served = self.served.lock().await;
         if *self.stop.borrow() {
@@ -101,7 +116,16 @@ impl AgentSockets {
         Ok(())
     }
 
+    /// Binds and serves `agent_id`'s sockets unless its live listeners already do; idempotent.
+    #[cfg(not(unix))]
+    pub async fn ensure(&self, _agent_id: &str) -> Result<(), PoolError> {
+        Err(PoolError::Unsupported(
+            "per-agent Unix domain sockets require Unix",
+        ))
+    }
+
     /// Stops every listener, waits for them, and removes their socket files.
+    #[cfg(unix)]
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
         let served: Vec<(String, Served)> = self.served.lock().await.drain().collect();
@@ -114,6 +138,12 @@ impl AgentSockets {
                 egress.shutdown().await;
             }
         }
+    }
+
+    /// Stops every listener, waits for them, and removes their socket files.
+    #[cfg(not(unix))]
+    pub async fn shutdown(&self) {
+        self.stop.send_replace(true);
     }
 }
 
@@ -267,20 +297,28 @@ impl RuntimeAdapter for WithAgentSockets {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    #[cfg(unix)]
     use crate::containment::egress::EgressPolicy;
+    #[cfg(target_os = "linux")]
     use crate::containment::{ContainmentPolicy, ENV_AGENT_TOKEN};
+    #[cfg(target_os = "linux")]
     use crate::harness::adapters::claude::{ClaudeCli, ClaudeConfig, McpBridge};
+    #[cfg(unix)]
     use crate::harness::session_store::test_support::{self as ts, TempDir};
     use crate::mcp::{ExternalMcpPool, McpTokenAuthority};
 
+    #[cfg(target_os = "linux")]
     const FAKE_CLAUDE: &str =
         include_str!("../../tests/provider_adapters_e2e/fixtures/claude/fake-claude.sh");
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_claude_launch_provisions_and_serves_the_agents_sockets() {
         let id = uuid::Uuid::now_v7().to_string();
@@ -375,6 +413,84 @@ mod tests {
         adapter.terminate(&launch).await.expect("terminate");
         sockets.shutdown().await;
         assert!(!socket.exists() && !egress.exists());
+        daemon.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_sockets_bind_serve_and_clean_up_on_unix() {
+        let id = uuid::Uuid::now_v7().to_string();
+        // Short root keeps agent-sockets/<agent>/*.sock under SUN_LEN.
+        let dir = TempDir(PathBuf::from(format!("/tmp/aku-{}", &id[id.len() - 10..])));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let daemon = crate::daemon::AkortDaemon::open(
+            crate::daemon::DaemonConfig::new(dir.0.join("state")).with_clock(ts::clock()),
+        )
+        .unwrap();
+        let state_dir = daemon.state_dir().to_path_buf();
+        let gateway = McpGateway::new(
+            daemon.clone(),
+            McpTokenAuthority::new().unwrap(),
+            ExternalMcpPool::new(),
+        );
+        let sockets = AgentSockets::new(state_dir.clone(), gateway, Some(EgressPolicy::new()));
+        sockets.ensure("a1").await.expect("ensure");
+
+        let agent_dir = state_dir.join("agent-sockets").join("a1");
+        let socket = agent_dir.join(crate::mcp::MCP_SOCKET_FILE);
+        let egress = agent_dir.join(EGRESS_SOCKET_FILE);
+        assert!(egress.exists(), "the egress proxy is bound for the agent");
+        let mut stream = tokio::net::UnixStream::connect(&socket)
+            .await
+            .expect("the agent's MCP socket accepts connections");
+        stream
+            .write_all(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 401"),
+            "the gateway answers and requires the agent's bearer: {response}"
+        );
+        assert_eq!(sockets.ensure("a1").await, Ok(()), "idempotent");
+
+        sockets.shutdown().await;
+        assert!(!socket.exists(), "mcp.sock is removed on shutdown");
+        assert!(!egress.exists(), "egress.sock is removed on shutdown");
+        daemon.shutdown();
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn ensure_reports_unsupported_on_non_unix_platforms() {
+        let dir = crate::harness::session_store::test_support::TempDir::new("agent-sockets");
+        let daemon = crate::daemon::AkortDaemon::open(
+            crate::daemon::DaemonConfig::new(dir.0.join("state"))
+                .with_clock(crate::harness::session_store::test_support::clock()),
+        )
+        .expect("open daemon");
+        let state_dir = daemon.state_dir().to_path_buf();
+        let gateway = McpGateway::new(
+            daemon.clone(),
+            McpTokenAuthority::new().unwrap(),
+            ExternalMcpPool::new(),
+        );
+        let sockets = AgentSockets::new(state_dir, gateway, None);
+        let error = sockets.ensure("a1").await.expect_err("unsupported");
+        assert!(
+            matches!(error, PoolError::Unsupported(_)),
+            "expected Unsupported, got {error:?}"
+        );
+        sockets.shutdown().await;
+        let error = sockets
+            .ensure("a1")
+            .await
+            .expect_err("unsupported after shutdown");
+        assert!(
+            matches!(error, PoolError::Unsupported(_)),
+            "expected Unsupported after shutdown, got {error:?}"
+        );
         daemon.shutdown();
     }
 }

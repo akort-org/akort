@@ -528,6 +528,7 @@ impl ProcfsHost {
     }
 
     /// The pid's identity and its `/proc/<pid>/stat` fields after `comm` (index 0 is field 3).
+    #[cfg(target_os = "linux")]
     fn stat(pid: u32) -> Option<(String, Vec<String>)> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let fields: Vec<String> = stat
@@ -544,10 +545,21 @@ impl ProcfsHost {
         Some((identity, fields))
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn stat(_pid: u32) -> Option<(String, Vec<String>)> {
+        None
+    }
+
     /// This boot's `/proc/sys/kernel/random/boot_id`.
+    #[cfg(target_os = "linux")]
     pub fn boot_id() -> Option<String> {
         let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
         Some(id.trim().to_owned()).filter(|id| !id.is_empty())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn boot_id() -> Option<String> {
+        None
     }
 
     /// The boot a recorded identity was captured on; `None` for legacy tick-only or foreign identities.
@@ -603,6 +615,7 @@ impl ProcessHost for ProcfsHost {
         Self::classify(found, start_identity, absent)
     }
 
+    #[cfg(target_os = "linux")]
     fn topology(&self, pid: u32, start_identity: &str) -> Option<Topology> {
         let (identity, fields) = Self::stat(pid)?;
         if identity != start_identity {
@@ -618,6 +631,11 @@ impl ProcessHost for ProcfsHost {
             leads_group,
             has_children,
         })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn topology(&self, _pid: u32, _start_identity: &str) -> Option<Topology> {
+        None
     }
 }
 

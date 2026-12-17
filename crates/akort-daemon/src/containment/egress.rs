@@ -8,13 +8,21 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(unix)]
 use bytes::Bytes;
+#[cfg(unix)]
 use http::header::{CONNECTION, HOST, HeaderName, HeaderValue};
+#[cfg(unix)]
 use http::{Method, Request, Response, StatusCode, Uri};
+#[cfg(unix)]
 use http_body_util::combinators::BoxBody;
+#[cfg(unix)]
 use http_body_util::{BodyExt, Empty, Full};
+#[cfg(unix)]
 use hyper::body::Incoming;
+#[cfg(unix)]
 use hyper::service::service_fn;
+#[cfg(unix)]
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -265,6 +273,11 @@ impl EgressPolicy {
 // Diagnostic listing only; enforcement goes through `HostAddressProvider` and fails closed.
 pub fn enumerate_host_ips() -> BTreeSet<IpAddr> {
     SystemHostAddresses.host_addresses().unwrap_or_default()
+}
+
+/// [`enumerate_host_ips`] without masking failures, e.g. `Unsupported` off Linux.
+pub fn try_enumerate_host_ips() -> std::io::Result<BTreeSet<IpAddr>> {
+    SystemHostAddresses.host_addresses()
 }
 
 pub(crate) fn parse_proc_fib_trie_local_ips(contents: &str) -> BTreeSet<IpAddr> {
@@ -615,6 +628,7 @@ async fn connect_pinned(
     })))
 }
 
+#[cfg(unix)]
 fn connect_error_response(error: ConnectError) -> Response<BoxBody<Bytes, hyper::Error>> {
     match error {
         ConnectError::Rejected(error) => resolve_error_response(error),
@@ -625,12 +639,14 @@ fn connect_error_response(error: ConnectError) -> Response<BoxBody<Bytes, hyper:
     }
 }
 
+#[cfg(unix)]
 fn empty_body() -> BoxBody<Bytes, hyper::Error> {
     Empty::<Bytes>::new()
         .map_err(|never| match never {})
         .boxed()
 }
 
+#[cfg(unix)]
 fn text_response(
     status: StatusCode,
     body: impl Into<String>,
@@ -647,6 +663,7 @@ fn text_response(
         .unwrap_or_else(|_| Response::new(empty_body()))
 }
 
+#[cfg(unix)]
 fn resolve_error_response(error: EgressResolveError) -> Response<BoxBody<Bytes, hyper::Error>> {
     match error {
         EgressResolveError::Denied { addr, reason } => text_response(
@@ -668,6 +685,7 @@ fn resolve_error_response(error: EgressResolveError) -> Response<BoxBody<Bytes, 
     }
 }
 
+#[cfg(unix)]
 fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap) {
     let mut extra_to_remove: Vec<HeaderName> = Vec::new();
     for value in headers.get_all(CONNECTION) {
@@ -702,12 +720,14 @@ struct TaskTracker {
 }
 
 impl TaskTracker {
+    #[cfg(unix)]
     fn new() -> Self {
         Self {
             tasks: Mutex::new(Some(JoinSet::new())),
         }
     }
 
+    #[cfg(unix)]
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         let mut guard = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(set) = guard.as_mut() {
@@ -728,12 +748,14 @@ impl TaskTracker {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct ProxyContext {
     policy: EgressPolicy,
     resolver: Arc<dyn DnsResolver>,
     tasks: TaskTracker,
 }
 
+#[cfg(unix)]
 async fn handle_connect(
     req: Request<Incoming>,
     ctx: Arc<ProxyContext>,
@@ -777,6 +799,7 @@ async fn handle_connect(
         .unwrap_or_else(|_| Response::new(empty_body()))
 }
 
+#[cfg(unix)]
 async fn handle_http_forward(
     req: Request<Incoming>,
     ctx: Arc<ProxyContext>,
@@ -877,6 +900,7 @@ async fn handle_http_forward(
     Response::from_parts(resp_parts, resp_body.boxed())
 }
 
+#[cfg(unix)]
 async fn handle_proxy_request(
     req: Request<Incoming>,
     ctx: Arc<ProxyContext>,
