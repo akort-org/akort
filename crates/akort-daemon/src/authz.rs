@@ -1291,6 +1291,7 @@ pub struct ReplayContext<'a> {
     pub request_bytes: &'a [u8],
 }
 
+/// Authorizes without a `ReplayContext`, so replay-only exceptions (post-unlink PR retry) are denied.
 pub fn authorize_command_with_sql(
     sql: Option<&rusqlite::Connection>,
     state: &DaemonState,
@@ -3230,9 +3231,9 @@ pub fn agent_can_see_node(state: &DaemonState, viewer: &Viewer<'_>, node_id: &st
     }
 }
 
-/// True when this exact agent already committed a `Completed` `UnlinkPrRequest` receipt for
-/// `pr_id` in this environment matching the ledger's receipt key, `owner_epoch`, and canonical
-/// `command_digest`, allowing idempotent retries to reach durable receipt replay after unlink.
+/// True when the incoming `ReplayContext` is a retry of this exact agent's `Completed`
+/// `UnlinkPrRequest` for `pr_id`: same receipt key, `owner_epoch`, and canonical `command_digest`.
+/// Without a `ReplayContext` the post-unlink retry exception is never granted.
 fn own_unlink_pr_receipt(
     sql: Option<&rusqlite::Connection>,
     actor_principal: &str,
@@ -3242,14 +3243,14 @@ fn own_unlink_pr_receipt(
     replay: Option<ReplayContext<'_>>,
 ) -> bool {
     const UNLINK_PR_METHOD: &str = "UnlinkPrRequest";
-    let Some(conn) = sql else {
+    let (Some(conn), Some(ctx)) = (sql, replay) else {
         return false;
     };
-    if actor_principal.is_empty() || actor_device.is_empty() || target.environment_id.is_empty() {
-        return false;
-    }
-    if let Some(ctx) = replay
-        && (ctx.method != UNLINK_PR_METHOD || ctx.client_request_id.is_empty())
+    if actor_principal.is_empty()
+        || actor_device.is_empty()
+        || target.environment_id.is_empty()
+        || ctx.method != UNLINK_PR_METHOD
+        || ctx.client_request_id.is_empty()
     {
         return false;
     }
@@ -3262,68 +3263,39 @@ fn own_unlink_pr_receipt(
         i64,
         i64,
     );
-    let parse_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ReceiptCheckRow> {
-        Ok((
-            row.get(0)?,
-            row.get(1)?,
-            row.get(2)?,
-            row.get(3)?,
-            row.get(4)?,
-            row.get(5)?,
-            row.get(6)?,
-        ))
+    let Ok(Some(row)) = conn
+        .query_row(
+            "SELECT request, receipt, command_digest, owner_epoch, owner_epoch_raw, is_legacy_pre_0006, legacy_epoch_unset
+             FROM receipts
+             WHERE actor = ?1
+               AND device_id = ?2
+               AND environment_id = ?3
+               AND client_request_id = ?4
+               AND method = 'UnlinkPrRequest'
+               AND provenance_unknown = 0",
+            params![
+                actor_principal,
+                actor_device,
+                target.environment_id,
+                ctx.client_request_id
+            ],
+            |row| -> rusqlite::Result<ReceiptCheckRow> {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()
+    else {
+        return false;
     };
-    let rows: Vec<ReceiptCheckRow> = match replay {
-        Some(ctx) => {
-            let Ok(row) = conn
-                .query_row(
-                    "SELECT request, receipt, command_digest, owner_epoch, owner_epoch_raw, is_legacy_pre_0006, legacy_epoch_unset
-                     FROM receipts
-                     WHERE actor = ?1
-                       AND device_id = ?2
-                       AND environment_id = ?3
-                       AND client_request_id = ?4
-                       AND method = 'UnlinkPrRequest'
-                       AND provenance_unknown = 0",
-                    params![
-                        actor_principal,
-                        actor_device,
-                        target.environment_id,
-                        ctx.client_request_id
-                    ],
-                    parse_row,
-                )
-                .optional()
-            else {
-                return false;
-            };
-            row.into_iter().collect()
-        }
-        None => {
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT request, receipt, command_digest, owner_epoch, owner_epoch_raw, is_legacy_pre_0006, legacy_epoch_unset
-                 FROM receipts
-                 WHERE actor = ?1
-                   AND device_id = ?2
-                   AND environment_id = ?3
-                   AND method = 'UnlinkPrRequest'
-                   AND provenance_unknown = 0",
-            ) else {
-                return false;
-            };
-            let Ok(mapped) = stmt.query_map(
-                params![actor_principal, actor_device, target.environment_id],
-                parse_row,
-            ) else {
-                return false;
-            };
-            mapped.flatten().collect()
-        }
-    };
-
-    let expected_incoming_digest =
-        replay.map(|ctx| crate::storage::command_digest(ctx.method, ctx.request_bytes));
-    for (
+    let (
         request_bytes,
         receipt_bytes,
         stored_command_digest,
@@ -3331,50 +3303,37 @@ fn own_unlink_pr_receipt(
         epoch_raw,
         is_legacy_pre_0006,
         legacy_epoch_unset,
-    ) in rows
-    {
-        if is_legacy_pre_0006 != 0 && legacy_epoch_unset != 0 {
-            continue;
-        }
-        let recorded_epoch = match epoch_raw {
-            Some(raw) => raw.parse::<u64>().ok(),
-            None => u64::try_from(epoch_col).ok(),
-        };
-        if recorded_epoch != Some(target.owner_epoch) {
-            continue;
-        }
-        if let Some(ref incoming_digest) = expected_incoming_digest {
-            if stored_command_digest.as_deref() != Some(incoming_digest.as_slice()) {
-                continue;
-            }
-        } else {
-            let stored_expected = crate::storage::command_digest(UNLINK_PR_METHOD, &request_bytes);
-            if stored_command_digest.as_deref() != Some(stored_expected.as_slice()) {
-                continue;
-            }
-        }
-        let Ok(receipt) = v1::Receipt::decode(receipt_bytes.as_slice()) else {
-            continue;
-        };
-        if receipt.phase != Some(v1::ReceiptPhase::Completed as i32) {
-            continue;
-        }
-        if !receipt.result.as_ref().is_some_and(|r| r.id == pr_id) {
-            continue;
-        }
-        let Ok(recorded_req) = v1::UnlinkPrRequest::decode(request_bytes.as_slice()) else {
-            continue;
-        };
-        let Some(req_target) = recorded_req.meta.and_then(|meta| meta.target) else {
-            continue;
-        };
-        if req_target.entity_id.as_deref() == Some(pr_id)
-            && non_empty(req_target.node_id.as_ref()) == non_empty(target.node_id.as_ref())
-        {
-            return true;
-        }
+    ) = row;
+    if is_legacy_pre_0006 != 0 && legacy_epoch_unset != 0 {
+        return false;
     }
-    false
+    let recorded_epoch = match epoch_raw {
+        Some(raw) => raw.parse::<u64>().ok(),
+        None => u64::try_from(epoch_col).ok(),
+    };
+    if recorded_epoch != Some(target.owner_epoch) {
+        return false;
+    }
+    let incoming_digest = crate::storage::command_digest(ctx.method, ctx.request_bytes);
+    if stored_command_digest.as_deref() != Some(incoming_digest.as_slice()) {
+        return false;
+    }
+    let Ok(receipt) = v1::Receipt::decode(receipt_bytes.as_slice()) else {
+        return false;
+    };
+    if receipt.phase != Some(v1::ReceiptPhase::Completed as i32)
+        || !receipt.result.as_ref().is_some_and(|r| r.id == pr_id)
+    {
+        return false;
+    }
+    let Ok(recorded_req) = v1::UnlinkPrRequest::decode(request_bytes.as_slice()) else {
+        return false;
+    };
+    let Some(req_target) = recorded_req.meta.and_then(|meta| meta.target) else {
+        return false;
+    };
+    req_target.entity_id.as_deref() == Some(pr_id)
+        && non_empty(req_target.node_id.as_ref()) == non_empty(target.node_id.as_ref())
 }
 
 fn is_imported_thread(thread_id: &str) -> bool {
@@ -4994,9 +4953,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pr_mutate_accepts_own_recorded_unlink_pr_receipt_and_rejects_foreign_or_stale_epoch() {
-        let state = spawn_tree(&[]);
+    fn unlink_receipt_ledger() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -5017,6 +4974,13 @@ mod tests {
              );",
         )
         .unwrap();
+        conn
+    }
+
+    #[test]
+    fn pr_mutate_accepts_own_recorded_unlink_pr_receipt_and_rejects_foreign_or_stale_epoch() {
+        let state = spawn_tree(&[]);
+        let conn = unlink_receipt_ledger();
 
         let target = v1::Target {
             environment_id: "env-1".into(),
@@ -5213,6 +5177,96 @@ mod tests {
             )
             .unwrap_err()
             .code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn authorize_command_with_sql_denies_post_unlink_pr_retry_despite_completed_receipt() {
+        let mut state = spawn_tree(&[]);
+        state.internal.missions.insert(
+            "m1".into(),
+            crate::state::MissionMeta {
+                owner_epoch: 2,
+                ..Default::default()
+            },
+        );
+        state.tables.pins.insert(
+            "lead".into(),
+            v1::Pin {
+                agent_id: "lead".into(),
+                ..Default::default()
+            },
+        );
+        let conn = unlink_receipt_ledger();
+        let target = v1::Target {
+            environment_id: "env-1".into(),
+            entity_id: Some("pr-1".into()),
+            node_id: Some("lane-1".into()),
+            owner_epoch: 2,
+            ..Default::default()
+        };
+        let req_bytes = v1::UnlinkPrRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: "cid-1".into(),
+                target: Some(target.clone()),
+                expected_revision: 1,
+                device_id: agent_device_id("lead"),
+            }),
+        }
+        .encode_to_vec();
+        let completed = v1::Receipt {
+            phase: Some(v1::ReceiptPhase::Completed as i32),
+            result: Some(v1::Ref {
+                kind: "prs".into(),
+                id: "pr-1".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO receipts (actor, device_id, environment_id, client_request_id, method, request, receipt, command_digest, owner_epoch)
+             VALUES (?1, ?2, ?3, 'cid-1', 'UnlinkPrRequest', ?4, ?5, ?6, 2)",
+            params![
+                "agent:lead",
+                agent_device_id("lead"),
+                "env-1",
+                req_bytes,
+                completed.encode_to_vec(),
+                crate::storage::command_digest("UnlinkPrRequest", &req_bytes)
+            ],
+        )
+        .unwrap();
+        let mut actor = agent_actor("lead", "lead");
+        actor.principal = "agent:lead".into();
+        actor.device = agent_device_id("lead");
+        if let ActorKind::Agent { owner_epoch, .. } = &mut actor.kind {
+            *owner_epoch = 2;
+        }
+        let action = CommandAction::PrMutate {
+            pr_id: Some("pr-1".into()),
+            thread_id: None,
+        };
+
+        assert!(
+            authorize_command_with_replay(
+                Some(&conn),
+                &state,
+                &actor,
+                &action,
+                &target,
+                Some(ReplayContext {
+                    method: "UnlinkPrRequest",
+                    client_request_id: "cid-1",
+                    request_bytes: &req_bytes,
+                }),
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            authorize_command_with_sql(Some(&conn), &state, &actor, &action, &target)
+                .unwrap_err()
+                .code(),
             tonic::Code::PermissionDenied
         );
     }

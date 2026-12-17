@@ -241,6 +241,12 @@ pub(crate) struct AttemptBinding {
     pub project_id: String,
     pub repo_root: Option<String>,
     pub owner_epoch: u64,
+    /// The lane's live adoption baseline; a re-adoption or owner reassignment stales the attempt.
+    #[serde(default)]
+    pub adopted_at_sha: Option<String>,
+    /// Paths already dirty in a shared workspace at adoption; they are not the lane's own edits.
+    #[serde(default)]
+    pub adopted_dirty: Vec<String>,
 }
 
 impl AttemptBinding {
@@ -273,10 +279,22 @@ impl AttemptBinding {
                 .optional()
                 .map_err(sql_error)?
         };
+        let adoption = if crate::plan_engine::has_live_adoption_with_stamp(
+            tx.state(),
+            tx.sql,
+            &mission_id,
+            lane_id,
+        )? {
+            crate::plan_engine::current_adoption(tx.state(), lane_id)
+        } else {
+            None
+        };
         Ok(Self {
             project_id,
             repo_root,
             owner_epoch,
+            adopted_at_sha: adoption.and_then(|record| record.adopted_at_sha.clone()),
+            adopted_dirty: adoption.map_or_else(Vec::new, |record| record.dirty_snapshot.clone()),
         })
     }
 }
@@ -382,8 +400,14 @@ fn pr_head_matches(state: &DaemonState, lane_id: &str, head_sha: &str) -> bool {
 pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest) -> Decision {
     let lane_id = node_target(&request.meta)?;
     let mut node = live_node(tx, &lane_id)?;
+    let binding = AttemptBinding::current(tx, &lane_id)?;
     let baseline = request.baseline_ref.as_ref().ok_or_else(invalid)?;
-    if !git::is_sha_pair(&baseline.id, &request.head_sha) {
+    if !git::is_sha_pair(&baseline.id, &request.head_sha)
+        || binding
+            .adopted_at_sha
+            .as_ref()
+            .is_some_and(|adopted| *adopted != baseline.id)
+    {
         return Err(invalid());
     }
     if !pr_head_matches(tx.state(), &lane_id, &request.head_sha) {
@@ -411,7 +435,6 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
     if !unchanged {
         node.evidence_revision += 1;
     }
-    let binding = AttemptBinding::current(tx, &lane_id)?;
     let attempt_id = uuid::Uuid::now_v7().to_string();
     let attestation = Attestation {
         head_sha: key.head_sha,
@@ -610,6 +633,7 @@ mod tests {
             project_id: "proj-1".into(),
             repo_root: None,
             owner_epoch: 0,
+            ..Default::default()
         })
         .expect("serialize binding");
         let (bad_key, good_key) = (intent_key(&bad_id), intent_key(&good_id));
@@ -682,6 +706,7 @@ mod tests {
             project_id: "proj-2".into(),
             repo_root: None,
             owner_epoch: 0,
+            ..Default::default()
         })
         .expect("serialize binding 2");
         daemon

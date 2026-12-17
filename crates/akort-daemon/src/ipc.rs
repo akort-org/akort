@@ -94,8 +94,7 @@ mod tests {
 
     fn open(dir: &TempDir) -> Arc<AkortDaemon> {
         AkortDaemon::open(
-            DaemonConfig::new(&dir.0)
-                .with_clock(Arc::new(ManualClock::new(at(10, 50)))),
+            DaemonConfig::new(&dir.0).with_clock(Arc::new(ManualClock::new(at(10, 50)))),
         )
         .expect("open daemon")
     }

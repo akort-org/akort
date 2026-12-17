@@ -118,8 +118,10 @@ mod tests {
 
     impl TempDir {
         fn new(label: &str) -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("akort-updater-control-{label}-{}", uuid::Uuid::now_v7()));
+            let path = std::env::temp_dir().join(format!(
+                "akort-updater-control-{label}-{}",
+                uuid::Uuid::now_v7()
+            ));
             std::fs::create_dir_all(&path).expect("create temp dir");
             Self(path)
         }
@@ -133,8 +135,7 @@ mod tests {
 
     fn open(dir: &TempDir) -> Arc<AkortDaemon> {
         AkortDaemon::open(
-            DaemonConfig::new(&dir.0)
-                .with_clock(Arc::new(ManualClock::new(at(10, 50)))),
+            DaemonConfig::new(&dir.0).with_clock(Arc::new(ManualClock::new(at(10, 50)))),
         )
         .expect("open daemon")
     }

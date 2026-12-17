@@ -156,6 +156,33 @@ async fn boot_then_mode2<T>(
     start(daemon, config).map_err(|error| format!("cannot start Mode 2: {error}"))
 }
 
+/// Drains every task/resource started before boot, mirroring the normal shutdown path.
+async fn drain_boot_failure(
+    daemon: &Arc<AkortDaemon>,
+    hibernator: &akort_daemon::harness::hibernation::Hibernator,
+    agent_sockets: &akort_daemon::harness::agent_sockets::AgentSockets,
+    mcp_gateway: &akort_daemon::mcp::McpGateway,
+    mcp_drain_consumer: akort_daemon::harness::McpDrainConsumer,
+    mesh_sweep: tokio::task::JoinHandle<()>,
+) {
+    let now = tokio::time::Instant::now();
+    akort_daemon::harness::runner::shutdown_dispatch(
+        hibernator,
+        None,
+        now + akort_daemon::harness::hibernation::RESUME_DRAIN,
+        now + 2 * akort_daemon::harness::hibernation::RESUME_DRAIN,
+    )
+    .await;
+    agent_sockets.shutdown().await;
+    mcp_gateway
+        .pool()
+        .shutdown(tokio::time::Instant::now() + POOL_SHUTDOWN)
+        .await;
+    mcp_drain_consumer.stop().await;
+    daemon.shutdown();
+    let _ = mesh_sweep.await;
+}
+
 /// A startup check that `dir` is a real (not symlinked) writable cgroup v2 directory this process may delegate leases into.
 #[cfg(target_os = "linux")]
 fn probe_cgroup_delegation(dir: &std::path::Path) -> Result<(), String> {
@@ -195,8 +222,15 @@ fn egress_policy(trusted: &[SocketAddr]) -> EgressPolicy {
 
 /// Parses a secret source (`env:NAME` or `file:/abs`); errors never echo the value.
 fn parse_secret_ref(spec: &str, flag: &str) -> Result<SecretRef, String> {
+    let valid_env = |name: &str| {
+        if flag == "--route-endpoint" {
+            is_legacy_env_ref(name)
+        } else {
+            is_env_name(name)
+        }
+    };
     match spec.split_once(':') {
-        Some(("env", name)) if is_env_name(name) => Ok(SecretRef::Env(name.to_owned())),
+        Some(("env", name)) if valid_env(name) => Ok(SecretRef::Env(name.to_owned())),
         Some(("file", path)) if path.starts_with('/') => Ok(SecretRef::File(path.to_owned())),
         _ => Err(format!(
             "{flag}: the secret must be env:NAME or file:/abs/path (value not shown)"
@@ -210,6 +244,10 @@ fn is_env_name(name: &str) -> bool {
         .next()
         .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn is_legacy_env_ref(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(|c| c == '=' || c.is_control())
 }
 
 /// Parses one `--forge-token`; errors never echo the value, which may be a pasted token.
@@ -917,8 +955,15 @@ async fn main() -> ExitCode {
                 let _ = std::fs::remove_file(&socket_path);
                 let _ = std::fs::remove_file(&mcp_socket_path);
             }
-            mcp_drain_consumer.stop().await;
-            daemon.shutdown();
+            drain_boot_failure(
+                &daemon,
+                &hibernator,
+                &agent_sockets,
+                &mcp_gateway,
+                mcp_drain_consumer,
+                mesh_sweep,
+            )
+            .await;
             return ExitCode::FAILURE;
         }
     };
@@ -1239,6 +1284,26 @@ mod tests {
     }
 
     #[test]
+    fn route_endpoint_secret_keeps_legacy_hyphenated_env_names_but_rejects_assignments_and_blanks()
+    {
+        let hyphenated =
+            route_endpoint_entry("acct=https://example.com;secret=env:ROUTE-API-KEY").unwrap();
+        assert_eq!(
+            hyphenated.1.secret,
+            Some(SecretRef::Env("ROUTE-API-KEY".into()))
+        );
+
+        let assigned =
+            route_endpoint_entry("acct=https://example.com;secret=env:KEY=hunter2").unwrap_err();
+        assert!(!assigned.contains("hunter2"), "{assigned}");
+
+        assert!(route_endpoint_entry("acct=https://example.com;secret=env:").is_err());
+
+        let forge_err = forge_token_entry("github=env:A-B").unwrap_err();
+        assert!(!forge_err.contains("A-B"), "{forge_err}");
+    }
+
+    #[test]
     fn forge_token_flag_parses_and_rejects_bad_or_secret_shaped_input_without_echoing() {
         let env_token = parse(
             args(&["--state-dir", "/s", "--forge-token", "github=env:GH_TOKEN"]),
@@ -1450,6 +1515,88 @@ mod tests {
             .expect("boot ok");
         assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
         daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn forge_provisioning_failure_prevents_mode2_and_drains_boot_resources() {
+        let dir =
+            std::env::temp_dir().join(format!("akortd-forge-boot-fail-{}", std::process::id()));
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
+        let authority = Arc::new(akort_daemon::mcp::McpTokenAuthority::new().unwrap());
+        let pool = akort_daemon::mcp::ExternalMcpPool::with_config(
+            akort_daemon::mcp::ExternalPoolConfig::from_daemon(&daemon),
+        );
+        let gateway = akort_daemon::mcp::McpGateway::with_seams(
+            daemon.clone(),
+            authority,
+            Arc::new(pool),
+            akort_daemon::mcp::McpGatewayConfig::new(),
+            Arc::new(akort_daemon::mcp::advisories::AdvisoryTracker::new()),
+            Arc::new(akort_daemon::docs::DocHints::new(daemon.clone())),
+        );
+        let agent_sockets = akort_daemon::harness::agent_sockets::AgentSockets::new(
+            daemon.state_dir().to_path_buf(),
+            gateway.clone(),
+            None,
+        );
+        let hibernator = Arc::new(akort_daemon::harness::hibernation::Hibernator::new(
+            daemon.clone(),
+            akort_daemon::harness::memory::default_sampler(),
+            Arc::new(akort_daemon::clock::SystemClock),
+            Arc::new(akort_daemon::process::ProcfsHost),
+        ));
+        let drain_consumer =
+            akort_daemon::harness::spawn_mcp_drain_consumer(daemon.clone(), gateway.pool().clone());
+        let mesh_sweep = akort_daemon::mesh::host_keys::start(&daemon);
+        let config = || {
+            coord_args(&["--state-dir", "/tmp/s"], None)
+                .expect("parse")
+                .coord
+                .config()
+                .expect("config")
+        };
+        let started = std::sync::atomic::AtomicUsize::new(0);
+        let start = |_: &Arc<AkortDaemon>, _: CoordConfig| {
+            started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
+        let tokens = BTreeMap::from([(
+            "github".to_owned(),
+            SecretRef::File(dir.join("missing-token").to_string_lossy().into_owned()),
+        )]);
+        let boot = async {
+            akort_daemon::pr_sync::provision_forge_tokens(&daemon, &tokens)
+                .await
+                .map_err(|error| format!("forge token provisioning failed: {error}"))?;
+            Ok::<(), String>(())
+        };
+        let failed = boot_then_mode2(&daemon, boot, config(), start).await;
+        assert!(
+            failed
+                .as_ref()
+                .is_err_and(|error| error.contains("forge token provisioning failed")),
+            "{failed:?}"
+        );
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        drain_boot_failure(
+            &daemon,
+            &hibernator,
+            &agent_sockets,
+            &gateway,
+            drain_consumer,
+            mesh_sweep,
+        )
+        .await;
+        assert!(
+            !akort_daemon::harness::hibernation::DispatchGate::admission_open(hibernator.as_ref()),
+            "dispatch admission closed on boot failure"
+        );
+        assert!(
+            daemon.host(|_| Ok(())).await.is_err(),
+            "daemon store stopped on boot failure"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

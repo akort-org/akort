@@ -35,14 +35,14 @@ Resuming a held *session* discards its native context and does a fresh launch; v
 
 ### Pre-`v1-cert` Owner-recovery hardening
 
-Four recorded hardening targets are intended to land before `v1-cert`, closing gaps found when re-checking Owner recovery at `f3e5e93`. They are not yet wired as a certification dependency. Each target makes recovery prove what actually happened instead of trusting an absence of records:
+Re-checking Owner recovery at `f3e5e93` found four gaps; all four and the two P2s from that pass landed in `w4b-int-recovery`. Each makes recovery prove what actually happened instead of trusting an absence of records:
 
-1. **H-1 · `TEXT` cancel needs a verified exit (`session_store.rs`, `local_v1.rs`):** Owner recovery of a `TEXT` cancel requires verified exit of the stamped process, or termination by the adapter that owns that exact binding. A replacement Local `/v1` adapter reporting `NotRunning` only says it has no record of the process, so it never counts as proof.
-2. **H-2 · Seed settlement needs an absence proof (`hibernation.rs`):** Acknowledged seed recovery requires the exact attempt's absence proof inside the settlement transaction. Without it, rebuilding the hibernator in the original daemon could settle a seed that is still live.
-3. **H-3 · Legacy Local `/v1` attempts need verifiable identities (`daemon.rs`):** Legacy UUID-stamped attempts, including stamps minted while procfs is unavailable, need verifiable native identities and a verified handoff. Otherwise they cannot be recovered after a real restart.
-4. **H-4 · Owner Resume closes unstarted `TEXT` restarts (`mission.rs`, `scheduler.rs`):** Owner Resume may close a provably unstarted `TEXT` restart row by key, while claimed rows keep requiring exit proof. A restart held before its first dispatch otherwise fences route changes indefinitely.
+1. **H-1 · `TEXT` cancel needs a verified exit (`harness/session_store.rs`, `harness/adapters/local_v1.rs`):** Owner recovery of a `TEXT` cancel requires verified exit of the stamped process, or termination by the adapter that owns that exact binding. A replacement Local `/v1` adapter reporting `NotRunning` only says it has no record of the process, so it never counts as proof.
+2. **H-2 · Seed settlement needs an absence proof (`harness/hibernation.rs`):** Acknowledged seed recovery requires the exact attempt's absence proof inside the settlement transaction. Without it, rebuilding the hibernator in the original daemon could settle a seed that is still live.
+3. **H-3 · Legacy Local `/v1` attempts need verifiable identities (`daemon/instance.rs`, `harness/mod.rs`):** Legacy UUID-stamped attempts, including stamps minted while procfs is unavailable, get verifiable process-lifetime identities and a verified handoff, failing closed where neither can be proven. Otherwise they could not be recovered after a real restart.
+4. **H-4 · Owner Resume closes unstarted `TEXT` restarts (`mission.rs`):** Owner Resume closes a provably unstarted `TEXT` restart row by key, while claimed rows keep requiring exit proof. A restart held before its first dispatch would otherwise fence route changes indefinitely.
 
-The same pass carries two P2s: a close path for unreadable MCP rows, and a per-attempt error in `plan_engine/verify/mod.rs`.
+The P2s: unreadable MCP drain rows have an explicit close path (`harness/mod.rs`), and a corrupt verify row now fails only its own attempt (`plan_engine/verify/mod.rs`). Two related fixes landed in `w4b-int-reap-flakes`: F162 reaps a cancelled, unledgered git cgroup this process created without touching foreign or live runs (`mesh/lane_process.rs`), and F163 replaces a wall-clock docs budget test with a deterministic SQLite work budget (`docs/mod.rs`).
 
 ---
 

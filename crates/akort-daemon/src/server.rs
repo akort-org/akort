@@ -129,15 +129,17 @@ impl AkortService {
         Ok((actor, verdict))
     }
 
-    /// An authenticated, policy-gated refusal for an RPC whose wave 4 lane has not landed yet.
-    async fn not_served<T, R>(
-        &self,
-        request: &Request<T>,
-        rpc: Rpc,
-        method: &str,
-    ) -> Result<Response<R>, Status> {
-        self.authorize(request, rpc).await?;
-        Err(Status::unimplemented(format!("{method} is not served yet")))
+    /// Refuses a target naming another environment; an empty `environment_id` means this host.
+    fn serves_environment(&self, target: Option<&v1::Target>) -> Result<(), Status> {
+        match target {
+            Some(target)
+                if !target.environment_id.is_empty()
+                    && target.environment_id != self.daemon.environment_id() =>
+            {
+                Err(Status::not_found("environment is not served by this host"))
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn submit<C: Command>(
@@ -324,16 +326,6 @@ service! {
                     && authz::agent_can_see_agent(s, actor, &wave.parent_id)
             })
         };
-        list_transcript(ListTranscriptRequest) -> ListTranscriptResponse |s, r, actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) [format!("transcript:{}", opt(&window_target(&r.window).thread_id))] {
-            if r.bounds.is_some() {
-                return Err(Status::unimplemented(akort_proto::LIST_TRANSCRIPT_BOUNDS_NOT_SERVED));
-            }
-            let thread = window_target(&r.window).thread_id.unwrap_or_default();
-            sorted(s.rows::<v1::TranscriptItem>().values()
-                .filter(|item| (thread.is_empty() || item.thread_id == thread) && authz::agent_can_see_thread(s, actor, &item.thread_id))
-                .map(|item| (format!("{}/{:012}/{}", item.thread_id, item.ordinal, ref_id(&item.r#ref)), item))
-                .collect())
-        };
         list_queue(ListQueueRequest) -> ListQueueResponse |s, r, actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) [format!("queue:{}", opt(&window_target(&r.window).thread_id))] {
             let thread = window_target(&r.window).thread_id.unwrap_or_default();
             sorted(s.rows::<v1::QueueItem>().values()
@@ -399,13 +391,43 @@ service! {
         list_markers(ListMarkersRequest) -> ListMarkersResponse |_s, r, _env, _actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) ["markers".into()] empty::<v1::Marker>();
     }
     custom {
+        async fn list_transcript(&self, request: Request<v1::ListTranscriptRequest>) -> Result<Response<v1::ListTranscriptResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let r = request.into_inner();
+            if let Some(bounds) = r.bounds {
+                let target = r.window.as_ref().and_then(|w| w.target.as_ref());
+                self.serves_environment(target)?;
+                let selector = |id: Option<&String>| id.filter(|id| !id.is_empty()).cloned();
+                let target = match (selector(target.and_then(|t| t.thread_id.as_ref())), selector(target.and_then(|t| t.entity_id.as_ref()))) {
+                    (Some(thread), None) => crate::authz::cross_read::TranscriptTarget::Thread(thread),
+                    (None, Some(agent)) => crate::authz::cross_read::TranscriptTarget::Agent(agent),
+                    _ => return Err(Status::invalid_argument("exactly one non-empty window.target.thread_id or window.target.entity_id is required")),
+                };
+                let page = crate::authz::cross_read::read_transcript_page(&self.daemon, &actor, target, bounds).await?;
+                return Ok(Response::new(v1::ListTranscriptResponse { rows: page.rows, page: None, at: Some(page.at), next_after_ordinal: page.next_after_ordinal }));
+            }
+            let cut = self.daemon.cut();
+            let auth_scope = ReadScope::Thread { thread_id: window_target(&r.window).thread_id };
+            let cut_for_read = cut.clone();
+            let (rows, page) = self.daemon.read_visible(&actor, auth_scope, move |s, actor| {
+                let scope = format!("transcript:{}", opt(&window_target(&r.window).thread_id));
+                let thread = window_target(&r.window).thread_id.unwrap_or_default();
+                let rows = sorted(s.rows::<v1::TranscriptItem>().values()
+                    .filter(|item| (thread.is_empty() || item.thread_id == thread) && authz::agent_can_see_thread(s, actor, &item.thread_id))
+                    .map(|item| (format!("{}/{:012}/{}", item.thread_id, item.ordinal, ref_id(&item.r#ref)), item))
+                    .collect());
+                paging::page(&cut_for_read, r.window.as_ref(), &scope, rows)
+            }).await??;
+            Ok(Response::new(v1::ListTranscriptResponse { rows, page: Some(page), at: Some(cut.cursor()), next_after_ordinal: None }))
+        }
+
         async fn list_imports(&self, request: Request<v1::ListImportsRequest>) -> Result<Response<v1::ListImportsResponse>, Status> {
             let actor = self.authenticate(&request).await?;
             self.gate(&request, &actor, Rpc::ExistingRead)?;
             let r = request.into_inner();
-            let cut = self.daemon.cut();
             let creator = import_creator(&actor);
-            let owned = self.daemon.read_sql_authorized(&actor, ReadScope::HostAdmin, move |sql| crate::import::list_manifests(sql, creator.as_deref())).await?;
+            let (owned, cut) = self.daemon.read_sql_authorized(&actor, ReadScope::HostAdmin, move |sql| crate::import::list_manifests_with_cut(sql, creator.as_deref())).await?;
             let rows = owned.iter().map(|(key, row)| (key.clone(), row)).collect();
             let (rows, page) = paging::page(&cut, r.window.as_ref(), "imports", rows)?;
             Ok(Response::new(v1::ListImportsResponse { rows, page: Some(page), at: Some(cut.cursor()) }))
@@ -416,10 +438,9 @@ service! {
             self.gate(&request, &actor, Rpc::ExistingRead)?;
             let r = request.into_inner();
             let manifest = r.manifest_ref.as_ref().filter(|m| m.kind == "imports" && !m.id.is_empty()).map(|m| m.id.clone()).ok_or_else(|| Status::invalid_argument("manifest_ref is required"))?;
-            let cut = self.daemon.cut();
             let creator = import_creator(&actor);
             let scope = format!("import_items:{manifest}");
-            let owned = self.daemon.read_sql_authorized(&actor, ReadScope::HostAdmin, move |sql| crate::import::list_items(sql, &manifest, creator.as_deref())).await?;
+            let (owned, cut) = self.daemon.read_sql_authorized(&actor, ReadScope::HostAdmin, move |sql| crate::import::list_items_with_cut(sql, &manifest, creator.as_deref())).await?;
             let rows = owned.iter().map(|(key, row)| (key.clone(), row)).collect();
             let (rows, page) = paging::page(&cut, r.window.as_ref(), &scope, rows)?;
             Ok(Response::new(v1::ListImportItemsResponse { rows, page: Some(page), at: Some(cut.cursor()) }))
@@ -456,7 +477,11 @@ service! {
             Ok(Response::new(v1::ListBlockersResponse { rows, page: Some(page), at: Some(cut.cursor()) }))
         }
         async fn list_thread_read_grants(&self, request: Request<v1::ListThreadReadGrantsRequest>) -> Result<Response<v1::ListThreadReadGrantsResponse>, Status> {
-            self.not_served(&request, Rpc::ExistingRead, "ListThreadReadGrants").await
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let r = request.into_inner();
+            self.serves_environment(r.window.as_ref().and_then(|w| w.target.as_ref()))?;
+            self.daemon.read_thread_read_grants(&actor, r).await.map(Response::new)
         }
         async fn get_receipt(&self, request: Request<v1::ReceiptQuery>) -> Result<Response<v1::ReceiptLookup>, Status> {
             let actor = self.authenticate(&request).await?;
@@ -657,7 +682,11 @@ service! {
     owned {}
     custom {
         async fn get_design_gate(&self, request: Request<v1::Target>) -> Result<Response<v1::DesignGate>, Status> {
-            self.not_served(&request, Rpc::ExistingRead, "GetDesignGate").await
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let target = request.into_inner();
+            self.serves_environment(Some(&target))?;
+            self.daemon.read_design_gate(&actor, target).await.map(Response::new)
         }
         async fn list_milestone_range(&self, request: Request<v1::ListMilestoneRangeRequest>) -> Result<Response<v1::ListMilestoneRangeResponse>, Status> {
             let actor = self.authenticate(&request).await?;
@@ -881,10 +910,18 @@ service! {
     }
     custom {
         async fn get_model_approval_policy(&self, request: Request<v1::GetModelApprovalPolicyRequest>) -> Result<Response<v1::ModelApprovalPolicy>, Status> {
-            self.not_served(&request, Rpc::ExistingRead, "GetModelApprovalPolicy").await
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let r = request.into_inner();
+            self.serves_environment(r.target.as_ref())?;
+            self.daemon.read_model_approval_policy(&actor, r).await.map(Response::new)
         }
         async fn list_account_sources(&self, request: Request<v1::ListAccountSourcesRequest>) -> Result<Response<v1::ListAccountSourcesResponse>, Status> {
-            self.not_served(&request, Rpc::ExistingRead, "ListAccountSources").await
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let r = request.into_inner();
+            self.serves_environment(r.window.as_ref().and_then(|w| w.target.as_ref()))?;
+            self.daemon.read_account_sources(&actor, r).await.map(Response::new)
         }
         async fn get_mission_roi_summary(&self, request: Request<v1::Target>) -> Result<Response<v1::MissionRoiSummary>, Status> {
             let actor = self.authenticate(&request).await?;
@@ -914,10 +951,18 @@ service! {
             self.daemon.mint_bridge_token(&actor, request.into_inner()).await.map(Response::new)
         }
         async fn list_tab_bindings(&self, request: Request<v1::ListTabBindingsRequest>) -> Result<Response<v1::ListTabBindingsResponse>, Status> {
-            self.not_served(&request, Rpc::ExistingRead, "ListTabBindings").await
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let r = request.into_inner();
+            self.serves_environment(r.window.as_ref().and_then(|w| w.target.as_ref()))?;
+            self.daemon.read_tab_bindings(&actor, r).await.map(Response::new)
         }
         async fn invoke_browser_tool(&self, request: Request<v1::BrowserToolRequest>) -> Result<Response<v1::BrowserToolResponse>, Status> {
-            self.not_served(&request, Rpc::ExistingCommand, "InvokeBrowserTool").await
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingCommand)?;
+            let r = request.into_inner();
+            self.serves_environment(r.target.as_ref())?;
+            self.daemon.invoke_browser_tool(&actor, r).await.map(Response::new)
         }
     }
 }
@@ -954,7 +999,10 @@ service! {
     custom {
         type FetchArtifactStream = ArtifactChunkStream;
         async fn fetch_artifact(&self, request: Request<v1::FetchArtifactRequest>) -> Result<Response<Self::FetchArtifactStream>, Status> {
-            self.not_served(&request, Rpc::ExistingRead, "FetchArtifact").await
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let stream = self.daemon.read_artifact(&actor, &request.into_inner()).await?;
+            Ok(Response::new(stream))
         }
     }
 }

@@ -5421,19 +5421,40 @@ mod t5_pairing {
     }
 }
 
-fn assert_not_served<T: std::fmt::Debug>(result: Result<T, tonic::Status>, method: &str) {
+/// A wired RPC: whatever it returns, it never answers with the pre-wiring `not_served` stub.
+fn assert_served<T>(result: &Result<T, tonic::Status>, method: &str) {
+    if let Err(status) = result {
+        assert!(
+            !status.message().contains("is not served yet"),
+            "{method} still answers not_served: {status:?}"
+        );
+    }
+}
+
+/// `ListTabBindings` and `InvokeBrowserTool` are wired in `server.rs` and delegate into `browser`, whose
+/// stub stays `Unimplemented` until `w4e-browser-host` lands.
+fn assert_browser_pending<T: std::fmt::Debug>(result: Result<T, tonic::Status>, method: &str) {
+    assert!(
+        akort_daemon::browser::PENDING_RPCS.contains(&method),
+        "{method} must be listed in browser::PENDING_RPCS"
+    );
+    assert_served(&result, method);
     let status = result.expect_err(method);
     assert_eq!(
         status.code(),
         tonic::Code::Unimplemented,
         "{method}: {status:?}"
     );
-    assert_eq!(status.message(), format!("{method} is not served yet"));
+    assert_eq!(
+        status.message(),
+        method,
+        "{method} reached the browser stub"
+    );
 }
 
 #[tokio::test]
-async fn wave4_rpcs_are_routed_to_authenticated_stubs() {
-    let dir = TestDir::new("wave4-stubs");
+async fn wave4_rpcs_are_served_behind_authentication() {
+    let dir = TestDir::new("wave4-served");
     let daemon = open_seeded(&dir, clock());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -5465,16 +5486,23 @@ async fn wave4_rpcs_are_routed_to_authenticated_stubs() {
             target: Some(local()),
             ..Default::default()
         })
-        .await;
-    assert_not_served(fetch.map(|_| ()), "FetchArtifact");
+        .await
+        .map(|_| ());
+    assert_served(&fetch, "FetchArtifact");
+    let refused = fetch.expect_err("an empty artifact_id is refused by the wired handler");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+
     let mut browser = BrowserServiceClient::with_interceptor(channel.clone(), auth.clone());
-    assert_not_served(
+    assert_browser_pending(
         browser
-            .invoke_browser_tool(v1::BrowserToolRequest::default())
+            .invoke_browser_tool(v1::BrowserToolRequest {
+                target: Some(local()),
+                ..Default::default()
+            })
             .await,
         "InvokeBrowserTool",
     );
-    assert_not_served(
+    assert_browser_pending(
         browser
             .list_tab_bindings(v1::ListTabBindingsRequest {
                 window: window(10, ""),
@@ -5482,36 +5510,79 @@ async fn wave4_rpcs_are_routed_to_authenticated_stubs() {
             .await,
         "ListTabBindings",
     );
+
     let mut plan = PlanServiceClient::with_interceptor(channel.clone(), auth.clone());
-    assert_not_served(
-        plan.get_design_gate(node(ids::NODE_MAP_VIEW)).await,
-        "GetDesignGate",
+    let gate_target = v1::Target {
+        node_id: Some(ids::NODE_MAP_VIEW.into()),
+        entity_id: Some(ids::NODE_MAP_VIEW.into()),
+        ..local()
+    };
+    let gate = plan
+        .get_design_gate(gate_target)
+        .await
+        .expect("GetDesignGate is served")
+        .into_inner();
+    assert_eq!(
+        gate.target.and_then(|t| t.node_id).as_deref(),
+        Some(ids::NODE_MAP_VIEW)
     );
-    assert_not_served(
-        MissionServiceClient::with_interceptor(channel.clone(), auth.clone())
-            .list_thread_read_grants(v1::ListThreadReadGrantsRequest {
-                window: window(10, ""),
-            })
-            .await,
-        "ListThreadReadGrants",
-    );
-    let mut routing = RoutingServiceClient::with_interceptor(channel.clone(), auth.clone());
-    assert_not_served(
-        routing
-            .get_model_approval_policy(v1::GetModelApprovalPolicyRequest::default())
-            .await,
-        "GetModelApprovalPolicy",
-    );
-    assert_not_served(
-        routing
-            .list_account_sources(v1::ListAccountSourcesRequest {
-                window: window(10, ""),
-            })
-            .await,
-        "ListAccountSources",
+    let node_only = plan.get_design_gate(node(ids::NODE_MAP_VIEW)).await;
+    assert_served(&node_only, "GetDesignGate");
+    assert_eq!(
+        node_only.expect_err("entity_id is required").code(),
+        tonic::Code::InvalidArgument
     );
 
-    let bounded = MissionServiceClient::with_interceptor(channel.clone(), auth.clone())
+    let mut missions = MissionServiceClient::with_interceptor(channel.clone(), auth.clone());
+    let grants = missions
+        .list_thread_read_grants(v1::ListThreadReadGrantsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .expect("ListThreadReadGrants is served")
+        .into_inner();
+    assert!(grants.at.is_some(), "grants are read at a snapshot cut");
+
+    let mut routing = RoutingServiceClient::with_interceptor(channel.clone(), auth.clone());
+    let policy = routing
+        .get_model_approval_policy(v1::GetModelApprovalPolicyRequest {
+            target: Some(local()),
+            role_key: ids::ROLE_PROBE.into(),
+            model_key: ids::MODEL_CLAUDE_OPUS.into(),
+        })
+        .await
+        .expect("GetModelApprovalPolicy is served")
+        .into_inner();
+    assert_eq!(policy.role_key, ids::ROLE_PROBE);
+    assert_eq!(policy.model_key, ids::MODEL_CLAUDE_OPUS);
+    routing
+        .list_account_sources(v1::ListAccountSourcesRequest {
+            window: window(10, ""),
+        })
+        .await
+        .expect("ListAccountSources is served");
+
+    let bounded = missions
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    thread_id: Some(ids::THREAD_MAP_VIEW.into()),
+                    ..local()
+                }),
+                ..Default::default()
+            }),
+            bounds: Some(v1::TranscriptReadBounds {
+                max_items: Some(2),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("bounded ListTranscript is served")
+        .into_inner();
+    assert!(!bounded.rows.is_empty() && bounded.rows.len() <= 2);
+    assert!(bounded.page.is_none(), "a bounded read pages by ordinal");
+    assert!(bounded.at.is_some());
+    let unselected = missions
         .list_transcript(v1::ListTranscriptRequest {
             window: window(10, ""),
             bounds: Some(v1::TranscriptReadBounds {
@@ -5519,12 +5590,13 @@ async fn wave4_rpcs_are_routed_to_authenticated_stubs() {
                 ..Default::default()
             }),
         })
-        .await
-        .expect_err("bounded ListTranscript is refused, not silently unbounded");
-    assert_eq!(bounded.code(), tonic::Code::Unimplemented);
+        .await;
+    assert_served(&unselected, "ListTranscript");
     assert_eq!(
-        bounded.message(),
-        akort_proto::LIST_TRANSCRIPT_BOUNDS_NOT_SERVED
+        unselected
+            .expect_err("a bounded read needs one subject")
+            .code(),
+        tonic::Code::InvalidArgument
     );
 
     let adopt = plan
@@ -5533,15 +5605,17 @@ async fn wave4_rpcs_are_routed_to_authenticated_stubs() {
             agent_id: ids::AGENT_COORDINATOR.into(),
         })
         .await;
-    let rejected = match adopt {
-        Ok(receipt) => receipt
-            .into_inner()
-            .issue
-            .and_then(|issue| issue.code)
-            .map(|code| code == v1::IssueCode::Unsupported as i32),
-        Err(status) => Some(status.code() == tonic::Code::Unimplemented),
-    };
-    assert_eq!(rejected, Some(true), "AdoptAgent is a not_served command");
+    assert_served(&adopt, "AdoptAgent");
+    let adopt = adopt.expect("AdoptAgent returns a receipt").into_inner();
+    for pending in [
+        akort_daemon::ipc::PENDING_RPCS,
+        akort_daemon::browser::PENDING_RPCS,
+        akort_daemon::updater::PENDING_RPCS,
+    ] {
+        assert!(!pending.contains(&"AdoptAgent"));
+    }
+    // This daemon has no workspace manager, so admission cannot collect the agent's worktree evidence.
+    assert_rejected(&adopt, v1::IssueCode::Unsupported);
 
     let _ = stop.send(());
     server.await.expect("join").expect("serve");
@@ -5563,6 +5637,22 @@ fn files_containing(root: &std::path::Path, needle: &[u8]) -> Vec<std::path::Pat
         }
     }
     hits
+}
+
+/// The wired account pool decided the command: a receipt, never the pre-wiring `Unsupported` stub.
+fn assert_account_decision(receipt: &v1::Receipt) {
+    assert_ne!(
+        issue(receipt),
+        Some(v1::IssueCode::Unsupported),
+        "{receipt:?}"
+    );
+    assert!(
+        matches!(
+            phase(receipt),
+            v1::ReceiptPhase::Accepted | v1::ReceiptPhase::Completed | v1::ReceiptPhase::Rejected
+        ),
+        "{receipt:?}"
+    );
 }
 
 fn custom_source(base_url: &str, secret_ref: &str) -> v1::AccountSource {
@@ -5661,15 +5751,16 @@ async fn pasted_account_credentials_never_reach_sqlite() {
             )),
         })
         .await
-        .expect("a valid source reaches the not-served decision")
+        .expect("a valid source reaches the account-pool decision")
         .into_inner();
-    assert_eq!(issue(&recorded), Some(v1::IssueCode::Unsupported));
+    assert_account_decision(&recorded);
 
     let path_key = custom_source(
         &format!("https://llm.example.test/{PATH_KEY}/v1"),
         "vault:llm",
     );
     let add_meta = meta(local(), 0);
+    let mut replays = Vec::new();
     for _attempt in 0..2 {
         let replayed = routing
             .add_account_source(v1::AddAccountSourceRequest {
@@ -5679,8 +5770,13 @@ async fn pasted_account_credentials_never_reach_sqlite() {
             .await
             .expect("a key in a valid URL path still reaches the decision")
             .into_inner();
-        assert_eq!(issue(&replayed), Some(v1::IssueCode::Unsupported));
+        assert_account_decision(&replayed);
+        replays.push(replayed);
     }
+    assert_eq!(
+        replays[0], replays[1],
+        "a replay returns the recorded receipt"
+    );
     let updated = routing
         .update_account_source(v1::UpdateAccountSourceRequest {
             meta: meta(local(), 0),
@@ -5689,7 +5785,7 @@ async fn pasted_account_credentials_never_reach_sqlite() {
         .await
         .expect("update reaches the decision")
         .into_inner();
-    assert_eq!(issue(&updated), Some(v1::IssueCode::Unsupported));
+    assert_account_decision(&updated);
 
     let mut plan = PlanServiceClient::with_interceptor(channel.clone(), owner_auth(&daemon));
     for external in [
@@ -5706,7 +5802,7 @@ async fn pasted_account_credentials_never_reach_sqlite() {
             .await
             .expect("a signed external ref reaches the decision")
             .into_inner();
-        assert_eq!(issue(&attached), Some(v1::IssueCode::Unsupported));
+        assert_rejected(&attached, v1::IssueCode::InvalidArgument);
     }
 
     let approve = routing

@@ -61,6 +61,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/0012_wave4_v1_completion.sql"),
     ),
     (13, include_str!("../migrations/0013_wave4_hardening.sql")),
+    (
+        14,
+        include_str!("../migrations/0014_rowid_sentinel_legacy.sql"),
+    ),
 ];
 
 #[derive(Debug, Clone)]
@@ -1760,6 +1764,39 @@ fn migrate_receipts_v6(tx: &rusqlite::Transaction<'_>) -> Result<(), DaemonError
     Ok(())
 }
 
+/// F423: a sentinel-guarded table whose highest rowid is below -1 would allocate -1 next, so its top row moves to 0.
+fn lift_legacy_negative_rowids(tx: &rusqlite::Transaction<'_>) -> Result<(), DaemonError> {
+    let tables: Vec<String> = tx
+        .prepare("SELECT tbl_name FROM sqlite_master WHERE type = 'trigger' AND name = tbl_name || '_rowid_not_sentinel' ORDER BY tbl_name")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for table in tables {
+        let top: Option<i64> = tx.query_row(
+            &format!("SELECT max(_rowid_) FROM \"{table}\""),
+            [],
+            |row| row.get(0),
+        )?;
+        if !top.is_some_and(|top| top < -1) {
+            continue;
+        }
+        let triggers: Vec<(String, String)> = tx
+            .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1 ORDER BY rowid")?
+            .query_map(params![table], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (name, _) in &triggers {
+            tx.execute_batch(&format!("DROP TRIGGER \"{name}\""))?;
+        }
+        tx.execute(
+            &format!("UPDATE \"{table}\" SET _rowid_ = 0 WHERE _rowid_ = ?1"),
+            params![top],
+        )?;
+        for (_, sql) in &triggers {
+            tx.execute_batch(sql)?;
+        }
+    }
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), DaemonError> {
     migrate_through(conn, i64::MAX)
 }
@@ -1793,6 +1830,9 @@ pub fn migrate_through(conn: &mut Connection, last_version: i64) -> Result<(), D
                 tx.execute_batch(sql)?;
                 if *version == 6 {
                     migrate_receipts_v6(&tx)?;
+                }
+                if *version == 14 {
+                    lift_legacy_negative_rowids(&tx)?;
                 }
                 tx.execute(
                     "INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (?1, ?2, ?3)",
@@ -5183,6 +5223,119 @@ mod tests {
             })
             .expect("count");
         assert_eq!(count, 2);
+    }
+
+    /// Each sentinel-guarded table with an insert whose `{k}` makes the row's keys unique.
+    fn sentinel_guarded_rows() -> Vec<(&'static str, &'static str, String)> {
+        let sha = "a".repeat(40);
+        vec![
+            ("thread_read_grants", "grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id, target_mission_id, created_at_ms", "'g{k}', 'o', 'agent', 'a{k}', 't', 'm', 1".into()),
+            ("account_sources", "account_id, provider, provider_account_id, source_kind, priority, enabled, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms", "'acct{k}', 'claude', 'org-{k}', 'custom', 0, 0, 'none', 'https://q.test', 'vault:q', 1, 1".into()),
+            ("model_approval_policies", "role, model, require_owner_approval, min_remaining_quota_pct, policy_revision, updated_at_ms", "'r{k}', 'm', 1, 20, 1, 1".into()),
+            ("model_approval_bindings", "approval_id, role, route_spec, selected_model, reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms", "'ap{k}', 'r{k}', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1".into()),
+            ("update_activations", "update_id, listed_at_ms", "'u{k}', 1".into()),
+            ("update_resume_list", "update_id, agent_id, listed_at_ms", "'uold', 'a{k}', 1".into()),
+            ("rotation_attempts", "attempt_id, agent_id, provider, reason, outcome, started_at_ms", "'r{k}', 'a', 'claude', 'x', 'pending', 1".into()),
+            ("import_sessions", "import_id, actor, source_kind, source_path, state, created_at_ms, updated_at_ms", "'i{k}', 'o', 'repo', '/r', 'previewed', 1, 1".into()),
+            ("design_approvals", "plan_id, node_id, revision, artifact_kind, artifact_ref, content_digest, gate_state, created_at_ms", "'p', 'n{k}', 1, 'external_fig', 'figma://f', 'd', 'pending', 1".into()),
+            ("browser_tab_policies", "binding_id, actor, mission_id, profile_id, tab_id, frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms", "'b{k}', 'a', 'm', 'p', '{k}', '0', 'd', 'https://a.test', 'akort_tab_group', 'pending', 1".into()),
+            ("lane_completion_witnesses", "plan_id, node_id, attempt, test_command, test_ids, red_at_sha, red_exit_code, red_output_digest, red_excerpt, green_at_sha, green_exit_code, green_output_digest, green_excerpt, head_sha, diffstat, tests_passed, tests_failed, recorded_at", format!("'p', 'n{{k}}', 1, 'c', '[]', '{sha}', 1, 'd', '', '{sha}', 0, 'd', '', '{sha}', '', 1, 0, 1")),
+        ]
+    }
+
+    #[test]
+    fn a_legacy_rowid_below_the_sentinel_never_blocks_omitted_rowid_inserts() {
+        let tables = sentinel_guarded_rows();
+        let guarded: i64 = {
+            let mut conn = Connection::open_in_memory().expect("open");
+            migrate(&mut conn).expect("migrate");
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%\\_rowid\\_not\\_sentinel' ESCAPE '\\'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("sentinel triggers")
+        };
+        assert_eq!(
+            guarded,
+            tables.len() as i64,
+            "every sentinel-guarded table is covered"
+        );
+        for predecessor in [12, 13] {
+            let mut conn = Connection::open_in_memory().expect("open");
+            migrate_through(&mut conn, predecessor).expect("predecessor");
+            for (table, columns, values) in &tables {
+                conn.execute_batch(&format!(
+                    "INSERT INTO {table} (rowid, {columns}) VALUES (-3, {}), (-2, {})",
+                    values.replace("{k}", "old"),
+                    values.replace("{k}", "top")
+                ))
+                .unwrap_or_else(|e| panic!("{predecessor}/{table}: legacy rows: {e}"));
+                if predecessor == 13 {
+                    refused_with(
+                        &conn,
+                        &format!(
+                            "INSERT INTO {table} ({columns}) VALUES ({})",
+                            values.replace("{k}", "pre")
+                        ),
+                        &format!("{table} rowid -1 is reserved"),
+                    );
+                }
+            }
+            migrate(&mut conn).expect("0014");
+            for (table, columns, values) in &tables {
+                let rowids: Vec<i64> = conn
+                    .prepare(&format!("SELECT rowid FROM {table} ORDER BY rowid"))
+                    .expect("prepare")
+                    .query_map([], |row| row.get(0))
+                    .expect("query")
+                    .collect::<Result<_, _>>()
+                    .expect("rowids");
+                assert_eq!(
+                    rowids,
+                    vec![-3, 0],
+                    "{predecessor}/{table}: only the top row lifts"
+                );
+                for k in ["n1", "n2"] {
+                    conn.execute_batch(&format!(
+                        "INSERT INTO {table} ({columns}) VALUES ({})",
+                        values.replace("{k}", k)
+                    ))
+                    .unwrap_or_else(|e| {
+                        panic!("{predecessor}/{table}: omitted-rowid insert {k}: {e}")
+                    });
+                }
+                refused_with(
+                    &conn,
+                    &format!(
+                        "INSERT OR REPLACE INTO {table} (rowid, {columns}) VALUES (-1, {})",
+                        values.replace("{k}", "s1")
+                    ),
+                    &format!("{table} rowid -1 is reserved"),
+                );
+                refused_with(
+                    &conn,
+                    &format!(
+                        "INSERT OR REPLACE INTO {table} (rowid, {columns}) VALUES (-2, {})",
+                        values.replace("{k}", "s2")
+                    ),
+                    &format!("{table} rowids below -1 are reserved"),
+                );
+                refused_with(
+                    &conn,
+                    &format!("UPDATE OR REPLACE {table} SET rowid = 7 WHERE rowid = 0"),
+                    &format!("{table} rowid is immutable"),
+                );
+                let rowids: Vec<i64> = conn
+                    .prepare(&format!("SELECT rowid FROM {table} ORDER BY rowid"))
+                    .expect("prepare")
+                    .query_map([], |row| row.get(0))
+                    .expect("query")
+                    .collect::<Result<_, _>>()
+                    .expect("rowids");
+                assert_eq!(rowids, vec![-3, 0, 1, 2], "{predecessor}/{table}");
+            }
+        }
     }
 
     #[test]

@@ -283,10 +283,18 @@ async fn rig(label: &str) -> Rig {
             route: Some(v1::RouteTarget {
                 harness_key: "claude".into(),
                 model_key: "opus".into(),
+                pool_key: "pool".into(),
                 ..Default::default()
             }),
             account_key: "acct".into(),
             generation: 1,
+            ..Default::default()
+        });
+        tx.put(v1::Account {
+            r#ref: Some(tx.make_ref("accounts", "acct", 1)),
+            harness_key: "claude".into(),
+            status: Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+            health: Some(v1::AccountHealth::Healthy as i32),
             ..Default::default()
         });
         for (ordinal, (role, text)) in [
@@ -684,6 +692,7 @@ async fn route_switch_compact_restart_seeds_handoff_chunk() {
                 route: Some(v1::RouteTarget {
                     harness_key: "claude".into(),
                     model_key: "sonnet".into(),
+                    pool_key: "pool".into(),
                     ..Default::default()
                 }),
                 generation: 2,
