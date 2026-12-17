@@ -918,6 +918,217 @@ fn account_epochs_and_refs_mirror_0012_exactly() {
 }
 
 #[test]
+fn base_url_authority_and_port_are_plain_host_and_port() {
+    use v1::{AccountRefreshOwner as Owner, AccountSourceKind as Kind};
+    let with_url = |url: &str| {
+        let mut custom = source(Kind::Custom, Owner::None);
+        custom.base_url = Some(url.into());
+        account_field_error(&custom)
+    };
+    for good in [
+        "https://proxy.example.test",
+        "http://127.0.0.1:8000/v1",
+        "https://[::1]/v1",
+        "https://[::1]:8443/v1",
+        "https://[2001:db8::1]:443/v1",
+        "https://localhost:65535",
+        "https://h/p",
+    ] {
+        assert_eq!(with_url(good), None, "{good:?}");
+    }
+    for bad in [
+        "https://host:sk-ant-raw/v1",
+        "https://host:sk-123",
+        "https://host:8080:sk-raw",
+        "https://host:/v1",
+        "https://host:abc",
+        "https://host:0/v1",
+        "https://host:08080/v1",
+        "https://host:65536/v1",
+        "https://host:99999/v1",
+        "https://:8080/v1",
+        "https:///v1",
+        "https://[::1]:sk-raw/v1",
+        "https://[::1]:0/v1",
+        "https://[::1]extra/v1",
+        "https://[::1/v1",
+        "https://[]/v1",
+        "https://bad_host/v1",
+        "https://host\\evil/v1",
+    ] {
+        assert_eq!(with_url(bad), Some("base_url"), "{bad:?}");
+    }
+}
+
+#[test]
+fn base_url_rejects_malformed_ipv6_literals_and_dns_host_names() {
+    use v1::{AccountRefreshOwner as Owner, AccountSourceKind as Kind};
+    let with_url = |url: &str| {
+        let mut custom = source(Kind::Custom, Owner::None);
+        custom.base_url = Some(url.into());
+        account_field_error(&custom)
+    };
+    for bad in [
+        "https://[:::]",
+        "https://[:::]:443/v1",
+        "https://[1::2::3]/v1",
+        "https://[:1]/v1",
+        "https://[1:]/v1",
+        "https://[1:2]/v1",
+        "https://[12345::1]/v1",
+        "https://[1:2:3:4:5:6:7:8:9]/v1",
+        "https://[deadbeef]/v1",
+        "https://[::ffff:127.0.0.1]/v1",
+    ] {
+        assert_eq!(with_url(bad), Some("base_url"), "{bad:?}");
+    }
+    let long_label = format!("https://{}.test/v1", "a".repeat(64));
+    let long_host = format!("https://{}/v1", vec!["a".repeat(63); 4].join("."));
+    for bad in [
+        "https://example..test/v1",
+        "https://.example.test/v1",
+        "https://./v1",
+        "https://.:443/v1",
+        "https://example.test../v1",
+        "https://.example.test./v1",
+        "https://example..test./v1",
+        "https://-example.test/v1",
+        "https://example-.test/v1",
+        "https://a.-b.test/v1",
+        "https://a.b-.test/v1",
+        "https://..test/v1",
+        long_label.as_str(),
+        long_host.as_str(),
+    ] {
+        assert_eq!(with_url(bad), Some("base_url"), "{bad:?}");
+    }
+    let max_host = format!(
+        "https://{}.{}.{}.{}/v1",
+        "a".repeat(63),
+        "a".repeat(63),
+        "a".repeat(63),
+        "a".repeat(61)
+    );
+    for good in [
+        "https://[::1]/v1",
+        "https://[::1]:8443/v1",
+        "https://[2001:db8::1]:443/v1",
+        "https://[2001:db8:0:0:0:0:0:1]/v1",
+        "https://proxy.example.test",
+        "https://example.test./v1",
+        "https://proxy.test.:443/v1",
+        "https://localhost./v1",
+        "https://a-b.c-1.example.test:443/v1",
+        "http://127.0.0.1:8000/v1",
+        "https://h/p",
+        max_host.as_str(),
+    ] {
+        assert_eq!(with_url(good), None, "{good:?}");
+    }
+}
+
+#[test]
+fn wire_byte_limits_count_utf8_bytes_not_characters() {
+    use v1::{AccountRefreshOwner as Owner, AccountSourceKind as Kind};
+    let custom = || {
+        let mut s = source(Kind::Custom, Owner::None);
+        s.base_url = Some("https://llm.example.test/v1".into());
+        s
+    };
+    let local = || {
+        let mut s = source(Kind::Local, Owner::LocalHarness);
+        s.home_path = Some("/state/accounts/claude/acct-1".into());
+        s
+    };
+
+    let mut identity = custom();
+    identity.upstream_identity = "é".repeat(MAX_PROVIDER_ACCOUNT_ID_BYTES / 2);
+    assert_eq!(account_field_error(&identity), None);
+    identity.upstream_identity = "é".repeat(MAX_PROVIDER_ACCOUNT_ID_BYTES / 2 + 1);
+    assert_eq!(account_field_error(&identity), Some("upstream_identity"));
+
+    let mut home = local();
+    home.home_path = Some(format!(
+        "/{}",
+        "é".repeat(MAX_ACCOUNT_HOME_PATH_BYTES / 2 - 1)
+    ));
+    assert_eq!(account_field_error(&home), None);
+    home.home_path = Some(format!("/{}", "é".repeat(MAX_ACCOUNT_HOME_PATH_BYTES / 2)));
+    assert_eq!(account_field_error(&home), Some("home_path"));
+
+    let exact = format!(
+        "https://h/{}",
+        "é".repeat((MAX_ACCOUNT_BASE_URL_BYTES - 10) / 2)
+    );
+    assert_eq!(exact.len(), MAX_ACCOUNT_BASE_URL_BYTES);
+    let mut url = custom();
+    url.base_url = Some(exact);
+    assert_eq!(account_field_error(&url), None);
+    url.base_url = Some(format!(
+        "https://h/{}p",
+        "é".repeat((MAX_ACCOUNT_BASE_URL_BYTES - 10) / 2)
+    ));
+    assert_eq!(account_field_error(&url), Some("base_url"));
+    url.base_url = Some(format!(
+        "https://h/{}",
+        "é".repeat((MAX_ACCOUNT_BASE_URL_BYTES - 10) / 2 + 1)
+    ));
+    assert_eq!(account_field_error(&url), Some("base_url"));
+
+    let mut secret = custom();
+    secret.secret_ref = Some(format!(
+        "vault:{}",
+        "é".repeat((MAX_SECRET_REF_BYTES - 6) / 2)
+    ));
+    assert_eq!(account_field_error(&secret), None);
+    secret.secret_ref = Some(format!(
+        "vault:{}",
+        "é".repeat((MAX_SECRET_REF_BYTES - 6) / 2 + 1)
+    ));
+    assert_eq!(account_field_error(&secret), Some("secret_ref"));
+
+    let waive = |reason: String| v1::WaiveDesignGateRequest { meta: None, reason };
+    assert_eq!(
+        validate_waive_design_gate(&waive("é".repeat(MAX_DESIGN_WAIVER_REASON_BYTES / 2))),
+        Ok(())
+    );
+    assert_eq!(
+        validate_waive_design_gate(&waive("é".repeat(MAX_DESIGN_WAIVER_REASON_BYTES / 2 + 1))),
+        Err(ConversionError::AboveMaximum {
+            field: "reason",
+            value: MAX_DESIGN_WAIVER_REASON_BYTES as u64 + 2,
+            max: MAX_DESIGN_WAIVER_REASON_BYTES as u64,
+        })
+    );
+
+    let mut fits = red_before_green();
+    fits.test_command = "é".repeat(MAX_TEST_COMMAND_BYTES / 2);
+    assert_eq!(validate_red_before_green(&fits), Ok(()));
+    fits.test_command = "é".repeat(MAX_TEST_COMMAND_BYTES / 2 + 1);
+    assert_eq!(
+        validate_red_before_green(&fits),
+        Err(ConversionError::AboveMaximum {
+            field: "test_command",
+            value: MAX_TEST_COMMAND_BYTES as u64 + 2,
+            max: MAX_TEST_COMMAND_BYTES as u64,
+        })
+    );
+
+    let mut stat = attestation();
+    stat.diffstat = "é".repeat(MAX_DIFFSTAT_BYTES / 2);
+    assert_eq!(validate_lane_attestation(&stat), Ok(()));
+    stat.diffstat = "é".repeat(MAX_DIFFSTAT_BYTES / 2 + 1);
+    assert_eq!(
+        validate_lane_attestation(&stat),
+        Err(ConversionError::AboveMaximum {
+            field: "diffstat",
+            value: MAX_DIFFSTAT_BYTES as u64 + 2,
+            max: MAX_DIFFSTAT_BYTES as u64,
+        })
+    );
+}
+
+#[test]
 fn grants_tab_bindings_and_design_decisions_mirror_0012() {
     let grant = |kind: Option<i32>| v1::CreateThreadReadGrantRequest {
         meta: None,

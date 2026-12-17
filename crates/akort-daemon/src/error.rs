@@ -70,13 +70,14 @@ impl From<DaemonError> for tonic::Status {
     }
 }
 
-/// A `guardrail_events.kind` value (migration 0007 CHECK).
+/// A `guardrail_events.kind` value (the `guardrail_events_kind` CHECK, migration 0013).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardrailKind {
     FileLockConflictPrevented,
     ExclusiveResourceQueued,
     StaleShaBlocked,
     UntriagedFindingBlocked,
+    ExecutedModelMismatch,
 }
 
 impl GuardrailKind {
@@ -86,6 +87,7 @@ impl GuardrailKind {
             Self::ExclusiveResourceQueued => "exclusive_resource_queued",
             Self::StaleShaBlocked => "stale_sha_blocked",
             Self::UntriagedFindingBlocked => "untriaged_finding_blocked",
+            Self::ExecutedModelMismatch => "executed_model_mismatch",
         }
     }
 }
