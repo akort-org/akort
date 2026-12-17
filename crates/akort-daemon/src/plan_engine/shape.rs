@@ -15,6 +15,10 @@ pub const MAX_LANE_TOP_LEVEL_MODULES: usize = 2;
 pub const HUB_FILE_NAMES: &[&str] = &["lib.rs", "daemon.rs", "server.rs", "Cargo.toml", "shell.rs"];
 pub const MAX_VALIDATE_NODES: usize = 250;
 pub const MAX_VALIDATE_DEPS_PER_NODE: usize = 64;
+/// Tight incident-edge visit cap before dedup/live-endpoint filtering (a 250-node, 64-dep DAG visits
+/// each internal edge at most twice — once per endpoint — so 250 * 64 * 2 bounds compacted boundary edges too).
+pub const MAX_VALIDATE_INCIDENT_EDGE_VISITS: usize =
+    MAX_VALIDATE_NODES * MAX_VALIDATE_DEPS_PER_NODE * 2;
 pub const MAX_VALIDATE_PATH_BYTES: usize = 120;
 pub const MAX_VALIDATE_DIAGNOSTICS: usize = 200;
 /// Strictly below `mcp::tools::SPILL_THRESHOLD_BYTES` (32 KiB) so read-only validation never spills to the ledger.
@@ -323,14 +327,16 @@ fn validate_plan_inner(
     mission_id: &str,
 ) -> Result<(Value, ValidateStats), Rejection> {
     let mut stats = ValidateStats::default();
-    let mut mission_meta_ids: Vec<&str> = Vec::new();
+    let mission_meta_ids = state.internal.nodes.node_ids_for_mission(mission_id);
     let mut node_ids: Vec<&str> = Vec::new();
     let mut kinds: Vec<Option<PlanNodeKind>> = Vec::new();
     let mut node_id_bytes = 0usize;
-    for meta_id in state.internal.nodes.node_ids_for_mission(mission_id) {
+    for meta_id in &mission_meta_ids {
         stats.nodes_visited += 1;
-        mission_meta_ids.push(meta_id);
-        let Some(node) = state.tables.plan_nodes.get(meta_id) else {
+        if stats.nodes_visited > MAX_VALIDATE_NODES * 2 {
+            return Err(invalid());
+        }
+        let Some(node) = state.tables.plan_nodes.get(meta_id.as_str()) else {
             continue;
         };
         if let Some(viewer) = viewer
@@ -360,8 +366,13 @@ fn validate_plan_inner(
     let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); node_count];
     let mut contract_bytes = 0usize;
     let mut seen_edges: BTreeSet<&str> = BTreeSet::new();
-    for &mission_node_id in &mission_meta_ids {
+    let mut incident_edge_visits = 0usize;
+    for mission_node_id in &mission_meta_ids {
         for edge_key in state.tables.edges.incident_edge_ids(mission_node_id) {
+            incident_edge_visits += 1;
+            if incident_edge_visits > MAX_VALIDATE_INCIDENT_EDGE_VISITS {
+                return Err(invalid());
+            }
             if !seen_edges.insert(edge_key) {
                 continue;
             }

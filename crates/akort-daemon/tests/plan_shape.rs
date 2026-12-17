@@ -4,9 +4,10 @@ use akort_daemon::authz::{CanonicalRole, Viewer};
 use akort_daemon::fixture::ids;
 use akort_daemon::mcp::{SPILL_THRESHOLD_BYTES, dispatch_builtin_tool};
 use akort_daemon::plan_engine::shape::{
-    HUB_FILE_NAMES, MAX_VALIDATE_CONTRACT_BYTES, MAX_VALIDATE_NODE_ID_BYTES,
-    MAX_VALIDATE_OWNERSHIP_BYTES, MAX_VALIDATE_OWNERSHIP_ENTRIES, MAX_VALIDATE_PATH_BYTES,
-    MAX_VALIDATE_RESPONSE_BYTES, ValidateStats, validate_plan, validate_plan_visible_with_stats,
+    HUB_FILE_NAMES, MAX_VALIDATE_CONTRACT_BYTES, MAX_VALIDATE_INCIDENT_EDGE_VISITS,
+    MAX_VALIDATE_NODE_ID_BYTES, MAX_VALIDATE_OWNERSHIP_BYTES, MAX_VALIDATE_OWNERSHIP_ENTRIES,
+    MAX_VALIDATE_PATH_BYTES, MAX_VALIDATE_RESPONSE_BYTES, ValidateStats, validate_plan,
+    validate_plan_visible_with_stats,
 };
 use akort_daemon::state::{DaemonState, NodeMeta};
 use akort_daemon::v1;
@@ -994,6 +995,33 @@ fn ownership_metadata_and_cross_mission_cutoff_bounds_follow_synthetic_state() {
         .expect("unrelated global rows in all tables must not break scoped caller");
     assert_eq!(after, before);
     assert_eq!(after_stats, before_stats);
+
+    // F462: compacted milestone boundary edges (other endpoint compacted away) are charged to
+    // MAX_VALIDATE_INCIDENT_EDGE_VISITS before dedup/live-endpoint filtering.
+    let mut boundary_over = DaemonState::default();
+    synth_node(&mut boundary_over, "m", "boundary", PlanNodeKind::Seam);
+    for index in 0..=MAX_VALIDATE_INCIDENT_EDGE_VISITS {
+        let edge_id = format!("compacted-boundary-{index}");
+        boundary_over.tables.edges.insert(
+            edge_id.clone(),
+            v1::Edge {
+                r#ref: Some(v1::Ref {
+                    kind: "edges".into(),
+                    id: edge_id,
+                    ..Default::default()
+                }),
+                prerequisite_id: format!("archived-node-{index}"),
+                dependent_id: "boundary".into(),
+                required_output: String::new(),
+            },
+        );
+    }
+    assert_eq!(
+        validate_plan(&boundary_over, "m")
+            .expect_err("compacted boundary edges over visit cap must fail with INVALID_ARGUMENT")
+            .code(),
+        Some(IssueCode::InvalidArgument)
+    );
 }
 
 async fn agent_actor_for(
