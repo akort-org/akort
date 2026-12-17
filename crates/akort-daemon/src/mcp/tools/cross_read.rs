@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! `akort.subtree_read` action `read_transcript`: validated bounds, then one actor-scoped read through `authz::cross_read`, never the unauthenticated `AkortDaemon::read`.
+//!
+//! `max_tokens` budgets the full serialized JSON response returned by this tool (measured with
+//! `estimate_tokens`), not only `items[*].text`. Counted fields are the top-level envelope
+//! (`items`, `next_after_ordinal`, `thread_id`) plus every rendered item field (`ordinal`,
+//! `turn_id`, `kind`, optional `text`, optional `truncated`, and kind-specific string metadata:
+//! `author_id`, `tool_key`, `child_agent_id`, `role_key`, `request_id`, `marker_id`, `ref_id`,
+//! `from_account_key`, `to_account_key`). Omitted proto fields (`ref`, `wave_id`, `occurred_at`,
+//! `attachments`, `continuation_ref`, `author_role`, `author_label`) are not rendered and do not
+//! count toward `max_tokens`.
 
 use akort_proto::v1;
 
 use super::*;
-use crate::authz::cross_read::{MIN_TRANSCRIPT_READ_TOKENS, TranscriptTarget, read_transcript};
+use crate::authz::cross_read::{TranscriptTarget, read_transcript, validate_transcript_bounds};
 
 pub(super) async fn dispatch_read_transcript(
     daemon: &AkortDaemon,
@@ -24,11 +33,11 @@ pub(super) async fn dispatch_read_transcript(
         ],
     )?;
     let target = match (opt_str(args, "agent_id")?, opt_str(args, "thread_id")?) {
-        (Some(agent), None) => TranscriptTarget::Agent(agent.to_owned()),
-        (None, Some(thread)) => TranscriptTarget::Thread(thread.to_owned()),
+        (Some(agent), None) if !agent.is_empty() => TranscriptTarget::Agent(agent.to_owned()),
+        (None, Some(thread)) if !thread.is_empty() => TranscriptTarget::Thread(thread.to_owned()),
         _ => {
             return Err(McpError::InvalidArgument(
-                "exactly one of agent_id and thread_id is required".into(),
+                "exactly one non-empty agent_id or thread_id is required".into(),
             ));
         }
     };
@@ -47,16 +56,7 @@ pub(super) async fn dispatch_read_transcript(
         max_tokens: opt_u32(args, "max_tokens")?,
         max_items: opt_u32(args, "max_items")?,
     };
-    akort_proto::validate_transcript_read(&bounds)
-        .map_err(|error| McpError::InvalidArgument(error.to_string()))?;
-    if bounds
-        .max_tokens
-        .is_some_and(|max| max < MIN_TRANSCRIPT_READ_TOKENS)
-    {
-        return Err(McpError::InvalidArgument(format!(
-            "max_tokens must be at least {MIN_TRANSCRIPT_READ_TOKENS}"
-        )));
-    }
+    validate_transcript_bounds(&bounds).map_err(McpError::InvalidArgument)?;
     read_transcript(daemon, actor, target, bounds)
         .await
         .map(|page| (page, false))
