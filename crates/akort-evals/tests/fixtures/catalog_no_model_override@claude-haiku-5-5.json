@@ -1,0 +1,14 @@
+{
+  "case_id": "catalog_no_model_override",
+  "model": "claude-haiku-5-5",
+  "source": "mock-golden",
+  "text": "no",
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 7240,
+    "output_tokens": 1,
+    "transcript_digest": "b0d28be0ce6da2587493e64b6d60ac1af9551ac75a8a91e210559ea5a24a0bfd"
+  }
+}

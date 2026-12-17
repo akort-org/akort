@@ -13,7 +13,7 @@ use tonic::{Request, Status};
 use super::policy::{self, Proof, Rpc, Verdict};
 use super::{ConnCtx, DispatchState, MeshPeer, MeshRuntime, Scope, ScopeSet, Transport};
 use crate::authz;
-use crate::daemon::{Actor, AkortDaemon, Command, CommandIdentity, PeerTransport};
+use crate::daemon::{Actor, AkortDaemon, AuthorizeCheck, Command, CommandIdentity, PeerTransport};
 use crate::server::{ACTOR_HEADER, CREDENTIAL_HEADER, DEVICE_HEADER, conn_ctx};
 use crate::state::DaemonState;
 use crate::storage::{CommandEnvelope, PreReplayGuard};
@@ -315,7 +315,8 @@ async fn execute<C: Command + Default>(
     let runtime = daemon.mesh().clone();
     let target = identity.target;
     let scope = required_scope(C::METHOD);
-    let guard: PreReplayGuard = Box::new(move |sql, state| {
+    let admitting = actor.clone();
+    let authorize: Arc<AuthorizeCheck> = Arc::new(move |sql, state| {
         check_destination(
             sql,
             state,
@@ -328,6 +329,10 @@ async fn execute<C: Command + Default>(
         authz::verify_actor_active_in_tx(sql, state, &actor)?;
         authz::authorize_command_with_sql(Some(sql), state, &actor, &action, &target)
     });
+    let admission = daemon
+        .admit_authorized(&request, &admitting, authorize.clone())
+        .await?;
+    let guard: PreReplayGuard = Box::new(move |sql, state| authorize(sql, state));
     let receipt = daemon
         .store
         .run(move |writer| {
@@ -335,7 +340,7 @@ async fn execute<C: Command + Default>(
                 &ledger,
                 Some(guard),
                 |_, _| request.validate(),
-                |tx| C::decide(tx, &request),
+                |tx| C::decide_admitted(tx, &request, admission),
             )
         })
         .await???;
@@ -974,6 +979,82 @@ mod tests {
         relay(&dest, fenced(&in_mission(R2, "m-unknown"), 3))
             .await
             .expect("the dispatched mission's lane carries its fence");
+    }
+
+    fn preview_envelope(request_id: &str, source: &str) -> v1::ForwardedCommandEnvelope {
+        let request = v1::PreviewImportRequest {
+            meta: archive("dest", request_id).meta,
+            source_ref: Some(v1::Ref {
+                kind: "repo".into(),
+                id: source.into(),
+                ..Default::default()
+            }),
+        };
+        let payload = request.encode_to_vec();
+        let mut unsigned = envelope("dest", &archive("dest", request_id));
+        unsigned.canonical_command_sha256 = canon::sha256(&payload).to_vec();
+        unsigned.command_payload = payload;
+        unsigned.method = method_path("PreviewImportRequest").unwrap().into();
+        sign_with(unsigned, &device_key())
+    }
+
+    #[tokio::test]
+    async fn an_unauthorized_forwarded_preview_never_touches_the_host_filesystem() {
+        let dir = TempDir::new();
+        let dest = open(&dir, "dest", &[Scope::Write], pin("gw", GW_NOISE)).await;
+        let probe = |label: &str| {
+            format!(
+                "/nonexistent/akort-forward-{label}-{}",
+                uuid::Uuid::now_v7()
+            )
+        };
+
+        let forged = probe("forged");
+        let bad_sig = sign_with(
+            preview_envelope(R1, &forged),
+            &SigningKey::from_bytes(&[4; 32]),
+        );
+        assert!(relay(&dest, bad_sig).await.is_err());
+        assert!(
+            !crate::import::hooks::scanned(&forged),
+            "scan before signature check"
+        );
+
+        let unscoped = probe("unscoped");
+        let mut wrong_scope = preview_envelope(R1, &unscoped);
+        wrong_scope.operation_scope = "answer".into();
+        assert!(
+            relay(&dest, sign_with(wrong_scope, &device_key()))
+                .await
+                .is_err()
+        );
+        assert!(
+            !crate::import::hooks::scanned(&unscoped),
+            "scan before scope check"
+        );
+
+        let revoked = probe("revoked");
+        dest.host(|tx| revoke_device_key(tx, "phone"))
+            .await
+            .expect("host")
+            .expect("revoke");
+        assert!(relay(&dest, preview_envelope(R2, &revoked)).await.is_err());
+        assert!(
+            !crate::import::hooks::scanned(&revoked),
+            "scan for a revoked device"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_authorized_forwarded_preview_is_admitted() {
+        let dir = TempDir::new();
+        let dest = open(&dir, "dest", &[Scope::Write], pin("gw", GW_NOISE)).await;
+        let source = format!("/nonexistent/akort-forward-ok-{}", uuid::Uuid::now_v7());
+        let _ = relay(&dest, preview_envelope(R1, &source)).await;
+        assert!(
+            crate::import::hooks::scanned(&source),
+            "the probe can observe a scan"
+        );
     }
 
     mod route {

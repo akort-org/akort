@@ -1,0 +1,43 @@
+{
+  "case_id": "nudge_convergence",
+  "model": "claude-haiku-5-5",
+  "source": "golden",
+  "case_digest": "a39240b97cff5b2cf19aaf7e3b9cd35a776462b920ad5015f8db513b67f59067",
+  "system_digest": "6e2cd37d707dc52441ee684c95f9dae1181d69158a8f3b4b7a7ee54d52ec7b8a",
+  "transcript": {
+    "turns": [
+      [],
+      [
+        {
+          "tool": "akort.implement",
+          "action": null,
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.lane_verify",
+          "action": null,
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.lane_complete",
+          "action": "mark_done",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        }
+      ]
+    ]
+  },
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 105,
+    "output_tokens": 192,
+    "transcript_digest": "b4d4949d4ae59535e17e5408411fd476e2a8f6b4a40be950a5ec65a2a20a4ea0"
+  }
+}

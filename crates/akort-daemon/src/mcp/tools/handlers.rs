@@ -1344,17 +1344,18 @@ pub(super) async fn dispatch_lane_complete(
     let expected_revision = opt_u64(args, "expected_revision")?.unwrap_or(0);
     let target = default_target(daemon, actor, None, node_id, None, None, None);
     let meta = build_meta(request_id, actor, target, expected_revision);
-    if let Some(raw) = args.get("red_before_green").filter(|raw| !raw.is_null()) {
-        if action != "mark_done" {
+    let evidence = match args.get("red_before_green").filter(|raw| !raw.is_null()) {
+        Some(_) if action != "mark_done" => {
             return Err(McpError::InvalidArgument(
                 "red_before_green is accepted only by mark_done".into(),
             ));
         }
-        let record = super::witness::parse_red_before_green(raw)?;
-        let node_id =
+        Some(raw) => {
             node_id.ok_or_else(|| McpError::InvalidArgument("node_id is required".into()))?;
-        super::witness::record_red_before_green(daemon, actor, node_id, &record).await?;
-    }
+            Some(super::witness::parse_red_before_green(raw)?)
+        }
+        None => None,
+    };
     let receipt = match action {
         "mark_done" => {
             daemon
@@ -1362,7 +1363,7 @@ pub(super) async fn dispatch_lane_complete(
                     actor,
                     v1::MarkDoneRequest {
                         meta,
-                        attestation: None,
+                        attestation: evidence.map(super::witness::attestation_for),
                     },
                 )
                 .await?
@@ -2593,7 +2594,7 @@ pub(super) mod dispatch_tests {
     }
 
     #[tokio::test]
-    async fn lane_complete_validates_red_before_green_and_routes_to_the_witness_hook() {
+    async fn lane_complete_validates_red_before_green_and_reaches_the_daemon_with_its_witness() {
         let (daemon, dir) = open_daemon("rbg");
         let owner = Actor::owner();
         let call = |args: Value| {
@@ -2603,8 +2604,34 @@ pub(super) mod dispatch_tests {
             }
         };
         let done = |rbg: Value| json!({ "action": "mark_done", "node_id": ids::NODE_MAP_VIEW, "red_before_green": rbg });
-        let hooked = call(done(red_before_green())).await.expect_err("hook");
-        assert_eq!(hooked.code(), "UNSUPPORTED");
+        daemon
+            .plan_add_node(
+                ids::MISSION_LIVE,
+                "atlas-app",
+                v1::PlanNode {
+                    id: "rbg-lane".into(),
+                    kind: Some(v1::PlanNodeKind::Lane as i32),
+                    requires_pr: Some(false),
+                    owner: ids::AGENT_EVENTS.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("add lane");
+        let stale = call(json!({
+            "action": "mark_done", "node_id": "rbg-lane", "red_before_green": red_before_green()
+        }))
+        .await
+        .expect("valid evidence reaches the daemon");
+        assert_eq!(stale["phase"], "rejected", "{stale}");
+        assert_eq!(stale["issue"]["code"], "ISSUE_CODE_REVISION_CONFLICT");
+        let other_head = call(done(red_before_green()))
+            .await
+            .expect("a receipt, not a tool error");
+        assert_eq!(
+            other_head["issue"]["code"], "ISSUE_CODE_INVALID_ARGUMENT",
+            "evidence for a head other than the linked PR head is refused: {other_head}"
+        );
         let mut green_failed = red_before_green();
         green_failed["green_exit_code"] = json!(1);
         let mut red_passed = red_before_green();

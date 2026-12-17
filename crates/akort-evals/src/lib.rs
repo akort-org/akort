@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+pub mod behavioral;
+pub mod cases;
+pub mod cli;
+pub mod gate;
+pub mod mcp_driver;
+pub mod provider;
+pub mod red_first;
+pub mod redact;
+pub mod report;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 

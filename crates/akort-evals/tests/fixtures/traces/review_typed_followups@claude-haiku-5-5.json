@@ -1,0 +1,40 @@
+{
+  "case_id": "review_typed_followups",
+  "model": "claude-haiku-5-5",
+  "source": "golden",
+  "case_digest": "2dd1350e9881bab7db06ff757443fa00f8ddb345fd0ba63f315a71e41c5991fd",
+  "system_digest": "13f24bfe3c462f5768638ec77806b6b31e54caf9f5c8136360ab1ca12dcb4a85",
+  "transcript": {
+    "turns": [
+      [
+        {
+          "tool": "akort.review_submit",
+          "action": null,
+          "args": {
+            "blocking_findings": [
+              {
+                "severity": "p1"
+              }
+            ],
+            "follow_ups": [
+              {
+                "kind": "test_gap"
+              }
+            ],
+            "verdict": "request_changes"
+          },
+          "outcome": "accepted",
+          "code": null
+        }
+      ]
+    ]
+  },
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 144,
+    "output_tokens": 139,
+    "transcript_digest": "d4b6b3906ce578de2bcb18d4050b9a0762d2b65563bc95f9e692a5934834632a"
+  }
+}

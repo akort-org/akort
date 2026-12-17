@@ -557,7 +557,7 @@ async fn main() -> ExitCode {
     }
     let workspaces =
         match akort_daemon::harness::workspace::WorkspaceResolver::new(args.workspaces.clone()) {
-            Ok(resolver) => std::sync::Arc::new(resolver),
+            Ok(resolver) => std::sync::Arc::new(resolver.with_state_dir(&args.state_dir)),
             Err(error) => {
                 eprintln!("akortd: {error}");
                 return ExitCode::from(2);
@@ -915,6 +915,8 @@ async fn main() -> ExitCode {
         verify_config,
         maintenance_interval,
     );
+    let pr_sync_task =
+        akort_daemon::pr_sync::spawn_github(daemon.clone(), std::time::Duration::from_secs(60));
     if outbox_worker.is_none() {
         tracing::warn!("agent outbox worker already active; not starting the pool runner");
     }
@@ -1043,7 +1045,12 @@ async fn main() -> ExitCode {
     mcp_drain_consumer.stop().await;
     let _ = hibernation_task.await;
     daemon.shutdown();
-    let _ = tokio::join!(verify_worker, revocation_worker, maintenance_task);
+    let _ = tokio::join!(
+        verify_worker,
+        revocation_worker,
+        maintenance_task,
+        pr_sync_task
+    );
     let _ = mesh_sweep.await;
     match served {
         Ok(()) => ExitCode::SUCCESS,

@@ -256,8 +256,17 @@ name = "akort-evals"
 version = "0.1.0"
 dependencies = [
  "akort-daemon",
+ "axum",
+ "bytes",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
  "tokio",
  "uuid",
 ]

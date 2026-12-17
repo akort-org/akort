@@ -303,7 +303,22 @@ pub trait Command: Message + Clone + Send + Sync + 'static {
     fn ledger_bytes(&self) -> Option<Vec<u8>> {
         None
     }
+    /// Slow read-only IO a command needs before the writer lock; only [`AkortDaemon::admit_authorized`] runs it.
+    fn admit<'a>(&'a self, _daemon: &'a AkortDaemon, _actor: &'a Actor) -> Option<AdmitFuture<'a>> {
+        None
+    }
+    fn decide_admitted(tx: &mut Tx, request: &Self, _admission: Option<Admission>) -> Decision {
+        Self::decide(tx, request)
+    }
 }
+
+/// A command's admission result, opaque to the writer.
+pub type Admission = Box<dyn std::any::Any + Send>;
+pub type AdmitFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Admission> + Send + 'a>>;
+/// The writer's pre-replay authorization, also run on the reader before any admission IO.
+pub(crate) type AuthorizeCheck =
+    dyn Fn(&rusqlite::Connection, &DaemonState) -> Result<(), Status> + Send + Sync;
 
 /// Pairing has always digested and stored the verifier, never the raw public key.
 fn canonicalize_identity(identity: &mut Option<v1::DeviceIdentity>) {
@@ -362,10 +377,15 @@ impl LedgerRedact for Option<v1::AccountSource> {
 
 impl LedgerRedact for Option<v1::LaneAttestation> {
     fn redact(&mut self) {
-        if let Some(evidence) = self.as_mut().and_then(|a| a.red_before_green.as_mut()) {
+        let Some(attestation) = self.as_mut() else {
+            return;
+        };
+        ledger_scrub::field(&mut attestation.diffstat);
+        if let Some(evidence) = attestation.red_before_green.as_mut() {
             ledger_scrub::field(&mut evidence.test_command);
             ledger_scrub::field(&mut evidence.red_excerpt);
             ledger_scrub::field(&mut evidence.green_excerpt);
+            evidence.test_ids.iter_mut().for_each(ledger_scrub::field);
         }
     }
 }
@@ -488,7 +508,7 @@ fn not_served<R>(_tx: &mut Tx, _request: &R) -> Decision {
 }
 
 macro_rules! commands {
-    ($($ty:ident => $decide:path $(, auth |$req:ident, $id:ident| $auth:expr)? $(, canonical $canon:ident)? $(, redact $secret:ident)? $(, validate $check:path)?;)*) => {
+    ($($ty:ident => $decide:path $(, auth |$req:ident, $id:ident| $auth:expr)? $(, canonical $canon:ident)? $(, redact $secret:ident)? $(, validate $check:path)? $(, admit $admit:path => $admitted:path)?;)*) => {
         $(
             impl Command for v1::$ty {
                 const METHOD: &'static str = stringify!($ty);
@@ -515,6 +535,15 @@ macro_rules! commands {
                 $(fn validate(&self) -> Result<(), Status> {
                     $check(self)
                 })?
+                $(fn admit<'a>(&'a self, daemon: &'a AkortDaemon, actor: &'a Actor) -> Option<AdmitFuture<'a>> {
+                    Some(Box::pin(async move { Box::new($admit(daemon, actor, self).await) as Admission }))
+                }
+                fn decide_admitted(tx: &mut Tx, request: &Self, admission: Option<Admission>) -> Decision {
+                    match admission.and_then(|admission| admission.downcast().ok()) {
+                        Some(admitted) => $admitted(tx, request, *admitted),
+                        None => Err(unsupported()),
+                    }
+                })?
             }
         )*
     };
@@ -523,11 +552,11 @@ macro_rules! commands {
 commands! {
     StageBatchRequest => staging::stage_batch, auth |_r, _id| CommandAction::StageBatch, redact chunk;
     CreateProjectRequest => mission::create_project;
-    PreviewImportRequest => not_served;
-    StageImportRequest => not_served;
-    CommitImportRequest => not_served;
-    CancelImportRequest => not_served;
-    RemoveImportRequest => not_served;
+    PreviewImportRequest => not_served, admit crate::import::admit_preview => crate::import::preview_import;
+    StageImportRequest => not_served, admit crate::import::admit_stage => crate::import::stage_import;
+    CommitImportRequest => not_served, admit crate::import::admit_commit => crate::import::commit_import;
+    CancelImportRequest => crate::import::cancel_import;
+    RemoveImportRequest => crate::import::remove_import;
     CreateMissionRequest => mission::create_mission;
     ArchiveMissionRequest => mission::archive_mission;
     SendRequest => mission::send, auth |_r, _id| CommandAction::AgentControl {
@@ -657,10 +686,16 @@ commands! {
     DocsRebuildIndexRequest => docs::rebuild_index, auth |_r, _id| CommandAction::DocsWrite;
     SetProjectRepoRequest => docs::set_project_repo, auth |_r, _id| CommandAction::OwnerOnly("SetProjectRepoRequest");
 
-    LinkPrRequest => plan_engine::link_pr;
-    UnlinkPrRequest => not_served;
+    LinkPrRequest => mission::link_pr;
+    UnlinkPrRequest => mission::unlink_pr, auth |r, _id| CommandAction::PrMutate {
+        pr_id: r.meta.as_ref().and_then(|m| m.target.as_ref()).and_then(|t| t.entity_id.clone()),
+        thread_id: None,
+    };
     WatchPrRequest => plan_engine::watch_pr;
-    GenerateGuideRequest => not_served;
+    GenerateGuideRequest => mission::generate_guide, auth |r, _id| CommandAction::PrMutate {
+        pr_id: r.meta.as_ref().and_then(|m| m.target.as_ref()).and_then(|t| t.entity_id.clone()),
+        thread_id: None,
+    };
     ReplyRequest => plan_engine::reply, auth |r, _id| CommandAction::PrMutate {
         pr_id: None,
         thread_id: Some(r.thread_id.clone()),
@@ -670,7 +705,10 @@ commands! {
         thread_id: Some(r.thread_id.clone()),
     };
     ApprovePrRequest => plan_engine::approve_pr;
-    WithdrawMergeRequest => not_served;
+    WithdrawMergeRequest => mission::withdraw_merge, auth |r, _id| CommandAction::PrMutate {
+        pr_id: r.meta.as_ref().and_then(|m| m.target.as_ref()).and_then(|t| t.entity_id.clone()),
+        thread_id: None,
+    };
 
     RegisterHarnessRequest => harness::register_harness;
     DiscoverModelsRequest => harness::discover_models;
@@ -1475,7 +1513,7 @@ impl AkortDaemon {
             request: request.idempotency_bytes(),
             redacted_request: request.ledger_bytes(),
         };
-        let guard: storage::PreReplayGuard = Box::new(move |sql, state| {
+        let authorize: Arc<AuthorizeCheck> = Arc::new(move |sql, state| {
             if mesh::policy::pre_replay(sql, &actor_for_guard, peer_command.as_ref())?
                 == mesh::policy::PreReplay::Settled
             {
@@ -1498,6 +1536,10 @@ impl AkortDaemon {
             }
             Ok(())
         });
+        let admission = self
+            .admit_authorized(&request, actor, authorize.clone())
+            .await?;
+        let guard: storage::PreReplayGuard = Box::new(move |sql, state| authorize(sql, state));
         let receipt = self
             .store
             .run(move |writer| {
@@ -1508,11 +1550,28 @@ impl AkortDaemon {
                         request.validate()?;
                         mesh::policy::fresh_peer(sql, state, fresh_peer_command.as_ref())
                     },
-                    |tx| C::decide(tx, &request),
+                    |tx| C::decide_admitted(tx, &request, admission),
                 )
             })
             .await???;
         Ok(receipt)
+    }
+
+    /// Runs `request`'s admission IO only once `authorize` passes on the ledger reader; the writer re-runs it.
+    pub(crate) async fn admit_authorized<C: Command>(
+        &self,
+        request: &C,
+        actor: &Actor,
+        authorize: Arc<AuthorizeCheck>,
+    ) -> Result<Option<Admission>, Status> {
+        let Some(admit) = request.admit(self, actor) else {
+            return Ok(None);
+        };
+        let state = self.store.state.clone();
+        self.store
+            .read_sql(move |sql| Ok(authorize(sql, &state.read())))
+            .await??;
+        Ok(Some(admit.await))
     }
 
     pub async fn host<R: Send + 'static>(

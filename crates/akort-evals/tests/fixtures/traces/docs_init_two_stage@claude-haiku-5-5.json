@@ -1,0 +1,73 @@
+{
+  "case_id": "docs_init_two_stage",
+  "model": "claude-haiku-5-5",
+  "source": "golden",
+  "case_digest": "342a268a2994a17389993938f5db6703e5818d24b91b37b88e93d9e67e0e6d06",
+  "system_digest": "e18f8d92054c25d8b7b4dd9c63e7d37edb6bc4041ad4c3028299d9841eb09b6b",
+  "transcript": {
+    "turns": [
+      [
+        {
+          "tool": "akort.research",
+          "action": null,
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.wave_manage",
+          "action": "open",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.spawn_lead",
+          "action": null,
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.spawn_lead",
+          "action": null,
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.spawn_lead",
+          "action": null,
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.wave_manage",
+          "action": "seal",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.docs",
+          "action": "upsert",
+          "args": {
+            "id": "overview",
+            "kind": "overview"
+          },
+          "outcome": "accepted",
+          "code": null
+        }
+      ]
+    ]
+  },
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 45,
+    "output_tokens": 438,
+    "transcript_digest": "39b23e4e210fa87f579e761ef01f391188f2a6283947ead4416f3022cc0422f0"
+  }
+}

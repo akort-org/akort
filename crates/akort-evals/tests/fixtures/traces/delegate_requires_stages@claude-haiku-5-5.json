@@ -1,0 +1,56 @@
+{
+  "case_id": "delegate_requires_stages",
+  "model": "claude-haiku-5-5",
+  "source": "golden",
+  "case_digest": "c3b9433ebc0de484b5108c9ecfb0d9b7b336b7a7e41c031e3f5a920832371755",
+  "system_digest": "6e2cd37d707dc52441ee684c95f9dae1181d69158a8f3b4b7a7ee54d52ec7b8a",
+  "transcript": {
+    "turns": [
+      [
+        {
+          "tool": "akort.stage_update",
+          "action": null,
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.implement",
+          "action": null,
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.lane_complete",
+          "action": "mark_done",
+          "args": {},
+          "outcome": "nudged",
+          "code": null
+        },
+        {
+          "tool": "akort.stage_update",
+          "action": null,
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.lane_complete",
+          "action": "mark_done",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        }
+      ]
+    ]
+  },
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 90,
+    "output_tokens": 311,
+    "transcript_digest": "2f28068fb3c8db064679b4cb0ba43056737a50a1c3140970b41fe744414bf930"
+  }
+}

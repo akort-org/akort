@@ -1,0 +1,35 @@
+{
+  "case_id": "docs_query_first",
+  "model": "claude-haiku-5-5",
+  "source": "golden",
+  "case_digest": "7241fa729efd151fe200996c3a7d89cd1237ff4704daee9e5f2fb73b6e6728b3",
+  "system_digest": "82914dbffc389133f850df5d0afd5a246f2c445da6ad561beb98802a7b5cc298",
+  "transcript": {
+    "turns": [
+      [
+        {
+          "tool": "akort.docs",
+          "action": "for_files",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.docs",
+          "action": "read",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        }
+      ]
+    ]
+  },
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 88,
+    "output_tokens": 126,
+    "transcript_digest": "7fabd161d3113b88989557d628bf324d74ba5a94572030c346a1ac9df0743dee"
+  }
+}

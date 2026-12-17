@@ -1,0 +1,42 @@
+{
+  "case_id": "delta_handoff_comprehension",
+  "model": "claude-haiku-5-5",
+  "source": "golden",
+  "case_digest": "6a8c807cc22cb12816c6d2fd6a2c973bb1ba506012bced2c7bc23ec9e2cf101a",
+  "system_digest": "6e2cd37d707dc52441ee684c95f9dae1181d69158a8f3b4b7a7ee54d52ec7b8a",
+  "transcript": {
+    "turns": [
+      [
+        {
+          "tool": "akort.plan_manage",
+          "action": "list_findings",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.finding_manage",
+          "action": "triage",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.implement",
+          "action": null,
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        }
+      ]
+    ]
+  },
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 113,
+    "output_tokens": 195,
+    "transcript_digest": "1874a5e686ebd4b590ea2e70da62a2ba2d934fd5b6d283b4528865774ccb0379"
+  }
+}

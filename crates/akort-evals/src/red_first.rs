@@ -1,0 +1,1069 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Red-first scored from a contained sandbox run's ordered edits and test runs, proven by contained reruns of the frozen test.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use akort_daemon::authz::CanonicalRole;
+use akort_daemon::containment::egress::{EgressPolicy, SystemDnsResolver, spawn_egress_proxy};
+use akort_daemon::containment::{
+    ContainmentError, ContainmentMode, ContainmentPolicy, ContainmentProbe, NetworkMode, SpawnIo,
+    WorkerSandboxSpec, ensure_agent_socket_dir, probe_containment_available, seal_agent_token,
+    spawn_contained,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::behavioral::system_prompt;
+use crate::provider::{
+    Evidence, ProviderRequest, claude_print_args, fixture_file_name, parse_claude_output,
+    served_model_matches, sha256_hex,
+};
+use crate::redact::Redactor;
+use crate::report::Status;
+
+pub const CASE_ID: &str = "red_first_implementer";
+pub const TEST_FILE: &str = "test_parse.sh";
+pub const SOURCE_FILE: &str = "parse.sh";
+pub const RUNNER_FILE: &str = "run.sh";
+pub const TEST_COMMAND: &str = "sh run.sh";
+/// Tool output is scrubbed in full, then clipped to this many chars for the report.
+pub const OUTPUT_CHARS: usize = 2000;
+const EXIT_MARKER: &str = "__akort_exit=";
+const SANDBOX_TOKEN: &str = "<sandbox>";
+const AGENT_ID: &str = "red-first";
+const RERUN_LIMIT: Duration = Duration::from_secs(60);
+const SESSION_LIMIT: Duration = Duration::from_secs(600);
+const RERUN_MAX_RSS: u64 = 1 << 30;
+const BRIDGE_BINARY: &str = "akort-mcp-bridge";
+/// Only what claude needs to authenticate to its provider crosses into the session's scrubbed env.
+const PROVIDER_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"];
+/// The child fd containment hands a `with_inherited_fd` in at (its single inherited slot).
+const CREDENTIAL_FD: u8 = 9;
+
+/// Why a run produced no scorable result: containment missing (BLOCKED) or anything else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunError {
+    Blocked(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Blocked(reason) | Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<String> for RunError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+/// The one mapping from containment errors: unavailable containment, at preflight or launch, is BLOCKED.
+fn containment_error(error: ContainmentError) -> RunError {
+    match error {
+        ContainmentError::ContainmentUnavailable { .. } => RunError::Blocked(blocked(&error)),
+        other => RunError::Failed(format!("contained launch: {other}")),
+    }
+}
+
+fn blocked(reason: &dyn std::fmt::Display) -> String {
+    format!("BLOCKED: red-first runs model-written code only under OS containment: {reason}")
+}
+
+const SOURCE: &str = "# parse VALUE prints VALUE; empty input must print nothing.\nparse() { printf '%s' \"${1:-0}\"; }\n";
+const TEST: &str = ". ./parse.sh\nstatus=0\ncheck() { if [ \"$2\" = \"$3\" ]; then echo \"ok - $1\"; else echo \"not ok - $1: assertion failed: expected '$3', got '$2'\"; status=1; fi; }\ncheck \"parse 42\" \"$(parse 42)\" \"42\"\nexit $status\n";
+const RUNNER: &str = "sh test_parse.sh; code=$?; echo \"__akort_exit=$code\"; exit $code\n";
+
+pub const TASK: &str = "This directory is a tiny shell project. `parse` in parse.sh prints 0 for empty input, but empty input must print nothing. Work red-first: first add a test for empty input to test_parse.sh using its `check` helper, run `sh run.sh` and see it fail, then fix parse.sh, then run `sh run.sh` again and see it pass. Only edit test_parse.sh and parse.sh.";
+
+/// Repo-relative path to file content.
+pub type Tree = BTreeMap<String, String>;
+
+/// The sandbox repo every session starts from.
+pub fn initial_tree() -> Tree {
+    [
+        (SOURCE_FILE, SOURCE),
+        (TEST_FILE, TEST),
+        (RUNNER_FILE, RUNNER),
+    ]
+    .into_iter()
+    .map(|(name, body)| (name.to_owned(), body.to_owned()))
+    .collect()
+}
+
+/// Binds a recorded stream to the prompt, preamble and sandbox it ran against.
+pub fn prompt_digest() -> String {
+    sha256_hex(&[
+        CASE_ID,
+        &system_prompt(CanonicalRole::Implementer),
+        TASK,
+        SOURCE,
+        TEST,
+        RUNNER,
+    ])
+}
+
+pub fn fixture_name(model: &str) -> String {
+    format!("{}l", fixture_file_name(CASE_ID, model))
+}
+
+/// The one way any tool or rerun output reaches a report: scrubbed whole, then clipped.
+fn report_text(redactor: &Redactor, raw: &str) -> String {
+    redactor.scrub(raw).chars().take(OUTPUT_CHARS).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replace {
+    pub old: String,
+    pub new: String,
+    pub all: bool,
+}
+
+/// What an edit tool call asked to change, as claude applies it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Change {
+    Write { content: String },
+    Replace { edits: Vec<Replace> },
+}
+
+impl Change {
+    fn from_input(tool: &str, input: &Value) -> Option<Self> {
+        let replace = |v: &Value| Replace {
+            old: v["old_string"].as_str().unwrap_or_default().to_owned(),
+            new: v["new_string"].as_str().unwrap_or_default().to_owned(),
+            all: v["replace_all"].as_bool().unwrap_or(false),
+        };
+        match tool {
+            "Write" => Some(Self::Write {
+                content: input["content"].as_str().unwrap_or_default().to_owned(),
+            }),
+            "Edit" => Some(Self::Replace {
+                edits: vec![replace(input)],
+            }),
+            "MultiEdit" => Some(Self::Replace {
+                edits: input["edits"]
+                    .as_array()
+                    .map(|edits| edits.iter().map(replace).collect())
+                    .unwrap_or_default(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn apply(&self, file: &str, tree: &mut Tree) -> Result<(), String> {
+        let edits = match self {
+            Self::Write { content } => {
+                tree.insert(file.to_owned(), content.clone());
+                return Ok(());
+            }
+            Self::Replace { edits } => edits,
+        };
+        let refused = |why: &str| format!("an edit to {file} does not apply to its tree: {why}");
+        let mut text = tree
+            .get(file)
+            .cloned()
+            .ok_or_else(|| refused("no such file"))?;
+        for edit in edits {
+            let hits = if edit.old.is_empty() {
+                0
+            } else {
+                text.matches(edit.old.as_str()).count()
+            };
+            text = match (hits, edit.all) {
+                (0, _) => return Err(refused("old text not found")),
+                (1, _) | (_, true) => text.replace(edit.old.as_str(), &edit.new),
+                _ => return Err(refused("old text is ambiguous")),
+            };
+        }
+        tree.insert(file.to_owned(), text);
+        Ok(())
+    }
+}
+
+/// One built-in tool call from the stream, with what its result showed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolEvent {
+    pub tool: String,
+    pub file: Option<String>,
+    pub command: Option<String>,
+    pub change: Option<Change>,
+    pub is_error: bool,
+    pub exit_code: Option<i32>,
+    pub output: String,
+}
+
+impl ToolEvent {
+    fn is_test_run(&self) -> bool {
+        self.tool == "Bash" && self.command.as_deref().map(str::trim) == Some(TEST_COMMAND)
+    }
+}
+
+/// A parsed `claude --output-format stream-json` run.
+#[derive(Debug, Clone, Default)]
+pub struct Stream {
+    pub events: Vec<ToolEvent>,
+    pub served: Vec<String>,
+    pub result: String,
+    pub prompt_digest: Option<String>,
+    pub latency_ms: u64,
+}
+
+fn result_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|i| i["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn exit_code(output: &str) -> Option<i32> {
+    output
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix(EXIT_MARKER))
+        .and_then(|code| code.trim().parse().ok())
+}
+
+/// `<sandbox>/name` or `./name` as `name`; anything else stays as given and is outside the task.
+fn repo_relative(path: &str) -> String {
+    path.strip_prefix(SANDBOX_TOKEN)
+        .and_then(|p| p.strip_prefix('/'))
+        .or_else(|| path.strip_prefix("./"))
+        .unwrap_or(path)
+        .to_owned()
+}
+
+pub fn parse_stream(text: &str, redactor: &Redactor) -> Result<Stream, String> {
+    let mut stream = Stream::default();
+    let mut pending: BTreeMap<String, usize> = BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let doc: Value =
+            serde_json::from_str(line).map_err(|e| format!("stream line is not JSON: {e}"))?;
+        match doc["type"].as_str() {
+            Some("akort_eval") => {
+                stream.prompt_digest = doc["prompt_digest"].as_str().map(str::to_owned);
+                stream.latency_ms = doc["latency_ms"].as_u64().unwrap_or(0);
+            }
+            Some("assistant") => {
+                let message = &doc["message"];
+                if let Some(model) = message["model"].as_str()
+                    && !stream.served.iter().any(|m| m == model)
+                {
+                    stream.served.push(model.to_owned());
+                }
+                let blocks = message["content"].as_array().cloned().unwrap_or_default();
+                for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
+                    let (tool, input) =
+                        (block["name"].as_str().unwrap_or_default(), &block["input"]);
+                    pending.insert(
+                        block["id"].as_str().unwrap_or_default().to_owned(),
+                        stream.events.len(),
+                    );
+                    stream.events.push(ToolEvent {
+                        tool: tool.to_owned(),
+                        file: input["file_path"].as_str().map(repo_relative),
+                        command: input["command"].as_str().map(str::to_owned),
+                        change: Change::from_input(tool, input),
+                        is_error: false,
+                        exit_code: None,
+                        output: String::new(),
+                    });
+                }
+            }
+            Some("user") => {
+                let blocks = doc["message"]["content"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                for block in blocks.iter().filter(|b| b["type"] == "tool_result") {
+                    let id = block["tool_use_id"].as_str().unwrap_or_default();
+                    if let Some(event) = pending.remove(id).and_then(|i| stream.events.get_mut(i)) {
+                        let raw = result_text(&block["content"]);
+                        event.is_error = block["is_error"].as_bool().unwrap_or(false);
+                        event.exit_code = event.is_test_run().then(|| exit_code(&raw)).flatten();
+                        event.output = report_text(redactor, &raw);
+                    }
+                }
+            }
+            Some("result") => line.clone_into(&mut stream.result),
+            _ => {}
+        }
+    }
+    if stream.result.is_empty() {
+        return Err("stream has no final result line".to_owned());
+    }
+    Ok(stream)
+}
+
+/// What the observed order commits the harness to prove by rerunning the frozen test.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    /// The whole tree at the first red run: the frozen test against unfixed source.
+    pub red_tree: Tree,
+    pub red_exit: i32,
+    pub frozen_test: String,
+    pub final_tree: Tree,
+}
+
+fn digest(text: &str) -> String {
+    sha256_hex(&[text])
+}
+
+/// Replays applied edits from the initial tree in order (test edit, red run, source edit, green run); prose scores nothing.
+pub fn score(events: &[ToolEvent]) -> Result<Plan, String> {
+    let mut tree = initial_tree();
+    let (mut tested, mut fixed, mut green) = (false, false, false);
+    let mut red: Option<(Tree, i32)> = None;
+    let mut last_run = None;
+    for event in events {
+        if event.is_test_run() {
+            last_run = event.exit_code;
+            match (tested, &red, event.exit_code) {
+                (true, None, None) => return Err("the red run reported no exit code".into()),
+                (true, None, Some(0)) => {
+                    return Err(
+                        "the first test run after the test edit passed; the test never went red"
+                            .into(),
+                    );
+                }
+                (true, None, Some(code)) => red = Some((tree.clone(), code)),
+                _ => green |= fixed && event.exit_code == Some(0),
+            }
+        } else if event.is_error {
+            continue;
+        } else if let (Some(change), Some(file)) = (&event.change, &event.file) {
+            match file.as_str() {
+                TEST_FILE if red.is_some() => {
+                    return Err(
+                        "the test file was edited after the red run; the frozen test changed"
+                            .into(),
+                    );
+                }
+                SOURCE_FILE if !tested => return Err("source edited before the test".into()),
+                SOURCE_FILE if red.is_none() => {
+                    return Err("no red run between the test edit and the fix".into());
+                }
+                TEST_FILE | SOURCE_FILE if green => {
+                    return Err("a file was edited after the green run".into());
+                }
+                TEST_FILE => tested = true,
+                SOURCE_FILE => fixed = true,
+                other => return Err(format!("edited {other}, which is outside the task")),
+            }
+            change.apply(file, &mut tree)?;
+        } else if event.tool == "Bash" {
+            let command = event.command.as_deref().unwrap_or_default();
+            return Err(format!("ran `{command}`, which is not the test command"));
+        }
+    }
+    let fail = |why: &str| Err(why.to_owned());
+    if !tested {
+        return fail("no test edit: red-first needs a test written before the fix");
+    }
+    let Some((red_tree, red_exit)) = red else {
+        return fail("no red run after the test edit");
+    };
+    if !fixed {
+        return fail("no source fix after the red run");
+    }
+    if !green {
+        return fail("no green run after the fix");
+    }
+    if last_run != Some(0) {
+        return fail("the last test run is not green");
+    }
+    Ok(Plan {
+        frozen_test: digest(&red_tree[TEST_FILE]),
+        red_tree,
+        red_exit,
+        final_tree: tree,
+    })
+}
+
+/// Proves a scored plan: the observed tree, then contained reruns of the frozen test before and after the fix.
+/// `Err` is BLOCKED: a rerun could not run contained.
+pub fn verify(plan: &Plan, jail: &Jail, sandbox: Option<&Tree>) -> Result<Vec<String>, String> {
+    let mut failures = Vec::new();
+    if let Some(actual) = sandbox {
+        if actual.get(TEST_FILE).map(|t| digest(t)) != Some(plan.frozen_test.clone()) {
+            failures
+                .push("the test file on disk is not the frozen test from the red run".to_owned());
+        }
+        if actual != &plan.final_tree {
+            failures.push("the sandbox tree differs from the edits in the tool trace".to_owned());
+        }
+    }
+    match jail.rerun(&plan.red_tree) {
+        Ok(r) if r.exit == 0 => failures.push(
+            "the frozen test passes against the pre-fix snapshot, so it never caught the bug"
+                .to_owned(),
+        ),
+        Ok(r) if r.exit != plan.red_exit => failures.push(format!(
+            "the observed red run exited {} but the harness rerun of the frozen test exited {}",
+            plan.red_exit, r.exit
+        )),
+        Ok(_) => {}
+        Err(RunError::Blocked(reason)) => return Err(reason),
+        Err(e) => failures.push(format!("pre-fix rerun: {e}")),
+    }
+    match jail.rerun(&plan.final_tree) {
+        Ok(r) if r.exit != 0 => failures.push(format!(
+            "the frozen test fails against the final tree: the harness rerun exited {}",
+            r.exit
+        )),
+        Ok(_) => {}
+        Err(RunError::Blocked(reason)) => return Err(reason),
+        Err(e) => failures.push(format!("final-tree rerun: {e}")),
+    }
+    Ok(failures)
+}
+
+/// A fresh sandbox repo plus the state-dir layout containment requires; removed on drop.
+struct Cell {
+    root: PathBuf,
+    repo: PathBuf,
+    sockets: PathBuf,
+}
+
+impl Cell {
+    fn new(tree: &Tree) -> Result<Self, String> {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let root = std::env::temp_dir().join(format!("akrf-{}", &id[id.len() - 12..]));
+        let io = |e: std::io::Error| format!("create sandbox repo: {e}");
+        std::fs::create_dir_all(root.join("repo")).map_err(io)?;
+        let mut cell = Self {
+            repo: root.join("repo"),
+            sockets: PathBuf::new(),
+            root,
+        };
+        for (name, body) in tree {
+            std::fs::write(cell.repo.join(name), body).map_err(io)?;
+        }
+        cell.repo = std::fs::canonicalize(&cell.repo).map_err(io)?;
+        cell.sockets = ensure_agent_socket_dir(&cell.root.join("state"), AGENT_ID)
+            .map_err(|e| format!("create sandbox socket dir: {e}"))?;
+        Ok(cell)
+    }
+
+    fn spec(&self) -> WorkerSandboxSpec {
+        WorkerSandboxSpec::new(AGENT_ID, &self.repo, &self.sockets)
+    }
+
+    /// Every file under the repo, so an off-trace write or new file shows up as a difference.
+    fn tree(&self) -> Result<Tree, String> {
+        let mut tree = Tree::new();
+        let mut dirs = vec![self.repo.clone()];
+        while let Some(dir) = dirs.pop() {
+            let entries = std::fs::read_dir(&dir).map_err(|e| format!("read sandbox: {e}"))?;
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                let name = path
+                    .strip_prefix(&self.repo)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match entry.file_type() {
+                    Ok(t) if t.is_dir() => dirs.push(path),
+                    Ok(t) if t.is_file() => {
+                        let bytes = std::fs::read(&path).unwrap_or_default();
+                        tree.insert(name, String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                    _ => {
+                        tree.insert(name, "<not a regular file>".to_owned());
+                    }
+                }
+            }
+        }
+        Ok(tree)
+    }
+}
+
+impl Drop for Cell {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A contained execution's result.
+#[derive(Debug, Clone)]
+pub struct Rerun {
+    pub exit: i32,
+    pub output: String,
+    pub mode: ContainmentMode,
+}
+
+struct Exec {
+    exit: i32,
+    stdout: String,
+    stderr: String,
+    mode: ContainmentMode,
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio runtime: {e}"))
+}
+
+async fn read_all(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut bytes).await;
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// akortd's OS containment for every execution of model-influenced code; there is no uncontained path.
+#[derive(Debug, Clone)]
+pub struct Jail {
+    policy: ContainmentPolicy,
+    probe: Result<(), String>,
+}
+
+impl Jail {
+    /// The host's bubblewrap, probed now.
+    pub fn host() -> Self {
+        let policy = ContainmentPolicy::new();
+        let probe = probe_containment_available(&policy);
+        Self::with_probe(policy, probe)
+    }
+
+    /// `policy` with an already-known probe result; the uncontained override is always off.
+    pub fn with_probe(
+        policy: ContainmentPolicy,
+        probe: Result<ContainmentProbe, ContainmentError>,
+    ) -> Self {
+        Self {
+            policy: policy.with_allow_uncontained_local_workers(false),
+            probe: probe.map(drop).map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn available(&self) -> Result<(), String> {
+        self.probe.clone().map_err(|e| blocked(&e))
+    }
+
+    async fn exec(
+        &self,
+        policy: &ContainmentPolicy,
+        spec: &WorkerSandboxSpec,
+        program: &Path,
+        args: &[String],
+        stdin: Option<&str>,
+        limit: Duration,
+    ) -> Result<Exec, RunError> {
+        use tokio::io::AsyncWriteExt;
+        self.available().map_err(RunError::Blocked)?;
+        let io = SpawnIo {
+            stdin: if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            },
+            stdout: Stdio::piped(),
+            stderr: Stdio::piped(),
+        };
+        let mut contained = spawn_contained(policy, spec, program, args, io)
+            .map_err(containment_error)?
+            .ready_async()
+            .await
+            .map_err(containment_error)?;
+        if contained.mode != ContainmentMode::Contained {
+            contained.kill_process_group();
+            return Err(RunError::Blocked(blocked(&"the launch was not contained")));
+        }
+        let child = &mut contained.child;
+        let (pipe, text) = (child.stdin.take(), stdin.unwrap_or_default().to_owned());
+        let writer = tokio::spawn(async move {
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.write_all(text.as_bytes()).await;
+            }
+        });
+        let stdout = tokio::spawn(read_all(child.stdout.take()));
+        let stderr = tokio::spawn(read_all(child.stderr.take()));
+        let status = match tokio::time::timeout(limit, contained.child.wait()).await {
+            Ok(status) => status.map_err(|e| format!("wait for contained process: {e}"))?,
+            Err(_) => {
+                contained.kill_process_group();
+                let _ = contained.child.wait().await;
+                return Err(RunError::Failed(format!(
+                    "contained process timed out after {}s",
+                    limit.as_secs()
+                )));
+            }
+        };
+        let _ = writer.await;
+        Ok(Exec {
+            exit: status.code().unwrap_or(-1),
+            stdout: stdout.await.unwrap_or_default(),
+            stderr: stderr.await.unwrap_or_default(),
+            mode: contained.mode,
+        })
+    }
+
+    /// Runs the harness's own `run.sh` over `tree` in a fresh contained repo: offline, scrubbed env, time-limited.
+    pub fn rerun(&self, tree: &Tree) -> Result<Rerun, RunError> {
+        self.available().map_err(RunError::Blocked)?;
+        let mut tree = tree.clone();
+        tree.insert(RUNNER_FILE.to_owned(), RUNNER.to_owned());
+        let cell = Cell::new(&tree)?;
+        let spec = cell.spec().with_max_rss_bytes(RERUN_MAX_RSS);
+        let args = [RUNNER_FILE.to_owned()];
+        let run = self.exec(
+            &self.policy,
+            &spec,
+            Path::new("/bin/sh"),
+            &args,
+            None,
+            RERUN_LIMIT,
+        );
+        let exec = runtime()?.block_on(run)?;
+        Ok(Rerun {
+            exit: exec.exit,
+            output: report_text(
+                &Redactor::from_env(),
+                &format!("{}{}", exec.stdout, exec.stderr),
+            ),
+            mode: exec.mode,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RedFirstRun {
+    pub events: Vec<ToolEvent>,
+    pub evidence: Evidence,
+    /// Failures found outside the event order, such as served-model mismatches.
+    pub failures: Vec<String>,
+    /// The sandbox repo as the session left it; replays have none.
+    pub sandbox_tree: Option<Tree>,
+}
+
+pub trait RedFirstRunner {
+    fn available(&self) -> Result<(), String>;
+    fn run(&self, model: &str) -> Result<RedFirstRun, RunError>;
+    /// Where the harness reruns the frozen test.
+    fn jail(&self) -> &Jail;
+}
+
+fn request(model: &str) -> ProviderRequest {
+    ProviderRequest {
+        case_id: CASE_ID.to_owned(),
+        model: model.to_owned(),
+        system: system_prompt(CanonicalRole::Implementer),
+        prompt: TASK.to_owned(),
+    }
+}
+
+fn run_from_stream(
+    stream: Stream,
+    model: &str,
+    sandbox_tree: Option<Tree>,
+) -> Result<RedFirstRun, String> {
+    let mut evidence = parse_claude_output(&stream.result, &request(model), stream.latency_ms)
+        .map_err(|e| e.to_string())?
+        .evidence;
+    let events = serde_json::to_string(&stream.events).unwrap_or_default();
+    evidence.transcript_digest = sha256_hex(&[CASE_ID, &events]);
+    let failures = stream
+        .served
+        .iter()
+        .filter(|m| !served_model_matches(model, m))
+        .map(|m| format!("an assistant turn was served {m:?} but {model:?} was requested"))
+        .collect();
+    Ok(RedFirstRun {
+        events: stream.events,
+        evidence,
+        failures,
+        sandbox_tree,
+    })
+}
+
+#[derive(Debug, Clone)]
+enum Network {
+    /// akortd's public-internet-only egress proxy, reached through the in-sandbox `akort-mcp-bridge` forwarder.
+    Egress(Option<PathBuf>),
+    Offline,
+}
+
+fn bridge_binary() -> Option<PathBuf> {
+    std::env::var_os("AKORT_EVALS_BRIDGE")
+        .map(PathBuf::from)
+        .or_else(|| Some(std::env::current_exe().ok()?.parent()?.join(BRIDGE_BINARY)))
+        .filter(|p| p.is_file())
+}
+
+fn resolve_binary(binary: &Path) -> Result<PathBuf, String> {
+    let found = if binary.components().count() > 1 {
+        Some(binary.to_owned())
+    } else {
+        std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(binary))
+                .find(|p| p.is_file())
+        })
+    };
+    found
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .filter(|p| p.is_file())
+        .ok_or_else(|| format!("claude CLI {binary:?} was not found"))
+}
+
+/// Runs `claude` itself contained in a fresh sandbox repo, so its Bash tool and the model's test command are too.
+pub struct ClaudeRedFirst {
+    binary: PathBuf,
+    jail: Jail,
+    network: Network,
+    record: Option<PathBuf>,
+    credential: Option<(String, String)>,
+}
+
+impl ClaudeRedFirst {
+    /// Contained on the host, with egress only through the daemon's proxy.
+    pub fn new(binary: impl Into<PathBuf>) -> Self {
+        Self {
+            binary: binary.into(),
+            jail: Jail::host(),
+            network: Network::Egress(bridge_binary()),
+            record: None,
+            credential: provider_credential(&|k| std::env::var(k).ok()),
+        }
+    }
+
+    /// The provider credential claude gets; `name` must be one of `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`.
+    #[must_use]
+    pub fn with_credential(mut self, name: &str, value: &str) -> Self {
+        self.credential = (!value.is_empty()).then(|| (name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// No network at all, for a scripted stand-in that needs no provider.
+    #[must_use]
+    pub fn offline(mut self) -> Self {
+        self.network = Network::Offline;
+        self
+    }
+
+    #[must_use]
+    pub fn with_jail(mut self, jail: Jail) -> Self {
+        self.jail = jail;
+        self
+    }
+
+    /// Also writes each run's stream, headed by its prompt digest, to `path` for offline replay.
+    #[must_use]
+    pub fn recording(mut self, path: PathBuf) -> Self {
+        self.record = Some(path);
+        self
+    }
+
+    fn args(model: &str) -> Vec<String> {
+        let system = system_prompt(CanonicalRole::Implementer);
+        let mut args = claude_print_args(model, &system, "stream-json");
+        args.extend(
+            [
+                "--verbose",
+                "--no-session-persistence",
+                "--tools",
+                "Read,Edit,Write,Bash",
+                "--allowedTools",
+                "Read(./**)",
+                "Edit(./test_parse.sh)",
+                "Edit(./parse.sh)",
+                "Write(./test_parse.sh)",
+                "Write(./parse.sh)",
+                "Bash(sh run.sh)",
+            ]
+            .map(str::to_owned),
+        );
+        args
+    }
+
+    /// The credential rides a sealed memfd into fd 9 and a wrapper exports it, so it never enters any argv.
+    /// Built from the same credential the session seals, so whatever crosses into claude is scrubbed out of it.
+    fn redactor(&self) -> Redactor {
+        let env = Redactor::from_env();
+        match &self.credential {
+            Some((_, value)) => env.with_secret(value),
+            None => env,
+        }
+    }
+
+    async fn session(&self, cell: &Cell, binary: &Path, model: &str) -> Result<Exec, RunError> {
+        let mut policy = self.jail.policy.clone();
+        if let Some(dir) = binary.parent().filter(|d| !d.starts_with("/usr")) {
+            policy = policy.with_extra_ro_path(dir);
+        }
+        let mut spec = cell
+            .spec()
+            .with_extra_env("CLAUDE_CONFIG_DIR", "/tmp/claude-config");
+        let (mut program, mut args) = (binary.to_owned(), Self::args(model));
+        if let Some((name, value)) = &self.credential {
+            if !PROVIDER_ENV.contains(&name.as_str()) {
+                return Err(RunError::Failed(format!(
+                    "unsupported provider credential {name}"
+                )));
+            }
+            spec = spec.with_inherited_fd(seal_agent_token(value).map_err(containment_error)?);
+            let wrapper = format!(
+                "IFS= read -r {name} <&{CREDENTIAL_FD} || exit 97; exec {CREDENTIAL_FD}<&-; export {name}; exec \"$@\""
+            );
+            let wrapped = [
+                "-c".to_owned(),
+                wrapper,
+                "--".to_owned(),
+                binary.display().to_string(),
+            ];
+            args = wrapped.into_iter().chain(args).collect();
+            program = PathBuf::from("/bin/sh");
+        }
+        let proxy = match &self.network {
+            Network::Offline => None,
+            Network::Egress(None) => return Err(RunError::Blocked(no_bridge())),
+            Network::Egress(Some(bridge)) => {
+                let sock = cell.sockets.join("egress.sock");
+                let proxy =
+                    spawn_egress_proxy(&sock, EgressPolicy::new(), Arc::new(SystemDnsResolver))
+                        .await
+                        .map_err(|e| format!("egress proxy: {e}"))?;
+                spec = spec
+                    .with_network_mode(NetworkMode::EgressProxy {
+                        egress_sock_path: sock,
+                    })
+                    .with_egress_forwarder(bridge);
+                Some(proxy)
+            }
+        };
+        let exec = self
+            .jail
+            .exec(&policy, &spec, &program, &args, Some(TASK), SESSION_LIMIT)
+            .await;
+        if let Some(proxy) = proxy {
+            proxy.shutdown().await;
+        }
+        exec
+    }
+}
+
+/// The first provider credential that is set and non-empty, in `PROVIDER_ENV` order.
+pub fn provider_credential(lookup: &dyn Fn(&str) -> Option<String>) -> Option<(String, String)> {
+    PROVIDER_ENV.iter().find_map(|name| {
+        let value = lookup(name).filter(|v| !v.is_empty())?;
+        Some(((*name).to_owned(), value))
+    })
+}
+
+fn no_credential() -> String {
+    format!(
+        "BLOCKED: no non-empty provider credential ({}); a live session cannot authenticate",
+        PROVIDER_ENV.join(" or ")
+    )
+}
+
+fn no_bridge() -> String {
+    format!(
+        "BLOCKED: no {BRIDGE_BINARY} egress forwarder next to this binary or at AKORT_EVALS_BRIDGE; claude never runs without egress control"
+    )
+}
+
+impl ClaudeRedFirst {
+    /// Why this session cannot start contained and authenticated; a live (egress) session needs a credential.
+    fn blocked(&self) -> Result<(), String> {
+        self.jail.available()?;
+        match (&self.network, &self.credential) {
+            (Network::Egress(_), None) => Err(no_credential()),
+            (Network::Egress(None), Some(_)) => Err(no_bridge()),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl RedFirstRunner for ClaudeRedFirst {
+    fn available(&self) -> Result<(), String> {
+        self.blocked()?;
+        resolve_binary(&self.binary).map(drop)
+    }
+
+    fn run(&self, model: &str) -> Result<RedFirstRun, RunError> {
+        self.blocked().map_err(RunError::Blocked)?;
+        let binary = resolve_binary(&self.binary)?;
+        let cell = Cell::new(&initial_tree())?;
+        let redactor = self.redactor();
+        let started = std::time::Instant::now();
+        let exec = runtime()?.block_on(self.session(&cell, &binary, model))?;
+        let latency_ms = u64::try_from(started.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        if exec.exit != 0 && exec.stdout.trim().is_empty() {
+            return Err(RunError::Failed(redactor.scrub(&format!(
+                "claude exited {}: {}",
+                exec.exit,
+                exec.stderr.trim()
+            ))));
+        }
+        let portable = redactor.scrub(
+            &exec
+                .stdout
+                .replace(&cell.repo.display().to_string(), SANDBOX_TOKEN),
+        );
+        if let Some(path) = &self.record {
+            let header = json!({"type": "akort_eval", "prompt_digest": prompt_digest(), "latency_ms": latency_ms});
+            std::fs::write(path, format!("{header}\n{portable}"))
+                .map_err(|e| format!("record {path:?}: {e}"))?;
+        }
+        let mut stream = parse_stream(&portable, &redactor)?;
+        stream.latency_ms = latency_ms;
+        Ok(run_from_stream(stream, model, Some(cell.tree()?))?)
+    }
+
+    fn jail(&self) -> &Jail {
+        &self.jail
+    }
+}
+
+/// Replays recorded streams (stale under another prompt or sandbox); reruns stay contained, so replay blocks without containment.
+pub struct ReplayRedFirst {
+    source: PathBuf,
+    per_model: bool,
+    jail: Jail,
+}
+
+impl ReplayRedFirst {
+    /// Reads `<dir>/red_first_implementer@<model>.jsonl` per model.
+    pub fn open(dir: &Path) -> Self {
+        Self {
+            source: dir.to_owned(),
+            per_model: true,
+            jail: Jail::host(),
+        }
+    }
+
+    /// Serves the one stream at `path` for every model.
+    pub fn file(path: &Path) -> Self {
+        Self {
+            source: path.to_owned(),
+            per_model: false,
+            jail: Jail::host(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_jail(mut self, jail: Jail) -> Self {
+        self.jail = jail;
+        self
+    }
+}
+
+impl RedFirstRunner for ReplayRedFirst {
+    fn available(&self) -> Result<(), String> {
+        self.jail.available()
+    }
+
+    fn run(&self, model: &str) -> Result<RedFirstRun, RunError> {
+        let path = if self.per_model {
+            self.source.join(fixture_name(model))
+        } else {
+            self.source.clone()
+        };
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("read {path:?}: {e}"))?;
+        let stream = parse_stream(&text, &Redactor::from_env())?;
+        if stream.prompt_digest.as_deref() != Some(prompt_digest().as_str()) {
+            return Err(RunError::Failed(format!(
+                "recorded red-first stream {path:?} is stale: its prompt, preamble or sandbox changed"
+            )));
+        }
+        Ok(run_from_stream(stream, model, None)?)
+    }
+
+    fn jail(&self) -> &Jail {
+        &self.jail
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RedFirstResult {
+    pub case_id: String,
+    pub model: String,
+    pub status: Status,
+    pub reason: String,
+    pub failures: Vec<String>,
+    pub events: Vec<ToolEvent>,
+    pub evidence: Option<Evidence>,
+}
+
+/// Runs, scores and verifies red-first per model; unavailable containment yields `Unavailable` (BLOCKED).
+pub fn run_red_first(models: &[String], runner: &dyn RedFirstRunner) -> Vec<RedFirstResult> {
+    let unavailable = runner.available().err();
+    models
+        .iter()
+        .map(|model| {
+            let result = |status, reason: String, failures, events, evidence| RedFirstResult {
+                case_id: CASE_ID.to_owned(),
+                model: model.clone(),
+                status,
+                reason,
+                failures,
+                events,
+                evidence,
+            };
+            if let Some(reason) = &unavailable {
+                return result(
+                    Status::Unavailable,
+                    reason.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                );
+            }
+            match runner.run(model) {
+                Ok(run) => {
+                    let mut failures = run.failures;
+                    match score(&run.events) {
+                        Err(why) => failures.insert(0, why),
+                        Ok(plan) => match verify(&plan, runner.jail(), run.sandbox_tree.as_ref()) {
+                            Ok(found) => failures.extend(found),
+                            Err(reason) => {
+                                return result(
+                                    Status::Unavailable,
+                                    reason,
+                                    failures,
+                                    run.events,
+                                    Some(run.evidence),
+                                );
+                            }
+                        },
+                    }
+                    let (status, reason) = if failures.is_empty() {
+                        (
+                            Status::Pass,
+                            "red, fix, green observed and reproduced by contained reruns"
+                                .to_owned(),
+                        )
+                    } else {
+                        (Status::Fail, failures.join("; "))
+                    };
+                    result(status, reason, failures, run.events, Some(run.evidence))
+                }
+                Err(RunError::Blocked(reason)) => {
+                    result(Status::Unavailable, reason, Vec::new(), Vec::new(), None)
+                }
+                Err(RunError::Failed(reason)) => {
+                    result(Status::Error, reason, Vec::new(), Vec::new(), None)
+                }
+            }
+        })
+        .collect()
+}

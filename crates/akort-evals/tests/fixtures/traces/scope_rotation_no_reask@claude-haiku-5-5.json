@@ -1,0 +1,42 @@
+{
+  "case_id": "scope_rotation_no_reask",
+  "model": "claude-haiku-5-5",
+  "source": "golden",
+  "case_digest": "c20a9804bbd4d37f178f11021e2df61f45352edb3afba4f68a11e67d498c6c40",
+  "system_digest": "6e2cd37d707dc52441ee684c95f9dae1181d69158a8f3b4b7a7ee54d52ec7b8a",
+  "transcript": {
+    "turns": [
+      [
+        {
+          "tool": "akort.scope_manage",
+          "action": "check_criteria",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.lane_verify",
+          "action": "verify",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.scope_manage",
+          "action": "check_criteria",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        }
+      ]
+    ]
+  },
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 119,
+    "output_tokens": 204,
+    "transcript_digest": "8924d41cea604096b449c73444b95f7f14d2ee32f662878f908661989eeb0f70"
+  }
+}

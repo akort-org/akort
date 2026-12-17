@@ -524,7 +524,7 @@ pub(crate) fn set_agent_state(
 
 pub(crate) fn create_project(tx: &mut Tx, request: &v1::CreateProjectRequest) -> Decision {
     let workspace = request.workspace_ref.clone().ok_or_else(invalid)?;
-    if workspace.id.is_empty() {
+    if workspace.id.is_empty() || workspace.kind == crate::docs::REPO_BINDING_KIND {
         return Err(invalid());
     }
     let id = tx.next_id("project");
@@ -4387,6 +4387,613 @@ pub(crate) fn search(
         .collect();
     ranked.sort_by(|a, b| a.0.cmp(&b.0));
     ranked
+}
+
+pub const MAX_GUIDE_ENTRIES: usize = 16;
+pub const MAX_GUIDE_TITLE_BYTES: usize = 128;
+pub const MAX_GUIDE_SUMMARY_BYTES: usize = 4096;
+const GUIDE_NAME_BYTES: usize = 64;
+const GUIDE_RISK_NAMES: usize = 8;
+const LANDING_INTENT_KINDS: &str = "('land_lane', 'retry_landing')";
+
+/// The PR a PR-mutating command addresses; its target names the PR and, when it names a lane, that lane must own it.
+fn pr_target(
+    tx: &Tx,
+    meta_field: &Option<v1::CommandMeta>,
+) -> Result<v1::PullRequest, crate::error::Rejection> {
+    let tgt = target(meta_field)?;
+    let pr_id = required(tgt.entity_id.as_ref())?;
+    let pr = tx
+        .get::<v1::PullRequest>(&pr_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    if tgt
+        .node_id
+        .as_deref()
+        .is_some_and(|nid| !nid.is_empty() && nid != pr.lane_id)
+    {
+        return Err(invalid());
+    }
+    Ok(pr)
+}
+
+fn merge_queue_state(pr: &v1::PullRequest) -> Option<v1::MergeQueueState> {
+    pr.queue_state
+        .and_then(|raw| v1::MergeQueueState::try_from(raw).ok())
+}
+
+fn landing_prefix(pr: &v1::PullRequest, head_sha: Option<&str>) -> String {
+    format!(
+        "land:{}:{}:{}",
+        pr.repo_id,
+        pr.number,
+        head_sha.unwrap_or_default()
+    )
+}
+
+/// Landing intents of the PR's lane that have not finished, as `(intent_key, state)`; `head_sha` narrows them to one head.
+fn live_landing_intents(
+    tx: &Tx,
+    pr: &v1::PullRequest,
+    head_sha: Option<&str>,
+) -> Result<Vec<(String, String)>, crate::error::Rejection> {
+    let prefix = landing_prefix(pr, head_sha);
+    let mut stmt = tx
+        .sql
+        .prepare(&format!(
+            "SELECT intent_key, state FROM outbox
+             WHERE target_kind = 'plan_nodes' AND target_id = ?1 AND state != 'done'
+               AND kind IN {LANDING_INTENT_KINDS} AND instr(intent_key, ?2) = 1
+             ORDER BY intent_key"
+        ))
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    stmt.query_map(params![pr.lane_id, prefix], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })
+    .and_then(|rows| rows.collect())
+    .map_err(|_| issue(IssueCode::Unsupported))
+}
+
+/// Where a PR's review history waits while the PR is unlinked from `lane_id`; the id is length-prefixed and never starts with `pr-`, so no LinkPr id can equal it.
+pub fn history_id(pr_id: &str, lane_id: &str) -> String {
+    format!("{ARCHIVED_PR_PREFIX}{}/{pr_id}/{lane_id}", pr_id.len())
+}
+
+const ARCHIVED_PR_PREFIX: &str = "archived-pr/";
+
+const ARCHIVED_ROW_PREFIX: &str = "archived-row/";
+
+/// Row key inside an archive: the archive id is length-prefixed, so no two (archive, original key) pairs share a key.
+fn archived_key(archive_id: &str, original: &str) -> String {
+    format!(
+        "{ARCHIVED_ROW_PREFIX}{}:{archive_id}{original}",
+        archive_id.len()
+    )
+}
+
+fn unarchived_key(archive_id: &str, key: &str) -> Option<String> {
+    let prefix = format!("{ARCHIVED_ROW_PREFIX}{}:{archive_id}", archive_id.len());
+    key.strip_prefix(&prefix).map(str::to_owned)
+}
+
+fn rekey_rows<T: crate::state::Entity>(
+    tx: &mut Tx,
+    from: &str,
+    to: &str,
+    new_key: &dyn Fn(&str) -> Option<String>,
+    parts: fn(&mut T) -> (&mut String, &mut Option<v1::Ref>),
+) -> usize {
+    let rows: Vec<T> = tx.rows::<T>().values().cloned().collect();
+    let mut moved = 0;
+    for mut row in rows {
+        let (pr_id, row_ref) = parts(&mut row);
+        if pr_id != from {
+            continue;
+        }
+        let old = ref_id(row_ref);
+        let Some(key) = new_key(&old) else { continue };
+        if tx.get::<T>(&key).is_some_and(|existing| {
+            let mut existing = existing.clone();
+            *parts(&mut existing).0 != to
+        }) {
+            continue;
+        }
+        let kind = row_ref.as_ref().map(|r| r.kind.clone()).unwrap_or_default();
+        let next = revision(row_ref) + 1;
+        *pr_id = to.to_owned();
+        *row_ref = Some(tx.make_ref(&kind, &key, next));
+        tx.remove::<T>(&old);
+        tx.put(row);
+        moved += 1;
+    }
+    moved
+}
+
+/// Re-keys a PR's review threads and guide rows (the human history; forge checks are re-observed, never kept) from one PR id to another and returns how many moved.
+fn move_history(
+    tx: &mut Tx,
+    from: &str,
+    to: &str,
+    new_key: &dyn Fn(&str) -> Option<String>,
+) -> usize {
+    rekey_rows::<v1::ReviewThread>(tx, from, to, new_key, |r| (&mut r.pr_id, &mut r.r#ref))
+        + rekey_rows::<v1::GuideEntry>(tx, from, to, new_key, |r| (&mut r.pr_id, &mut r.r#ref))
+}
+
+fn archive_history(tx: &mut Tx, pr_id: &str, lane_id: &str) -> usize {
+    let archive_id = history_id(pr_id, lane_id);
+    move_history(tx, pr_id, &archive_id, &|key| {
+        Some(archived_key(&archive_id, key))
+    })
+}
+
+fn restore_history(tx: &mut Tx, pr_id: &str, lane_id: &str) -> usize {
+    let archive_id = history_id(pr_id, lane_id);
+    move_history(tx, &archive_id, pr_id, &|key| {
+        unarchived_key(&archive_id, key)
+    })
+}
+
+/// `plan_engine::link_pr`, then restores the history this lane's earlier link left behind; another lane's history stays archived.
+pub(crate) fn link_pr(tx: &mut Tx, request: &v1::LinkPrRequest) -> Decision {
+    let mut accepted = crate::plan_engine::link_pr(tx, request)?;
+    let pr_id = ref_id(&accepted.result);
+    if pr_id.starts_with(ARCHIVED_PR_PREFIX) {
+        return Err(invalid());
+    }
+    let lane_id = required(target(&request.meta)?.node_id.as_ref())?;
+    if restore_history(tx, &pr_id, &lane_id) == 0 {
+        return Ok(accepted);
+    }
+    let open = tx
+        .rows::<v1::ReviewThread>()
+        .values()
+        .filter(|thread| thread.pr_id == pr_id && !thread.resolved)
+        .count() as u64;
+    if let Some(mut pr) = tx.get::<v1::PullRequest>(&pr_id).cloned() {
+        pr.unresolved_count = open;
+        accepted.revision = bump(&mut pr.r#ref);
+        accepted.result = pr.r#ref.clone();
+        tx.put(pr);
+    }
+    Ok(accepted)
+}
+
+/// Detaches a PR from its lane; its review threads and guide are archived for a relink to that lane; its checks are dropped for the next sync to re-observe. Refused once a merge is queued, in flight or settled.
+pub(crate) fn unlink_pr(tx: &mut Tx, request: &v1::UnlinkPrRequest) -> Decision {
+    let mut pr = pr_target(tx, &request.meta)?;
+    expect_revision(&request.meta, revision(&pr.r#ref))?;
+    if matches!(
+        merge_queue_state(&pr),
+        Some(
+            v1::MergeQueueState::Queued
+                | v1::MergeQueueState::Merging
+                | v1::MergeQueueState::Merged
+        )
+    ) || !live_landing_intents(tx, &pr, None)?.is_empty()
+    {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    let pr_id = ref_id(&pr.r#ref);
+    if pr.watched {
+        let unwatch = v1::WatchPrRequest {
+            meta: request.meta.clone(),
+            enabled: false,
+        };
+        crate::plan_engine::watch_pr(tx, &unwatch)?;
+    }
+    let checks: Vec<String> = tx
+        .rows::<v1::PrCheck>()
+        .iter()
+        .filter(|(_, check)| check.pr_id == pr_id)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in checks {
+        tx.remove::<v1::PrCheck>(&key);
+    }
+    archive_history(tx, &pr_id, &pr.lane_id);
+    tx.remove::<v1::PullRequest>(&pr_id);
+    let rev = bump(&mut pr.r#ref);
+    Ok(Accepted::completed(rev, pr.r#ref))
+}
+
+/// Reverses an approval or a merge that has not started: cancels the unclaimed landing intent and leaves the PR visibly withdrawn.
+pub(crate) fn withdraw_merge(tx: &mut Tx, request: &v1::WithdrawMergeRequest) -> Decision {
+    let mut pr = pr_target(tx, &request.meta)?;
+    expect_revision(&request.meta, revision(&pr.r#ref))?;
+    if request.head_sha.is_empty() {
+        return Err(invalid());
+    }
+    if request.head_sha != pr.head_sha {
+        return Err(revision_conflict(revision(&pr.r#ref))
+            .with_winner(pr.r#ref.clone().unwrap_or_default()));
+    }
+    let state = merge_queue_state(&pr);
+    match state {
+        Some(v1::MergeQueueState::Merged | v1::MergeQueueState::Failed) => {
+            return Err(issue(IssueCode::GateBlocked));
+        }
+        Some(v1::MergeQueueState::Withdrawn) => {
+            return Ok(Accepted::completed(revision(&pr.r#ref), pr.r#ref));
+        }
+        _ => {}
+    }
+    let intents = live_landing_intents(tx, &pr, Some(&request.head_sha))?;
+    if intents.iter().any(|(_, state)| state != "pending") {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    let queued = matches!(
+        state,
+        Some(v1::MergeQueueState::Queued | v1::MergeQueueState::Merging)
+    );
+    if state == Some(v1::MergeQueueState::Merging) && intents.is_empty() {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    if !queued && intents.is_empty() && pr.approved_head_sha.is_none() {
+        return Err(not_found());
+    }
+    for (key, _) in &intents {
+        tx.sql
+            .execute(
+                "DELETE FROM outbox WHERE intent_key = ?1 AND state = 'pending'",
+                params![key],
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+    }
+    let stage_prefix = format!("{}:", landing_prefix(&pr, Some(&request.head_sha)));
+    let pending_stages: Vec<String> = tx
+        .rows::<v1::LandingStage>()
+        .range(stage_prefix.clone()..)
+        .take_while(|(id, _)| id.starts_with(&stage_prefix))
+        .filter(|(_, stage)| {
+            stage.state == Some(v1::LandingStageState::Pending as i32)
+                && stage.lane_id == pr.lane_id
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in pending_stages {
+        tx.remove::<v1::LandingStage>(&id);
+    }
+    pr.approved_head_sha = None;
+    if queued || !intents.is_empty() {
+        pr.queue_state = Some(v1::MergeQueueState::Withdrawn as i32);
+    }
+    let rev = bump(&mut pr.r#ref);
+    let result = pr.r#ref.clone();
+    tx.put(pr);
+    Ok(Accepted::completed(rev, result))
+}
+
+/// The newest red-before-green witness the PR's lane recorded at exactly `head_sha`.
+fn lane_witness_at(
+    sql: &rusqlite::Connection,
+    lane_id: &str,
+    head_sha: &str,
+) -> Result<Option<crate::storage::LaneCompletionWitness>, crate::error::Rejection> {
+    let latest: Option<(String, i64)> = sql
+        .query_row(
+            "SELECT plan_id, attempt FROM lane_completion_witnesses
+             WHERE node_id = ?1 AND head_sha = ?2 AND green_at_sha = ?2
+             ORDER BY attempt DESC LIMIT 1",
+            params![lane_id, head_sha],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    match latest {
+        Some((plan_id, attempt)) => {
+            crate::storage::read_lane_completion_witness(sql, &plan_id, lane_id, attempt)
+                .map_err(|_| issue(IssueCode::Unsupported))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Synthesises the review guide from the PR projection and its witness; no clock, no model call, so equal inputs give equal entries.
+pub(crate) fn generate_guide(tx: &mut Tx, request: &v1::GenerateGuideRequest) -> Decision {
+    let pr = pr_target(tx, &request.meta)?;
+    if request.head_sha.is_empty() {
+        return Err(invalid());
+    }
+    if request.head_sha != pr.head_sha {
+        return Err(revision_conflict(revision(&pr.r#ref))
+            .with_winner(pr.r#ref.clone().unwrap_or_default()));
+    }
+    let witness = lane_witness_at(tx.sql, &pr.lane_id, &pr.head_sha)?;
+    let entries = build_guide(tx.env, tx.state(), &pr, witness.as_ref());
+    let pr_id = ref_id(&pr.r#ref);
+    let keep: std::collections::BTreeSet<String> =
+        entries.iter().map(|entry| ref_id(&entry.r#ref)).collect();
+    let stale: Vec<String> = tx
+        .rows::<v1::GuideEntry>()
+        .iter()
+        .filter(|(key, entry)| entry.pr_id == pr_id && !keep.contains(*key))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in stale {
+        tx.remove::<v1::GuideEntry>(&key);
+    }
+    let count = entries.len() as u64;
+    let first = entries.first().and_then(|entry| entry.r#ref.clone());
+    for mut entry in entries {
+        let key = ref_id(&entry.r#ref);
+        if let Some(existing) = tx.get::<v1::GuideEntry>(&key) {
+            let existing_rev = revision(&existing.r#ref);
+            if let Some(r) = entry.r#ref.as_mut() {
+                r.revision = existing_rev;
+            }
+            if *existing == entry {
+                continue;
+            }
+            bump(&mut entry.r#ref);
+        }
+        tx.put(entry);
+    }
+    let result = first.map(|mut r| {
+        r.revision = tx
+            .get::<v1::GuideEntry>(&r.id)
+            .map_or(r.revision, |e| revision(&e.r#ref));
+        r
+    });
+    Ok(Accepted::completed(count, result))
+}
+
+fn short_sha(sha: &str) -> &str {
+    truncate_utf8(sha, 7)
+}
+
+fn check_state_name(raw: Option<i32>) -> &'static str {
+    raw.and_then(|v| v1::CheckStatus::try_from(v).ok())
+        .map_or("UNKNOWN", |status| status.as_str_name())
+}
+
+/// Joins `lines` until `budget` bytes are used, then reports how many were left out.
+fn capped_lines(lines: Vec<String>, budget: usize) -> String {
+    let total = lines.len();
+    let mut out = String::new();
+    let mut shown = 0;
+    for line in &lines {
+        let reserve = 24;
+        if out.len() + line.len() + 1 + reserve > budget {
+            break;
+        }
+        if shown > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        shown += 1;
+    }
+    if shown < total {
+        if shown > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("+{} more", total - shown));
+    }
+    out
+}
+
+fn named_list(names: &[String]) -> String {
+    let shown: Vec<&str> = names
+        .iter()
+        .take(GUIDE_RISK_NAMES)
+        .map(|name| truncate_utf8(name, GUIDE_NAME_BYTES))
+        .collect();
+    let mut text = shown.join(", ");
+    if names.len() > GUIDE_RISK_NAMES {
+        text.push_str(&format!(", +{} more", names.len() - GUIDE_RISK_NAMES));
+    }
+    text
+}
+
+pub fn build_guide(
+    env: &str,
+    state: &DaemonState,
+    pr: &v1::PullRequest,
+    witness: Option<&crate::storage::LaneCompletionWitness>,
+) -> Vec<v1::GuideEntry> {
+    let pr_id = ref_id(&pr.r#ref);
+    let head = short_sha(&pr.head_sha).to_owned();
+    let checks: Vec<&v1::PrCheck> = state
+        .rows::<v1::PrCheck>()
+        .values()
+        .filter(|check| check.pr_id == pr_id)
+        .collect();
+    let threads: Vec<&v1::ReviewThread> = state
+        .rows::<v1::ReviewThread>()
+        .values()
+        .filter(|thread| thread.pr_id == pr_id)
+        .collect();
+    let status_of = |check: &v1::PrCheck| {
+        check
+            .status
+            .and_then(|raw| v1::CheckStatus::try_from(raw).ok())
+    };
+    let names = |keep: &dyn Fn(&v1::PrCheck) -> bool| -> Vec<String> {
+        checks
+            .iter()
+            .filter(|check| keep(check))
+            .map(|check| check.name.clone())
+            .collect()
+    };
+    let failing = names(&|check| {
+        matches!(
+            status_of(check),
+            Some(v1::CheckStatus::Failure | v1::CheckStatus::Cancelled)
+        )
+    });
+    let pending = names(&|check| {
+        matches!(
+            status_of(check),
+            None | Some(v1::CheckStatus::Pending | v1::CheckStatus::Running)
+        )
+    });
+    let stale = names(&|check| check.head_sha != pr.head_sha);
+    let passing = checks
+        .iter()
+        .filter(|check| {
+            matches!(
+                status_of(check),
+                Some(v1::CheckStatus::Success | v1::CheckStatus::Skipped)
+            ) && check.head_sha == pr.head_sha
+        })
+        .count();
+    let open: Vec<String> = threads
+        .iter()
+        .filter(|thread| !thread.resolved)
+        .map(|thread| ref_id(&thread.r#ref))
+        .collect();
+
+    let mut risks = Vec::new();
+    if !failing.is_empty() {
+        risks.push(format!("failing checks: {}", named_list(&failing)));
+    }
+    if !open.is_empty() {
+        risks.push(format!(
+            "unresolved review threads: {} ({})",
+            open.len(),
+            named_list(&open)
+        ));
+    }
+    if !pending.is_empty() {
+        risks.push(format!("checks not finished: {}", named_list(&pending)));
+    }
+    if !stale.is_empty() {
+        risks.push(format!(
+            "checks reported at another head: {}",
+            named_list(&stale)
+        ));
+    }
+    if pr.approved_head_sha.as_deref() != Some(pr.head_sha.as_str()) {
+        risks.push(format!("head {head} is not approved"));
+    }
+    if witness.is_none() {
+        risks.push(format!("no red-before-green witness at {head}"));
+    }
+    let risk_text = if risks.is_empty() {
+        "no open risks".to_owned()
+    } else {
+        risks
+            .iter()
+            .enumerate()
+            .map(|(rank, risk)| format!("{}. {risk}", rank + 1))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let overview = format!(
+        "{}#{} lane {}: queue {}, {} of {} checks passing, {} unresolved threads, {}",
+        pr.repo_id,
+        pr.number,
+        pr.lane_id,
+        merge_queue_state(pr).map_or("UNKNOWN", |s| s.as_str_name()),
+        passing,
+        checks.len(),
+        open.len(),
+        if pr.approved_head_sha.as_deref() == Some(pr.head_sha.as_str()) {
+            "approved"
+        } else {
+            "not approved"
+        },
+    );
+    let check_lines = checks
+        .iter()
+        .map(|check| {
+            format!(
+                "{}: {} @{}",
+                truncate_utf8(&check.name, GUIDE_NAME_BYTES),
+                check_state_name(check.status),
+                short_sha(&check.head_sha)
+            )
+        })
+        .collect();
+
+    let mut sections: Vec<(&str, String, Option<v1::RedBeforeGreen>)> = vec![
+        ("Overview", overview, None),
+        ("Risk ranking", risk_text, None),
+        (
+            "Check status",
+            if checks.is_empty() {
+                "no checks reported".to_owned()
+            } else {
+                capped_lines(check_lines, MAX_GUIDE_SUMMARY_BYTES)
+            },
+            None,
+        ),
+    ];
+    if !threads.is_empty() {
+        let mut ordered: Vec<&&v1::ReviewThread> = threads.iter().collect();
+        ordered.sort_by_key(|thread| thread.resolved);
+        let lines = ordered
+            .iter()
+            .map(|thread| {
+                format!(
+                    "{}: {} ({} comments)",
+                    truncate_utf8(&ref_id(&thread.r#ref), GUIDE_NAME_BYTES),
+                    if thread.resolved { "resolved" } else { "open" },
+                    thread.comment_count
+                )
+            })
+            .collect();
+        sections.push((
+            "Review threads",
+            capped_lines(lines, MAX_GUIDE_SUMMARY_BYTES),
+            None,
+        ));
+    }
+    if let Some(w) = witness {
+        let mut body = format!(
+            "{}\nred at {} exit {}, green at {} exit {}\ntests passed {} failed {}",
+            truncate_utf8(&w.test_command, 512),
+            short_sha(&w.red_at_sha),
+            w.red_exit_code,
+            short_sha(&w.green_at_sha),
+            w.green_exit_code,
+            w.tests_passed,
+            w.tests_failed,
+        );
+        if !w.diffstat.trim().is_empty() {
+            body.push_str("\nchanged areas:\n");
+            body.push_str(truncate_utf8(&w.diffstat, 2048));
+        }
+        sections.push((
+            "Red before green",
+            body,
+            Some(v1::RedBeforeGreen {
+                test_command: w.test_command.clone(),
+                test_ids: w.test_ids.clone(),
+                red_at_sha: w.red_at_sha.clone(),
+                red_exit_code: w.red_exit_code as i32,
+                red_output_digest: w.red_output_digest.clone(),
+                red_excerpt: w.red_excerpt.clone(),
+                green_at_sha: w.green_at_sha.clone(),
+                green_exit_code: w.green_exit_code as i32,
+                green_output_digest: w.green_output_digest.clone(),
+                green_excerpt: w.green_excerpt.clone(),
+            }),
+        ));
+    }
+    sections.truncate(MAX_GUIDE_ENTRIES);
+    sections
+        .into_iter()
+        .enumerate()
+        .map(
+            |(ordinal, (title, body, red_before_green))| v1::GuideEntry {
+                r#ref: Some(v1::Ref {
+                    kind: "guides".to_owned(),
+                    id: format!("guide-{pr_id}-{ordinal:04}"),
+                    revision: 1,
+                    environment_id: env.to_owned(),
+                }),
+                pr_id: pr_id.clone(),
+                ordinal: ordinal as u64,
+                title: truncate_utf8(title, MAX_GUIDE_TITLE_BYTES).to_owned(),
+                summary: truncate_utf8(&format!("head {head}\n{body}"), MAX_GUIDE_SUMMARY_BYTES)
+                    .to_owned(),
+                quote: None,
+                red_before_green,
+            },
+        )
+        .collect()
 }
 
 #[cfg(test)]

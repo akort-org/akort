@@ -39,22 +39,23 @@ async fn mark_done(daemon: &akort_daemon::AkortDaemon, id: &str) {
 }
 
 #[tokio::test]
-async fn mark_done_refuses_any_attestation_it_cannot_persist() {
+async fn mark_done_persists_its_witness_atomically_and_refuses_what_it_cannot_persist() {
     let dir = TestDir::new("mark-done-evidence");
     let daemon = open_seeded(&dir, clock());
     add_lane(&daemon, "evidence-lane").await;
     let sha = "a".repeat(40);
+    let record = v1::RedBeforeGreen {
+        test_command: "cargo test".into(),
+        red_at_sha: sha.clone(),
+        red_exit_code: 101,
+        red_output_digest: "red".into(),
+        green_at_sha: sha.clone(),
+        green_output_digest: "green".into(),
+        ..Default::default()
+    };
     let with_record = v1::LaneAttestation {
         head_sha: sha.clone(),
-        red_before_green: Some(v1::RedBeforeGreen {
-            test_command: "cargo test".into(),
-            red_at_sha: sha.clone(),
-            red_exit_code: 101,
-            red_output_digest: "red".into(),
-            green_at_sha: sha.clone(),
-            green_output_digest: "green".into(),
-            ..Default::default()
-        }),
+        red_before_green: Some(record.clone()),
         ..Default::default()
     };
     let sha_and_diffstat = v1::LaneAttestation {
@@ -63,27 +64,41 @@ async fn mark_done_refuses_any_attestation_it_cannot_persist() {
         tests_passed: 3,
         ..Default::default()
     };
-    for attestation in [
-        with_record,
-        sha_and_diffstat,
-        v1::LaneAttestation::default(),
-    ] {
-        let receipt = daemon
-            .submit(
-                &owner(),
-                v1::MarkDoneRequest {
-                    meta: meta(
-                        node("evidence-lane"),
-                        node_revision(&daemon, "evidence-lane"),
-                    ),
-                    attestation: Some(attestation.clone()),
-                },
-            )
-            .await
-            .expect("submit");
-        assert_rejected(&receipt, IssueCode::Unsupported);
+    let submit = |attestation: v1::LaneAttestation, revision_skew: u64| {
+        let daemon = &daemon;
+        async move {
+            daemon
+                .submit(
+                    &owner(),
+                    v1::MarkDoneRequest {
+                        meta: meta(
+                            node("evidence-lane"),
+                            node_revision(daemon, "evidence-lane") + revision_skew,
+                        ),
+                        attestation: Some(attestation),
+                    },
+                )
+                .await
+                .expect("submit")
+        }
+    };
+    let witnesses = || count(&daemon, "SELECT COUNT(*) FROM lane_completion_witnesses");
+    for attestation in [sha_and_diffstat, v1::LaneAttestation::default()] {
+        assert_rejected(&submit(attestation, 0).await, IssueCode::Unsupported);
     }
-    mark_done(&daemon, "evidence-lane").await;
+    let mut invalid = with_record.clone();
+    invalid
+        .red_before_green
+        .as_mut()
+        .expect("record")
+        .green_exit_code = 1;
+    assert_rejected(&submit(invalid, 0).await, IssueCode::InvalidArgument);
+    assert_eq!(witnesses(), 0, "refused evidence writes nothing");
+    let stale = submit(with_record.clone(), 7).await;
+    assert_ne!(phase(&stale), v1::ReceiptPhase::Accepted, "{stale:?}");
+    assert_eq!(witnesses(), 0, "a rejected MarkDone writes no witness");
+    assert_accepted(&submit(with_record, 0).await);
+    assert_eq!(witnesses(), 1, "the accepted MarkDone writes exactly one");
 }
 
 fn compact(milestone: &str, selection: &[(&str, u64)]) -> v1::CompactPlanRequest {
