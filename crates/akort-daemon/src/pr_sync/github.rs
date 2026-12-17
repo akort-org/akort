@@ -14,8 +14,10 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use serde::Deserialize;
 
-use super::{ForgeCheck, ForgeClient, ForgeError, ForgePr, ForgePrState, ForgeToken};
+use super::{ForgeCheck, ForgeClient, ForgeError, ForgePr, ForgePrState, ForgeToken, GITHUB};
 use crate::Io;
+use crate::harness::adapters::local_v1::secret_ref;
+use crate::state::SecretRef;
 
 const API: &str = "https://api.github.com";
 const REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(15);
@@ -296,10 +298,60 @@ impl ForgeClient for GithubClient {
     }
 }
 
-/// Provisions the owner-configured GitHub forge token reference (F264 seam; filled by `w4b-int-pr-sync`).
+/// Resolves `secret_ref` and stores token and provenance as one vault record; errors never echo the reference or token.
 pub async fn provision_token(
-    _daemon: &crate::daemon::AkortDaemon,
-    _secret_ref: &crate::state::SecretRef,
+    daemon: &crate::daemon::AkortDaemon,
+    secret_ref: &SecretRef,
 ) -> Result<(), String> {
+    let (source_kind, ref_spec) = match secret_ref {
+        SecretRef::Env(name) if super::is_valid_env_name(name) => ("env", format!("env:{name}")),
+        SecretRef::Env(_) => {
+            return Err("github forge token env reference is not a valid variable name".into());
+        }
+        SecretRef::File(path) if super::is_valid_secret_path(path) => {
+            ("file", format!("file:{path}"))
+        }
+        SecretRef::File(_) => {
+            return Err(
+                "github forge token file reference must be an absolute path without control characters"
+                    .into(),
+            );
+        }
+    };
+    let unresolved = || {
+        format!("github forge token {source_kind} source could not be resolved (value not shown)")
+    };
+    let token = match secret_ref {
+        SecretRef::File(_) => {
+            let secret_ref = secret_ref.clone();
+            tokio::task::spawn_blocking(move || secret_ref::resolve(&secret_ref))
+                .await
+                .map_err(|_| unresolved())?
+        }
+        SecretRef::Env(_) => secret_ref::resolve(secret_ref),
+    }
+    .map_err(|_| unresolved())?;
+    super::validate_token(&token)
+        .map_err(|reason| format!("github forge token not provisioned: {reason}"))?;
+    let vault = super::host_vault(daemon).ok_or_else(|| {
+        "host credential vault is unavailable; cannot provision github forge token".to_owned()
+    })?;
+    let record = super::vault_record(&ref_spec, &token);
+    vault
+        .put(&super::token_key(GITHUB), record.as_bytes())
+        .await
+        .map_err(|error| format!("github forge token not stored: {error}"))?;
+    tracing::info!(
+        forge = GITHUB,
+        source = source_kind,
+        "provisioned forge credential"
+    );
     Ok(())
+}
+
+/// The GitHub credential's provisioning state in the daemon's vault.
+pub async fn credential_status(
+    daemon: &crate::daemon::AkortDaemon,
+) -> super::ForgeCredentialStatus {
+    super::forge_credential_status(daemon, GITHUB).await
 }

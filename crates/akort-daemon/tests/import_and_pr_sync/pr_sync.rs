@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! H4 PR forge sync: merge settlement, check propagation, rate-limit backoff, credential hygiene, idempotency.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -12,8 +12,10 @@ use akort_daemon::fixture::ids::{
 use akort_daemon::mesh::SecretVault;
 use akort_daemon::mesh::vault::MemoryVault;
 use akort_daemon::pr_sync::{
-    self, ForgeCheck, ForgeClient, ForgeError, ForgePr, ForgePrState, ForgeToken, PrSync,
+    self, ForgeCheck, ForgeClient, ForgeCredentialSource, ForgeCredentialStatus, ForgeError,
+    ForgePr, ForgePrState, ForgeToken, PrSync,
 };
+use akort_daemon::state::SecretRef;
 use akort_daemon::storage::Tx;
 use akort_daemon::v1::{self, CheckStatus};
 use akort_daemon::{AkortDaemon, Io};
@@ -331,7 +333,7 @@ async fn pr_sync_propagates_check_status_without_redundant_writes() {
     let sync = PrSync::new(forge.clone(), vault_with_token().await);
 
     sync.run_once(&daemon).await.unwrap();
-    let check_id = format!("check-{PR_248}-forge-e2e");
+    let check_id = pr_sync::check_id(PR_248, "forge-e2e");
     let check = daemon
         .read(|s| s.get::<v1::PrCheck>(&check_id).cloned())
         .expect("check propagated");
@@ -861,7 +863,7 @@ async fn pr_sync_one_runs_success_never_erases_another_runs_failure() {
     let sync = PrSync::new(forge.clone(), vault_with_token().await);
     sync.run_once(&daemon).await.unwrap();
     let status = daemon.read(|s| {
-        s.get::<v1::PrCheck>(&format!("check-{PR_248}-ci/test"))
+        s.get::<v1::PrCheck>(&pr_sync::check_id(PR_248, "ci/test"))
             .and_then(|c| c.status)
     });
     assert_eq!(status, Some(CheckStatus::Failure as i32));
@@ -1467,7 +1469,7 @@ async fn pr_sync_a_complete_poll_clears_the_incomplete_marker() {
     );
     let sync = PrSync::new(forge.clone(), vault_with_token().await);
     sync.run_once(&daemon).await.unwrap();
-    let id = format!("check-{PR_248}-{marker}");
+    let id = pr_sync::check_id(PR_248, marker);
     assert!(daemon.read(|s| s.get::<v1::PrCheck>(&id).is_some()));
 
     forge.answer(
@@ -1482,7 +1484,7 @@ async fn pr_sync_a_complete_poll_clears_the_incomplete_marker() {
         daemon.read(|s| s.get::<v1::PrCheck>(&id).is_none()),
         "a complete read settles the truncation marker"
     );
-    let build = format!("check-{PR_248}-ci/build");
+    let build = pr_sync::check_id(PR_248, "ci/build");
     assert!(
         daemon.read(|s| s.get::<v1::PrCheck>(&build).is_none()),
         "a pass the complete read omits is not kept"
@@ -1505,8 +1507,8 @@ async fn pr_sync_never_touches_another_prs_check_at_a_colliding_key() {
     let (_dir, _clock, daemon) = open("pr-sync-check-key-collision").await;
     watch(&daemon, PR_248).await;
     let marker = pr_sync::github::INCOMPLETE_CHECK;
-    let marker_key = format!("check-{PR_248}-{marker}");
-    let build_key = format!("check-{PR_248}-ci/build");
+    let marker_key = pr_sync::check_id(PR_248, marker);
+    let build_key = pr_sync::check_id(PR_248, "ci/build");
     let (mk, bk) = (marker_key.clone(), build_key.clone());
     edit(&daemon, move |tx| {
         seed_check(tx, &mk, PR_193, "ci-9-x", "4e7a913", CheckStatus::Failure);
@@ -1537,7 +1539,7 @@ async fn pr_sync_a_failed_check_read_drops_an_old_heads_marker() {
     let (_dir, _clock, daemon) = open("pr-sync-stale-marker").await;
     watch(&daemon, PR_248).await;
     let marker = pr_sync::github::INCOMPLETE_CHECK;
-    let key = format!("check-{PR_248}-{marker}");
+    let key = pr_sync::check_id(PR_248, marker);
     let seeded = key.clone();
     edit(&daemon, move |tx| {
         seed_check(tx, &seeded, PR_248, marker, "01d0ead", CheckStatus::Pending);
@@ -1586,7 +1588,7 @@ async fn pr_sync_a_colliding_failed_check_fails_closed() {
         let (_dir, _clock, daemon) = open(&name).await;
         watch(&daemon, PR_248).await;
         edit(&daemon, move |tx| {
-            let test_key = format!("check-{PR_248}-ci/test");
+            let test_key = pr_sync::check_id(PR_248, "ci/test");
             seed_check(
                 tx,
                 &test_key,
@@ -1596,7 +1598,7 @@ async fn pr_sync_a_colliding_failed_check_fails_closed() {
                 CheckStatus::Success,
             );
             if marker_collides {
-                let key = format!("check-{PR_248}-{marker}");
+                let key = pr_sync::check_id(PR_248, marker);
                 seed_check(tx, &key, PR_193, "other-2", "4e7a913", CheckStatus::Success);
             }
             let stale: Vec<String> = tx
@@ -1658,7 +1660,7 @@ async fn pr_sync_a_double_collision_holds_every_stored_check_of_the_pr() {
         for key in owned {
             tx.remove::<v1::PrCheck>(&key);
         }
-        let stored = format!("check-{PR_248}-ci/lint");
+        let stored = pr_sync::check_id(PR_248, "ci/lint");
         seed_check(
             tx,
             &stored,
@@ -1667,7 +1669,7 @@ async fn pr_sync_a_double_collision_holds_every_stored_check_of_the_pr() {
             HEAD_248,
             CheckStatus::Success,
         );
-        let test_key = format!("check-{PR_248}-ci/test");
+        let test_key = pr_sync::check_id(PR_248, "ci/test");
         seed_check(
             tx,
             &test_key,
@@ -1676,7 +1678,7 @@ async fn pr_sync_a_double_collision_holds_every_stored_check_of_the_pr() {
             "4e7a913",
             CheckStatus::Success,
         );
-        let marker_key = format!("check-{PR_248}-{marker}");
+        let marker_key = pr_sync::check_id(PR_248, marker);
         seed_check(
             tx,
             &marker_key,
@@ -1781,7 +1783,7 @@ impl ForgeClient for PagedForge {
 async fn pr_sync_a_short_check_read_never_prunes_a_stored_failure() {
     let (_dir, _clock, daemon) = open("pr-sync-short-read").await;
     watch(&daemon, PR_248).await;
-    let key = format!("check-{PR_248}-github-actions/e2e");
+    let key = pr_sync::check_id(PR_248, "github-actions/e2e");
     let seeded = key.clone();
     edit(&daemon, move |tx| {
         seed_check(
@@ -1818,7 +1820,7 @@ async fn pr_sync_a_short_check_read_never_prunes_a_stored_failure() {
 async fn pr_sync_a_clean_poll_after_a_collision_restores_real_statuses() {
     let (_dir, _clock, daemon) = open("pr-sync-collision-recovery").await;
     watch(&daemon, PR_248).await;
-    let colliding = format!("check-{PR_248}-ci/test");
+    let colliding = pr_sync::check_id(PR_248, "ci/test");
     let seeded = colliding.clone();
     edit(&daemon, move |tx| {
         seed_check(
@@ -1844,7 +1846,7 @@ async fn pr_sync_a_clean_poll_after_a_collision_restores_real_statuses() {
     );
     let sync = PrSync::new(forge.clone(), vault_with_token().await);
     sync.run_once(&daemon).await.unwrap();
-    let build = format!("check-{PR_248}-ci/build");
+    let build = pr_sync::check_id(PR_248, "ci/build");
     let status =
         |d: &AkortDaemon, key: &str| d.read(|s| s.get::<v1::PrCheck>(key).and_then(|c| c.status));
     assert_eq!(
@@ -1872,4 +1874,689 @@ async fn pr_sync_a_clean_poll_after_a_collision_restores_real_statuses() {
             .count()
     });
     assert_eq!(pending, 0, "no synthetic hold lingers");
+}
+
+const PR_A: &str = "pr-a";
+const PR_AB: &str = "pr-a-b";
+
+/// A watched GitHub PR at `HEAD_248` whose `repo_id` is the slug itself, so `run_once` polls it without a repo binding.
+async fn add_pr(daemon: &AkortDaemon, id: &'static str, number: u64) {
+    edit(daemon, move |tx| {
+        let mut pr = tx
+            .get::<v1::PullRequest>(PR_92)
+            .cloned()
+            .expect("seeded pr");
+        pr.r#ref = Some(tx.make_ref("prs", id, 1));
+        pr.repo_id = SLUG.to_owned();
+        pr.number = number;
+        pr.head_sha = HEAD_248.to_owned();
+        pr.watched = true;
+        tx.put(pr);
+    })
+    .await;
+}
+
+/// Every stored `PrCheck` owned by `(pr_id, name)`, with its key.
+fn owned_checks(daemon: &AkortDaemon, pr_id: &str, name: &str) -> Vec<(String, v1::PrCheck)> {
+    daemon.read(|s| {
+        s.tables
+            .pr_checks
+            .iter()
+            .filter(|(_, c)| c.pr_id == pr_id && c.name == name)
+            .map(|(k, c)| (k.clone(), c.clone()))
+            .collect()
+    })
+}
+
+fn stored(daemon: &AkortDaemon, key: &str) -> Option<v1::PrCheck> {
+    daemon.read(|s| s.get::<v1::PrCheck>(key).cloned())
+}
+
+fn revision_of(check: &v1::PrCheck) -> u64 {
+    check.r#ref.as_ref().map_or(0, |r| r.revision)
+}
+
+fn seed_legacy(
+    tx: &mut Tx,
+    pr_id: &str,
+    name: &str,
+    status: CheckStatus,
+    revision: u64,
+    log: Option<&str>,
+) {
+    let key = pr_sync::legacy_check_id(pr_id, name);
+    tx.put(v1::PrCheck {
+        r#ref: Some(tx.make_ref("pr_checks", &key, revision)),
+        pr_id: pr_id.to_owned(),
+        name: name.to_owned(),
+        status: Some(status as i32),
+        head_sha: HEAD_248.to_owned(),
+        log_ref: log.map(|log| tx.make_ref("logs", log, 1)),
+        ..Default::default()
+    });
+}
+
+fn assert_single(
+    daemon: &AkortDaemon,
+    pr_id: &str,
+    name: &str,
+    status: CheckStatus,
+) -> v1::PrCheck {
+    let rows = owned_checks(daemon, pr_id, name);
+    assert_eq!(
+        rows.len(),
+        1,
+        "({pr_id}, {name}) has exactly one row: {rows:?}"
+    );
+    let (key, row) = rows.into_iter().next().unwrap();
+    assert_eq!(
+        key,
+        pr_sync::check_id(pr_id, name),
+        "({pr_id}, {name}) is canonical"
+    );
+    assert_eq!(row.status, Some(status as i32), "({pr_id}, {name})");
+    row
+}
+
+#[test]
+fn pr_sync_check_ids_are_injective_where_legacy_ids_collide() {
+    assert_eq!(
+        pr_sync::legacy_check_id(PR_A, "b-ci"),
+        pr_sync::legacy_check_id(PR_AB, "ci")
+    );
+    assert_ne!(
+        pr_sync::check_id(PR_A, "b-ci"),
+        pr_sync::check_id(PR_AB, "ci")
+    );
+    assert!(!pr_sync::check_id(PR_A, "b-ci").starts_with("check-"));
+}
+
+#[tokio::test]
+async fn pr_sync_observe_check_keeps_legacy_colliding_checks_apart() {
+    let (_dir, _clock, daemon) = open("pr-sync-f330-observe-collision").await;
+    add_pr(&daemon, PR_A, 901).await;
+    add_pr(&daemon, PR_AB, 902).await;
+    daemon
+        .observe_check(PR_A, "b-ci", HEAD_248, CheckStatus::Failure)
+        .await
+        .unwrap();
+    daemon
+        .observe_check(PR_AB, "ci", HEAD_248, CheckStatus::Success)
+        .await
+        .unwrap();
+    assert_single(&daemon, PR_A, "b-ci", CheckStatus::Failure);
+    assert_single(&daemon, PR_AB, "ci", CheckStatus::Success);
+}
+
+#[tokio::test]
+async fn pr_sync_run_once_keeps_legacy_colliding_checks_apart() {
+    let (_dir, _clock, daemon) = open("pr-sync-f330-poll-collision").await;
+    add_pr(&daemon, PR_A, 901).await;
+    add_pr(&daemon, PR_AB, 902).await;
+    let forge = Arc::new(FakeForge::default());
+    forge.answer(
+        901,
+        Ok(open_at(HEAD_248, vec![check("b-ci", CheckStatus::Failure)])),
+    );
+    forge.answer(
+        902,
+        Ok(open_at(HEAD_248, vec![check("ci", CheckStatus::Success)])),
+    );
+    let sync = PrSync::new(forge.clone(), vault_with_token().await);
+    let report = sync.run_once(&daemon).await.unwrap();
+    assert_eq!(report.polled, 2, "{report:?}");
+    assert_single(&daemon, PR_A, "b-ci", CheckStatus::Failure);
+    assert_single(&daemon, PR_AB, "ci", CheckStatus::Success);
+
+    sync.run_once(&daemon).await.unwrap();
+    assert_single(&daemon, PR_A, "b-ci", CheckStatus::Failure);
+    assert_single(&daemon, PR_AB, "ci", CheckStatus::Success);
+}
+
+#[tokio::test]
+async fn pr_sync_observe_check_never_overwrites_a_foreign_row_at_its_canonical_key() {
+    let (_dir, _clock, daemon) = open("pr-sync-f330-foreign-canonical").await;
+    let key = pr_sync::check_id(PR_248, "e2e");
+    let seeded = key.clone();
+    edit(&daemon, move |tx| {
+        seed_check(
+            tx,
+            &seeded,
+            PR_193,
+            "other",
+            "4e7a913",
+            CheckStatus::Failure,
+        );
+    })
+    .await;
+    let result = daemon
+        .observe_check(PR_248, "e2e", HEAD_248, CheckStatus::Success)
+        .await;
+    assert!(
+        result.is_err(),
+        "a foreign row at the canonical key fails closed"
+    );
+    let row = stored(&daemon, &key).expect("foreign row kept");
+    assert_eq!(row.pr_id, PR_193);
+    assert_eq!(row.status, Some(CheckStatus::Failure as i32));
+    assert_eq!(revision_of(&row), 1);
+}
+
+/// Drops the fixture's own `(PR_248, build)` row and seeds the pre-F330 legacy row in its place.
+async fn legacy_build(daemon: &AkortDaemon, status: CheckStatus) {
+    edit(daemon, move |tx| {
+        let keys: Vec<String> = tx
+            .rows::<v1::PrCheck>()
+            .iter()
+            .filter(|(_, c)| c.pr_id == PR_248 && c.name == "build")
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in keys {
+            tx.remove::<v1::PrCheck>(&key);
+        }
+        seed_legacy(tx, PR_248, "build", status, 4, Some("logs/build-1"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pr_sync_observe_check_rekeys_a_legacy_row_in_one_transaction() {
+    let (_dir, _clock, daemon) = open("pr-sync-f330-rekey-observe").await;
+    legacy_build(&daemon, CheckStatus::Running).await;
+    let legacy = pr_sync::legacy_check_id(PR_248, "build");
+    let log_ref = stored(&daemon, &legacy).unwrap().log_ref;
+    assert!(log_ref.is_some());
+
+    daemon
+        .observe_check(PR_248, "build", HEAD_248, CheckStatus::Failure)
+        .await
+        .unwrap();
+    assert!(stored(&daemon, &legacy).is_none(), "the legacy key is gone");
+    let row = assert_single(&daemon, PR_248, "build", CheckStatus::Failure);
+    assert_eq!(row.log_ref, log_ref, "the legacy log survives the re-key");
+    assert_eq!(revision_of(&row), 5, "the legacy revision is the base");
+    assert_eq!(
+        row.r#ref.as_ref().map(|r| r.id.as_str()),
+        Some(pr_sync::check_id(PR_248, "build").as_str())
+    );
+}
+
+#[tokio::test]
+async fn pr_sync_an_unchanged_poll_rekeys_a_legacy_row_once() {
+    let (_dir, _clock, daemon) = open("pr-sync-f330-rekey-poll").await;
+    watch(&daemon, PR_248).await;
+    legacy_build(&daemon, CheckStatus::Success).await;
+    let legacy = pr_sync::legacy_check_id(PR_248, "build");
+    let log_ref = stored(&daemon, &legacy).unwrap().log_ref;
+    let forge = Arc::new(FakeForge::default());
+    forge.answer(
+        248,
+        Ok(open_at(
+            HEAD_248,
+            vec![check("build", CheckStatus::Success)],
+        )),
+    );
+    let sync = PrSync::new(forge.clone(), vault_with_token().await);
+
+    sync.run_once(&daemon).await.unwrap();
+    assert!(stored(&daemon, &legacy).is_none(), "the legacy key is gone");
+    let row = assert_single(&daemon, PR_248, "build", CheckStatus::Success);
+    assert_eq!(row.log_ref, log_ref);
+    assert_eq!(revision_of(&row), 5);
+
+    sync.run_once(&daemon).await.unwrap();
+    let again = assert_single(&daemon, PR_248, "build", CheckStatus::Success);
+    assert_eq!(revision_of(&again), 5, "an identical poll is a no-op");
+}
+
+#[tokio::test]
+async fn pr_sync_a_legacy_duplicate_of_a_canonical_row_is_folded_in() {
+    let (_dir, _clock, daemon) = open("pr-sync-f330-rekey-duplicate").await;
+    edit(&daemon, |tx| {
+        let canonical = pr_sync::check_id(PR_248, "lint");
+        seed_check(
+            tx,
+            &canonical,
+            PR_248,
+            "lint",
+            HEAD_248,
+            CheckStatus::Running,
+        );
+        seed_legacy(
+            tx,
+            PR_248,
+            "lint",
+            CheckStatus::Pending,
+            7,
+            Some("logs/lint-1"),
+        );
+    })
+    .await;
+    let log_ref = stored(&daemon, &pr_sync::legacy_check_id(PR_248, "lint"))
+        .unwrap()
+        .log_ref;
+
+    daemon
+        .observe_check(PR_248, "lint", HEAD_248, CheckStatus::Success)
+        .await
+        .unwrap();
+    let row = assert_single(&daemon, PR_248, "lint", CheckStatus::Success);
+    assert_eq!(
+        row.log_ref, log_ref,
+        "the canonical row adopts the legacy log"
+    );
+    assert_eq!(revision_of(&row), 8, "the newer revision is the base");
+}
+
+#[tokio::test]
+async fn pr_sync_a_rekey_never_touches_another_checks_legacy_row() {
+    let (_dir, _clock, daemon) = open("pr-sync-f330-rekey-collision").await;
+    add_pr(&daemon, PR_A, 901).await;
+    add_pr(&daemon, PR_AB, 902).await;
+    edit(&daemon, |tx| {
+        seed_legacy(tx, PR_A, "b-ci", CheckStatus::Failure, 2, None);
+    })
+    .await;
+    let legacy = pr_sync::legacy_check_id(PR_A, "b-ci");
+
+    daemon
+        .observe_check(PR_AB, "ci", HEAD_248, CheckStatus::Success)
+        .await
+        .unwrap();
+    assert_single(&daemon, PR_AB, "ci", CheckStatus::Success);
+    let untouched = stored(&daemon, &legacy).expect("pr-a's legacy row is kept");
+    assert_eq!(untouched.pr_id, PR_A);
+    assert_eq!(untouched.status, Some(CheckStatus::Failure as i32));
+    assert_eq!(revision_of(&untouched), 2);
+
+    daemon
+        .observe_check(PR_A, "b-ci", HEAD_248, CheckStatus::Running)
+        .await
+        .unwrap();
+    assert!(stored(&daemon, &legacy).is_none(), "its owner re-keys it");
+    let row = assert_single(&daemon, PR_A, "b-ci", CheckStatus::Running);
+    assert_eq!(revision_of(&row), 3);
+    assert_single(&daemon, PR_AB, "ci", CheckStatus::Success);
+}
+
+const PROVISIONED: &str = "ghp_F264PROVISIONEDsecret0123456789";
+/// Cargo sets this for every test process; `unsafe_code = "forbid"` rules out `set_var`.
+const ENV_TOKEN_VAR: &str = "CARGO_PKG_NAME";
+
+/// A seeded daemon whose host credential vault is `vault`, so `host_vault` is this exact store.
+fn open_vaulted(name: &str) -> (TestDir, Arc<MemoryVault>, Arc<AkortDaemon>) {
+    let dir = TestDir::new(name);
+    let vault = Arc::new(MemoryVault::new());
+    let daemon = AkortDaemon::open(
+        akort_daemon::DaemonConfig::new(dir.path())
+            .with_clock(clock())
+            .with_atlas_seed()
+            .with_credentials(akort_daemon::mesh::credentials::CredentialConfig {
+                vault: Some(vault.clone()),
+                ..Default::default()
+            }),
+    )
+    .expect("open vaulted daemon");
+    (dir, vault, daemon)
+}
+
+/// The test dir without symlinks, since file secrets are opened with `O_NOFOLLOW` on every component.
+fn real_dir(dir: &TestDir) -> std::path::PathBuf {
+    std::fs::canonicalize(dir.path()).unwrap()
+}
+
+fn secret_file(dir: &TestDir, name: &str, contents: &[u8], mode: u32) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = real_dir(dir).join(name);
+    std::fs::write(&path, contents).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+fn github(secret: SecretRef) -> BTreeMap<String, SecretRef> {
+    BTreeMap::from([("github".to_owned(), secret)])
+}
+
+async fn provision(daemon: &AkortDaemon, secret: SecretRef) -> Result<(), String> {
+    pr_sync::provision_forge_tokens(daemon, &github(secret)).await
+}
+
+async fn vault_text(vault: &MemoryVault, key: &str) -> Option<String> {
+    vault
+        .get(key)
+        .await
+        .unwrap()
+        .map(|bytes| String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// Polls one slug PR through `sync`, returning the tokens the forge saw.
+async fn poll_tokens(daemon: &AkortDaemon, sync_vault: Arc<dyn SecretVault>) -> Vec<String> {
+    add_pr(daemon, "pr-f264", 264).await;
+    let forge = Arc::new(FakeForge::default());
+    forge.answer(
+        264,
+        Ok(open_at(HEAD_248, vec![check("ci", CheckStatus::Success)])),
+    );
+    let sync = PrSync::new(forge.clone(), sync_vault);
+    sync.run_once(daemon).await.unwrap();
+    forge
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.2.clone())
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pr_sync_provisions_a_file_token_without_leaking_it() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+
+    let (dir, vault, daemon) = open_vaulted("pr-sync-f264-file");
+    assert_eq!(
+        pr_sync::github::credential_status(&daemon).await,
+        ForgeCredentialStatus::NotProvisioned
+    );
+    let path = secret_file(
+        &dir,
+        "gh-token",
+        format!("{PROVISIONED}\n").as_bytes(),
+        0o600,
+    );
+    provision(&daemon, SecretRef::File(path.clone()))
+        .await
+        .unwrap();
+
+    let host = pr_sync::host_vault(&daemon).expect("host vault");
+    assert_eq!(
+        poll_tokens(&daemon, host.clone()).await,
+        vec![PROVISIONED.to_owned()]
+    );
+    let expected = ForgeCredentialStatus::Provisioned {
+        forge: "github".to_owned(),
+        source: ForgeCredentialSource::File(path.clone()),
+    };
+    let status = pr_sync::github::credential_status(&daemon).await;
+    assert_eq!(status, expected);
+    assert!(status.is_provisioned());
+    assert_eq!(status.source_ref(), Some(SecretRef::File(path.clone())));
+    let sync = PrSync::new(Arc::new(FakeForge::default()), host);
+    assert_eq!(sync.credential_status().await, expected);
+    assert_eq!(
+        vault_text(&vault, &pr_sync::token_key("github")).await,
+        Some(format!("akort-forge-v1\nfile:{path}\n{PROVISIONED}")),
+        "token and provenance are one vault record"
+    );
+
+    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("provisioned forge credential"), "{logs}");
+    let mut surfaces = vec![
+        ("logs", logs),
+        ("status", format!("{status:?}")),
+        ("sync", format!("{sync:?}")),
+    ];
+    daemon.shutdown();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() && path.file_name().is_some_and(|n| n != "gh-token") {
+            let bytes = std::fs::read(&path).unwrap();
+            surfaces.push(("sqlite", String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
+    for (surface, text) in surfaces {
+        assert!(!text.contains(PROVISIONED), "token leaked into {surface}");
+    }
+}
+
+#[tokio::test]
+async fn pr_sync_provisions_an_env_token() {
+    let token = std::env::var(ENV_TOKEN_VAR).expect("cargo sets the package name");
+    let (_dir, _vault, daemon) = open_vaulted("pr-sync-f264-env");
+    provision(&daemon, SecretRef::Env(ENV_TOKEN_VAR.to_owned()))
+        .await
+        .unwrap();
+    let host = pr_sync::host_vault(&daemon).expect("host vault");
+    assert_eq!(poll_tokens(&daemon, host.clone()).await, vec![token]);
+    let status = PrSync::new(Arc::new(FakeForge::default()), host)
+        .credential_status()
+        .await;
+    assert_eq!(
+        status,
+        ForgeCredentialStatus::Provisioned {
+            forge: "github".to_owned(),
+            source: ForgeCredentialSource::Env(ENV_TOKEN_VAR.to_owned()),
+        }
+    );
+    assert_eq!(
+        status.source_ref(),
+        Some(SecretRef::Env(ENV_TOKEN_VAR.to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn pr_sync_a_rejected_token_never_clobbers_or_echoes() {
+    let (dir, vault, daemon) = open_vaulted("pr-sync-f264-bad-token");
+    let good = secret_file(&dir, "good", PROVISIONED.as_bytes(), 0o600);
+    provision(&daemon, SecretRef::File(good.clone()))
+        .await
+        .unwrap();
+    let record = vault_text(&vault, &pr_sync::token_key("github")).await;
+    assert!(record.is_some());
+    let bad_values: [(&str, &[u8]); 4] = [
+        ("space", b"ghp_secret_with space"),
+        ("bell", b"ghp_secret\x07"),
+        ("empty", b""),
+        ("accent", "ghp_secret_é".as_bytes()),
+    ];
+    for (name, value) in bad_values {
+        let path = secret_file(&dir, name, value, 0o600);
+        let error = provision(&daemon, SecretRef::File(path))
+            .await
+            .expect_err(name);
+        assert!(!error.contains("ghp_secret"), "{name}: {error}");
+        assert_eq!(
+            vault_text(&vault, &pr_sync::token_key("github")).await,
+            record,
+            "{name}: the working credential stays"
+        );
+        assert_eq!(
+            pr_sync::github::credential_status(&daemon).await,
+            ForgeCredentialStatus::Provisioned {
+                forge: "github".to_owned(),
+                source: ForgeCredentialSource::File(good.clone()),
+            },
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pr_sync_a_rejected_reference_never_echoes_the_secret() {
+    let (dir, vault, daemon) = open_vaulted("pr-sync-f264-bad-ref");
+    let readable = secret_file(
+        &dir,
+        "ghp_readable_path",
+        b"ghp_world_readable_secret",
+        0o644,
+    );
+    let target = secret_file(&dir, "target", b"ghp_symlinked_secret", 0o600);
+    let link = real_dir(&dir).join("ghp_link_path");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let link = link.to_str().unwrap().to_owned();
+    let missing = real_dir(&dir)
+        .join("ghp_missing_path")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let control = format!("{}/ghp_ctrl\u{7}path", real_dir(&dir).display());
+    let cases: Vec<(SecretRef, Vec<String>)> = vec![
+        (
+            SecretRef::File("ghp_pasted_token".into()),
+            vec!["ghp_pasted_token".into()],
+        ),
+        (
+            SecretRef::Env("ghp=pasted_secret".into()),
+            vec!["pasted_secret".into()],
+        ),
+        (
+            SecretRef::Env("ghp_UNSETsecretToken0123456789".into()),
+            vec!["ghp_UNSETsecretToken0123456789".into()],
+        ),
+        (
+            SecretRef::File(readable.clone()),
+            vec![
+                readable,
+                "ghp_readable_path".into(),
+                "ghp_world_readable_secret".into(),
+            ],
+        ),
+        (
+            SecretRef::File(link.clone()),
+            vec![link, "ghp_link_path".into(), "ghp_symlinked_secret".into()],
+        ),
+        (
+            SecretRef::File(missing.clone()),
+            vec![missing, "ghp_missing_path".into()],
+        ),
+        (
+            SecretRef::File(control.clone()),
+            vec![control, "ghp_ctrl".into()],
+        ),
+    ];
+    for (reference, needles) in cases {
+        let error = provision(&daemon, reference.clone())
+            .await
+            .expect_err("rejected reference");
+        for needle in needles {
+            assert!(!error.contains(&needle), "{needle:?} echoed: {error}");
+        }
+        assert_eq!(
+            vault.get(&pr_sync::token_key("github")).await.unwrap(),
+            None,
+            "{error}"
+        );
+    }
+    assert_eq!(
+        pr_sync::github::credential_status(&daemon).await,
+        ForgeCredentialStatus::NotProvisioned
+    );
+}
+
+#[tokio::test]
+async fn pr_sync_an_unsupported_forge_provisions_nothing() {
+    let (dir, vault, daemon) = open_vaulted("pr-sync-f264-unsupported");
+    let good = secret_file(&dir, "good", PROVISIONED.as_bytes(), 0o600);
+    let tokens = BTreeMap::from([
+        ("github".to_owned(), SecretRef::File(good.clone())),
+        ("ghp_forgekeysecret".to_owned(), SecretRef::File(good)),
+    ]);
+    let error = pr_sync::provision_forge_tokens(&daemon, &tokens)
+        .await
+        .expect_err("unsupported forge");
+    assert!(!error.contains("ghp_forgekeysecret"), "{error}");
+    assert_eq!(
+        vault.get(&pr_sync::token_key("github")).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        pr_sync::github::credential_status(&daemon).await,
+        ForgeCredentialStatus::NotProvisioned
+    );
+}
+
+#[tokio::test]
+async fn pr_sync_credential_status_tracks_the_vault() {
+    let (_dir, vault, daemon) = open_vaulted("pr-sync-f264-status");
+    assert_eq!(
+        pr_sync::github::credential_status(&daemon).await,
+        ForgeCredentialStatus::NotProvisioned
+    );
+    vault
+        .put(&pr_sync::token_key("github"), TOKEN.as_bytes())
+        .await
+        .unwrap();
+    let status = pr_sync::github::credential_status(&daemon).await;
+    assert_eq!(
+        status,
+        ForgeCredentialStatus::Provisioned {
+            forge: "github".to_owned(),
+            source: ForgeCredentialSource::Vault,
+        }
+    );
+    assert_eq!(status.source_ref(), None);
+
+    for corrupt in [&b""[..], b"has space", b"\xff\xfe"] {
+        vault
+            .put(&pr_sync::token_key("github"), corrupt)
+            .await
+            .unwrap();
+        assert_eq!(
+            pr_sync::github::credential_status(&daemon).await,
+            ForgeCredentialStatus::NotProvisioned,
+            "{corrupt:?}"
+        );
+    }
+    let host = pr_sync::host_vault(&daemon).expect("host vault");
+    add_pr(&daemon, "pr-f264", 264).await;
+    let forge = Arc::new(FakeForge::default());
+    let sync = PrSync::new(forge.clone(), host);
+    sync.run_once(&daemon).await.unwrap();
+    assert_eq!(
+        forge.calls(),
+        0,
+        "a corrupt credential never reaches the forge"
+    );
+    assert!(sync.not_before("github", SLUG).is_some(), "and backs off");
+}
+
+#[tokio::test]
+async fn pr_sync_rekeying_an_unchanged_terminal_check_keeps_its_completion_time() {
+    let (_dir, clock, daemon) = open("pr-sync-f418-completed-at").await;
+    watch(&daemon, PR_248).await;
+    legacy_build(&daemon, CheckStatus::Success).await;
+    let legacy = pr_sync::legacy_check_id(PR_248, "build");
+    let completed = Some(akort_daemon::clock::ts(clock.now()));
+    let (key, stamp) = (legacy.clone(), completed);
+    edit(&daemon, move |tx| {
+        let mut row = tx.get::<v1::PrCheck>(&key).cloned().unwrap();
+        row.completed_at = stamp;
+        tx.put(row);
+    })
+    .await;
+    clock.advance(Duration::minutes(10));
+    let forge = Arc::new(FakeForge::default());
+    forge.answer(
+        248,
+        Ok(open_at(
+            HEAD_248,
+            vec![check("build", CheckStatus::Success)],
+        )),
+    );
+    let sync = PrSync::new(forge.clone(), vault_with_token().await);
+    sync.run_once(&daemon).await.unwrap();
+    assert!(stored(&daemon, &legacy).is_none(), "re-keyed");
+    let row = assert_single(&daemon, PR_248, "build", CheckStatus::Success);
+    assert_eq!(
+        row.completed_at, completed,
+        "the original completion survives"
+    );
+
+    daemon
+        .observe_check(PR_248, "build", HEAD_248, CheckStatus::Failure)
+        .await
+        .unwrap();
+    let failed = assert_single(&daemon, PR_248, "build", CheckStatus::Failure);
+    assert_eq!(
+        failed.completed_at,
+        Some(akort_daemon::clock::ts(clock.now())),
+        "a new outcome gets a new completion time"
+    );
 }

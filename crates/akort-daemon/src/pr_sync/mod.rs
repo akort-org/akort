@@ -36,6 +36,144 @@ pub fn token_key(forge_key: &str) -> String {
     format!("forge:{forge_key}")
 }
 
+/// The `PrCheck` key of `(pr_id, name)`; length-prefixed so it is injective and disjoint from [`legacy_check_id`].
+pub fn check_id(pr_id: &str, name: &str) -> String {
+    format!("check:v2:{}:{pr_id}:{name}", pr_id.len())
+}
+
+/// The pre-F330 key, ambiguous when `pr_id` or `name` contains `-`; only re-keyed, never written.
+pub fn legacy_check_id(pr_id: &str, name: &str) -> String {
+    format!("check-{pr_id}-{name}")
+}
+
+/// Where a provisioned forge credential came from; never the secret itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgeCredentialSource {
+    Env(String),
+    File(String),
+    /// A token in the vault without a recorded reference.
+    Vault,
+}
+
+/// A forge credential's provisioning state, safe to show in Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgeCredentialStatus {
+    VaultUnavailable,
+    NotProvisioned,
+    Provisioned {
+        forge: String,
+        source: ForgeCredentialSource,
+    },
+    VaultError(String),
+}
+
+impl ForgeCredentialStatus {
+    pub fn is_provisioned(&self) -> bool {
+        matches!(self, Self::Provisioned { .. })
+    }
+
+    pub fn source_ref(&self) -> Option<crate::state::SecretRef> {
+        match self {
+            Self::Provisioned {
+                source: ForgeCredentialSource::Env(name),
+                ..
+            } => Some(crate::state::SecretRef::Env(name.clone())),
+            Self::Provisioned {
+                source: ForgeCredentialSource::File(path),
+                ..
+            } => Some(crate::state::SecretRef::File(path.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// A portable environment variable name: ASCII alphanumerics or `_`, not starting with a digit.
+pub fn is_valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// A token usable as a bearer credential: non-empty visible ASCII, which is always a valid header value; the reason never carries token bytes.
+pub fn validate_token(raw: &str) -> Result<(), &'static str> {
+    if raw.is_empty() {
+        return Err("token is empty");
+    }
+    if !raw.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("token must be visible ASCII without whitespace or control characters");
+    }
+    Ok(())
+}
+
+/// An absolute secret-file path without control characters.
+pub fn is_valid_secret_path(path: &str) -> bool {
+    path.starts_with('/') && !path.chars().any(char::is_control)
+}
+
+/// Header of a provisioned vault record; a bare token can never start with it because tokens hold no newline.
+const RECORD_V1: &str = "akort-forge-v1\n";
+
+/// The single vault record of a provisioned token: version header, non-secret provenance, token.
+pub(crate) fn vault_record(ref_spec: &str, token: &str) -> Zeroizing<String> {
+    Zeroizing::new(format!("{RECORD_V1}{ref_spec}\n{token}"))
+}
+
+fn parse_ref_spec(spec: &str) -> Option<ForgeCredentialSource> {
+    match spec.split_once(':')? {
+        ("env", name) if is_valid_env_name(name) => {
+            Some(ForgeCredentialSource::Env(name.to_owned()))
+        }
+        ("file", path) if is_valid_secret_path(path) => {
+            Some(ForgeCredentialSource::File(path.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// A vault record as its token and source: a v1 record must parse exactly, else a legacy bare token reads as `Vault`.
+fn parse_vault_record(bytes: &[u8]) -> Option<(ForgeToken, ForgeCredentialSource)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if let Some(record) = text.strip_prefix(RECORD_V1) {
+        let (spec, token) = record.split_once('\n')?;
+        let source = parse_ref_spec(spec)?;
+        validate_token(token).ok()?;
+        return Some((ForgeToken::new(token), source));
+    }
+    let token = text.trim_end_matches(['\r', '\n']);
+    validate_token(token).ok()?;
+    Some((ForgeToken::new(token), ForgeCredentialSource::Vault))
+}
+
+async fn credential_status_in_vault(
+    vault: &dyn SecretVault,
+    forge_key: &str,
+) -> ForgeCredentialStatus {
+    match vault.get(&token_key(forge_key)).await {
+        Ok(record) => match record
+            .as_deref()
+            .and_then(|bytes| parse_vault_record(bytes))
+        {
+            Some((_, source)) => ForgeCredentialStatus::Provisioned {
+                forge: forge_key.to_owned(),
+                source,
+            },
+            None => ForgeCredentialStatus::NotProvisioned,
+        },
+        Err(error) => ForgeCredentialStatus::VaultError(error.to_string()),
+    }
+}
+
+/// The provisioning state of `forge_key` in the daemon's credential vault.
+pub async fn forge_credential_status(
+    daemon: &AkortDaemon,
+    forge_key: &str,
+) -> ForgeCredentialStatus {
+    match host_vault(daemon) {
+        Some(vault) => credential_status_in_vault(vault.as_ref(), forge_key).await,
+        None => ForgeCredentialStatus::VaultUnavailable,
+    }
+}
+
 /// A forge API token; never printed, zeroized on drop.
 pub struct ForgeToken(Zeroizing<String>);
 
@@ -237,37 +375,74 @@ pub(crate) fn observe_check_with(
     completed_at: Option<prost_types::Timestamp>,
 ) -> Result<(), Rejection> {
     tx.get::<v1::PullRequest>(pr_id).ok_or_else(not_found)?;
-    let id = format!("check-{pr_id}-{name}");
-    let mut check = tx
-        .get::<v1::PrCheck>(&id)
-        .cloned()
-        .unwrap_or_else(|| v1::PrCheck {
+    let id = check_id(pr_id, name);
+    let owned = |row: &v1::PrCheck| row.pr_id == pr_id && row.name == name;
+    let canonical = tx.get::<v1::PrCheck>(&id).cloned();
+    if canonical.as_ref().is_some_and(|row| !owned(row)) {
+        return Err(issue(IssueCode::OwnershipUncertain));
+    }
+    let legacy_id = legacy_check_id(pr_id, name);
+    let legacy = tx
+        .get::<v1::PrCheck>(&legacy_id)
+        .filter(|row| owned(row))
+        .cloned();
+    if legacy.is_some() {
+        tx.remove::<v1::PrCheck>(&legacy_id);
+    }
+    let mut check = match (canonical, legacy) {
+        (Some(mut check), Some(legacy)) => {
+            check.log_ref = check.log_ref.or(legacy.log_ref);
+            let base =
+                crate::mission::revision(&check.r#ref).max(crate::mission::revision(&legacy.r#ref));
+            check.r#ref = Some(tx.make_ref("pr_checks", &id, base));
+            check
+        }
+        (Some(check), None) => check,
+        (None, Some(legacy)) => v1::PrCheck {
+            r#ref: Some(tx.make_ref("pr_checks", &id, crate::mission::revision(&legacy.r#ref))),
+            ..legacy
+        },
+        (None, None) => v1::PrCheck {
             r#ref: Some(tx.make_ref("pr_checks", &id, 0)),
             pr_id: pr_id.to_owned(),
             name: name.to_owned(),
             ..Default::default()
-        });
+        },
+    };
+    let settled = check.status == Some(status as i32)
+        && check.head_sha == head_sha
+        && check.completed_at.is_some()
+        && completed_at.is_some();
     check.status = Some(status as i32);
     check.head_sha = head_sha.to_owned();
     if log_ref.is_some() {
         check.log_ref = log_ref;
     }
-    check.completed_at = completed_at;
+    if !settled {
+        check.completed_at = completed_at;
+    }
     bump(&mut check.r#ref);
     tx.put(check);
     Ok(())
 }
 
-/// Provisions configured forge credentials into the host runtime (F264 seam; filled by `w4b-int-pr-sync`).
+/// Provisions configured forge credentials into the host vault; every forge key is checked before any is written.
 pub async fn provision_forge_tokens(
     daemon: &AkortDaemon,
     tokens: &BTreeMap<String, crate::state::SecretRef>,
 ) -> Result<(), String> {
-    for (forge, secret_ref) in tokens {
-        match forge.as_str() {
-            GITHUB => github::provision_token(daemon, secret_ref).await?,
-            other => return Err(format!("unsupported forge `{other}`")),
-        }
+    let unsupported = tokens
+        .keys()
+        .filter(|forge| forge.as_str() != GITHUB)
+        .count();
+    if unsupported > 0 {
+        return Err(format!(
+            "{unsupported} forge token entr{} name an unsupported forge (supported: {GITHUB})",
+            if unsupported == 1 { "y" } else { "ies" }
+        ));
+    }
+    for secret_ref in tokens.values() {
+        github::provision_token(daemon, secret_ref).await?;
     }
     Ok(())
 }
@@ -294,7 +469,7 @@ fn apply(tx: &mut Tx, target: &Target, observed: &ForgePr) -> Result<Observed, R
     let checks = observed.checks.as_deref().unwrap_or_default();
     let mut statuses = worst_per_name(checks);
     let foreign = |tx: &Tx, name: &str| {
-        tx.get::<v1::PrCheck>(&format!("check-{pr_id}-{name}"))
+        tx.get::<v1::PrCheck>(&check_id(pr_id, name))
             .is_some_and(|row| row.pr_id != pr_id || row.name != name)
     };
     let collided: Vec<&str> = statuses
@@ -313,9 +488,16 @@ fn apply(tx: &mut Tx, target: &Target, observed: &ForgePr) -> Result<Observed, R
         }
     }
     for (name, status) in &statuses {
-        let unchanged = tx
-            .get::<v1::PrCheck>(&format!("check-{pr_id}-{name}"))
-            .is_some_and(|row| row.status == Some(*status as i32) && row.head_sha == head);
+        let owned = |row: &v1::PrCheck| row.pr_id == pr_id && row.name == *name;
+        let legacy = tx
+            .get::<v1::PrCheck>(&legacy_check_id(pr_id, name))
+            .is_some_and(owned);
+        let unchanged = !legacy
+            && tx
+                .get::<v1::PrCheck>(&check_id(pr_id, name))
+                .is_some_and(|row| {
+                    owned(row) && row.status == Some(*status as i32) && row.head_sha == head
+                });
         if !unchanged {
             observe_check(tx, pr_id, name, head, *status)?;
         }
@@ -612,11 +794,22 @@ impl PrSync {
         };
     }
 
+    pub async fn credential_status(&self) -> ForgeCredentialStatus {
+        credential_status_in_vault(self.vault.as_ref(), GITHUB).await
+    }
+
     async fn token(&self) -> Option<ForgeToken> {
         match self.vault.get(&token_key(GITHUB)).await {
-            Ok(Some(bytes)) => std::str::from_utf8(&bytes)
-                .ok()
-                .map(|text| ForgeToken::new(text.trim_end_matches(['\r', '\n']))),
+            Ok(Some(bytes)) => {
+                let token = parse_vault_record(&bytes).map(|(token, _)| token);
+                if token.is_none() {
+                    tracing::warn!(
+                        forge = GITHUB,
+                        "stored forge credential is malformed; ignoring it"
+                    );
+                }
+                token
+            }
             Ok(None) => None,
             Err(error) => {
                 tracing::warn!(%error, "forge credential unavailable");
@@ -827,4 +1020,221 @@ pub fn spawn(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::DaemonConfig;
+    use crate::error::DaemonError;
+    use crate::mesh::credentials::{CredentialConfig, LeaseStore};
+    use crate::mesh::vault::MemoryVault;
+    use crate::state::SecretRef;
+
+    const TOKEN: &str = "ghp_UNITprovisioned0123456789";
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            let dir = base.join(format!("akort-pr-sync-{label}-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn token_file(&self, contents: &str) -> String {
+            let path = self.0.join("token");
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            path.to_str().unwrap().to_owned()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A vault whose every write fails, so a provisioning put never lands.
+    struct PutFails(MemoryVault);
+
+    impl SecretVault for PutFails {
+        fn put<'a>(&'a self, _: &'a str, _: &'a [u8]) -> crate::Io<'a, Result<(), DaemonError>> {
+            Box::pin(async { Err(DaemonError::Invalid("write refused".into())) })
+        }
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> crate::Io<'a, Result<Option<Zeroizing<Vec<u8>>>, DaemonError>> {
+            self.0.get(key)
+        }
+        fn delete<'a>(&'a self, key: &'a str) -> crate::Io<'a, Result<(), DaemonError>> {
+            self.0.delete(key)
+        }
+    }
+
+    fn github(secret: SecretRef) -> BTreeMap<String, SecretRef> {
+        BTreeMap::from([(GITHUB.to_owned(), secret)])
+    }
+
+    #[test]
+    fn check_ids_are_length_prefixed_and_disjoint_from_legacy() {
+        assert_eq!(check_id("pr-a", "b-ci"), "check:v2:4:pr-a:b-ci");
+        assert_ne!(check_id("pr-a", "b-ci"), check_id("pr-a-b", "ci"));
+        assert_ne!(check_id("a:b", "c"), check_id("a", "b:c"));
+        assert_eq!(
+            legacy_check_id("pr-a", "b-ci"),
+            legacy_check_id("pr-a-b", "ci")
+        );
+    }
+
+    #[test]
+    fn env_names_and_tokens_are_validated_without_echo() {
+        for good in ["GITHUB_TOKEN", "_x", "a1"] {
+            assert!(is_valid_env_name(good), "{good}");
+        }
+        for bad in ["", "1A", "ghp=pasted", "A-B", "É"] {
+            assert!(!is_valid_env_name(bad), "{bad}");
+        }
+        assert_eq!(validate_token(TOKEN), Ok(()));
+        for bad in [
+            "",
+            "ghp secret",
+            "ghp\tsecret",
+            "ghp\x07",
+            "ghp_é",
+            "ghp\nx",
+        ] {
+            let reason = validate_token(bad).expect_err(bad);
+            assert!(!reason.contains("ghp"), "{reason}");
+        }
+    }
+
+    fn parsed(bytes: &[u8]) -> Option<(String, ForgeCredentialSource)> {
+        parse_vault_record(bytes).map(|(token, source)| (token.expose().to_owned(), source))
+    }
+
+    #[test]
+    fn vault_records_parse_strictly_and_bare_tokens_fall_back() {
+        let env = vault_record("env:GH_TOKEN", "ghp_ok");
+        assert_eq!(
+            parsed(env.as_bytes()),
+            Some((
+                "ghp_ok".into(),
+                ForgeCredentialSource::Env("GH_TOKEN".into())
+            ))
+        );
+        let file = vault_record("file:/run/t", "ghp_ok");
+        assert_eq!(
+            parsed(file.as_bytes()),
+            Some((
+                "ghp_ok".into(),
+                ForgeCredentialSource::File("/run/t".into())
+            ))
+        );
+        assert_eq!(
+            parsed(b"ghp_ok\r\n"),
+            Some(("ghp_ok".into(), ForgeCredentialSource::Vault))
+        );
+        for malformed in [
+            &b"akort-forge-v1\nenv:GH_TOKEN"[..],
+            b"akort-forge-v1\nenv:GH_TOKEN\nghp_ok\nextra",
+            b"akort-forge-v1\nenv:GH_TOKEN\nghp_ok\n",
+            b"akort-forge-v1\nfile:rel\nghp_ok",
+            b"akort-forge-v1\nenv:1x\nghp_ok",
+            b"akort-forge-v1\njunk\nghp_ok",
+            b"akort-forge-v1\nenv:GH_TOKEN\nhas space",
+            b"akort-forge-v1\nenv:GH_TOKEN\n",
+            b"",
+            b"\n",
+            b"a b",
+            b"\xff",
+        ] {
+            assert_eq!(parsed(malformed), None, "{malformed:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_vault_nothing_provisions_and_status_says_so() {
+        let scratch = Scratch::new("no-vault");
+        let daemon = AkortDaemon::open(DaemonConfig::new(scratch.0.join("state"))).unwrap();
+        daemon
+            .mesh()
+            .replace_credentials(Arc::new(LeaseStore::new(None)));
+        let path = scratch.token_file(TOKEN);
+
+        let error = provision_forge_tokens(&daemon, &github(SecretRef::File(path)))
+            .await
+            .expect_err("no vault");
+        assert!(error.contains("vault is unavailable"), "{error}");
+        assert!(!error.contains(TOKEN));
+        assert_eq!(
+            github::credential_status(&daemon).await,
+            ForgeCredentialStatus::VaultUnavailable
+        );
+        assert_eq!(
+            forge_credential_status(&daemon, GITHUB).await,
+            ForgeCredentialStatus::VaultUnavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_put_leaves_the_prior_record_untouched() {
+        for prior in [Some("ghp_PRIORtoken"), None] {
+            let scratch = Scratch::new("put-fails");
+            let vault = Arc::new(PutFails(MemoryVault::new()));
+            if let Some(prior) = prior {
+                vault
+                    .0
+                    .put(&token_key(GITHUB), prior.as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let daemon = AkortDaemon::open(
+                DaemonConfig::new(scratch.0.join("state")).with_credentials(CredentialConfig {
+                    vault: Some(vault.clone()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let path = scratch.token_file(TOKEN);
+
+            let error = github::provision_token(&daemon, &SecretRef::File(path))
+                .await
+                .expect_err("put fails");
+            assert!(!error.contains(TOKEN), "{error}");
+            let stored = vault.0.get(&token_key(GITHUB)).await.unwrap();
+            assert_eq!(
+                stored.as_deref().map(|b| &b[..]),
+                prior.map(str::as_bytes),
+                "{prior:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn provisioning_writes_one_versioned_record() {
+        let scratch = Scratch::new("one-record");
+        let vault = Arc::new(MemoryVault::new());
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(scratch.0.join("state")).with_credentials(CredentialConfig {
+                vault: Some(vault.clone()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let path = scratch.token_file(&format!("{TOKEN}\n"));
+        github::provision_token(&daemon, &SecretRef::File(path.clone()))
+            .await
+            .unwrap();
+        let stored = vault.get(&token_key(GITHUB)).await.unwrap().unwrap();
+        assert_eq!(
+            &stored[..],
+            vault_record(&format!("file:{path}"), TOKEN).as_bytes()
+        );
+    }
 }
