@@ -821,5 +821,33 @@ async fn fetch_resolves_verify_manifest_from_configured_manifest_root_with_conta
     };
     assert_eq!(sym_err.code(), Code::PermissionDenied);
 
+    // Ancestor symlink inside a custom manifest_root path is also refused without following.
+    let nested_target = TestDir::new("art-fetch-verify-nested-target");
+    let nested_real = nested_target.path().join("manifests");
+    std::fs::create_dir_all(nested_real.join("sha256")).expect("nested sha256");
+    std::fs::write(
+        nested_real.join("sha256").join(&manifest_sha),
+        &manifest_bytes,
+    )
+    .expect("write nested manifest");
+    let anc_link = link_parent.path().join("anc-symlink");
+    std::os::unix::fs::symlink(nested_target.path(), &anc_link).expect("ancestor symlink");
+    let anc_cfg = akort_daemon::plan_engine::verify::VerifyConfig {
+        manifest_root: Some(anc_link.join("manifests")),
+        ..Default::default()
+    };
+    let anc_err = match akort_daemon::artifacts::fetch_artifact_with_verify_config(
+        &daemon,
+        &owner(),
+        &fetch_req("att-custom"),
+        &anc_cfg,
+    )
+    .await
+    {
+        Ok(_) => panic!("ancestor symlink in custom manifest_root must fail"),
+        Err(status) => status,
+    };
+    assert_eq!(anc_err.code(), Code::PermissionDenied);
+
     shutdown(daemon);
 }

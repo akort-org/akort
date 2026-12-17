@@ -202,28 +202,21 @@ pub async fn fetch_artifact_with_verify_config(
             expected_hex,
             declared_size,
         } => {
-            let (store_root, store_segments, check_root_symlink): (
-                PathBuf,
-                &'static [&'static str],
-                bool,
-            ) = match kind {
+            let (store_root, store_segments): (PathBuf, &'static [&'static str]) = match kind {
                 DiskStoreKind::VerifyManifest => match verify.manifest_root.as_deref() {
-                    Some(custom_root) => (custom_root.to_path_buf(), &["sha256"], true),
+                    Some(custom_root) => (custom_root.to_path_buf(), &["sha256"]),
                     None => (
                         daemon.state_dir().to_path_buf(),
                         &["verify", "manifests", "sha256"],
-                        false,
                     ),
                 },
-                DiskStoreKind::ArtifactBlob => (
-                    daemon.state_dir().to_path_buf(),
-                    &["artifacts", "sha256"],
-                    false,
-                ),
+                DiskStoreKind::ArtifactBlob => {
+                    (daemon.state_dir().to_path_buf(), &["artifacts", "sha256"])
+                }
             };
             let leaf = expected_hex.clone();
             let bytes = tokio::task::spawn_blocking(move || {
-                read_store_blob(&store_root, store_segments, check_root_symlink, &leaf)
+                read_store_blob(&store_root, store_segments, &leaf)
             })
             .await
             .map_err(|_| Status::internal("artifact read worker aborted"))??;
@@ -285,11 +278,54 @@ pub async fn fetch_artifact_with_verify_config(
     Ok(Box::pin(stream))
 }
 
+/// Walks `store_root` strictly from `/` using `O_NOFOLLOW | O_DIRECTORY` on every component
+/// with no pre-check `symlink_metadata` or `canonicalize`, eliminating check/use gaps and
+/// ancestor-symlink following.
+#[cfg(unix)]
+fn open_root_nofollow(store_root: &Path) -> Result<std::os::fd::OwnedFd, Status> {
+    use std::path::Component;
+
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+
+    if store_root.as_os_str().is_empty() || !store_root.is_absolute() {
+        return Err(Status::permission_denied(
+            "artifact store root must be an absolute normalized path",
+        ));
+    }
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = openat(CWD, "/", dir_flags, Mode::empty())
+        .map_err(|_| Status::data_loss("artifact store root unreadable"))?;
+    for component in store_root.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                dir = match openat(&dir, name, dir_flags, Mode::empty()) {
+                    Ok(fd) => fd,
+                    Err(rustix::io::Errno::NOENT) => {
+                        return Err(Status::not_found("artifact bytes not found"));
+                    }
+                    Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                        return Err(Status::permission_denied(
+                            "artifact store symlink or non-directory refused",
+                        ));
+                    }
+                    Err(_) => return Err(Status::data_loss("artifact store directory unreadable")),
+                };
+            }
+            _ => {
+                return Err(Status::permission_denied(
+                    "artifact store root must be normalized",
+                ));
+            }
+        }
+    }
+    Ok(dir)
+}
+
 #[cfg(unix)]
 fn read_store_blob(
     store_root: &Path,
     store_segments: &[&str],
-    check_root_symlink: bool,
     digest_hex: &str,
 ) -> Result<Vec<u8>, Status> {
     use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
@@ -300,29 +336,7 @@ fn read_store_blob(
     if validate_sha256("digest", digest_hex).is_err() {
         return Err(Status::data_loss("malformed stored artifact digest"));
     }
-    if check_root_symlink {
-        match std::fs::symlink_metadata(store_root) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                return Err(Status::permission_denied(
-                    "artifact store root symlink or non-directory refused",
-                ));
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Err(Status::not_found("artifact bytes not found"));
-            }
-            Err(_) => return Err(Status::not_found("artifact store unavailable")),
-        }
-    }
-    let root = match std::fs::canonicalize(store_root) {
-        Ok(path) => path,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Err(Status::not_found("artifact bytes not found"));
-        }
-        Err(_) => return Err(Status::not_found("artifact store unavailable")),
-    };
-    let mut dir = crate::docs::open_root(&root)
-        .map_err(|_| Status::permission_denied("artifact store root refused"))?;
+    let mut dir = open_root_nofollow(store_root)?;
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     for segment in store_segments {
         dir = match openat(&dir, *segment, dir_flags, Mode::empty()) {
@@ -380,7 +394,6 @@ fn read_store_blob(
 fn read_store_blob(
     _store_root: &Path,
     _store_segments: &[&str],
-    _check_root_symlink: bool,
     _digest_hex: &str,
 ) -> Result<Vec<u8>, Status> {
     // Fail closed until native OS handle containment lands in `w4c-win-adapters-bridge`.

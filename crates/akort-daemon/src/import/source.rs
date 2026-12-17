@@ -304,14 +304,14 @@ fn parse_session(bytes: &[u8]) -> Result<Vec<SessionTurn>, Rejection> {
         if text.trim().is_empty() {
             continue;
         }
-        let text = scrub_session_text(&text);
+        let scrubbed = scrub_session_text(&text);
         if turns.len() == MAX_SESSION_TURNS {
             return Err(issue(IssueCode::SliceTooLarge));
         }
         turns.push(SessionTurn {
             assistant,
-            text: clip(text, MAX_TURN_BYTES),
-            scrubbed: true,
+            text: clip(scrubbed.text, MAX_TURN_BYTES),
+            scrubbed: scrubbed.fully_scrubbed,
         });
     }
     if turns.is_empty() {
@@ -360,17 +360,28 @@ const TOKEN_PREFIXES: [&str; 11] = [
     "tok_",
 ];
 
-/// Scrubs credentials, sensitive assignments, structured password/token fields, bearer tokens,
-/// private keys, and URL userinfo from imported session text.
-pub(crate) fn scrub_session_text(text: &str) -> String {
-    let without_pem = scrub_pem_private_keys(text);
-    let without_bearers = crate::harness::pool::redact_bearers(&without_pem);
-    let without_userinfo = scrub_url_userinfo(&without_bearers);
-    let without_structured = scrub_structured_credentials(&without_userinfo);
-    scrub_credential_shapes(&without_structured)
+/// Result of scrubbing imported session text; `fully_scrubbed` is `false` whenever truncated or
+/// malformed sensitive structures prevent proving complete redaction.
+pub(crate) struct ScrubOutcome {
+    pub text: String,
+    pub fully_scrubbed: bool,
 }
 
-fn scrub_pem_private_keys(text: &str) -> String {
+/// Scrubs credentials, sensitive assignments, structured password/token fields, bearer tokens,
+/// private keys, and URL userinfo from imported session text.
+pub(crate) fn scrub_session_text(text: &str) -> ScrubOutcome {
+    let (without_pem, pem_complete) = scrub_pem_private_keys(text);
+    let without_bearers = crate::harness::pool::redact_bearers(&without_pem);
+    let without_userinfo = scrub_url_userinfo(&without_bearers);
+    let structured = scrub_structured_credentials(&without_userinfo);
+    let final_text = scrub_credential_shapes(&structured.text);
+    ScrubOutcome {
+        text: final_text,
+        fully_scrubbed: pem_complete && structured.fully_scrubbed,
+    }
+}
+
+fn scrub_pem_private_keys(text: &str) -> (String, bool) {
     const BEGIN_PREFIX: &str = "-----BEGIN ";
     const PRIVATE_KEY_MARKER: &str = "PRIVATE KEY-----";
     const END_PREFIX: &str = "-----END ";
@@ -399,11 +410,11 @@ fn scrub_pem_private_keys(text: &str) -> String {
                 continue;
             }
         }
-        // Truncated PEM private key block without a closing footer: redact through EOF.
-        return out;
+        // Truncated PEM private key block without a closing footer: redact through EOF and fail closed.
+        return (out, false);
     }
     out.push_str(rest);
-    out
+    (out, true)
 }
 
 fn scrub_url_userinfo(text: &str) -> String {
@@ -510,58 +521,106 @@ fn scan_unquoted_value(bytes: &[u8], start: usize, stop_at_space: bool) -> usize
     i
 }
 
-/// Redacts `KEY=value`, `--flag value`, JSON `"key": "value"`, YAML `key: value`, and
-/// sensitive HTTP headers (`Authorization:`, `X-Api-Key:`, `Cookie:`) for sensitive key names.
-fn scrub_structured_credentials(text: &str) -> String {
+const fn is_json_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// Emits a redacted quoted value starting at `val_start` (whose byte is `quote`); returns
+/// `(next_index, terminated)`. Unterminated quoted values are redacted through EOF and report
+/// `terminated = false` so callers fail closed on scrub completeness.
+fn redact_quoted_value(
+    text: &str,
+    bytes: &[u8],
+    val_start: usize,
+    out: &mut String,
+) -> (usize, bool) {
+    let vq = bytes[val_start];
+    let val_end = scan_quoted_value(bytes, val_start, vq);
+    let terminated = val_end > val_start + 1 && bytes[val_end - 1] == vq;
+    if !terminated {
+        out.push(vq as char);
+        out.push_str(REDACTED);
+        return (val_end, false);
+    }
+    let inner = &text[val_start + 1..val_end - 1];
+    if inner.is_empty() {
+        out.push_str(&text[val_start..val_end]);
+    } else {
+        out.push(vq as char);
+        out.push_str(REDACTED);
+        out.push(vq as char);
+    }
+    (val_end, true)
+}
+
+/// Redacts `KEY=value`, `--flag value`, JSON `"key": "value"` (including multiline whitespace),
+/// YAML `key: value`, and sensitive HTTP headers (`Authorization:`, `X-Api-Key:`, `Cookie:`) for
+/// sensitive key names. Sets `fully_scrubbed = false` if a sensitive field's value is truncated
+/// or malformed.
+fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
+    let mut fully_scrubbed = true;
     let mut i = 0;
 
     while i < bytes.len() {
-        // 1. Quoted key in JSON/YAML: `"key": value` or `'key': value`
+        // 1. Quoted key in JSON/YAML: `"key" <ws> : <ws> value` or `'key' <ws> : <ws> value`
         if matches!(bytes[i], b'"' | b'\'') {
             let quote = bytes[i];
             let key_end_with_quote = scan_quoted_value(bytes, i, quote);
             if key_end_with_quote > i + 2 && bytes[key_end_with_quote - 1] == quote {
                 let key = &text[i + 1..key_end_with_quote - 1];
                 let mut j = key_end_with_quote;
-                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                while j < bytes.len() && is_json_ws(bytes[j]) {
                     j += 1;
                 }
                 if j < bytes.len() && bytes[j] == b':' && is_sensitive_key_name(key) {
                     let mut val_start = j + 1;
-                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                    while val_start < bytes.len() && is_json_ws(bytes[val_start]) {
                         val_start += 1;
                     }
-                    if val_start < bytes.len() {
-                        if matches!(bytes[val_start], b'"' | b'\'') {
-                            let vq = bytes[val_start];
-                            let val_end = scan_quoted_value(bytes, val_start, vq);
-                            let inner = if val_end > val_start + 1 && bytes[val_end - 1] == vq {
-                                &text[val_start + 1..val_end - 1]
-                            } else {
-                                &text[val_start + 1..val_end]
-                            };
+                    if val_start >= bytes.len() {
+                        fully_scrubbed = false;
+                        out.push_str(&text[i..]);
+                        break;
+                    }
+                    if matches!(bytes[val_start], b'"' | b'\'') {
+                        out.push_str(&text[i..val_start]);
+                        let (val_end, terminated) =
+                            redact_quoted_value(text, bytes, val_start, &mut out);
+                        if !terminated {
+                            fully_scrubbed = false;
+                        }
+                        i = val_end;
+                        continue;
+                    } else if matches!(bytes[val_start], b'{' | b'[') {
+                        // Composite value under a sensitive key: advance past `{`/`[` so nested
+                        // keys still scrub, but mark unverified unless closed empty `{}`/`[]`.
+                        let mut k = val_start + 1;
+                        while k < bytes.len() && is_json_ws(bytes[k]) {
+                            k += 1;
+                        }
+                        let closing = if bytes[val_start] == b'{' { b'}' } else { b']' };
+                        if !(k < bytes.len() && bytes[k] == closing) {
+                            fully_scrubbed = false;
+                        }
+                        out.push_str(&text[i..=val_start]);
+                        i = val_start + 1;
+                        continue;
+                    } else {
+                        let val_end = scan_unquoted_value(bytes, val_start, true);
+                        let raw_val = &text[val_start..val_end];
+                        if raw_val.is_empty() {
+                            fully_scrubbed = false;
                             out.push_str(&text[i..val_start]);
-                            if inner.is_empty() {
-                                out.push_str(&text[val_start..val_end]);
-                            } else {
-                                out.push(vq as char);
-                                out.push_str(REDACTED);
-                                out.push(vq as char);
-                            }
+                            i = val_start;
+                            continue;
+                        }
+                        if !matches!(raw_val, "null" | "true" | "false") {
+                            out.push_str(&text[i..val_start]);
+                            out.push_str(REDACTED);
                             i = val_end;
                             continue;
-                        } else if !matches!(bytes[val_start], b'{' | b'[' | b'\n' | b'\r') {
-                            let val_end = scan_unquoted_value(bytes, val_start, true);
-                            let raw_val = &text[val_start..val_end];
-                            if !raw_val.is_empty() && !matches!(raw_val, "null" | "true" | "false")
-                            {
-                                out.push_str(&text[i..val_start]);
-                                out.push_str(REDACTED);
-                                i = val_end;
-                                continue;
-                            }
                         }
                     }
                 }
@@ -584,12 +643,12 @@ fn scrub_structured_credentials(text: &str) -> String {
                 if bytes[key_end] == b'=' {
                     let val_start = key_end + 1;
                     if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
-                        let vq = bytes[val_start];
-                        let val_end = scan_quoted_value(bytes, val_start, vq);
                         out.push_str(&text[i..val_start]);
-                        out.push(vq as char);
-                        out.push_str(REDACTED);
-                        out.push(vq as char);
+                        let (val_end, terminated) =
+                            redact_quoted_value(text, bytes, val_start, &mut out);
+                        if !terminated {
+                            fully_scrubbed = false;
+                        }
                         i = val_end;
                         continue;
                     } else if val_start < bytes.len() && !bytes[val_start].is_ascii_whitespace() {
@@ -603,27 +662,25 @@ fn scrub_structured_credentials(text: &str) -> String {
                     }
                 }
 
-                // 2b. `password: value` or HTTP header `X-Api-Key: value` / `Authorization: ...`
+                // 2b. `password: value` (single or multiline) or HTTP header `X-Api-Key: value`
                 if bytes[key_end] == b':'
                     && key_end + 1 < bytes.len()
-                    && matches!(bytes[key_end + 1], b' ' | b'\t')
+                    && is_json_ws(bytes[key_end + 1])
                 {
                     let mut val_start = key_end + 1;
-                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                    while val_start < bytes.len() && is_json_ws(bytes[val_start]) {
                         val_start += 1;
                     }
                     if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
-                        let vq = bytes[val_start];
-                        let val_end = scan_quoted_value(bytes, val_start, vq);
                         out.push_str(&text[i..val_start]);
-                        out.push(vq as char);
-                        out.push_str(REDACTED);
-                        out.push(vq as char);
+                        let (val_end, terminated) =
+                            redact_quoted_value(text, bytes, val_start, &mut out);
+                        if !terminated {
+                            fully_scrubbed = false;
+                        }
                         i = val_end;
                         continue;
-                    } else if val_start < bytes.len()
-                        && !matches!(bytes[val_start], b'{' | b'[' | b'\n' | b'\r')
-                    {
+                    } else if val_start < bytes.len() && !matches!(bytes[val_start], b'{' | b'[') {
                         let header_line = matches!(
                             key.to_ascii_uppercase().as_str(),
                             "AUTHORIZATION" | "PROXY-AUTHORIZATION" | "COOKIE" | "SET-COOKIE"
@@ -656,12 +713,12 @@ fn scrub_structured_credentials(text: &str) -> String {
                         val_start += 1;
                     }
                     if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
-                        let vq = bytes[val_start];
-                        let val_end = scan_quoted_value(bytes, val_start, vq);
                         out.push_str(&text[i..val_start]);
-                        out.push(vq as char);
-                        out.push_str(REDACTED);
-                        out.push(vq as char);
+                        let (val_end, terminated) =
+                            redact_quoted_value(text, bytes, val_start, &mut out);
+                        if !terminated {
+                            fully_scrubbed = false;
+                        }
                         i = val_end;
                         continue;
                     } else if val_start < bytes.len()
@@ -688,7 +745,10 @@ fn scrub_structured_credentials(text: &str) -> String {
         i += ch.len_utf8();
     }
 
-    out
+    ScrubOutcome {
+        text: out,
+        fully_scrubbed,
+    }
 }
 
 /// Excludes `=` so `KEY=sk-...` splits at `=` and still matches recognized token prefixes.

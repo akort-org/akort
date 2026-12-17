@@ -430,8 +430,15 @@ fn create_transcript(
 ) -> (v1::Ref, Vec<v1::Ref>) {
     let thread_id = format!("{IMPORT_THREAD_PREFIX}{import_id}");
     let turn_id = format!("turn-{thread_id}");
-    // Only mark the thread scrubbed when every parsed turn passed through the source scrubber.
-    let all_scrubbed = !turns.is_empty() && turns.iter().all(|turn| turn.scrubbed);
+    let scrubbed_turns: Vec<source::ScrubOutcome> = turns
+        .iter()
+        .map(|turn| source::scrub_session_text(&turn.text))
+        .collect();
+    // Only mark the thread scrubbed when every parsed turn passed through both source and commit
+    // scrubbing without unresolved/truncated sensitive structures.
+    let all_scrubbed = !turns.is_empty()
+        && turns.iter().all(|turn| turn.scrubbed)
+        && scrubbed_turns.iter().all(|outcome| outcome.fully_scrubbed);
     let author_id = encode_imported_author(&ImportedThreadScope {
         import_id: import_id.to_owned(),
         creator: creator.to_owned(),
@@ -439,7 +446,7 @@ fn create_transcript(
         scrubbed: all_scrubbed,
     });
     let mut created = Vec::with_capacity(turns.len());
-    for (index, turn) in turns.iter().enumerate() {
+    for (index, (turn, scrubbed)) in turns.iter().zip(scrubbed_turns).enumerate() {
         let id = tx.next_id(TRANSCRIPT);
         let item_ref = tx.make_ref(TRANSCRIPT, &id, 1);
         let (role, label) = if turn.assistant {
@@ -461,7 +468,7 @@ fn create_transcript(
             occurred_at: Some(ts(tx.now)),
             body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
                 author_id: author_id.clone(),
-                text: source::scrub_session_text(&turn.text),
+                text: scrubbed.text,
                 continuation_ref: None,
                 author_role: Some(role as i32),
                 author_label: Some(label.to_owned()),

@@ -1677,3 +1677,121 @@ async fn session_import_scrubs_env_assignments_and_structured_password_fields() 
     }
     shutdown(daemon);
 }
+
+#[tokio::test]
+async fn session_import_scrubs_multiline_json_password_and_keeps_unparseable_sensitive_text_private()
+ {
+    let (_dir, daemon) = seeded("import-scrub-multiline");
+    let source = TestDir::new("import-scrub-multiline-src");
+    let service = AkortService::new(daemon.clone());
+
+    // 1. Valid multiline JSON with value on the next line must be scrubbed and remain visible.
+    let multiline = source.path().join("multiline.jsonl");
+    let multiline_secret = "opaque-multiline-json-secret-42";
+    std::fs::write(
+        &multiline,
+        format!(
+            "{{\"role\":\"user\",\"content\":\"{{\\n  \\\"password\\\":\\n    \\\"{multiline_secret}\\\",\\n  \\\"label\\\": \\\"visible-ok\\\"\\n}}\"}}\n"
+        ),
+    )
+    .expect("write multiline");
+
+    let id = import_id(&preview_as(&daemon, &owner(), "session", &canonical(&multiline)).await);
+    assert_accepted(&stage(&daemon, &id).await);
+    let committed = commit(&daemon, &id).await;
+    assert_accepted(&committed);
+    let thread = committed.result.expect("thread ref");
+
+    let owner_rows = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner sees fully scrubbed multiline json")
+        .into_inner()
+        .rows;
+    assert_eq!(owner_rows.len(), 1);
+    let text = match owner_rows[0].body.as_ref() {
+        Some(v1::transcript_item::Body::Text(seg)) => seg.text.as_str(),
+        other => panic!("expected text segment: {other:?}"),
+    };
+    assert!(
+        !text.contains(multiline_secret),
+        "multiline JSON password survived scrubbing: {text}"
+    );
+    assert!(text.contains("visible-ok"), "non-secret preserved: {text}");
+
+    // 2. Unparseable / truncated sensitive JSON value cannot prove full scrub -> stays private.
+    let truncated = source.path().join("truncated.jsonl");
+    let truncated_secret = "opaque-truncated-secret-99";
+    std::fs::write(
+        &truncated,
+        format!(
+            "{{\"role\":\"user\",\"content\":\"{{\\\"password\\\": \\\"{truncated_secret}\"}}\n"
+        ),
+    )
+    .expect("write truncated");
+
+    let tid = import_id(&preview_as(&daemon, &owner(), "session", &canonical(&truncated)).await);
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &tid,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    let trunc_committed = commit(&daemon, &tid).await;
+    assert_accepted(&trunc_committed);
+    let trunc_thread = trunc_committed.result.expect("truncated thread ref");
+
+    // Stored text is still redacted, AND scrub status is false so transcript stays hidden from visibility.
+    let stored = daemon.read(|s| {
+        s.rows::<v1::TranscriptItem>()
+            .values()
+            .find(|item| item.thread_id == trunc_thread.id)
+            .cloned()
+            .expect("stored truncated row")
+    });
+    let Some(v1::transcript_item::Body::Text(seg)) = stored.body.as_ref() else {
+        panic!("expected text body");
+    };
+    assert!(
+        !seg.text.contains(truncated_secret),
+        "truncated secret must still be redacted in storage: {}",
+        seg.text
+    );
+    let parsed_scope =
+        akort_daemon::import::parse_imported_author(&seg.author_id).expect("import scope metadata");
+    assert!(
+        !parsed_scope.scrubbed,
+        "truncated sensitive value must not be marked fully scrubbed"
+    );
+
+    let hidden_rows = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(None),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner list_transcript")
+        .into_inner()
+        .rows;
+    assert!(
+        hidden_rows
+            .iter()
+            .all(|item| item.thread_id != trunc_thread.id),
+        "import with unverified scrub status must stay out of host-wide transcript visibility"
+    );
+
+    shutdown(daemon);
+}
