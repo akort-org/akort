@@ -2485,8 +2485,10 @@ pub(super) mod dispatch_tests {
             let (daemon, owner) = (&daemon, &owner);
             async move { dispatch_mcp_tool(daemon, owner, McpTool::PlanManage, access, &args).await }
         };
-        let routed = call(Access::Full, adopt_args()).await.expect_err("seam");
-        assert_eq!(routed.code(), "UNSUPPORTED");
+        let routed = call(Access::Full, adopt_args())
+            .await
+            .expect_err("unknown agent");
+        assert_eq!(routed.code(), "NOT_FOUND");
         for access in [Access::Subtree, Access::ReadOnly] {
             let denied = call(access, adopt_args()).await.expect_err("full only");
             assert_eq!(denied.code(), "PERMISSION_DENIED", "{access:?}");
@@ -2514,7 +2516,7 @@ pub(super) mod dispatch_tests {
     }
 
     #[tokio::test]
-    async fn read_transcript_validates_bounds_then_fails_closed_for_every_actor() {
+    async fn read_transcript_validates_bounds_before_authorizing_the_read() {
         use akort_proto::{MAX_TRANSCRIPT_READ_ITEMS, MAX_TRANSCRIPT_READ_TOKENS};
         let (daemon, dir) = open_daemon("read-transcript");
         let lead = Actor::agent(
@@ -2558,13 +2560,14 @@ pub(super) mod dispatch_tests {
             json!({ "tail": MAX_TRANSCRIPT_READ_ITEMS }),
             json!({ "after_ordinal": 0 }),
         ];
-        for actor in [Actor::owner(), lead] {
-            for extra in valid_cases.clone() {
-                let err = call(&actor, transcript_args(extra.clone()))
-                    .await
-                    .expect_err("fail closed until the cross-read lane lands");
-                assert_eq!(err.code(), "PERMISSION_DENIED", "{extra}");
-            }
+        for extra in valid_cases.clone() {
+            call(&Actor::owner(), transcript_args(extra.clone()))
+                .await
+                .unwrap_or_else(|err| panic!("owner read {extra}: {}", err.code()));
+            let err = call(&lead, transcript_args(extra.clone()))
+                .await
+                .expect_err("an inactive lead is denied after bounds pass");
+            assert_eq!(err.code(), "PERMISSION_DENIED", "{extra}");
         }
         let by_thread = json!({ "action": "read_transcript", "thread_id": "thread-x" });
         let err = call(&Actor::owner(), by_thread).await.expect_err("denied");
