@@ -20,7 +20,37 @@ pub(crate) use source::hooks;
 use source::{Scan, SourceKind};
 pub use source::{Uncontained, contained_path, contained_repo};
 use store::{ImportRecord, ImportRow, State};
-pub use store::{list_items, list_manifests};
+pub use store::{list_items, list_items_with_cut, list_manifests, list_manifests_with_cut};
+
+pub const IMPORT_THREAD_PREFIX: &str = "import-";
+const IMPORT_AUTHOR_PREFIX: &str = "import:v1:";
+
+/// Canonical scope metadata carried by every scrubbed imported session `TranscriptItem`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ImportedThreadScope {
+    pub import_id: String,
+    pub creator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
+    pub scrubbed: bool,
+}
+
+pub fn encode_imported_author(scope: &ImportedThreadScope) -> String {
+    let json = serde_json::to_string(scope).unwrap_or_default();
+    format!("{IMPORT_AUTHOR_PREFIX}{json}")
+}
+
+pub fn parse_imported_author(author_id: &str) -> Option<ImportedThreadScope> {
+    let raw = author_id.strip_prefix(IMPORT_AUTHOR_PREFIX)?;
+    let scope: ImportedThreadScope = serde_json::from_str(raw).ok()?;
+    if scope.import_id.is_empty()
+        || scope.creator.is_empty()
+        || scope.mission_id.as_deref().is_some_and(str::is_empty)
+    {
+        return None;
+    }
+    Some(scope)
+}
 
 const MANIFESTS: &str = "imports";
 const ITEMS: &str = "import_items";
@@ -110,6 +140,12 @@ pub(crate) fn preview_import(
     if !source::unchanged(kind, &scan.path, &scan.fingerprint) {
         return Err(revision_conflict(0));
     }
+    let mission_id = requested_mission(&request.meta);
+    if let Some(ref mid) = mission_id
+        && tx.get::<v1::Mission>(mid).is_none()
+    {
+        return Err(not_found());
+    }
     let id = tx.next_id("import");
     let duplicate = has_copy(tx, kind, &scan.path)?;
     let record = ImportRecord {
@@ -131,6 +167,7 @@ pub(crate) fn preview_import(
         duplicate_policy: None,
         fingerprint: Some(scan.fingerprint),
         created: Vec::new(),
+        mission_id,
     };
     let row = ImportRow {
         id,
@@ -178,6 +215,20 @@ pub(crate) fn commit_import(
     let mut row = load_manifest(tx, request.manifest_ref.as_ref())?;
     let from = advance(&mut row, &request.meta, State::Committed)?;
     let scan = fence(&row, scan)?;
+    if let Some(commit_mission) = requested_mission(&request.meta) {
+        match row.record.mission_id.as_deref() {
+            Some(preview_mission) if preview_mission != commit_mission => {
+                return Err(invalid());
+            }
+            Some(_) => {}
+            None => row.record.mission_id = Some(commit_mission),
+        }
+    }
+    if let Some(ref mid) = row.record.mission_id
+        && tx.get::<v1::Mission>(mid).is_none()
+    {
+        return Err(not_found());
+    }
     let keep_both = row.record.duplicate_policy == Some(v1::DuplicatePolicy::KeepBoth as i32);
     if has_copy(tx, row.kind, &row.path)? && !keep_both {
         for item in &mut row.record.items {
@@ -187,7 +238,13 @@ pub(crate) fn commit_import(
     }
     let (copy, created) = match row.kind {
         SourceKind::Repo => create_project(tx, &row.path)?,
-        SourceKind::Session => create_transcript(tx, &row.id, &scan.turns),
+        SourceKind::Session => create_transcript(
+            tx,
+            &row.id,
+            &row.actor,
+            row.record.mission_id.as_deref(),
+            &scan.turns,
+        ),
     };
     row.record.created = created;
     for item in &mut row.record.items {
@@ -355,16 +412,41 @@ fn create_project(tx: &mut Tx, path: &str) -> Result<(v1::Ref, Vec<v1::Ref>), Re
     Ok((project_ref.clone(), vec![project_ref]))
 }
 
-/// Inert, read-only transcript on a thread no agent owns, so nothing can send to, resume or run it.
+fn requested_mission(meta: &Option<v1::CommandMeta>) -> Option<String> {
+    meta.as_ref()
+        .and_then(|meta| meta.target.as_ref())
+        .and_then(|target| target.mission_id.as_deref())
+        .filter(|mission_id| !mission_id.is_empty())
+        .map(str::to_owned)
+}
+
+/// Inert, read-only, scrubbed transcript scoped to its import's creator and optional mission.
 fn create_transcript(
     tx: &mut Tx,
     import_id: &str,
+    creator: &str,
+    mission_id: Option<&str>,
     turns: &[source::SessionTurn],
 ) -> (v1::Ref, Vec<v1::Ref>) {
-    let thread_id = format!("import-{import_id}");
+    let thread_id = format!("{IMPORT_THREAD_PREFIX}{import_id}");
     let turn_id = format!("turn-{thread_id}");
+    let scrubbed_turns: Vec<source::ScrubOutcome> = turns
+        .iter()
+        .map(|turn| source::scrub_session_text(&turn.text))
+        .collect();
+    // Only mark the thread scrubbed when every parsed turn passed through both source and commit
+    // scrubbing without unresolved/truncated sensitive structures.
+    let all_scrubbed = !turns.is_empty()
+        && turns.iter().all(|turn| turn.scrubbed)
+        && scrubbed_turns.iter().all(|outcome| outcome.fully_scrubbed);
+    let author_id = encode_imported_author(&ImportedThreadScope {
+        import_id: import_id.to_owned(),
+        creator: creator.to_owned(),
+        mission_id: mission_id.map(str::to_owned),
+        scrubbed: all_scrubbed,
+    });
     let mut created = Vec::with_capacity(turns.len());
-    for (index, turn) in turns.iter().enumerate() {
+    for (index, (turn, scrubbed)) in turns.iter().zip(scrubbed_turns).enumerate() {
         let id = tx.next_id(TRANSCRIPT);
         let item_ref = tx.make_ref(TRANSCRIPT, &id, 1);
         let (role, label) = if turn.assistant {
@@ -385,8 +467,8 @@ fn create_transcript(
             ordinal: index as u64 + 1,
             occurred_at: Some(ts(tx.now)),
             body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
-                author_id: format!("import:{import_id}"),
-                text: turn.text.clone(),
+                author_id: author_id.clone(),
+                text: scrubbed.text,
                 continuation_ref: None,
                 author_role: Some(role as i32),
                 author_label: Some(label.to_owned()),

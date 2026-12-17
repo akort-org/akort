@@ -580,14 +580,16 @@ fn bound_to_subscription(
 }
 
 /// Every subscribe and resubscribe, replay included, is admitted on its own fresh proof.
-/// `None` is a caller that carries no proof.
+/// Returns the revocation/expiry gate (if proof-gated) plus the verified subscriber `Actor`
+/// whose principal governs import transcript visibility (for relayed reads, the proof's verified
+/// principal, never the relaying transport peer).
 async fn admit(
     daemon: &Arc<AkortDaemon>,
     ctx: &ConnCtx,
     actor: &Actor,
     request: &v1::SubscribeRequest,
     served: &Served,
-) -> Result<Option<Arc<Gate>>, Status> {
+) -> Result<(Option<Arc<Gate>>, Actor), Status> {
     let sha256 = subscribe_sha256(request);
     let read = ReadRequest {
         method: SYNC_EVENTS_METHOD,
@@ -596,7 +598,7 @@ async fn admit(
         scope_digest: &subscribe_request_scope_digest(request),
     };
     let authorized = match served {
-        Served::Here if !proof_required(daemon, ctx, actor) => return Ok(None),
+        Served::Here if !proof_required(daemon, ctx, actor) => return Ok((None, actor.clone())),
         Served::Here => {
             let proof = request
                 .read_proof
@@ -634,6 +636,13 @@ async fn admit(
             }
         }
     };
+    let subscriber = match served {
+        Served::Here => Actor::device(
+            authorized.principal_id.clone(),
+            authorized.device_id.clone(),
+        ),
+        Served::Peer => actor.clone(),
+    };
     // On the gateway path `authorized` is the gateway's own proof; the relayed destination
     // `read_proof` expires separately and the stream must not outlive either. It was verified, so
     // an unreadable expiry cannot happen; it fails closed as already expired.
@@ -649,7 +658,7 @@ async fn admit(
         ),
     };
     Gate::new(daemon, &authorized, destination_expires_at_ms)
-        .map(Some)
+        .map(|gate| (Some(gate), subscriber))
         .ok_or_else(|| Status::permission_denied("read access changed"))
 }
 
@@ -729,13 +738,14 @@ async fn run<S>(
                             }
                             existing.halt();
                         }
-                        let gate = match admit(&daemon, &ctx, &actor, &request, &served).await {
-                            Ok(gate) => gate,
-                            Err(status) => {
-                                fail(&out, status).await;
-                                break;
-                            }
-                        };
+                        let (gate, subscriber) =
+                            match admit(&daemon, &ctx, &actor, &request, &served).await {
+                                Ok(admitted) => admitted,
+                                Err(status) => {
+                                    fail(&out, status).await;
+                                    break;
+                                }
+                            };
                         let guard = gate.clone().map(|gate| {
                             let clock = daemon.mesh().clock().clone();
                             let lapsed = lapsed_tx.clone();
@@ -753,6 +763,7 @@ async fn run<S>(
                             Served::Here => tokio::spawn(serve_interest(
                                 daemon.clone(),
                                 actor.device.clone(),
+                                subscriber,
                                 request,
                                 sink,
                             )),
@@ -851,9 +862,61 @@ async fn serve_upstream(daemon: Arc<AkortDaemon>, mut request: v1::SubscribeRequ
     }
 }
 
+async fn resolve_stream_viewer<'a>(
+    daemon: &AkortDaemon,
+    subscriber: &'a Actor,
+) -> Option<crate::authz::Viewer<'a>> {
+    let (role, allow) = match &subscriber.kind {
+        ActorKind::Agent { role_key, .. } => {
+            let role_key = role_key.clone();
+            daemon
+                .store
+                .read_sql(move |conn| {
+                    Ok((
+                        crate::authz::effective_role_class(conn, &role_key),
+                        crate::authz::role_allowlist(conn, &role_key),
+                    ))
+                })
+                .await
+                .ok()?
+        }
+        _ => (None, None),
+    };
+    Some(crate::authz::Viewer::new(subscriber, role, allow))
+}
+
+fn event_has_imported_transcript(event: &v1::Event) -> bool {
+    matches!(
+        event.change.as_ref(),
+        Some(Change::TranscriptItem(item))
+            if item.thread_id.starts_with(crate::import::IMPORT_THREAD_PREFIX)
+    )
+}
+
+fn imported_event_visible_with_viewer(
+    daemon: &AkortDaemon,
+    viewer: Option<&crate::authz::Viewer<'_>>,
+    event: &v1::Event,
+) -> bool {
+    let Some(Change::TranscriptItem(item)) = event.change.as_ref() else {
+        return true;
+    };
+    if !item
+        .thread_id
+        .starts_with(crate::import::IMPORT_THREAD_PREFIX)
+    {
+        return true;
+    }
+    let Some(viewer) = viewer else {
+        return false;
+    };
+    daemon.read(|state| crate::authz::imported_transcript_item_visible_to(state, viewer, item))
+}
+
 async fn serve_interest(
     daemon: Arc<AkortDaemon>,
     device_id: String,
+    subscriber: Actor,
     request: v1::SubscribeRequest,
     out: Sink,
 ) {
@@ -861,7 +924,13 @@ async fn serve_interest(
     let generation = request.generation;
     // Subscribe before reading the head so no commit between the two is missed.
     let mut live = daemon.store.events.subscribe();
-    if daemon.is_device_revoked(&device_id) {
+    let revoked = || {
+        daemon.is_device_revoked(&device_id)
+            || (!subscriber.device.is_empty()
+                && subscriber.device != device_id
+                && daemon.is_device_revoked(&subscriber.device))
+    };
+    if revoked() {
         return;
     }
     let head = daemon.head();
@@ -909,7 +978,7 @@ async fn serve_interest(
     };
     let mut last = start;
     while last < head {
-        if daemon.is_device_revoked(&device_id) || !out.is_current() {
+        if revoked() || !out.is_current() {
             return;
         }
         let env = daemon.environment_id().to_owned();
@@ -926,8 +995,16 @@ async fn serve_interest(
                 return;
             }
         };
+        let replay_viewer = if events
+            .iter()
+            .any(|(_, ev, _)| event_has_imported_transcript(ev))
+        {
+            resolve_stream_viewer(&daemon, &subscriber).await
+        } else {
+            None
+        };
         for (cursor, event, scope) in events {
-            if daemon.is_device_revoked(&device_id) || !out.is_current() {
+            if revoked() || !out.is_current() {
                 return;
             }
             // Events committed before scopes were persisted cannot be filtered faithfully.
@@ -935,35 +1012,42 @@ async fn serve_interest(
                 let _ = out.frame(gap(last, head, "replay_unscoped")).await;
                 return;
             };
-            let matched = matches(
-                &request.collection,
-                &request.filter,
-                request.target.as_ref(),
-                &event,
-                &scope,
-            );
+            let matched =
+                matches(
+                    &request.collection,
+                    &request.filter,
+                    request.target.as_ref(),
+                    &event,
+                    &scope,
+                ) && imported_event_visible_with_viewer(&daemon, replay_viewer.as_ref(), &event);
             if matched && !out.frame(delta(cursor, event)).await {
                 return;
             }
             last = cursor;
         }
     }
-    if daemon.is_device_revoked(&device_id)
-        || !out.is_current()
-        || !out.frame(caught_up(head)).await
-    {
+    if revoked() || !out.is_current() || !out.frame(caught_up(head)).await {
         return;
     }
     last = head;
     loop {
         match live.recv().await {
             Ok(batch) => {
-                if daemon.is_device_revoked(&device_id) || !out.is_current() {
+                if revoked() || !out.is_current() {
                     return;
                 }
                 if batch.head <= last {
                     continue;
                 }
+                let batch_viewer = if batch
+                    .events
+                    .iter()
+                    .any(|(_, ev, _)| event_has_imported_transcript(ev))
+                {
+                    resolve_stream_viewer(&daemon, &subscriber).await
+                } else {
+                    None
+                };
                 for (cursor, event, scope) in batch.events.iter() {
                     if *cursor <= last {
                         continue;
@@ -974,6 +1058,10 @@ async fn serve_interest(
                         request.target.as_ref(),
                         event,
                         scope,
+                    ) && imported_event_visible_with_viewer(
+                        &daemon,
+                        batch_viewer.as_ref(),
+                        event,
                     );
                     if matched {
                         if !out.frame(delta(*cursor, event.clone())).await {
@@ -990,12 +1078,12 @@ async fn serve_interest(
                     }
                 }
                 last = batch.head;
-                if daemon.is_device_revoked(&device_id) || !out.frame(caught_up(last)).await {
+                if revoked() || !out.frame(caught_up(last)).await {
                     return;
                 }
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                if daemon.is_device_revoked(&device_id) {
+                if revoked() {
                     return;
                 }
                 let _ = out.frame(gap(last, daemon.head(), "overflow")).await;
@@ -1639,6 +1727,240 @@ mod tests {
             owner_to_peer.code(),
             tonic::Code::NotFound,
             "local callers stay on this host"
+        );
+    }
+
+    async fn collect_until_caught_up(frames: &mut Outbound) -> Vec<v1::TranscriptItem> {
+        let mut items = Vec::new();
+        loop {
+            match next(frames).await.expect("frame").expect("ok").frame {
+                Some(Frame::Delta(delta)) => {
+                    if let Some(v1::event::Change::TranscriptItem(item)) =
+                        delta.event.and_then(|e| e.change)
+                    {
+                        items.push(item);
+                    }
+                }
+                Some(Frame::CaughtUp(_)) => return items,
+                Some(Frame::Ready(_)) => {}
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    }
+
+    fn imported_item(
+        tx: &mut crate::storage::Tx,
+        id: &str,
+        thread_id: &str,
+        author_id: String,
+        text: &str,
+    ) {
+        tx.put(v1::TranscriptItem {
+            r#ref: Some(tx.make_ref("transcript", id, 1)),
+            thread_id: thread_id.into(),
+            turn_id: format!("turn-{thread_id}"),
+            ordinal: 1,
+            body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                author_id,
+                text: text.into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+    }
+
+    #[tokio::test]
+    async fn sync_events_enforces_import_visibility_on_live_replay_and_relayed_reads() {
+        let (dir, clock) = (TempDir::new(), Arc::new(FakeBootClock::new(T0)));
+        let daemon = open(&dir, &clock).await;
+
+        let bob_key = SigningKey::from_bytes(&[9; 32]);
+        let bob_grant = DeviceGrant {
+            device_id: "bob-phone".into(),
+            principal_id: "principal-bob".into(),
+            ed25519_pub: bob_key.verifying_key().to_bytes(),
+            x25519_pub: [8; 32],
+            scopes: ScopeSet::of(&[Scope::Read]),
+            revoked: false,
+        };
+        daemon
+            .host(move |tx| insert_device_key(tx, &bob_grant, b"bob-cert", 0))
+            .await
+            .expect("host")
+            .expect("insert bob");
+
+        let alice_author =
+            crate::import::encode_imported_author(&crate::import::ImportedThreadScope {
+                import_id: "imp-alice".into(),
+                creator: "principal-alice".into(),
+                mission_id: None,
+                scrubbed: true,
+            });
+        let phone_author =
+            crate::import::encode_imported_author(&crate::import::ImportedThreadScope {
+                import_id: "imp-phone".into(),
+                creator: "owner".into(),
+                mission_id: None,
+                scrubbed: true,
+            });
+        let bob_author =
+            crate::import::encode_imported_author(&crate::import::ImportedThreadScope {
+                import_id: "imp-bob".into(),
+                creator: "principal-bob".into(),
+                mission_id: None,
+                scrubbed: true,
+            });
+
+        // 1. Live delivery to direct paired device `phone` (principal="owner").
+        let mut live_req = subscribe("env-a", 1);
+        live_req.collection = "transcript".into();
+        let (_live_tx, mut live_frames) =
+            open_stream(&daemon, phone(), direct(), proved(live_req, 10, 60_000));
+        assert!(collect_until_caught_up(&mut live_frames).await.is_empty());
+
+        let (a_auth, p_auth, b_auth) = (
+            alice_author.clone(),
+            phone_author.clone(),
+            bob_author.clone(),
+        );
+        daemon
+            .host(move |tx| {
+                imported_item(tx, "tx-alice", "import-imp-alice", a_auth, "alice secret");
+                imported_item(
+                    tx,
+                    "tx-legacy",
+                    "import-legacy",
+                    "import:legacy".into(),
+                    "legacy unscrubbed",
+                );
+                imported_item(tx, "tx-phone", "import-imp-phone", p_auth, "phone own");
+                imported_item(tx, "tx-bob", "import-imp-bob", b_auth, "bob own");
+                imported_item(tx, "tx-normal", "thread-1", "agent-1".into(), "normal");
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed transcript events");
+
+        let live_threads: Vec<String> = collect_until_caught_up(&mut live_frames)
+            .await
+            .into_iter()
+            .map(|item| item.thread_id)
+            .collect();
+        assert_eq!(
+            live_threads,
+            vec!["import-imp-phone".to_owned(), "thread-1".to_owned()],
+            "paired device live stream must hide foreign and legacy unscrubbed imports"
+        );
+
+        // 2. Replay from cursor 0 for direct paired device `phone`.
+        let mut replay_req = subscribe("env-a", 1);
+        replay_req.collection = "transcript".into();
+        replay_req.after_cursor = Some(0);
+        let (_replay_tx, mut replay_frames) =
+            open_stream(&daemon, phone(), direct(), proved(replay_req, 11, 60_000));
+        let replay_threads: Vec<String> = collect_until_caught_up(&mut replay_frames)
+            .await
+            .into_iter()
+            .map(|item| item.thread_id)
+            .collect();
+        assert_eq!(
+            replay_threads,
+            vec!["import-imp-phone".to_owned(), "thread-1".to_owned()],
+            "paired device replay must hide foreign and legacy unscrubbed imports"
+        );
+
+        // 3. Replay from cursor 0 for local Owner: sees scrubbed imports, NEVER legacy unscrubbed.
+        let mut owner_req = subscribe("env-a", 1);
+        owner_req.collection = "transcript".into();
+        owner_req.after_cursor = Some(0);
+        let local = ConnCtx::from_peer_transport(crate::PeerTransport::InProcess);
+        let (_owner_tx, mut owner_frames) = open_stream(&daemon, Actor::owner(), local, owner_req);
+        let owner_threads: Vec<String> = collect_until_caught_up(&mut owner_frames)
+            .await
+            .into_iter()
+            .map(|item| item.thread_id)
+            .collect();
+        assert!(
+            owner_threads.iter().all(|t| t != "import-legacy"),
+            "owner replay must never emit unscrubbed legacy import rows: {owner_threads:?}"
+        );
+        assert!(owner_threads.iter().any(|t| t == "import-imp-alice"));
+        assert!(owner_threads.iter().any(|t| t == "import-imp-phone"));
+
+        // 4. Relayed read: transport actor is unrelated, verified proof carries principal-bob.
+        let relayed_ctx = ConnCtx {
+            locality: Locality::Remote,
+            transport: Transport::CoordNoise,
+            binding: ChannelBinding::Noise([7; 32]),
+            mesh_peer: Some(crate::mesh::MeshPeer {
+                env_id: "env-b".into(),
+                noise_static: [7; 32],
+            }),
+            device_static: None,
+        };
+        let challenge = crate::mesh::read_auth::issue_read_challenge(
+            &daemon,
+            &relayed_ctx,
+            v1::IssueReadChallengeRequest {
+                device_id: "bob-phone".into(),
+                destination_env_id: "env-a".into(),
+            },
+        )
+        .await
+        .expect("issue relayed challenge")
+        .challenge
+        .expect("challenge body");
+        let nonce = challenge.nonce;
+        let mut relayed_req = subscribe("env-a", 1);
+        relayed_req.collection = "transcript".into();
+        relayed_req.after_cursor = Some(0);
+        let sha256 = subscribe_sha256(&relayed_req);
+        let scope = subscribe_request_scope_digest(&relayed_req);
+        let binding = canon::h_cd(DestinationBinding::DestChallenge(&nonce));
+        let (issued_at_ms, expires_at_ms) = (T0 as u64, T0 as u64 + 60_000);
+        let message = canon::device_read_proof(&canon::DeviceReadProofFields {
+            device_id: "bob-phone",
+            principal_id: "principal-bob",
+            destination_env_id: "env-a",
+            method: SYNC_EVENTS_METHOD,
+            request_sha256: &sha256,
+            subscription_id: Some("i"),
+            interest_scope_digest: &scope,
+            channel_binding_hash: &binding,
+            read_nonce: &nonce,
+            issued_at_ms,
+            expires_at_ms,
+        });
+        relayed_req.read_proof = Some(v1::DeviceReadProof {
+            device_id: "bob-phone".into(),
+            principal_id: "principal-bob".into(),
+            destination_env_id: "env-a".into(),
+            subscription_id: Some("i".into()),
+            interest_scope_digest: scope.to_vec(),
+            channel_binding_hash: binding.to_vec(),
+            read_nonce: nonce,
+            issued_at: canon::timestamp_from_ms(issued_at_ms).ok(),
+            expires_at: canon::timestamp_from_ms(expires_at_ms).ok(),
+            device_ed25519_sig: canon::sign(&bob_key, &message).to_vec(),
+            method: SYNC_EVENTS_METHOD.into(),
+            request_sha256: sha256.to_vec(),
+        });
+        let (_relayed_tx, mut relayed_frames) = open_stream(
+            &daemon,
+            Actor::device("owner", "relay-gateway"),
+            relayed_ctx,
+            relayed_req,
+        );
+        let relayed_threads: Vec<String> = collect_until_caught_up(&mut relayed_frames)
+            .await
+            .into_iter()
+            .map(|item| item.thread_id)
+            .collect();
+        assert_eq!(
+            relayed_threads,
+            vec!["import-imp-bob".to_owned(), "thread-1".to_owned()],
+            "relayed SyncEvents must enforce visibility using the verified proof principal"
         );
     }
 }

@@ -914,6 +914,17 @@ pub fn authorize_read(
             ReadScope::OwnerOnly => Err(Status::permission_denied(
                 "owner-only read denied for paired device",
             )),
+            ReadScope::Thread { thread_id } => {
+                if let Some(tid) = non_empty(thread_id.as_ref())
+                    && is_imported_thread(tid)
+                    && !agent_can_see_thread(state, viewer, tid)
+                {
+                    return Err(Status::permission_denied(
+                        "imported session thread is outside caller scope",
+                    ));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         },
         ActorKind::Agent {
@@ -1060,6 +1071,20 @@ fn authorize_agent_read(
             let Some(tid) = non_empty(thread_id.as_ref()) else {
                 return Ok(());
             };
+            if is_imported_thread(tid) {
+                let visible = imported_thread_scope(state, tid).is_some_and(|scope| {
+                    scope.scrubbed
+                        && scope.mission_id.as_deref() == Some(mission_id)
+                        && has(BuiltInTool::SubtreeRead)
+                });
+                return if visible {
+                    Ok(())
+                } else {
+                    Err(Status::permission_denied(
+                        "imported session thread is outside agent mission scope",
+                    ))
+                };
+            }
             let self_thread = state
                 .get::<v1::Agent>(agent_id)
                 .map(|agent| agent.thread_id.as_str());
@@ -1258,12 +1283,31 @@ fn require_own_docs_project(
     }
 }
 
+/// Exact incoming command identity for replay-aware pre-replay authorization checks.
+#[derive(Debug, Clone, Copy)]
+pub struct ReplayContext<'a> {
+    pub method: &'a str,
+    pub client_request_id: &'a str,
+    pub request_bytes: &'a [u8],
+}
+
 pub fn authorize_command_with_sql(
     sql: Option<&rusqlite::Connection>,
     state: &DaemonState,
     actor: &Actor,
     action: &CommandAction,
     target: &v1::Target,
+) -> Result<(), Status> {
+    authorize_command_with_replay(sql, state, actor, action, target, None)
+}
+
+pub fn authorize_command_with_replay(
+    sql: Option<&rusqlite::Connection>,
+    state: &DaemonState,
+    actor: &Actor,
+    action: &CommandAction,
+    target: &v1::Target,
+    replay: Option<ReplayContext<'_>>,
 ) -> Result<(), Status> {
     match &actor.kind {
         ActorKind::Owner => Ok(()),
@@ -1329,8 +1373,10 @@ pub fn authorize_command_with_sql(
                 agent_id,
                 mission_id,
                 &actor.principal,
+                &actor.device,
                 action,
                 target,
+                replay,
             )
         }
     }
@@ -1679,8 +1725,10 @@ fn authorize_agent_command(
     agent_id: &str,
     mission_id: &str,
     actor_principal: &str,
+    actor_device: &str,
     action: &CommandAction,
     target: &v1::Target,
+    replay: Option<ReplayContext<'_>>,
 ) -> Result<(), Status> {
     let allow = agent_allowlist(sql, state, agent_id);
     let has = |cap| capability_allowed(role, allow.as_deref(), cap);
@@ -3002,9 +3050,19 @@ fn authorize_agent_command(
             } else {
                 let pid = non_empty(pr_id.as_ref())
                     .ok_or_else(|| Status::permission_denied("PR target is required"))?;
-                let pr = state
-                    .get::<v1::PullRequest>(pid)
-                    .ok_or_else(|| Status::permission_denied("PR not found"))?;
+                let Some(pr) = state.get::<v1::PullRequest>(pid) else {
+                    if own_unlink_pr_receipt(
+                        sql,
+                        actor_principal,
+                        actor_device,
+                        pid,
+                        target,
+                        replay,
+                    ) {
+                        return Ok(());
+                    }
+                    return Err(Status::permission_denied("PR not found"));
+                };
                 if non_empty(target.node_id.as_ref())
                     .is_some_and(|nid| pr.lane_id.is_empty() || nid != pr.lane_id)
                 {
@@ -3092,11 +3150,30 @@ pub struct Viewer<'a> {
     pub actor: &'a Actor,
     role: Option<CanonicalRole>,
     allow: Option<Vec<String>>,
+    imported_threads: std::sync::OnceLock<
+        std::collections::HashMap<String, Option<crate::import::ImportedThreadScope>>,
+    >,
 }
 
 impl<'a> Viewer<'a> {
     pub fn new(actor: &'a Actor, role: Option<CanonicalRole>, allow: Option<Vec<String>>) -> Self {
-        Self { actor, role, allow }
+        Self {
+            actor,
+            role,
+            allow,
+            imported_threads: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn imported_thread_scope(
+        &self,
+        state: &DaemonState,
+        thread_id: &str,
+    ) -> Option<&crate::import::ImportedThreadScope> {
+        self.imported_threads
+            .get_or_init(|| index_imported_threads(state))
+            .get(thread_id)
+            .and_then(|scope| scope.as_ref())
     }
 
     /// Canonical role key, no `UpdateRole` narrowing.
@@ -3153,7 +3230,277 @@ pub fn agent_can_see_node(state: &DaemonState, viewer: &Viewer<'_>, node_id: &st
     }
 }
 
+/// True when this exact agent already committed a `Completed` `UnlinkPrRequest` receipt for
+/// `pr_id` in this environment matching the ledger's receipt key, `owner_epoch`, and canonical
+/// `command_digest`, allowing idempotent retries to reach durable receipt replay after unlink.
+fn own_unlink_pr_receipt(
+    sql: Option<&rusqlite::Connection>,
+    actor_principal: &str,
+    actor_device: &str,
+    pr_id: &str,
+    target: &v1::Target,
+    replay: Option<ReplayContext<'_>>,
+) -> bool {
+    const UNLINK_PR_METHOD: &str = "UnlinkPrRequest";
+    let Some(conn) = sql else {
+        return false;
+    };
+    if actor_principal.is_empty() || actor_device.is_empty() || target.environment_id.is_empty() {
+        return false;
+    }
+    if let Some(ctx) = replay
+        && (ctx.method != UNLINK_PR_METHOD || ctx.client_request_id.is_empty())
+    {
+        return false;
+    }
+    type ReceiptCheckRow = (
+        Vec<u8>,
+        Vec<u8>,
+        Option<Vec<u8>>,
+        i64,
+        Option<String>,
+        i64,
+        i64,
+    );
+    let parse_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ReceiptCheckRow> {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+        ))
+    };
+    let rows: Vec<ReceiptCheckRow> = match replay {
+        Some(ctx) => {
+            let Ok(row) = conn
+                .query_row(
+                    "SELECT request, receipt, command_digest, owner_epoch, owner_epoch_raw, is_legacy_pre_0006, legacy_epoch_unset
+                     FROM receipts
+                     WHERE actor = ?1
+                       AND device_id = ?2
+                       AND environment_id = ?3
+                       AND client_request_id = ?4
+                       AND method = 'UnlinkPrRequest'
+                       AND provenance_unknown = 0",
+                    params![
+                        actor_principal,
+                        actor_device,
+                        target.environment_id,
+                        ctx.client_request_id
+                    ],
+                    parse_row,
+                )
+                .optional()
+            else {
+                return false;
+            };
+            row.into_iter().collect()
+        }
+        None => {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT request, receipt, command_digest, owner_epoch, owner_epoch_raw, is_legacy_pre_0006, legacy_epoch_unset
+                 FROM receipts
+                 WHERE actor = ?1
+                   AND device_id = ?2
+                   AND environment_id = ?3
+                   AND method = 'UnlinkPrRequest'
+                   AND provenance_unknown = 0",
+            ) else {
+                return false;
+            };
+            let Ok(mapped) = stmt.query_map(
+                params![actor_principal, actor_device, target.environment_id],
+                parse_row,
+            ) else {
+                return false;
+            };
+            mapped.flatten().collect()
+        }
+    };
+
+    let expected_incoming_digest =
+        replay.map(|ctx| crate::storage::command_digest(ctx.method, ctx.request_bytes));
+    for (
+        request_bytes,
+        receipt_bytes,
+        stored_command_digest,
+        epoch_col,
+        epoch_raw,
+        is_legacy_pre_0006,
+        legacy_epoch_unset,
+    ) in rows
+    {
+        if is_legacy_pre_0006 != 0 && legacy_epoch_unset != 0 {
+            continue;
+        }
+        let recorded_epoch = match epoch_raw {
+            Some(raw) => raw.parse::<u64>().ok(),
+            None => u64::try_from(epoch_col).ok(),
+        };
+        if recorded_epoch != Some(target.owner_epoch) {
+            continue;
+        }
+        if let Some(ref incoming_digest) = expected_incoming_digest {
+            if stored_command_digest.as_deref() != Some(incoming_digest.as_slice()) {
+                continue;
+            }
+        } else {
+            let stored_expected = crate::storage::command_digest(UNLINK_PR_METHOD, &request_bytes);
+            if stored_command_digest.as_deref() != Some(stored_expected.as_slice()) {
+                continue;
+            }
+        }
+        let Ok(receipt) = v1::Receipt::decode(receipt_bytes.as_slice()) else {
+            continue;
+        };
+        if receipt.phase != Some(v1::ReceiptPhase::Completed as i32) {
+            continue;
+        }
+        if !receipt.result.as_ref().is_some_and(|r| r.id == pr_id) {
+            continue;
+        }
+        let Ok(recorded_req) = v1::UnlinkPrRequest::decode(request_bytes.as_slice()) else {
+            continue;
+        };
+        let Some(req_target) = recorded_req.meta.and_then(|meta| meta.target) else {
+            continue;
+        };
+        if req_target.entity_id.as_deref() == Some(pr_id)
+            && non_empty(req_target.node_id.as_ref()) == non_empty(target.node_id.as_ref())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_imported_thread(thread_id: &str) -> bool {
+    thread_id.starts_with(crate::import::IMPORT_THREAD_PREFIX)
+}
+
+fn verified_item_import_scope(
+    item: &v1::TranscriptItem,
+) -> Option<crate::import::ImportedThreadScope> {
+    if !is_imported_thread(&item.thread_id) {
+        return None;
+    }
+    let Some(v1::transcript_item::Body::Text(text)) = item.body.as_ref() else {
+        return None;
+    };
+    let scope = crate::import::parse_imported_author(&text.author_id)?;
+    if !scope.scrubbed
+        || format!("{}{}", crate::import::IMPORT_THREAD_PREFIX, scope.import_id) != item.thread_id
+    {
+        return None;
+    }
+    Some(scope)
+}
+
+/// Indexes all imported session threads in a single O(N) pass over `state.tables.transcript`.
+/// Any thread containing an unscrubbed, non-text, malformed, or conflicting item maps to `None`
+/// (fail-closed).
+fn index_imported_threads(
+    state: &DaemonState,
+) -> std::collections::HashMap<String, Option<crate::import::ImportedThreadScope>> {
+    let mut index: std::collections::HashMap<String, Option<crate::import::ImportedThreadScope>> =
+        std::collections::HashMap::new();
+    for item in state.tables.transcript.values() {
+        if !is_imported_thread(&item.thread_id) {
+            continue;
+        }
+        let parsed = verified_item_import_scope(item);
+        match index.get_mut(&item.thread_id) {
+            None => {
+                index.insert(item.thread_id.clone(), parsed);
+            }
+            Some(existing) => {
+                if existing.is_some() && *existing != parsed {
+                    *existing = None;
+                }
+            }
+        }
+    }
+    index
+}
+
+/// Verified creator/mission scope of one imported session thread; fails closed unless every item
+/// in the thread carries an identical scrubbed `import:v1:` scope matching `thread_id`.
+fn imported_thread_scope(
+    state: &DaemonState,
+    thread_id: &str,
+) -> Option<crate::import::ImportedThreadScope> {
+    if !is_imported_thread(thread_id) {
+        return None;
+    }
+    let mut verified: Option<crate::import::ImportedThreadScope> = None;
+    for item in state
+        .tables
+        .transcript
+        .values()
+        .filter(|item| item.thread_id == thread_id)
+    {
+        let scope = verified_item_import_scope(item)?;
+        match &verified {
+            Some(existing) if existing != &scope => return None,
+            Some(_) => {}
+            None => verified = Some(scope),
+        }
+    }
+    verified
+}
+
+fn imported_scope_visible_to(
+    viewer: &Viewer<'_>,
+    scope: &crate::import::ImportedThreadScope,
+) -> bool {
+    if !scope.scrubbed {
+        return false;
+    }
+    match &viewer.actor.kind {
+        ActorKind::Owner => true,
+        ActorKind::Device => viewer.actor.principal == scope.creator,
+        ActorKind::Agent { mission_id, .. } => {
+            scope.mission_id.as_deref() == Some(mission_id.as_str())
+                && viewer.has(BuiltInTool::SubtreeRead)
+        }
+    }
+}
+
+/// Import visibility gate for a single `TranscriptItem` event (used by `SyncEvents` live + replay).
+/// Fails closed if the item itself lacks a scrubbed `import:v1:` scope or if live state shows a
+/// conflicting/unscrubbed row on the same imported thread.
+pub(crate) fn imported_transcript_item_visible_to(
+    state: &DaemonState,
+    viewer: &Viewer<'_>,
+    item: &v1::TranscriptItem,
+) -> bool {
+    if !is_imported_thread(&item.thread_id) {
+        return true;
+    }
+    let Some(scope) = verified_item_import_scope(item) else {
+        return false;
+    };
+    let index = viewer
+        .imported_threads
+        .get_or_init(|| index_imported_threads(state));
+    if let Some(live_entry) = index.get(&item.thread_id)
+        && live_entry.as_ref() != Some(&scope)
+    {
+        return false;
+    }
+    imported_scope_visible_to(viewer, &scope)
+}
+
 pub fn agent_can_see_thread(state: &DaemonState, viewer: &Viewer<'_>, thread_id: &str) -> bool {
+    if is_imported_thread(thread_id) {
+        let Some(scope) = viewer.imported_thread_scope(state, thread_id) else {
+            return false;
+        };
+        return imported_scope_visible_to(viewer, scope);
+    }
     match &viewer.actor.kind {
         ActorKind::Owner | ActorKind::Device => true,
         ActorKind::Agent { .. } => canonical_thread_agent(state, thread_id)
@@ -3723,6 +4070,7 @@ mod tests {
             caller.0,
             "m1",
             "",
+            &agent_device_id(caller.0),
             &CommandAction::Spawn {
                 parent_id: parent_id.to_owned(),
                 child_role_key: child.to_owned(),
@@ -3731,6 +4079,7 @@ mod tests {
                 task_ref: None,
             },
             &v1::Target::default(),
+            None,
         )
     }
 
@@ -3948,7 +4297,18 @@ mod tests {
         action: &CommandAction,
         target: &v1::Target,
     ) -> Result<(), Status> {
-        authorize_agent_command(sql, state, caller.1, caller.0, "m1", "", action, target)
+        authorize_agent_command(
+            sql,
+            state,
+            caller.1,
+            caller.0,
+            "m1",
+            "",
+            &agent_device_id(caller.0),
+            action,
+            target,
+            None,
+        )
     }
 
     fn agent_actor(agent_id: &str, role_key: &str) -> Actor {
@@ -4530,5 +4890,330 @@ mod tests {
                 tonic::Code::PermissionDenied
             );
         }
+    }
+
+    #[test]
+    fn imported_thread_visibility_requires_scrubbed_scope_matching_creator_and_mission() {
+        let mut state = spawn_tree(&[]);
+        let put_item = |state: &mut DaemonState, id: &str, thread: &str, author: String| {
+            state.tables.transcript.insert(
+                id.to_owned(),
+                v1::TranscriptItem {
+                    r#ref: Some(v1::Ref {
+                        kind: "transcript".into(),
+                        id: id.into(),
+                        ..Default::default()
+                    }),
+                    thread_id: thread.into(),
+                    body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                        author_id: author,
+                        text: "scrubbed text".into(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            );
+        };
+
+        let scoped_author =
+            crate::import::encode_imported_author(&crate::import::ImportedThreadScope {
+                import_id: "imp-1".into(),
+                creator: "principal-a".into(),
+                mission_id: Some("m1".into()),
+                scrubbed: true,
+            });
+        put_item(&mut state, "tx-1", "import-imp-1", scoped_author);
+
+        // Legacy unscrubbed import row must fail closed for every caller.
+        put_item(
+            &mut state,
+            "tx-legacy",
+            "import-legacy",
+            "import:legacy".into(),
+        );
+
+        let owner = Actor::owner();
+        let creator_device = Actor::device("principal-a", "dev-a");
+        let other_device = Actor::device("principal-b", "dev-b");
+        let root_m1 = agent_actor("root", "root");
+        let impl_m1 = agent_actor("implementer", "implementer");
+        let mut root_m2 = agent_actor("root", "root");
+        if let ActorKind::Agent { mission_id, .. } = &mut root_m2.kind {
+            *mission_id = "m2".into();
+        }
+
+        assert!(agent_can_see_thread(
+            &state,
+            &Viewer::canonical(&owner),
+            "import-imp-1"
+        ));
+        assert!(agent_can_see_thread(
+            &state,
+            &Viewer::canonical(&creator_device),
+            "import-imp-1"
+        ));
+        assert!(!agent_can_see_thread(
+            &state,
+            &Viewer::canonical(&other_device),
+            "import-imp-1"
+        ));
+        assert!(agent_can_see_thread(
+            &state,
+            &Viewer::canonical(&root_m1),
+            "import-imp-1"
+        ));
+        assert!(!agent_can_see_thread(
+            &state,
+            &Viewer::canonical(&impl_m1),
+            "import-imp-1"
+        ));
+        assert!(!agent_can_see_thread(
+            &state,
+            &Viewer::canonical(&root_m2),
+            "import-imp-1"
+        ));
+
+        for actor in [&owner, &creator_device, &other_device, &root_m1] {
+            assert!(!agent_can_see_thread(
+                &state,
+                &Viewer::canonical(actor),
+                "import-legacy"
+            ));
+        }
+        assert_eq!(
+            authorize_read(
+                &state,
+                &Viewer::canonical(&other_device),
+                &ReadScope::Thread {
+                    thread_id: Some("import-imp-1".into()),
+                },
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn pr_mutate_accepts_own_recorded_unlink_pr_receipt_and_rejects_foreign_or_stale_epoch() {
+        let state = spawn_tree(&[]);
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE receipts (
+                 actor TEXT NOT NULL,
+                 device_id TEXT NOT NULL,
+                 environment_id TEXT NOT NULL,
+                 client_request_id TEXT NOT NULL,
+                 method TEXT NOT NULL,
+                 request BLOB NOT NULL,
+                 receipt BLOB NOT NULL,
+                 command_digest BLOB NULL,
+                 owner_epoch INTEGER NOT NULL,
+                 owner_epoch_raw TEXT NULL,
+                 is_legacy_pre_0006 INTEGER NOT NULL DEFAULT 0,
+                 legacy_epoch_unset INTEGER NOT NULL DEFAULT 0,
+                 provenance_unknown INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+
+        let target = v1::Target {
+            environment_id: "env-1".into(),
+            entity_id: Some("pr-1".into()),
+            node_id: Some("lane-1".into()),
+            owner_epoch: 2,
+            ..Default::default()
+        };
+        let req = v1::UnlinkPrRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: "cid-1".into(),
+                target: Some(target.clone()),
+                expected_revision: 1,
+                device_id: agent_device_id("lead"),
+            }),
+        };
+        let req_bytes = req.encode_to_vec();
+        let digest = crate::storage::command_digest("UnlinkPrRequest", &req_bytes);
+        let completed = v1::Receipt {
+            phase: Some(v1::ReceiptPhase::Completed as i32),
+            result: Some(v1::Ref {
+                kind: "prs".into(),
+                id: "pr-1".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rejected = v1::Receipt {
+            phase: Some(v1::ReceiptPhase::Rejected as i32),
+            result: None,
+            ..Default::default()
+        };
+
+        // Rejected UnlinkPr receipt must NEVER authorize replay.
+        conn.execute(
+            "INSERT INTO receipts (actor, device_id, environment_id, client_request_id, method, request, receipt, command_digest, owner_epoch)
+             VALUES (?1, ?2, ?3, 'cid-rej', 'UnlinkPrRequest', ?4, ?5, ?6, 2)",
+            params![
+                "agent:lead",
+                agent_device_id("lead"),
+                "env-1",
+                req_bytes,
+                rejected.encode_to_vec(),
+                digest
+            ],
+        )
+        .unwrap();
+        let action = CommandAction::PrMutate {
+            pr_id: Some("pr-1".into()),
+            thread_id: None,
+        };
+        assert_eq!(
+            authorize_agent_command(
+                Some(&conn),
+                &state,
+                CanonicalRole::Lead,
+                "lead",
+                "m1",
+                "agent:lead",
+                &agent_device_id("lead"),
+                &action,
+                &target,
+                Some(ReplayContext {
+                    method: "UnlinkPrRequest",
+                    client_request_id: "cid-rej",
+                    request_bytes: &req_bytes,
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // Completed UnlinkPr receipt with matching key + command_digest passes.
+        conn.execute(
+            "INSERT INTO receipts (actor, device_id, environment_id, client_request_id, method, request, receipt, command_digest, owner_epoch)
+             VALUES (?1, ?2, ?3, 'cid-1', 'UnlinkPrRequest', ?4, ?5, ?6, 2)",
+            params![
+                "agent:lead",
+                agent_device_id("lead"),
+                "env-1",
+                req_bytes,
+                completed.encode_to_vec(),
+                digest
+            ],
+        )
+        .unwrap();
+        assert!(
+            authorize_agent_command(
+                Some(&conn),
+                &state,
+                CanonicalRole::Lead,
+                "lead",
+                "m1",
+                "agent:lead",
+                &agent_device_id("lead"),
+                &action,
+                &target,
+                Some(ReplayContext {
+                    method: "UnlinkPrRequest",
+                    client_request_id: "cid-1",
+                    request_bytes: &req_bytes,
+                }),
+            )
+            .is_ok()
+        );
+
+        // Other PR methods, fresh client_request_id, and mismatched request bytes are denied.
+        for bad_replay in [
+            ReplayContext {
+                method: "GenerateGuideRequest",
+                client_request_id: "cid-1",
+                request_bytes: &req_bytes,
+            },
+            ReplayContext {
+                method: "WithdrawMergeRequest",
+                client_request_id: "cid-1",
+                request_bytes: &req_bytes,
+            },
+            ReplayContext {
+                method: "UnlinkPrRequest",
+                client_request_id: "cid-fresh",
+                request_bytes: &req_bytes,
+            },
+            ReplayContext {
+                method: "UnlinkPrRequest",
+                client_request_id: "cid-1",
+                request_bytes: b"tampered-bytes",
+            },
+        ] {
+            assert_eq!(
+                authorize_agent_command(
+                    Some(&conn),
+                    &state,
+                    CanonicalRole::Lead,
+                    "lead",
+                    "m1",
+                    "agent:lead",
+                    &agent_device_id("lead"),
+                    &action,
+                    &target,
+                    Some(bad_replay),
+                )
+                .unwrap_err()
+                .code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+
+        // Mismatched target owner_epoch is denied.
+        let stale_target = v1::Target {
+            owner_epoch: 3,
+            ..target.clone()
+        };
+        assert_eq!(
+            authorize_agent_command(
+                Some(&conn),
+                &state,
+                CanonicalRole::Lead,
+                "lead",
+                "m1",
+                "agent:lead",
+                &agent_device_id("lead"),
+                &action,
+                &stale_target,
+                Some(ReplayContext {
+                    method: "UnlinkPrRequest",
+                    client_request_id: "cid-1",
+                    request_bytes: &req_bytes,
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // Different agent is denied.
+        assert_eq!(
+            authorize_agent_command(
+                Some(&conn),
+                &state,
+                CanonicalRole::Root,
+                "root",
+                "m1",
+                "agent:root",
+                &agent_device_id("root"),
+                &action,
+                &target,
+                Some(ReplayContext {
+                    method: "UnlinkPrRequest",
+                    client_request_id: "cid-1",
+                    request_bytes: &req_bytes,
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::PermissionDenied
+        );
     }
 }

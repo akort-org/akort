@@ -1108,3 +1108,190 @@ async fn an_agent_outside_the_prs_mission_cannot_see_its_guide() {
         assert_eq!(visible(&insider), 5);
     });
 }
+
+async fn mint_pr_agent(daemon: &AkortDaemon, agent_id: &str, role: &str, mission: &str) -> Actor {
+    let pin = daemon.read(|s| s.get::<v1::Pin>(agent_id).map(|p| p.generation));
+    let pin = match pin {
+        Some(pin_gen) => pin_gen,
+        None => {
+            let aid = agent_id.to_owned();
+            host(daemon, move |tx| {
+                tx.put(v1::Pin {
+                    agent_id: aid,
+                    generation: 1,
+                    ..Default::default()
+                });
+            })
+            .await;
+            1
+        }
+    };
+    let owner_epoch = daemon.read(|s| {
+        s.internal
+            .missions
+            .get(mission)
+            .expect("mission")
+            .owner_epoch
+    });
+    let minted = akort_daemon::mcp::McpTokenAuthority::new()
+        .expect("authority")
+        .mint_agent_token(
+            daemon,
+            akort_daemon::mcp::MintTokenSpec {
+                agent_id: agent_id.into(),
+                role_key: role.into(),
+                mission_id: mission.into(),
+                owner_epoch,
+                pin_generation: pin,
+            },
+        )
+        .await
+        .expect("mint token");
+    Actor::agent(minted.token_id, agent_id, role, mission, owner_epoch, pin)
+}
+
+#[tokio::test]
+async fn unlink_pr_agent_retry_replays_idempotently_while_other_agents_stay_denied() {
+    let (_dir, daemon) = linked("unlink-agent-replay").await;
+    let lead = mint_pr_agent(
+        &daemon,
+        ids::AGENT_LOCATION_STREAM,
+        "lead",
+        ids::MISSION_LIVE,
+    )
+    .await;
+    let sibling_lead = mint_pr_agent(&daemon, ids::AGENT_CLIENT, "lead", ids::MISSION_LIVE).await;
+    let root = mint_pr_agent(
+        &daemon,
+        ids::AGENT_COORDINATOR,
+        "coordinator",
+        ids::MISSION_LIVE,
+    )
+    .await;
+
+    let rev = pr_revision(&daemon);
+    let req_id = rid();
+    let req = v1::UnlinkPrRequest {
+        meta: Some(v1::CommandMeta {
+            client_request_id: req_id.clone(),
+            target: Some(v1::Target {
+                node_id: Some(LANE.into()),
+                ..entity(PR)
+            }),
+            expected_revision: rev,
+            device_id: lead.device.clone(),
+        }),
+    };
+
+    // Sibling lead outside the lane's subtree is denied before unlink.
+    let sibling_before = daemon
+        .submit(
+            &sibling_lead,
+            v1::UnlinkPrRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: rid(),
+                    target: Some(entity(PR)),
+                    expected_revision: rev,
+                    device_id: sibling_lead.device.clone(),
+                }),
+            },
+        )
+        .await
+        .expect_err("sibling lead denied");
+    assert_eq!(sibling_before.code(), tonic::Code::PermissionDenied);
+
+    // Owning lead unlinks the PR.
+    let first = daemon
+        .submit(&lead, req.clone())
+        .await
+        .expect("first unlink succeeds");
+    assert_accepted(&first);
+    assert!(pr_row(&daemon).is_none());
+
+    // Exact retry with the same client_request_id replays the recorded receipt idempotently.
+    let replay = daemon
+        .submit(&lead, req.clone())
+        .await
+        .expect("agent retry must replay idempotently");
+    assert_eq!(replay, first);
+
+    // Another agent (even same-mission Root) cannot pass authz via the lead's receipt.
+    let other_agent = daemon
+        .submit(
+            &root,
+            v1::UnlinkPrRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: req_id.clone(),
+                    target: Some(v1::Target {
+                        node_id: Some(LANE.into()),
+                        ..entity(PR)
+                    }),
+                    expected_revision: rev,
+                    device_id: root.device.clone(),
+                }),
+            },
+        )
+        .await
+        .expect_err("other agent denied on unlinked PR");
+    assert_eq!(other_agent.code(), tonic::Code::PermissionDenied);
+
+    // Mismatched node_id on retry is denied.
+    let bad_node = daemon
+        .submit(
+            &lead,
+            v1::UnlinkPrRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: req_id.clone(),
+                    target: Some(v1::Target {
+                        node_id: Some("other-lane".into()),
+                        ..entity(PR)
+                    }),
+                    expected_revision: rev,
+                    device_id: lead.device.clone(),
+                }),
+            },
+        )
+        .await
+        .expect_err("mismatched node_id denied");
+    assert_eq!(bad_node.code(), tonic::Code::PermissionDenied);
+
+    // If the PR is relinked into another mission, live-PR authz wins and denies the original lead.
+    daemon
+        .plan_add_node(
+            ids::MISSION_SEARCH,
+            REPO,
+            v1::PlanNode {
+                id: OTHER_LANE.into(),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                owner: "agent-sr-root".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("add other mission lane");
+    assert_accepted(&link_lane(&daemon, OTHER_LANE).await);
+    let relinked_denied = daemon
+        .submit(&lead, req.clone())
+        .await
+        .expect_err("relinked PR in other mission must deny");
+    assert_eq!(relinked_denied.code(), tonic::Code::PermissionDenied);
+
+    // Unlink from the other mission again, strip PrManage via UpdateRole, and confirm retry is denied.
+    assert_accepted(&unlink(&daemon, entity(PR)).await);
+    host(&daemon, |tx| {
+        tx.sql()
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('role.config.lead', ?1)",
+                [r#"{"allowed_builtin_tools":["plan_read"]}"#],
+            )
+            .expect("narrow lead");
+    })
+    .await;
+    let narrowed_denied = daemon
+        .submit(&lead, req)
+        .await
+        .expect_err("stripped PrManage must deny replay");
+    assert_eq!(narrowed_denied.code(), tonic::Code::PermissionDenied);
+
+    shutdown(daemon);
+}

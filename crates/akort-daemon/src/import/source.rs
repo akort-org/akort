@@ -65,6 +65,7 @@ pub(super) struct Fingerprint {
 pub(super) struct SessionTurn {
     pub assistant: bool,
     pub text: String,
+    pub scrubbed: bool,
 }
 
 pub(super) struct Scan {
@@ -303,12 +304,14 @@ fn parse_session(bytes: &[u8]) -> Result<Vec<SessionTurn>, Rejection> {
         if text.trim().is_empty() {
             continue;
         }
+        let scrubbed = scrub_session_text(&text);
         if turns.len() == MAX_SESSION_TURNS {
             return Err(issue(IssueCode::SliceTooLarge));
         }
         turns.push(SessionTurn {
             assistant,
-            text: clip(text, MAX_TURN_BYTES),
+            text: clip(scrubbed.text, MAX_TURN_BYTES),
+            scrubbed: scrubbed.fully_scrubbed,
         });
     }
     if turns.is_empty() {
@@ -339,6 +342,891 @@ fn clip(mut text: String, max: usize) -> String {
         text.truncate(end);
     }
     text
+}
+
+const REDACTED: &str = "[redacted]";
+const MIN_SECRET_LEN: usize = 8;
+const TOKEN_PREFIXES: [&str; 11] = [
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "AIza",
+    "AKIA",
+    "tok_",
+];
+
+/// Result of scrubbing imported session text; `fully_scrubbed` is `false` whenever truncated or
+/// malformed sensitive structures prevent proving complete redaction.
+pub(crate) struct ScrubOutcome {
+    pub text: String,
+    pub fully_scrubbed: bool,
+}
+
+/// Scrubs credentials, sensitive assignments, structured password/token fields, bearer tokens,
+/// private keys, and URL userinfo from imported session text.
+pub(crate) fn scrub_session_text(text: &str) -> ScrubOutcome {
+    let (without_pem, pem_complete) = scrub_pem_private_keys(text);
+    let without_bearers = crate::harness::pool::redact_bearers(&without_pem);
+    let without_userinfo = scrub_url_userinfo(&without_bearers);
+    let structured = scrub_structured_credentials(&without_userinfo);
+    let final_text = scrub_credential_shapes(&structured.text);
+    ScrubOutcome {
+        text: final_text,
+        fully_scrubbed: pem_complete && structured.fully_scrubbed,
+    }
+}
+
+fn scrub_pem_private_keys(text: &str) -> (String, bool) {
+    const BEGIN_PREFIX: &str = "-----BEGIN ";
+    const PRIVATE_KEY_MARKER: &str = "PRIVATE KEY-----";
+    const END_PREFIX: &str = "-----END ";
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(begin) = rest.find(BEGIN_PREFIX) {
+        let after_begin = &rest[begin..];
+        let Some(header_end_rel) = after_begin.find('\n').or(Some(after_begin.len())) else {
+            break;
+        };
+        let header = &after_begin[..header_end_rel];
+        if !header.contains(PRIVATE_KEY_MARKER) {
+            let advance = begin + BEGIN_PREFIX.len();
+            out.push_str(&rest[..advance]);
+            rest = &rest[advance..];
+            continue;
+        }
+        out.push_str(&rest[..begin]);
+        out.push_str(REDACTED);
+        let body = &after_begin[header_end_rel..];
+        if let Some(end_pos) = body.find(END_PREFIX) {
+            let tail = &body[end_pos..];
+            if let Some(marker_pos) = tail.find(PRIVATE_KEY_MARKER) {
+                rest = &tail[marker_pos + PRIVATE_KEY_MARKER.len()..];
+                continue;
+            }
+        }
+        // Truncated PEM private key block without a closing footer: redact through EOF and fail closed.
+        return (out, false);
+    }
+    out.push_str(rest);
+    (out, true)
+}
+
+fn scrub_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        out.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+        let auth_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str(REDACTED);
+            out.push_str(&authority[at..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+const SENSITIVE_FIELD_SUBSTRINGS: [&str; 12] = [
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "API-KEY",
+    "APIKEY",
+    "ACCESS_KEY",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+    "AUTH_KEY",
+    "SESSION_ID",
+];
+
+const SENSITIVE_EXACT_NAMES: [&str; 7] = [
+    "PASS",
+    "PWD",
+    "AUTHORIZATION",
+    "PROXY-AUTHORIZATION",
+    "COOKIE",
+    "SET-COOKIE",
+    "X-API-KEY",
+];
+
+fn is_sensitive_key_name(name: &str) -> bool {
+    let trimmed = name.trim_start_matches('-');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    SENSITIVE_EXACT_NAMES.contains(&upper.as_str())
+        || SENSITIVE_FIELD_SUBSTRINGS
+            .iter()
+            .any(|part| upper.contains(part))
+        || upper.ends_with("_KEY")
+        || upper.ends_with("-KEY")
+        || upper.ends_with("_PASS")
+        || upper.ends_with("-PASS")
+        || upper.ends_with("_AUTH")
+        || upper.ends_with("-AUTH")
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+/// Scans the end of a quoted value starting at the opening quote `quote` at `bytes[start]`.
+/// Returns the byte index immediately AFTER the closing quote (or `bytes.len()` if unterminated).
+fn scan_quoted_value(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Scans an unquoted assignment/field value until whitespace or structural delimiter.
+fn scan_unquoted_value(bytes: &[u8], start: usize, stop_at_space: bool) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(
+            b,
+            b'\n' | b'\r' | b'&' | b';' | b',' | b')' | b']' | b'}' | b'"' | b'\''
+        ) || (stop_at_space && b.is_ascii_whitespace())
+        {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+const fn is_json_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// Byte offset of the first `\r` or `\n` at or after `pos`, or `bytes.len()`.
+fn line_end_from(bytes: &[u8], pos: usize) -> usize {
+    bytes[pos..]
+        .iter()
+        .position(|b| matches!(b, b'\r' | b'\n'))
+        .map_or(bytes.len(), |off| pos + off)
+}
+
+/// Leading horizontal indent (`' '` / `'\t'`) of the line containing byte offset `pos`.
+fn line_indent_at(bytes: &[u8], pos: usize) -> usize {
+    let line_start = bytes[..pos]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |nl| nl + 1);
+    bytes[line_start..pos]
+        .iter()
+        .take_while(|&&b| matches!(b, b' ' | b'\t'))
+        .count()
+}
+
+/// True when the next non-blank, non-comment line starting at/after `after_nl` is strictly more
+/// indented than `key_indent` (i.e. an indented YAML block/nested value under a sensitive key).
+fn has_indented_yaml_child(bytes: &[u8], after_nl: usize, key_indent: usize) -> bool {
+    let mut pos = after_nl;
+    while pos < bytes.len() {
+        while pos < bytes.len() && matches!(bytes[pos], b'\r' | b'\n') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return false;
+        }
+        let indent_start = pos;
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return false;
+        }
+        if matches!(bytes[pos], b'\r' | b'\n') {
+            continue;
+        }
+        if bytes[pos] == b'#' {
+            pos = line_end_from(bytes, pos);
+            continue;
+        }
+        return (pos - indent_start) > key_indent;
+    }
+    false
+}
+
+/// Scans an unquoted YAML plain scalar on the current line, stopping only before `\r`/`\n`
+/// or a YAML inline comment (`<ws>#`), and trimming trailing horizontal whitespace so inline
+/// comments and line endings remain intact.
+fn scan_yaml_plain_value(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
+        if bytes[i] == b'#' && i > start && matches!(bytes[i - 1], b' ' | b'\t') {
+            break;
+        }
+        i += 1;
+    }
+    while i > start && matches!(bytes[i - 1], b' ' | b'\t') {
+        i -= 1;
+    }
+    i
+}
+
+/// True when `bytes[pos..]` starts an unquoted YAML mapping key (`ident <ws> :`).
+fn starts_unquoted_mapping_key(bytes: &[u8], pos: usize) -> bool {
+    if pos >= bytes.len() || !is_ident_byte(bytes[pos]) {
+        return false;
+    }
+    let mut k = pos;
+    while k < bytes.len() && is_ident_byte(bytes[k]) {
+        k += 1;
+    }
+    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+        k += 1;
+    }
+    k < bytes.len() && bytes[k] == b':'
+}
+
+/// Recursively scrubs a parsed RFC 8259 JSON value. Sensitive object keys have any non-null,
+/// non-bool, non-empty value replaced with `"[redacted]"`; non-sensitive string values are
+/// scrubbed through `scrub_session_text` so embedded credentials cannot hide inside JSON strings.
+fn scrub_json_value(val: &mut serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut ok = true;
+            for (k, v) in map.iter_mut() {
+                if is_sensitive_key_name(k) {
+                    match v {
+                        serde_json::Value::Null | serde_json::Value::Bool(_) => {}
+                        serde_json::Value::String(s) => {
+                            if !s.is_empty() && s != REDACTED {
+                                *s = REDACTED.to_owned();
+                            }
+                        }
+                        serde_json::Value::Number(_) => {
+                            *v = serde_json::Value::String(REDACTED.to_owned());
+                        }
+                        serde_json::Value::Array(arr) => {
+                            if !arr.is_empty() {
+                                *v = serde_json::Value::String(REDACTED.to_owned());
+                            }
+                        }
+                        serde_json::Value::Object(obj) => {
+                            if !obj.is_empty() {
+                                *v = serde_json::Value::String(REDACTED.to_owned());
+                            }
+                        }
+                    }
+                } else {
+                    ok &= scrub_json_value(v);
+                }
+            }
+            ok
+        }
+        serde_json::Value::Array(arr) => {
+            let mut ok = true;
+            for item in arr.iter_mut() {
+                ok &= scrub_json_value(item);
+            }
+            ok
+        }
+        serde_json::Value::String(s) => {
+            if !s.is_empty() && s != REDACTED {
+                let scrubbed = scrub_session_text(s);
+                *s = scrubbed.text;
+                scrubbed.fully_scrubbed
+            } else {
+                true
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => true,
+    }
+}
+
+/// True when `text[val_start..]` is the complete `[redacted]` marker (terminated strictly by EOF,
+/// newline, or horizontal whitespace + `# comment`), with no deeper-indented YAML continuation
+/// line beneath it.
+fn is_complete_redacted_value(
+    text: &str,
+    bytes: &[u8],
+    val_start: usize,
+    key_indent: usize,
+) -> bool {
+    if !text[val_start..].starts_with(REDACTED) {
+        return false;
+    }
+    let after = val_start + REDACTED.len();
+    if after == bytes.len() {
+        return true;
+    }
+    if !matches!(bytes[after], b' ' | b'\t' | b'\r' | b'\n') {
+        return false;
+    }
+    let mut k = after;
+    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+        k += 1;
+    }
+    if k == bytes.len() {
+        return true;
+    }
+    let eol = if bytes[k] == b'#' {
+        line_end_from(bytes, k)
+    } else if matches!(bytes[k], b'\r' | b'\n') {
+        k
+    } else {
+        return false;
+    };
+    eol == bytes.len() || !has_indented_yaml_child(bytes, eol, key_indent)
+}
+
+/// Emits a redacted quoted value starting at `val_start` (whose byte is `quote`); returns
+/// `(next_index, terminated)`. Unterminated quoted values are redacted through EOF and report
+/// `terminated = false` so callers fail closed on scrub completeness.
+fn redact_quoted_value(
+    text: &str,
+    bytes: &[u8],
+    val_start: usize,
+    out: &mut String,
+) -> (usize, bool) {
+    let vq = bytes[val_start];
+    let val_end = scan_quoted_value(bytes, val_start, vq);
+    let terminated = val_end > val_start + 1 && bytes[val_end - 1] == vq;
+    if !terminated {
+        out.push(vq as char);
+        out.push_str(REDACTED);
+        return (val_end, false);
+    }
+    let inner = &text[val_start + 1..val_end - 1];
+    if inner.is_empty() {
+        out.push_str(&text[val_start..val_end]);
+    } else {
+        out.push(vq as char);
+        out.push_str(REDACTED);
+        out.push(vq as char);
+    }
+    (val_end, true)
+}
+
+/// Redacts `KEY=value`, `--flag value`, RFC 8259 JSON objects (parsed via `serde_json`), YAML
+/// `key: value` / `"key": value`, and sensitive HTTP headers (`Authorization:`, `X-Api-Key:`,
+/// `Cookie:`) for sensitive key names. Sets `fully_scrubbed = false` if a sensitive field's value
+/// is truncated, block-scalar, or malformed.
+fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut fully_scrubbed = true;
+    let mut at_line_indent = true;
+    let mut line_starts_with_hash = false;
+    let mut saw_unparsed_json_open = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            at_line_indent = true;
+            line_starts_with_hash = false;
+        } else if at_line_indent && !matches!(bytes[i], b' ' | b'\t' | b'\r') {
+            line_starts_with_hash = bytes[i] == b'#';
+            at_line_indent = false;
+        }
+
+        // 0. Valid RFC 8259 JSON object: always attempt `serde_json` at every `{` so inline JSON
+        //    after `#` (e.g. `note #1 {"\u0070assword": "..."}`) parses cleanly. Only mark
+        //    `saw_unparsed_json_open` on parse failure when the line does not start with `#` (so
+        //    `# {\n"password": ...` stays clean YAML while malformed JSON fails closed).
+        if bytes[i] == b'{' {
+            let mut stream =
+                serde_json::Deserializer::from_str(&text[i..]).into_iter::<serde_json::Value>();
+            if let Some(Ok(mut val)) = stream.next() {
+                let end = i + stream.byte_offset();
+                if val.is_object() && end > i {
+                    if !scrub_json_value(&mut val) {
+                        fully_scrubbed = false;
+                    }
+                    if let Ok(serialized) = serde_json::to_string(&val) {
+                        out.push_str(&serialized);
+                        i = end;
+                        at_line_indent = false;
+                        line_starts_with_hash = false;
+                        continue;
+                    }
+                    fully_scrubbed = false;
+                }
+            }
+            if !line_starts_with_hash {
+                saw_unparsed_json_open = true;
+            }
+        }
+
+        // 1. Quoted key outside a valid JSON object (YAML / partial JSON): pure YAML/text rules.
+        if matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            let key_end_with_quote = scan_quoted_value(bytes, i, quote);
+            if key_end_with_quote > i + 2 && bytes[key_end_with_quote - 1] == quote {
+                let raw_key = &text[i + 1..key_end_with_quote - 1];
+                let mut j = key_end_with_quote;
+                while j < bytes.len() && is_json_ws(bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    let decoded_key = if quote == b'"' && raw_key.contains('\\') {
+                        match serde_json::from_str::<String>(&text[i..key_end_with_quote]) {
+                            Ok(decoded) => Some(decoded),
+                            Err(_) => {
+                                fully_scrubbed = false;
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let key_is_sensitive = match decoded_key.as_deref() {
+                        Some(decoded) => is_sensitive_key_name(decoded),
+                        None => is_sensitive_key_name(raw_key),
+                    };
+                    if key_is_sensitive {
+                        if saw_unparsed_json_open {
+                            fully_scrubbed = false;
+                        }
+                        let key_indent = line_indent_at(bytes, i);
+                        let mut same_line_start = j + 1;
+                        while same_line_start < bytes.len()
+                            && matches!(bytes[same_line_start], b' ' | b'\t')
+                        {
+                            same_line_start += 1;
+                        }
+
+                        // YAML inline `# comment` on an empty quoted key (`"api_key": # comment`).
+                        if same_line_start < bytes.len()
+                            && same_line_start > j + 1
+                            && bytes[same_line_start] == b'#'
+                        {
+                            let eol = line_end_from(bytes, same_line_start);
+                            if eol < bytes.len() && has_indented_yaml_child(bytes, eol, key_indent)
+                            {
+                                fully_scrubbed = false;
+                            }
+                            out.push_str(&text[i..=j]);
+                            i = j + 1;
+                            continue;
+                        }
+
+                        let crossed_newline = same_line_start < bytes.len()
+                            && matches!(bytes[same_line_start], b'\r' | b'\n');
+                        let mut val_start = same_line_start;
+                        while val_start < bytes.len() && is_json_ws(bytes[val_start]) {
+                            val_start += 1;
+                        }
+                        if val_start >= bytes.len() {
+                            fully_scrubbed = false;
+                            out.push_str(&text[i..]);
+                            break;
+                        }
+
+                        if is_complete_redacted_value(text, bytes, val_start, key_indent) {
+                            out.push_str(&text[i..val_start + REDACTED.len()]);
+                            i = val_start + REDACTED.len();
+                            continue;
+                        }
+
+                        if matches!(bytes[val_start], b'"' | b'\'') {
+                            // Across a newline, distinguish multiline quoted values from a
+                            // sibling/nested YAML quoted key (`"key":\n"other": "val"`).
+                            if crossed_newline {
+                                let q_end = scan_quoted_value(bytes, val_start, bytes[val_start]);
+                                let mut after_q = q_end;
+                                while after_q < bytes.len()
+                                    && matches!(bytes[after_q], b' ' | b'\t')
+                                {
+                                    after_q += 1;
+                                }
+                                let is_quoted_key = q_end > val_start + 1
+                                    && bytes[q_end - 1] == bytes[val_start]
+                                    && after_q < bytes.len()
+                                    && bytes[after_q] == b':';
+                                if is_quoted_key {
+                                    if has_indented_yaml_child(bytes, same_line_start, key_indent) {
+                                        fully_scrubbed = false;
+                                    }
+                                    out.push_str(&text[i..=j]);
+                                    i = j + 1;
+                                    continue;
+                                }
+                            }
+                            out.push_str(&text[i..val_start]);
+                            let (val_end, terminated) =
+                                redact_quoted_value(text, bytes, val_start, &mut out);
+                            if !terminated {
+                                fully_scrubbed = false;
+                            }
+                            i = val_end;
+                            continue;
+                        } else if matches!(bytes[val_start], b'|' | b'>') {
+                            // YAML block scalar indicator (`|` / `>`) under a quoted key: fail closed
+                            // without replacing the indicator so indented secret lines stay private.
+                            fully_scrubbed = false;
+                            out.push_str(&text[i..=j]);
+                            i = j + 1;
+                            continue;
+                        } else if matches!(bytes[val_start], b'{' | b'[') {
+                            // Composite value under a sensitive key: advance past `{`/`[` so nested
+                            // keys still scrub, but mark unverified unless closed empty `{}`/`[]`.
+                            let mut k = val_start + 1;
+                            while k < bytes.len() && is_json_ws(bytes[k]) {
+                                k += 1;
+                            }
+                            let closing = if bytes[val_start] == b'{' { b'}' } else { b']' };
+                            if !(k < bytes.len() && bytes[k] == closing) {
+                                fully_scrubbed = false;
+                            }
+                            out.push_str(&text[i..=val_start]);
+                            i = val_start + 1;
+                            continue;
+                        } else {
+                            // Pure YAML/text fallback: never split plain scalars at JSON punctuation;
+                            // scan through end-of-line (stopping only before `<ws>#`).
+                            if crossed_newline {
+                                if bytes[val_start] == b'#'
+                                    || starts_unquoted_mapping_key(bytes, val_start)
+                                {
+                                    if has_indented_yaml_child(bytes, same_line_start, key_indent) {
+                                        fully_scrubbed = false;
+                                    }
+                                    out.push_str(&text[i..=j]);
+                                    i = j + 1;
+                                    continue;
+                                }
+                                if bytes[val_start] == b'-'
+                                    && (val_start + 1 == bytes.len()
+                                        || matches!(
+                                            bytes[val_start + 1],
+                                            b' ' | b'\t' | b'\r' | b'\n'
+                                        ))
+                                {
+                                    fully_scrubbed = false;
+                                    out.push_str(&text[i..=j]);
+                                    i = j + 1;
+                                    continue;
+                                }
+                            }
+                            let yaml_end = scan_yaml_plain_value(bytes, val_start);
+                            let raw_val = &text[val_start..yaml_end];
+                            if raw_val.is_empty() {
+                                fully_scrubbed = false;
+                                out.push_str(&text[i..val_start]);
+                                i = val_start;
+                                continue;
+                            }
+                            let eol = line_end_from(bytes, yaml_end);
+                            if eol < bytes.len() && has_indented_yaml_child(bytes, eol, key_indent)
+                            {
+                                fully_scrubbed = false;
+                            }
+                            if matches!(raw_val, "null" | "true" | "false") {
+                                out.push_str(&text[i..yaml_end]);
+                            } else {
+                                out.push_str(&text[i..val_start]);
+                                out.push_str(REDACTED);
+                            }
+                            i = yaml_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push(quote as char);
+            i += 1;
+            continue;
+        }
+
+        // 2. Unquoted identifier / CLI flag (`KEY=val`, `key: val`, `--password val`)
+        let at_word_boundary = i == 0 || !is_ident_byte(bytes[i - 1]);
+        if at_word_boundary && is_ident_byte(bytes[i]) {
+            let mut key_end = i;
+            while key_end < bytes.len() && is_ident_byte(bytes[key_end]) {
+                key_end += 1;
+            }
+            let key = &text[i..key_end];
+            if is_sensitive_key_name(key) && key_end < bytes.len() {
+                if saw_unparsed_json_open
+                    && (matches!(bytes[key_end], b'=' | b':')
+                        || (key.starts_with("--") && matches!(bytes[key_end], b' ' | b'\t')))
+                {
+                    fully_scrubbed = false;
+                }
+                // 2a. `KEY=value` or `--api-key=value`
+                if bytes[key_end] == b'=' {
+                    let val_start = key_end + 1;
+                    if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
+                        out.push_str(&text[i..val_start]);
+                        let (val_end, terminated) =
+                            redact_quoted_value(text, bytes, val_start, &mut out);
+                        if !terminated {
+                            fully_scrubbed = false;
+                        }
+                        i = val_end;
+                        continue;
+                    } else if val_start < bytes.len() && !bytes[val_start].is_ascii_whitespace() {
+                        if text[val_start..].starts_with(REDACTED) {
+                            let after = val_start + REDACTED.len();
+                            if after == bytes.len()
+                                || bytes[after].is_ascii_whitespace()
+                                || matches!(bytes[after], b';' | b'&' | b')' | b',')
+                            {
+                                out.push_str(&text[i..after]);
+                                i = after;
+                                continue;
+                            }
+                        }
+                        let val_end = scan_unquoted_value(bytes, val_start, true);
+                        if val_end > val_start {
+                            out.push_str(&text[i..val_start]);
+                            out.push_str(REDACTED);
+                            i = val_end;
+                            continue;
+                        }
+                    }
+                }
+
+                // 2b. Unquoted YAML `password: value` or HTTP header `X-Api-Key: value`.
+                // Never cross a newline onto a sibling key: only consume same-line values; if a
+                // newline leads to an indented child block under a sensitive key, fail closed.
+                if bytes[key_end] == b':' {
+                    let key_indent = line_indent_at(bytes, i);
+                    let mut val_start = key_end + 1;
+                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                        val_start += 1;
+                    }
+                    if val_start >= bytes.len() || matches!(bytes[val_start], b'\n' | b'\r') {
+                        if val_start < bytes.len()
+                            && has_indented_yaml_child(bytes, val_start, key_indent)
+                        {
+                            fully_scrubbed = false;
+                        }
+                        out.push_str(&text[i..=key_end]);
+                        i = key_end + 1;
+                        continue;
+                    }
+                    if val_start > key_end + 1 {
+                        if bytes[val_start] == b'#' {
+                            // YAML inline comment on an empty key (`api_key: # comment`).
+                            let eol = line_end_from(bytes, val_start);
+                            if eol < bytes.len() && has_indented_yaml_child(bytes, eol, key_indent)
+                            {
+                                fully_scrubbed = false;
+                            }
+                            out.push_str(&text[i..=key_end]);
+                            i = key_end + 1;
+                            continue;
+                        }
+                        if is_complete_redacted_value(text, bytes, val_start, key_indent) {
+                            out.push_str(&text[i..val_start + REDACTED.len()]);
+                            i = val_start + REDACTED.len();
+                            continue;
+                        }
+                        if matches!(bytes[val_start], b'"' | b'\'') {
+                            out.push_str(&text[i..val_start]);
+                            let (val_end, terminated) =
+                                redact_quoted_value(text, bytes, val_start, &mut out);
+                            if !terminated {
+                                fully_scrubbed = false;
+                            }
+                            i = val_end;
+                            continue;
+                        } else if matches!(bytes[val_start], b'|' | b'>') {
+                            // YAML block scalar indicator (`|` / `>`): fail closed so multiline
+                            // block secrets stay private.
+                            fully_scrubbed = false;
+                            out.push_str(&text[i..=key_end]);
+                            i = key_end + 1;
+                            continue;
+                        } else if matches!(bytes[val_start], b'{' | b'[') {
+                            let mut k = val_start + 1;
+                            while k < bytes.len() && is_json_ws(bytes[k]) {
+                                k += 1;
+                            }
+                            let closing = if bytes[val_start] == b'{' { b'}' } else { b']' };
+                            if !(k < bytes.len() && bytes[k] == closing) {
+                                fully_scrubbed = false;
+                            }
+                            out.push_str(&text[i..=val_start]);
+                            i = val_start + 1;
+                            continue;
+                        } else {
+                            let header_line = matches!(
+                                key.to_ascii_uppercase().as_str(),
+                                "AUTHORIZATION" | "PROXY-AUTHORIZATION" | "COOKIE" | "SET-COOKIE"
+                            );
+                            let val_end = if header_line {
+                                line_end_from(bytes, val_start)
+                            } else {
+                                scan_yaml_plain_value(bytes, val_start)
+                            };
+                            let raw_val = text[val_start..val_end].trim();
+                            let eol = line_end_from(bytes, val_end);
+                            if eol < bytes.len() && has_indented_yaml_child(bytes, eol, key_indent)
+                            {
+                                fully_scrubbed = false;
+                            }
+                            if !raw_val.is_empty() {
+                                if matches!(raw_val, "null" | "true" | "false") {
+                                    out.push_str(&text[i..val_end]);
+                                } else {
+                                    out.push_str(&text[i..val_start]);
+                                    out.push_str(REDACTED);
+                                }
+                                i = val_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // 2c. CLI flag with space-separated value: `--password secret`, `--api-key secret`
+                if key.starts_with("--")
+                    && key_end < bytes.len()
+                    && matches!(bytes[key_end], b' ' | b'\t')
+                {
+                    let mut val_start = key_end;
+                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                        val_start += 1;
+                    }
+                    if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
+                        out.push_str(&text[i..val_start]);
+                        let (val_end, terminated) =
+                            redact_quoted_value(text, bytes, val_start, &mut out);
+                        if !terminated {
+                            fully_scrubbed = false;
+                        }
+                        i = val_end;
+                        continue;
+                    } else if val_start < bytes.len()
+                        && bytes[val_start] != b'-'
+                        && !bytes[val_start].is_ascii_whitespace()
+                    {
+                        if text[val_start..].starts_with(REDACTED) {
+                            let after = val_start + REDACTED.len();
+                            if after == bytes.len()
+                                || bytes[after].is_ascii_whitespace()
+                                || matches!(bytes[after], b';' | b'&' | b')' | b',')
+                            {
+                                out.push_str(&text[i..after]);
+                                i = after;
+                                continue;
+                            }
+                        }
+                        let val_end = scan_unquoted_value(bytes, val_start, true);
+                        if val_end > val_start {
+                            out.push_str(&text[i..val_start]);
+                            out.push_str(REDACTED);
+                            i = val_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push_str(key);
+            i = key_end;
+            continue;
+        }
+
+        let ch = text[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    ScrubOutcome {
+        text: out,
+        fully_scrubbed,
+    }
+}
+
+/// Excludes `=` so `KEY=sk-...` splits at `=` and still matches recognized token prefixes.
+const fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/')
+}
+
+fn looks_secret(token: &str) -> bool {
+    if token.len() < MIN_SECRET_LEN {
+        return false;
+    }
+    TOKEN_PREFIXES
+        .iter()
+        .any(|prefix| token.starts_with(prefix))
+        || (token.starts_with("eyJ") && token.matches('.').count() >= 2)
+}
+
+fn scrub_credential_shapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut token = String::new();
+    let mut after_auth_scheme = false;
+    let mut eat_base64_padding = false;
+    let flush = |token: &mut String,
+                 out: &mut String,
+                 after_auth_scheme: &mut bool,
+                 eat_base64_padding: &mut bool| {
+        if token.is_empty() {
+            return;
+        }
+        if *after_auth_scheme || looks_secret(token) {
+            out.push_str(REDACTED);
+            *eat_base64_padding = *after_auth_scheme;
+            *after_auth_scheme = false;
+        } else {
+            *after_auth_scheme =
+                token.eq_ignore_ascii_case("bearer") || token.eq_ignore_ascii_case("basic");
+            *eat_base64_padding = false;
+            out.push_str(token);
+        }
+        token.clear();
+    };
+    for c in text.chars() {
+        if is_token_char(c) {
+            eat_base64_padding = false;
+            token.push(c);
+        } else {
+            flush(
+                &mut token,
+                &mut out,
+                &mut after_auth_scheme,
+                &mut eat_base64_padding,
+            );
+            if eat_base64_padding && c == '=' {
+                continue;
+            }
+            eat_base64_padding = false;
+            if !c.is_whitespace() {
+                after_auth_scheme = false;
+            }
+            out.push(c);
+        }
+    }
+    flush(
+        &mut token,
+        &mut out,
+        &mut after_auth_scheme,
+        &mut eat_base64_padding,
+    );
+    out
 }
 
 #[cfg(test)]
