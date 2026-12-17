@@ -112,6 +112,8 @@ export interface BrowserPlatform {
   // Adapters capture console and network traffic only for these Akort-managed tabs.
   setManagedTabs?(tabIds: ReadonlySet<string>): void;
   installConsoleHook?(tabId: string, frameId: string, documentId: string, channelToken: string): Promise<void>;
+  // Cancels page-world timers, intervals, RAFs and fetches that javascript_tool left behind in this document.
+  abortDocumentScripts?(tabId: string, documentId: string): Promise<void>;
   onTabChanged(cb: (tab: LiveTabIdentity) => void): () => void;
   onTabClosed(cb: (tabId: string) => void): () => void;
   onStopRequested(cb: (tabId: string) => void): () => void;

@@ -124,6 +124,7 @@ export interface ChromeWebNavigationDetails {
 }
 
 export interface ChromeWebNavigation {
+  onBeforeNavigate?: ChromeEvent<[details: ChromeWebNavigationDetails]>;
   onCommitted?: ChromeEvent<[details: ChromeWebNavigationDetails]>;
   onCompleted?: ChromeEvent<[details: ChromeWebNavigationDetails]>;
   onHistoryStateUpdated?: ChromeEvent<[details: ChromeWebNavigationDetails]>;
@@ -247,6 +248,14 @@ function originOf(url: string | undefined): string {
   }
 }
 
+function normalizeComparableUrl(raw: string): string {
+  try {
+    return new URL(raw).href;
+  } catch {
+    return raw;
+  }
+}
+
 function abortReason(signal: AbortSignal): unknown {
   return signal.reason !== undefined ? signal.reason : new Error("Aborted");
 }
@@ -319,7 +328,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-export async function runPageSource(source: string, abortEventName: string): Promise<unknown> {
+export async function runPageSource(source: string, abortEventName: string, docStopEventName?: string): Promise<unknown> {
   // Serialized into the page MAIN world by scripting.executeScript, so it must not reference module scope.
   type TimerHandler = string | ((...args: unknown[]) => void);
   const page = globalThis as unknown as {
@@ -337,38 +346,71 @@ export async function runPageSource(source: string, abortEventName: string): Pro
   const timeouts = new Set<number>();
   const intervals = new Set<number>();
   const rafs = new Set<number>();
+  const stringTimeoutCompanions = new Map<number, number>();
+  let activeFetches = 0;
+  let settled = false;
+  let detached = false;
   const stopped = (): Error => new DOMException("Akort stopped", "AbortError");
   const cancelAll = (): void => {
     for (const id of timeouts) page.clearTimeout(id);
+    for (const id of stringTimeoutCompanions.values()) page.clearTimeout(id);
+    stringTimeoutCompanions.clear();
     for (const id of intervals) page.clearInterval(id);
     for (const id of rafs) page.cancelAnimationFrame?.(id);
     timeouts.clear();
     intervals.clear();
     rafs.clear();
   };
+  const maybeDetach = (): void => {
+    if (detached) return;
+    const idle = settled && timeouts.size === 0 && intervals.size === 0 && rafs.size === 0 && activeFetches === 0;
+    if (!idle && !ctrl.signal.aborted) return;
+    detached = true;
+    page.removeEventListener(abortEventName, onAbort);
+    if (docStopEventName !== undefined) page.removeEventListener(docStopEventName, onAbort);
+  };
   const onAbort = (): void => {
     ctrl.abort(stopped());
     cancelAll();
+    maybeDetach();
   };
+  // Listeners outlive the script's own promise so Stop still cancels timers and fetches it left running.
   page.addEventListener(abortEventName, onAbort, { once: true });
+  if (docStopEventName !== undefined) page.addEventListener(docStopEventName, onAbort, { once: true });
 
   const scopedSetTimeout = (handler: TimerHandler, ms?: number, ...args: unknown[]): number => {
     if (ctrl.signal.aborted) return 0;
     let id = 0;
-    const run =
-      typeof handler === "function"
-        ? (...callArgs: unknown[]): void => {
-            timeouts.delete(id);
-            handler(...callArgs);
-          }
-        : handler;
-    id = page.setTimeout(run, ms, ...args);
+    const untrack = (): void => {
+      timeouts.delete(id);
+      stringTimeoutCompanions.delete(id);
+      maybeDetach();
+    };
+    if (typeof handler !== "function") {
+      id = page.setTimeout(handler, ms, ...args);
+      timeouts.add(id);
+      // A same-delay timer queued right after the string timer fires after it, marking it done without eval.
+      stringTimeoutCompanions.set(id, page.setTimeout(untrack, ms));
+      return id;
+    }
+    id = page.setTimeout((...callArgs: unknown[]): void => {
+      try {
+        handler(...callArgs);
+      } finally {
+        untrack();
+      }
+    }, ms, ...args);
     timeouts.add(id);
     return id;
   };
   const scopedClearTimeout = (id?: number): void => {
-    if (id !== undefined) timeouts.delete(id);
+    if (id !== undefined) {
+      timeouts.delete(id);
+      page.clearTimeout(stringTimeoutCompanions.get(id));
+      stringTimeoutCompanions.delete(id);
+    }
     page.clearTimeout(id);
+    maybeDetach();
   };
   const scopedSetInterval = (handler: TimerHandler, ms?: number, ...args: unknown[]): number => {
     if (ctrl.signal.aborted) return 0;
@@ -379,13 +421,18 @@ export async function runPageSource(source: string, abortEventName: string): Pro
   const scopedClearInterval = (id?: number): void => {
     if (id !== undefined) intervals.delete(id);
     page.clearInterval(id);
+    maybeDetach();
   };
   const scopedRaf = (callback: (time: number) => void): number => {
     if (ctrl.signal.aborted || typeof page.requestAnimationFrame !== "function") return 0;
     let id = 0;
     id = page.requestAnimationFrame((time) => {
-      rafs.delete(id);
-      callback(time);
+      try {
+        callback(time);
+      } finally {
+        rafs.delete(id);
+        maybeDetach();
+      }
     });
     rafs.add(id);
     return id;
@@ -393,6 +440,7 @@ export async function runPageSource(source: string, abortEventName: string): Pro
   const scopedCancelRaf = (id: number): void => {
     rafs.delete(id);
     page.cancelAnimationFrame?.(id);
+    maybeDetach();
   };
   const scopedFetch = (input: unknown, init?: RequestInit): Promise<unknown> => {
     if (ctrl.signal.aborted) return Promise.reject(stopped());
@@ -412,7 +460,19 @@ export async function runPageSource(source: string, abortEventName: string): Pro
       }
     }
     const pageFetch = page.fetch.bind(page);
-    return pageFetch(input, { ...init, signal });
+    activeFetches += 1;
+    let request: Promise<unknown>;
+    try {
+      request = pageFetch(input, { ...init, signal });
+    } catch (error) {
+      request = Promise.reject(error);
+    }
+    const done = (): void => {
+      activeFetches -= 1;
+      maybeDetach();
+    };
+    request.then(done, done);
+    return request;
   };
 
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (
@@ -457,9 +517,14 @@ export async function runPageSource(source: string, abortEventName: string): Pro
     ]);
     return value === undefined ? null : value;
   } finally {
-    page.removeEventListener(abortEventName, onAbort);
+    settled = true;
     if (ctrl.signal.aborted) cancelAll();
+    maybeDetach();
   }
+}
+
+function documentStopEventName(documentId: string): string {
+  return `__akort_stop_doc_${documentId}`;
 }
 
 function dispatchAbort(eventName: string): void {
@@ -1187,8 +1252,19 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       settle = null;
       resolve?.();
     };
-    const onCompleted = (details: ChromeWebNavigationDetails): void => {
-      if (details.tabId !== numericTabId || details.frameId !== 0) return;
+    const targetHref = normalizeComparableUrl(url);
+    const isTargetTopFrame = (details: ChromeWebNavigationDetails): boolean =>
+      details.tabId === numericTabId && details.frameId === 0 && normalizeComparableUrl(details.url) === targetHref;
+    const attributesNavigation = typeof navigation.onBeforeNavigate?.addListener === "function";
+    // Commits or errors from a navigation already pending before ours must not settle this call.
+    let navigationArmed = false;
+    const onCommitted = (details: ChromeWebNavigationDetails): void => {
+      if (!navigationArmed || details.tabId !== numericTabId || details.frameId !== 0) return;
+      completedDetails = details;
+      finish();
+    };
+    const onReferenceFragmentUpdated = (details: ChromeWebNavigationDetails): void => {
+      if (!isTargetTopFrame(details)) return;
       completedDetails = details;
       finish();
     };
@@ -1208,13 +1284,14 @@ export class ChromePlatformAdapter implements BrowserPlatform {
 
     const unsubscribers: Array<() => void> = [];
     try {
-      // Completion listeners attach synchronously after tabs.update starts so commits from earlier navigations are ignored.
-      const update = raceAbort(tabs.update(numericTabId, { url }), signal);
       unsubscribers.push(
-        subscribeEvent(navigation.onCommitted, onCompleted),
-        subscribeEvent(navigation.onReferenceFragmentUpdated, onCompleted),
+        subscribeEvent(navigation.onBeforeNavigate, (details) => {
+          if (isTargetTopFrame(details)) navigationArmed = true;
+        }),
+        subscribeEvent(navigation.onCommitted, onCommitted),
+        subscribeEvent(navigation.onReferenceFragmentUpdated, onReferenceFragmentUpdated),
         subscribeEvent(navigation.onErrorOccurred, (details) => {
-          if (details.tabId !== numericTabId || details.frameId !== 0) return;
+          if (!navigationArmed || details.tabId !== numericTabId || details.frameId !== 0) return;
           failure = new ProtocolError("tool_unavailable", `navigation to ${url} failed: ${details.error ?? "unknown"}`);
           finish();
         }),
@@ -1226,6 +1303,8 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       );
       signal.addEventListener("abort", onAbort, { once: true });
       unsubscribers.push(() => signal.removeEventListener("abort", onAbort));
+      const update = raceAbort(tabs.update(numericTabId, { url }), signal);
+      if (!attributesNavigation) navigationArmed = true;
       await Promise.race([update, timeoutDone]);
       await Promise.race([finished, timeoutDone]);
       if (failure !== null) throw failure;
@@ -1434,7 +1513,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
         scripting.executeScript({
           target: { tabId: numericTabId, documentIds: [documentId] },
           func: runPageSource,
-          args: [code, abortEventName],
+          args: [code, abortEventName, documentStopEventName(documentId)],
           world: "MAIN",
         }),
         signal,
@@ -1465,6 +1544,20 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       throw new Error(`script document mismatch: expected ${documentId}, got ${result.documentId}`);
     }
     return result.result ?? null;
+  }
+
+  async abortDocumentScripts(tabId: string, documentId: string): Promise<void> {
+    const numericTabId = parseTabId(tabId);
+    if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
+    const frames = this.#frameDocuments.get(numericTabId)?.values() ?? [];
+    const tracked = [...frames].some((document) => document.nativeDocumentId === true && document.documentId === documentId);
+    if (!tracked) return;
+    await this.#requireScripting().executeScript({
+      target: { tabId: numericTabId, documentIds: [documentId] },
+      func: dispatchAbort,
+      args: [documentStopEventName(documentId)],
+      world: "MAIN",
+    });
   }
 
   async installConsoleHook(tabId: string, frameId: string, documentId: string, channelToken: string): Promise<void> {

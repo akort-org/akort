@@ -98,7 +98,10 @@ function originOrNull(origin: string): string | null {
   }
 }
 
-function liveMatchesTuple(tuple: BindTuple, live: LiveTabIdentity | null): boolean {
+function liveMatchesTuple(
+  tuple: Pick<BindingIdentity, "tab_id" | "frame_id" | "document_id" | "origin">,
+  live: LiveTabIdentity | null,
+): live is LiveTabIdentity {
   return (
     live !== null &&
     live.tab_id === tuple.tab_id &&
@@ -391,7 +394,7 @@ export class ExtensionCoreRuntime {
       }
       void this.#platform
         .getTabIdentity(binding.tab_id, binding.frame_id)
-        .then((live) => (live === null ? undefined : this.#ensureBanner(binding, instanceToken ?? pinned, live)))
+        .then((live) => (liveMatchesTuple(binding, live) ? this.#ensureBanner(binding, instanceToken ?? pinned, live) : undefined))
         .catch(() => undefined);
     }
   }
@@ -540,7 +543,7 @@ export class ExtensionCoreRuntime {
           }
         } else {
           outcome = await this.#dispatcher.dispatch(request, signal);
-          if (boundCreate) outcome = await this.#bindCreatedTab(binding, outcome, signal);
+          if (boundCreate) outcome = await this.#bindCreatedTab(binding, outcome, approvedOrigins, signal);
         }
         if (!this.#bindings.isCallActive(binding.binding_id, msg.call_id)) {
           throw new ProtocolError("stopped", "binding was revoked before the call completed", binding);
@@ -609,23 +612,30 @@ export class ExtensionCoreRuntime {
     return resultMessageFor(msg, created);
   }
 
-  // A tab created through a bound grant that landed on an http(s) origin inherits that grant's actor and mission.
-  async #bindCreatedTab(parent: BindingIdentity, created: ToolDispatchResult, signal: AbortSignal): Promise<ToolDispatchResult> {
+  // A tab created through a bound grant inherits it only for the exact approved document tabs_create committed.
+  async #bindCreatedTab(
+    parent: BindingIdentity,
+    created: ToolDispatchResult,
+    approvedOrigins: ReadonlySet<string>,
+    signal: AbortSignal,
+  ): Promise<ToolDispatchResult> {
+    const landed = created.committed;
+    if (landed === undefined) return created;
     const tab = created.result as JsonObject;
-    const tabId = String(tab.tab_id);
     const stopped = () => new ProtocolError("stopped", "Stop was requested while the tab was being created", parent);
     try {
-      const live = await this.#platform.getTabIdentity(tabId, "0");
       if (signal.aborted) throw stopped();
-      if (live === null || liveOriginOf(live) === null) return created;
+      if (!approvedOrigins.has(validateOrigin(landed.origin))) {
+        throw new ProtocolError("approval_denied", "New tab landed on an unapproved origin", parent);
+      }
       const binding = await this.bindTab({
         actor_id: parent.actor_id,
         mission_id: parent.mission_id,
         profile_id: parent.profile_id,
-        tab_id: live.tab_id,
-        frame_id: live.frame_id,
-        document_id: live.document_id,
-        origin: live.origin,
+        tab_id: landed.tab_id,
+        frame_id: landed.frame_id,
+        document_id: landed.document_id,
+        origin: landed.origin,
         attachment: "akort_tab_group",
       });
       if (signal.aborted) {
@@ -634,7 +644,7 @@ export class ExtensionCoreRuntime {
       }
       return { outcome: "ok", result: { ...tab, binding_id: binding.binding_id, binding: { ...binding } } };
     } catch (error) {
-      await this.#platform.closeTab(tabId).catch(() => undefined);
+      await this.#platform.closeTab(landed.tab_id).catch(() => undefined);
       throw error;
     }
   }
@@ -708,7 +718,7 @@ export class ExtensionCoreRuntime {
       throw unavailable();
     }
     if (!this.#isActive(binding)) throw new ProtocolError("stopped", "binding ended while mounting the banner", binding);
-    if (expectedToken === undefined && !this.#bindings.setDocumentToken(binding.binding_id, ack.document_token)) {
+    if (!this.#bindings.setDocumentToken(binding.binding_id, ack.document_token)) {
       throw new ProtocolError("stopped", "binding ended while mounting the banner", binding);
     }
     return ack.document_token;
@@ -808,6 +818,7 @@ export class ExtensionCoreRuntime {
   #afterLocalRevoke(stopped: BindingIdentity[], calls: Map<string, string[]>): void {
     for (const binding of stopped) {
       for (const callId of calls.get(binding.binding_id) ?? []) this.#sendToolAbort(binding, callId);
+      void this.#platform.abortDocumentScripts?.(binding.tab_id, binding.document_id).catch(() => undefined);
       this.#forgetBinding(binding);
     }
   }

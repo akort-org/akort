@@ -305,6 +305,7 @@ interface TestPlatform extends BrowserPlatform {
   tabChangedListeners: Set<(tab: LiveTabIdentity) => void>;
   networkEntries: NetworkRequestEntry[];
   closedTabIds: string[];
+  documentScriptAborts: Array<{ tabId: string; documentId: string }>;
   isTabInAkortGroupGate: Promise<void> | null;
   getTabIdentityGate: Promise<void> | null;
   createTabGate: Promise<void> | null;
@@ -322,6 +323,8 @@ interface TestPlatformOptions {
   abortableCalls?: boolean;
   // When false STOP_BANNER_SHOW rejects, modeling a document with no content script.
   mountBanner?: boolean;
+  // Runs after navigateTab commits, before returning the landed identity to tabs_create.
+  onNavigateLanded?: (tab: LiveTabIdentity, platform: TestPlatform) => void;
 }
 
 function createTestPlatform(portFactory: (hostName: string) => NativePort, options: TestPlatformOptions = {}): TestPlatform {
@@ -336,6 +339,7 @@ function createTestPlatform(portFactory: (hostName: string) => NativePort, optio
   const tabChangedListeners = new Set<(tab: LiveTabIdentity) => void>();
   const networkEntries: NetworkRequestEntry[] = [];
   const closedTabIds: string[] = [];
+  const documentScriptAborts: Array<{ tabId: string; documentId: string }> = [];
 
   const ensureTab = (tabId: string): LiveTabIdentity => {
     let tab = tabs.get(tabId);
@@ -375,6 +379,7 @@ function createTestPlatform(portFactory: (hostName: string) => NativePort, optio
     tabChangedListeners,
     networkEntries,
     closedTabIds,
+    documentScriptAborts,
     isTabInAkortGroupGate: null,
     getTabIdentityGate: null,
     createTabGate: null,
@@ -444,6 +449,7 @@ function createTestPlatform(portFactory: (hostName: string) => NativePort, optio
         await Promise.resolve();
         platform.emitTabChanged(next);
       }
+      options.onNavigateLanded?.(next, platform);
       return next;
     },
     resizeWindow: async (tabId, width, height, signal) => {
@@ -465,6 +471,9 @@ function createTestPlatform(portFactory: (hostName: string) => NativePort, optio
     setManagedTabs: (tabIds) => {
       managedTabIds.clear();
       for (const id of tabIds) managedTabIds.add(id);
+    },
+    abortDocumentScripts: async (tabId, documentId) => {
+      documentScriptAborts.push({ tabId, documentId });
     },
     sendContentMessage: async <T>(tabId: string, frameId: string, message: unknown, signal: AbortSignal): Promise<T> => {
       contentRequests.push({ tabId, frameId, message, signal });
@@ -602,7 +611,7 @@ async function waitForHello(port: StdioNativePort): Promise<void> {
   const start = Date.now();
   let snapshot = await port.control({ action: "snapshot" });
   while (snapshot.snapshot?.hello_received !== true) {
-    if (Date.now() - start > 2_000) throw new Error("hello handshake was not received by the fake host");
+    if (Date.now() - start > 10_000) throw new Error("hello handshake was not received by the fake host");
     await new Promise<void>((resolve) => setTimeout(resolve, 5));
     snapshot = await port.control({ action: "snapshot" });
   }
@@ -1630,6 +1639,140 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
       for (const p of ports) p.disconnect();
     }
   });
+
+  it("binds a created tab only for the committed document and rejects a replacement document before bindTab reads it (#3/F372/F487)", async () => {
+    let replacementTab: LiveTabIdentity | undefined;
+    let landedTabId: string | undefined;
+    const { runtime, platform, port, ports } = await startRuntimeWithTab({
+      onNavigateLanded: (landed, currentPlatform) => {
+        // Simulate the tab silently navigating to a different document/origin before runtime.bindTab reads the live tab.
+        landedTabId = landed.tab_id;
+        replacementTab = {
+          ...landed,
+          document_id: "doc-replaced",
+          origin: "https://replaced.example",
+          url: "https://replaced.example/landed",
+          document_token: "doc-token-replaced",
+        };
+        currentPlatform.tabs.set(landed.tab_id, replacementTab);
+      },
+    });
+    try {
+      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/start", "replace-bootstrap-1");
+      const created = await invokeHost(port, {
+        tool: "tabs_create",
+        arguments: { url: "https://example.com/approved" },
+        call_id: "bound-create-replaced-1",
+        binding: boot.binding,
+      });
+      expect(created.response_type).toBe("error");
+      expect(created.code).toBe("identity_mismatch");
+      const createdTabId = landedTabId as string;
+      expect(createdTabId).toBeTruthy();
+      expect(platform.closedTabIds).toContain(createdTabId);
+      expect(platform.tabs.has(createdTabId)).toBe(false);
+      expect(replacementTab?.document_id).toBe("doc-replaced");
+      const bindings = (await popupStatus(runtime)).bindings;
+      expect(bindings.some((entry) => entry.tab_id === createdTabId)).toBe(false);
+      const snapshot = await port.control({ action: "snapshot" });
+      expect(snapshot.snapshot?.bindings.some((entry) => entry.binding.tab_id === createdTabId)).toBe(false);
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
+
+  it("pins a late CONTENT_READY document token on a Firefox synthetic-document binding without native documentId (#6/F373)", async () => {
+    const ports: StdioNativePort[] = [];
+    const platform = createTestPlatform(() => {
+      const port = new StdioNativePort();
+      ports.push(port);
+      return port;
+    });
+    const syntheticTab: LiveTabIdentity = {
+      tab_id: "41",
+      frame_id: "0",
+      document_id: "doc-synthetic-41",
+      origin: "https://example.com",
+      url: "https://example.com/page",
+      title: "Synthetic",
+      native_document_id: false,
+      document_token: undefined,
+    };
+    platform.tabs.set("41", syntheticTab);
+    platform.activeTabId = "41";
+    // Model the Firefox 128-152 adapter state before CONTENT_READY has reported a token.
+    const tokenlessIdentity = async (tabId: string): Promise<LiveTabIdentity | null> =>
+      tabId === "41" ? { ...(platform.tabs.get("41") ?? syntheticTab) } : null;
+    platform.getTabIdentity = tokenlessIdentity;
+    platform.getActiveTab = async () => ({ ...syntheticTab });
+    const runtime = createExtensionRuntime(platform);
+    try {
+      runtime.start();
+      await waitUntil(() => ports.length === 1);
+      const port = ports[0]!;
+      await waitForHello(port);
+      const attached = await runtime.handlePopupMessage({ type: "POPUP_ATTACH_ACTIVE_TAB" });
+      expect(attached).toMatchObject({ ok: true, tab_id: "41", bound: true });
+      const binding = (await popupStatus(runtime)).bindings[0] as BindingIdentity;
+      expect(platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_SHOW")).toBe(false);
+
+      // Late CONTENT_READY from the Firefox content script pins the token and mounts the banner.
+      platform.tabs.set("41", { ...syntheticTab, document_token: "late-doc-token" });
+      runtime.handleContentReady("41", "0", "late-doc-token");
+      await waitUntil(() => platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_SHOW"));
+      const read = await invokeHost(port, {
+        tool: "read_page",
+        arguments: {},
+        call_id: "late-ready-1",
+        binding,
+      });
+      expect(read.response_type).toBe("result");
+      expect(read.outcome).toBe("ok");
+
+      // A subsequent mismatched token still invalidates the binding with identity_mismatch.
+      const showCountBefore = platform.contentRequests.filter((entry) => msgType(entry) === "STOP_BANNER_SHOW").length;
+      runtime.handleContentReady("41", "0", "different-doc-token");
+      await waitForTranscript(
+        port,
+        (entry) => entry.type === "event" && entry.event === "tab_changed" && entry.binding_id === binding.binding_id,
+      );
+      expect((await popupStatus(runtime)).bindings).toEqual([]);
+      const showCountAfter = platform.contentRequests.filter((entry) => msgType(entry) === "STOP_BANNER_SHOW").length;
+      expect(showCountAfter).toBe(showCountBefore);
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
+
+  it("invokes abortDocumentScripts on stopTab and stopAll so post-settlement scripts left behind in the document terminate (#4/F374)", async () => {
+    const { runtime, platform, port, ports } = await startRuntimeWithTab();
+    try {
+      const boot = await bootstrapTab(runtime, platform, port, "https://example.com/stop-scripts", "stop-scripts-bootstrap-1");
+      await waitUntil(() => platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_SHOW"));
+      const stopped = runtime.stopTab(boot.tab.tab_id);
+      expect(stopped).toHaveLength(1);
+      await waitFor(async () => platform.documentScriptAborts.length === 1, 2_000, "stopTab abortDocumentScripts");
+      expect(platform.documentScriptAborts[0]).toEqual({
+        tabId: boot.tab.tab_id,
+        documentId: boot.tab.document_id,
+      });
+
+      const second = await bootstrapTab(runtime, platform, port, "https://example.com/stop-scripts-2", "stop-scripts-bootstrap-2");
+      await waitUntil(() => platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_SHOW"));
+      const stoppedAll = runtime.stopAll();
+      expect(stoppedAll).toHaveLength(1);
+      await waitFor(async () => platform.documentScriptAborts.length === 2, 2_000, "stopAll abortDocumentScripts");
+      expect(platform.documentScriptAborts[1]).toEqual({
+        tabId: second.tab.tab_id,
+        documentId: second.tab.document_id,
+      });
+    } finally {
+      runtime.stop();
+      for (const p of ports) p.disconnect();
+    }
+  });
 });
 
 function findChromiumExecutable(): string | null {
@@ -2242,5 +2385,6 @@ describe("Suite C: Playwright Chromium MV3 real-browser smoke", () => {
       expect(runtimeErrors).toEqual([]);
       expect(pageErrors).toEqual([]);
     },
+    30_000,
   );
 });

@@ -408,6 +408,7 @@ export class ToolDispatcher {
               group_id: group.groupId,
               native_group_supported: group.nativeGroupSupported,
             },
+            ...(target !== null ? { committed: tab } : {}),
           };
         } catch (error) {
           await platform.closeTab(created.tab_id).catch(() => undefined);
