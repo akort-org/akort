@@ -685,49 +685,44 @@ async fn drive_streams(live: &Live, m: &mut Matrix) {
 
     let (frames, outbound) = tokio::sync::mpsc::channel::<v1::ClientFrame>(1);
     let mut events = EventStreamServiceClient::with_interceptor(ch.clone(), owner.clone());
-    let opened = tokio::time::timeout(
+    let mut inbound = tokio::time::timeout(
         CALL_DEADLINE,
         events.sync_events(tokio_stream::wrappers::ReceiverStream::new(outbound)),
     )
     .await
-    .expect("SyncEvents answers within the deadline");
-    let synced = match opened {
-        Err(status) => Err(status),
-        Ok(response) => {
-            let mut inbound = response.into_inner();
-            frames
-                .send(v1::ClientFrame {
-                    frame: Some(v1::client_frame::Frame::Subscribe(v1::SubscribeRequest {
-                        interest_id: "rpc-matrix".into(),
-                        generation: 1,
-                        target: Some(local()),
-                        collection: "queue".into(),
-                        stream_epoch: Some(live.daemon.stream_epoch().into()),
-                        ..Default::default()
-                    })),
-                })
-                .await
-                .expect("SyncEvents accepts a Subscribe frame");
-            let first = tokio::time::timeout(CALL_DEADLINE, inbound.next())
-                .await
-                .expect("SyncEvents answers Subscribe within the deadline")
-                .expect("SyncEvents stays open after Subscribe")
-                .map(|frame| frame.frame);
-            match first {
-                Ok(Some(v1::server_frame::Frame::Ready(ready))) => {
-                    assert_eq!(
-                        (ready.interest_id.as_str(), ready.generation),
-                        ("rpc-matrix", 1)
-                    );
-                    Ok(None)
-                }
-                Ok(other) => panic!("SyncEvents first frame is not Ready: {other:?}"),
-                Err(status) => Err(status),
-            }
+    .expect("SyncEvents answers within the deadline")
+    .expect("SyncEvents opens for the owner")
+    .into_inner();
+    frames
+        .send(v1::ClientFrame {
+            frame: Some(v1::client_frame::Frame::Subscribe(v1::SubscribeRequest {
+                interest_id: "rpc-matrix".into(),
+                generation: 1,
+                target: Some(local()),
+                collection: "queue".into(),
+                stream_epoch: Some(live.daemon.stream_epoch().into()),
+                ..Default::default()
+            })),
+        })
+        .await
+        .expect("SyncEvents accepts a Subscribe frame");
+    let first = tokio::time::timeout(CALL_DEADLINE, inbound.next())
+        .await
+        .expect("SyncEvents answers Subscribe within the deadline")
+        .expect("SyncEvents stays open after Subscribe")
+        .expect("SyncEvents returns a frame without gRPC error")
+        .frame;
+    match first {
+        Some(v1::server_frame::Frame::Ready(ready)) => {
+            assert_eq!(
+                (ready.interest_id.as_str(), ready.generation),
+                ("rpc-matrix", 1)
+            );
         }
-    };
+        other => panic!("SyncEvents first frame is not Ready: {other:?}"),
+    }
     drop(frames);
-    m.record("EventStreamService", "sync_events", synced);
+    m.record("EventStreamService", "sync_events", Ok(None));
 }
 
 #[tokio::test]
