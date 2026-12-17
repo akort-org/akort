@@ -709,106 +709,224 @@ fn reject_state_dir_overlap(
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DirChainMode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    clippy::enum_variant_names,
+    reason = "each mode names the private-dir policy it enforces"
+)]
+pub(crate) enum DirChainMode {
+    /// Creates missing levels 0700 and forces every level to 0700.
     CreatePrivate,
+    /// Refuses a group- or world-writable level.
     VerifyPrivate,
+    /// Creates missing levels 0700, tightens a level with any group/other bit, and refuses one that stays open.
+    CreateStrictPrivate,
+    /// Refuses a level with any group/other bit.
+    VerifyStrictPrivate,
 }
 
-#[cfg(unix)]
-fn open_private_dir_chain(
+impl DirChainMode {
+    fn creates(self) -> bool {
+        matches!(self, Self::CreatePrivate | Self::CreateStrictPrivate)
+    }
+}
+
+/// What a walk proved: `identities[0]` is the base's `(st_dev, st_ino)`, then one per component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrivateDirChain {
+    pub identities: Vec<(u64, u64)>,
+    /// Whether this walk's `mkdirat` created the last component.
+    pub created_leaf: bool,
+}
+
+/// A walked level the chain refuses; callers that predate it surface it as `InvalidSpec`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnsafeDir {
+    pub path: PathBuf,
+    pub reason: &'static str,
+}
+
+impl From<UnsafeDir> for ContainmentError {
+    fn from(unsafe_dir: UnsafeDir) -> Self {
+        ContainmentError::InvalidSpec(format!(
+            "rw_path component {}: {}",
+            unsafe_dir.path.display(),
+            unsafe_dir.reason
+        ))
+    }
+}
+
+/// Either an I/O failure walking the chain or a level that fails its mode's checks.
+#[derive(Debug)]
+pub(crate) enum DirChainError {
+    Io(std::io::Error),
+    Unsafe(UnsafeDir),
+}
+
+impl From<DirChainError> for ContainmentError {
+    fn from(error: DirChainError) -> Self {
+        match error {
+            DirChainError::Io(error) => ContainmentError::Io(error),
+            DirChainError::Unsafe(unsafe_dir) => unsafe_dir.into(),
+        }
+    }
+}
+
+pub(crate) fn open_private_dir_chain(
     base: &Path,
     components: &[&OsStr],
     mode: DirChainMode,
-) -> Result<(), ContainmentError> {
+) -> Result<PrivateDirChain, ContainmentError> {
+    #[cfg(unix)]
+    let uid = rustix::process::geteuid().as_raw();
+    #[cfg(not(unix))]
+    let uid = 0;
+    open_private_dir_chain_for_uid(base, components, mode, uid)
+}
+
+pub(crate) fn open_private_dir_chain_for_uid(
+    base: &Path,
+    components: &[&OsStr],
+    mode: DirChainMode,
+    expected_uid: u32,
+) -> Result<PrivateDirChain, ContainmentError> {
+    walk_private_dir_chain(base, components, mode, expected_uid).map_err(Into::into)
+}
+
+/// The walk itself, keeping the refusal reason structured for callers that report it in their own errors.
+#[cfg(unix)]
+pub(crate) fn walk_private_dir_chain(
+    base: &Path,
+    components: &[&OsStr],
+    mode: DirChainMode,
+    expected_uid: u32,
+) -> Result<PrivateDirChain, DirChainError> {
     use rustix::fs::{CWD, Mode, OFlags, fchmod, fstat, mkdirat, openat};
+    let io = |error: rustix::io::Errno| DirChainError::Io(error.into());
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let daemon_uid = rustix::process::geteuid().as_raw();
+    let private = Mode::from_raw_mode(0o700);
+    let mut fd = openat(CWD, base, dir_flags, Mode::empty()).map_err(io)?;
+    let root = fstat(&fd).map_err(io)?;
+    let mut chain = PrivateDirChain {
+        identities: vec![(root.st_dev as u64, root.st_ino as u64)],
+        created_leaf: false,
+    };
     let mut current = base.to_path_buf();
-    let mut fd = openat(CWD, base, dir_flags, Mode::empty()).map_err(std::io::Error::from)?;
     for component in components {
         current.push(component);
-        let invalid = |reason: String| {
-            ContainmentError::InvalidSpec(format!(
-                "rw_path component {}: {reason}",
-                current.display()
-            ))
+        let refuse = |reason| {
+            DirChainError::Unsafe(UnsafeDir {
+                path: current.clone(),
+                reason,
+            })
         };
-        if mode == DirChainMode::CreatePrivate {
-            match mkdirat(&fd, *component, Mode::from_raw_mode(0o700)) {
-                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-                Err(error) => return Err(std::io::Error::from(error).into()),
-            }
+        if mode.creates() {
+            chain.created_leaf = match mkdirat(&fd, *component, private) {
+                Ok(()) => true,
+                Err(rustix::io::Errno::EXIST) => false,
+                Err(error) => return Err(io(error)),
+            };
         }
         // O_NOFOLLOW refuses a symlinked component before anything is created or chmodded under it.
-        fd = openat(&fd, *component, dir_flags | OFlags::NOFOLLOW, Mode::empty()).map_err(
-            |error| invalid(format!("must be a real directory, not a symlink ({error})")),
-        )?;
-        let stat = fstat(&fd).map_err(std::io::Error::from)?;
-        if stat.st_uid != daemon_uid {
-            return Err(invalid(format!(
-                "owned by uid {}, not daemon uid {daemon_uid}",
-                stat.st_uid
-            )));
+        fd = openat(&fd, *component, dir_flags | OFlags::NOFOLLOW, Mode::empty())
+            .map_err(|_| refuse("is missing, a symlink, or not a directory"))?;
+        let mut stat = fstat(&fd).map_err(io)?;
+        if stat.st_uid != expected_uid {
+            return Err(refuse("is not owned by the expected uid"));
         }
         match mode {
-            DirChainMode::CreatePrivate => {
-                fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(std::io::Error::from)?;
-            }
+            DirChainMode::CreatePrivate => fchmod(&fd, private).map_err(io)?,
             DirChainMode::VerifyPrivate if stat.st_mode & 0o022 != 0 => {
-                return Err(invalid(format!(
-                    "group/world writable (mode {:o})",
-                    stat.st_mode & 0o7777
-                )));
+                return Err(refuse("is group/world writable"));
             }
-            DirChainMode::VerifyPrivate => {}
+            DirChainMode::CreateStrictPrivate if stat.st_mode & 0o077 != 0 => {
+                fchmod(&fd, private).map_err(io)?;
+                stat = fstat(&fd).map_err(io)?;
+            }
+            _ => {}
         }
+        let strict = matches!(
+            mode,
+            DirChainMode::CreateStrictPrivate | DirChainMode::VerifyStrictPrivate
+        );
+        if strict && stat.st_mode & 0o077 != 0 {
+            return Err(refuse("is not private (0700)"));
+        }
+        chain
+            .identities
+            .push((stat.st_dev as u64, stat.st_ino as u64));
     }
-    Ok(())
+    Ok(chain)
 }
 
 #[cfg(not(unix))]
-fn open_private_dir_chain(
+pub(crate) fn walk_private_dir_chain(
     base: &Path,
     _components: &[&OsStr],
     _mode: DirChainMode,
-) -> Result<(), ContainmentError> {
-    Err(ContainmentError::InvalidSpec(format!(
-        "private dir under {} cannot be verified on this platform",
-        base.display()
-    )))
+    _expected_uid: u32,
+) -> Result<PrivateDirChain, DirChainError> {
+    Err(DirChainError::Unsafe(UnsafeDir {
+        path: base.to_path_buf(),
+        reason: "cannot be verified as private on this platform",
+    }))
 }
 
+/// A writable mount is inside the agent's own home, or is exactly one isolated account home `$STATE_DIR/accounts/<provider>/<account_id>`.
 fn validate_rw_path(
     raw: &Path,
     state_dir: &Path,
     agent_id: &str,
 ) -> Result<PathBuf, ContainmentError> {
     let agent_home = agent_home_dir(state_dir, agent_id)?;
-    let components: Vec<&OsStr> = match raw.strip_prefix(state_dir) {
-        Ok(rest) if raw.starts_with(&agent_home) => rest
-            .components()
-            .map(|component| match component {
-                Component::Normal(name) => Ok(name),
-                _ => Err(()),
-            })
-            .collect::<Result<_, _>>()
-            .map_err(|()| {
-                ContainmentError::InvalidSpec(format!(
-                    "rw_path {} must be a normalized path",
-                    raw.display()
-                ))
-            })?,
-        _ => {
-            return Err(ContainmentError::InvalidSpec(format!(
-                "rw_path {} must be inside {}",
-                raw.display(),
-                agent_home.display()
-            )));
-        }
+    let outside = || {
+        ContainmentError::InvalidSpec(format!(
+            "rw_path {} must be inside {} or be exactly {}/accounts/<provider>/<account_id>",
+            raw.display(),
+            agent_home.display(),
+            state_dir.display()
+        ))
     };
-    open_private_dir_chain(state_dir, &components, DirChainMode::VerifyPrivate)?;
+    let rest = raw.strip_prefix(state_dir).map_err(|_| outside())?;
+    let components: Vec<&OsStr> = rest
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => Ok(name),
+            _ => Err(()),
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|()| {
+            ContainmentError::InvalidSpec(format!(
+                "rw_path {} must be a normalized path",
+                raw.display()
+            ))
+        })?;
+    let mode = if raw.starts_with(&agent_home) {
+        DirChainMode::VerifyPrivate
+    } else if is_account_home(&components) {
+        DirChainMode::VerifyStrictPrivate
+    } else {
+        return Err(outside());
+    };
+    open_private_dir_chain(state_dir, &components, mode)?;
     Ok(raw.to_path_buf())
+}
+
+/// `["accounts", provider, account_id]` with a known provider and a plain single-component account id.
+fn is_account_home(components: &[&OsStr]) -> bool {
+    let [root, provider, account_id] = components else {
+        return false;
+    };
+    let plain = |name: &OsStr| {
+        name.to_str().is_some_and(|name| {
+            !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+        })
+    };
+    *root == OsStr::new("accounts")
+        && provider
+            .to_str()
+            .is_some_and(|provider| akort_proto::ACCOUNT_PROVIDERS.contains(&provider))
+        && plain(account_id)
 }
 
 fn verify_agent_socket(
@@ -2095,6 +2213,81 @@ mod tests {
     }
 
     #[test]
+    fn private_dir_chain_for_uid_reports_identities_and_refuses_unsafe_levels() {
+        use std::os::unix::fs::MetadataExt;
+        let fx = Fixture::new();
+        let base = std::fs::canonicalize(&fx.state_dir).expect("canon");
+        let uid = rustix::process::geteuid().as_raw();
+        let parts = [OsStr::new("chain"), OsStr::new("leaf")];
+        let identity = |path: &Path| {
+            let meta = std::fs::metadata(path).expect("meta");
+            (meta.dev(), meta.ino())
+        };
+
+        let created =
+            open_private_dir_chain_for_uid(&base, &parts, DirChainMode::CreateStrictPrivate, uid)
+                .expect("create");
+        let leaf = base.join("chain").join("leaf");
+        assert!(created.created_leaf);
+        assert_eq!(
+            created.identities,
+            vec![
+                identity(&base),
+                identity(&base.join("chain")),
+                identity(&leaf)
+            ]
+        );
+        assert_eq!(mode_of(&leaf), 0o700);
+        let again =
+            open_private_dir_chain_for_uid(&base, &parts, DirChainMode::CreateStrictPrivate, uid)
+                .expect("re-create");
+        assert!(!again.created_leaf);
+        assert_eq!(again.identities, created.identities);
+
+        set_mode(&leaf, 0o750);
+        let strict = |mode| walk_private_dir_chain(&base, &parts, mode, uid);
+        assert!(matches!(
+            strict(DirChainMode::VerifyStrictPrivate),
+            Err(DirChainError::Unsafe(UnsafeDir {
+                reason: "is not private (0700)",
+                ..
+            }))
+        ));
+        strict(DirChainMode::VerifyPrivate).expect("0750 is not group-writable");
+        strict(DirChainMode::CreateStrictPrivate).expect("tightened");
+        assert_eq!(mode_of(&leaf), 0o700);
+        assert!(matches!(
+            walk_private_dir_chain(&base, &parts, DirChainMode::VerifyStrictPrivate, uid + 1),
+            Err(DirChainError::Unsafe(UnsafeDir {
+                reason: "is not owned by the expected uid",
+                ..
+            }))
+        ));
+
+        let outside = fx.root.join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::os::unix::fs::symlink(&outside, base.join("link")).expect("symlink");
+        for mode in [
+            DirChainMode::CreateStrictPrivate,
+            DirChainMode::VerifyStrictPrivate,
+        ] {
+            let result =
+                walk_private_dir_chain(&base, &[OsStr::new("link"), OsStr::new("x")], mode, uid);
+            assert!(
+                matches!(result, Err(DirChainError::Unsafe(ref u)) if u.path == base.join("link"))
+            );
+        }
+        assert!(
+            !outside.join("x").exists(),
+            "nothing created through the symlink"
+        );
+        assert!(matches!(
+            open_private_dir_chain(&base, &[OsStr::new("link")], DirChainMode::VerifyPrivate),
+            Err(ContainmentError::InvalidSpec(_))
+        ));
+    }
+
+    #[test]
     fn binds_per_agent_home_read_write_at_same_path() {
         let fx = Fixture::new();
         assert!(agent_home_dir(&fx.state_dir, "../x").is_err());
@@ -2156,6 +2349,50 @@ mod tests {
         ] {
             assert_invalid(&fx.spec(&fx.worktree).with_rw_path(bad));
         }
+    }
+
+    #[test]
+    fn binds_an_exact_strict_private_account_home_and_nothing_else_under_accounts() {
+        let fx = Fixture::new();
+        let state = std::fs::canonicalize(&fx.state_dir).expect("canon");
+        let accounts = private_dir(&state.join("accounts"));
+        let provider = private_dir(&accounts.join("claude"));
+        let home = private_dir(&provider.join("acct-1"));
+        let mounts = plan(
+            &ContainmentPolicy::new(),
+            &fx.spec(&fx.worktree).with_rw_path(&home),
+        )
+        .expect("account home");
+        let mut args = Vec::new();
+        append_mounts(&mut args, &mounts);
+        assert!(args.windows(3).any(|w| w[0] == "--bind"
+            && w[1].as_os_str() == home.as_os_str()
+            && w[2].as_os_str() == home.as_os_str()));
+
+        let other_home = ensure_agent_home_dir(&fx.state_dir, "agent-w2").expect("other home");
+        let unknown = private_dir(&private_dir(&accounts.join("nope")).join("acct-1"));
+        let nested = private_dir(&home.join("sub"));
+        for bad in [
+            &accounts,
+            &provider,
+            &nested,
+            &unknown,
+            &other_home,
+            &accounts.join("claude/../claude/acct-1"),
+        ] {
+            assert_invalid(&fx.spec(&fx.worktree).with_rw_path(bad));
+        }
+
+        for dir in [&accounts, &provider, &home] {
+            set_mode(dir, 0o750);
+            assert_invalid(&fx.spec(&fx.worktree).with_rw_path(&home));
+            set_mode(dir, 0o700);
+        }
+
+        let target = private_dir(&fx.root.join("victim-account"));
+        let linked = provider.join("acct-link");
+        std::os::unix::fs::symlink(&target, &linked).expect("symlink");
+        assert_invalid(&fx.spec(&fx.worktree).with_rw_path(&linked));
     }
 
     #[test]

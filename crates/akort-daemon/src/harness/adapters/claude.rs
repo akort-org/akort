@@ -1,7 +1,7 @@
 //! Official `claude` CLI: one contained `claude -p` stream-json subprocess per session, never PID-adopted.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -200,8 +200,34 @@ impl ClaudeCli {
         };
         let sock_dir = agent_socket_dir(state_dir, &key.agent_id).map_err(launch_error)?;
         let mcp_sock = sock_dir.join(MCP_SOCKET_FILE);
-        // claude keeps its session store under CLAUDE_CONFIG_DIR; it must outlive the process for `--resume`.
-        let home = ensure_agent_home_dir(state_dir, &key.agent_id).map_err(launch_error)?;
+        let extra_user_homes: Vec<&Path> = spec
+            .env
+            .get("HOME")
+            .map(|home| Path::new(home.as_str()))
+            .into_iter()
+            .collect();
+        let explicit_home = spec
+            .env
+            .get(ENV_CLAUDE_CONFIG_DIR)
+            .map(|dir| Path::new(dir.as_str()));
+        let claude_home = match crate::routing::accounts::resolve_and_verify_launch_home(
+            state_dir,
+            "claude",
+            &key.account_key,
+            explicit_home,
+            &extra_user_homes,
+        )
+        .map_err(|reason| PoolError::LaunchRefused(format!("claude: {reason}")))?
+        {
+            Some(resolved) => resolved,
+            None => {
+                // claude keeps its session store under CLAUDE_CONFIG_DIR; it must outlive the process for `--resume`.
+                let home = ensure_agent_home_dir(state_dir, &key.agent_id).map_err(launch_error)?;
+                crate::routing::accounts::verify_isolated_cli_home(&home, &extra_user_homes)
+                    .map_err(|reason| PoolError::LaunchRefused(format!("claude: {reason}")))?;
+                home
+            }
+        };
         let external_session_id =
             resume.map_or_else(|| uuid::Uuid::now_v7().to_string(), str::to_owned);
         let args = launch_args(
@@ -213,28 +239,15 @@ impl ClaudeCli {
             &external_session_id,
         );
 
-        let mut sandbox = WorkerSandboxSpec::new(&key.agent_id, &spec.cwd, &sock_dir)
-            .with_mcp_sock_path(&mcp_sock)
-            .with_allow_uncontained_local_workers(
-                config.containment.allow_uncontained_local_workers,
-            );
-        if let Some(bridge) = egress_bridge {
-            sandbox = sandbox
-                .with_network_mode(NetworkMode::EgressProxy {
-                    egress_sock_path: sock_dir.join(EGRESS_SOCKET_FILE),
-                })
-                .with_egress_forwarder(bridge);
-        }
-        for (name, value) in &spec.env {
-            sandbox = match name.as_str() {
-                ENV_AGENT_TOKEN => sandbox.with_agent_bearer_token(value.clone()),
-                _ => sandbox.with_extra_env(name.clone(), value.clone()),
-            };
-        }
-        sandbox = sandbox
-            .with_scope_join(spec.scope_join.clone())
-            .with_rw_path(&home)
-            .with_extra_env(ENV_CLAUDE_CONFIG_DIR, home.to_string_lossy());
+        let sandbox = build_sandbox_spec(
+            config,
+            key,
+            spec,
+            &sock_dir,
+            &mcp_sock,
+            &claude_home,
+            egress_bridge.map(PathBuf::as_path),
+        );
         let io = SpawnIo {
             stdin: Stdio::piped(),
             stdout: Stdio::piped(),
@@ -515,6 +528,38 @@ impl RuntimeAdapter for ClaudeCli {
             Ok(())
         })
     }
+}
+
+fn build_sandbox_spec(
+    config: &ClaudeConfig,
+    key: &SessionKey,
+    spec: &LaunchSpec,
+    sock_dir: &Path,
+    mcp_sock: &Path,
+    claude_home: &Path,
+    egress_bridge: Option<&Path>,
+) -> WorkerSandboxSpec {
+    let mut sandbox = WorkerSandboxSpec::new(&key.agent_id, &spec.cwd, sock_dir)
+        .with_mcp_sock_path(mcp_sock)
+        .with_allow_uncontained_local_workers(config.containment.allow_uncontained_local_workers);
+    if let Some(bridge) = egress_bridge {
+        sandbox = sandbox
+            .with_network_mode(NetworkMode::EgressProxy {
+                egress_sock_path: sock_dir.join(EGRESS_SOCKET_FILE),
+            })
+            .with_egress_forwarder(bridge);
+    }
+    for (name, value) in &spec.env {
+        sandbox = match name.as_str() {
+            ENV_AGENT_TOKEN => sandbox.with_agent_bearer_token(value.clone()),
+            ENV_CLAUDE_CONFIG_DIR => sandbox,
+            _ => sandbox.with_extra_env(name.clone(), value.clone()),
+        };
+    }
+    sandbox
+        .with_scope_join(spec.scope_join.clone())
+        .with_rw_path(claude_home)
+        .with_extra_env(ENV_CLAUDE_CONFIG_DIR, claude_home.to_string_lossy())
 }
 
 /// Refusals no retry can fix (bad config, missing or unexecutable binary, no containment) vs transient failures.
@@ -998,4 +1043,239 @@ fn usage_limit_reset(text: &str) -> Option<DateTime<Utc>> {
 
 fn str_at<'v>(value: &'v Value, field: &str) -> Option<&'v str> {
     value.get(field).and_then(Value::as_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::containment::ContainmentPolicy;
+    use crate::harness::pool::Prepared;
+    use crate::harness::session_store::test_support as ts;
+    use crate::harness::session_store::test_support::TempDir;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fixture() -> (TempDir, ClaudeCli, SessionKey, LaunchSpec) {
+        let dir = TempDir::new("claude-home");
+        let state_dir = dir.0.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let cli = ClaudeCli::new(
+            Arc::new(ProcfsHost),
+            ClaudeConfig {
+                binary: PathBuf::from("/bin/true"),
+                state_dir: Some(state_dir),
+                containment: ContainmentPolicy::new()
+                    .with_bwrap_binary(dir.0.join("no-such-bwrap"))
+                    .with_allow_uncontained_local_workers(true),
+                mcp_bridge: Some(McpBridge {
+                    command: "/bin/true".into(),
+                    args: Vec::new(),
+                }),
+                ..ClaudeConfig::default()
+            },
+        );
+        let key = ts::key("a1", "claude", "acct");
+        let spec = LaunchSpec {
+            cwd: dir.0.clone(),
+            ..LaunchSpec::default()
+        };
+        (dir, cli, key, spec)
+    }
+
+    async fn assert_refused(cli: &ClaudeCli, key: &SessionKey, spec: &LaunchSpec, needle: &str) {
+        let binding = SessionBinding::fresh(Prepared::default());
+        let result = cli.spawn(key, spec, &binding).await;
+        assert!(
+            matches!(&result, Err(PoolError::LaunchRefused(msg)) if msg.contains(needle)),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_claude_symlink_into_isolated_home_is_refused() {
+        let (dir, cli, key, mut spec) = fixture();
+        let user = dir.0.join("home");
+        std::fs::create_dir_all(&user).unwrap();
+        let home = dir.0.join("state/agent-home/a1");
+        std::fs::create_dir_all(home.join("inner")).unwrap();
+        std::os::unix::fs::symlink(home.join("inner"), user.join(".claude")).unwrap();
+        spec.env.insert("HOME".into(), user.display().to_string());
+        assert_refused(&cli, &key, &spec, "overlaps the live CLI home").await;
+
+        std::fs::remove_file(user.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(&home, user.join(".claude")).unwrap();
+        assert_refused(&cli, &key, &spec, "overlaps the live CLI home").await;
+    }
+
+    #[tokio::test]
+    async fn live_codex_symlink_into_claude_config_dir_is_refused() {
+        let (dir, cli, key, mut spec) = fixture();
+        let user = dir.0.join("home");
+        std::fs::create_dir_all(&user).unwrap();
+        let config_dir = dir.0.join("isolated-claude");
+        std::fs::create_dir_all(config_dir.join("sub")).unwrap();
+        std::os::unix::fs::symlink(config_dir.join("sub"), user.join(".codex")).unwrap();
+        spec.env.insert("HOME".into(), user.display().to_string());
+        spec.env.insert(
+            ENV_CLAUDE_CONFIG_DIR.into(),
+            config_dir.display().to_string(),
+        );
+        assert_refused(&cli, &key, &spec, "overlaps the live CLI home").await;
+    }
+
+    #[tokio::test]
+    async fn claude_config_dir_symlink_into_live_claude_home_is_refused() {
+        let (dir, cli, key, mut spec) = fixture();
+        let user = dir.0.join("home");
+        let live = user.join(".claude");
+        std::fs::create_dir_all(live.join("sub")).unwrap();
+        let linked = dir.0.join("linked-claude");
+        std::os::unix::fs::symlink(live.join("sub"), &linked).unwrap();
+        spec.env.insert("HOME".into(), user.display().to_string());
+        spec.env
+            .insert(ENV_CLAUDE_CONFIG_DIR.into(), linked.display().to_string());
+        assert_refused(&cli, &key, &spec, "is a symlink").await;
+    }
+
+    struct TestProxy;
+
+    impl crate::routing::cliproxy::ProxyReader for TestProxy {
+        fn auth_files<'a>(
+            &'a self,
+            _base_url: &'a str,
+            _secret_ref: &'a str,
+        ) -> crate::Io<
+            'a,
+            Result<
+                Vec<crate::routing::cliproxy::AuthFile>,
+                crate::routing::cliproxy::CliProxyError,
+            >,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    async fn register_local_claude(state_dir: &Path, user: &Path, account_id: &str) -> PathBuf {
+        std::fs::create_dir_all(state_dir).unwrap();
+        let pool =
+            crate::routing::accounts::AccountPool::new(state_dir, Some(user), Arc::new(TestProxy))
+                .unwrap();
+        let home = pool.prepare_local_home("claude", account_id).unwrap();
+        let mut conn =
+            rusqlite::Connection::open(state_dir.join(crate::storage::DATABASE_FILE)).unwrap();
+        crate::storage::migrate_through(&mut conn, i64::MAX).unwrap();
+        pool.register(
+            &conn,
+            &crate::routing::accounts::NewAccount {
+                account_id: account_id.into(),
+                provider: "claude".into(),
+                provider_account_id: format!("org-{account_id}"),
+                priority: 0,
+                binding: crate::routing::accounts::Binding::Local {
+                    home_path: home.clone(),
+                },
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        home
+    }
+
+    #[tokio::test]
+    async fn relative_claude_config_dir_is_refused() {
+        let (dir, cli, key, mut spec) = fixture();
+        let user = dir.0.join("home");
+        std::fs::create_dir_all(&user).unwrap();
+        spec.env.insert("HOME".into(), user.display().to_string());
+        spec.env
+            .insert(ENV_CLAUDE_CONFIG_DIR.into(), "relative/claude".into());
+        assert_refused(&cli, &key, &spec, "must be an absolute path").await;
+    }
+
+    #[tokio::test]
+    async fn swapped_claude_account_home_pin_is_refused() {
+        let (dir, cli, key, mut spec) = fixture();
+        let user = dir.0.join("home");
+        std::fs::create_dir_all(&user).unwrap();
+        let state_dir = dir.0.join("state");
+        let home = register_local_claude(&state_dir, &user, &key.account_key).await;
+        std::fs::remove_dir(&home).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        spec.env.insert("HOME".into(), user.display().to_string());
+        assert_refused(&cli, &key, &spec, "was replaced").await;
+    }
+
+    #[tokio::test]
+    async fn contained_claude_launch_binds_only_the_verified_account_home() {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let root = PathBuf::from(format!("/tmp/akcl-{}", &id[id.len() - 8..]));
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = TempDir(root.clone());
+        let user = dir.0.join("home");
+        std::fs::create_dir_all(&user).unwrap();
+        let state_dir = dir.0.join("state");
+        let cli = ClaudeCli::new(
+            Arc::new(ProcfsHost),
+            ClaudeConfig {
+                binary: PathBuf::from("/bin/true"),
+                state_dir: Some(state_dir.clone()),
+                containment: ContainmentPolicy::new()
+                    .with_bwrap_binary(dir.0.join("no-such-bwrap"))
+                    .with_allow_uncontained_local_workers(true),
+                mcp_bridge: Some(McpBridge {
+                    command: "/bin/true".into(),
+                    args: Vec::new(),
+                }),
+                ..ClaudeConfig::default()
+            },
+        );
+        let key = ts::key("a1", "claude", "acct");
+        let mut spec = LaunchSpec {
+            cwd: dir.0.clone(),
+            ..LaunchSpec::default()
+        };
+        let home = register_local_claude(&state_dir, &user, &key.account_key).await;
+        let sock_dir =
+            crate::containment::ensure_agent_socket_dir(&state_dir, &key.agent_id).unwrap();
+        let mcp_sock = sock_dir.join(MCP_SOCKET_FILE);
+        let _mcp = std::os::unix::net::UnixListener::bind(&mcp_sock).unwrap();
+        spec.env.insert("HOME".into(), user.display().to_string());
+        spec.env
+            .insert(ENV_CLAUDE_CONFIG_DIR.into(), home.display().to_string());
+        let sandbox =
+            build_sandbox_spec(&cli.config, &key, &spec, &sock_dir, &mcp_sock, &home, None);
+        assert_eq!(sandbox.rw_paths, vec![home.clone()]);
+        assert!(
+            !sandbox
+                .rw_paths
+                .iter()
+                .any(|path| path.starts_with(state_dir.join("agent-home")))
+        );
+        assert_eq!(
+            sandbox
+                .extra_env
+                .get(ENV_CLAUDE_CONFIG_DIR)
+                .map(String::as_str),
+            Some(home.to_string_lossy().as_ref())
+        );
+        assert!(!std::path::Path::new(&state_dir.join("agent-home")).exists());
+
+        let spec = LaunchSpec {
+            cwd: dir.0.clone(),
+            env: [
+                ("HOME".into(), user.display().to_string()),
+                (ENV_CLAUDE_CONFIG_DIR.into(), home.display().to_string()),
+            ]
+            .into(),
+            ..LaunchSpec::default()
+        };
+        let binding = SessionBinding::fresh(Prepared::default());
+        let launch = cli
+            .spawn(&key, &spec, &binding)
+            .await
+            .expect("account home launch succeeds");
+        assert!(launch.pid.is_some());
+        assert!(!std::path::Path::new(&state_dir.join("agent-home")).exists());
+    }
 }
