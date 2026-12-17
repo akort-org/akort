@@ -1,0 +1,17 @@
+[package]
+name = "akort-browser-host"
+description = "Akort browser Native Messaging host bridging the browser extension to akortd."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "akort-browser-host"
+path = "src/main.rs"
+
+[dependencies]
