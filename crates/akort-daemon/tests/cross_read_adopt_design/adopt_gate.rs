@@ -2191,7 +2191,11 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     assert!(real_ev.observed_agent_stamp.is_some());
     assert!(real_ev.git_dir.is_some());
 
-    // Edit the previously clean nested file in place (no top-level dir creation): off-lock tree check MUST catch it.
+    // First prove off-lock precheck passes on unmodified repo, THEN edit the previously clean nested file
+    // in place (no top-level dir creation): BOTH off-lock AND writer-tx `verify_adopt_workspace_in_tx` MUST reject it!
+    plan_engine::verify_adopt_evidence_off_lock(&real_ev)
+        .await
+        .expect("off-lock passes before mutation");
     std::fs::write(
         repo.join("web/src/nested/Clean.tsx"),
         "export const clean = 999;\n",
@@ -2199,8 +2203,27 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     .expect("edit nested clean");
     let off_lock_err = plan_engine::verify_adopt_evidence_off_lock(&real_ev)
         .await
-        .expect_err("post-collection nested clean-file edit must be rejected");
+        .expect_err("post-collection nested clean-file edit must be rejected off-lock");
     assert_eq!(code(&off_lock_err), Some(IssueCode::RevisionConflict));
+
+    // Even if the nested file mutates AFTER `verify_adopt_evidence_off_lock` passed (while queued for the writer),
+    // `verify_adopt_workspace_in_tx` catches it inside the writer tx via bounded metadata-only tree verification!
+    let writer_ev = real_ev.clone();
+    let writer_nested_err = host(&daemon, move |tx| {
+        plan_engine::adopt_agent(
+            tx,
+            &owner(),
+            &AdoptRequest {
+                agent_id: ids::AGENT_QUALITY,
+                node_id: "toctou-node",
+                mission_id: ids::MISSION_LIVE,
+            },
+            &writer_ev,
+        )
+    })
+    .await
+    .expect_err("writer tx must reject nested clean-file edit after off-lock check");
+    assert_eq!(code(&writer_nested_err), Some(IssueCode::RevisionConflict));
 
     // And submitting AdoptAgentRequest on the newly dirty nested UI file fails closed with GateBlocked.
     let adopt_dirty_nested = daemon
@@ -2918,12 +2941,13 @@ async fn adopt_contained_git_blocks_malicious_repo_config_helpers() {
         "sealed contained git must never execute repo filter.<name>.clean helper"
     );
 
-    // Once reverted, configure failing helpers (`exit 42`) observable INSIDE containment regardless of RO mounts:
-    // if either `filter.evil.clean` or `core.fsmonitor` ran inside bwrap, `git status` would fail.
+    // Once reverted, configure failing helpers (`exit 42`) with `filter.evil.required = true` observable INSIDE
+    // containment regardless of RO mounts: if `filter.evil.clean` ever ran, Git would fatally abort.
     std::fs::write(repo.join("web/src/App.tsx"), original_tsx).expect("revert tsx");
     for (key, val) in [
         ("core.fsmonitor", "/bin/sh -c 'exit 42'"),
         ("filter.evil.clean", "/bin/sh -c 'exit 42'"),
+        ("filter.evil.required", "true"),
     ] {
         let set_cfg = std::process::Command::new("git")
             .current_dir(&repo)
@@ -3513,6 +3537,33 @@ async fn adopt_rejects_submodules_and_never_executes_submodule_config() {
         .await
         .expect("adopt with gitlink only");
     assert_rejected(&res2, IssueCode::Unsupported);
+    assert!(!sub_canary.exists());
+
+    // 3. Staging deletion of the last submodule (`git rm --cached -f sub .gitmodules`) removes 160000 from the index
+    // while keeping it in `HEAD`: must STILL fail closed via `ls-tree -r -z HEAD` (never silently ignored)!
+    let rm_sub = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["rm", "--cached", "-q", "-f", "sub", ".gitmodules"])
+        .output()
+        .expect("git rm --cached submodule");
+    assert!(
+        rm_sub.status.success(),
+        "git rm --cached submodule failed: {}",
+        String::from_utf8_lossy(&rm_sub.stderr)
+    );
+    std::fs::remove_dir_all(repo.join("sub")).expect("remove sub worktree");
+    assert!(!sub_canary.exists());
+    let res3 = daemon
+        .submit(
+            &owner(),
+            v1::AdoptAgentRequest {
+                meta: meta(node("sub-lane"), 0),
+                agent_id: ids::AGENT_QUALITY.into(),
+            },
+        )
+        .await
+        .expect("adopt with staged submodule deletion");
+    assert_rejected(&res3, IssueCode::Unsupported);
     assert!(!sub_canary.exists());
     daemon.shutdown();
 }

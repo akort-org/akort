@@ -726,11 +726,17 @@ fn verify_adopt_workspace_in_tx(
         if live.git_dir != gd {
             return Err(revision_conflict(node.revision));
         }
-        let current_fp =
-            adopt_fence_fingerprint(wt, &live.git_dir, &live.common_dir, &evidence.dirty_paths)
-                .map_err(|_| revision_conflict(node.revision))?;
+        let current_fp = adopt_fence_fingerprint(wt, &live.git_dir, &live.common_dir)
+            .map_err(|_| revision_conflict(node.revision))?;
         if current_fp != expected_fp {
             return Err(revision_conflict(node.revision));
+        }
+        if let Some(expected_tree) = evidence.tree_fingerprint.as_deref() {
+            let current_tree = worktree_tree_fingerprint_bounded(wt, Some(ADOPT_TX_TREE_BUDGET))
+                .map_err(|_| revision_conflict(node.revision))?;
+            if current_tree != expected_tree {
+                return Err(revision_conflict(node.revision));
+            }
         }
     }
     Ok(())
@@ -958,7 +964,7 @@ pub async fn read_adopt_evidence(
     let worktree = std::fs::canonicalize(worktree).map_err(|_| unsupported())?;
     let dirs = resolve_validated_git_dirs(&worktree, None)?;
     reject_submodules_root(&worktree)?;
-    let fence_before = adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir, &[])?;
+    let fence_before = adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir)?;
     let wt_for_tree_before = worktree.clone();
     let tree_before =
         tokio::task::spawn_blocking(move || worktree_tree_fingerprint(&wt_for_tree_before))
@@ -1010,50 +1016,50 @@ pub async fn read_adopt_evidence(
     };
     let head = run(&["rev-parse", "--verify", "HEAD"]).await?;
     let staged = run(&["ls-files", "--stage", "-z"]).await?;
-    reject_gitlinks_in_stage(&staged)?;
+    reject_gitlinks_in_listing(&staged)?;
+    let head_tree = run(&["ls-tree", "-r", "-z", "HEAD"]).await?;
+    reject_gitlinks_in_listing(&head_tree)?;
     let status = run(&[
         "--no-optional-locks",
         "status",
         "--porcelain=v1",
         "-z",
         "--untracked-files=all",
-        "--ignore-submodules=all",
+        "--ignore-submodules=dirty",
     ])
     .await?;
     let head = std::str::from_utf8(&head)
         .map_err(|_| unsupported())?
         .trim();
     let dirty_paths = parse_adopt_status(&status)?;
-    let fence_after_base =
-        adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir, &[])?;
     let wt_for_tree_after = worktree.clone();
     let tree_after =
         tokio::task::spawn_blocking(move || worktree_tree_fingerprint(&wt_for_tree_after))
             .await
             .map_err(|_| unsupported())??;
-    if fence_before != fence_after_base || tree_before != tree_after {
+    let fence_after = adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir)?;
+    if fence_before != fence_after || tree_before != tree_after {
         return Err(revision_conflict(0));
     }
-    let fence_fp =
-        adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir, &dirty_paths)?;
     Ok(AdoptEvidence {
         head_sha: head.to_owned(),
         dirty_paths,
         workspace_id: None,
         workspace_path: Some(worktree),
         git_dir: Some(dirs.git_dir),
-        snapshot_fingerprint: Some(fence_fp),
+        snapshot_fingerprint: Some(fence_after),
         tree_fingerprint: Some(tree_after),
         observed_node_revision: None,
         observed_agent_stamp: None,
     })
 }
 
-const MAX_FINGERPRINT_ENTRIES: usize = 65_536;
+const MAX_ADOPT_TREE_ENTRIES: usize = 4096;
+const MAX_ADOPT_TREE_DEPTH: usize = 32;
+const ADOPT_TX_TREE_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
 const MAX_GIT_META_BYTES: usize = 64 * 1024;
 const MAX_GIT_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GIT_PACKED_REFS_BYTES: usize = 16 * 1024 * 1024;
-const MAX_FENCE_DIRTY_PATHS: usize = 256;
 
 const SEALED_GIT_CONFIG: &str = "\
 [core]
@@ -1227,8 +1233,8 @@ fn reject_submodules_root(worktree: &std::path::Path) -> Result<(), crate::error
     Ok(())
 }
 
-fn reject_gitlinks_in_stage(staged: &[u8]) -> Result<(), crate::error::Rejection> {
-    for entry in staged.split(|&b| b == 0) {
+fn reject_gitlinks_in_listing(listing: &[u8]) -> Result<(), crate::error::Rejection> {
+    for entry in listing.split(|&b| b == 0) {
         if entry.starts_with(b"160000 ") {
             return Err(unsupported());
         }
@@ -1280,7 +1286,8 @@ fn open_dir_nofollow_from_root(
     if !path.is_absolute() {
         return Err(unsupported());
     }
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_flags =
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let mut dir = openat(CWD, "/", dir_flags, Mode::empty()).map_err(|_| unsupported())?;
     for comp in path.components() {
         match comp {
@@ -1300,7 +1307,8 @@ fn open_child_dir_nofollow(
     name: &std::ffi::OsStr,
 ) -> Result<std::os::fd::OwnedFd, crate::error::Rejection> {
     use rustix::fs::{Mode, OFlags, openat};
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_flags =
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     openat(parent, name, dir_flags, Mode::empty()).map_err(|_| unsupported())
 }
 
@@ -1523,16 +1531,15 @@ fn hash_metadata(hasher: &mut sha2::Sha256, meta: &std::fs::Metadata) {
     }
 }
 
-/// Non-blocking, O(1)/bounded fingerprint safe to verify inside the SQLite writer tx (no recursive filesystem walk).
+/// Non-blocking, O(1) Git metadata + worktree root fingerprint verified before/after git and inside the SQLite writer tx.
 fn adopt_fence_fingerprint(
     worktree: &std::path::Path,
     git_dir: &std::path::Path,
     common_dir: &std::path::Path,
-    dirty_paths: &[String],
 ) -> Result<String, crate::error::Rejection> {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
-    hasher.update(b"akort-adopt-fence-v3\0");
+    hasher.update(b"akort-adopt-fence-v4\0");
     hasher.update(worktree.as_os_str().as_encoded_bytes());
     hasher.update([0]);
     hasher.update(git_dir.as_os_str().as_encoded_bytes());
@@ -1592,44 +1599,37 @@ fn adopt_fence_fingerprint(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(unsupported()),
     }
-
-    hasher.update((dirty_paths.len() as u64).to_le_bytes());
-    for rel in dirty_paths.iter().take(MAX_FENCE_DIRTY_PATHS) {
-        hasher.update(b"D\0");
-        hasher.update(rel.as_bytes());
-        hasher.update([0]);
-        let path = worktree.join(rel);
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                hasher.update([1]);
-                hash_metadata(&mut hasher, &meta);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                hasher.update([0]);
-            }
-            Err(_) => return Err(unsupported()),
-        }
-    }
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Full `O_NOFOLLOW`, non-blocking recursive worktree tree fingerprint; runs ONLY off the SQLite writer lock (`spawn_blocking`).
-#[cfg(unix)]
 fn worktree_tree_fingerprint(
     worktree: &std::path::Path,
+) -> Result<String, crate::error::Rejection> {
+    worktree_tree_fingerprint_bounded(worktree, None)
+}
+
+/// Strictly non-blocking, metadata-only `O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK` worktree tree fingerprint
+/// with hard entry (`MAX_ADOPT_TREE_ENTRIES`), depth (`MAX_ADOPT_TREE_DEPTH`), and optional wall-clock caps.
+/// Never opens regular files or FIFOs.
+#[cfg(unix)]
+fn worktree_tree_fingerprint_bounded(
+    worktree: &std::path::Path,
+    budget: Option<std::time::Duration>,
 ) -> Result<String, crate::error::Rejection> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
     use sha2::Digest;
     use std::os::unix::ffi::OsStrExt;
 
+    let started = std::time::Instant::now();
     let root_fd = open_dir_nofollow_from_root(worktree)?;
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_flags =
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let mut hasher = sha2::Sha256::new();
     hasher.update(b"akort-adopt-tree-v2\0");
-    let mut stack: Vec<(std::os::fd::OwnedFd, std::path::PathBuf)> =
-        vec![(root_fd, std::path::PathBuf::new())];
+    let mut stack: Vec<(std::os::fd::OwnedFd, std::path::PathBuf, usize)> =
+        vec![(root_fd, std::path::PathBuf::new(), 0)];
     let mut visited = 0usize;
-    while let Some((dir_fd, prefix)) = stack.pop() {
+    while let Some((dir_fd, prefix, depth)) = stack.pop() {
         let mut names: Vec<std::ffi::CString> = Vec::new();
         for entry in rustix::fs::Dir::read_from(&dir_fd).map_err(|_| unsupported())? {
             let entry = entry.map_err(|_| unsupported())?;
@@ -1645,8 +1645,14 @@ fn worktree_tree_fingerprint(
         names.sort();
         for name in names {
             visited += 1;
-            if visited > MAX_FINGERPRINT_ENTRIES {
+            if visited > MAX_ADOPT_TREE_ENTRIES {
                 return Err(invalid());
+            }
+            if visited.is_multiple_of(64)
+                && let Some(limit) = budget
+                && started.elapsed() > limit
+            {
+                return Err(unsupported());
             }
             let rel = prefix.join(std::ffi::OsStr::from_bytes(name.as_bytes()));
             let stat = statat(&dir_fd, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)
@@ -1663,9 +1669,12 @@ fn worktree_tree_fingerprint(
             hasher.update(stat.st_dev.to_le_bytes());
             hasher.update(stat.st_ino.to_le_bytes());
             if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+                if depth + 1 > MAX_ADOPT_TREE_DEPTH {
+                    return Err(invalid());
+                }
                 let child_fd = openat(&dir_fd, name.as_c_str(), dir_flags, Mode::empty())
                     .map_err(|_| unsupported())?;
-                stack.push((child_fd, rel));
+                stack.push((child_fd, rel, depth + 1));
             }
         }
     }
@@ -1673,15 +1682,17 @@ fn worktree_tree_fingerprint(
 }
 
 #[cfg(not(unix))]
-fn worktree_tree_fingerprint(
+fn worktree_tree_fingerprint_bounded(
     worktree: &std::path::Path,
+    budget: Option<std::time::Duration>,
 ) -> Result<String, crate::error::Rejection> {
     use sha2::Digest;
+    let started = std::time::Instant::now();
     let mut hasher = sha2::Sha256::new();
     hasher.update(b"akort-adopt-tree-v2\0");
-    let mut stack = vec![worktree.to_path_buf()];
+    let mut stack = vec![(worktree.to_path_buf(), 0usize)];
     let mut visited = 0usize;
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, depth)) = stack.pop() {
         let mut entries: Vec<(std::ffi::OsString, std::path::PathBuf)> = Vec::new();
         for entry in std::fs::read_dir(&dir).map_err(|_| unsupported())? {
             let entry = entry.map_err(|_| unsupported())?;
@@ -1694,8 +1705,14 @@ fn worktree_tree_fingerprint(
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         for (_, path) in entries {
             visited += 1;
-            if visited > MAX_FINGERPRINT_ENTRIES {
+            if visited > MAX_ADOPT_TREE_ENTRIES {
                 return Err(invalid());
+            }
+            if visited.is_multiple_of(64)
+                && let Some(limit) = budget
+                && started.elapsed() > limit
+            {
+                return Err(unsupported());
             }
             let rel = path.strip_prefix(worktree).map_err(|_| unsupported())?;
             let meta = std::fs::symlink_metadata(&path).map_err(|_| unsupported())?;
@@ -1704,7 +1721,10 @@ fn worktree_tree_fingerprint(
             hasher.update([0]);
             hash_metadata(&mut hasher, &meta);
             if meta.file_type().is_dir() {
-                stack.push(path);
+                if depth + 1 > MAX_ADOPT_TREE_DEPTH {
+                    return Err(invalid());
+                }
+                stack.push((path, depth + 1));
             }
         }
     }
@@ -2075,7 +2095,7 @@ pub async fn collect_adopt_evidence(
     let worktree = std::fs::canonicalize(&worktree).map_err(|_| unsupported())?;
     let dirs = resolve_validated_git_dirs(&worktree, bound_root.as_deref())?;
     reject_submodules_root(&worktree)?;
-    let fence_before = adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir, &[])?;
+    let fence_before = adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir)?;
     let wt_for_tree_before = worktree.clone();
     let tree_before =
         tokio::task::spawn_blocking(move || worktree_tree_fingerprint(&wt_for_tree_before))
@@ -2113,7 +2133,17 @@ pub async fn collect_adopt_evidence(
         &["ls-files", "--stage", "-z"],
     )
     .await?;
-    reject_gitlinks_in_stage(&staged)?;
+    reject_gitlinks_in_listing(&staged)?;
+
+    let head_tree = run_contained_adopt_git(
+        daemon,
+        &worktree,
+        &dirs.common_dir,
+        &sandbox_dir,
+        &["ls-tree", "-r", "-z", "HEAD"],
+    )
+    .await?;
+    reject_gitlinks_in_listing(&head_tree)?;
 
     let status = run_contained_adopt_git(
         daemon,
@@ -2126,31 +2156,28 @@ pub async fn collect_adopt_evidence(
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
-            "--ignore-submodules=all",
+            "--ignore-submodules=dirty",
         ],
     )
     .await?;
     let dirty_paths = parse_adopt_status(&status)?;
 
-    let fence_after_base =
-        adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir, &[])?;
     let wt_for_tree_after = worktree.clone();
     let tree_after =
         tokio::task::spawn_blocking(move || worktree_tree_fingerprint(&wt_for_tree_after))
             .await
             .map_err(|_| unsupported())??;
-    if fence_before != fence_after_base || tree_before != tree_after {
+    let fence_after = adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir)?;
+    if fence_before != fence_after || tree_before != tree_after {
         return Err(revision_conflict(observed_node_revision.unwrap_or(0)));
     }
-    let fence_fp =
-        adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir, &dirty_paths)?;
     Ok(AdoptEvidence {
         head_sha: head,
         dirty_paths,
         workspace_id: Some(workspace_id),
         workspace_path: Some(worktree),
         git_dir: Some(dirs.git_dir),
-        snapshot_fingerprint: Some(fence_fp),
+        snapshot_fingerprint: Some(fence_after),
         tree_fingerprint: Some(tree_after),
         observed_node_revision,
         observed_agent_stamp,
