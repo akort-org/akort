@@ -1381,6 +1381,42 @@ async function replayF512RedirectTrace(kind: "chrome" | "firefox", mode: (typeof
   return navigation;
 }
 
+const F517_CANCELLED_PRIOR_MODES = [
+  { name: "webRequest, prior cancelled at its start URL", webRequest: true, cancelledUrl: "https://app.example/older" },
+  { name: "webRequest, prior cancelled at its redirect URL", webRequest: true, cancelledUrl: "https://app.example/shared" },
+  { name: "no webRequest, prior cancelled at its start URL", webRequest: false, cancelledUrl: "https://app.example/older" },
+  { name: "no webRequest, prior cancelled at its redirect URL", webRequest: false, cancelledUrl: "https://app.example/shared" },
+] as const;
+
+async function replayF517CancelledPriorTrace(kind: "chrome" | "firefox", mode: (typeof F517_CANCELLED_PRIOR_MODES)[number]): Promise<LiveTabIdentity> {
+  const fake = createShellFake({ kind });
+  if (!mode.webRequest) {
+    const webRequest: Partial<typeof fake.webRequest> = fake.webRequest;
+    delete webRequest.onBeforeRedirect;
+  }
+  const adapter =
+    kind === "chrome" ? new ChromePlatformAdapter(fake.api as unknown as ChromeApi) : new FirefoxPlatformAdapter(fake.api as unknown as FirefoxApi);
+  const emitRedirect = (url: string, redirectUrl: string): void => {
+    if (!mode.webRequest) return;
+    fake.webRequest.onBeforeRedirect.emit({ tabId: 1, frameId: 0, url, redirectUrl, requestId: `redirect-${url}`, method: "GET" });
+  };
+  fake.addTab({ id: 1, windowId: 1, url: "https://example.com/old", active: true });
+  await adapter.getTabIdentity("1", "0");
+
+  fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://app.example/older", timeStamp: 100 });
+  emitRedirect("https://app.example/older", "https://app.example/shared");
+
+  const navigation = adapter.navigateTab("1", "https://app.example/current", new AbortController().signal);
+  await drainMicrotasks();
+  fake.webNavigation.onErrorOccurred.emit({ tabId: 1, frameId: 0, url: mode.cancelledUrl, error: "net::ERR_ABORTED", timeStamp: 150 });
+  fake.webNavigation.onBeforeNavigate.emit({ tabId: 1, frameId: 0, url: "https://app.example/current", timeStamp: 200 });
+  emitRedirect("https://app.example/current", "https://app.example/shared");
+  fake.webNavigation.onCommitted.emit({ tabId: 1, frameId: 0, url: "https://app.example/shared", documentId: "doc-shared", timeStamp: 220 });
+  const probe = await Promise.race([navigation.then(() => "settled"), drainMicrotasks().then(() => "pending")]);
+  expect(probe).toBe("settled");
+  return navigation;
+}
+
 describe("ChromePlatformAdapter hardening", () => {
   it("executePageScript uses documentIds only for native documents and fails closed for synthetic ids", async () => {
     const { fake, adapter } = createShellAdapter({ kind: "chrome" });
@@ -1692,6 +1728,12 @@ describe("ChromePlatformAdapter hardening", () => {
     expect(identity.document_id).toBe("doc-landing");
   });
 
+  it.each(F517_CANCELLED_PRIOR_MODES)("navigateTab resolves on a redirect to a URL a cancelled prior navigation also reached ($name) (F517)", async (mode) => {
+    const identity = await replayF517CancelledPriorTrace("chrome", mode);
+    expect(identity.url).toBe("https://app.example/shared");
+    expect(identity.document_id).toBe("doc-shared");
+  });
+
   it("navigateTab rejects with identity_mismatch when a competing navigation arms after ours (#8/F486)", async () => {
     const { fake, adapter } = createShellAdapter({ kind: "chrome" });
     fake.addTab({ id: 1, windowId: 1, url: "https://example.com/old", active: true });
@@ -1994,6 +2036,12 @@ describe("FirefoxPlatformAdapter hardening", () => {
     const identity = await replayF512RedirectTrace("firefox", mode);
     expect(identity.url).toBe("https://app.example/landing");
     expect(identity.document_id).toBe("doc-landing");
+  });
+
+  it.each(F517_CANCELLED_PRIOR_MODES)("navigateTab resolves on a redirect to a URL a cancelled prior navigation also reached ($name) (F517)", async (mode) => {
+    const identity = await replayF517CancelledPriorTrace("firefox", mode);
+    expect(identity.url).toBe("https://app.example/shared");
+    expect(identity.document_id).toBe("doc-shared");
   });
 
   it("navigateTab rejects with identity_mismatch when a competing navigation arms after ours (#8/F486)", async () => {

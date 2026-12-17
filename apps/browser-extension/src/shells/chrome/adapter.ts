@@ -647,6 +647,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
   readonly #lastIdentityKeys = new Map<string, string>();
   readonly #navigatingTabs = new Set<number>();
   readonly #pendingNavigations = new Map<number, PendingNavigationChain[]>();
+  #lastCommittedChain: { details: ChromeWebNavigationDetails; chain: PendingNavigationChain } | null = null;
 
   readonly #tabChangedListeners = new Set<(tab: LiveTabIdentity) => void>();
   readonly #tabClosedListeners = new Set<(tabId: string) => void>();
@@ -956,6 +957,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     this.#managedTabs.delete(String(tabId));
     this.#frameDocuments.delete(tabId);
     this.#pendingNavigations.delete(tabId);
+    if (this.#lastCommittedChain?.details.tabId === tabId) this.#lastCommittedChain = null;
     this.#consoleBuffers.get(tabId)?.clear();
     this.#consoleBuffers.delete(tabId);
     this.#networkBuffers.get(tabId)?.clear();
@@ -995,8 +997,9 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     }
   }
 
-  #retirePendingNavigation(details: ChromeWebNavigationDetails): void {
+  #retirePendingNavigation(details: ChromeWebNavigationDetails, reason: "committed" | "errored"): void {
     if (details.frameId !== 0) return;
+    if (reason === "committed") this.#lastCommittedChain = null;
     const chains = this.#pendingNavigations.get(details.tabId);
     if (!chains) return;
     const href = normalizeComparableUrl(details.url);
@@ -1006,7 +1009,8 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       const settledAt = typeof details.timeStamp === "number" ? details.timeStamp : 0;
       index = chains.findIndex((chain) => chain.timeStamp === 0 || settledAt === 0 || chain.timeStamp <= settledAt);
     }
-    if (index >= 0) chains.splice(index, 1);
+    const retired = index >= 0 ? chains.splice(index, 1)[0] : undefined;
+    if (reason === "committed") this.#lastCommittedChain = retired ? { details, chain: retired } : null;
     if (chains.length === 0) this.#pendingNavigations.delete(details.tabId);
   }
 
@@ -1039,8 +1043,8 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     const navigation = this.#chrome.webNavigation;
     if (navigation?.onBeforeNavigate) {
       navigation.onBeforeNavigate.addListener((details) => this.#beginPendingNavigation(details));
-      navigation.onCommitted?.addListener((details) => this.#retirePendingNavigation(details));
-      navigation.onErrorOccurred?.addListener((details) => this.#retirePendingNavigation(details));
+      navigation.onCommitted?.addListener((details) => this.#retirePendingNavigation(details, "committed"));
+      navigation.onErrorOccurred?.addListener((details) => this.#retirePendingNavigation(details, "errored"));
       this.#chrome.webRequest?.onBeforeRedirect?.addListener((details) => this.#redirectPendingNavigation(details), {
         urls: ["http://*/*", "https://*/*"],
         types: ["main_frame"],
@@ -1315,16 +1319,12 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     const isTargetTopFrame = (details: ChromeWebNavigationDetails): boolean => isTopFrame(details) && normalizeComparableUrl(details.url) === targetHref;
     const attributesNavigation = typeof navigation.onBeforeNavigate?.addListener === "function";
     const expectedUrls = new Set<string>([targetHref]);
-    const priorPendingUrls = new Set<string>();
     const existingTab = await raceAbort(tabs.get(numericTabId), signal);
+    const priorChains = new Set<PendingNavigationChain>(this.#pendingNavigations.get(numericTabId) ?? []);
+    let pendingTabUrl: string | null = null;
     if (typeof existingTab?.pendingUrl === "string") {
       const existingPendingHref = normalizeComparableUrl(existingTab.pendingUrl);
-      if (existingPendingHref !== targetHref) priorPendingUrls.add(existingPendingHref);
-    }
-    for (const chain of this.#pendingNavigations.get(numericTabId) ?? []) {
-      for (const pendingHref of chain.urls) {
-        if (pendingHref !== targetHref) priorPendingUrls.add(pendingHref);
-      }
+      if (existingPendingHref !== targetHref && ![...priorChains].some((chain) => chain.urls.has(existingPendingHref))) pendingTabUrl = existingPendingHref;
     }
     const redirects = attributesNavigation ? this.#chrome.webRequest?.onBeforeRedirect : undefined;
     const tracksRedirects = typeof redirects?.addListener === "function";
@@ -1339,7 +1339,8 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       const eventHref = normalizeComparableUrl(details.url);
       if (!navigationArmed) {
         if (eventHref !== targetHref) {
-          priorPendingUrls.add(eventHref);
+          const newestChain = this.#pendingNavigations.get(numericTabId)?.at(-1);
+          if (newestChain) priorChains.add(newestChain);
           return;
         }
         navigationArmed = true;
@@ -1357,13 +1358,18 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     const onCommitted = (details: ChromeWebNavigationDetails): void => {
       if (!navigationArmed || !isTopFrame(details) || predatesArming(details)) return;
       if (isNativeDocumentId(details.documentId) && details.documentId === baselineDocId) return;
+      if (this.#lastCommittedChain?.details === details && priorChains.has(this.#lastCommittedChain.chain)) return;
       const eventHref = normalizeComparableUrl(details.url);
-      if (eventHref !== targetHref && priorPendingUrls.has(eventHref)) return;
+      if (pendingTabUrl !== null && eventHref === pendingTabUrl && !expectedUrls.has(eventHref)) {
+        pendingTabUrl = null;
+        return;
+      }
       if (tracksRedirects && !expectedUrls.has(eventHref)) return;
       completedDetails = details;
       finish();
     };
     const onErrorOccurred = (details: ChromeWebNavigationDetails): void => {
+      if (pendingTabUrl !== null && isTopFrame(details) && typeof details.url === "string" && normalizeComparableUrl(details.url) === pendingTabUrl) pendingTabUrl = null;
       if (!navigationArmed || !isTopFrame(details) || predatesArming(details)) return;
       if (details.url && !expectedUrls.has(normalizeComparableUrl(details.url))) return;
       failure = new ProtocolError("tool_unavailable", `navigation to ${url} failed: ${details.error ?? "unknown"}`);
