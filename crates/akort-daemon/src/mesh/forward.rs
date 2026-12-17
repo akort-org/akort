@@ -408,7 +408,37 @@ forwardable! {
     PlanService: ReviewDelta => ReviewDeltaRequest,
     PlanService: RunReady => RunReadyRequest,
     PlanService: GrantFiles => GrantFilesRequest,
+    PlanService: AdoptAgent => AdoptAgentRequest,
+    PlanService: AttachDesign => AttachDesignRequest,
 }
+
+/// Explicit Wave 4 command forwarding matrix: mission-scoped `PlanService` mutations are
+/// forwardable; `OwnerOnly` host-governance/account/grant/design-approval commands and
+/// host-local `BrowserService` tab bindings are strictly local-only.
+pub const WAVE4_COMMAND_FORWARDING: &[(&str, Option<&str>)] = &[
+    (
+        <v1::AdoptAgentRequest as Command>::METHOD,
+        Some("/akort.v1.PlanService/AdoptAgent"),
+    ),
+    (
+        <v1::AttachDesignRequest as Command>::METHOD,
+        Some("/akort.v1.PlanService/AttachDesign"),
+    ),
+    (<v1::CreateThreadReadGrantRequest as Command>::METHOD, None),
+    (<v1::RevokeThreadReadGrantRequest as Command>::METHOD, None),
+    (<v1::ApproveDesignRequest as Command>::METHOD, None),
+    (<v1::ReviseDesignRequest as Command>::METHOD, None),
+    (<v1::WaiveDesignGateRequest as Command>::METHOD, None),
+    (<v1::SetModelApprovalPolicyRequest as Command>::METHOD, None),
+    (<v1::ApproveModelRequest as Command>::METHOD, None),
+    (<v1::DenyModelRequest as Command>::METHOD, None),
+    (<v1::AddAccountSourceRequest as Command>::METHOD, None),
+    (<v1::UpdateAccountSourceRequest as Command>::METHOD, None),
+    (<v1::RemoveAccountSourceRequest as Command>::METHOD, None),
+    (<v1::ReorderAccountSourcesRequest as Command>::METHOD, None),
+    (<v1::BindTabRequest as Command>::METHOD, None),
+    (<v1::UnbindTabRequest as Command>::METHOD, None),
+];
 
 fn peer_transport(ctx: &ConnCtx) -> PeerTransport {
     match ctx.transport {
@@ -706,6 +736,75 @@ mod tests {
 
     fn phone() -> Actor {
         Actor::device("owner", "phone")
+    }
+
+    #[tokio::test]
+    async fn wave4_command_forwarding_table() {
+        assert_eq!(WAVE4_COMMAND_FORWARDING.len(), 16);
+        let mut local_methods = Vec::new();
+        for (method, expected) in WAVE4_COMMAND_FORWARDING {
+            assert_eq!(method_path(method), *expected, "{method}");
+            if expected.is_none() {
+                local_methods.push(*method);
+            }
+        }
+        local_methods.sort_unstable();
+        let mut expected_local = vec![
+            "ApproveDesignRequest",
+            "ReviseDesignRequest",
+            "WaiveDesignGateRequest",
+            "CreateThreadReadGrantRequest",
+            "RevokeThreadReadGrantRequest",
+            "SetModelApprovalPolicyRequest",
+            "ApproveModelRequest",
+            "DenyModelRequest",
+            "AddAccountSourceRequest",
+            "UpdateAccountSourceRequest",
+            "RemoveAccountSourceRequest",
+            "ReorderAccountSourcesRequest",
+            "BindTabRequest",
+            "UnbindTabRequest",
+        ];
+        expected_local.sort_unstable();
+        assert_eq!(local_methods, expected_local);
+        let dir = TempDir::new();
+        let dest = open(&dir, "dest", &[Scope::Write], pin("gw", GW_NOISE)).await;
+        let signed = envelope("dest", &archive("dest", R1));
+        for path in [
+            "/akort.v1.PlanService/ApproveDesign",
+            "/akort.v1.PlanService/ReviseDesign",
+            "/akort.v1.PlanService/WaiveDesignGate",
+            "/akort.v1.MissionService/CreateThreadReadGrant",
+            "/akort.v1.MissionService/RevokeThreadReadGrant",
+            "/akort.v1.RoutingService/SetModelApprovalPolicy",
+            "/akort.v1.RoutingService/ApproveModel",
+            "/akort.v1.RoutingService/DenyModel",
+            "/akort.v1.RoutingService/AddAccountSource",
+            "/akort.v1.RoutingService/UpdateAccountSource",
+            "/akort.v1.RoutingService/RemoveAccountSource",
+            "/akort.v1.RoutingService/ReorderAccountSources",
+            "/akort.v1.BrowserService/BindTab",
+            "/akort.v1.BrowserService/UnbindTab",
+        ] {
+            let mut probe = signed.clone();
+            probe.method = path.into();
+            let err = dispatch(
+                &dest,
+                MeshPeer {
+                    env_id: "gw".into(),
+                    noise_static: GW_NOISE,
+                },
+                probe,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::PermissionDenied, "{path}: {err}");
+            assert!(
+                err.message()
+                    .contains("forwarded method is not a forwardable command"),
+                "{path}: {err}"
+            );
+        }
     }
 
     #[tokio::test]

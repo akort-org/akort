@@ -17,8 +17,9 @@ use tonic::Status;
 use zeroize::Zeroizing;
 
 use crate::Io;
+use crate::clock::ts;
 use crate::daemon::AkortDaemon;
-use crate::error::{Rejection, issue};
+use crate::error::{Rejection, issue, not_found};
 use crate::mesh::SecretVault;
 use crate::mission::bump;
 use crate::storage::Tx;
@@ -209,6 +210,68 @@ fn still_current(tx: &Tx, target: &Target) -> Result<bool, Rejection> {
     Ok(bound.as_ref() == Some(root))
 }
 
+/// Forge observation of a check result on a PR head (F330 seam: `pr_sync` owns all `PrCheck` read+upsert).
+pub(crate) fn observe_check(
+    tx: &mut Tx,
+    pr_id: &str,
+    name: &str,
+    head_sha: &str,
+    status: v1::CheckStatus,
+) -> Result<(), Rejection> {
+    let completed_at = matches!(
+        status,
+        CheckStatus::Success | CheckStatus::Failure | CheckStatus::Skipped | CheckStatus::Cancelled
+    )
+    .then(|| ts(tx.now));
+    observe_check_with(tx, pr_id, name, head_sha, status, None, completed_at)
+}
+
+/// `observe_check` with explicit log and completion metadata, for fixture seeding.
+pub(crate) fn observe_check_with(
+    tx: &mut Tx,
+    pr_id: &str,
+    name: &str,
+    head_sha: &str,
+    status: v1::CheckStatus,
+    log_ref: Option<v1::Ref>,
+    completed_at: Option<prost_types::Timestamp>,
+) -> Result<(), Rejection> {
+    tx.get::<v1::PullRequest>(pr_id).ok_or_else(not_found)?;
+    let id = format!("check-{pr_id}-{name}");
+    let mut check = tx
+        .get::<v1::PrCheck>(&id)
+        .cloned()
+        .unwrap_or_else(|| v1::PrCheck {
+            r#ref: Some(tx.make_ref("pr_checks", &id, 0)),
+            pr_id: pr_id.to_owned(),
+            name: name.to_owned(),
+            ..Default::default()
+        });
+    check.status = Some(status as i32);
+    check.head_sha = head_sha.to_owned();
+    if log_ref.is_some() {
+        check.log_ref = log_ref;
+    }
+    check.completed_at = completed_at;
+    bump(&mut check.r#ref);
+    tx.put(check);
+    Ok(())
+}
+
+/// Provisions configured forge credentials into the host runtime (F264 seam; filled by `w4b-int-pr-sync`).
+pub async fn provision_forge_tokens(
+    daemon: &AkortDaemon,
+    tokens: &BTreeMap<String, crate::state::SecretRef>,
+) -> Result<(), String> {
+    for (forge, secret_ref) in tokens {
+        match forge.as_str() {
+            GITHUB => github::provision_token(daemon, secret_ref).await?,
+            other => return Err(format!("unsupported forge `{other}`")),
+        }
+    }
+    Ok(())
+}
+
 fn apply(tx: &mut Tx, target: &Target, observed: &ForgePr) -> Result<Observed, Rejection> {
     if !still_current(tx, target)? {
         return Ok(Observed::Gone);
@@ -254,7 +317,7 @@ fn apply(tx: &mut Tx, target: &Target, observed: &ForgePr) -> Result<Observed, R
             .get::<v1::PrCheck>(&format!("check-{pr_id}-{name}"))
             .is_some_and(|row| row.status == Some(*status as i32) && row.head_sha == head);
         if !unchanged {
-            crate::plan_engine::observe_check(tx, pr_id, name, head, *status)?;
+            observe_check(tx, pr_id, name, head, *status)?;
         }
     }
     if held {

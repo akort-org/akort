@@ -967,6 +967,36 @@ pub fn check_spawn_args(
     }
 }
 
+pub(crate) fn set_model_approval_policy(
+    _tx: &mut crate::storage::Tx,
+    _request: &akort_proto::v1::SetModelApprovalPolicyRequest,
+) -> crate::storage::Decision {
+    Err(crate::error::unsupported())
+}
+
+pub(crate) fn approve_model(
+    _tx: &mut crate::storage::Tx,
+    _request: &akort_proto::v1::ApproveModelRequest,
+) -> crate::storage::Decision {
+    Err(crate::error::unsupported())
+}
+
+pub(crate) fn deny_model(
+    _tx: &mut crate::storage::Tx,
+    _request: &akort_proto::v1::DenyModelRequest,
+) -> crate::storage::Decision {
+    Err(crate::error::unsupported())
+}
+
+pub fn get_model_approval_policy(
+    _sql: &rusqlite::Connection,
+    _request: &akort_proto::v1::GetModelApprovalPolicyRequest,
+) -> Result<akort_proto::v1::ModelApprovalPolicy, crate::error::DaemonError> {
+    Err(crate::error::DaemonError::Unsupported(
+        "GetModelApprovalPolicy".into(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

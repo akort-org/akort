@@ -295,3 +295,11 @@ impl ForgeClient for GithubClient {
         }))
     }
 }
+
+/// Provisions the owner-configured GitHub forge token reference (F264 seam; filled by `w4b-int-pr-sync`).
+pub async fn provision_token(
+    _daemon: &crate::daemon::AkortDaemon,
+    _secret_ref: &crate::state::SecretRef,
+) -> Result<(), String> {
+    Ok(())
+}

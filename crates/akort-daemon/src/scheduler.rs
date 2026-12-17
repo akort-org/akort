@@ -1186,6 +1186,9 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         .or_else(|| parent.stage_ref.clone())
         .unwrap_or_else(|| tx.make_ref("stages", "guided", 1));
     crate::mission::waves::validate_placement(tx, request)?;
+    if request.action == Some(v1::SpawnAction::Implement as i32) {
+        crate::design::gate::check_design_gate_for_implement(tx, &mission_id, request)?;
+    }
     let review = resolve_review(tx, request, &mission_id)?;
     let task = match &review {
         Some((binding, _)) => task.with_review_binding(binding)?,

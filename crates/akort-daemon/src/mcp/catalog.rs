@@ -371,7 +371,7 @@ pub(crate) fn action_capability(tool: McpTool, action: Option<&str>) -> Option<B
         (
             M::PlanManage,
             "list_nodes" | "list_edges" | "list_findings" | "get_lane_gate" | "list_file_locks"
-            | "list_milestones" | "lane_inspect",
+            | "list_milestones" | "lane_inspect" | "validate",
         ) => C::PlanRead,
         (M::ScopeManage, "update") => C::PlanEdit,
         (M::ScopeManage, "get" | "check_criteria") => C::PlanRead,

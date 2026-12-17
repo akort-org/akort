@@ -29,6 +29,7 @@ const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] 
 [--workspace <id>=<dir>]... [--mcp-bridge <cmd> [--mcp-bridge-arg <arg>]...] \
 [--adapter-bin <adapter>=<path>]... \
 [--route-endpoint <account_key>=<https-url>[;secret=env:NAME|file:/abs]]... \
+[--forge-token github=env:NAME|file:/abs]... \
 [--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
 [--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
 [--mesh-lanes [--mesh-work-root <dir>]] [--allow-insecure-plaintext-remote]";
@@ -39,6 +40,7 @@ const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] 
 [--workspace <id>=<dir>]... [--mcp-bridge <cmd> [--mcp-bridge-arg <arg>]...] \
 [--adapter-bin <adapter>=<path>]... \
 [--route-endpoint <account_key>=<https-url>[;secret=env:NAME|file:/abs]]... \
+[--forge-token github=env:NAME|file:/abs]... \
 [--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
 [--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
 [--mesh-lanes [--mesh-work-root <dir>]]";
@@ -62,6 +64,7 @@ struct Args {
     mcp_bridge: Option<McpBridge>,
     adapter_bins: Vec<(String, PathBuf)>,
     route_endpoints: BTreeMap<String, AccountEndpoint>,
+    forge_tokens: BTreeMap<String, SecretRef>,
     cgroup_delegated: Option<PathBuf>,
     egress_trusted: Vec<SocketAddr>,
     /// Contained git and lanes (origin dispatch and peer); needs exclusive cgroup v2 delegation.
@@ -153,31 +156,6 @@ async fn boot_then_mode2<T>(
     start(daemon, config).map_err(|error| format!("cannot start Mode 2: {error}"))
 }
 
-/// Makes every account's stored endpoint match the current flags: sets, replaces and clears, so a retired route is never probed.
-/// Also records the flags so an account connected after boot starts with its route.
-async fn reconcile_route_endpoints(
-    daemon: &AkortDaemon,
-    routes: &BTreeMap<String, AccountEndpoint>,
-) -> Result<usize, String> {
-    let wanted = routes.clone();
-    daemon
-        .host(move |tx| {
-            let mut changed = 0;
-            tx.internal().route_endpoints = wanted.clone();
-            for (account, meta) in tx.internal().accounts.iter_mut() {
-                let endpoint = wanted.get(account).cloned();
-                if meta.endpoint != endpoint {
-                    meta.endpoint = endpoint;
-                    changed += 1;
-                }
-            }
-            Ok(changed)
-        })
-        .await
-        .map_err(|status| status.to_string())?
-        .map_err(|rejection| format!("{rejection:?}"))
-}
-
 /// A startup check that `dir` is a real (not symlinked) writable cgroup v2 directory this process may delegate leases into.
 #[cfg(target_os = "linux")]
 fn probe_cgroup_delegation(dir: &std::path::Path) -> Result<(), String> {
@@ -215,6 +193,38 @@ fn egress_policy(trusted: &[SocketAddr]) -> EgressPolicy {
     })
 }
 
+/// Parses a secret source (`env:NAME` or `file:/abs`); errors never echo the value.
+fn parse_secret_ref(spec: &str, flag: &str) -> Result<SecretRef, String> {
+    match spec.split_once(':') {
+        Some(("env", name)) if is_env_name(name) => Ok(SecretRef::Env(name.to_owned())),
+        Some(("file", path)) if path.starts_with('/') => Ok(SecretRef::File(path.to_owned())),
+        _ => Err(format!(
+            "{flag}: the secret must be env:NAME or file:/abs/path (value not shown)"
+        )),
+    }
+}
+
+fn is_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// Parses one `--forge-token`; errors never echo the value, which may be a pasted token.
+fn forge_token_entry(raw: &str) -> Result<(String, SecretRef), String> {
+    let (forge, spec) = raw.split_once('=').ok_or_else(|| {
+        "--forge-token: expected github=env:NAME|file:/abs (value not shown)".to_owned()
+    })?;
+    if forge != "github" {
+        return Err(
+            "--forge-token supports only `github=env:NAME|file:/abs` (value not shown)".into(),
+        );
+    }
+    Ok((forge.to_owned(), parse_secret_ref(spec, "--forge-token")?))
+}
+
 /// Parses one `--route-endpoint`; errors never echo the value, which may carry a pasted credential.
 fn route_endpoint_entry(raw: &str) -> Result<(String, AccountEndpoint), String> {
     let bad = |why: &str| format!("--route-endpoint: {why} (value not shown)");
@@ -233,13 +243,7 @@ fn route_endpoint_entry(raw: &str) -> Result<(String, AccountEndpoint), String> 
     }
     let secret = secret
         .map(|secret| match secret.strip_prefix("secret=") {
-            Some(source) => match source.split_once(':') {
-                Some(("env", name)) if !name.is_empty() => Ok(SecretRef::Env(name.to_owned())),
-                Some(("file", path)) if path.starts_with('/') => {
-                    Ok(SecretRef::File(path.to_owned()))
-                }
-                _ => Err(bad("the secret must be env:NAME or file:/abs/path")),
-            },
+            Some(source) => parse_secret_ref(source, "--route-endpoint"),
             None => Err(bad("the only option is ;secret=env:NAME|file:/abs")),
         })
         .transpose()?;
@@ -372,6 +376,7 @@ fn parse(
     let mut bridge_args = Vec::new();
     let mut adapter_bins = Vec::new();
     let mut route_endpoints = BTreeMap::new();
+    let mut forge_tokens = BTreeMap::new();
     let mut cgroup_delegated = None;
     let mut egress_trusted = Vec::new();
     for entry in env(WORKSPACES_ENV).iter().flat_map(std::env::split_paths) {
@@ -443,6 +448,19 @@ fn parse(
                     return Err(format!("--route-endpoint: {account:?} is given twice"));
                 }
             }
+            "--forge-token" => {
+                let (forge, secret) = forge_token_entry(&value("--forge-token")?)?;
+                if forge_tokens.insert(forge.clone(), secret).is_some() {
+                    return Err(format!("--forge-token: duplicate entry for {forge}"));
+                }
+            }
+            other if other.starts_with("--forge-token=") => {
+                let raw = &other["--forge-token=".len()..];
+                let (forge, secret) = forge_token_entry(raw)?;
+                if forge_tokens.insert(forge.clone(), secret).is_some() {
+                    return Err(format!("--forge-token: duplicate entry for {forge}"));
+                }
+            }
             "--cgroup-delegated" => {
                 let dir = PathBuf::from(value("--cgroup-delegated")?);
                 if !dir.is_absolute() {
@@ -509,6 +527,7 @@ fn parse(
         mcp_bridge,
         adapter_bins,
         route_endpoints,
+        forge_tokens,
         cgroup_delegated,
         egress_trusted,
         mesh_lanes,
@@ -564,7 +583,8 @@ async fn main() -> ExitCode {
             }
         };
     let mut config = DaemonConfig::new(&args.state_dir)
-        .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers);
+        .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers)
+        .with_workspaces(workspaces.clone());
     #[cfg(feature = "dev-insecure-plaintext")]
     {
         config = config.with_insecure_plaintext_remote(args.allow_insecure_plaintext_remote);
@@ -845,6 +865,9 @@ async fn main() -> ExitCode {
         .map(|(_, bound)| format!(" listen_tls={bound}"))
         .unwrap_or_default();
     let boot = async {
+        let recovered_moves = akort_daemon::routing::accounts::recover_moves_async(&daemon)
+            .await
+            .map_err(|error| format!("account move recovery failed: {error}"))?;
         let adopted = mcp_gateway
             .pool()
             .reconcile_from_store(&daemon)
@@ -857,11 +880,24 @@ async fn main() -> ExitCode {
         akort_daemon::maintenance::boot_pass(&daemon, &verify_config)
             .await
             .map_err(|error| format!("maintenance boot pass failed: {error}"))?;
-        let reconciled = reconcile_route_endpoints(&daemon, &args.route_endpoints)
-            .await
-            .map_err(|error| format!("route endpoints not reconciled: {error}"))?;
+        let reconciled = akort_daemon::routing::endpoints::reconcile_route_endpoints(
+            &daemon,
+            &args.route_endpoints,
+        )
+        .await
+        .map_err(|error| format!("route endpoints not reconciled: {error}"))?;
         tracing::info!(reconciled, "route endpoints match the flags");
-        tracing::info!(adopted, settled = settled.len(), "boot reconciliation");
+        if !args.forge_tokens.is_empty() {
+            akort_daemon::pr_sync::provision_forge_tokens(&daemon, &args.forge_tokens)
+                .await
+                .map_err(|error| format!("forge token provisioning failed: {error}"))?;
+        }
+        tracing::info!(
+            adopted,
+            settled = settled.len(),
+            recovered_moves,
+            "boot reconciliation"
+        );
         Ok::<(), String>(())
     };
     let started = boot_then_mode2(
@@ -1203,6 +1239,113 @@ mod tests {
     }
 
     #[test]
+    fn forge_token_flag_parses_and_rejects_bad_or_secret_shaped_input_without_echoing() {
+        let env_token = parse(
+            args(&["--state-dir", "/s", "--forge-token", "github=env:GH_TOKEN"]),
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(
+            env_token.forge_tokens["github"],
+            SecretRef::Env("GH_TOKEN".into())
+        );
+        let file_token = parse(
+            args(&[
+                "--state-dir",
+                "/s",
+                "--forge-token",
+                "github=file:/run/secrets/gh",
+            ]),
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(
+            file_token.forge_tokens["github"],
+            SecretRef::File("/run/secrets/gh".into())
+        );
+        let duplicate = parse(
+            args(&[
+                "--state-dir",
+                "/s",
+                "--forge-token",
+                "github=env:A",
+                "--forge-token",
+                "github=env:B",
+            ]),
+            no_env,
+        )
+        .err()
+        .expect("duplicate --forge-token should fail");
+        assert!(
+            duplicate.contains("duplicate entry for github"),
+            "{duplicate}"
+        );
+
+        let unknown = parse(
+            args(&["--state-dir", "/s", "--forge-token", "gitlab=env:GH_TOKEN"]),
+            no_env,
+        )
+        .err()
+        .expect("unknown forge should fail");
+        assert!(
+            !unknown.contains("gitlab") && !unknown.contains("GH_TOKEN"),
+            "{unknown}"
+        );
+
+        let secret_shaped = parse(
+            args(&[
+                "--state-dir",
+                "/s",
+                "--forge-token",
+                "github=ghp_supersecret123",
+            ]),
+            no_env,
+        )
+        .err()
+        .expect("secret-shaped --forge-token should fail");
+        assert!(
+            !secret_shaped.contains("ghp_supersecret123"),
+            "{secret_shaped}"
+        );
+
+        let equals_env = parse(
+            args(&["--state-dir", "/s", "--forge-token=github=env:GH_TOKEN"]),
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(
+            equals_env.forge_tokens["github"],
+            SecretRef::Env("GH_TOKEN".into())
+        );
+        let equals_secret = parse(
+            args(&[
+                "--state-dir",
+                "/s",
+                "--forge-token=github=ghp_supersecret456",
+            ]),
+            no_env,
+        )
+        .err()
+        .expect("secret-shaped equals --forge-token should fail");
+        assert!(
+            !equals_secret.contains("ghp_supersecret456"),
+            "{equals_secret}"
+        );
+        let bad_env_name = parse(
+            args(&[
+                "--state-dir",
+                "/s",
+                "--forge-token",
+                "github=env:GH_TOKEN=supersecret789",
+            ]),
+            no_env,
+        )
+        .err()
+        .expect("env name containing = should fail");
+        assert!(!bad_env_name.contains("supersecret789"), "{bad_env_name}");
+    }
+
+    #[test]
     fn malformed_route_endpoints_and_cgroup_dirs_are_startup_errors() {
         for bad in [
             "acct",
@@ -1386,7 +1529,9 @@ mod tests {
 
         let routes = BTreeMap::from([("acct-b".to_owned(), endpoint("https://b-new.example"))]);
         assert_eq!(
-            reconcile_route_endpoints(&daemon, &routes).await.unwrap(),
+            akort_daemon::routing::endpoints::reconcile_route_endpoints(&daemon, &routes)
+                .await
+                .unwrap(),
             3
         );
         let after = probed(&daemon);
@@ -1396,12 +1541,14 @@ mod tests {
         );
         assert_eq!(after["acct-b"].as_deref(), Some("https://b-new.example"));
         assert_eq!(
-            reconcile_route_endpoints(&daemon, &routes).await.unwrap(),
+            akort_daemon::routing::endpoints::reconcile_route_endpoints(&daemon, &routes)
+                .await
+                .unwrap(),
             0
         );
 
         assert_eq!(
-            reconcile_route_endpoints(&daemon, &BTreeMap::new())
+            akort_daemon::routing::endpoints::reconcile_route_endpoints(&daemon, &BTreeMap::new())
                 .await
                 .unwrap(),
             1

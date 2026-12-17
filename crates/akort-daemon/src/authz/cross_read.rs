@@ -472,6 +472,14 @@ fn grant_accepted(tx: &Tx, grant_id: &str, revoked: bool) -> Accepted {
     )
 }
 
+pub fn list_thread_read_grants(
+    _sql: &rusqlite::Connection,
+    _actor: &crate::daemon::Actor,
+    _request: &akort_proto::v1::ListThreadReadGrantsRequest,
+) -> Result<akort_proto::v1::ListThreadReadGrantsResponse, crate::error::DaemonError> {
+    Err(crate::error::DaemonError::Unsupported("ListThreadReadGrants".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
