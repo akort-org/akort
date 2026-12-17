@@ -1,7 +1,9 @@
 pub mod authz;
 pub mod clock;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod containment;
 pub mod daemon;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod docs;
 pub mod error;
 pub mod fixture;
@@ -83,4 +85,17 @@ pub fn mesh_router(
     service: Arc<server::AkortService>,
 ) -> v1::peer_mesh_service_server::PeerMeshServiceServer<server::AkortService> {
     v1::peer_mesh_service_server::PeerMeshServiceServer::from_arc(service)
+}
+pub mod os_fd {
+    #[cfg(unix)]
+    pub use std::os::fd::{AsFd, OwnedFd};
+    #[cfg(not(unix))]
+    #[derive(Debug)]
+    pub struct OwnedFd(std::convert::Infallible);
+    #[cfg(not(unix))]
+    pub trait AsFd {}
+    #[cfg(not(unix))]
+    impl AsFd for OwnedFd {}
+    #[cfg(not(unix))]
+    impl<T: AsFd + ?Sized> AsFd for &T {}
 }

@@ -20,11 +20,13 @@ use crate::containment::{
     ContainmentError, ContainmentMode, ContainmentPolicy, ENV_AGENT_TOKEN, NetworkMode, SpawnIo,
     WorkerSandboxSpec, agent_socket_dir, ensure_agent_home_dir, launch_contained,
 };
+#[cfg(unix)]
+use crate::harness::pool::process_group_token;
 use crate::harness::pool::{
     LaunchSpec, PoolError, ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass,
     SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent, TurnAccepted,
-    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, process_group_token,
-    redact_bearers, terminate_verified,
+    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, redact_bearers,
+    terminate_verified,
 };
 use crate::harness::{ProviderSignal, QuotaWindowKind};
 use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
@@ -575,10 +577,16 @@ fn launch_args(
 }
 
 /// `pgid:<pid>` only when the leader owns its process group; a shared group is never recorded.
+#[cfg(unix)]
 fn own_process_group(pid: u32) -> Option<String> {
     let typed = rustix::process::Pid::from_raw(i32::try_from(pid).ok()?)?;
     let pgid = rustix::process::getpgid(Some(typed)).ok()?;
     (pgid == typed).then(|| process_group_token(pid))
+}
+
+#[cfg(not(unix))]
+fn own_process_group(_pid: u32) -> Option<String> {
+    None
 }
 
 /// The stream-json user message; a replacement session's first turn carries its handoff replay ahead of `text`.

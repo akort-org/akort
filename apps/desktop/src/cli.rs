@@ -16,10 +16,12 @@ pub struct Args {
 }
 
 /// Resolves the default local daemon state directory: `$AKORT_STATE_DIR`, else `$XDG_STATE_HOME/akort`, else `$HOME/.local/state/akort`.
+#[cfg(unix)]
 pub fn default_state_dir() -> PathBuf {
     resolve_state_dir(|key| std::env::var(key).ok())
 }
 
+#[cfg(any(unix, test))]
 fn resolve_state_dir(get_env: impl Fn(&str) -> Option<String>) -> PathBuf {
     if let Some(dir) = get_env("AKORT_STATE_DIR").filter(|s| !s.trim().is_empty()) {
         return PathBuf::from(dir);

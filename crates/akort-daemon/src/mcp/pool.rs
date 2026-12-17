@@ -32,7 +32,9 @@ use crate::mcp::McpError;
 use crate::mcp::tools::{
     MCP_TOOL_PREFIX, PreparedSpill, ToolCallResult, ToolDefinition, estimate_schema_tokens,
 };
-use crate::process::{Liveness, ProcessHost, ProcfsHost};
+use crate::process::ProcfsHost;
+#[cfg(unix)]
+use crate::process::{Liveness, ProcessHost};
 
 pub const EXTERNAL_TOOL_PREFIX: &str = "ext__";
 pub const MAX_EXTERNAL_SCHEMA_TOKENS: usize = 1_200;

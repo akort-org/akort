@@ -1,12 +1,13 @@
 pub mod egress;
 
+use crate::os_fd::OwnedFd;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
+#[cfg(unix)]
 use command_fds::{CommandFdExt, FdMapping};
 use tokio::process::{Child, Command};
 use zeroize::Zeroizing;
@@ -380,8 +381,13 @@ struct Handshake {
 }
 
 /// The launcher's end of the status socket; dropping it unacked shuts the write side, so the trampoline exits.
+#[cfg(unix)]
 struct Ack(std::os::unix::net::UnixStream);
 
+#[cfg(not(unix))]
+struct Ack(std::convert::Infallible);
+
+#[cfg(unix)]
 impl Ack {
     fn release(&self) -> Result<(), ContainmentError> {
         use std::io::Write;
@@ -393,6 +399,14 @@ impl Ack {
     }
 }
 
+#[cfg(not(unix))]
+impl Ack {
+    fn release(&self) -> Result<(), ContainmentError> {
+        match self.0 {}
+    }
+}
+
+#[cfg(unix)]
 impl Drop for Ack {
     fn drop(&mut self) {
         let _ = self.0.shutdown(std::net::Shutdown::Write);
@@ -471,6 +485,7 @@ impl From<ContainedChild> for PendingLaunch {
     }
 }
 
+#[cfg(unix)]
 fn kill_process_group(pid: u32) {
     if let Some(pgid) = i32::try_from(pid)
         .ok()
@@ -479,6 +494,9 @@ fn kill_process_group(pid: u32) {
         let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
     }
 }
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
 
 /// Seals a bearer into a CLOEXEC memfd (offset 0) for [`WorkerSandboxSpec::with_agent_token_fd`].
 #[cfg(target_os = "linux")]
@@ -590,6 +608,7 @@ pub fn ensure_agent_socket_dir(
     state_dir: &Path,
     agent_id: &str,
 ) -> Result<PathBuf, ContainmentError> {
+    #[cfg(unix)]
     let sockets_root = state_dir.join("agent-sockets");
     let dir = agent_socket_dir(state_dir, agent_id)?;
     std::fs::create_dir_all(&dir)?;
@@ -1698,6 +1717,7 @@ fn spawn_bwrap_contained(
     Ok((child, status, ack))
 }
 
+#[cfg(unix)]
 fn spawn_uncontained(
     spec: &WorkerSandboxSpec,
     paths: &ValidatedPaths,
@@ -1728,7 +1748,36 @@ fn spawn_uncontained(
     Ok(cmd.spawn()?)
 }
 
+#[cfg(not(unix))]
+fn spawn_uncontained(
+    spec: &WorkerSandboxSpec,
+    paths: &ValidatedPaths,
+    env: &BTreeMap<String, String>,
+    program: &OsStr,
+    program_args: &[OsString],
+    io: SpawnIo,
+) -> Result<Child, ContainmentError> {
+    if !spec.inherited_fds.is_empty() {
+        return Err(ContainmentError::LaunchRefused {
+            reason: "inherited file descriptors require Unix".into(),
+        });
+    }
+    let mut cmd = prefixed_command(&spec.launcher_prefix, program);
+    cmd.env_clear()
+        .envs(env)
+        .current_dir(&paths.worktree)
+        .args(program_args)
+        .stdin(io.stdin)
+        .stdout(io.stdout)
+        .stderr(io.stderr);
+    if let Some(token) = uncontained_token(spec)? {
+        cmd.env(ENV_AGENT_TOKEN, token.as_str());
+    }
+    Ok(cmd.spawn()?)
+}
+
 /// A per-launch duplicate of the inherited fd; command-fds dup2s it into [`INHERITED_CHILD_FD`] in the child.
+#[cfg(unix)]
 fn inherited_fd(spec: &WorkerSandboxSpec) -> Result<Option<OwnedFd>, ContainmentError> {
     Ok(spec
         .inherited_fds

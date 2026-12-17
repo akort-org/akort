@@ -13,6 +13,7 @@ use crate::state::{DaemonState, ResourceMeta, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 use crate::telemetry::{GuardrailEvent, GuardrailKind};
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod cgroup;
 pub mod revocation;
 

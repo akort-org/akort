@@ -6,7 +6,28 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
+
+#[cfg(windows)]
+trait FileReadExactAt {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
+}
+#[cfg(windows)]
+impl FileReadExactAt for std::fs::File {
+    fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = self.seek_read(buf, offset)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            offset += n as u64;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+}
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
@@ -516,9 +537,15 @@ fn is_sha(value: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+#[cfg(unix)]
 fn free_bytes(dir: &Path) -> Result<u64, DaemonError> {
     let stat = rustix::fs::statvfs(dir).map_err(std::io::Error::from)?;
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+#[cfg(not(unix))]
+fn free_bytes(_dir: &Path) -> Result<u64, DaemonError> {
+    Err(reject("quarantine free-space check requires Unix"))
 }
 
 /// Receive precheck: free space ≥ 2 × (bundle + 2 GiB expanded cap) on the `$Q` filesystem.

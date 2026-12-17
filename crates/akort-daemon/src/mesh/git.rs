@@ -4,8 +4,8 @@
 //! allowlist, and the full `-c` override set. An owned `GIT_DIR` is re-sealed before each run, because a lane
 //! agent can write into a slot's `slot.git` between commands.
 
+use crate::os_fd::OwnedFd;
 use std::ffi::OsString;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -465,6 +465,7 @@ impl ContainedGit {
 }
 
 /// Host-side writes into owned repos and pool slots: fd-relative `openat` with `O_NOFOLLOW`, never a re-resolved path.
+#[cfg(unix)]
 pub(crate) mod fs_at {
     use std::ffi::{CStr, CString, OsStr};
     use std::io::{self, Read, Write};
@@ -646,10 +647,55 @@ pub(crate) mod fs_at {
     }
 }
 
+#[cfg(not(unix))]
+pub(crate) mod fs_at {
+    use crate::os_fd::{AsFd, OwnedFd};
+    use std::{io, path::Path};
+    fn unsupported() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "fd-relative mesh git filesystem requires Unix",
+        )
+    }
+    pub fn anchor(_: &Path) -> io::Result<OwnedFd> {
+        Err(unsupported())
+    }
+    pub fn open_dir(_: impl AsFd, _: &Path) -> io::Result<OwnedFd> {
+        Err(unsupported())
+    }
+    pub fn ensure_dir(_: impl AsFd, _: &Path) -> io::Result<OwnedFd> {
+        Err(unsupported())
+    }
+    pub fn is_file(_: impl AsFd, _: impl AsRef<Path>) -> bool {
+        false
+    }
+    pub fn remove(_: impl AsFd, _: impl AsRef<Path>) -> io::Result<()> {
+        Err(unsupported())
+    }
+    pub fn replace_file(_: impl AsFd, _: impl AsRef<Path>, _: &[u8]) -> io::Result<()> {
+        Err(unsupported())
+    }
+    pub fn create_new(_: impl AsFd, _: impl AsRef<Path>, _: &[u8]) -> io::Result<()> {
+        Err(unsupported())
+    }
+    pub fn append(_: impl AsFd, _: impl AsRef<Path>, _: &[u8]) -> io::Result<()> {
+        Err(unsupported())
+    }
+    pub fn read_to_string(_: impl AsFd, _: impl AsRef<Path>) -> io::Result<String> {
+        Err(unsupported())
+    }
+    pub fn open_regular(_: impl AsFd, _: impl AsRef<Path>) -> io::Result<(std::fs::File, u64)> {
+        Err(unsupported())
+    }
+    pub fn lock(_: impl AsFd, _: impl AsRef<Path>) -> io::Result<OwnedFd> {
+        Err(unsupported())
+    }
+}
+
 /// A lane-written git index read strictly and checksummed here (git skips both); only entries, never the cache-tree.
 pub(crate) mod index {
+    use crate::os_fd::AsFd;
     use std::io::{self, Read};
-    use std::os::fd::AsFd;
     use std::path::Path;
 
     use super::super::quarantine::Sha1;

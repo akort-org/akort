@@ -5,7 +5,8 @@
 //! its `pool-<n>.lock` beside (not inside) the slot, so code running in the slot can never forge or drop a claim.
 //! Every host-side write goes through the pool root's fd with `O_NOFOLLOW`, and each claim rebuilds its slot from scratch.
 
-use std::os::fd::OwnedFd;
+use crate::os_fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -173,6 +174,7 @@ impl WorktreePool {
     }
 
     /// Claims a free slot (`O_EXCL` on its owner marker), rebuilds it, then checks out `staging_sha` into a clean tree.
+    #[cfg(unix)]
     pub async fn acquire(&self, dispatch_id: &str, staging_sha: &str) -> Result<Slot, DaemonError> {
         if !valid_id(dispatch_id) {
             return Err(containment("invalid dispatch id"));
@@ -209,6 +211,15 @@ impl WorktreePool {
             return Err(error);
         }
         Ok(slot)
+    }
+
+    #[cfg(not(unix))]
+    pub async fn acquire(
+        &self,
+        _dispatch_id: &str,
+        _staging_sha: &str,
+    ) -> Result<Slot, DaemonError> {
+        Err(containment("mesh worktree pool requires Unix"))
     }
 
     fn claim(&self, token: &str, dispatch_id: &str) -> Result<u32, DaemonError> {
