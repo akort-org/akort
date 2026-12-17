@@ -1401,6 +1401,7 @@ async fn file_secret_rejects_symlink_mode_owner() {
         ("directory", scratch.0.to_str().unwrap().to_owned()),
     ];
     let fifo = scratch.path("fifo");
+    #[cfg(not(target_vendor = "apple"))]
     rustix::fs::mknodat(
         rustix::fs::CWD,
         &fifo,
@@ -1409,6 +1410,17 @@ async fn file_secret_rejects_symlink_mode_owner() {
         0,
     )
     .unwrap();
+    #[cfg(target_vendor = "apple")]
+    assert!(
+        std::process::Command::new("/usr/bin/mkfifo")
+            .arg("-m")
+            .arg("0600")
+            .arg("--")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
     rejected.push(("fifo", fifo));
     for (what, path) in rejected {
         let err = secret_ref::read_file(&path).expect_err(what);

@@ -45,6 +45,7 @@ pub trait HostLauncher: Send + Sync {
 
     fn is_alive(&self, handle: &Self::Handle) -> bool;
 
+    /// `Ok(())` only once the host process is proven exited; an error leaves it possibly running.
     fn stop<'a>(&'a self, handle: &'a Self::Handle) -> Io<'a, Result<(), PoolError>>;
 
     /// Durably records `binding` host-side; called before the session RPC, which must tag the session with its token.
@@ -176,7 +177,9 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
                 return Ok(instance.clone());
             }
             if let Err(error) = self.launcher.stop(&instance.handle).await {
-                tracing::warn!(account_key, %error, "could not stop a dead shared host");
+                return Err(PoolError::Launch(format!(
+                    "shared host replacement waits for the old host to exit: {error}"
+                )));
             }
             *current = None;
             *self
@@ -274,6 +277,14 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
             HostLookup::Held(_) | HostLookup::Unknown => return Err(ReattachRefused::Mismatch),
         };
         if connected {
+            // A dead host leaves the slot only once its stop proves exit; a dropped link to the same live host is just replaced.
+            if let Some(old) = current.as_ref()
+                && old.control_channel_uri != instance.control_channel_uri
+                && let Err(error) = self.launcher.stop(&old.handle).await
+            {
+                tracing::warn!(account_key, %error, "reattach waits for the slot's old host to exit");
+                return Err(ReattachRefused::Mismatch);
+            }
             *current = Some(instance.clone());
         }
         Ok(ReattachTarget {
@@ -492,6 +503,7 @@ mod tests {
         starts: AtomicU32,
         stops: AtomicU32,
         fail_next: AtomicBool,
+        fail_stop: AtomicBool,
         empty_uri: AtomicBool,
         fail_bindings: AtomicBool,
         /// Bindings come from akortd-side records, like ACP's, with no durable host records.
@@ -557,6 +569,9 @@ mod tests {
             Box::pin(async move {
                 if let Some(gate) = &self.stop_gate {
                     gate.notified().await;
+                }
+                if self.fail_stop.load(Ordering::SeqCst) {
+                    return Err(PoolError::Unverified("host did not exit".into()));
                 }
                 handle.alive.store(false, Ordering::SeqCst);
                 self.stops.fetch_add(1, Ordering::SeqCst);
@@ -700,6 +715,96 @@ mod tests {
             supervisor.reattach("acct", &binding).await,
             Err(ReattachRefused::Mismatch)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_dead_host_is_not_replaced_until_its_stop_proves_exit() {
+        let world = Arc::default();
+        let supervisor = supervisor(&world);
+        let old = supervisor.ensure("acct").await.unwrap();
+        world.crash(&old.control_channel_uri);
+        supervisor
+            .launcher()
+            .fail_stop
+            .store(true, Ordering::SeqCst);
+        assert!(matches!(
+            supervisor.ensure("acct").await,
+            Err(PoolError::Launch(message)) if message.contains("exit")
+        ));
+        assert_eq!(supervisor.launcher().starts.load(Ordering::SeqCst), 1);
+        assert_eq!(supervisor.restarts("acct"), 0);
+        supervisor
+            .launcher()
+            .fail_stop
+            .store(false, Ordering::SeqCst);
+        let new = supervisor.ensure("acct").await.unwrap();
+        assert_ne!(old.control_channel_uri, new.control_channel_uri);
+        assert_eq!(supervisor.launcher().starts.load(Ordering::SeqCst), 2);
+        assert_eq!(supervisor.restarts("acct"), 1);
+        assert_eq!(supervisor.launcher().stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn reattach_replaces_a_dead_slot_host_only_once_its_stop_proves_exit() {
+        let world: Arc<World> = Arc::default();
+        let other = supervisor(&world);
+        let live = other.ensure("acct").await.unwrap();
+        let binding = binding_on(&live, 2);
+        other.reserve_binding("acct", &binding).await.unwrap();
+        world.accept_session(&live.control_channel_uri, &binding.session_bind_token, "s1");
+
+        let supervisor = supervisor(&world);
+        let dead = supervisor.ensure("acct").await.unwrap();
+        world.crash(&dead.control_channel_uri);
+        supervisor
+            .launcher()
+            .fail_stop
+            .store(true, Ordering::SeqCst);
+        assert!(matches!(
+            supervisor.reattach("acct", &binding).await,
+            Err(ReattachRefused::Mismatch)
+        ));
+        let slot = supervisor.slot("acct");
+        assert!(Arc::ptr_eq(slot.lock.lock().await.as_ref().unwrap(), &dead));
+        assert_eq!(supervisor.launcher().stops.load(Ordering::SeqCst), 0);
+
+        supervisor
+            .launcher()
+            .fail_stop
+            .store(false, Ordering::SeqCst);
+        let target = supervisor.reattach("acct", &binding).await.unwrap();
+        assert_eq!(target.external_session_id, "s1");
+        assert_eq!(
+            target.instance.control_channel_uri,
+            live.control_channel_uri
+        );
+        assert_eq!(supervisor.launcher().stops.load(Ordering::SeqCst), 1);
+        let ensured = supervisor.ensure("acct").await.unwrap();
+        assert!(Arc::ptr_eq(&ensured, &target.instance));
+    }
+
+    #[tokio::test]
+    async fn reattach_over_a_dropped_link_to_the_same_live_host_never_stops_it() {
+        let world: Arc<World> = Arc::default();
+        let supervisor = supervisor(&world);
+        let host = supervisor.ensure("acct").await.unwrap();
+        let binding = binding_on(&host, 3);
+        supervisor.reserve_binding("acct", &binding).await.unwrap();
+        world.accept_session(&host.control_channel_uri, &binding.session_bind_token, "s1");
+        let dropped = Arc::new(HostInstance {
+            control_channel_uri: host.control_channel_uri.clone(),
+            handle: Arc::new(FakeHost::default()),
+        });
+        *supervisor.slot("acct").lock.lock().await = Some(dropped);
+
+        let target = supervisor.reattach("acct", &binding).await.unwrap();
+        assert_eq!(target.external_session_id, "s1");
+        assert!(Arc::ptr_eq(&target.instance.handle, &host.handle));
+        assert_eq!(supervisor.launcher().stops.load(Ordering::SeqCst), 0);
+        assert!(host.handle.alive.load(Ordering::SeqCst));
+        let ensured = supervisor.ensure("acct").await.unwrap();
+        assert!(Arc::ptr_eq(&ensured, &target.instance));
+        assert_eq!(supervisor.launcher().starts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -11,7 +11,6 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::unix::pipe;
 use tokio::process::Child;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -31,6 +30,7 @@ use crate::harness::pool::{
     in_process_launch, terminate_verified,
 };
 use crate::harness::{ProviderSignal, QuotaWindowKind};
+use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
 use crate::process::{Liveness, ProcessHost, ProcfsHost};
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -42,6 +42,94 @@ const STDIN_FIFO: &str = "stdin";
 const STDOUT_FIFO: &str = "stdout";
 const STDERR_FILE: &str = "stderr.log";
 const META_BIND_TOKEN: &str = "akort/sessionBindToken";
+
+/// The named-pipe transport a detached host is reached by; only unix hosts have one.
+mod fifo {
+    use std::io;
+    use std::path::Path;
+
+    use crate::harness::pool::PoolError;
+
+    #[cfg(unix)]
+    pub type Sender = tokio::net::unix::pipe::Sender;
+    #[cfg(unix)]
+    pub type Receiver = tokio::net::unix::pipe::Receiver;
+    #[cfg(not(unix))]
+    pub type Sender = tokio::io::Sink;
+    #[cfg(not(unix))]
+    pub type Receiver = tokio::io::Empty;
+
+    #[cfg(unix)]
+    pub fn supported() -> Result<(), PoolError> {
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub fn supported() -> Result<(), PoolError> {
+        Err(PoolError::Unsupported(
+            "acp: shared FIFO transport requires a unix host",
+        ))
+    }
+
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    pub fn create(path: &Path) -> io::Result<()> {
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .map_err(io::Error::from)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub fn create(path: &Path) -> io::Result<()> {
+        let status = std::process::Command::new("/usr/bin/mkfifo")
+            .arg("-m")
+            .arg("0600")
+            .arg("--")
+            .arg(path)
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "mkfifo failed with status {status}"
+            )))
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn open_sender(path: &Path) -> io::Result<Sender> {
+        tokio::net::unix::pipe::OpenOptions::new().open_sender(path)
+    }
+
+    #[cfg(unix)]
+    pub fn open_receiver(path: &Path) -> io::Result<Receiver> {
+        tokio::net::unix::pipe::OpenOptions::new().open_receiver(path)
+    }
+
+    #[cfg(not(unix))]
+    fn unsupported() -> io::Error {
+        io::Error::new(io::ErrorKind::Unsupported, "FIFOs require a unix host")
+    }
+
+    #[cfg(not(unix))]
+    pub fn create(_path: &Path) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    #[cfg(not(unix))]
+    pub fn open_sender(_path: &Path) -> io::Result<Sender> {
+        Err(unsupported())
+    }
+
+    #[cfg(not(unix))]
+    pub fn open_receiver(_path: &Path) -> io::Result<Receiver> {
+        Err(unsupported())
+    }
+}
 
 /// Launch settings for one ACP agent binary; `adapter_key` names the registration (`antigravity`, later `acp`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,14 +254,55 @@ impl RpcFailure {
     }
 }
 
-type Waiter = oneshot::Sender<Result<Value, RpcFailure>>;
+/// What a request asked, so the reader can apply its answer to session state in wire order, before waking the caller.
+enum Call {
+    SessionNew,
+    SessionLoad { session_id: String },
+    Prompt { session_id: String },
+    Other,
+}
 
-/// The JSON-RPC connection: writer, response waiters and the sessions whose updates it routes.
+/// An answer as the reader saw it; `models` is, for a prompt, every model the agent reported running it, else empty.
+struct Reply {
+    outcome: Result<Value, RpcFailure>,
+    models: Vec<String>,
+}
+
+/// The models an in-flight prompt's output ran under, observed by the reader in wire order.
+#[derive(Default)]
+struct PromptObservation {
+    models: Vec<String>,
+    /// Output arrived while the session reported no model, so no model may be attributed to the prompt.
+    saw_unattributed_output: bool,
+}
+
+impl PromptObservation {
+    fn ran_under(&mut self, model: &str) {
+        match model.is_empty() {
+            true => self.saw_unattributed_output = true,
+            false if !self.models.iter().any(|seen| seen == model) => {
+                self.models.push(model.to_owned())
+            }
+            false => {}
+        }
+    }
+}
+
+struct Pending {
+    call: Call,
+    waiter: oneshot::Sender<Reply>,
+}
+
+/// The JSON-RPC connection: writer, pending requests and the sessions whose updates it routes.
 struct Conn {
     dir: PathBuf,
-    writer: tokio::sync::Mutex<pipe::Sender>,
-    waiters: Mutex<HashMap<String, Waiter>>,
+    writer: tokio::sync::Mutex<fifo::Sender>,
+    pending: Mutex<HashMap<String, Pending>>,
     sessions: Mutex<HashMap<String, Arc<AcpSession>>>,
+    /// The model the agent last reported per session id, kept by the reader in wire order and empty once withdrawn; never the requested model.
+    models: Mutex<HashMap<String, String>>,
+    /// Per session id with a `session/prompt` in flight (ACP allows one), registered before the request is written.
+    observations: Mutex<HashMap<String, PromptObservation>>,
     observer: Option<Arc<dyn TurnObserver>>,
     closed: Mutex<Option<String>>,
     bindings_lock: Mutex<()>,
@@ -226,6 +355,8 @@ struct AcpSession {
     /// Woken whenever an attempt settles.
     settled: Notify,
     prompts: mpsc::UnboundedSender<Prompt>,
+    /// The binding's identity, carried by every usage sample.
+    identity: SampleSession,
 }
 
 impl Conn {
@@ -245,56 +376,144 @@ impl Conn {
     async fn request(
         &self,
         id: String,
+        call: Call,
         method: &str,
         params: Value,
-        timeout: Option<Duration>,
+        timeout: Duration,
     ) -> Result<Value, PoolError> {
-        self.request_raw(id, method, params, timeout)
-            .await?
-            .map_err(|failure| failure.into_pool(method))
-    }
-
-    /// Like [`Self::request`], keeping the agent's own error apart from failures to reach it.
-    async fn request_raw(
-        &self,
-        id: String,
-        method: &str,
-        params: Value,
-        timeout: Option<Duration>,
-    ) -> Result<Result<Value, RpcFailure>, PoolError> {
-        let rx = self.start_request(&id, method, params).await?;
-        let answered = match timeout {
-            Some(limit) => match tokio::time::timeout(limit, rx).await {
-                Ok(answered) => answered,
-                Err(_) => {
-                    self.waiters.lock().remove(&id);
-                    return Err(PoolError::Launch(format!("acp: {method} timed out")));
-                }
-            },
-            None => rx.await,
+        let rx = self.start_request(&id, call, method, params).await?;
+        let reply = match tokio::time::timeout(timeout, rx).await {
+            Ok(answered) => answered
+                .map_err(|_| PoolError::Launch(format!("acp: host closed during {method}")))?,
+            Err(_) => {
+                self.abandon(&id);
+                return Err(PoolError::Launch(format!("acp: {method} timed out")));
+            }
         };
-        answered.map_err(|_| PoolError::Launch(format!("acp: host closed during {method}")))
+        reply.outcome.map_err(|failure| failure.into_pool(method))
     }
 
-    /// Registers the waiter and writes the request; the answer arrives on the returned receiver.
+    /// Registers the pending call and writes the request; the answer arrives on the returned receiver.
     async fn start_request(
         &self,
         id: &str,
+        call: Call,
         method: &str,
         params: Value,
-    ) -> Result<oneshot::Receiver<Result<Value, RpcFailure>>, PoolError> {
-        let (tx, rx) = oneshot::channel();
-        self.waiters.lock().insert(id.to_owned(), tx);
+    ) -> Result<oneshot::Receiver<Reply>, PoolError> {
+        let (waiter, rx) = oneshot::channel();
+        if let Call::Prompt { session_id } = &call {
+            self.observations
+                .lock()
+                .insert(session_id.clone(), PromptObservation::default());
+        }
+        self.pending
+            .lock()
+            .insert(id.to_owned(), Pending { call, waiter });
         if let Some(reason) = self.closed.lock().clone() {
-            self.waiters.lock().remove(id);
+            self.abandon(id);
             return Err(PoolError::Launch(format!("acp: host closed: {reason}")));
         }
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if let Err(error) = self.send(&message).await {
-            self.waiters.lock().remove(id);
+            self.abandon(id);
             return Err(error);
         }
         Ok(rx)
+    }
+
+    /// Drops a request that will never be answered, with its prompt observation.
+    fn abandon(&self, id: &str) {
+        let removed = self.pending.lock().remove(id);
+        if let Some(Pending {
+            call: Call::Prompt { session_id },
+            ..
+        }) = removed
+        {
+            self.observations.lock().remove(&session_id);
+        }
+    }
+
+    /// Whether `session_id` is one this connection created, loads or routes, so a stray update cannot grow `models`.
+    fn knows_session(&self, session_id: &str) -> bool {
+        self.models.lock().contains_key(session_id)
+            || self.sessions.lock().contains_key(session_id)
+            || self.pending.lock().values().any(|pending| {
+                matches!(&pending.call, Call::SessionLoad { session_id: loading } if loading == session_id)
+            })
+    }
+
+    /// Applies a `config_option_update` in wire order; a prompt whose output already ran is charged the new model too.
+    fn record_reported_model(&self, session_id: &str, update: &Value) {
+        if !self.knows_session(session_id) {
+            return;
+        }
+        let model = provider_model(update).unwrap_or_default();
+        self.models
+            .lock()
+            .insert(session_id.to_owned(), model.clone());
+        if let Some(observation) = self.observations.lock().get_mut(session_id)
+            && !observation.models.is_empty()
+        {
+            observation.ran_under(&model);
+        }
+    }
+
+    /// Charges agent output to the model `session_id` reports right now.
+    fn observe_output(&self, session_id: &str) {
+        let current = self
+            .models
+            .lock()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(observation) = self.observations.lock().get_mut(session_id) {
+            observation.ran_under(&current);
+        }
+    }
+
+    /// Every model the finished prompt on `session_id` ran under; empty unless each output chunk and the final state name one.
+    fn executed_models(&self, session_id: &str) -> Vec<String> {
+        let current = self
+            .models
+            .lock()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default();
+        let Some(mut observation) = self.observations.lock().remove(session_id) else {
+            return Vec::new();
+        };
+        observation.ran_under(&current);
+        match observation.saw_unattributed_output {
+            true => Vec::new(),
+            false => observation.models,
+        }
+    }
+
+    /// Replaces `session_id`'s model with what `state` names, so a snapshot that omits the model withdraws it.
+    fn record_model(&self, session_id: &str, state: &Value) {
+        self.models.lock().insert(
+            session_id.to_owned(),
+            provider_model(state).unwrap_or_default(),
+        );
+    }
+
+    /// Applies an answer to session state in wire order; returns a prompt's executed models.
+    fn apply_reply(&self, call: &Call, outcome: &Result<Value, RpcFailure>) -> Vec<String> {
+        match (call, outcome) {
+            (Call::SessionNew, Ok(result)) => {
+                if let Some(session_id) = result["sessionId"].as_str().filter(|id| !id.is_empty()) {
+                    self.record_model(session_id, result);
+                }
+                Vec::new()
+            }
+            (Call::SessionLoad { session_id }, Ok(result)) => {
+                self.record_model(session_id, result);
+                Vec::new()
+            }
+            (Call::Prompt { session_id }, _) => self.executed_models(session_id),
+            _ => Vec::new(),
+        }
     }
 
     fn session(&self, external_session_id: &str) -> Option<Arc<AcpSession>> {
@@ -342,9 +561,13 @@ impl Conn {
 
     fn close(&self, reason: String) {
         *self.closed.lock() = Some(reason.clone());
-        for (_, waiter) in self.waiters.lock().drain() {
-            let _ = waiter.send(Err(RpcFailure::Lost(reason.clone())));
+        for (_, pending) in self.pending.lock().drain() {
+            let _ = pending.waiter.send(Reply {
+                outcome: Err(RpcFailure::Lost(reason.clone())),
+                models: Vec::new(),
+            });
         }
+        self.observations.lock().clear();
     }
 }
 
@@ -354,6 +577,8 @@ fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     std::fs::rename(&tmp, path)?;
+    // Windows cannot open a directory as a file; NTFS rename durability needs no directory sync.
+    #[cfg(unix)]
     if let Some(parent) = path.parent() {
         std::fs::File::open(parent)?.sync_all()?;
     }
@@ -413,17 +638,17 @@ impl AcpLauncher {
         let io = |what: &str, error: std::io::Error| {
             PoolError::Launch(format!("acp: open {what} at {}: {error}", dir.display()))
         };
-        let writer = pipe::OpenOptions::new()
-            .open_sender(dir.join(STDIN_FIFO))
-            .map_err(|error| io("stdin", error))?;
-        let reader = pipe::OpenOptions::new()
-            .open_receiver(dir.join(STDOUT_FIFO))
-            .map_err(|error| io("stdout", error))?;
+        let writer =
+            fifo::open_sender(&dir.join(STDIN_FIFO)).map_err(|error| io("stdin", error))?;
+        let reader =
+            fifo::open_receiver(&dir.join(STDOUT_FIFO)).map_err(|error| io("stdout", error))?;
         let conn = Arc::new(Conn {
             dir: dir.to_owned(),
             writer: tokio::sync::Mutex::new(writer),
-            waiters: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            models: Mutex::new(HashMap::new()),
+            observations: Mutex::new(HashMap::new()),
             observer: self.observer.clone(),
             closed: Mutex::new(None),
             bindings_lock: Mutex::new(()),
@@ -437,15 +662,8 @@ impl AcpLauncher {
             PoolError::Launch(format!("acp: {what} in {}: {error}", dir.display()))
         };
         std::fs::create_dir_all(dir).map_err(|error| io("create host dir", error))?;
-        for fifo in [STDIN_FIFO, STDOUT_FIFO] {
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                dir.join(fifo),
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::from_raw_mode(0o600),
-                0,
-            )
-            .map_err(|error| io("mkfifo", error.into()))?;
+        for name in [STDIN_FIFO, STDOUT_FIFO] {
+            fifo::create(&dir.join(name)).map_err(|error| io("mkfifo", error))?;
         }
         let read_write = |name: &str| {
             std::fs::OpenOptions::new()
@@ -472,8 +690,9 @@ impl AcpLauncher {
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
-            .process_group(0)
             .kill_on_drop(false);
+        #[cfg(unix)]
+        command.process_group(0);
         command.spawn().map_err(|error| {
             let message = format!("acp: spawn {}: {error}", self.config.binary.display());
             match error.kind() {
@@ -541,6 +760,7 @@ impl AcpLauncher {
         let result = conn
             .request(
                 request_id("init", "host"),
+                Call::Other,
                 "initialize",
                 json!({
                     "protocolVersion": PROTOCOL_VERSION,
@@ -549,7 +769,7 @@ impl AcpLauncher {
                         "terminal": false,
                     },
                 }),
-                Some(self.config.request_timeout),
+                self.config.request_timeout,
             )
             .await?;
         if result.get("protocolVersion").and_then(Value::as_u64) != Some(PROTOCOL_VERSION) {
@@ -619,6 +839,7 @@ impl HostLauncher for AcpLauncher {
         instance_id: &'a str,
     ) -> Io<'a, Result<StartedHost<Arc<AcpHost>>, PoolError>> {
         Box::pin(async move {
+            fifo::supported()?;
             let dir = self.hosts_root()?.join(slot).join(instance_id);
             let host = self.start_in(slot, &dir).await?;
             Ok(StartedHost {
@@ -630,6 +851,7 @@ impl HostLauncher for AcpLauncher {
 
     fn connect<'a>(&'a self, uri: &'a str) -> Io<'a, Result<Arc<AcpHost>, PoolError>> {
         Box::pin(async move {
+            fifo::supported()?;
             let dir = dir_of(uri)
                 .filter(|dir| self.hosts_root().is_ok_and(|root| dir.starts_with(root)))
                 .ok_or_else(|| PoolError::Launch(format!("acp: foreign host uri {uri}")))?;
@@ -722,7 +944,7 @@ impl HostLauncher for AcpLauncher {
 }
 
 /// Routes responses, answers agent requests and forwards the running turn's updates, in stream order.
-async fn read_loop(conn: Arc<Conn>, reader: pipe::Receiver) {
+async fn read_loop(conn: Arc<Conn>, reader: fifo::Receiver) {
     let mut lines = BufReader::new(reader).lines();
     let reason = loop {
         match lines.next_line().await {
@@ -740,6 +962,7 @@ async fn read_loop(conn: Arc<Conn>, reader: pipe::Receiver) {
     // Closing wakes each session's pump, which alone settles its running and queued prompts; settling here could outrun an error it already received.
     conn.close(reason);
     conn.sessions.lock().clear();
+    conn.models.lock().clear();
 }
 
 async fn handle_message(conn: &Conn, message: Value) {
@@ -760,10 +983,11 @@ async fn handle_message(conn: &Conn, message: Value) {
                 Some(error) => Err(RpcFailure::Rejected(error.clone())),
                 None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
             };
-            let waiter = conn.waiters.lock().remove(&key);
-            match waiter {
-                Some(waiter) => {
-                    let _ = waiter.send(outcome);
+            let pending = conn.pending.lock().remove(&key);
+            match pending {
+                Some(Pending { call, waiter }) => {
+                    let models = conn.apply_reply(&call, &outcome);
+                    let _ = waiter.send(Reply { outcome, models });
                 }
                 None => adopt_orphan_response(conn, &key, outcome),
             }
@@ -779,13 +1003,14 @@ fn adopt_orphan_response(conn: &Conn, id: &str, outcome: Result<Value, RpcFailur
     else {
         return;
     };
-    let Some(external) = outcome
-        .ok()
-        .and_then(|result| result["sessionId"].as_str().map(str::to_owned))
-    else {
+    let Ok(result) = outcome else {
         return;
     };
-    if let Err(error) = conn.accept_binding(token, &external) {
+    let Some(external) = result["sessionId"].as_str().filter(|id| !id.is_empty()) else {
+        return;
+    };
+    conn.record_model(external, &result);
+    if let Err(error) = conn.accept_binding(token, external) {
         tracing::warn!(%error, "acp: could not record an orphaned session/new");
     }
 }
@@ -819,7 +1044,19 @@ async fn answer_agent_request(conn: &Conn, method: &str, id: Value, params: &Val
 }
 
 async fn forward_update(conn: &Conn, params: &Value) {
-    let Some(session) = params["sessionId"].as_str().and_then(|id| conn.session(id)) else {
+    let Some(session_id) = params["sessionId"].as_str() else {
+        return;
+    };
+    let update = &params["update"];
+    // A complete config snapshot, kept for any session this connection knows even before it is registered.
+    match update["sessionUpdate"].as_str() {
+        Some("config_option_update") => return conn.record_reported_model(session_id, update),
+        Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update") => {
+            conn.observe_output(session_id)
+        }
+        _ => {}
+    }
+    let Some(session) = conn.session(session_id) else {
         return;
     };
     let Some(observer) = &conn.observer else {
@@ -828,7 +1065,6 @@ async fn forward_update(conn: &Conn, params: &Value) {
     let Some(attempt) = session.book.lock().running.clone() else {
         return;
     };
-    let update = &params["update"];
     match update["sessionUpdate"].as_str() {
         Some("agent_message_chunk") => {
             if let Some(text) = update["content"]["text"].as_str() {
@@ -925,6 +1161,9 @@ async fn pump(
                 false => Some(
                     conn.start_request(
                         &id,
+                        Call::Prompt {
+                            session_id: session.external_session_id.clone(),
+                        },
                         "session/prompt",
                         json!({ "sessionId": session.external_session_id, "prompt": blocks }),
                     )
@@ -943,6 +1182,10 @@ async fn pump(
                 PoolError::Launch("acp: host closed during session/prompt".to_owned())
             }),
             Some(Err(error)) => Err(error),
+        };
+        let (answered, models) = match answered {
+            Ok(Reply { outcome, models }) => (Ok(outcome), models),
+            Err(error) => (Err(error), Vec::new()),
         };
         let (outcome, signal, from_agent) = match answered {
             Ok(Ok(result)) => {
@@ -970,6 +1213,26 @@ async fn pump(
             .queue
             .iter()
             .any(|queued| queued.attempt == attempt);
+        if let (true, true, Some(observer)) = (unsettled, from_agent, &conn.observer) {
+            for (index, model_key) in models.into_iter().enumerate() {
+                let call_key = match index {
+                    0 => attempt.intent_key.clone(),
+                    _ => format!("{}#{index}", attempt.intent_key),
+                };
+                let sample = UsageSample {
+                    session: Some(session.identity.clone()),
+                    call: Some(CallUsage {
+                        call_key,
+                        model_key,
+                        ..CallUsage::default()
+                    }),
+                    ..UsageSample::default()
+                };
+                observer
+                    .on_attempt_usage(&session.agent_id, &attempt, sample)
+                    .await;
+            }
+        }
         if let (true, Some(signal), Some(observer)) = (unsettled, signal, &conn.observer) {
             observer
                 .on_provider_error(&session.agent_id, &attempt, signal)
@@ -1188,6 +1451,34 @@ pub(super) fn wait_ms(text: &str) -> Option<u64> {
     total.map(|ms| ms.round() as u64)
 }
 
+/// The model an agent says a session runs, from a `session/new`/`session/load` result or a `config_option_update`:
+/// the `model` select config option, else the legacy `models.currentModelId`.
+fn provider_model(state: &Value) -> Option<String> {
+    let named = |value: &Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned)
+    };
+    state
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options.iter().find(|option| {
+                (option["id"] == "model" || option["category"] == "model")
+                    && option["type"] == "select"
+            })
+        })
+        .and_then(|option| named(&option["currentValue"]))
+        .or_else(|| {
+            state
+                .get("models")
+                .and_then(|models| models.get("currentModelId"))
+                .and_then(named)
+        })
+}
+
 fn prompt_blocks(turn: &TurnRequest) -> Vec<Value> {
     let mut blocks = Vec::with_capacity(2);
     if let Some(replay) = &turn.replay {
@@ -1287,7 +1578,14 @@ impl AcpRuntime {
         Ok((host, session))
     }
 
-    fn register(&self, host: &AcpHost, agent_id: &str, external_session_id: &str) {
+    /// Starts routing `external_session_id`; its model is the reader's, recorded in wire order.
+    fn register(
+        &self,
+        host: &AcpHost,
+        agent_id: &str,
+        external_session_id: &str,
+        identity: SampleSession,
+    ) {
         let mut sessions = host.conn.sessions.lock();
         if sessions.contains_key(external_session_id) {
             return;
@@ -1300,6 +1598,7 @@ impl AcpRuntime {
             progress: Arc::new(tokio::sync::Mutex::new(())),
             settled: Notify::new(),
             prompts: tx,
+            identity,
         });
         sessions.insert(external_session_id.to_owned(), session.clone());
         host.tasks
@@ -1401,9 +1700,10 @@ impl RuntimeAdapter for AcpRuntime {
                 .conn
                 .request(
                     request_id("new", token),
+                    Call::SessionNew,
                     "session/new",
                     params,
-                    Some(self.config().request_timeout),
+                    self.config().request_timeout,
                 )
                 .await?;
             let external = result["sessionId"]
@@ -1413,7 +1713,12 @@ impl RuntimeAdapter for AcpRuntime {
                     PoolError::Launch("acp: session/new returned no sessionId".into())
                 })?;
             host.conn.accept_binding(token, external)?;
-            self.register(&host, &key.agent_id, external);
+            self.register(
+                &host,
+                &key.agent_id,
+                external,
+                key.sample_session(binding.session_gen),
+            );
             Ok(in_process_launch(external.to_owned(), binding))
         })
     }
@@ -1442,13 +1747,21 @@ impl RuntimeAdapter for AcpRuntime {
             host.conn
                 .request(
                     request_id("load", token),
+                    Call::SessionLoad {
+                        session_id: external_session_id.to_owned(),
+                    },
                     "session/load",
                     params,
-                    Some(self.config().request_timeout),
+                    self.config().request_timeout,
                 )
                 .await?;
             host.conn.accept_binding(token, external_session_id)?;
-            self.register(&host, &key.agent_id, external_session_id);
+            self.register(
+                &host,
+                &key.agent_id,
+                external_session_id,
+                key.sample_session(binding.session_gen),
+            );
             Ok(in_process_launch(external_session_id.to_owned(), binding))
         })
     }
@@ -1470,7 +1783,12 @@ impl RuntimeAdapter for AcpRuntime {
                 .lock()
                 .get_or_insert(host.capabilities().multiplex_sessions);
             self.hosts.lock().insert(uri.to_owned(), host.clone());
-            self.register(&host, &key.agent_id, &target.external_session_id);
+            self.register(
+                &host,
+                &key.agent_id,
+                &target.external_session_id,
+                key.sample_session(binding.session_gen),
+            );
             Ok(Reattached {
                 launch: in_process_launch(target.external_session_id, binding),
                 session_gen: binding.session_gen,
@@ -1504,6 +1822,7 @@ impl RuntimeAdapter for AcpRuntime {
                 .sessions
                 .lock()
                 .remove(&launch.external_session_id);
+            host.conn.models.lock().remove(&launch.external_session_id);
             if let Some(session) = &session {
                 settle_all(&host.conn, session, TurnOutcome::Cancelled).await;
             }
@@ -1806,6 +2125,173 @@ async fn settled_evidence(
 mod tests {
     use super::*;
 
+    /// A connection with no agent behind it; the returned receiver keeps its stdin pipe writable.
+    fn bare_conn() -> (Arc<Conn>, fifo::Receiver, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("akort-acp-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        fifo::create(&dir.join(STDIN_FIFO)).unwrap();
+        let drain = fifo::open_receiver(&dir.join(STDIN_FIFO)).unwrap();
+        let writer = fifo::open_sender(&dir.join(STDIN_FIFO)).unwrap();
+        let conn = Arc::new(Conn {
+            dir: dir.clone(),
+            writer: tokio::sync::Mutex::new(writer),
+            pending: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            models: Mutex::new(HashMap::new()),
+            observations: Mutex::new(HashMap::new()),
+            observer: None,
+            closed: Mutex::new(None),
+            bindings_lock: Mutex::new(()),
+        });
+        (conn, drain, dir)
+    }
+
+    fn update(session_id: &str, body: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "method": "session/update",
+                "params": { "sessionId": session_id, "update": body } })
+    }
+
+    fn set_model(session_id: &str, model: Option<&str>) -> Value {
+        let options = model.map_or_else(Vec::new, |model| {
+            vec![json!({ "id": "model", "category": "model", "type": "select", "currentValue": model })]
+        });
+        update(
+            session_id,
+            json!({ "sessionUpdate": "config_option_update", "configOptions": options }),
+        )
+    }
+
+    fn output(session_id: &str, kind: &str) -> Value {
+        update(
+            session_id,
+            json!({ "sessionUpdate": kind, "content": { "type": "text", "text": "x" } }),
+        )
+    }
+
+    #[tokio::test]
+    async fn config_updates_for_unknown_sessions_never_grow_models() {
+        let (conn, _drain, dir) = bare_conn();
+        handle_message(&conn, set_model("bogus", Some("m"))).await;
+        assert!(conn.models.lock().is_empty());
+
+        conn.pending.lock().insert(
+            "load:1".into(),
+            Pending {
+                call: Call::SessionLoad {
+                    session_id: "loading".into(),
+                },
+                waiter: oneshot::channel().0,
+            },
+        );
+        handle_message(&conn, set_model("loading", Some("m1"))).await;
+        conn.apply_reply(&Call::SessionNew, &Ok(json!({ "sessionId": "created" })));
+        handle_message(&conn, set_model("created", Some("m2"))).await;
+        handle_message(&conn, set_model("bogus-2", Some("m3"))).await;
+        let models = conn.models.lock().clone();
+        assert_eq!(
+            models,
+            HashMap::from([
+                ("loading".to_owned(), "m1".to_owned()),
+                ("created".to_owned(), "m2".to_owned()),
+            ])
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Runs one prompt on a session that starts on `initial`, feeding `during` before its reply, and returns the reply's models.
+    async fn prompt_models(initial: Option<&str>, during: Vec<Value>) -> Vec<String> {
+        let (conn, _drain, dir) = bare_conn();
+        conn.record_model(
+            "s",
+            &initial.map_or_else(
+                || json!({}),
+                |model| json!({ "models": { "currentModelId": model } }),
+            ),
+        );
+        let rx = conn
+            .start_request(
+                "prompt:1",
+                Call::Prompt {
+                    session_id: "s".into(),
+                },
+                "session/prompt",
+                json!({}),
+            )
+            .await
+            .unwrap();
+        for message in during {
+            handle_message(&conn, message).await;
+        }
+        handle_message(
+            &conn,
+            json!({ "jsonrpc": "2.0", "id": "prompt:1", "result": { "stopReason": "end_turn" } }),
+        )
+        .await;
+        let models = rx.await.unwrap().models;
+        assert!(conn.observations.lock().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+        models
+    }
+
+    #[tokio::test]
+    async fn a_prompt_reports_every_model_its_output_ran_under_in_wire_order() {
+        assert_eq!(
+            prompt_models(
+                Some("m1"),
+                vec![
+                    output("s", "agent_message_chunk"),
+                    set_model("s", Some("m2")),
+                    output("s", "tool_call"),
+                ],
+            )
+            .await,
+            ["m1", "m2"]
+        );
+        assert_eq!(
+            prompt_models(
+                Some("m1"),
+                vec![
+                    set_model("s", Some("m2")),
+                    output("s", "agent_thought_chunk")
+                ],
+            )
+            .await,
+            ["m2"]
+        );
+        assert_eq!(prompt_models(Some("m1"), vec![]).await, ["m1"]);
+        assert_eq!(
+            prompt_models(Some("m1"), vec![output("other", "agent_message_chunk")]).await,
+            ["m1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prompt_with_any_unattributed_output_reports_no_model() {
+        let cases = [
+            (
+                Some("m1"),
+                vec![set_model("s", None), output("s", "agent_message_chunk")],
+            ),
+            (
+                Some("m1"),
+                vec![output("s", "tool_call_update"), set_model("s", None)],
+            ),
+            (
+                Some("m1"),
+                vec![
+                    output("s", "agent_message_chunk"),
+                    set_model("s", None),
+                    set_model("s", Some("m2")),
+                ],
+            ),
+            (None, vec![output("s", "agent_message_chunk")]),
+            (None, vec![]),
+        ];
+        for (initial, during) in cases {
+            assert_eq!(prompt_models(initial, during).await, Vec::<String>::new());
+        }
+    }
+
     #[test]
     fn host_uris_round_trip_and_slots_are_scoped_to_their_key() {
         let runtime = AcpRuntime::new(Arc::new(ProcfsHost), AcpConfig::default());
@@ -1941,6 +2427,53 @@ mod tests {
         assert!(rpc_signal(&json!({ "code": -32602, "message": "invalid params" })).is_none());
     }
 
+    #[test]
+    fn provider_model_reads_the_model_select_option_then_the_legacy_model_state() {
+        let select = |key: &str, kind: &str, value: &str| json!({ "id": "x", key: "model", "type": kind, "currentValue": value });
+        let config = |options: Vec<Value>| json!({ "configOptions": options });
+        assert_eq!(
+            provider_model(&config(vec![
+                json!({ "id": "model", "type": "select", "currentValue": " gemini-3-pro " })
+            ])),
+            Some("gemini-3-pro".into())
+        );
+        assert_eq!(
+            provider_model(&config(vec![select("category", "select", "by-category")])),
+            Some("by-category".into())
+        );
+        assert_eq!(
+            provider_model(&config(vec![
+                json!({ "id": "mode", "category": "mode", "type": "select", "currentValue": "ask" }),
+                json!({ "id": "model", "type": "boolean", "currentValue": "not-a-select" }),
+            ])),
+            None
+        );
+        assert_eq!(
+            provider_model(&json!({
+                "configOptions": [{ "id": "model", "type": "select", "currentValue": "configured" }],
+                "models": { "currentModelId": "legacy" },
+            })),
+            Some("configured".into())
+        );
+        assert_eq!(
+            provider_model(&json!({
+                "configOptions": [{ "id": "model", "type": "select", "currentValue": "   " }],
+                "models": { "currentModelId": "legacy" },
+            })),
+            Some("legacy".into())
+        );
+        assert_eq!(
+            provider_model(&json!({ "models": { "currentModelId": "legacy" } })),
+            Some("legacy".into())
+        );
+        assert_eq!(
+            provider_model(&json!({ "models": { "currentModelId": "" } })),
+            None
+        );
+        assert_eq!(provider_model(&json!({ "sessionId": "s" })), None);
+        assert_eq!(provider_model(&Value::Null), None);
+    }
+
     #[tokio::test]
     async fn prepare_refuses_without_a_state_dir() {
         let runtime = AcpRuntime::new(Arc::new(ProcfsHost), AcpConfig::default());
@@ -1950,9 +2483,36 @@ mod tests {
             provider_key: "p".into(),
             account_key: "acct".into(),
         };
-        assert!(matches!(
-            runtime.prepare(&key, &LaunchSpec::default()).await,
-            Err(PoolError::LaunchRefused(_))
-        ));
+        let refused = runtime.prepare(&key, &LaunchSpec::default()).await;
+        #[cfg(unix)]
+        assert!(
+            matches!(refused, Err(PoolError::LaunchRefused(_))),
+            "{refused:?}"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            matches!(refused, Err(PoolError::Unsupported(_))),
+            "{refused:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_created_fifo_carries_a_line_from_sender_to_receiver() {
+        let dir = std::env::temp_dir().join(format!("akort-acp-fifo-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pipe");
+        fifo::create(&path).unwrap();
+        assert!(
+            fifo::create(&path).is_err(),
+            "a second mkfifo must not clobber"
+        );
+        let receiver = fifo::open_receiver(&path).unwrap();
+        let mut sender = fifo::open_sender(&path).unwrap();
+        sender.write_all(b"ping\n").await.unwrap();
+        sender.flush().await.unwrap();
+        let line = BufReader::new(receiver).lines().next_line().await.unwrap();
+        assert_eq!(line.as_deref(), Some("ping"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

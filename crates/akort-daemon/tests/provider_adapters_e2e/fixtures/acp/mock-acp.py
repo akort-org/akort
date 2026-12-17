@@ -11,6 +11,18 @@ STORE = os.environ["MOCK_ACP_STORE"]
 LOAD_SESSION = "--load-session" in sys.argv
 MULTIPLEX = "--multiplex" in sys.argv
 
+
+def flag(name):
+    prefix = f"--{name}="
+    return next((arg[len(prefix):] for arg in sys.argv if arg.startswith(prefix)), None)
+
+
+# Reported models: `--model-config` as an ACP `model` select option, `--model-legacy` as `models.currentModelId`.
+MODEL_CONFIG = flag("model-config")
+MODEL_LEGACY = flag("model-legacy")
+# Written right behind the `session/new` answer, before any prompt is read.
+POST_NEW_MODEL = flag("post-new-model")
+
 write_lock = threading.Lock()
 log_lock = threading.Lock()
 pending = {}
@@ -36,6 +48,21 @@ def update(session_id, body):
           "params": {"sessionId": session_id, "update": body}})
 
 
+def model_option(model):
+    return [{"id": "model", "name": "Model", "category": "model", "type": "select",
+             "currentValue": model, "options": [{"value": model, "name": model}]}]
+
+
+def session_state(sid):
+    state = {"sessionId": sid}
+    if MODEL_CONFIG:
+        state["configOptions"] = model_option(MODEL_CONFIG)
+    if MODEL_LEGACY:
+        state["models"] = {"currentModelId": MODEL_LEGACY,
+                           "availableModels": [{"modelId": MODEL_LEGACY, "name": MODEL_LEGACY}]}
+    return state
+
+
 def chunk(session_id, text):
     update(session_id, {"sessionUpdate": "agent_message_chunk",
                         "content": {"type": "text", "text": text}})
@@ -54,7 +81,31 @@ def ask(method, params):
 def prompt(rid, params):
     sid = params["sessionId"]
     last = params["prompt"][-1].get("text", "")
-    if "PERMISSION" in last:
+    if last.startswith("SETMODEL:"):
+        update(sid, {"sessionUpdate": "config_option_update",
+                     "configOptions": model_option(last.split(":", 1)[1].split()[0])})
+        chunk(sid, "model set")
+    elif last.startswith("MIDTURN_SETMODEL:"):
+        chunk(sid, "under the first model")
+        update(sid, {"sessionUpdate": "config_option_update",
+                     "configOptions": model_option(last.split(":", 1)[1].split()[0])})
+        chunk(sid, "under the switched model")
+    elif last.startswith("CLEARMODEL"):
+        update(sid, {"sessionUpdate": "config_option_update", "configOptions": []})
+        chunk(sid, "model withdrawn")
+    elif last.startswith("POST_REPLY_SETMODEL:"):
+        # The prompt's answer and the switch share one write, so the switch is on the wire right behind it.
+        with write_lock:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid,
+                                         "result": {"stopReason": "end_turn"}}) + "\n")
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": sid, "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": model_option(last.split(":", 1)[1].split()[0])}}}) + "\n")
+            sys.stdout.flush()
+        return
+    elif "PERMISSION" in last:
         answer = ask("session/request_permission", {
             "sessionId": sid,
             "toolCall": {"toolCallId": "perm-1", "title": "rm -rf /"},
@@ -129,7 +180,18 @@ def handle(message):
         sid = f"sess-{os.getpid()}-{len(sessions) + 1}"
         sessions.append(sid)
         open(os.path.join(STORE, sid), "w").close()
-        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+        if POST_NEW_MODEL:
+            with write_lock:
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid,
+                                             "result": session_state(sid)}) + "\n")
+                sys.stdout.write(json.dumps({
+                    "jsonrpc": "2.0", "method": "session/update",
+                    "params": {"sessionId": sid, "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": model_option(POST_NEW_MODEL)}}}) + "\n")
+                sys.stdout.flush()
+            return
+        send({"jsonrpc": "2.0", "id": rid, "result": session_state(sid)})
     elif method == "session/load":
         sid = params["sessionId"]
         if not LOAD_SESSION or not os.path.exists(os.path.join(STORE, sid)):
@@ -138,7 +200,9 @@ def handle(message):
             return
         sessions.append(sid)
         chunk(sid, "history replayed during load")
-        send({"jsonrpc": "2.0", "id": rid, "result": None})
+        state = session_state(sid)
+        del state["sessionId"]
+        send({"jsonrpc": "2.0", "id": rid, "result": state or None})
     elif method == "session/prompt":
         if "DEAF" in params["prompt"][-1].get("text", ""):
             # Stops reading stdin until `store/resume` exists; answers once `store/answer` does.

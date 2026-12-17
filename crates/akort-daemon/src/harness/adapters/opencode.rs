@@ -23,8 +23,8 @@ use tokio::task::AbortHandle;
 use super::Observed;
 use super::acp::{Failure, provider_signal, wait_ms};
 use super::shared_host::{
-    DurableBinding, HostBinding, HostInstance, HostLauncher, HostLookup, SharedHostSupervisor,
-    StartedHost, UnbindProof, terminate_detached,
+    DurableBinding, HostBinding, HostInstance, HostLauncher, HostLookup, HostProof,
+    SharedHostSupervisor, StartedHost, UnbindProof, terminate_detached,
 };
 use crate::Io;
 use crate::harness::ProviderSignal;
@@ -41,6 +41,8 @@ const ACCEPTED_INTENTS_KEPT: usize = 256;
 const BASIC_USER: &str = "opencode";
 const PASSWORD_FILE: &str = "password";
 const BINDINGS_FILE: &str = "bindings.json";
+/// How long a SIGTERMed host may take to be seen exiting before its stop is unverified.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Launch settings for the shared `opencode serve` host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +95,7 @@ pub trait ServeBackend: Send + Sync + 'static {
 
     fn is_alive(&self, pid: &HostPid) -> bool;
 
+    /// Ok only once the host's exit is proven.
     fn stop<'a>(&'a self, pid: &'a HostPid) -> Io<'a, Result<(), PoolError>>;
 }
 
@@ -170,7 +173,24 @@ impl ServeBackend for ProcessServe {
                 session_bind_token: String::new(),
                 process_group_token: None,
             };
-            terminate_verified(self.host.as_ref(), &host_process).map(|_| ())
+            if terminate_verified(self.host.as_ref(), &host_process)?
+                == TerminateOutcome::NotRunning
+            {
+                return Ok(());
+            }
+            let proof = HostProof {
+                host: self.host.clone(),
+                pid: pid.pid,
+                start_identity: pid.start_identity.clone(),
+                grace: STOP_GRACE,
+            };
+            match proof.exited().await {
+                true => Ok(()),
+                false => Err(PoolError::Unverified(format!(
+                    "opencode: serve pid {} did not exit after SIGTERM",
+                    pid.pid
+                ))),
+            }
         })
     }
 }
@@ -671,9 +691,12 @@ fn write_durably(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), PoolError> 
     file.write_all(bytes).map_err(fail)?;
     file.sync_all().map_err(fail)?;
     std::fs::rename(&temp, dir.join(name)).map_err(fail)?;
+    // Windows cannot open a directory as a file; NTFS rename durability needs no directory sync.
+    #[cfg(unix)]
     std::fs::File::open(dir)
         .and_then(|dir| dir.sync_all())
-        .map_err(fail)
+        .map_err(fail)?;
+    Ok(())
 }
 
 fn free_port() -> Result<u16, PoolError> {
@@ -796,9 +819,8 @@ impl HostLauncher for OpenCodeLauncher {
 
     fn stop<'a>(&'a self, handle: &'a Arc<OpenCodeHost>) -> Io<'a, Result<(), PoolError>> {
         Box::pin(async move {
-            if self.backend.is_alive(&handle.pid) {
-                self.backend.stop(&handle.pid).await?;
-            }
+            // `is_alive` folds an unprovable liveness into false, so only the backend's stop may prove exit.
+            self.backend.stop(&handle.pid).await?;
             match std::fs::remove_dir_all(&handle.dir) {
                 Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
                     Err(PoolError::Launch(format!("removing host directory: {err}")))
@@ -2067,6 +2089,63 @@ mod tests {
         assert!(m.starts_with("msg_"));
         assert_eq!(m, message_id_for("ses_1", "intent"));
         assert_ne!(m, message_id_for("ses_2", "intent"));
+    }
+
+    /// A backend whose host liveness is unprovable: `is_alive` is false, yet stop cannot prove exit.
+    #[derive(Default)]
+    struct UnprovableBackend(std::sync::atomic::AtomicU32);
+
+    impl ServeBackend for UnprovableBackend {
+        fn start<'a>(
+            &'a self,
+            _: &'a Path,
+            _: u16,
+            _: &'a str,
+            _: &'a BTreeMap<String, String>,
+        ) -> Io<'a, Result<(), PoolError>> {
+            Box::pin(async { Err(PoolError::Launch("unused".into())) })
+        }
+
+        fn identify(&self, _: u32) -> Option<HostPid> {
+            None
+        }
+
+        fn is_alive(&self, _: &HostPid) -> bool {
+            false
+        }
+
+        fn stop<'a>(&'a self, _: &'a HostPid) -> Io<'a, Result<(), PoolError>> {
+            Box::pin(async {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(PoolError::Unverified("liveness unknown".into()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_never_assumes_exit_when_liveness_is_unprovable() {
+        let dir = std::env::temp_dir().join(format!("akort-opencode-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = Arc::new(UnprovableBackend::default());
+        let launcher = OpenCodeLauncher {
+            config: OpenCodeConfig::default(),
+            backend: backend.clone(),
+            client: new_client(),
+            sidecar: Mutex::new(()),
+        };
+        let handle = Arc::new(
+            launcher
+                .host("http://127.0.0.1:1".into(), dir.clone(), "pw")
+                .unwrap(),
+        );
+        assert!(!launcher.is_alive(&handle));
+        assert!(matches!(
+            launcher.stop(&handle).await,
+            Err(PoolError::Unverified(_))
+        ));
+        assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(dir.exists(), "an unproven host keeps its instance dir");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

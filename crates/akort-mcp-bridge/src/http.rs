@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io;
+#[cfg(any(unix, test))]
 use std::net::Ipv6Addr;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
@@ -463,12 +464,14 @@ impl SseDecoder {
     }
 }
 
+#[cfg(any(unix, test))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConnectError {
     NotConnect,
     Malformed,
 }
 
+#[cfg(any(unix, test))]
 pub fn parse_connect_head(head: &[u8]) -> Result<&str, ConnectError> {
     let text = std::str::from_utf8(head).map_err(|_| ConnectError::Malformed)?;
     let line = text.split("\r\n").next().unwrap_or_default();
@@ -491,6 +494,7 @@ pub fn parse_connect_head(head: &[u8]) -> Result<&str, ConnectError> {
     }
 }
 
+#[cfg(any(unix, test))]
 fn valid_authority(authority: &str) -> bool {
     let Some((host, port)) = authority.rsplit_once(':') else {
         return false;

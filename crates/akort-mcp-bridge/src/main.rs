@@ -4,10 +4,15 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write as _};
-use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
+use std::net::IpAddr;
+use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStringExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::ExitCode;
@@ -15,15 +20,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use rustix::fs::{Mode, OFlags};
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
-use tokio::io::{
-    AsyncBufRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Interest, Ready,
-    copy_bidirectional, stdin, stdout, unix::AsyncFd,
-};
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+#[cfg(unix)]
+use tokio::io::copy_bidirectional;
+#[cfg(unix)]
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, stdin, stdout};
+#[cfg(unix)]
+use tokio::io::{Interest, Ready};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
@@ -51,8 +65,15 @@ const DELETE_DEADLINE: Duration = Duration::from_secs(2);
 const FLUSH_DEADLINE: Duration = Duration::from_secs(5);
 const OUTPUT_QUEUE_MESSAGES: usize = 32;
 const MAX_INFLIGHT_REQUESTS: usize = 64;
+#[cfg(any(windows, test))]
+const INPUT_PIPE_BYTES: usize = 64 * 1024;
+#[cfg(any(windows, test))]
+const INPUT_CHUNK_BYTES: usize = 8 * 1024;
+#[cfg(unix)]
 const MAX_TUNNELS: usize = 128;
+#[cfg(unix)]
 const CLIENT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
 const UPSTREAM_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 const USAGE: &str =
     "usage: akort-mcp-bridge stdio <mcp.sock> | egress <127.0.0.1:port> <egress.sock> --ready-fd N";
@@ -126,22 +147,15 @@ fn main() -> ExitCode {
         match command {
             Command::Stdio { sock } => {
                 let token = std::env::var_os(ENV_AGENT_TOKEN)
-                    .and_then(|raw| Token::parse(raw.into_vec()))
+                    .and_then(|raw| Token::parse(raw.into_encoded_bytes()))
                     .ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::InvalidInput,
                             format!("{ENV_AGENT_TOKEN} is missing or malformed"),
                         )
                     })?;
-                run_stdio(
-                    sock,
-                    token,
-                    BufReader::new(stdin()),
-                    stdout(),
-                    DEFAULT_LIMITS,
-                    shutdown_requested(),
-                )
-                .await
+                let (input, shutdown) = stdio_input();
+                run_stdio(sock, token, input, stdout(), DEFAULT_LIMITS, shutdown).await
             }
             Command::Egress {
                 listen,
@@ -149,8 +163,7 @@ fn main() -> ExitCode {
                 ready_fd,
             } => {
                 let listener = TcpListener::bind(listen).await?;
-                signal_ready_at(Path::new(&format!("/proc/self/fd/{ready_fd}")))?;
-                serve_egress(listener, sock.into()).await
+                signal_ready(listener, ready_fd, sock.into()).await
             }
         }
     });
@@ -165,11 +178,36 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(unix)]
 fn signal_ready_at(path: &Path) -> io::Result<()> {
     std::fs::OpenOptions::new()
         .write(true)
         .open(path)?
         .write_all(b"R")
+}
+
+// Apple has no procfs; `/dev/fd/N` there reopens the inherited descriptor the same way.
+#[cfg(unix)]
+fn ready_fd_path(fd: u32) -> PathBuf {
+    if cfg!(target_vendor = "apple") {
+        PathBuf::from(format!("/dev/fd/{fd}"))
+    } else {
+        PathBuf::from(format!("/proc/self/fd/{fd}"))
+    }
+}
+
+#[cfg(unix)]
+async fn signal_ready(listener: TcpListener, ready_fd: u32, sock: Arc<Path>) -> io::Result<()> {
+    signal_ready_at(&ready_fd_path(ready_fd))?;
+    serve_egress(listener, sock).await
+}
+
+#[cfg(not(unix))]
+async fn signal_ready(_listener: TcpListener, _ready_fd: u32, _sock: Arc<Path>) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "egress mode is unsupported on this platform",
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -245,7 +283,7 @@ impl Budget {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn available(&self) -> usize {
         self.sem.available_permits()
     }
@@ -932,30 +970,80 @@ impl<R: io::Read> io::Read for TextReader<R> {
     }
 }
 
+#[cfg(unix)]
 fn anonymous_file(dir: &Path) -> io::Result<File> {
-    let tmpfile = rustix::fs::open(
+    #[cfg(target_os = "linux")]
+    if let Ok(fd) = rustix::fs::open(
         dir,
         OFlags::RDWR | OFlags::TMPFILE | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
-    );
-    if let Ok(fd) = tmpfile {
+    ) {
         return Ok(File::from(fd));
     }
+    anonymous_file_excl(dir)
+}
+
+#[cfg(unix)]
+fn anonymous_file_excl(dir: &Path) -> io::Result<File> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = format!(
-        ".akb-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    );
-    let path = dir.join(name);
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    std::fs::remove_file(&path)?;
-    Ok(file)
+    for _ in 0..16 {
+        let name = format!(
+            ".akb-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = dir.join(name);
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        std::fs::remove_file(&path)?;
+        return Ok(file);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no unique temp file name",
+    ))
+}
+
+#[cfg(windows)]
+fn anonymous_file(dir: &Path) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let name = format!(
+            ".akb-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .attributes(FILE_ATTRIBUTE_TEMPORARY)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(&path)
+        {
+            Ok(file) => return Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no unique temp file name",
+    ))
 }
 
 enum Outgoing {
@@ -1055,10 +1143,9 @@ impl Shared {
     }
 
     fn spill_file(&self) -> io::Result<File> {
-        let env_dir = std::env::var_os("TMPDIR").map(PathBuf::from);
         let dirs: Vec<PathBuf> = match self.spill_dirs {
             Some(dirs) => dirs.iter().map(PathBuf::from).collect(),
-            None => env_dir.into_iter().chain([PathBuf::from("/tmp")]).collect(),
+            None => default_spill_dirs(),
         };
         let mut last = io::Error::from(io::ErrorKind::NotFound);
         for dir in dirs {
@@ -1086,6 +1173,20 @@ impl Shared {
             None => eprintln!("akort-mcp-bridge: {message}"),
         }
     }
+}
+
+#[cfg(unix)]
+fn default_spill_dirs() -> Vec<PathBuf> {
+    std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([PathBuf::from("/tmp")])
+        .collect()
+}
+
+#[cfg(windows)]
+fn default_spill_dirs() -> Vec<PathBuf> {
+    vec![std::env::temp_dir()]
 }
 
 // Stop waiting for stdout and give up on the reply: only used once shutdown is already decided.
@@ -1145,14 +1246,42 @@ impl Gate {
     }
 }
 
-async fn shutdown_requested() -> Shutdown {
-    tokio::select! {
-        how = termination() => how,
-        how = input_hangup(std::io::stdin()) => how,
-    }
+#[cfg(unix)]
+fn stdio_input() -> (
+    BufReader<tokio::io::Stdin>,
+    impl Future<Output = Shutdown> + Send + 'static,
+) {
+    let shutdown = async {
+        tokio::select! {
+            how = termination() => how,
+            how = input_hangup(std::io::stdin()) => how,
+        }
+    };
+    (BufReader::new(stdin()), shutdown)
+}
+
+#[cfg(windows)]
+fn stdio_input() -> (
+    BufReader<tokio::io::DuplexStream>,
+    impl Future<Output = Shutdown> + Send + 'static,
+) {
+    let (input, eof) = watch_input_eof(
+        stdin(),
+        INPUT_PIPE_BYTES,
+        MAX_MESSAGE_BYTES + INPUT_PIPE_BYTES,
+        DEFAULT_LIMITS.drain,
+    );
+    let shutdown = async {
+        tokio::select! {
+            how = termination() => how,
+            how = eof => how,
+        }
+    };
+    (input, shutdown)
 }
 
 // register_with_interest is unsafe and this crate forbids unsafe code.
+#[cfg(unix)]
 #[allow(deprecated)]
 async fn input_hangup<T: AsRawFd>(fd: T) -> Shutdown {
     let Ok(fd) = AsyncFd::with_interest(fd, Interest::READABLE) else {
@@ -1169,6 +1298,81 @@ async fn input_hangup<T: AsRawFd>(fd: T) -> Shutdown {
     }
 }
 
+/// Windows has no hangup event for stdin, so a pump copies `reader` into a `buffer_bytes` pipe and reports `Drain` when it
+/// ends (EOF or an error such as `BrokenPipe`). While the loop stalls, it keeps reading up to `read_ahead_bytes` ahead so
+/// EOF behind a backlog still drains (delivering what it read), and drains anyway once that is full with no progress for
+/// `stall_timeout`.
+#[cfg(any(windows, test))]
+fn watch_input_eof<R>(
+    mut reader: R,
+    buffer_bytes: usize,
+    read_ahead_bytes: usize,
+    stall_timeout: Duration,
+) -> (
+    BufReader<tokio::io::DuplexStream>,
+    impl Future<Output = Shutdown> + Send + 'static,
+)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let (mut tx, rx) = tokio::io::duplex(buffer_bytes.max(1));
+    let (eof_tx, eof_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut eof_tx = Some(eof_tx);
+        let mut drain = || {
+            if let Some(eof_tx) = eof_tx.take() {
+                let _ = eof_tx.send(Shutdown::Drain);
+            }
+        };
+        let mut chunk = vec![0u8; INPUT_CHUNK_BYTES];
+        let mut pending = std::collections::VecDeque::new();
+        let mut reading = true;
+        loop {
+            if pending.is_empty() {
+                if !reading {
+                    break;
+                }
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => pending.extend(&chunk[..read]),
+                }
+                continue;
+            }
+            let room = read_ahead_bytes.saturating_sub(pending.len());
+            let ahead = room.min(chunk.len());
+            let (front, _) = pending.as_slices();
+            tokio::select! {
+                biased;
+                written = tx.write(front) => match written {
+                    Ok(0) | Err(_) => break,
+                    Ok(written) => drop(pending.drain(..written)),
+                },
+                read = reader.read(&mut chunk[..ahead]), if reading && ahead > 0 => match read {
+                    Ok(0) | Err(_) => {
+                        reading = false;
+                        drain();
+                    }
+                    Ok(read) => pending.extend(&chunk[..read]),
+                },
+                () = tokio::time::sleep(stall_timeout), if reading && ahead == 0 => {
+                    reading = false;
+                    drain();
+                }
+            }
+        }
+        drain();
+        drop(tx);
+    });
+    let eof = async move {
+        match eof_rx.await {
+            Ok(how) => how,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    (BufReader::new(rx), eof)
+}
+
+#[cfg(unix)]
 async fn termination() -> Shutdown {
     let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
         signal(SignalKind::terminate()),
@@ -1181,6 +1385,23 @@ async fn termination() -> Shutdown {
         _ = term.recv() => {}
         _ = int.recv() => {}
         _ = hup.recv() => {}
+    }
+    Shutdown::Immediate
+}
+
+#[cfg(windows)]
+async fn termination() -> Shutdown {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+    let (Ok(mut c), Ok(mut brk), Ok(mut cls), Ok(mut shut)) =
+        (ctrl_c(), ctrl_break(), ctrl_close(), ctrl_shutdown())
+    else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = c.recv() => {}
+        _ = brk.recv() => {}
+        _ = cls.recv() => {}
+        _ = shut.recv() => {}
     }
     Shutdown::Immediate
 }
@@ -1382,7 +1603,7 @@ async fn close_session(shared: &Shared) {
     let Some(sid) = shared.session() else { return };
     let request = http::build_request("DELETE", &shared.token, Some(&sid), None);
     let _ = async {
-        let mut stream = UnixStream::connect(&shared.sock).await?;
+        let mut stream = connect_gateway(&shared.sock).await?;
         stream.write_all(&request).await?;
         stream.flush().await?;
         let mut sink = BufReader::new(stream);
@@ -1391,7 +1612,36 @@ async fn close_session(shared: &Shared) {
     .await;
 }
 
-type GatewayBody = BodyReader<BufReader<UnixStream>>;
+#[cfg(unix)]
+type GatewayStream = UnixStream;
+#[cfg(windows)]
+type GatewayStream = tokio::net::windows::named_pipe::NamedPipeClient;
+
+#[cfg(unix)]
+async fn connect_gateway(endpoint: &Path) -> io::Result<GatewayStream> {
+    UnixStream::connect(endpoint).await
+}
+
+#[cfg(windows)]
+async fn connect_gateway(endpoint: &Path) -> io::Result<GatewayStream> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    const PIPE_BUSY: i32 = windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32;
+    for _ in 0..16 {
+        match ClientOptions::new().open(endpoint) {
+            Ok(stream) => return Ok(stream),
+            Err(error) if error.raw_os_error() == Some(PIPE_BUSY) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "gateway named pipe is busy",
+    ))
+}
+
+type GatewayBody = BodyReader<BufReader<GatewayStream>>;
 
 fn too_large() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "response too large")
@@ -1403,7 +1653,7 @@ async fn post(
     request_permit: OwnedSemaphorePermit,
     id: Option<&RequestId>,
 ) -> io::Result<()> {
-    let mut stream = BufReader::new(UnixStream::connect(&shared.sock).await?);
+    let mut stream = BufReader::new(connect_gateway(&shared.sock).await?);
     let session = shared.session();
     let request = http::build_request("POST", &shared.token, session.as_deref(), Some(body.len()));
     stream.write_all(&request).await?;
@@ -1684,6 +1934,68 @@ async fn pump_sse(
     Ok(())
 }
 
+#[cfg(unix)]
+mod egress {
+    use super::*;
+
+    pub async fn reply(client: &mut BufReader<TcpStream>, status: u16) -> io::Result<()> {
+        let reason = match status {
+            400 => "Bad Request",
+            403 => "Forbidden",
+            405 => "Method Not Allowed",
+            504 => "Gateway Timeout",
+            _ => "Bad Gateway",
+        };
+        let allow = if status == 405 {
+            "Allow: CONNECT\r\n"
+        } else {
+            ""
+        };
+        let text = format!(
+            "HTTP/1.1 {status} {reason}\r\n{allow}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(text.as_bytes()).await?;
+        client.flush().await
+    }
+
+    pub async fn tunnel(stream: TcpStream, sock: &Path) -> io::Result<()> {
+        let mut client = BufReader::new(stream);
+        let Ok(Ok(head)) = timeout(CLIENT_HEAD_TIMEOUT, http::read_head(&mut client)).await else {
+            return Ok(());
+        };
+        let authority = match http::parse_connect_head(&head) {
+            Ok(authority) => authority,
+            Err(http::ConnectError::NotConnect) => return reply(&mut client, 405).await,
+            Err(http::ConnectError::Malformed) => return reply(&mut client, 400).await,
+        };
+        let Ok(upstream) = UnixStream::connect(sock).await else {
+            return reply(&mut client, 502).await;
+        };
+        let mut upstream = BufReader::new(upstream);
+        let request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+        upstream.write_all(request.as_bytes()).await?;
+        upstream.flush().await?;
+        let status = match timeout(UPSTREAM_HEAD_TIMEOUT, http::read_head(&mut upstream)).await {
+            Ok(Ok(raw)) => http::parse_response_head(&raw).map(|head| head.status),
+            Ok(Err(error)) => Err(error),
+            Err(_) => return reply(&mut client, 504).await,
+        };
+        match status {
+            Ok(200) => {}
+            Ok(code @ 400..=599) => return reply(&mut client, code).await,
+            _ => return reply(&mut client, 502).await,
+        }
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        client.flush().await?;
+        copy_bidirectional(&mut client, &mut upstream)
+            .await
+            .map(drop)
+    }
+}
+
+#[cfg(unix)]
 async fn serve_egress(listener: TcpListener, sock: Arc<Path>) -> io::Result<()> {
     let permits = Arc::new(Semaphore::new(MAX_TUNNELS));
     loop {
@@ -1705,68 +2017,12 @@ async fn serve_egress(listener: TcpListener, sock: Arc<Path>) -> io::Result<()> 
         let sock = sock.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = tunnel(stream, &sock).await;
+            let _ = egress::tunnel(stream, &sock).await;
         });
     }
 }
 
-async fn reply(client: &mut BufReader<TcpStream>, status: u16) -> io::Result<()> {
-    let reason = match status {
-        400 => "Bad Request",
-        403 => "Forbidden",
-        405 => "Method Not Allowed",
-        504 => "Gateway Timeout",
-        _ => "Bad Gateway",
-    };
-    let allow = if status == 405 {
-        "Allow: CONNECT\r\n"
-    } else {
-        ""
-    };
-    let text = format!(
-        "HTTP/1.1 {status} {reason}\r\n{allow}Content-Length: 0\r\nConnection: close\r\n\r\n"
-    );
-    client.write_all(text.as_bytes()).await?;
-    client.flush().await
-}
-
-async fn tunnel(stream: TcpStream, sock: &Path) -> io::Result<()> {
-    let mut client = BufReader::new(stream);
-    let Ok(Ok(head)) = timeout(CLIENT_HEAD_TIMEOUT, http::read_head(&mut client)).await else {
-        return Ok(());
-    };
-    let authority = match http::parse_connect_head(&head) {
-        Ok(authority) => authority,
-        Err(http::ConnectError::NotConnect) => return reply(&mut client, 405).await,
-        Err(http::ConnectError::Malformed) => return reply(&mut client, 400).await,
-    };
-    let Ok(upstream) = UnixStream::connect(sock).await else {
-        return reply(&mut client, 502).await;
-    };
-    let mut upstream = BufReader::new(upstream);
-    let request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
-    upstream.write_all(request.as_bytes()).await?;
-    upstream.flush().await?;
-    let status = match timeout(UPSTREAM_HEAD_TIMEOUT, http::read_head(&mut upstream)).await {
-        Ok(Ok(raw)) => http::parse_response_head(&raw).map(|head| head.status),
-        Ok(Err(error)) => Err(error),
-        Err(_) => return reply(&mut client, 504).await,
-    };
-    match status {
-        Ok(200) => {}
-        Ok(code @ 400..=599) => return reply(&mut client, code).await,
-        _ => return reply(&mut client, 502).await,
-    }
-    client
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await?;
-    client.flush().await?;
-    copy_bidirectional(&mut client, &mut upstream)
-        .await
-        .map(drop)
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
@@ -2420,6 +2676,164 @@ mod tests {
         let refused = replies.iter().find(|v| v["id"] == 65).unwrap();
         assert_eq!(refused["error"]["message"], "akort bridge is shutting down");
         assert!(replies.iter().all(|v| v["id"] != 66));
+    }
+
+    /// Request #66 padded past the input pipe plus a pipe's worth of read-ahead, so it backs up behind #65's stalled admission.
+    fn oversized_request_66() -> String {
+        let pad = "x".repeat(4 * INPUT_PIPE_BYTES);
+        format!(r#"{{"jsonrpc":"2.0","id":66,"method":"hang","params":{{"pad":"{pad}"}}}}"#)
+    }
+
+    /// F647: with 64 requests hanging and #66 backed up past the input pipe, the bridge still drains in bounded time,
+    /// refuses #65, never answers #66 and DELETEs its session, either at stdin EOF or once read-ahead is exhausted.
+    async fn watched_backlog_behind_a_blocked_admission_exits_and_sends_delete(
+        read_ahead_bytes: usize,
+        stall_timeout: Duration,
+        close_stdin: bool,
+    ) {
+        let sock = TempSock::new();
+        let listener = UnixListener::bind(&sock.0).unwrap();
+        let mut gateway = serve_parking(listener, hanging_script());
+        let (mut writer, source) = duplex(4 * MAX_MESSAGE_BYTES);
+        let (input, eof) =
+            watch_input_eof(source, INPUT_PIPE_BYTES, read_ahead_bytes, stall_timeout);
+        let (bridge_out, mut client_out) = duplex(1 << 16);
+        let mut lines = hanging_lines();
+        lines.push(oversized_request_66());
+        for line in &lines {
+            writer.write_all(line.as_bytes()).await.unwrap();
+            writer.write_all(b"\n").await.unwrap();
+        }
+        let token = Token::parse(b"secret-bearer".to_vec()).unwrap();
+        let bridge = tokio::spawn(run_stdio(
+            sock.0.clone(),
+            token,
+            input,
+            bridge_out,
+            FAST,
+            eof,
+        ));
+        for _ in 0..65 {
+            gateway.arrived.recv().await.unwrap();
+        }
+        let started = std::time::Instant::now();
+        let open = if close_stdin {
+            drop(writer);
+            None
+        } else {
+            Some(writer)
+        };
+        timeout(Duration::from_secs(10), bridge)
+            .await
+            .expect("bridge must exit by its deadlines")
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(open);
+        assert_eq!(gateway.deletes.load(Ordering::SeqCst), 1);
+        let mut text = String::new();
+        client_out.read_to_string(&mut text).await.unwrap();
+        let replies: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let refused = replies.iter().find(|v| v["id"] == 65).unwrap();
+        assert_eq!(refused["error"]["message"], "akort bridge is shutting down");
+        assert!(replies.iter().all(|v| v["id"] != 66));
+    }
+
+    #[tokio::test]
+    async fn watched_input_eof_behind_full_buffer_and_blocked_admission_exits_and_sends_delete() {
+        watched_backlog_behind_a_blocked_admission_exits_and_sends_delete(
+            MAX_MESSAGE_BYTES + INPUT_PIPE_BYTES,
+            Duration::from_secs(60),
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn exhausted_read_ahead_behind_a_blocked_admission_exits_and_sends_delete() {
+        watched_backlog_behind_a_blocked_admission_exits_and_sends_delete(
+            INPUT_PIPE_BYTES,
+            FAST.drain,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn watched_input_reads_ahead_of_a_stalled_reader_without_a_false_drain() {
+        let (mut writer, source) = duplex(1 << 20);
+        let (mut input, eof) = watch_input_eof(source, 16, 1 << 20, Duration::from_millis(10));
+        let mut eof = pin!(eof);
+        let backlog = vec![b'x'; 128 * 1024];
+        writer.write_all(&backlog).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(200), &mut eof).await.is_err(),
+            "a backlog within read-ahead on open input is not a hangup"
+        );
+        drop(writer);
+        assert_eq!(
+            timeout(Duration::from_secs(5), &mut eof).await,
+            Ok(Shutdown::Drain),
+            "EOF behind the backlog drains before the backlog is read"
+        );
+        let mut delivered = Vec::new();
+        input.read_to_end(&mut delivered).await.unwrap();
+        assert_eq!(
+            delivered, backlog,
+            "everything read ahead is still delivered"
+        );
+
+        let (mut writer, source) = duplex(1 << 20);
+        let (mut input, eof) = watch_input_eof(source, 16, 64, Duration::from_millis(50));
+        writer.write_all(&backlog).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), eof).await,
+            Ok(Shutdown::Drain),
+            "exhausted read-ahead with no progress drains while input stays open"
+        );
+        let mut delivered = Vec::new();
+        input.read_to_end(&mut delivered).await.unwrap();
+        assert!(delivered.len() <= 16 + 64 + INPUT_CHUNK_BYTES);
+        assert_eq!(delivered, backlog[..delivered.len()]);
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn watched_input_reports_drain_on_eof_and_on_read_errors() {
+        let (mut writer, source) = duplex(64);
+        let (mut input, eof) = watch_input_eof(source, 16, 64, Duration::from_secs(60));
+        let mut eof = pin!(eof);
+        writer.write_all(b"{\"id\":1}\n").await.unwrap();
+        let mut line = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut input, &mut line)
+            .await
+            .unwrap();
+        assert_eq!(line, "{\"id\":1}\n");
+        assert!(
+            timeout(Duration::from_millis(50), &mut eof).await.is_err(),
+            "open input is not a hangup"
+        );
+        drop(writer);
+        assert_eq!(eof.await, Shutdown::Drain);
+
+        struct Broken;
+        impl tokio::io::AsyncRead for Broken {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+        }
+        let (mut input, eof) = watch_input_eof(Broken, 16, 64, Duration::from_secs(60));
+        assert_eq!(eof.await, Shutdown::Drain);
+        let mut rest = Vec::new();
+        input.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
     }
 
     #[tokio::test]
@@ -3895,6 +4309,307 @@ mod tests {
         std::fs::write(&sock.0, b"").unwrap();
         signal_ready_at(&sock.0).unwrap();
         assert_eq!(std::fs::read(&sock.0).unwrap(), b"R");
-        assert!(signal_ready_at(Path::new("/proc/self/fd/9999")).is_err());
+        assert!(signal_ready_at(&ready_fd_path(9999)).is_err());
+        let own = ready_fd_path(2);
+        assert!(
+            own.exists(),
+            "{} names this process's stderr",
+            own.display()
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use serde_json::Value;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::duplex;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+    struct Gateway {
+        arrived: mpsc::UnboundedReceiver<String>,
+        deletes: Arc<AtomicUsize>,
+    }
+
+    fn pipe_name() -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        PathBuf::from(format!(
+            r"\\.\pipe\akort-mcp-test-{}-{n}",
+            std::process::id()
+        ))
+    }
+
+    fn json_reply(extra: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn content_length(head: &str) -> usize {
+        head.lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .map_or(0, |v| v.parse().unwrap())
+    }
+
+    /// A mock gateway on `name`: `initialize` gets a session, `echo` is answered, anything else is held open unanswered.
+    fn serve_pipe(name: &Path) -> Gateway {
+        let (tx, arrived) = mpsc::unbounded_channel();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let counted = deletes.clone();
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(name)
+            .unwrap();
+        let name = name.to_path_buf();
+        tokio::spawn(async move {
+            loop {
+                if server.connect().await.is_err() {
+                    return;
+                }
+                let next = ServerOptions::new().create(&name).unwrap();
+                let stream = BufReader::new(std::mem::replace(&mut server, next));
+                // Handled off the accept loop so a free instance is always listening for the next client.
+                tokio::spawn(answer_pipe(stream, tx.clone(), counted.clone()));
+            }
+        });
+        Gateway { arrived, deletes }
+    }
+
+    async fn answer_pipe(
+        mut stream: BufReader<NamedPipeServer>,
+        tx: mpsc::UnboundedSender<String>,
+        counted: Arc<AtomicUsize>,
+    ) {
+        let Ok(head) = http::read_head(&mut stream).await else {
+            return;
+        };
+        let head = String::from_utf8(head).unwrap();
+        let mut body = vec![0; content_length(&head)];
+        stream.read_exact(&mut body).await.unwrap();
+        let method = if head.starts_with("DELETE") {
+            counted.fetch_add(1, Ordering::SeqCst);
+            "DELETE".to_owned()
+        } else {
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            value["method"].as_str().unwrap().to_owned()
+        };
+        let _ = tx.send(method.clone());
+        let reply = match method.as_str() {
+            "initialize" => json_reply(
+                "Mcp-Session-Id: sid-1\r\n",
+                r#"{"jsonrpc":"2.0","id":0,"result":{}}"#,
+            ),
+            "echo" => {
+                assert!(head.contains("Mcp-Session-Id: sid-1\r\n"), "{head}");
+                json_reply("", r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#)
+            }
+            "DELETE" => b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+            _ => {
+                let mut held = stream;
+                let _ = held.read_to_end(&mut Vec::new()).await;
+                return;
+            }
+        };
+        let _ = stream.write_all(&reply).await;
+        let _ = stream.flush().await;
+    }
+
+    const FAST: Limits = Limits {
+        drain: Duration::from_millis(150),
+        delete: Duration::from_millis(500),
+        flush: Duration::from_millis(500),
+        ..DEFAULT_LIMITS
+    };
+
+    fn replies(text: &str) -> Vec<Value> {
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn named_pipe_gateway_initializes_forwards_and_deletes_on_eof() {
+        let name = pipe_name();
+        let mut gateway = serve_pipe(&name);
+        let (mut client_in, bridge_in) = duplex(1 << 16);
+        let (bridge_out, mut client_out) = duplex(1 << 16);
+        for line in [
+            r#"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"echo"}"#,
+        ] {
+            client_in.write_all(line.as_bytes()).await.unwrap();
+            client_in.write_all(b"\n").await.unwrap();
+        }
+        let token = Token::parse(b"secret-bearer".to_vec()).unwrap();
+        let bridge = tokio::spawn(run_stdio(
+            name,
+            token,
+            BufReader::new(bridge_in),
+            bridge_out,
+            FAST,
+            std::future::pending(),
+        ));
+        assert_eq!(gateway.arrived.recv().await.unwrap(), "initialize");
+        assert_eq!(gateway.arrived.recv().await.unwrap(), "echo");
+        drop(client_in);
+        timeout(Duration::from_secs(10), bridge)
+            .await
+            .expect("bridge must exit on EOF")
+            .unwrap()
+            .unwrap();
+        assert_eq!(gateway.deletes.load(Ordering::SeqCst), 1);
+        let mut text = String::new();
+        client_out.read_to_string(&mut text).await.unwrap();
+        let replies = replies(&text);
+        assert_eq!(replies.len(), 2, "{text}");
+        assert_eq!(replies[1]["id"], 1);
+        assert_eq!(replies[1]["result"]["ok"], true);
+        assert!(!text.contains("secret-bearer"));
+    }
+
+    /// F647 on a named-pipe gateway: #66 is padded past the input pipe plus a pipe's worth of read-ahead.
+    async fn named_pipe_backlog_behind_a_blocked_admission_exits_and_deletes(
+        read_ahead_bytes: usize,
+        stall_timeout: Duration,
+        close_stdin: bool,
+    ) {
+        let name = pipe_name();
+        let mut gateway = serve_pipe(&name);
+        let (mut writer, source) = duplex(4 * MAX_MESSAGE_BYTES);
+        let (input, eof) =
+            watch_input_eof(source, INPUT_PIPE_BYTES, read_ahead_bytes, stall_timeout);
+        let (bridge_out, mut client_out) = duplex(1 << 16);
+        let mut lines = vec![r#"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#.to_owned()];
+        lines
+            .extend((1..=65).map(|id| format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"hang"}}"#)));
+        let pad = "x".repeat(4 * INPUT_PIPE_BYTES);
+        lines.push(format!(
+            r#"{{"jsonrpc":"2.0","id":66,"method":"hang","params":{{"pad":"{pad}"}}}}"#
+        ));
+        for line in &lines {
+            writer.write_all(line.as_bytes()).await.unwrap();
+            writer.write_all(b"\n").await.unwrap();
+        }
+        let token = Token::parse(b"secret-bearer".to_vec()).unwrap();
+        let bridge = tokio::spawn(run_stdio(name, token, input, bridge_out, FAST, eof));
+        for _ in 0..65 {
+            gateway.arrived.recv().await.unwrap();
+        }
+        let started = std::time::Instant::now();
+        let open = if close_stdin {
+            drop(writer);
+            None
+        } else {
+            Some(writer)
+        };
+        timeout(Duration::from_secs(10), bridge)
+            .await
+            .expect("bridge must exit by its deadlines")
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(open);
+        assert_eq!(gateway.deletes.load(Ordering::SeqCst), 1);
+        let mut text = String::new();
+        client_out.read_to_string(&mut text).await.unwrap();
+        let replies = replies(&text);
+        let refused = replies.iter().find(|v| v["id"] == 65).unwrap();
+        assert_eq!(refused["error"]["message"], "akort bridge is shutting down");
+        assert!(replies.iter().all(|v| v["id"] != 66));
+    }
+
+    #[tokio::test]
+    async fn named_pipe_stdin_close_behind_full_buffer_and_blocked_admission_exits_and_deletes() {
+        named_pipe_backlog_behind_a_blocked_admission_exits_and_deletes(
+            MAX_MESSAGE_BYTES + INPUT_PIPE_BYTES,
+            Duration::from_secs(60),
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn named_pipe_exhausted_read_ahead_behind_a_blocked_admission_exits_and_deletes() {
+        named_pipe_backlog_behind_a_blocked_admission_exits_and_deletes(
+            INPUT_PIPE_BYTES,
+            FAST.drain,
+            false,
+        )
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("akb-dir-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn entries(&self) -> Vec<PathBuf> {
+            std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn assert_usable_temp_file(mut file: File) {
+        file.write_all(b"staged").unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "staged");
+    }
+
+    #[test]
+    fn anonymous_file_is_readable_writable_and_leaves_no_entry_after_close() {
+        let dir = TempDir::new();
+        let file = anonymous_file(&dir.0).unwrap();
+        assert_usable_temp_file(file);
+        assert!(dir.entries().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anonymous_file_excl_unlinks_the_entry_and_stays_usable() {
+        let dir = TempDir::new();
+        let file = anonymous_file_excl(&dir.0).unwrap();
+        assert!(dir.entries().is_empty());
+        assert_usable_temp_file(file);
+    }
+
+    #[test]
+    fn token_take_accepts_only_visible_ascii_tokens() {
+        let valid = OsString::from("secret-bearer").into_encoded_bytes();
+        assert!(Token::parse(valid).is_some());
+        for rejected in [
+            Vec::new(),
+            b"has space".to_vec(),
+            b"has\x7fdel".to_vec(),
+            b"non\xffutf8".to_vec(),
+        ] {
+            assert!(Token::parse(rejected).is_none());
+        }
     }
 }

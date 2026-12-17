@@ -3,9 +3,10 @@
 //!
 //! [`read_artifact`] is the only way to get artifact bytes; there is deliberately no API that returns a
 //! path, because a validated path can be swapped (symlink, FIFO) before it is opened. Instead the root is
-//! opened as a directory fd and every component is opened relative to its parent with `O_NOFOLLOW`.
+//! opened as a directory fd and every component is opened relative to its parent with `O_NOFOLLOW`
+//! (Windows: each component is opened as a reparse point and its handle held until the read is done).
 
-use std::path::Path;
+use std::path::{Component, Path};
 
 use super::MAX_ARTIFACT_BYTES;
 
@@ -56,8 +57,24 @@ fn io(error: &std::io::Error) -> ArtifactPathError {
     ArtifactPathError::Io(error.kind().to_string())
 }
 
-/// Lexical checks: rejects empty or overlong paths, NUL, backslashes, absolute paths, `..`, empty or
-/// `.` segments, and a final name not ending `.akort.design.json`. Returns the segments.
+#[cfg(windows)]
+fn io(error: &std::io::Error) -> ArtifactPathError {
+    use windows_sys::Win32::Foundation::{ERROR_DIRECTORY, ERROR_PATH_NOT_FOUND};
+
+    let not_found = [ERROR_PATH_NOT_FOUND as i32, ERROR_DIRECTORY as i32];
+    if error.kind() == std::io::ErrorKind::NotFound
+        || error
+            .raw_os_error()
+            .is_some_and(|code| not_found.contains(&code))
+    {
+        return ArtifactPathError::NotFound;
+    }
+    ArtifactPathError::Io(error.kind().to_string())
+}
+
+/// Lexical checks: rejects empty or overlong paths, NUL, backslashes, absolute paths, `..`, empty, `.`
+/// or `:` segments (Windows drive-relative names and NTFS streams), segments that are not exactly one
+/// normal path component, and a final name not ending `.akort.design.json`. Returns the segments.
 fn validate_relative(relative: &str) -> Result<Vec<&str>, ArtifactPathError> {
     if relative.is_empty() {
         return Err(ArtifactPathError::Empty);
@@ -79,7 +96,16 @@ fn validate_relative(relative: &str) -> Result<Vec<&str>, ArtifactPathError> {
         match *segment {
             ".." => return Err(ArtifactPathError::Traversal),
             "" | "." => return Err(ArtifactPathError::BadSegment),
-            _ => {}
+            segment if segment.contains(':') => return Err(ArtifactPathError::BadSegment),
+            segment => {
+                let mut components = Path::new(segment).components();
+                if !matches!(
+                    (components.next(), components.next()),
+                    (Some(Component::Normal(_)), None)
+                ) {
+                    return Err(ArtifactPathError::BadSegment);
+                }
+            }
         }
     }
     let name = segments.last().copied().unwrap_or_default();
@@ -93,8 +119,12 @@ fn validate_relative(relative: &str) -> Result<Vec<&str>, ArtifactPathError> {
 /// directory fd and each segment is opened relative to its parent with `O_NOFOLLOW` (intermediates also
 /// `O_DIRECTORY`), so a symlink anywhere fails with [`ArtifactPathError::Symlink`] even if it appears
 /// after validation. The final file is opened `O_NONBLOCK` and `fstat`ed: a FIFO, device or directory is
-/// [`ArtifactPathError::NotFile`] without blocking. Reads stop at `MAX_ARTIFACT_BYTES`. The bytes are
-/// what [`super::artifact_sha256`] digests. Fails closed with `Unsupported` off unix.
+/// [`ArtifactPathError::NotFile`] without blocking. On Windows every component from the volume root down
+/// is opened with `FILE_FLAG_OPEN_REPARSE_POINT` and held without `FILE_SHARE_DELETE`, so a symlink or
+/// junction anywhere is [`ArtifactPathError::Symlink`] and an opened ancestor cannot be renamed mid-read;
+/// the leaf's canonical path and file identity are then rechecked against the root. Device-namespace and
+/// non-disk verbatim roots are `Unsupported`. Reads stop at `MAX_ARTIFACT_BYTES`. The bytes are what
+/// [`super::artifact_sha256`] digests. Fails closed with `Unsupported` off unix and Windows.
 pub fn read_artifact(root: &Path, relative: &str) -> Result<Vec<u8>, ArtifactPathError> {
     read_artifact_with_hook(root, relative, || {})
 }
@@ -130,7 +160,11 @@ pub fn read_artifact_with_step_hook(
     {
         read_beneath(root, &segments, on_dir_open)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        read_beneath(root, &segments, on_dir_open)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (root, segments, on_dir_open);
         Err(ArtifactPathError::Unsupported)
@@ -177,8 +211,6 @@ fn open_dir_component(
 /// a symlinked root nor a symlinked ancestor is ever traversed.
 #[cfg(unix)]
 fn open_root_dir(root: &Path) -> Result<std::os::fd::OwnedFd, ArtifactPathError> {
-    use std::path::Component;
-
     use rustix::fs::{CWD, Mode, openat};
 
     if root.as_os_str().is_empty() {
@@ -238,25 +270,305 @@ fn read_beneath(
     Ok(bytes)
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use std::os::unix::fs::symlink;
-    use std::path::{Path, PathBuf};
+/// Opens `path` itself (never a reparse target) with `access`, sharing read/write but not delete so the
+/// handle pins its name.
+#[cfg(windows)]
+fn open_pinned(path: &Path, access: u32) -> Result<std::fs::File, ArtifactPathError> {
+    use std::os::windows::fs::OpenOptionsExt;
 
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    std::fs::OpenOptions::new()
+        .access_mode(access)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| io(&e))
+}
+
+/// The leaf is read, so it needs `GENERIC_READ`.
+#[cfg(windows)]
+fn open_pinned_file(path: &Path) -> Result<std::fs::File, ArtifactPathError> {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+
+    open_pinned(path, GENERIC_READ)
+}
+
+#[cfg(windows)]
+fn is_reparse_point(file: &std::fs::File) -> Result<bool, ArtifactPathError> {
+    use std::os::windows::fs::MetadataExt;
+
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let meta = file.metadata().map_err(|e| io(&e))?;
+    Ok(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+#[cfg(windows)]
+/// Directories need no `FILE_LIST_DIRECTORY`: `FILE_TRAVERSE` (== `FILE_EXECUTE`) already counts as read
+/// access in `IoCheckShareAccess`, so withholding `FILE_SHARE_DELETE` still blocks rename and delete.
+fn open_pinned_dir(path: &Path) -> Result<std::fs::File, ArtifactPathError> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_TRAVERSE};
+
+    let dir = open_pinned(path, FILE_TRAVERSE | FILE_READ_ATTRIBUTES)?;
+    if is_reparse_point(&dir)? {
+        return Err(ArtifactPathError::Symlink);
+    }
+    if !dir.metadata().map_err(|e| io(&e))?.is_dir() {
+        return Err(ArtifactPathError::NotFound);
+    }
+    Ok(dir)
+}
+
+#[cfg(windows)]
+fn file_identity(file: &std::fs::File) -> Result<(u64, u64), ArtifactPathError> {
+    let info = winapi_util::file::information(file).map_err(|e| io(&e))?;
+    let (serial, index) = (info.volume_serial_number(), info.file_index());
+    if !crate::routing::accounts::is_unique_file_id(serial, index) {
+        return Err(ArtifactPathError::Unsupported);
+    }
+    Ok((serial, index))
+}
+
+/// The `(volume, file index)` of the object at `path` itself, opened without following a reparse point.
+#[cfg(windows)]
+fn path_identity(path: &Path) -> Result<(u64, u64), ArtifactPathError> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| io(&e))?;
+    file_identity(&file)
+}
+
+/// Respells an absolute disk or UNC path as `\\?\C:\...` / `\\?\UNC\server\share\...`, so every
+/// component is opened exactly as validated, with no further DOS normalization per open.
+#[cfg(windows)]
+fn to_verbatim(absolute: &Path) -> Result<std::path::PathBuf, ArtifactPathError> {
+    use std::ffi::OsString;
+    use std::path::Prefix;
+
+    let mut components = absolute.components().peekable();
+    let (mut verbatim, share_root) = match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => (
+                OsString::from(format!(r"\\?\{}:", char::from(drive))),
+                false,
+            ),
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                let mut unc = OsString::from(r"\\?\UNC\");
+                unc.push(server);
+                unc.push(r"\");
+                unc.push(share);
+                (unc, true)
+            }
+            Prefix::DeviceNS(_) | Prefix::Verbatim(_) => {
+                return Err(ArtifactPathError::Unsupported);
+            }
+        },
+        _ => return Err(ArtifactPathError::Unsupported),
+    };
+    // A share is always rooted, but `\\?\UNC\server\share` without a trailing `\` yields no `RootDir`.
+    if components.next_if_eq(&Component::RootDir).is_none() && !share_root {
+        return Err(ArtifactPathError::Unsupported);
+    }
+    verbatim.push(r"\");
+    let mut first = true;
+    for component in components {
+        match component {
+            Component::Normal(name) => {
+                if !first {
+                    verbatim.push(r"\");
+                }
+                verbatim.push(name);
+                first = false;
+            }
+            Component::CurDir => return Err(ArtifactPathError::BadSegment),
+            Component::ParentDir => return Err(ArtifactPathError::Traversal),
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(ArtifactPathError::Unsupported);
+            }
+        }
+    }
+    Ok(verbatim.into())
+}
+
+/// Opens and holds every directory from the volume or UNC share root down to `root` (the last entry).
+#[cfg(windows)]
+fn open_root_chain(
+    root: &Path,
+) -> Result<(std::path::PathBuf, Vec<std::fs::File>), ArtifactPathError> {
+    use std::path::{PathBuf, Prefix};
+
+    if root.as_os_str().is_empty() {
+        return Err(ArtifactPathError::Empty);
+    }
+    for component in root.components() {
+        match component {
+            Component::ParentDir => return Err(ArtifactPathError::Traversal),
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(_)
+                | Prefix::VerbatimDisk(_)
+                | Prefix::UNC(..)
+                | Prefix::VerbatimUNC(..) => {}
+                Prefix::DeviceNS(_) | Prefix::Verbatim(_) => {
+                    return Err(ArtifactPathError::Unsupported);
+                }
+            },
+            Component::RootDir | Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    // `absolute` also resolves drive-relative (`C:dir`) and rooted (`\dir`) roots; `..` is refused above.
+    let absolute = std::path::absolute(root).map_err(|e| io(&e))?;
+    let verbatim = to_verbatim(&absolute)?;
+    let mut current = PathBuf::new();
+    let mut held = Vec::new();
+    for component in verbatim.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => return Err(ArtifactPathError::BadSegment),
+            Component::ParentDir => return Err(ArtifactPathError::Traversal),
+            Component::Normal(name) => {
+                if held.is_empty() {
+                    held.push(open_pinned_dir(&current)?);
+                }
+                current.push(name);
+                held.push(open_pinned_dir(&current)?);
+            }
+        }
+    }
+    if held.is_empty() {
+        held.push(open_pinned_dir(&current)?);
+    }
+    Ok((current, held))
+}
+
+#[cfg(windows)]
+fn read_beneath(
+    root: &Path,
+    segments: &[&str],
+    mut on_dir_open: impl FnMut(usize),
+) -> Result<Vec<u8>, ArtifactPathError> {
+    use std::io::Read;
+
+    let (root_path, mut held_dirs) = open_root_chain(root)?;
+    let root_index = held_dirs.len() - 1;
+    on_dir_open(0);
+    let (name, parents) = segments.split_last().ok_or(ArtifactPathError::Empty)?;
+    let mut current = root_path.clone();
+    for (index, segment) in parents.iter().enumerate() {
+        current.push(segment);
+        held_dirs.push(open_pinned_dir(&current)?);
+        on_dir_open(index + 1);
+    }
+    let leaf_path = current.join(name);
+    let file = open_pinned_file(&leaf_path)?;
+    if is_reparse_point(&file)? {
+        return Err(ArtifactPathError::Symlink);
+    }
+    let meta = file.metadata().map_err(|e| io(&e))?;
+    if !meta.is_file() {
+        return Err(ArtifactPathError::NotFile);
+    }
+    if meta.len() > MAX_ARTIFACT_BYTES as u64 {
+        return Err(ArtifactPathError::TooLarge);
+    }
+
+    for dir in &held_dirs {
+        if is_reparse_point(dir)? {
+            return Err(ArtifactPathError::Symlink);
+        }
+    }
+    let canon_root = std::fs::canonicalize(&root_path).map_err(|e| io(&e))?;
+    let canon_leaf = std::fs::canonicalize(&leaf_path).map_err(|e| io(&e))?;
+    if !canon_leaf.starts_with(&canon_root) || canon_leaf == canon_root {
+        return Err(ArtifactPathError::Symlink);
+    }
+    if path_identity(&canon_leaf)? != file_identity(&file)?
+        || path_identity(&canon_root)? != file_identity(&held_dirs[root_index])?
+    {
+        return Err(ArtifactPathError::Symlink);
+    }
+
+    let mut bytes = Vec::new();
+    (&file)
+        .take(MAX_ARTIFACT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io(&e))?;
+    if bytes.len() > MAX_ARTIFACT_BYTES {
+        return Err(ArtifactPathError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod portable_tests {
     use super::*;
 
-    struct TempDir(PathBuf);
+    #[test]
+    fn colon_and_non_normal_segments_are_rejected() {
+        for relative in [
+            "C:foo.akort.design.json",
+            "c:login.akort.design.json",
+            "a.akort.design.json:stream",
+            "a.akort.design.json::$DATA",
+            "dir:ads/login.akort.design.json",
+            "a/b:c/login.akort.design.json",
+            ":.akort.design.json",
+        ] {
+            assert_eq!(
+                validate_relative(relative),
+                Err(ArtifactPathError::BadSegment),
+                "{relative}"
+            );
+        }
+        assert_eq!(
+            validate_relative("C:/login.akort.design.json"),
+            Err(if cfg!(windows) {
+                ArtifactPathError::Absolute
+            } else {
+                ArtifactPathError::BadSegment
+            })
+        );
+        assert_eq!(
+            validate_relative("a/./login.akort.design.json"),
+            Err(ArtifactPathError::BadSegment)
+        );
+        assert_eq!(
+            validate_relative("a/b/login.akort.design.json"),
+            Ok(vec!["a", "b", "login.akort.design.json"])
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    use std::path::{Path, PathBuf};
+
+    use super::NATIVE_SUFFIX;
+
+    pub(super) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let path = std::env::temp_dir()
                 .join(format!("akort-design-path-{name}-{}", uuid::Uuid::now_v7()));
             std::fs::create_dir_all(&path).expect("create temp dir");
+            // Unix temp dirs can sit behind symlinks (macOS `/var`); Windows keeps the non-verbatim form.
+            #[cfg(unix)]
             let path = std::fs::canonicalize(&path).expect("canonicalize temp dir");
             Self(path)
         }
 
-        fn path(&self) -> &Path {
+        pub(super) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -267,7 +579,7 @@ mod tests {
         }
     }
 
-    fn write(root: &Path, relative: &str, content: &[u8]) {
+    pub(super) fn write(root: &Path, relative: &str, content: &[u8]) {
         let path = root.join(relative);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("create parent");
@@ -275,9 +587,272 @@ mod tests {
         std::fs::write(path, content).expect("write file");
     }
 
-    fn native(name: &str) -> String {
+    pub(super) fn native(name: &str) -> String {
         format!("{name}{NATIVE_SUFFIX}")
     }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::os::windows::process::CommandExt;
+    use std::path::Path;
+
+    use super::test_support::{TempDir, native, write};
+    use super::*;
+
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+    fn junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .raw_arg(format!(
+                "/C mklink /J \"{}\" \"{}\"",
+                link.display(),
+                target.display()
+            ))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J {}", link.display());
+    }
+
+    #[test]
+    fn reads_under_root_and_nested_dirs() {
+        let root = TempDir::new("win-read");
+        write(root.path(), &native("login"), b"top");
+        write(root.path(), &format!("a/b/{}", native("login")), b"nested");
+        assert_eq!(
+            read_artifact(root.path(), &native("login")).unwrap(),
+            b"top"
+        );
+        assert_eq!(
+            read_artifact(root.path(), &format!("a/b/{}", native("login"))).unwrap(),
+            b"nested"
+        );
+        let verbatim = std::fs::canonicalize(root.path()).expect("canonical root");
+        assert_eq!(read_artifact(&verbatim, &native("login")).unwrap(), b"top");
+        assert_eq!(
+            read_artifact(root.path(), &native("missing")).expect_err("missing"),
+            ArtifactPathError::NotFound
+        );
+        assert_eq!(
+            read_artifact(&root.path().join("nope"), &native("login")).expect_err("missing root"),
+            ArtifactPathError::NotFound
+        );
+        assert_eq!(
+            read_artifact(Path::new("."), &native("does-not-exist")).expect_err("relative root"),
+            ArtifactPathError::NotFound
+        );
+        assert_eq!(
+            read_artifact(&root.path().join("a/../a"), &native("login")).expect_err("dotdot"),
+            ArtifactPathError::Traversal
+        );
+        assert_eq!(
+            read_artifact(Path::new(""), &native("login")).expect_err("empty root"),
+            ArtifactPathError::Empty
+        );
+    }
+
+    #[test]
+    fn junctions_anywhere_are_rejected() {
+        let temp = TempDir::new("win-junction");
+        let real = TempDir::new("win-junction-real");
+        write(real.path(), &native("login"), b"secret");
+        write(real.path(), &format!("sub/{}", native("login")), b"secret");
+
+        let root_link = temp.path().join("root-link");
+        junction(&root_link, real.path());
+        assert_eq!(
+            read_artifact(&root_link, &native("login")).expect_err("junction root"),
+            ArtifactPathError::Symlink
+        );
+        assert_eq!(
+            read_artifact(&root_link.join("sub"), &native("login")).expect_err("junction ancestor"),
+            ArtifactPathError::Symlink
+        );
+
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).expect("root");
+        junction(&root.join("mid"), real.path());
+        assert_eq!(
+            read_artifact(&root, &format!("mid/{}", native("login"))).expect_err("junction dir"),
+            ArtifactPathError::Symlink
+        );
+        junction(&root.join(native("leaf")), &real.path().join("sub"));
+        assert_eq!(
+            read_artifact(&root, &native("leaf")).expect_err("junction leaf"),
+            ArtifactPathError::Symlink
+        );
+    }
+
+    #[test]
+    fn file_symlink_leaf_is_rejected() {
+        let root = TempDir::new("win-symlink");
+        let outside = TempDir::new("win-symlink-outside");
+        write(outside.path(), &native("secret"), b"secret");
+        let link = root.path().join(native("login"));
+        match std::os::windows::fs::symlink_file(outside.path().join(native("secret")), &link) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                eprintln!("skipping: creating file symlinks needs SeCreateSymbolicLinkPrivilege");
+                return;
+            }
+            Err(error) => panic!("symlink_file: {error}"),
+        }
+        assert_eq!(
+            read_artifact(root.path(), &native("login")).expect_err("symlinked leaf"),
+            ArtifactPathError::Symlink
+        );
+    }
+
+    #[test]
+    fn walk_uses_one_verbatim_spelling() {
+        assert_eq!(
+            to_verbatim(Path::new(r"C:\a\b.")).unwrap(),
+            Path::new(r"\\?\C:\a\b.")
+        );
+        assert_eq!(
+            to_verbatim(Path::new(r"\\?\C:\a")).unwrap(),
+            Path::new(r"\\?\C:\a")
+        );
+        assert_eq!(
+            to_verbatim(Path::new(r"C:\")).unwrap(),
+            Path::new(r"\\?\C:\")
+        );
+        assert_eq!(
+            to_verbatim(Path::new(r"\\server\share\dir")).unwrap(),
+            Path::new(r"\\?\UNC\server\share\dir")
+        );
+        assert_eq!(
+            to_verbatim(Path::new(r"\\?\UNC\server\share\dir")).unwrap(),
+            Path::new(r"\\?\UNC\server\share\dir")
+        );
+        assert_eq!(
+            to_verbatim(Path::new(r"\\.\pipe\x")),
+            Err(ArtifactPathError::Unsupported)
+        );
+        for share_root in [
+            r"\\server\share",
+            r"\\server\share\",
+            r"\\?\UNC\server\share",
+            r"\\?\UNC\server\share\",
+        ] {
+            assert_eq!(
+                to_verbatim(Path::new(share_root)).unwrap(),
+                Path::new(r"\\?\UNC\server\share\"),
+                "{share_root}"
+            );
+        }
+        assert_eq!(
+            to_verbatim(Path::new(r"\\?\C:\")).unwrap(),
+            Path::new(r"\\?\C:\")
+        );
+        assert_eq!(
+            to_verbatim(Path::new(r"\\?\C:\a\\b\")).unwrap(),
+            Path::new(r"\\?\C:\a\b")
+        );
+        for (rejected, error) in [
+            (r"\\?\C:", ArtifactPathError::Unsupported),
+            (r"C:a", ArtifactPathError::Unsupported),
+            (r"\\?\C:\a\.\b", ArtifactPathError::BadSegment),
+            (r"\\?\C:\a\..\b", ArtifactPathError::Traversal),
+            (r"C:\a\..\b", ArtifactPathError::Traversal),
+            (r"\\?\GLOBALROOT\Device", ArtifactPathError::Unsupported),
+        ] {
+            assert_eq!(to_verbatim(Path::new(rejected)), Err(error), "{rejected}");
+        }
+        let root = TempDir::new("win-verbatim");
+        write(root.path(), &native("login"), b"top");
+        let (opened, held) = open_root_chain(root.path()).expect("open chain");
+        assert!(opened.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(
+            std::fs::canonicalize(&opened).unwrap(),
+            std::fs::canonicalize(root.path()).unwrap()
+        );
+        assert!(held.len() >= 2);
+    }
+
+    #[test]
+    fn held_ancestors_cannot_be_renamed_mid_read() {
+        let root = TempDir::new("win-pinned");
+        let relative = format!("a/b/{}", native("login"));
+        write(root.path(), &relative, b"original");
+        let a = root.path().join("a");
+        let renamed = root.path().join("a-moved");
+        let mut attempted = false;
+        let bytes = read_artifact_with_step_hook(root.path(), &relative, |step| {
+            if step == 1 {
+                assert!(
+                    std::fs::rename(&a, &renamed).is_err(),
+                    "a held ancestor must not be renamable"
+                );
+                attempted = true;
+            }
+        })
+        .expect("read stays on the pinned chain");
+        assert!(attempted, "rename hook must run");
+        assert_eq!(bytes, b"original");
+        assert!(a.is_dir() && !renamed.exists());
+    }
+
+    #[test]
+    fn traverse_only_dir_handle_still_blocks_delete_and_rename() {
+        let root = TempDir::new("win-traverse");
+        let empty = root.path().join("empty");
+        std::fs::create_dir(&empty).expect("empty dir");
+        let held = open_pinned_dir(&empty).expect("pin with FILE_TRAVERSE | FILE_READ_ATTRIBUTES");
+        assert!(
+            std::fs::remove_dir(&empty).is_err(),
+            "held dir must not be deletable"
+        );
+        assert!(
+            std::fs::rename(&empty, root.path().join("moved")).is_err(),
+            "held dir must not be renamable"
+        );
+        drop(held);
+        std::fs::remove_dir(&empty).expect("released dir is deletable");
+    }
+
+    #[test]
+    fn device_and_global_roots_are_unsupported() {
+        for root in [
+            r"\\.\pipe\akort-test",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+        ] {
+            assert_eq!(
+                read_artifact(Path::new(root), &native("login")).expect_err(root),
+                ArtifactPathError::Unsupported,
+                "{root}"
+            );
+        }
+    }
+
+    #[test]
+    fn directory_leaf_and_oversized_files_are_refused() {
+        let root = TempDir::new("win-leaf");
+        std::fs::create_dir_all(root.path().join(native("dir"))).expect("dir leaf");
+        assert_eq!(
+            read_artifact(root.path(), &native("dir")).expect_err("directory leaf"),
+            ArtifactPathError::NotFile
+        );
+        write(
+            root.path(),
+            &native("big"),
+            &vec![b'x'; MAX_ARTIFACT_BYTES + 1],
+        );
+        assert_eq!(
+            read_artifact(root.path(), &native("big")).expect_err("oversized"),
+            ArtifactPathError::TooLarge
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    use super::test_support::{TempDir, native, write};
+    use super::*;
 
     #[test]
     fn root_symlinks_and_traversal_are_rejected() {
