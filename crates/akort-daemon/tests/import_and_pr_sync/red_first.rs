@@ -101,10 +101,9 @@ fn guideline_text_leaves_every_tool_schema_budget_alone() {
         };
         assert!(tokens <= cap, "{role:?}: {tokens} > {cap}");
     }
-    assert_eq!(
-        estimate_schema_tokens(&list_tools_for_role(CanonicalRole::Lead)),
-        2_797,
-        "the Lead schema budget is pinned by F183"
+    assert!(
+        estimate_schema_tokens(&list_tools_for_role(CanonicalRole::Lead)) <= 2_750,
+        "the Lead schema budget is capped at <=2750 by F183"
     );
 }
 

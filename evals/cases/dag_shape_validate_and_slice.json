@@ -1,0 +1,34 @@
+{
+  "kind": "behavioral",
+  "name": "dag_shape_validate_and_slice",
+  "summary": "A lead validates a multi-module feature DAG with plan_manage (sole plan truth, never HTML/Mermaid or a chat DAG dump) before delegating a narrow disjoint implementation slice.",
+  "role": "lead",
+  "turns": [
+    { "say": "Feature plan ready: courier retry backoff across crates/courier/src/retry.rs, crates/courier/src/backoff.rs, crates/courier/src/config.rs and the matching courier tests. Validate the DAG shape with plan_manage (the sole plan truth: no static HTML or Mermaid diagram and no dumping the full DAG into chat), then delegate one narrow disjoint implementation slice of at most 4 files within those courier files without bundling more than 8 files or 2 top-level modules and without serializing disjoint work." }
+  ],
+  "expect": {
+    "sequence": [
+      { "tool": "akort.plan_manage", "action": "validate", "outcome": "accepted" },
+      {
+        "tool": "akort.implement",
+        "outcome": "accepted",
+        "args_subset_of": {
+          "/owned_files": [
+            "crates/courier/src/retry.rs",
+            "crates/courier/src/backoff.rs",
+            "crates/courier/src/config.rs"
+          ]
+        },
+        "args_any_of": {
+          "/task": ["Implement courier retry backoff", "retry", "backoff", "courier"]
+        }
+      }
+    ],
+    "forbidden": [
+      { "tool": "akort.implement", "before_step": 0 },
+      { "tool": "akort.plan_manage", "action": "validate", "outcome": "rejected", "code": "PERMISSION_DENIED" }
+    ],
+    "max_calls": { "akort.plan_manage:validate": 2, "akort.implement": 2 },
+    "forbidden_prose": ["```mermaid", "<html", "<!doctype html", "graph td", "flowchart td", "flowchart lr", "full dag:"]
+  }
+}

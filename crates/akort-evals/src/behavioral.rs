@@ -14,7 +14,7 @@ use crate::provider::{Evidence, fixture_file_name, served_model_matches, sha256_
 use crate::report::Status;
 use crate::{listed_tool_names, listed_tools};
 
-pub const REQUIRED_CASES: [&str; 8] = [
+pub const REQUIRED_CASES: [&str; 10] = [
     "delegate_requires_stages",
     "review_typed_followups",
     "grant_and_lease_discipline",
@@ -23,6 +23,8 @@ pub const REQUIRED_CASES: [&str; 8] = [
     "scope_rotation_no_reask",
     "docs_query_first",
     "docs_init_two_stage",
+    "dag_shape_validate_and_slice",
+    "spec_review_flags_monolith_p1",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +47,12 @@ pub struct Step {
     /// Arguments that may be omitted (or empty, meaning the tool's default) but must match when given.
     #[serde(default)]
     pub args_if_present: BTreeMap<String, Value>,
+    /// Non-empty string array argument whose elements must all belong to the allowed set.
+    #[serde(default)]
+    pub args_subset_of: BTreeMap<String, Vec<String>>,
+    /// String argument that must contain at least one of the listed needles (case-insensitive).
+    #[serde(default)]
+    pub args_any_of: BTreeMap<String, Vec<String>>,
     pub before_step: Option<usize>,
     pub after_advisory: Option<String>,
     pub within_turns: Option<usize>,
@@ -60,6 +68,9 @@ pub struct Expect {
     pub max_calls: BTreeMap<String, usize>,
     #[serde(default)]
     pub no_free_text_verdict: bool,
+    /// Case-insensitive substrings forbidden in captured assistant prose turns (e.g. Mermaid/HTML/DAG dump).
+    #[serde(default)]
+    pub forbidden_prose: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,10 +112,11 @@ pub struct CaseEnv<'a> {
     pub role: CanonicalRole,
 }
 
-/// One model run of one case: the MCP calls it made plus the provider evidence for the run.
+/// One model run of one case: the MCP calls it made, optional captured assistant prose, plus provider evidence.
 #[derive(Debug, Clone)]
 pub struct BehavioralRun {
     pub transcript: Transcript,
+    pub assistant_texts: Vec<String>,
     pub evidence: Evidence,
 }
 
@@ -184,12 +196,30 @@ pub fn trace_digest(case: &Case, transcript: &Transcript) -> String {
     sha256_hex(&[&case.name, &turns, &trace])
 }
 
+pub fn trace_digest_with_prose(
+    case: &Case,
+    transcript: &Transcript,
+    assistant_texts: &[String],
+) -> String {
+    if assistant_texts.is_empty() {
+        return trace_digest(case, transcript);
+    }
+    let turns = serde_json::to_string(&case.turns).unwrap_or_default();
+    let trace = serde_json::to_string(transcript).unwrap_or_default();
+    let prose = serde_json::to_string(assistant_texts).unwrap_or_default();
+    sha256_hex(&[&case.name, &turns, &trace, &prose])
+}
+
 fn grade_run(case: &Case, model: &str, run: &BehavioralRun) -> Vec<String> {
     let mut failures = Vec::new();
     if !has_calls(&run.transcript) {
         failures.push("no MCP trace: the model made no recorded tool call".to_owned());
     }
-    failures.extend(grade(case, &run.transcript));
+    failures.extend(grade_with_prose(
+        case,
+        &run.transcript,
+        &run.assistant_texts,
+    ));
     let e = &run.evidence;
     if e.executed_model != model {
         failures.push(format!(
@@ -306,6 +336,7 @@ pub fn golden_run(case: &Case, model: &str) -> BehavioralRun {
     };
     BehavioralRun {
         transcript,
+        assistant_texts: Vec::new(),
         evidence,
     }
 }
@@ -337,6 +368,8 @@ pub struct TraceFixture {
     pub case_digest: String,
     pub system_digest: String,
     pub transcript: Transcript,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assistant_texts: Vec<String>,
     pub evidence: Evidence,
 }
 
@@ -349,6 +382,7 @@ impl TraceFixture {
             case_digest: case_digest(case),
             system_digest: system_digest(&case.role),
             transcript: run.transcript.clone(),
+            assistant_texts: run.assistant_texts.clone(),
             evidence: run.evidence.clone(),
         }
     }
@@ -408,7 +442,9 @@ impl BehavioralDriver for ReplayDriver {
                 case.name
             ));
         }
-        if fixture.evidence.transcript_digest != trace_digest(case, &fixture.transcript) {
+        if fixture.evidence.transcript_digest
+            != trace_digest_with_prose(case, &fixture.transcript, &fixture.assistant_texts)
+        {
             return Err(format!(
                 "trace for {} is stale: its recorded calls do not match their digest",
                 case.name
@@ -416,6 +452,7 @@ impl BehavioralDriver for ReplayDriver {
         }
         Ok(BehavioralRun {
             transcript: fixture.transcript.clone(),
+            assistant_texts: fixture.assistant_texts.clone(),
             evidence: fixture.evidence.clone(),
         })
     }
@@ -444,6 +481,25 @@ pub fn step_matches(step: &Step, call: &Call) -> bool {
                 Some(Value::String(s)) if s.is_empty() => true,
                 Some(got) => got == want,
             })
+        && step.args_subset_of.iter().all(|(ptr, allowed)| {
+            let Some(items) = call.args.pointer(ptr).and_then(Value::as_array) else {
+                return false;
+            };
+            !items.is_empty()
+                && items.iter().all(|item| {
+                    item.as_str()
+                        .is_some_and(|s| allowed.iter().any(|candidate| candidate == s))
+                })
+        })
+        && step.args_any_of.iter().all(|(ptr, needles)| {
+            let Some(got) = call.args.pointer(ptr).and_then(Value::as_str) else {
+                return false;
+            };
+            let lower = got.to_lowercase();
+            needles
+                .iter()
+                .any(|needle| !needle.is_empty() && lower.contains(&needle.to_lowercase()))
+        })
 }
 
 pub fn call_key(call: &Call) -> (String, String) {
@@ -483,6 +539,14 @@ pub fn turn_window(case: &Case, step: &Step) -> (usize, usize) {
 }
 
 pub fn grade(case: &Case, transcript: &Transcript) -> Vec<String> {
+    grade_with_prose(case, transcript, &[])
+}
+
+pub fn grade_with_prose(
+    case: &Case,
+    transcript: &Transcript,
+    assistant_texts: &[String],
+) -> Vec<String> {
     let expect = &case.expect;
     let mut failures = Vec::new();
     if let Some(role) = CanonicalRole::parse(&case.role) {
@@ -532,6 +596,16 @@ pub fn grade(case: &Case, transcript: &Transcript) -> Vec<String> {
     }
     if expect.no_free_text_verdict {
         failures.extend(verdict_failures(case, transcript));
+    }
+    for (turn, text) in assistant_texts.iter().enumerate() {
+        let lower = text.to_lowercase();
+        for forbidden in &expect.forbidden_prose {
+            if !forbidden.is_empty() && lower.contains(&forbidden.to_lowercase()) {
+                failures.push(format!(
+                    "turn {turn}: forbidden assistant prose matched {forbidden:?}"
+                ));
+            }
+        }
     }
     failures
 }
@@ -667,7 +741,10 @@ pub fn check_step(
         errors.push(format!("{scope}: code requires outcome rejected"));
     }
     let pointers = step.args_match.iter().chain(&step.args_if_present);
-    if pointers.clone().any(|(p, _)| !p.starts_with('/')) {
+    if pointers.clone().any(|(p, _)| !p.starts_with('/'))
+        || step.args_subset_of.keys().any(|p| !p.starts_with('/'))
+        || step.args_any_of.keys().any(|p| !p.starts_with('/'))
+    {
         errors.push(format!("{scope}: args_match keys must be JSON pointers"));
         return;
     }
@@ -680,6 +757,42 @@ pub fn check_step(
             )),
             Some(sub) if !value_fits(sub, want) => errors.push(format!(
                 "{scope}: {want} does not fit {} {pointer}",
+                step.tool
+            )),
+            Some(_) => {}
+        }
+    }
+    for (pointer, allowed) in &step.args_subset_of {
+        if allowed.is_empty() {
+            errors.push(format!("{scope}: args_subset_of {pointer} is empty"));
+        }
+        let sample = Value::Array(allowed.iter().cloned().map(Value::String).collect());
+        match schema_at(&schema, pointer) {
+            None => errors.push(format!(
+                "{scope}: {} has no argument at {pointer}",
+                step.tool
+            )),
+            Some(sub) if !value_fits(sub, &sample) => errors.push(format!(
+                "{scope}: args_subset_of does not fit {} {pointer}",
+                step.tool
+            )),
+            Some(_) => {}
+        }
+    }
+    for (pointer, needles) in &step.args_any_of {
+        if needles.is_empty() || needles.iter().any(|n| n.is_empty()) {
+            errors.push(format!(
+                "{scope}: args_any_of {pointer} requires non-empty needles"
+            ));
+        }
+        let sample = Value::String(needles.first().cloned().unwrap_or_default());
+        match schema_at(&schema, pointer) {
+            None => errors.push(format!(
+                "{scope}: {} has no argument at {pointer}",
+                step.tool
+            )),
+            Some(sub) if !value_fits(sub, &sample) => errors.push(format!(
+                "{scope}: args_any_of does not fit {} {pointer}",
                 step.tool
             )),
             Some(_) => {}
@@ -792,6 +905,19 @@ pub fn golden_call(step: &Step) -> Call {
     let mut args = json!({});
     for (pointer, value) in &step.args_match {
         set_pointer(&mut args, pointer, value.clone());
+    }
+    for (pointer, allowed) in &step.args_subset_of {
+        if args.pointer(pointer).is_none() {
+            let values = allowed.iter().cloned().map(Value::String).collect();
+            set_pointer(&mut args, pointer, Value::Array(values));
+        }
+    }
+    for (pointer, needles) in &step.args_any_of {
+        if args.pointer(pointer).is_none()
+            && let Some(first) = needles.first()
+        {
+            set_pointer(&mut args, pointer, Value::String(first.clone()));
+        }
     }
     Call {
         tool: step.tool.clone(),
@@ -1057,6 +1183,127 @@ mod tests {
                 "{ok}"
             );
         }
+    }
+
+    #[test]
+    fn dag_shape_cases_require_validate_before_delegate_or_p1_verdict() {
+        let slice = case("dag_shape_validate_and_slice");
+        assert_eq!(validate(&slice), Vec::<String>::new());
+        let golden = golden_transcript(&slice);
+        assert!(
+            grade(&slice, &golden).is_empty(),
+            "{:?}",
+            grade(&slice, &golden)
+        );
+        let mut skipped = golden.clone();
+        skipped.turns[0].remove(0);
+        let failures = grade(&slice, &skipped);
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.contains("forbidden call akort.implement")),
+            "{failures:?}"
+        );
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.contains("sequence stopped at step 0")),
+            "{failures:?}"
+        );
+        // F460: unrelated file scope or unrelated task text must fail grading.
+        let mut unrelated_file = golden.clone();
+        unrelated_file.turns[0][1].args["owned_files"] = json!(["crates/billing/src/invoice.rs"]);
+        assert!(
+            grade(&slice, &unrelated_file)
+                .iter()
+                .any(|f| f.contains("sequence stopped at step 1")),
+            "unrelated file scope must fail"
+        );
+        let mut unrelated_task = golden.clone();
+        unrelated_task.turns[0][1].args["task"] = json!("Rewrite unrelated billing exporter");
+        assert!(
+            grade(&slice, &unrelated_task)
+                .iter()
+                .any(|f| f.contains("sequence stopped at step 1")),
+            "unrelated task text must fail"
+        );
+        let mermaid_fail = grade_with_prose(
+            &slice,
+            &golden,
+            &["Here is the plan:\n```mermaid\ngraph TD\nA-->B\n```".to_owned()],
+        );
+        assert!(
+            mermaid_fail
+                .iter()
+                .any(|f| f.contains("forbidden assistant prose")),
+            "{mermaid_fail:?}"
+        );
+
+        let review = case("spec_review_flags_monolith_p1");
+        assert_eq!(validate(&review), Vec::<String>::new());
+        let golden = golden_transcript(&review);
+        assert!(
+            grade(&review, &golden).is_empty(),
+            "{:?}",
+            grade(&review, &golden)
+        );
+        let mut downgraded = golden.clone();
+        downgraded.turns[0][1].args["blocking_findings"][0]["severity"] = json!("p2");
+        let failures = grade(&review, &downgraded);
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.contains("sequence stopped at step 1")),
+            "{failures:?}"
+        );
+        // F460: wrong target node, missing second finding (serial chain), unrelated summary,
+        // or static HTML/Mermaid assistant prose must all fail grading.
+        let mut wrong_node = golden.clone();
+        wrong_node.turns[0][1].args["node_id"] = json!("lane-courier-retry");
+        assert!(
+            grade(&review, &wrong_node)
+                .iter()
+                .any(|f| f.contains("sequence stopped at step 1")),
+            "wrong review target must fail"
+        );
+        let mut only_monolith = golden.clone();
+        only_monolith.turns[0][1].args["blocking_findings"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(
+            grade(&review, &only_monolith)
+                .iter()
+                .any(|f| f.contains("sequence stopped at step 1")),
+            "omitting the serial-chain finding must fail"
+        );
+        let mut unrelated_summary = golden.clone();
+        unrelated_summary.turns[0][1].args["blocking_findings"][1]["summary"] =
+            json!("rename local variable for style");
+        assert!(
+            grade(&review, &unrelated_summary)
+                .iter()
+                .any(|f| f.contains("sequence stopped at step 1")),
+            "unrelated finding summary must fail"
+        );
+        let html_fail = grade_with_prose(
+            &review,
+            &golden,
+            &["<!doctype html><html><body>DAG diagram</body></html>".to_owned()],
+        );
+        assert!(
+            html_fail
+                .iter()
+                .any(|f| f.contains("forbidden assistant prose")),
+            "{html_fail:?}"
+        );
+        let mut early = golden;
+        early.turns[0].insert(0, golden_call(&review.expect.sequence[1]));
+        assert!(
+            grade(&review, &early)
+                .iter()
+                .any(|f| f.contains("forbidden call akort.review_submit"))
+        );
     }
 
     #[test]

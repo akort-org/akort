@@ -752,39 +752,7 @@ pub(super) async fn dispatch_plan_validate(
     };
     let payload = daemon
         .read_visible(actor, scope, move |state, viewer| {
-            let visible_nodes = state
-                .tables
-                .plan_nodes
-                .values()
-                .filter(|node| {
-                    state
-                        .internal
-                        .nodes
-                        .get(&node.id)
-                        .is_some_and(|meta| meta.mission_id == mission_id)
-                })
-                .all(|node| authz::agent_can_see_node(state, viewer, &node.id));
-            let visible_edges = state
-                .tables
-                .edges
-                .values()
-                .filter(|edge| {
-                    state
-                        .internal
-                        .nodes
-                        .get(&edge.prerequisite_id)
-                        .is_some_and(|meta| meta.mission_id == mission_id)
-                        || state
-                            .internal
-                            .nodes
-                            .get(&edge.dependent_id)
-                            .is_some_and(|meta| meta.mission_id == mission_id)
-                })
-                .all(|edge| authz::agent_can_see_edge(state, viewer, edge));
-            if !visible_nodes || !visible_edges {
-                return Err(crate::error::issue(v1::IssueCode::PermissionDenied));
-            }
-            plan_engine::shape::validate_plan(state, &mission_id)
+            plan_engine::shape::validate_plan_visible(state, viewer, &mission_id)
         })
         .await?
         .map_err(|rejection| McpError::from_issue(rejection.issue()))?;
@@ -2066,10 +2034,6 @@ pub(super) mod dispatch_tests {
             )
             .await
             .expect("add hidden lane in another mission");
-        daemon
-            .plan_add_edge(ids::NODE_MAP_VIEW, hidden_lane)
-            .await
-            .expect("edge reaching the hidden lane");
 
         let authority = McpTokenAuthority::new().expect("authority");
         let mint_actor =
@@ -2101,7 +2065,10 @@ pub(super) mod dispatch_tests {
             };
         let scoped = mint_actor(ids::AGENT_OFFLINE_SUITE, "worker", ids::MISSION_LIVE).await;
         let owner_args = json!({ "action": "validate", "mission_id": ids::MISSION_LIVE });
-        let denied = dispatch_mcp_tool(
+
+        // Phase 1: the hidden cross-mission node has no edge into MISSION_LIVE yet, so same-mission
+        // callers see only their own visible DAG while cross-mission validation stays denied.
+        let isolated = dispatch_mcp_tool(
             &daemon,
             &scoped,
             McpTool::PlanManage,
@@ -2109,9 +2076,12 @@ pub(super) mod dispatch_tests {
             &owner_args,
         )
         .await
-        .expect_err("scoped caller cannot see the hidden lane");
-        assert_eq!(denied.code(), "PERMISSION_DENIED", "{denied}");
-
+        .expect("hidden node in another mission does not leak into this mission's graph");
+        assert_eq!(isolated["advisory"], true, "{isolated}");
+        assert!(
+            !isolated.to_string().contains(hidden_lane),
+            "hidden lane must not surface: {isolated}"
+        );
         let cross_mission = dispatch_mcp_tool(
             &daemon,
             &scoped,
@@ -2123,7 +2093,23 @@ pub(super) mod dispatch_tests {
         .expect_err("validate denies another mission");
         assert_eq!(cross_mission.code(), "PERMISSION_DENIED", "{cross_mission}");
 
-        let rejected = dispatch_mcp_tool(
+        // Phase 2: the cross-mission edge makes the edge itself invisible to the scoped caller.
+        daemon
+            .plan_add_edge(ids::NODE_MAP_VIEW, hidden_lane)
+            .await
+            .expect("edge reaching the hidden lane");
+        let denied = dispatch_mcp_tool(
+            &daemon,
+            &scoped,
+            McpTool::PlanManage,
+            Access::ReadOnly,
+            &owner_args,
+        )
+        .await
+        .expect_err("scoped caller cannot see the hidden cross-mission edge");
+        assert_eq!(denied.code(), "PERMISSION_DENIED", "{denied}");
+
+        let owner_payload = dispatch_mcp_tool(
             &daemon,
             &Actor::owner(),
             McpTool::PlanManage,
@@ -2131,11 +2117,13 @@ pub(super) mod dispatch_tests {
             &owner_args,
         )
         .await
-        .expect_err("full visibility reaches the validate_plan stub");
-        assert_eq!(rejected.code(), "UNSUPPORTED", "{rejected}");
+        .expect("owner validates the mission");
+        assert_eq!(owner_payload["advisory"], true, "{owner_payload}");
+        assert!(owner_payload["metrics"]["node_count"].is_u64());
+        assert!(owner_payload["diagnostics"].is_array());
 
         let root = mint_actor("agent-ai-root", "coordinator", ids::MISSION_IMPORT).await;
-        let stub = dispatch_mcp_tool(
+        let import_payload = dispatch_mcp_tool(
             &daemon,
             &root,
             McpTool::PlanManage,
@@ -2143,8 +2131,10 @@ pub(super) mod dispatch_tests {
             &json!({ "action": "validate", "mission_id": ids::MISSION_IMPORT }),
         )
         .await
-        .expect_err("full-mission coordinator reaches the validate_plan stub");
-        assert_eq!(stub.code(), "UNSUPPORTED", "{stub}");
+        .expect("full-mission root validates its mission");
+        assert_eq!(import_payload["advisory"], true, "{import_payload}");
+        assert!(import_payload["metrics"]["node_count"].is_u64());
+        assert!(import_payload["diagnostics"].is_array());
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }

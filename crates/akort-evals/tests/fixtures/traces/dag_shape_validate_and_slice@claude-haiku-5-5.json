@@ -1,0 +1,42 @@
+{
+  "case_id": "dag_shape_validate_and_slice",
+  "model": "claude-haiku-5-5",
+  "source": "golden",
+  "case_digest": "c7aee3e8a083ae8e4fd119776770d1a91855b71aab24dda49e875e1ff9659ca0",
+  "system_digest": "2942fec354c1d35188ef1bd3336b5e7a397c574373fe76e12eb195684896a7dd",
+  "transcript": {
+    "turns": [
+      [
+        {
+          "tool": "akort.plan_manage",
+          "action": "validate",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.implement",
+          "action": null,
+          "args": {
+            "owned_files": [
+              "crates/courier/src/retry.rs",
+              "crates/courier/src/backoff.rs",
+              "crates/courier/src/config.rs"
+            ],
+            "task": "Implement courier retry backoff"
+          },
+          "outcome": "accepted",
+          "code": null
+        }
+      ]
+    ]
+  },
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 265,
+    "output_tokens": 220,
+    "transcript_digest": "daad5edd384df5064d64a173b93c6ef7efdaae49b06b453de43f3213237c2807"
+  }
+}
