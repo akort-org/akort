@@ -111,6 +111,19 @@ function liveMatchesTuple(
   );
 }
 
+// Without a native documentId, frame-addressed messaging cannot prove which document a first-seen token came from.
+function hasPinnableDocumentIdentity(live: LiveTabIdentity, token: string | undefined = live.document_token): boolean {
+  return token !== undefined || live.native_document_id === true;
+}
+
+function unestablishedIdentity(context: ConstructorParameters<typeof ProtocolError>[2]): ProtocolError {
+  return new ProtocolError(
+    "identity_mismatch",
+    "Document identity not yet established; content script token required when native documentId is unavailable",
+    context,
+  );
+}
+
 const callKey = (bindingId: string, callId: string) => `${bindingId}\0${callId}`;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -309,6 +322,7 @@ export class ExtensionCoreRuntime {
       if (!liveMatchesTuple(tuple, preLive)) {
         throw new ProtocolError("identity_mismatch", "bind does not match the live tab, frame, document or origin", request);
       }
+      if (!hasPinnableDocumentIdentity(preLive)) throw unestablishedIdentity(request);
 
       const reply = await this.#client.sendBind({ ...tuple });
       if (reply.outcome === "error") {
@@ -341,6 +355,10 @@ export class ExtensionCoreRuntime {
       if (postLive === null || !liveMatchesTuple(tuple, postLive)) {
         this.#notifyHostStopped(binding);
         throw new ProtocolError("identity_mismatch", "tab navigated while the bind was pending", binding);
+      }
+      if (!hasPinnableDocumentIdentity(postLive)) {
+        this.#notifyHostStopped(binding);
+        throw unestablishedIdentity(binding);
       }
 
       let record: BindingRecord;
@@ -394,7 +412,15 @@ export class ExtensionCoreRuntime {
       }
       void this.#platform
         .getTabIdentity(binding.tab_id, binding.frame_id)
-        .then((live) => (liveMatchesTuple(binding, live) ? this.#ensureBanner(binding, instanceToken ?? pinned, live) : undefined))
+        .then((live) => {
+          if (!liveMatchesTuple(binding, live)) return undefined;
+          // A late token on a tokenless grant is unverifiable without native documentId, so the grant ends.
+          if (!hasPinnableDocumentIdentity(live, pinned)) {
+            this.#stopOne(binding.binding_id, true);
+            return undefined;
+          }
+          return this.#ensureBanner(binding, instanceToken ?? pinned, live);
+        })
         .catch(() => undefined);
     }
   }
@@ -667,8 +693,7 @@ export class ExtensionCoreRuntime {
   // Re-pings the Stop banner in the bound document on every use, so a replaced or detached document fails before the tool runs.
   async #ensureBanner(binding: BindingIdentity, expectedToken: string | undefined, live: LiveTabIdentity): Promise<string> {
     const unavailable = () => new ProtocolError("tool_unavailable", "In-tab Stop banner could not be mounted", binding);
-    // Without a native documentId, frame-addressed messaging cannot prove which document sent the first ACK.
-    if (expectedToken === undefined && live.native_document_id !== true) {
+    if (!hasPinnableDocumentIdentity(live, expectedToken)) {
       throw new ProtocolError(
         "identity_mismatch",
         "Cannot pin content document identity without native documentId or pre-established document token",
@@ -818,7 +843,7 @@ export class ExtensionCoreRuntime {
   #afterLocalRevoke(stopped: BindingIdentity[], calls: Map<string, string[]>): void {
     for (const binding of stopped) {
       for (const callId of calls.get(binding.binding_id) ?? []) this.#sendToolAbort(binding, callId);
-      void this.#platform.abortDocumentScripts?.(binding.tab_id, binding.document_id).catch(() => undefined);
+      void this.#platform.abortDocumentScripts?.(binding.tab_id, binding.document_id, binding.binding_id).catch(() => undefined);
       this.#forgetBinding(binding);
     }
   }

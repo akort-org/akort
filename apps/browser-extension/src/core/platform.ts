@@ -106,14 +106,21 @@ export interface BrowserPlatform {
     signal: AbortSignal,
     expectedDocumentId?: string,
   ): Promise<T>;
-  executePageScript(tabId: string, frameId: string, documentId: string, code: string, signal: AbortSignal): Promise<unknown>;
+  executePageScript(
+    tabId: string,
+    frameId: string,
+    documentId: string,
+    code: string,
+    signal: AbortSignal,
+    bindingId?: string,
+  ): Promise<unknown>;
   getConsoleMessages(tabId: string, limit?: number): Promise<ConsoleEntry[]>;
   getNetworkRequests(tabId: string, limit?: number): Promise<NetworkRequestEntry[]>;
   // Adapters capture console and network traffic only for these Akort-managed tabs.
   setManagedTabs?(tabIds: ReadonlySet<string>): void;
   installConsoleHook?(tabId: string, frameId: string, documentId: string, channelToken: string): Promise<void>;
   // Cancels page-world timers, intervals, RAFs and fetches that javascript_tool left behind in this document.
-  abortDocumentScripts?(tabId: string, documentId: string): Promise<void>;
+  abortDocumentScripts?(tabId: string, documentId: string, bindingId?: string): Promise<void>;
   onTabChanged(cb: (tab: LiveTabIdentity) => void): () => void;
   onTabClosed(cb: (tabId: string) => void): () => void;
   onStopRequested(cb: (tabId: string) => void): () => void;

@@ -121,6 +121,7 @@ export interface ChromeWebNavigationDetails {
   url: string;
   documentId?: string;
   error?: string;
+  timeStamp?: number;
 }
 
 export interface ChromeWebNavigation {
@@ -151,6 +152,7 @@ export interface ChromeWebRequestDetails {
   statusCode?: number;
   timeStamp?: number;
   documentId?: string;
+  redirectUrl?: string;
 }
 
 export interface ChromeWebRequest {
@@ -158,6 +160,7 @@ export interface ChromeWebRequest {
   onHeadersReceived?: ChromeEvent<[details: ChromeWebRequestDetails]>;
   onCompleted?: ChromeEvent<[details: ChromeWebRequestDetails]>;
   onErrorOccurred?: ChromeEvent<[details: ChromeWebRequestDetails]>;
+  onBeforeRedirect?: ChromeEvent<[details: ChromeWebRequestDetails]>;
 }
 
 export interface ChromeStorageArea {
@@ -328,7 +331,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-export async function runPageSource(source: string, abortEventName: string, docStopEventName?: string): Promise<unknown> {
+export async function runPageSource(source: string, abortEventName: string, bindingStopEventName?: string): Promise<unknown> {
   // Serialized into the page MAIN world by scripting.executeScript, so it must not reference module scope.
   type TimerHandler = string | ((...args: unknown[]) => void);
   const page = globalThis as unknown as {
@@ -347,7 +350,7 @@ export async function runPageSource(source: string, abortEventName: string, docS
   const intervals = new Set<number>();
   const rafs = new Set<number>();
   const stringTimeoutCompanions = new Map<number, number>();
-  let activeFetches = 0;
+  let hasFetch = false;
   let settled = false;
   let detached = false;
   const stopped = (): Error => new DOMException("Akort stopped", "AbortError");
@@ -361,13 +364,21 @@ export async function runPageSource(source: string, abortEventName: string, docS
     intervals.clear();
     rafs.clear();
   };
-  const maybeDetach = (): void => {
+  const detachAll = (): void => {
     if (detached) return;
-    const idle = settled && timeouts.size === 0 && intervals.size === 0 && rafs.size === 0 && activeFetches === 0;
-    if (!idle && !ctrl.signal.aborted) return;
     detached = true;
     page.removeEventListener(abortEventName, onAbort);
-    if (docStopEventName !== undefined) page.removeEventListener(docStopEventName, onAbort);
+    if (bindingStopEventName !== undefined) page.removeEventListener(bindingStopEventName, onAbort);
+    page.removeEventListener("pagehide", detachAll);
+  };
+  const maybeDetach = (): void => {
+    if (detached) return;
+    if (ctrl.signal.aborted) {
+      detachAll();
+      return;
+    }
+    // A fetched Response body can stream long after headers, so fetch users stay stoppable until Stop or pagehide.
+    if (settled && !hasFetch && timeouts.size === 0 && intervals.size === 0 && rafs.size === 0) detachAll();
   };
   const onAbort = (): void => {
     ctrl.abort(stopped());
@@ -376,7 +387,8 @@ export async function runPageSource(source: string, abortEventName: string, docS
   };
   // Listeners outlive the script's own promise so Stop still cancels timers and fetches it left running.
   page.addEventListener(abortEventName, onAbort, { once: true });
-  if (docStopEventName !== undefined) page.addEventListener(docStopEventName, onAbort, { once: true });
+  if (bindingStopEventName !== undefined) page.addEventListener(bindingStopEventName, onAbort, { once: true });
+  page.addEventListener("pagehide", detachAll, { once: true });
 
   const scopedSetTimeout = (handler: TimerHandler, ms?: number, ...args: unknown[]): number => {
     if (ctrl.signal.aborted) return 0;
@@ -460,19 +472,12 @@ export async function runPageSource(source: string, abortEventName: string, docS
       }
     }
     const pageFetch = page.fetch.bind(page);
-    activeFetches += 1;
-    let request: Promise<unknown>;
+    hasFetch = true;
     try {
-      request = pageFetch(input, { ...init, signal });
+      return pageFetch(input, { ...init, signal });
     } catch (error) {
-      request = Promise.reject(error);
+      return Promise.reject(error);
     }
-    const done = (): void => {
-      activeFetches -= 1;
-      maybeDetach();
-    };
-    request.then(done, done);
-    return request;
   };
 
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (
@@ -523,8 +528,8 @@ export async function runPageSource(source: string, abortEventName: string, docS
   }
 }
 
-function documentStopEventName(documentId: string): string {
-  return `__akort_stop_doc_${documentId}`;
+function bindingStopEventName(bindingId: string): string {
+  return `__akort_stop_binding_${bindingId}`;
 }
 
 function dispatchAbort(eventName: string): void {
@@ -1253,14 +1258,49 @@ export class ChromePlatformAdapter implements BrowserPlatform {
       resolve?.();
     };
     const targetHref = normalizeComparableUrl(url);
-    const isTargetTopFrame = (details: ChromeWebNavigationDetails): boolean =>
-      details.tabId === numericTabId && details.frameId === 0 && normalizeComparableUrl(details.url) === targetHref;
+    const isTopFrame = (details: { tabId?: number; frameId?: number }): boolean => details.tabId === numericTabId && details.frameId === 0;
+    const isTargetTopFrame = (details: ChromeWebNavigationDetails): boolean => isTopFrame(details) && normalizeComparableUrl(details.url) === targetHref;
     const attributesNavigation = typeof navigation.onBeforeNavigate?.addListener === "function";
+    const expectedUrls = new Set<string>([targetHref]);
+    const priorPendingUrls = new Set<string>();
+    const baselineDocId = this.#getDocument(numericTabId, 0)?.documentId;
     // Commits or errors from a navigation already pending before ours must not settle this call.
     let navigationArmed = false;
+    let armedTimestamp = 0;
+    const predatesArming = (details: ChromeWebNavigationDetails): boolean =>
+      typeof details.timeStamp === "number" && armedTimestamp > 0 && details.timeStamp < armedTimestamp;
+    const onBeforeNavigate = (details: ChromeWebNavigationDetails): void => {
+      if (!isTopFrame(details)) return;
+      const eventHref = normalizeComparableUrl(details.url);
+      if (!navigationArmed) {
+        if (eventHref !== targetHref) {
+          priorPendingUrls.add(eventHref);
+          return;
+        }
+        navigationArmed = true;
+        armedTimestamp = typeof details.timeStamp === "number" ? details.timeStamp : 0;
+        return;
+      }
+      if (eventHref === targetHref) return;
+      failure = new ProtocolError("identity_mismatch", "Navigation was superseded by another navigation");
+      finish();
+    };
+    const onBeforeRedirect = (details: ChromeWebRequestDetails): void => {
+      if (!navigationArmed || !isTopFrame(details) || typeof details.redirectUrl !== "string") return;
+      if (expectedUrls.has(normalizeComparableUrl(details.url))) expectedUrls.add(normalizeComparableUrl(details.redirectUrl));
+    };
     const onCommitted = (details: ChromeWebNavigationDetails): void => {
-      if (!navigationArmed || details.tabId !== numericTabId || details.frameId !== 0) return;
+      if (!navigationArmed || !isTopFrame(details) || predatesArming(details)) return;
+      if (isNativeDocumentId(details.documentId) && details.documentId === baselineDocId) return;
+      const eventHref = normalizeComparableUrl(details.url);
+      if (eventHref !== targetHref && priorPendingUrls.has(eventHref)) return;
       completedDetails = details;
+      finish();
+    };
+    const onErrorOccurred = (details: ChromeWebNavigationDetails): void => {
+      if (!navigationArmed || !isTopFrame(details) || predatesArming(details)) return;
+      if (details.url && !expectedUrls.has(normalizeComparableUrl(details.url))) return;
+      failure = new ProtocolError("tool_unavailable", `navigation to ${url} failed: ${details.error ?? "unknown"}`);
       finish();
     };
     const onReferenceFragmentUpdated = (details: ChromeWebNavigationDetails): void => {
@@ -1285,22 +1325,21 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     const unsubscribers: Array<() => void> = [];
     try {
       unsubscribers.push(
-        subscribeEvent(navigation.onBeforeNavigate, (details) => {
-          if (isTargetTopFrame(details)) navigationArmed = true;
-        }),
+        subscribeEvent(navigation.onBeforeNavigate, onBeforeNavigate),
         subscribeEvent(navigation.onCommitted, onCommitted),
         subscribeEvent(navigation.onReferenceFragmentUpdated, onReferenceFragmentUpdated),
-        subscribeEvent(navigation.onErrorOccurred, (details) => {
-          if (!navigationArmed || details.tabId !== numericTabId || details.frameId !== 0) return;
-          failure = new ProtocolError("tool_unavailable", `navigation to ${url} failed: ${details.error ?? "unknown"}`);
-          finish();
-        }),
+        subscribeEvent(navigation.onErrorOccurred, onErrorOccurred),
         subscribeEvent(tabs.onRemoved, (removedTabId) => {
           if (removedTabId !== numericTabId) return;
           failure = new ProtocolError("identity_mismatch", `tab ${tabId} closed during navigation`);
           finish();
         }),
       );
+      const redirects = attributesNavigation ? this.#chrome.webRequest?.onBeforeRedirect : undefined;
+      if (typeof redirects?.addListener === "function") {
+        redirects.addListener(onBeforeRedirect, { urls: ["http://*/*", "https://*/*"], tabId: numericTabId, types: ["main_frame"] });
+        unsubscribers.push(() => redirects.removeListener(onBeforeRedirect));
+      }
       signal.addEventListener("abort", onAbort, { once: true });
       unsubscribers.push(() => signal.removeEventListener("abort", onAbort));
       const update = raceAbort(tabs.update(numericTabId, { url }), signal);
@@ -1477,6 +1516,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     documentId: string,
     code: string,
     signal: AbortSignal,
+    bindingId?: string,
   ): Promise<unknown> {
     if (signal.aborted) throw abortReason(signal);
     const numericTabId = parseTabId(tabId);
@@ -1513,7 +1553,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
         scripting.executeScript({
           target: { tabId: numericTabId, documentIds: [documentId] },
           func: runPageSource,
-          args: [code, abortEventName, documentStopEventName(documentId)],
+          args: [code, abortEventName, bindingStopEventName(bindingId ?? documentId)],
           world: "MAIN",
         }),
         signal,
@@ -1546,7 +1586,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     return result.result ?? null;
   }
 
-  async abortDocumentScripts(tabId: string, documentId: string): Promise<void> {
+  async abortDocumentScripts(tabId: string, documentId: string, bindingId?: string): Promise<void> {
     const numericTabId = parseTabId(tabId);
     if (numericTabId === null) throw new Error(`invalid tab id: ${tabId}`);
     const frames = this.#frameDocuments.get(numericTabId)?.values() ?? [];
@@ -1555,7 +1595,7 @@ export class ChromePlatformAdapter implements BrowserPlatform {
     await this.#requireScripting().executeScript({
       target: { tabId: numericTabId, documentIds: [documentId] },
       func: dispatchAbort,
-      args: [documentStopEventName(documentId)],
+      args: [bindingStopEventName(bindingId ?? documentId)],
       world: "MAIN",
     });
   }

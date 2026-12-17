@@ -523,6 +523,7 @@ export class ToolDispatcher {
           binding.document_id,
           code,
           signal,
+          binding.binding_id,
         );
         assertNotAborted(signal, binding);
         return { outcome: "ok", result: { result: toJsonValue(executed, binding) } };

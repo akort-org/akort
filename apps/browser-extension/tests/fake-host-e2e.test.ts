@@ -305,7 +305,7 @@ interface TestPlatform extends BrowserPlatform {
   tabChangedListeners: Set<(tab: LiveTabIdentity) => void>;
   networkEntries: NetworkRequestEntry[];
   closedTabIds: string[];
-  documentScriptAborts: Array<{ tabId: string; documentId: string }>;
+  documentScriptAborts: Array<{ tabId: string; documentId: string; bindingId?: string }>;
   isTabInAkortGroupGate: Promise<void> | null;
   getTabIdentityGate: Promise<void> | null;
   createTabGate: Promise<void> | null;
@@ -339,7 +339,7 @@ function createTestPlatform(portFactory: (hostName: string) => NativePort, optio
   const tabChangedListeners = new Set<(tab: LiveTabIdentity) => void>();
   const networkEntries: NetworkRequestEntry[] = [];
   const closedTabIds: string[] = [];
-  const documentScriptAborts: Array<{ tabId: string; documentId: string }> = [];
+  const documentScriptAborts: Array<{ tabId: string; documentId: string; bindingId?: string }> = [];
 
   const ensureTab = (tabId: string): LiveTabIdentity => {
     let tab = tabs.get(tabId);
@@ -472,8 +472,8 @@ function createTestPlatform(portFactory: (hostName: string) => NativePort, optio
       managedTabIds.clear();
       for (const id of tabIds) managedTabIds.add(id);
     },
-    abortDocumentScripts: async (tabId, documentId) => {
-      documentScriptAborts.push({ tabId, documentId });
+    abortDocumentScripts: async (tabId, documentId, bindingId) => {
+      documentScriptAborts.push({ tabId, documentId, bindingId });
     },
     sendContentMessage: async <T>(tabId: string, frameId: string, message: unknown, signal: AbortSignal): Promise<T> => {
       contentRequests.push({ tabId, frameId, message, signal });
@@ -892,7 +892,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
     }
   });
 
-  it("fails closed with identity_mismatch on the first banner without native documentId or a pre-established token (#6/F373)", async () => {
+  it("rejects binding a non-native-documentId tab with no document_token at bindTab with identity_mismatch (#6/F373)", async () => {
     const ports: StdioNativePort[] = [];
     const platform = createTestPlatform(() => {
       const port = new StdioNativePort();
@@ -922,16 +922,23 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
       const port = ports[0]!;
       await waitForHello(port);
       const attached = await runtime.handlePopupMessage({ type: "POPUP_ATTACH_ACTIVE_TAB" });
-      expect(attached).toMatchObject({ ok: true, tab_id: "31", bound: true });
-      const binding = (await popupStatus(runtime)).bindings[0] as BindingIdentity;
-      const reply = await invokeHost(port, {
-        tool: "read_page",
-        arguments: {},
-        call_id: "synthetic-banner-1",
-        binding,
-      });
-      expect(reply.response_type).toBe("error");
-      expect(reply.code).toBe("identity_mismatch");
+      expect(attached).toMatchObject({ ok: true, tab_id: "31", bound: false });
+      expect((attached as { error?: string }).error).toContain("Document identity not yet established");
+      await expect(
+        runtime.bindTab({
+          actor_id: "actor-direct",
+          mission_id: "mission-direct",
+          profile_id: platform.profileId,
+          tab_id: "31",
+          frame_id: "0",
+          document_id: "doc-synthetic-31",
+          origin: "https://example.com",
+          attachment: "user_attached",
+        }),
+      ).rejects.toMatchObject({ name: "ProtocolError", code: "identity_mismatch" });
+      expect((await popupStatus(runtime)).bindings).toEqual([]);
+      const snapshot = await port.control({ action: "snapshot" });
+      expect(snapshot.snapshot?.transcript.some((entry) => entry.type === "bind")).toBe(false);
       expect(platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_SHOW")).toBe(false);
     } finally {
       runtime.stop();
@@ -1682,7 +1689,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
     }
   });
 
-  it("pins a late CONTENT_READY document token on a Firefox synthetic-document binding without native documentId (#6/F373)", async () => {
+  it("binds a Firefox synthetic-document tab with a pre-established CONTENT_READY document_token, runs read_page, and invalidates on a later token change (#6/F373)", async () => {
     const ports: StdioNativePort[] = [];
     const platform = createTestPlatform(() => {
       const port = new StdioNativePort();
@@ -1697,15 +1704,14 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
       url: "https://example.com/page",
       title: "Synthetic",
       native_document_id: false,
-      document_token: undefined,
+      document_token: "ready-doc-token",
     };
     platform.tabs.set("41", syntheticTab);
     platform.activeTabId = "41";
-    // Model the Firefox 128-152 adapter state before CONTENT_READY has reported a token.
-    const tokenlessIdentity = async (tabId: string): Promise<LiveTabIdentity | null> =>
+    const syntheticIdentity = async (tabId: string): Promise<LiveTabIdentity | null> =>
       tabId === "41" ? { ...(platform.tabs.get("41") ?? syntheticTab) } : null;
-    platform.getTabIdentity = tokenlessIdentity;
-    platform.getActiveTab = async () => ({ ...syntheticTab });
+    platform.getTabIdentity = syntheticIdentity;
+    platform.getActiveTab = async () => ({ ...(platform.tabs.get("41") ?? syntheticTab) });
     const runtime = createExtensionRuntime(platform);
     try {
       runtime.start();
@@ -1715,22 +1721,17 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
       const attached = await runtime.handlePopupMessage({ type: "POPUP_ATTACH_ACTIVE_TAB" });
       expect(attached).toMatchObject({ ok: true, tab_id: "41", bound: true });
       const binding = (await popupStatus(runtime)).bindings[0] as BindingIdentity;
-      expect(platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_SHOW")).toBe(false);
-
-      // Late CONTENT_READY from the Firefox content script pins the token and mounts the banner.
-      platform.tabs.set("41", { ...syntheticTab, document_token: "late-doc-token" });
-      runtime.handleContentReady("41", "0", "late-doc-token");
+      expect(binding.tab_id).toBe("41");
       await waitUntil(() => platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_SHOW"));
       const read = await invokeHost(port, {
         tool: "read_page",
         arguments: {},
-        call_id: "late-ready-1",
+        call_id: "synthetic-ready-1",
         binding,
       });
       expect(read.response_type).toBe("result");
       expect(read.outcome).toBe("ok");
 
-      // A subsequent mismatched token still invalidates the binding with identity_mismatch.
       const showCountBefore = platform.contentRequests.filter((entry) => msgType(entry) === "STOP_BANNER_SHOW").length;
       runtime.handleContentReady("41", "0", "different-doc-token");
       await waitForTranscript(
@@ -1746,7 +1747,7 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
     }
   });
 
-  it("invokes abortDocumentScripts on stopTab and stopAll so post-settlement scripts left behind in the document terminate (#4/F374)", async () => {
+  it("invokes abortDocumentScripts(tabId, documentId, bindingId) on stopTab, stopBinding and stopAll (#4/F374, F498)", async () => {
     const { runtime, platform, port, ports } = await startRuntimeWithTab();
     try {
       const boot = await bootstrapTab(runtime, platform, port, "https://example.com/stop-scripts", "stop-scripts-bootstrap-1");
@@ -1757,16 +1758,29 @@ describe("Suite B: ExtensionCoreRuntime wired to the real stdio fake host", () =
       expect(platform.documentScriptAborts[0]).toEqual({
         tabId: boot.tab.tab_id,
         documentId: boot.tab.document_id,
+        bindingId: boot.binding.binding_id,
       });
 
       const second = await bootstrapTab(runtime, platform, port, "https://example.com/stop-scripts-2", "stop-scripts-bootstrap-2");
       await waitUntil(() => platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_SHOW"));
-      const stoppedAll = runtime.stopAll();
-      expect(stoppedAll).toHaveLength(1);
-      await waitFor(async () => platform.documentScriptAborts.length === 2, 2_000, "stopAll abortDocumentScripts");
+      const stoppedOne = runtime.stopBinding(second.binding.binding_id);
+      expect(stoppedOne?.binding_id).toBe(second.binding.binding_id);
+      await waitFor(async () => platform.documentScriptAborts.length === 2, 2_000, "stopBinding abortDocumentScripts");
       expect(platform.documentScriptAborts[1]).toEqual({
         tabId: second.tab.tab_id,
         documentId: second.tab.document_id,
+        bindingId: second.binding.binding_id,
+      });
+
+      const third = await bootstrapTab(runtime, platform, port, "https://example.com/stop-scripts-3", "stop-scripts-bootstrap-3");
+      await waitUntil(() => platform.contentRequests.some((entry) => msgType(entry) === "STOP_BANNER_SHOW"));
+      const stoppedAll = runtime.stopAll();
+      expect(stoppedAll).toHaveLength(1);
+      await waitFor(async () => platform.documentScriptAborts.length === 3, 2_000, "stopAll abortDocumentScripts");
+      expect(platform.documentScriptAborts[2]).toEqual({
+        tabId: third.tab.tab_id,
+        documentId: third.tab.document_id,
+        bindingId: third.binding.binding_id,
       });
     } finally {
       runtime.stop();

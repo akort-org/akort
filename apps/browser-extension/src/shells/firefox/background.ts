@@ -16,6 +16,7 @@ interface FirefoxMessageSender {
   id?: string;
   tab?: { id?: number };
   frameId?: number;
+  documentId?: string;
   url?: string;
 }
 
@@ -77,7 +78,7 @@ backgroundApi.runtime.onMessage?.addListener((message, sender) => {
         const fields = contentReadyFields(message);
         const frameId = String(sender.frameId ?? 0);
         if (fields.instance_token !== undefined && fields.origin !== undefined) {
-          adapter.recordContentReady(String(tabId), frameId, fields.instance_token, fields.origin);
+          adapter.recordContentReady(String(tabId), frameId, fields.instance_token, fields.origin, sender.documentId);
         }
         runtime.handleContentReady(String(tabId), frameId, fields.instance_token);
       }
