@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Unified priority-ordered provider account pool over `account_sources` (migration 0012); every call nests a savepoint in the caller's transaction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -10,12 +11,18 @@ use akort_proto::ConversionError;
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::OwnedMutexGuard;
 
-use super::cliproxy::{AuthFileSnapshot, CliProxyEndpoint, ProxyReader};
-use crate::error::DaemonError;
+use super::cliproxy::{
+    AuthFile, AuthFileSnapshot, CliProxyEndpoint, CliProxyError, CliProxyLimits, ProxyReader,
+    VaultProxyReader,
+};
+use crate::containment::{DirChainError, DirChainMode, walk_private_dir_chain};
+use crate::error::{DaemonError, Rejection};
+use crate::harness::pool::{SessionBinding, SessionKey};
 use crate::harness::session_store::{self, HandleState, LaunchMarker, StoreError};
 use crate::mesh::credentials::{self, CredentialError};
 use crate::mesh::refresh::AccountLocks;
 use crate::storage::validate_account_home;
+use crate::storage::{Accepted, Decision, Tx};
 use crate::v1;
 
 /// `rotation_attempts.agent_id` of an owner source move; agent ids are UUIDv7 and never contain `:`.
@@ -281,6 +288,398 @@ pub fn home_env(provider: &str) -> Option<&'static str> {
 /// CLIProxy reads the pool took itself for one operation, keyed by account_id, each begun at its `now_ms`.
 type ProxyReads = HashMap<String, Result<AuthFileSnapshot, &'static str>>;
 
+/// One CLIProxy row to read: `(account_id, base_url, secret_ref)`.
+type ProxyTarget = (String, String, String);
+
+/// F292: a Local home's `(st_dev, st_ino)` and the chain from the state dir down to it, as `account_sources` stores them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HomePin {
+    dev: i64,
+    ino: i64,
+    chain: Vec<(i64, i64)>,
+}
+
+impl HomePin {
+    fn from_identities(identities: &[(u64, u64)]) -> Self {
+        let chain: Vec<_> = identities
+            .iter()
+            .map(|&(dev, ino)| (dev as i64, ino as i64))
+            .collect();
+        let (dev, ino) = *chain
+            .last()
+            .expect("a walked chain holds at least its base");
+        Self { dev, ino, chain }
+    }
+
+    fn chain_json(&self) -> String {
+        serde_json::to_string(&self.chain).expect("integer pairs serialize")
+    }
+
+    /// The pin a row stores, or `None` for a non-Local or legacy 0012 row.
+    fn load(sql: &Connection, account_id: &str) -> Result<Option<Self>, AccountError> {
+        let row: Option<(Option<i64>, Option<i64>, Option<String>)> = sql
+            .query_row(
+                "SELECT home_dev, home_ino, home_chain_pins FROM account_sources WHERE account_id = ?1",
+                params![account_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((Some(dev), Some(ino), Some(chain))) = row else {
+            return Ok(None);
+        };
+        let chain = serde_json::from_str(&chain).map_err(|error| AccountError::Invalid {
+            field: "home_chain_pins",
+            reason: error.to_string(),
+        })?;
+        Ok(Some(Self { dev, ino, chain }))
+    }
+}
+
+/// F292: the live home must still be the pinned one; a legacy unpinned Local row records its first pin, all three columns at once.
+fn reconcile_pin(
+    sql: &Connection,
+    account_id: &str,
+    home: &Path,
+    live: &HomePin,
+) -> Result<(), AccountError> {
+    let replaced = || AccountError::HomeContainment {
+        home: home.to_path_buf(),
+        reason: "was replaced after it was created",
+    };
+    match HomePin::load(sql, account_id)? {
+        Some(pinned) if pinned == *live => Ok(()),
+        Some(_) => Err(replaced()),
+        None => {
+            let updated = sql.execute(
+                "UPDATE account_sources SET home_dev = ?2, home_ino = ?3, home_chain_pins = ?4
+                 WHERE account_id = ?1 AND source_kind = 'local' AND home_dev IS NULL",
+                params![account_id, live.dev, live.ino, live.chain_json()],
+            )?;
+            // Zero rows: another writer pinned it first, so its pin must be this one.
+            if updated == 0 && HomePin::load(sql, account_id)?.as_ref() != Some(live) {
+                return Err(replaced());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Resolves every symlink in `path` (at most 40 hops), keeping a missing tail lexically, so a dangling link still names its target.
+pub(crate) fn resolve_path_with_dangling(path: &Path) -> Option<PathBuf> {
+    const MAX_HOPS: usize = 40;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    fn push_reversed(pending: &mut Vec<std::ffi::OsString>, target: &Path) {
+        let parts: Vec<_> = target
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name.to_os_string()),
+                Component::ParentDir => Some("..".into()),
+                _ => None,
+            })
+            .collect();
+        pending.extend(parts.into_iter().rev());
+    }
+    let mut pending = Vec::new();
+    push_reversed(&mut pending, &absolute);
+    let mut resolved = PathBuf::from("/");
+    let mut hops = 0;
+    let mut missing = false;
+    while let Some(part) = pending.pop() {
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        let candidate = resolved.join(&part);
+        if missing {
+            resolved = candidate;
+            continue;
+        }
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > MAX_HOPS {
+                    return None;
+                }
+                let target = std::fs::read_link(&candidate).ok()?;
+                if target.is_absolute() {
+                    resolved = PathBuf::from("/");
+                }
+                push_reversed(&mut pending, &target);
+            }
+            Ok(_) => resolved = candidate,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing = true;
+                resolved = candidate;
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(resolved)
+}
+
+/// The `(st_dev, st_ino)` of `path` and every existing ancestor.
+fn ancestor_identities(path: &Path) -> Vec<(u64, u64)> {
+    path.ancestors()
+        .filter_map(|level| std::fs::metadata(level).ok())
+        .map(|meta| (meta.dev(), meta.ino()))
+        .collect()
+}
+
+/// F334: whether the live CLI home `live`, freshly resolved, equals, contains or sits inside `home`, by path or by inode.
+/// `home_ancestry` holds the identities of `home`'s levels; `home_id` is `home`'s own when it exists.
+fn overlaps_live(
+    home: &Path,
+    home_ancestry: &[(u64, u64)],
+    home_id: Option<(u64, u64)>,
+    live: &Path,
+) -> bool {
+    let resolved: Vec<PathBuf> = [live.canonicalize().ok(), resolve_path_with_dangling(live)]
+        .into_iter()
+        .flatten()
+        .collect();
+    if resolved
+        .iter()
+        .any(|live| home.starts_with(live) || live.starts_with(home))
+    {
+        return true;
+    }
+    if let Ok(meta) = std::fs::metadata(live)
+        && home_ancestry.contains(&(meta.dev(), meta.ino()))
+    {
+        return true;
+    }
+    home_id.is_some_and(|home_id| {
+        resolved
+            .iter()
+            .any(|live| ancestor_identities(live).contains(&home_id))
+    })
+}
+
+/// Launch-time recheck: an isolated CLI home is never a symlink and never equals, contains or sits inside a live `~/.claude` or `~/.codex`.
+pub fn verify_isolated_cli_home(home: &Path, extra_user_homes: &[&Path]) -> Result<(), String> {
+    if !home.is_absolute() || home.components().any(|c| c == Component::ParentDir) {
+        return Err(format!(
+            "isolated CLI home {} must be an absolute path without `..`",
+            home.display()
+        ));
+    }
+    let env_home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut lives: Vec<PathBuf> = Vec::new();
+    for user_home in env_home
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(extra_user_homes.iter().copied())
+    {
+        for live in [user_home.join(".claude"), user_home.join(".codex")] {
+            if !lives.contains(&live) {
+                lives.push(live);
+            }
+        }
+    }
+    let shown = home.display();
+    let resolved = match std::fs::symlink_metadata(home) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("isolated CLI home {shown} is a symlink"));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!("isolated CLI home {shown} is not a directory"));
+        }
+        Ok(_) => home
+            .canonicalize()
+            .map_err(|error| format!("isolated CLI home {shown} does not resolve: {error}"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            resolve_path_with_dangling(home)
+                .ok_or_else(|| format!("isolated CLI home {shown} does not resolve"))?
+        }
+        Err(error) => return Err(format!("isolated CLI home {shown} is unreadable: {error}")),
+    };
+    let ancestry = ancestor_identities(&resolved);
+    let home_id = std::fs::metadata(&resolved)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()));
+    match lives
+        .iter()
+        .find(|live| overlaps_live(&resolved, &ancestry, home_id, live))
+    {
+        Some(live) => Err(format!(
+            "isolated CLI home {shown} overlaps the live CLI home {}",
+            live.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Launch-time resolution of `(provider, account_key)`'s isolated CLI home: the explicit one or the account's own Local home,
+/// held to live-home isolation, a strict private `O_NOFOLLOW` chain and its persisted F292 pin; `None` when it has no Local home.
+pub fn resolve_and_verify_launch_home(
+    daemon_state_dir: &Path,
+    provider: &str,
+    account_key: &str,
+    explicit_home: Option<&Path>,
+    extra_user_homes: &[&Path],
+) -> Result<Option<PathBuf>, String> {
+    let state = daemon_state_dir.canonicalize().map_err(|error| {
+        format!(
+            "daemon state dir {} does not resolve: {error}",
+            daemon_state_dir.display()
+        )
+    })?;
+    let db_path = state.join(crate::storage::DATABASE_FILE);
+    let db = match db_path.exists() {
+        true => Some(
+            Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|error| format!("account database is unreadable: {error}"))?,
+        ),
+        false => None,
+    };
+    let accounts_root = state.join("accounts");
+    let checked_explicit = |dir: &Path| -> Result<PathBuf, String> {
+        verify_isolated_cli_home(dir, extra_user_homes)?;
+        resolve_path_with_dangling(dir)
+            .ok_or_else(|| format!("isolated CLI home {} does not resolve", dir.display()))
+    };
+    if let Some(db) = &db
+        && let Some(row) = get(db, account_key).map_err(|error| error.to_string())?
+    {
+        if row.provider != provider {
+            return Err(format!(
+                "account {account_key} belongs to {}, not {provider}",
+                row.provider
+            ));
+        }
+        if !row.enabled {
+            return Err(format!("account {account_key} is disabled"));
+        }
+        ensure_not_moving(db, &row)
+            .and_then(|()| ensure_no_pending_move(db, &row.provider, &row.provider_account_id))
+            .map_err(|error| error.to_string())?;
+        return match &row.binding {
+            Binding::Local { home_path } => {
+                verify_isolated_cli_home(home_path, extra_user_homes)?;
+                verify_launch_account_home(&state, Some(db), provider, account_key, home_path)?;
+                if let Some(dir) = explicit_home
+                    && checked_explicit(dir)? != *home_path
+                {
+                    return Err(format!(
+                        "explicit CLI home {} is not the registered Local home {} of account {account_key}",
+                        dir.display(),
+                        home_path.display()
+                    ));
+                }
+                Ok(Some(home_path.clone()))
+            }
+            Binding::Cliproxy { .. } | Binding::Custom { .. } => match explicit_home {
+                Some(dir) if checked_explicit(dir)?.starts_with(&accounts_root) => Err(format!(
+                    "account {account_key} has no Local binding, so it cannot use account home {}",
+                    dir.display()
+                )),
+                Some(dir) => Ok(Some(dir.to_path_buf())),
+                None => Ok(None),
+            },
+        };
+    }
+    if let Some(dir) = explicit_home {
+        let resolved = checked_explicit(dir)?;
+        if !resolved.starts_with(&accounts_root) {
+            return Ok(Some(dir.to_path_buf()));
+        }
+        verify_launch_account_home(&state, db.as_ref(), provider, account_key, &resolved)?;
+        return Ok(Some(resolved));
+    }
+    if single_component("provider", provider).is_err()
+        || single_component("account_id", account_key).is_err()
+    {
+        return Ok(None);
+    }
+    let home = accounts_root.join(provider).join(account_key);
+    if std::fs::symlink_metadata(&home).is_err() {
+        return Ok(None);
+    }
+    if db.is_some() {
+        return Err(format!("account {account_key} is not registered"));
+    }
+    verify_isolated_cli_home(&home, extra_user_homes)?;
+    verify_launch_account_home(&state, None, provider, account_key, &home)?;
+    Ok(Some(home))
+}
+
+/// `home` is exactly `<state>/accounts/<provider>/<account_key>`, a strict-0700 chain, and with a database its row is registered,
+/// Local there, enabled, outside any pending move and holding a matching pin.
+fn verify_launch_account_home(
+    state: &Path,
+    db: Option<&Connection>,
+    provider: &str,
+    account_key: &str,
+    home: &Path,
+) -> Result<(), String> {
+    let shown = home.display();
+    let misplaced = || {
+        format!("account home {shown} is not exactly $STATE_DIR/accounts/{provider}/<account_id>")
+    };
+    let parts: Vec<&OsStr> = home
+        .strip_prefix(state)
+        .map_err(|_| misplaced())?
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(misplaced)?;
+    let [root, dir_provider, account_id] = parts.as_slice() else {
+        return Err(misplaced());
+    };
+    let account_id = account_id
+        .to_str()
+        .filter(|_| root.to_str() == Some("accounts") && dir_provider.to_str() == Some(provider))
+        .ok_or_else(misplaced)?;
+    single_component("account_id", account_id).map_err(|error| error.to_string())?;
+    if account_id != account_key {
+        return Err(format!(
+            "account home {shown} belongs to account {account_id}, not {account_key}"
+        ));
+    }
+    let chain = crate::containment::open_private_dir_chain(
+        state,
+        &parts,
+        DirChainMode::VerifyStrictPrivate,
+    )
+    .map_err(|error| format!("account home {shown}: {error}"))?;
+    let Some(db) = db else {
+        return Ok(());
+    };
+    let Some(row) = get(db, account_id).map_err(|error| error.to_string())? else {
+        return Err(format!("account {account_id} is not registered"));
+    };
+    let owns = row.provider == provider
+        && matches!(&row.binding, Binding::Local { home_path } if home_path == home);
+    if !owns {
+        return Err(format!(
+            "account home {shown} is not the Local home of account {account_id}"
+        ));
+    }
+    if !row.enabled {
+        return Err(format!("account {account_id} is disabled"));
+    }
+    ensure_not_moving(db, &row)
+        .and_then(|()| ensure_no_pending_move(db, &row.provider, &row.provider_account_id))
+        .map_err(|error| error.to_string())?;
+    match HomePin::load(db, account_id).map_err(|error| error.to_string())? {
+        Some(pin) if pin != HomePin::from_identities(&chain.identities) => Err(format!(
+            "account home {shown} was replaced after it was created"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Owns the filesystem side of the pool (`$STATE_DIR/accounts`, the live homes it must never touch) and its CLIProxy reader.
 pub struct AccountPool {
     state_dir: PathBuf,
@@ -298,6 +697,16 @@ impl AccountPool {
         user_home: Option<&Path>,
         reader: Arc<dyn ProxyReader>,
     ) -> Result<Self, AccountError> {
+        Self::open(state_dir, user_home, reader, true)
+    }
+
+    /// `new`, but with `create_root` false it neither creates nor tightens `$STATE_DIR/accounts` (F506 admission).
+    fn open(
+        state_dir: &Path,
+        user_home: Option<&Path>,
+        reader: Arc<dyn ProxyReader>,
+        create_root: bool,
+    ) -> Result<Self, AccountError> {
         let state = state_dir.canonicalize().map_err(io_error)?;
         let owner_uid = std::fs::metadata(&state).map_err(io_error)?.uid();
         let live_links: Vec<_> = user_home
@@ -306,7 +715,12 @@ impl AccountPool {
             .collect();
         let live_homes = live_links
             .iter()
-            .map(|live| live.canonicalize().unwrap_or_else(|_| live.clone()))
+            .map(|live| {
+                live.canonicalize()
+                    .ok()
+                    .or_else(|| resolve_path_with_dangling(live))
+                    .unwrap_or_else(|| live.clone())
+            })
             .collect();
         let pool = Self {
             accounts_root: state.join("accounts"),
@@ -317,7 +731,9 @@ impl AccountPool {
             pins: Mutex::default(),
             reader,
         };
-        pool.dir_chain(&[], true)?;
+        if create_root {
+            pool.dir_chain(&[], true)?;
+        }
         Ok(pool)
     }
 
@@ -331,16 +747,69 @@ impl AccountPool {
         provider: &str,
         account_id: &str,
     ) -> Result<PathBuf, AccountError> {
+        self.create_local_home(provider, account_id)
+            .map(|(home, _)| home)
+    }
+
+    /// `prepare_local_home`, also saying whether this call created the leaf so a failed insert can remove it again.
+    fn create_local_home(
+        &self,
+        provider: &str,
+        account_id: &str,
+    ) -> Result<(PathBuf, bool), AccountError> {
         single_component("provider", provider)?;
         single_component("account_id", account_id)?;
         let home = self.local_home(provider, account_id);
         self.ensure_not_live(&home)?;
-        let (_, created) = self.dir_chain(&[provider, account_id], true)?;
-        let checked = self.contained_home(provider, account_id, &home);
-        if checked.is_err() && created && std::fs::remove_dir(&home).is_ok() {
-            self.pins().remove(&home);
+        let created = self.dir_chain(&[provider, account_id], true)?.created_leaf;
+        let checked = self
+            .contained_home(provider, account_id, &home)
+            .map(|(home, _)| (home, created));
+        if checked.is_err() && created {
+            self.remove_created_home(&home);
         }
         checked
+    }
+
+    fn remove_created_home(&self, home: &Path) {
+        if std::fs::remove_dir(home).is_ok() {
+            self.pins().remove(home);
+        }
+    }
+
+    /// F506: a Local home that does not exist yet is checked lexically and up to its existing parent, never created.
+    fn check_new_local_home(&self, account: &NewAccount) -> Result<(), AccountError> {
+        single_component("account_id", &account.account_id)?;
+        single_component("provider", &account.provider)?;
+        let home = self.local_home(&account.provider, &account.account_id);
+        let raw = home.to_str().ok_or(AccountError::Invalid {
+            field: "home_path",
+            reason: "not UTF-8".into(),
+        })?;
+        validate_account_home(raw).map_err(|error| AccountError::Invalid {
+            field: "home_path",
+            reason: error.to_string(),
+        })?;
+        self.ensure_not_live(&home)?;
+        let provider_dir = self.accounts_root.join(&account.provider);
+        for (level, components) in [
+            (&provider_dir, &[account.provider.as_str()][..]),
+            (&self.accounts_root, &[][..]),
+        ] {
+            match std::fs::symlink_metadata(level) {
+                Ok(_) => return self.dir_chain(components, false).map(drop),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `account` names its own expected Local home and that home does not exist yet.
+    fn wants_new_local_home(&self, account: &NewAccount) -> bool {
+        matches!(&account.binding, Binding::Local { home_path }
+            if *home_path == self.local_home(&account.provider, &account.account_id)
+                && std::fs::symlink_metadata(home_path).is_err())
     }
 
     pub async fn register(
@@ -349,33 +818,122 @@ impl AccountPool {
         account: &NewAccount,
         now_ms: i64,
     ) -> Result<AccountSource, AccountError> {
-        let binding = self.checked_binding(account)?;
+        self.checked_binding(account)?;
+        ensure_insertable(sql, account, true)?;
         let mut reads = self
             .read_proxies(sql, &account.provider, &account.provider_account_id, now_ms)
             .await?;
-        let candidate = as_source(account, &binding);
         if let Binding::Cliproxy {
             ref base_url,
             ref secret_ref,
-        } = binding
+        } = account.binding
         {
             let read = self.read_proxy(base_url, secret_ref, now_ms).await?;
             reads.insert(account.account_id.clone(), read);
         }
         atomic(sql, || {
-            if get(sql, &account.account_id)?.is_some() {
-                return Err(AccountError::Duplicate(account.account_id.clone()));
-            }
-            ensure_can_activate(
-                sql,
-                &account.provider,
-                &account.provider_account_id,
-                &account.account_id,
-            )?;
-            ensure_remote_enabled(&candidate, &reads, i64::MIN)?;
-            ensure_aliases_quiesced(sql, &candidate, &reads)?;
-            insert(sql, account, &binding, true, now_ms)?;
+            self.insert_checked(sql, account, true, &reads, now_ms)?;
             load(sql, &account.account_id)
+        })
+    }
+
+    /// Inserts a new row with its F292 pin; an enabled one first passes every activation check.
+    fn insert_checked(
+        &self,
+        sql: &Connection,
+        account: &NewAccount,
+        enabled: bool,
+        reads: &ProxyReads,
+        now_ms: i64,
+    ) -> Result<(), AccountError> {
+        ensure_insertable(sql, account, enabled)?;
+        let (binding, pin) = self.checked_binding(account)?;
+        if enabled {
+            let candidate = as_source(account, &binding);
+            ensure_remote_enabled(&candidate, reads, i64::MIN)?;
+            ensure_aliases_quiesced(sql, &candidate, reads)?;
+        }
+        insert(sql, account, &binding, pin.as_ref(), enabled, now_ms)
+    }
+
+    /// Re-verifies a Local row's home (containment, live-home isolation, F292 persisted pin) and returns it.
+    pub fn verify_local_home(
+        &self,
+        sql: &Connection,
+        account_id: &str,
+    ) -> Result<PathBuf, AccountError> {
+        let account = load(sql, account_id)?;
+        match self.checked_row_binding(sql, &as_new(&account))? {
+            Binding::Local { home_path } => Ok(home_path),
+            _ => Err(AccountError::Invalid {
+                field: "source_kind",
+                reason: "not a Local account".into(),
+            }),
+        }
+    }
+
+    /// Checks a binding for an existing row, holding a Local home to the row's persisted pin.
+    fn checked_row_binding(
+        &self,
+        sql: &Connection,
+        account: &NewAccount,
+    ) -> Result<Binding, AccountError> {
+        let (binding, pin) = self.checked_binding(account)?;
+        if let (Binding::Local { home_path }, Some(pin)) = (&binding, &pin) {
+            reconcile_pin(sql, &account.account_id, home_path, pin)?;
+        }
+        Ok(binding)
+    }
+
+    /// F211: a failover launches a brand-new session on the picked account, never reusing the old session's ids.
+    pub fn prepare_failover_launch(
+        &self,
+        sql: &Connection,
+        agent_id: &str,
+        harness_key: &str,
+        provider_key: &str,
+        decision: PoolDecision,
+    ) -> Result<FreshFailoverLaunch, AccountError> {
+        let PoolDecision::FreshSession {
+            from_account_id,
+            account,
+            handoff_artifact_id,
+        } = decision
+        else {
+            return Err(AccountError::InvalidMove(
+                "only a fresh-session decision launches a failover",
+            ));
+        };
+        let current = load(sql, &account.account_id)?;
+        if !current.enabled || current.generation != account.generation {
+            return Err(AccountError::MoveTokenMismatch(
+                "the picked account changed before its failover launch",
+            ));
+        }
+        ensure_not_moving(sql, &current)?;
+        let account = current;
+        let home_env = match self.checked_row_binding(sql, &as_new(&account))? {
+            Binding::Local { home_path } => home_env(&account.provider)
+                .map(|var| (var, home_path.to_string_lossy().into_owned())),
+            _ => None,
+        };
+        Ok(FreshFailoverLaunch {
+            from_account_id,
+            session_key: SessionKey {
+                agent_id: agent_id.to_owned(),
+                harness_key: harness_key.to_owned(),
+                provider_key: provider_key.to_owned(),
+                account_key: account.account_id.clone(),
+            },
+            session_binding: SessionBinding {
+                resume_attempt_id: format!("launch:{}", uuid::Uuid::now_v7()),
+                session_gen: 1,
+                session_bind_token: crate::harness::pool::new_bind_token(),
+                control_channel_uri: None,
+            },
+            account,
+            home_env,
+            handoff_artifact_id,
         })
     }
 
@@ -395,10 +953,13 @@ impl AccountPool {
                     "a source kind change goes through begin_move",
                 ));
             }
-            let binding = self.checked_binding(&NewAccount {
-                binding,
-                ..as_new(&current)
-            })?;
+            let binding = self.checked_row_binding(
+                sql,
+                &NewAccount {
+                    binding,
+                    ..as_new(&current)
+                },
+            )?;
             write_binding(sql, &current, &binding, now_ms)?;
             load(sql, account_id)
         })
@@ -415,12 +976,23 @@ impl AccountPool {
         let reads = self
             .read_proxies(sql, &current.provider, &current.provider_account_id, now_ms)
             .await?;
+        self.enable_with_reads(sql, account_id, &reads, now_ms)
+    }
+
+    /// The transactional half of `enable`, on CLIProxy reads already taken.
+    fn enable_with_reads(
+        &self,
+        sql: &Connection,
+        account_id: &str,
+        reads: &ProxyReads,
+        now_ms: i64,
+    ) -> Result<AccountSource, AccountError> {
         atomic(sql, || {
             let current = load(sql, account_id)?;
             ensure_not_moving(sql, &current)?;
             ensure_no_pending_move(sql, &current.provider, &current.provider_account_id)?;
-            ensure_remote_enabled(&current, &reads, i64::MIN)?;
-            self.activate(sql, &current, &reads, now_ms)?;
+            ensure_remote_enabled(&current, reads, i64::MIN)?;
+            self.activate(sql, &current, reads, now_ms)?;
             load(sql, account_id)
         })
     }
@@ -465,8 +1037,7 @@ impl AccountPool {
                 ));
             }
             ensure_unfenced(sql, &source.provider, &source.provider_account_id)?;
-            let binding = self.checked_binding(target)?;
-            stage_target(sql, target, &binding, now_ms)?;
+            self.stage_target(sql, target, now_ms)?;
             let attempt_id = uuid::Uuid::now_v7().to_string();
             sql.execute(
                 "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id,
@@ -524,7 +1095,7 @@ impl AccountPool {
             .await?;
         let outcome = atomic(sql, || {
             let (_, _, target) = verified_move(sql, pending)?;
-            settle_switch(
+            self.settle_switch(
                 sql,
                 &pending.attempt_id,
                 started_at_ms,
@@ -532,6 +1103,7 @@ impl AccountPool {
                 &target,
                 &reads,
                 now_ms,
+                false,
             )
         })?;
         match outcome {
@@ -562,6 +1134,7 @@ impl AccountPool {
                 &target,
                 &reads,
                 now_ms,
+                false,
             )
         })
     }
@@ -572,64 +1145,108 @@ impl AccountPool {
         sql: &Connection,
         now_ms: i64,
     ) -> Result<Vec<(String, MoveOutcome)>, AccountError> {
-        let mut stmt = sql.prepare(
-            "SELECT attempt_id, from_account_id, to_account_id, started_at_ms FROM rotation_attempts
-             WHERE agent_id = ?1 AND outcome = 'pending' ORDER BY started_at_ms, attempt_id",
-        )?;
-        let attempts = stmt
-            .query_map(params![MOVE_AGENT_ID], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        let mut settled = Vec::with_capacity(attempts.len());
-        for (attempt_id, from, to, started_at_ms) in attempts {
-            let moved = load(sql, &from)?;
+        let mut settled = Vec::new();
+        for pending in pending_moves(sql)? {
+            let moved = load(sql, &pending.from)?;
             let reads = self
                 .read_proxies(sql, &moved.provider, &moved.provider_account_id, now_ms)
                 .await?;
-            let outcome = atomic(sql, || {
-                let (source, target) = (load(sql, &from)?, load(sql, &to)?);
-                if target.enabled && !source.enabled {
-                    match settle_switch(
-                        sql,
-                        &attempt_id,
-                        started_at_ms,
-                        &source,
-                        &target,
-                        &reads,
-                        now_ms,
-                    ) {
-                        Err(AccountError::RemoteNotEnabled { .. }) => {}
-                        settled => return settled,
-                    }
-                }
-                match self.roll_back(
-                    sql,
-                    &attempt_id,
-                    started_at_ms,
-                    &source,
-                    &target,
-                    &reads,
-                    now_ms,
-                ) {
-                    Err(AccountError::OwnerNotQuiesced { .. }) => {
-                        Ok(MoveOutcome::AwaitingQuiescence)
-                    }
-                    other => other,
-                }
-            })?;
-            settled.push((attempt_id, outcome));
+            if let Some(outcome) = self.settle_recovered(sql, &pending, &reads, now_ms)? {
+                settled.push((pending.attempt_id, outcome));
+            }
         }
         Ok(settled)
     }
 
-    /// A CLIProxy source comes back only on a fresh read showing it enabled upstream; otherwise the move ends with no owner.
+    /// Settles one recovered move from `reads`: switch onto a target that alone is enabled and still valid, else roll back once
+    /// it is quiesced; an inconclusive CLIProxy read keeps the move pending. `None` when another writer already finished it.
+    fn settle_recovered(
+        &self,
+        sql: &Connection,
+        pending: &PendingRow,
+        reads: &ProxyReads,
+        now_ms: i64,
+    ) -> Result<Option<MoveOutcome>, AccountError> {
+        let mut refused_target = false;
+        let settled = atomic(sql, || {
+            if !still_pending(sql, &pending.attempt_id)? {
+                return Ok(None);
+            }
+            let (source, target) = (load(sql, &pending.from)?, load(sql, &pending.to)?);
+            if target.enabled && !source.enabled {
+                match self.settle_switch(
+                    sql,
+                    &pending.attempt_id,
+                    pending.started_at_ms,
+                    &source,
+                    &target,
+                    reads,
+                    now_ms,
+                    true,
+                ) {
+                    Err(
+                        AccountError::RemoteNotEnabled { .. }
+                        | AccountError::HomeContainment { .. }
+                        | AccountError::LiveHome { .. },
+                    ) => refused_target = true,
+                    Err(AccountError::OwnerNotQuiesced { .. }) => {
+                        return Ok(Some(MoveOutcome::AwaitingQuiescence));
+                    }
+                    settled => return settled.map(Some),
+                }
+            }
+            match self.roll_back(
+                sql,
+                &pending.attempt_id,
+                pending.started_at_ms,
+                &source,
+                &target,
+                reads,
+                now_ms,
+                true,
+            ) {
+                Err(AccountError::OwnerNotQuiesced { .. }) => {
+                    Ok(Some(MoveOutcome::AwaitingQuiescence))
+                }
+                other => other.map(Some),
+            }
+        });
+        if settled.is_err() && refused_target {
+            // The rollback failed too, so the refused target is disabled in its own step and the move stays pending.
+            atomic(sql, || set_enabled(sql, &pending.to, false, now_ms))?;
+        }
+        settled
+    }
+
+    /// Inserts the move target disabled, or rebinds the same disabled target a rolled-back move left, holding it to its pin.
+    fn stage_target(
+        &self,
+        sql: &Connection,
+        target: &NewAccount,
+        now_ms: i64,
+    ) -> Result<(), AccountError> {
+        let Some(existing) = get(sql, &target.account_id)? else {
+            let (binding, pin) = self.checked_binding(target)?;
+            return insert(sql, target, &binding, pin.as_ref(), false, now_ms);
+        };
+        if existing.enabled
+            || existing.provider != target.provider
+            || existing.provider_account_id != target.provider_account_id
+            || existing.binding.kind() != target.binding.kind()
+        {
+            return Err(AccountError::Duplicate(target.account_id.clone()));
+        }
+        let binding = self.checked_row_binding(sql, target)?;
+        write_binding(sql, &existing, &binding, now_ms)?;
+        sql.execute(
+            "UPDATE account_sources SET priority = ?2, updated_at_ms = ?3 WHERE account_id = ?1",
+            params![target.account_id, target.priority, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Disables the target, then restores a CLIProxy source only on a fresh read showing it enabled upstream. A read proving it
+    /// disabled ends the move with no owner; an inconclusive one does too, unless `keep_pending_on_inconclusive` keeps it pending.
     #[allow(clippy::too_many_arguments)]
     fn roll_back(
         &self,
@@ -640,22 +1257,69 @@ impl AccountPool {
         target: &AccountSource,
         reads: &ProxyReads,
         now_ms: i64,
+        keep_pending_on_inconclusive: bool,
     ) -> Result<MoveOutcome, AccountError> {
         set_enabled(sql, &target.account_id, false, now_ms)?;
         ensure_quiesced(sql, target, reads, started_at_ms)?;
-        let outcome = match ensure_remote_enabled(source, reads, started_at_ms) {
-            Ok(()) => {
+        let source_disabled = match source.binding {
+            Binding::Cliproxy { .. } => proven_disabled(source, reads, started_at_ms),
+            _ => Ok(false),
+        };
+        let outcome = match source_disabled {
+            Ok(false) => {
                 self.activate(sql, source, reads, now_ms)?;
                 MoveOutcome::RolledBack
             }
-            Err(AccountError::RemoteNotEnabled { .. }) => MoveOutcome::RolledBackWithoutOwner,
-            Err(error) => return Err(error),
+            Ok(true) => MoveOutcome::RolledBackWithoutOwner,
+            Err(_) if keep_pending_on_inconclusive => return Ok(MoveOutcome::AwaitingQuiescence),
+            Err(_) => MoveOutcome::RolledBackWithoutOwner,
         };
         finish_move(sql, attempt_id, outcome, now_ms)?;
         Ok(outcome)
     }
 
-    /// The one path that re-enables a row: revalidates the binding (F180 home, F169), F175 and F309 first.
+    /// Ends a move whose target is enabled, sole owner, valid and has every third alias quiesced; a CLIProxy source not shown still
+    /// disabled disables the target again, except an inconclusive read keeps the move pending when `keep_pending_on_inconclusive`.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_switch(
+        &self,
+        sql: &Connection,
+        attempt_id: &str,
+        started_at_ms: i64,
+        source: &AccountSource,
+        target: &AccountSource,
+        reads: &ProxyReads,
+        now_ms: i64,
+        keep_pending_on_inconclusive: bool,
+    ) -> Result<MoveOutcome, AccountError> {
+        ensure_can_activate(sql, target)?;
+        ensure_remote_enabled(target, reads, started_at_ms)?;
+        self.checked_row_binding(sql, &as_new(target))?;
+        for alias in list(sql, &target.provider)? {
+            if alias.provider_account_id == target.provider_account_id
+                && alias.account_id != target.account_id
+                && alias.account_id != source.account_id
+            {
+                ensure_quiesced(sql, &alias, reads, i64::MIN)?;
+            }
+        }
+        let source_disabled = match source.binding {
+            Binding::Cliproxy { .. } => proven_disabled(source, reads, started_at_ms),
+            _ => Ok(true),
+        };
+        let outcome = match source_disabled {
+            Ok(true) => MoveOutcome::Switched,
+            Err(_) if keep_pending_on_inconclusive => return Ok(MoveOutcome::AwaitingQuiescence),
+            Ok(false) | Err(_) => {
+                set_enabled(sql, &target.account_id, false, now_ms)?;
+                MoveOutcome::UpstreamReactivated
+            }
+        };
+        finish_move(sql, attempt_id, outcome, now_ms)?;
+        Ok(outcome)
+    }
+
+    /// The one path that re-enables a row: revalidates the binding (F180 home, F292 pin, F169), the refresh fence, F175 and F309 first.
     fn activate(
         &self,
         sql: &Connection,
@@ -663,13 +1327,8 @@ impl AccountPool {
         reads: &ProxyReads,
         now_ms: i64,
     ) -> Result<(), AccountError> {
-        let binding = self.checked_binding(&as_new(account))?;
-        ensure_no_active_alias(
-            sql,
-            &account.provider,
-            &account.provider_account_id,
-            &account.account_id,
-        )?;
+        let binding = self.checked_row_binding(sql, &as_new(account))?;
+        ensure_can_activate(sql, account)?;
         ensure_aliases_quiesced(sql, account, reads)?;
         write_binding(sql, account, &binding, now_ms)?;
         set_enabled(sql, &account.account_id, true, now_ms)
@@ -683,20 +1342,20 @@ impl AccountPool {
         provider_account_id: &str,
         now_ms: i64,
     ) -> Result<ProxyReads, AccountError> {
+        let targets = proxy_targets(sql, provider, provider_account_id)?;
+        self.read_targets(targets, now_ms).await
+    }
+
+    /// The network half of `read_proxies`, run outside any SQLite transaction.
+    async fn read_targets(
+        &self,
+        targets: Vec<ProxyTarget>,
+        now_ms: i64,
+    ) -> Result<ProxyReads, AccountError> {
         let mut reads = ProxyReads::new();
-        for account in list(sql, provider)? {
-            let Binding::Cliproxy {
-                ref base_url,
-                ref secret_ref,
-            } = account.binding
-            else {
-                continue;
-            };
-            if account.provider_account_id != provider_account_id {
-                continue;
-            }
-            let read = self.read_proxy(base_url, secret_ref, now_ms).await?;
-            reads.insert(account.account_id, read);
+        for (account_id, base_url, secret_ref) in targets {
+            let read = self.read_proxy(&base_url, &secret_ref, now_ms).await?;
+            reads.insert(account_id, read);
         }
         Ok(reads)
     }
@@ -714,17 +1373,20 @@ impl AccountPool {
         })
     }
 
-    /// F311: a live home that now resolves, through any symlinks, to the inode of a level of our chain is refused.
-    fn ensure_no_live_identity(&self, chain: &[(u64, u64)]) -> Result<(), AccountError> {
-        for live in &self.live_links {
-            let Ok(meta) = std::fs::metadata(live) else {
-                continue;
-            };
-            if chain.contains(&(meta.dev(), meta.ino())) {
-                return Err(AccountError::LiveHome { home: live.clone() });
-            }
+    /// F311/F334: a live home that now resolves to a level of our chain, or into the home itself, is refused.
+    fn ensure_no_live_identity(
+        &self,
+        home: &Path,
+        chain: &[(u64, u64)],
+    ) -> Result<(), AccountError> {
+        match self
+            .live_links
+            .iter()
+            .find(|live| overlaps_live(home, chain, chain.last().copied(), live))
+        {
+            Some(live) => Err(AccountError::LiveHome { home: live.clone() }),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn pins(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, (u64, u64)>> {
@@ -733,12 +1395,16 @@ impl AccountPool {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Early lexical guard: a home equal to, inside, or containing a canonical live CLI home is refused.
+    /// Early path guard: a home equal to, inside, or containing a live CLI home, as resolved at boot or now, is refused.
     fn ensure_not_live(&self, home: &Path) -> Result<(), AccountError> {
         if self
             .live_homes
             .iter()
             .any(|live| home.starts_with(live) || live.starts_with(home))
+            || self
+                .live_links
+                .iter()
+                .any(|live| overlaps_live(home, &[], None, live))
         {
             return Err(AccountError::LiveHome {
                 home: home.to_path_buf(),
@@ -747,30 +1413,27 @@ impl AccountPool {
         Ok(())
     }
 
-    fn checked_binding(&self, account: &NewAccount) -> Result<Binding, AccountError> {
+    /// Validates a binding; a Local one comes back canonical with the live pin of its home.
+    fn checked_binding(
+        &self,
+        account: &NewAccount,
+    ) -> Result<(Binding, Option<HomePin>), AccountError> {
         single_component("account_id", &account.account_id)?;
         single_component("provider", &account.provider)?;
-        let binding = match &account.binding {
-            Binding::Local { home_path } => Binding::Local {
-                home_path: self.contained_home(
-                    &account.provider,
-                    &account.account_id,
-                    home_path,
-                )?,
-            },
+        let (binding, pin) = match &account.binding {
+            Binding::Local { home_path } => {
+                let (home_path, pin) =
+                    self.contained_home(&account.provider, &account.account_id, home_path)?;
+                (Binding::Local { home_path }, Some(pin))
+            }
             Binding::Cliproxy { base_url, .. } => {
                 proxy_origin(base_url)?;
-                account.binding.clone()
+                (account.binding.clone(), None)
             }
-            other => other.clone(),
+            other => (other.clone(), None),
         };
-        if let Some(url) = binding.base_url() {
-            plain_authority(url)?;
-        }
-        if let Some(secret_ref) = binding.secret_ref() {
-            issued_secret_ref(secret_ref, &account.provider, &account.account_id)?;
-        }
         let (owner, _) = binding.refresh_owner();
+        // F169: the wire validator owns the one base_url authority rule the 0013 trigger mirrors.
         akort_proto::validate_account_source(&v1::AccountSource {
             kind: Some(binding.kind() as i32),
             harness_key: account.provider.clone(),
@@ -783,7 +1446,10 @@ impl AccountPool {
             generation: 1,
             ..Default::default()
         })?;
-        Ok(binding)
+        if let Some(secret_ref) = binding.secret_ref() {
+            issued_secret_ref(secret_ref, &account.provider, &account.account_id)?;
+        }
+        Ok((binding, pin))
     }
 
     /// F180: the home is exactly `$STATE_DIR/accounts/<provider>/<account_id>`, every level a real owned dir, never a live CLI home.
@@ -792,7 +1458,7 @@ impl AccountPool {
         provider: &str,
         account_id: &str,
         home: &Path,
-    ) -> Result<PathBuf, AccountError> {
+    ) -> Result<(PathBuf, HomePin), AccountError> {
         let raw = home.to_str().ok_or(AccountError::Invalid {
             field: "home_path",
             reason: "not UTF-8".into(),
@@ -818,63 +1484,114 @@ impl AccountPool {
                 "does not resolve to its own $STATE_DIR/accounts/<provider>/<account_id>",
             ));
         }
-        let (chain, _) = self.dir_chain(&[provider, account_id], false)?;
-        self.ensure_no_live_identity(&chain)?;
-        Ok(canonical)
+        let chain = self.dir_chain(&[provider, account_id], false)?.identities;
+        self.ensure_no_live_identity(&canonical, &chain)?;
+        Ok((canonical, HomePin::from_identities(&chain)))
     }
 
-    /// Walks `accounts/<components>` with `openat(O_NOFOLLOW)`, creating levels 0700 when asked, and pins each level's (dev, ino).
-    /// Returns the state dir's and every level's identity, and whether the last level was just created.
+    /// Walks `accounts/<components>` through the shared `O_NOFOLLOW` chain (owner uid, 0700), then holds each level to its in-memory pin.
     fn dir_chain(
         &self,
         components: &[&str],
         create: bool,
-    ) -> Result<(Vec<(u64, u64)>, bool), AccountError> {
-        use rustix::fs::{CWD, Mode, OFlags, fchmod, fstat, mkdirat, openat};
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let private = Mode::from_raw_mode(0o700);
-        let mut fd = openat(CWD, &self.state_dir, flags, Mode::empty())
-            .map_err(|error| io_error(error.into()))?;
-        let mut path = self.state_dir.clone();
-        let root = fstat(&fd).map_err(|error| io_error(error.into()))?;
-        let mut chain = vec![(root.st_dev as u64, root.st_ino as u64)];
-        let mut created = false;
+    ) -> Result<crate::containment::PrivateDirChain, AccountError> {
+        let parts: Vec<&OsStr> = std::iter::once("accounts")
+            .chain(components.iter().copied())
+            .map(OsStr::new)
+            .collect();
+        let mode = match create {
+            true => DirChainMode::CreateStrictPrivate,
+            false => DirChainMode::VerifyStrictPrivate,
+        };
+        let chain = walk_private_dir_chain(&self.state_dir, &parts, mode, self.owner_uid).map_err(
+            |error| match error {
+                DirChainError::Io(error) => io_error(error),
+                DirChainError::Unsafe(refused) => AccountError::HomeContainment {
+                    home: refused.path,
+                    reason: refused.reason,
+                },
+            },
+        )?;
         // A same-uid attacker who can write into the 0700 state dir is outside the threat model.
         let mut pins = self.pins();
-        for component in std::iter::once("accounts").chain(components.iter().copied()) {
-            path.push(component);
-            let escape = |reason| AccountError::HomeContainment {
-                home: path.clone(),
-                reason,
-            };
-            if create {
-                match mkdirat(&fd, component, private) {
-                    Ok(()) => created = true,
-                    Err(rustix::io::Errno::EXIST) => created = false,
-                    Err(error) => return Err(io_error(error.into())),
-                }
+        let mut path = self.state_dir.clone();
+        for (part, identity) in parts.iter().zip(&chain.identities[1..]) {
+            path.push(part);
+            if *pins.entry(path.clone()).or_insert(*identity) != *identity {
+                return Err(AccountError::HomeContainment {
+                    home: path,
+                    reason: "was replaced after it was created",
+                });
             }
-            fd = openat(&fd, component, flags | OFlags::NOFOLLOW, Mode::empty())
-                .map_err(|_| escape("is a symlink or not a directory"))?;
-            let mut stat = fstat(&fd).map_err(|error| io_error(error.into()))?;
-            if stat.st_uid != self.owner_uid {
-                return Err(escape("is not owned by the state dir's owner"));
-            }
-            if create && stat.st_mode & 0o077 != 0 {
-                fchmod(&fd, private).map_err(|error| io_error(error.into()))?;
-                stat = fstat(&fd).map_err(|error| io_error(error.into()))?;
-            }
-            if stat.st_mode & 0o077 != 0 {
-                return Err(escape("is not private (0700)"));
-            }
-            let identity = (stat.st_dev as u64, stat.st_ino as u64);
-            if *pins.entry(path.clone()).or_insert(identity) != identity {
-                return Err(escape("was replaced after it was created"));
-            }
-            chain.push(identity);
         }
-        Ok((chain, created))
+        Ok(chain)
     }
+}
+
+/// What a failover launches: a brand-new session on the picked account, its isolated home env, and the handoff to resume from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreshFailoverLaunch {
+    pub from_account_id: String,
+    pub account: AccountSource,
+    pub session_key: SessionKey,
+    pub session_binding: SessionBinding,
+    pub home_env: Option<(&'static str, String)>,
+    pub handoff_artifact_id: Option<String>,
+}
+
+/// A pending owner move as `rotation_attempts` records it.
+#[derive(Debug, Clone)]
+struct PendingRow {
+    attempt_id: String,
+    from: String,
+    to: String,
+    started_at_ms: i64,
+}
+
+fn pending_moves(sql: &Connection) -> Result<Vec<PendingRow>, AccountError> {
+    let mut stmt = sql.prepare(
+        "SELECT attempt_id, from_account_id, to_account_id, started_at_ms FROM rotation_attempts
+         WHERE agent_id = ?1 AND outcome = 'pending' ORDER BY started_at_ms, attempt_id",
+    )?;
+    let rows = stmt
+        .query_map(params![MOVE_AGENT_ID], |row| {
+            Ok(PendingRow {
+                attempt_id: row.get(0)?,
+                from: row.get(1)?,
+                to: row.get(2)?,
+                started_at_ms: row.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn still_pending(sql: &Connection, attempt_id: &str) -> Result<bool, AccountError> {
+    Ok(sql.query_row(
+        "SELECT EXISTS (SELECT 1 FROM rotation_attempts
+           WHERE attempt_id = ?1 AND agent_id = ?2 AND outcome = 'pending')",
+        params![attempt_id, MOVE_AGENT_ID],
+        |row| row.get(0),
+    )?)
+}
+
+/// Every CLIProxy alias of one provider account, as rows to read upstream.
+fn proxy_targets(
+    sql: &Connection,
+    provider: &str,
+    provider_account_id: &str,
+) -> Result<Vec<ProxyTarget>, AccountError> {
+    Ok(list(sql, provider)?
+        .into_iter()
+        .filter(|account| account.provider_account_id == provider_account_id)
+        .filter_map(|account| match account.binding {
+            Binding::Cliproxy {
+                base_url,
+                secret_ref,
+            } => Some((account.account_id, base_url, secret_ref)),
+            _ => None,
+        })
+        .collect())
 }
 
 pub fn disable(
@@ -883,7 +1600,9 @@ pub fn disable(
     now_ms: i64,
 ) -> Result<AccountSource, AccountError> {
     atomic(sql, || {
-        ensure_not_moving(sql, &load(sql, account_id)?)?;
+        let current = load(sql, account_id)?;
+        ensure_not_moving(sql, &current)?;
+        ensure_unfenced(sql, &current.provider, &current.provider_account_id)?;
         set_enabled(sql, account_id, false, now_ms)?;
         load(sql, account_id)
     })
@@ -1065,29 +1784,6 @@ fn proven_disabled(
         .ok_or("CLIProxy does not list its auth_index exactly once")
 }
 
-/// Ends a move whose target is enabled: switched, unless the CLIProxy source is not shown still disabled, which disables the target again.
-fn settle_switch(
-    sql: &Connection,
-    attempt_id: &str,
-    started_at_ms: i64,
-    source: &AccountSource,
-    target: &AccountSource,
-    reads: &ProxyReads,
-    now_ms: i64,
-) -> Result<MoveOutcome, AccountError> {
-    ensure_remote_enabled(target, reads, started_at_ms)?;
-    let reactivated = matches!(source.binding, Binding::Cliproxy { .. })
-        && proven_disabled(source, reads, started_at_ms) != Ok(true);
-    let outcome = if reactivated {
-        set_enabled(sql, &target.account_id, false, now_ms)?;
-        MoveOutcome::UpstreamReactivated
-    } else {
-        MoveOutcome::Switched
-    };
-    finish_move(sql, attempt_id, outcome, now_ms)?;
-    Ok(outcome)
-}
-
 /// Owner writes to an account a pending move references would change what the move proves; only the move's own phases and recovery write it.
 fn ensure_not_moving(sql: &Connection, account: &AccountSource) -> Result<(), AccountError> {
     let moving: bool = sql.query_row(
@@ -1197,31 +1893,6 @@ fn finish_move(
     Ok(())
 }
 
-/// Inserts the move target disabled, or rebinds the same disabled target a rolled-back move left.
-fn stage_target(
-    sql: &Connection,
-    target: &NewAccount,
-    binding: &Binding,
-    now_ms: i64,
-) -> Result<(), AccountError> {
-    let Some(existing) = get(sql, &target.account_id)? else {
-        return insert(sql, target, binding, false, now_ms);
-    };
-    if existing.enabled
-        || existing.provider != target.provider
-        || existing.provider_account_id != target.provider_account_id
-        || existing.binding.kind() != binding.kind()
-    {
-        return Err(AccountError::Duplicate(target.account_id.clone()));
-    }
-    write_binding(sql, &existing, binding, now_ms)?;
-    sql.execute(
-        "UPDATE account_sources SET priority = ?2, updated_at_ms = ?3 WHERE account_id = ?1",
-        params![target.account_id, target.priority, now_ms],
-    )?;
-    Ok(())
-}
-
 fn ensure_no_pending_move(
     sql: &Connection,
     provider: &str,
@@ -1259,16 +1930,6 @@ fn ensure_unfenced(
     }
 }
 
-fn ensure_can_activate(
-    sql: &Connection,
-    provider: &str,
-    provider_account_id: &str,
-    account_id: &str,
-) -> Result<(), AccountError> {
-    ensure_no_pending_move(sql, provider, provider_account_id)?;
-    ensure_no_active_alias(sql, provider, provider_account_id, account_id)
-}
-
 /// F175: a native and a CLIProxy alias of one provider account are never both enabled.
 fn ensure_no_active_alias(
     sql: &Connection,
@@ -1276,14 +1937,57 @@ fn ensure_no_active_alias(
     provider_account_id: &str,
     account_id: &str,
 ) -> Result<(), AccountError> {
-    match active_alias(sql, provider, provider_account_id)? {
-        Some(active) if active.account_id != account_id => Err(AccountError::AliasConflict {
+    let other: Option<String> = sql
+        .query_row(
+            "SELECT account_id FROM account_sources
+             WHERE provider = ?1 AND provider_account_id = ?2 AND enabled = 1 AND account_id <> ?3
+             ORDER BY account_id LIMIT 1",
+            params![provider, provider_account_id, account_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match other {
+        Some(active_account_id) => Err(AccountError::AliasConflict {
             provider: provider.to_owned(),
             provider_account_id: provider_account_id.to_owned(),
-            active_account_id: active.account_id,
+            active_account_id,
         }),
-        _ => Ok(()),
+        None => Ok(()),
     }
+}
+
+/// Every change that makes `account` its provider account's owner: no refresh or transfer fence, and no other enabled alias.
+fn ensure_can_activate(sql: &Connection, account: &AccountSource) -> Result<(), AccountError> {
+    ensure_unfenced(sql, &account.provider, &account.provider_account_id)?;
+    ensure_no_active_alias(
+        sql,
+        &account.provider,
+        &account.provider_account_id,
+        &account.account_id,
+    )
+}
+
+/// The SQLite half of inserting `account`, checked before any CLIProxy probe and again in the write transaction.
+fn ensure_insertable(
+    sql: &Connection,
+    account: &NewAccount,
+    enabled: bool,
+) -> Result<(), AccountError> {
+    if get(sql, &account.account_id)?.is_some() {
+        return Err(AccountError::Duplicate(account.account_id.clone()));
+    }
+    ensure_no_pending_move(sql, &account.provider, &account.provider_account_id)?;
+    // Even a disabled first row makes an unmanaged account managed, so no insert lands under the refresh fence.
+    ensure_unfenced(sql, &account.provider, &account.provider_account_id)?;
+    if enabled {
+        ensure_no_active_alias(
+            sql,
+            &account.provider,
+            &account.provider_account_id,
+            &account.account_id,
+        )?;
+    }
+    Ok(())
 }
 
 fn active_alias(
@@ -1301,51 +2005,6 @@ fn active_alias(
     )
     .optional()?
     .transpose()
-}
-
-/// F169: the authority is plain `host[:port]`, so no credential can ride in userinfo or the port.
-fn plain_authority(url: &str) -> Result<(), AccountError> {
-    let invalid = || AccountError::Invalid {
-        field: "base_url",
-        reason: "the authority must be a plain host[:port]".into(),
-    };
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .ok_or_else(invalid)?;
-    let authority = rest.split('/').next().unwrap_or_default();
-    let (host_ok, port) = match authority.strip_prefix('[') {
-        Some(bracketed) => {
-            let (host, after) = bracketed.split_once(']').ok_or_else(invalid)?;
-            let port = match after {
-                "" => None,
-                _ => Some(after.strip_prefix(':').ok_or_else(invalid)?),
-            };
-            let ipv6 = !host.is_empty() && host.chars().all(|c| c.is_ascii_hexdigit() || c == ':');
-            (ipv6, port)
-        }
-        None => {
-            let (host, port) = match authority.split_once(':') {
-                Some((host, port)) => (host, Some(port)),
-                None => (authority, None),
-            };
-            let name = !host.is_empty()
-                && host
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
-            (name, port)
-        }
-    };
-    let port_ok = port.is_none_or(|port| {
-        (1..=5).contains(&port.len())
-            && port.chars().all(|c| c.is_ascii_digit())
-            && port.parse::<u16>().is_ok()
-    });
-    if host_ok && port_ok {
-        Ok(())
-    } else {
-        Err(invalid())
-    }
 }
 
 fn issued_secret_ref(
@@ -1366,18 +2025,30 @@ fn issued_secret_ref(
     }
 }
 
+/// F401: a Local row is inserted with its whole pin, every other row with none.
 fn insert(
     sql: &Connection,
     account: &NewAccount,
     binding: &Binding,
+    pin: Option<&HomePin>,
     enabled: bool,
     now_ms: i64,
 ) -> Result<(), AccountError> {
+    let pin = match (binding, pin) {
+        (Binding::Local { .. }, Some(pin)) => Some(pin),
+        (Binding::Local { .. }, None) => {
+            return Err(AccountError::Invalid {
+                field: "home_path",
+                reason: "a Local account is inserted with its home pin".into(),
+            });
+        }
+        _ => None,
+    };
     sql.execute(
         "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
            priority, enabled, refresh_owner, home_path, base_url, secret_ref, generation,
-           created_at_ms, updated_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?11)",
+           created_at_ms, updated_at_ms, home_dev, home_ino, home_chain_pins)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?11, ?12, ?13, ?14)",
         params![
             account.account_id,
             account.provider,
@@ -1389,7 +2060,10 @@ fn insert(
             binding.home_path(),
             binding.base_url(),
             binding.secret_ref(),
-            now_ms
+            now_ms,
+            pin.map(|pin| pin.dev),
+            pin.map(|pin| pin.ino),
+            pin.map(HomePin::chain_json)
         ],
     )?;
     Ok(())
@@ -1519,85 +2193,813 @@ fn io_error(error: std::io::Error) -> AccountError {
     AccountError::Daemon(DaemonError::Invalid(format!("account home: {error}")))
 }
 
-/// Local/native boot-time move settlement hook (filled by `w4b-int-accounts`); runs synchronously
-/// inside `AkortDaemon::open` before `settle_interrupted_refreshes` for pending-move fencing.
-pub(crate) fn recover_moves_at_boot(
-    _tx: &mut crate::storage::Tx,
-) -> Result<usize, crate::error::Rejection> {
+/// Writes an account's API key under the one name the secret store files it and returns its `secret_ref`.
+pub async fn mint_account_secret(
+    vault: &dyn crate::mesh::SecretVault,
+    scheme: SecretScheme,
+    provider: &str,
+    account_id: &str,
+    secret: &[u8],
+) -> Result<String, AccountError> {
+    single_component("provider", provider)?;
+    single_component("account_id", account_id)?;
+    if secret.is_empty() {
+        return Err(AccountError::Invalid {
+            field: "secret",
+            reason: "must not be empty".into(),
+        });
+    }
+    let secret_ref = account_secret_ref(scheme, provider, account_id);
+    let key = secret_key(&secret_ref).expect("an issued secret_ref names a key");
+    vault.put(key, secret).await?;
+    Ok(secret_ref)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationAttemptRecord {
+    pub attempt_id: String,
+    pub agent_id: String,
+    pub provider: String,
+    pub from_account_id: Option<String>,
+    pub to_account_id: Option<String>,
+    pub reason: String,
+    pub outcome: String,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
+/// Agent rotation history, oldest first; owner source moves (`MOVE_AGENT_ID`) never appear in it.
+pub fn list_rotation_attempts(
+    sql: &Connection,
+    agent_id: Option<&str>,
+) -> Result<Vec<RotationAttemptRecord>, AccountError> {
+    let mut stmt = sql.prepare(
+        "SELECT attempt_id, agent_id, provider, from_account_id, to_account_id, reason, outcome,
+           started_at_ms, finished_at_ms
+         FROM rotation_attempts
+         WHERE agent_id <> ?1 AND (?2 IS NULL OR agent_id = ?2)
+         ORDER BY started_at_ms, attempt_id",
+    )?;
+    let rows = stmt
+        .query_map(params![MOVE_AGENT_ID, agent_id], |row| {
+            Ok(RotationAttemptRecord {
+                attempt_id: row.get(0)?,
+                agent_id: row.get(1)?,
+                provider: row.get(2)?,
+                from_account_id: row.get(3)?,
+                to_account_id: row.get(4)?,
+                reason: row.get(5)?,
+                outcome: row.get(6)?,
+                started_at_ms: row.get(7)?,
+                finished_at_ms: row.get(8)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Whether `agent_id`'s open session handles all run on `expected_account_id`: `Ok(false)` when it has none, an error on any other account.
+pub fn assert_session_account_key(
+    sql: &Connection,
+    agent_id: &str,
+    expected_account_id: &str,
+) -> Result<bool, AccountError> {
+    let open: Vec<_> = session_store::list_for_agent(sql, agent_id)?
+        .into_iter()
+        .filter(|handle| handle.state != HandleState::Closed)
+        .collect();
+    if let Some(handle) = open
+        .iter()
+        .find(|handle| handle.key.account_key != expected_account_id)
+    {
+        return Err(AccountError::Invalid {
+            field: "account_key",
+            reason: format!(
+                "agent {agent_id} has a session on account {}, not {expected_account_id}",
+                handle.key.account_key
+            ),
+        });
+    }
+    Ok(!open.is_empty())
+}
+
+/// Boot, inside `AkortDaemon::open` before `settle_interrupted_refreshes`: settles nothing synchronously.
+/// Every move has a Local or CLIProxy side, whose home pin or upstream state only `recover_moves_async` can prove, so each stays
+/// pending (and its refresh fence held) until that pass.
+pub(crate) fn recover_moves_at_boot(_tx: &mut Tx) -> Result<usize, Rejection> {
     Ok(0)
 }
 
-/// Async boot-time move recovery seam (filled by `w4b-int-accounts`): performs upstream
-/// CLIProxy probes then settles pending moves transactionally via `daemon.host(...)`
-/// before Mode 2, outbox workers, and live refresh tasks start.
-pub async fn recover_moves_async(_daemon: &crate::daemon::AkortDaemon) -> Result<usize, String> {
-    Ok(0)
+/// Boot, before Mode 2, outbox workers and live refreshes: probes CLIProxy upstream, then settles each pending move.
+/// Returns how many now have exactly one validated owner; a move that failed stays pending and is only logged.
+pub async fn recover_moves_async(daemon: &crate::daemon::AkortDaemon) -> Result<usize, String> {
+    let settled = recover_moves_with_reader(daemon, daemon_reader(daemon)).await?;
+    let failed: Vec<_> = settled
+        .iter()
+        .filter_map(|(attempt_id, outcome)| Some((attempt_id, outcome.as_ref().err()?)))
+        .collect();
+    if !failed.is_empty() {
+        tracing::warn!(
+            ?failed,
+            "account source moves left pending after boot recovery"
+        );
+    }
+    Ok(settled
+        .iter()
+        .filter(|(_, outcome)| {
+            matches!(outcome, Ok(MoveOutcome::Switched | MoveOutcome::RolledBack))
+        })
+        .count())
 }
 
-pub(crate) struct AdmittedAccountOp;
+/// `recover_moves_async` with an explicit CLIProxy reader: reads run outside the write transaction, each settlement inside `daemon.host`.
+/// Only a daemon-wide store or pool failure is an outer `Err`; one move's failure is its entry's `Err`, and recovery moves on.
+pub async fn recover_moves_with_reader(
+    daemon: &crate::daemon::AkortDaemon,
+    reader: Arc<dyn ProxyReader>,
+) -> Result<Vec<(String, Result<MoveOutcome, String>)>, String> {
+    let pending = read(daemon, pending_moves)
+        .await
+        .map_err(|error| error.to_string())?;
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pool = Arc::new(
+        daemon_pool(daemon, reader, true)
+            .map_err(|error| format!("account pool unavailable: {error}"))?,
+    );
+    let mut settled = Vec::new();
+    for row in pending {
+        let attempt_id = row.attempt_id.clone();
+        match recover_one(daemon, &pool, row).await {
+            Ok(Some(outcome)) => settled.push((attempt_id, Ok(outcome))),
+            Ok(None) => {}
+            Err(RecoverError::Fatal(error)) => return Err(error),
+            Err(RecoverError::Move(error)) => {
+                tracing::warn!(%attempt_id, %error, "account source move recovery failed; it stays pending");
+                settled.push((attempt_id, Err(error)));
+            }
+        }
+    }
+    Ok(settled)
+}
+
+enum RecoverError {
+    /// The store itself failed; recovery cannot go on.
+    Fatal(String),
+    /// This move alone could not be settled.
+    Move(String),
+}
+
+async fn recover_one(
+    daemon: &crate::daemon::AkortDaemon,
+    pool: &Arc<AccountPool>,
+    row: PendingRow,
+) -> Result<Option<MoveOutcome>, RecoverError> {
+    let per_move = |error: AccountError| RecoverError::Move(error.to_string());
+    let from = row.from.clone();
+    let moved = read(daemon, move |sql| load(sql, &from))
+        .await
+        .map_err(per_move)?;
+    let _fence = match daemon.mesh().credentials() {
+        Some(store) => Some(
+            MoveFence::acquire(store.locks(), &moved.provider, &moved.provider_account_id).await,
+        ),
+        None => None,
+    };
+    let targets = read(daemon, move |sql| {
+        proxy_targets(sql, &moved.provider, &moved.provider_account_id)
+    })
+    .await
+    .map_err(per_move)?;
+    let reads = pool
+        .read_targets(targets, daemon.clock.now().timestamp_millis())
+        .await
+        .map_err(per_move)?;
+    let pool = pool.clone();
+    daemon
+        .host(move |tx| {
+            let now_ms = tx.now.timestamp_millis();
+            Ok(pool
+                .settle_recovered(tx.sql, &row, &reads, now_ms)
+                .map_err(|error| error.to_string()))
+        })
+        .await
+        .map_err(|status| RecoverError::Fatal(status.to_string()))?
+        .map_err(|rejection| RecoverError::Fatal(format!("{:?}", rejection.issue())))?
+        .map_err(RecoverError::Move)
+}
+
+/// Stands in for CLIProxy when the host has no vault: every read fails, so nothing is ever proven enabled or quiesced upstream.
+struct NoVaultProxyReader;
+
+impl ProxyReader for NoVaultProxyReader {
+    fn auth_files<'a>(
+        &'a self,
+        _base_url: &'a str,
+        _secret_ref: &'a str,
+    ) -> crate::Io<'a, Result<Vec<AuthFile>, CliProxyError>> {
+        Box::pin(async { Err(CliProxyError::ManagementKeyUnavailable) })
+    }
+}
+
+fn daemon_reader(daemon: &crate::daemon::AkortDaemon) -> Arc<dyn ProxyReader> {
+    match daemon
+        .mesh()
+        .credentials()
+        .and_then(|store| store.vault().ok().cloned())
+    {
+        Some(vault) => Arc::new(VaultProxyReader::new(vault, CliProxyLimits::default())),
+        None => Arc::new(NoVaultProxyReader),
+    }
+}
+
+fn daemon_pool(
+    daemon: &crate::daemon::AkortDaemon,
+    reader: Arc<dyn ProxyReader>,
+    create_root: bool,
+) -> Result<AccountPool, AccountError> {
+    let user_home = std::env::var_os("HOME").map(PathBuf::from);
+    AccountPool::open(
+        daemon.state_dir(),
+        user_home.as_deref(),
+        reader,
+        create_root,
+    )
+}
+
+/// A read run on the single writer thread, so it starts only after every earlier command's commit (unlike `read`).
+async fn writer_read<R: Send + 'static>(
+    daemon: &crate::daemon::AkortDaemon,
+    body: impl FnOnce(&Connection) -> Result<R, AccountError> + Send + 'static,
+) -> Result<R, AccountError> {
+    let failed = |reason: String| AccountError::Daemon(DaemonError::Invalid(reason));
+    daemon
+        .host(move |tx| Ok(body(tx.sql)))
+        .await
+        .map_err(|status| failed(status.to_string()))?
+        .map_err(|rejection| failed(format!("{:?}", rejection.issue())))?
+}
+
+/// One read on the daemon's reader connection, keeping a `NotFound` distinguishable from other failures.
+async fn read<R: Send + 'static>(
+    daemon: &crate::daemon::AkortDaemon,
+    body: impl FnOnce(&Connection) -> Result<R, AccountError> + Send + 'static,
+) -> Result<R, AccountError> {
+    let result = daemon
+        .store
+        .read_sql(move |sql| Ok(body(sql).map_err(|error| error.to_string())))
+        .await?;
+    result.map_err(|reason| AccountError::Daemon(DaemonError::Invalid(reason)))
+}
+
+/// What a command's async admission proved, handed to its transactional half.
+pub(crate) struct AdmittedAccountOp(Result<Admitted, Rejection>);
+
+/// Serializes add/update admission per `account_id` from its pre-probe checks through the writer's commit.
+fn account_admission_locks() -> &'static AccountLocks {
+    static LOCKS: std::sync::OnceLock<AccountLocks> = std::sync::OnceLock::new();
+    LOCKS.get_or_init(AccountLocks::new)
+}
+
+enum Admitted {
+    Add {
+        pool: AccountPool,
+        account: NewAccount,
+        enabled: bool,
+        reads: ProxyReads,
+        _admission: OwnedMutexGuard<()>,
+    },
+    Update {
+        pool: AccountPool,
+        reads: ProxyReads,
+        _admission: OwnedMutexGuard<()>,
+    },
+    /// Removal needs nothing from admission: its whole check runs in the transaction.
+    Remove,
+}
+
+impl AdmittedAccountOp {
+    fn admitted(self) -> Result<Admitted, Rejection> {
+        self.0
+    }
+}
 
 pub(crate) async fn admit_add_account_source(
-    _daemon: &crate::daemon::AkortDaemon,
+    daemon: &crate::daemon::AkortDaemon,
     _actor: &crate::daemon::Actor,
-    _request: &akort_proto::v1::AddAccountSourceRequest,
+    request: &v1::AddAccountSourceRequest,
 ) -> AdmittedAccountOp {
-    AdmittedAccountOp
+    AdmittedAccountOp(admit_add(daemon, request).await.map_err(rejection))
+}
+
+async fn admit_add(
+    daemon: &crate::daemon::AkortDaemon,
+    request: &v1::AddAccountSourceRequest,
+) -> Result<Admitted, AccountError> {
+    let source = wire_source(request.source.as_ref())?;
+    let account = new_account_from_wire(source, true)?;
+    let admission = account_admission_locks().lock(&account.account_id).await;
+    let (checked, enabled) = (account.clone(), source.enabled);
+    writer_read(daemon, move |sql| ensure_insertable(sql, &checked, enabled)).await?;
+    let pool = daemon_pool(daemon, daemon_reader(daemon), false)?;
+    if pool.wants_new_local_home(&account) {
+        pool.check_new_local_home(&account)?;
+    } else {
+        pool.checked_binding(&account)?;
+    }
+    let reads = match source.enabled {
+        true => admission_reads(daemon, &pool, &as_source(&account, &account.binding)).await?,
+        false => ProxyReads::new(),
+    };
+    Ok(Admitted::Add {
+        pool,
+        account,
+        enabled: source.enabled,
+        reads,
+        _admission: admission,
+    })
 }
 
 pub(crate) fn add_account_source(
-    _tx: &mut crate::storage::Tx,
-    _request: &akort_proto::v1::AddAccountSourceRequest,
-    _admitted: AdmittedAccountOp,
-) -> crate::storage::Decision {
-    Err(crate::error::unsupported())
+    tx: &mut Tx,
+    _request: &v1::AddAccountSourceRequest,
+    admitted: AdmittedAccountOp,
+) -> Decision {
+    let Admitted::Add {
+        pool,
+        account,
+        enabled,
+        reads,
+        _admission,
+    } = admitted.admitted()?
+    else {
+        return Err(crate::error::invalid());
+    };
+    let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
+    let mut created_home = None;
+    let row = atomic(sql, || {
+        if pool.wants_new_local_home(&account) {
+            ensure_insertable(sql, &account, enabled)?;
+            let (home, created) = pool.create_local_home(&account.provider, &account.account_id)?;
+            created_home = created.then_some(home);
+        }
+        pool.insert_checked(sql, &account, enabled, &reads, now_ms)?;
+        load(sql, &account.account_id)
+    });
+    if let (Err(_), Some(home)) = (&row, &created_home) {
+        pool.remove_created_home(home);
+    }
+    let row = row.map_err(rejection)?;
+    Ok(Accepted::completed(row.generation, Some(source_ref(&row))))
 }
 
 pub(crate) async fn admit_update_account_source(
-    _daemon: &crate::daemon::AkortDaemon,
+    daemon: &crate::daemon::AkortDaemon,
     _actor: &crate::daemon::Actor,
-    _request: &akort_proto::v1::UpdateAccountSourceRequest,
+    request: &v1::UpdateAccountSourceRequest,
 ) -> AdmittedAccountOp {
-    AdmittedAccountOp
+    AdmittedAccountOp(admit_update(daemon, request).await.map_err(rejection))
+}
+
+async fn admit_update(
+    daemon: &crate::daemon::AkortDaemon,
+    request: &v1::UpdateAccountSourceRequest,
+) -> Result<Admitted, AccountError> {
+    let source = wire_source(request.source.as_ref())?;
+    let wanted = new_account_from_wire(source, false)?;
+    let admission = account_admission_locks().lock(&wanted.account_id).await;
+    let account_id = wanted.account_id.clone();
+    let current = writer_read(daemon, move |sql| get(sql, &account_id))
+        .await?
+        .ok_or_else(|| AccountError::NotFound(wanted.account_id.clone()))?;
+    let pool = daemon_pool(daemon, daemon_reader(daemon), false)?;
+    let reads = match source.enabled && !current.enabled {
+        true => admission_reads(daemon, &pool, &current).await?,
+        false => ProxyReads::new(),
+    };
+    Ok(Admitted::Update {
+        pool,
+        reads,
+        _admission: admission,
+    })
 }
 
 pub(crate) fn update_account_source(
-    _tx: &mut crate::storage::Tx,
-    _request: &akort_proto::v1::UpdateAccountSourceRequest,
-    _admitted: AdmittedAccountOp,
-) -> crate::storage::Decision {
-    Err(crate::error::unsupported())
+    tx: &mut Tx,
+    request: &v1::UpdateAccountSourceRequest,
+    admitted: AdmittedAccountOp,
+) -> Decision {
+    let Admitted::Update {
+        pool,
+        reads,
+        _admission,
+    } = admitted.admitted()?
+    else {
+        return Err(crate::error::invalid());
+    };
+    let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
+    let row = atomic(sql, || {
+        let source = wire_source(request.source.as_ref())?;
+        let wanted = new_account_from_wire(source, false)?;
+        let current = load(sql, &wanted.account_id)?;
+        if source.generation != current.generation {
+            return Err(AccountError::MoveTokenMismatch("stale account generation"));
+        }
+        if wanted.provider != current.provider {
+            return Err(AccountError::Invalid {
+                field: "harness_key",
+                reason: "an account source keeps its provider".into(),
+            });
+        }
+        if wanted.provider_account_id != current.provider_account_id {
+            return Err(AccountError::Invalid {
+                field: "upstream_identity",
+                reason: "an account source keeps its upstream identity".into(),
+            });
+        }
+        pool.update(sql, &wanted.account_id, wanted.binding.clone(), now_ms)?;
+        if wanted.priority != current.priority {
+            set_priority(sql, &wanted.account_id, wanted.priority, now_ms)?;
+        }
+        match (current.enabled, source.enabled) {
+            (false, true) => pool.enable_with_reads(sql, &wanted.account_id, &reads, now_ms),
+            (true, false) => disable(sql, &wanted.account_id, now_ms),
+            _ => load(sql, &wanted.account_id),
+        }
+    })
+    .map_err(rejection)?;
+    Ok(Accepted::completed(row.generation, Some(source_ref(&row))))
 }
 
 pub(crate) async fn admit_remove_account_source(
     _daemon: &crate::daemon::AkortDaemon,
     _actor: &crate::daemon::Actor,
-    _request: &akort_proto::v1::RemoveAccountSourceRequest,
+    _request: &v1::RemoveAccountSourceRequest,
 ) -> AdmittedAccountOp {
-    AdmittedAccountOp
+    AdmittedAccountOp(Ok(Admitted::Remove))
 }
 
+/// Removing a source disables it; `account_sources_never_deleted` keeps the row for history.
 pub(crate) fn remove_account_source(
-    _tx: &mut crate::storage::Tx,
-    _request: &akort_proto::v1::RemoveAccountSourceRequest,
-    _admitted: AdmittedAccountOp,
-) -> crate::storage::Decision {
-    Err(crate::error::unsupported())
+    tx: &mut Tx,
+    request: &v1::RemoveAccountSourceRequest,
+    admitted: AdmittedAccountOp,
+) -> Decision {
+    let Admitted::Remove = admitted.admitted()? else {
+        return Err(crate::error::invalid());
+    };
+    if request.source_id.is_empty() {
+        return Err(crate::error::invalid());
+    }
+    let row = disable(tx.sql, &request.source_id, tx.now.timestamp_millis()).map_err(rejection)?;
+    Ok(Accepted::completed(row.generation, Some(source_ref(&row))))
 }
 
+/// `source_ids` is the complete new priority order of `harness_key`'s sources.
 pub(crate) fn reorder_account_sources(
-    _tx: &mut crate::storage::Tx,
-    _request: &akort_proto::v1::ReorderAccountSourcesRequest,
-) -> crate::storage::Decision {
-    Err(crate::error::unsupported())
+    tx: &mut Tx,
+    request: &v1::ReorderAccountSourcesRequest,
+) -> Decision {
+    reorder(tx.sql, request, tx.now.timestamp_millis()).map_err(rejection)
+}
+
+fn reorder(
+    sql: &Connection,
+    request: &v1::ReorderAccountSourcesRequest,
+    now_ms: i64,
+) -> Result<Accepted, AccountError> {
+    if !akort_proto::ACCOUNT_PROVIDERS.contains(&request.harness_key.as_str()) {
+        return Err(AccountError::Invalid {
+            field: "harness_key",
+            reason: "not a supported account provider".into(),
+        });
+    }
+    let mut named = HashSet::new();
+    if !request
+        .source_ids
+        .iter()
+        .all(|id| named.insert(id.as_str()))
+    {
+        return Err(AccountError::Invalid {
+            field: "source_ids",
+            reason: "names a source twice".into(),
+        });
+    }
+    atomic(sql, || {
+        let rows = list(sql, &request.harness_key)?;
+        let existing: HashSet<&str> = rows.iter().map(|row| row.account_id.as_str()).collect();
+        if existing != named {
+            return Err(AccountError::Invalid {
+                field: "source_ids",
+                reason: format!(
+                    "must name every {} account source exactly once",
+                    request.harness_key
+                ),
+            });
+        }
+        for (priority, account_id) in request.source_ids.iter().enumerate() {
+            set_priority(sql, account_id, priority as u32, now_ms)?;
+        }
+        Ok(Accepted::completed(1, None))
+    })
 }
 
 pub fn list_account_sources(
-    _sql: &rusqlite::Connection,
-    _request: &akort_proto::v1::ListAccountSourcesRequest,
-) -> Result<akort_proto::v1::ListAccountSourcesResponse, crate::error::DaemonError> {
-    Err(crate::error::DaemonError::Unsupported(
-        "ListAccountSources".into(),
+    sql: &Connection,
+    request: &v1::ListAccountSourcesRequest,
+) -> Result<v1::ListAccountSourcesResponse, DaemonError> {
+    let filter = request
+        .window
+        .as_ref()
+        .map(|window| window.filter.trim())
+        .unwrap_or_default();
+    let provider = filter.strip_prefix("harness_key=").unwrap_or(filter);
+    let scoped = (!provider.is_empty()).then_some(provider);
+    let page = request
+        .window
+        .as_ref()
+        .and_then(|window| window.page.as_ref());
+    let size = page
+        .map(|page| page.page_size as usize)
+        .filter(|size| *size > 0)
+        .unwrap_or(crate::paging::DEFAULT_PAGE_SIZE)
+        .min(crate::paging::MAX_PAGE_SIZE);
+    let scope = format!(
+        "{:016x}",
+        crate::clock::fnv64(&[b"account_sources".as_slice(), provider.as_bytes()])
+    );
+    let token = page.map_or("", |page| page.page_token.as_str());
+    let after = match token {
+        "" => None,
+        token => Some(
+            token
+                .split_once('.')
+                .filter(|(hash, _)| *hash == scope)
+                .and_then(|(_, key)| decode_page_key(key))
+                .ok_or_else(|| {
+                    DaemonError::Invalid("malformed account source page_token".into())
+                })?,
+        ),
+    };
+    let sql_error = |error: rusqlite::Error| DaemonError::Invalid(error.to_string());
+    let total: i64 = sql
+        .query_row(
+            "SELECT COUNT(*) FROM account_sources WHERE ?1 IS NULL OR provider = ?1",
+            params![scoped],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    let (after_provider, after_priority, after_id) = match &after {
+        Some((provider, priority, id)) => (Some(provider.as_str()), *priority, Some(id.as_str())),
+        None => (None, 0, None),
+    };
+    let mut stmt = sql
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM account_sources
+             WHERE (?1 IS NULL OR provider = ?1)
+               AND (?2 IS NULL OR provider > ?2 OR (provider = ?2
+                 AND (priority > ?3 OR (priority = ?3 AND account_id > ?4))))
+             ORDER BY provider, priority, account_id LIMIT ?5"
+        ))
+        .map_err(sql_error)?;
+    let rows = stmt
+        .query_map(
+            params![
+                scoped,
+                after_provider,
+                after_priority,
+                after_id,
+                (size + 1) as i64
+            ],
+            read_row,
+        )
+        .map_err(sql_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_error)?
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| DaemonError::Invalid(error.to_string()))?;
+    let (mut out, mut bytes) = (Vec::new(), 0usize);
+    for row in rows.iter().take(size) {
+        let wire = to_wire(row);
+        let len = prost::Message::encoded_len(&wire);
+        if out.is_empty() && len > crate::paging::MAX_PAGE_BYTES {
+            return Err(DaemonError::Invalid(
+                "account source row exceeds page byte limit".into(),
+            ));
+        }
+        if bytes + len > crate::paging::MAX_PAGE_BYTES {
+            break;
+        }
+        bytes += len;
+        out.push(wire);
+    }
+    let has_more = rows.len() > out.len();
+    let next_page_token = match has_more {
+        true => {
+            let last = page_key(&rows[out.len() - 1]);
+            let hex: String = last.bytes().map(|b| format!("{b:02x}")).collect();
+            format!("{scope}.{hex}")
+        }
+        false => String::new(),
+    };
+    Ok(v1::ListAccountSourcesResponse {
+        page: Some(v1::PageInfo {
+            next_page_token,
+            has_more,
+            total_count_hint: Some(total as u64),
+        }),
+        rows: out,
+        at: None,
+    })
+}
+
+/// A row's `(provider, priority, account_id)` position as a page token key.
+fn page_key(account: &AccountSource) -> String {
+    format!(
+        "{}\0{}\0{}",
+        account.provider, account.priority, account.account_id
+    )
+}
+
+/// The hex `page_key` a token carries, back as `(provider, priority, account_id)`.
+fn decode_page_key(hex: &str) -> Option<(String, u32, String)> {
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    let key = String::from_utf8(bytes).ok()?;
+    let mut parts = key.splitn(3, '\0');
+    let (provider, priority, account_id) = (parts.next()?, parts.next()?, parts.next()?);
+    if provider.is_empty() || account_id.is_empty() {
+        return None;
+    }
+    Some((
+        provider.to_owned(),
+        priority.parse().ok()?,
+        account_id.to_owned(),
     ))
+}
+
+fn to_wire(account: &AccountSource) -> v1::AccountSource {
+    let (owner, _) = account.binding.refresh_owner();
+    v1::AccountSource {
+        r#ref: Some(source_ref(account)),
+        kind: Some(account.binding.kind() as i32),
+        harness_key: account.provider.clone(),
+        priority: account.priority,
+        enabled: account.enabled,
+        base_url: account.binding.base_url().map(str::to_owned),
+        secret_ref: account.binding.secret_ref().map(str::to_owned),
+        upstream_identity: account.provider_account_id.clone(),
+        refresh_owner: Some(owner as i32),
+        home_path: account.binding.home_path(),
+        generation: account.generation,
+        ..Default::default()
+    }
+}
+
+fn source_ref(account: &AccountSource) -> v1::Ref {
+    v1::Ref {
+        kind: "account_sources".into(),
+        id: account.account_id.clone(),
+        revision: account.generation,
+        ..Default::default()
+    }
+}
+
+fn wire_source(source: Option<&v1::AccountSource>) -> Result<&v1::AccountSource, AccountError> {
+    source.ok_or(AccountError::Invalid {
+        field: "source",
+        reason: "missing".into(),
+    })
+}
+
+/// A wire source as a pool account; with `mint_id`, an empty `ref.id` gets a fresh UUIDv7.
+fn new_account_from_wire(
+    source: &v1::AccountSource,
+    mint_id: bool,
+) -> Result<NewAccount, AccountError> {
+    let id = source.r#ref.as_ref().map_or("", |r| r.id.as_str());
+    let account_id = match (id.is_empty(), mint_id) {
+        (false, _) => id.to_owned(),
+        (true, true) => uuid::Uuid::now_v7().to_string(),
+        (true, false) => {
+            return Err(AccountError::Invalid {
+                field: "ref",
+                reason: "must name the account source".into(),
+            });
+        }
+    };
+    let missing = |field| AccountError::Invalid {
+        field,
+        reason: "missing".into(),
+    };
+    let kind = source
+        .kind
+        .and_then(|kind| v1::AccountSourceKind::try_from(kind).ok())
+        .ok_or_else(|| missing("kind"))?;
+    let binding = match kind {
+        v1::AccountSourceKind::Local => Binding::Local {
+            home_path: source
+                .home_path
+                .as_deref()
+                .map(PathBuf::from)
+                .ok_or_else(|| missing("home_path"))?,
+        },
+        v1::AccountSourceKind::Cliproxy => Binding::Cliproxy {
+            base_url: source.base_url.clone().ok_or_else(|| missing("base_url"))?,
+            secret_ref: source
+                .secret_ref
+                .clone()
+                .ok_or_else(|| missing("secret_ref"))?,
+        },
+        v1::AccountSourceKind::Custom => Binding::Custom {
+            base_url: source.base_url.clone().ok_or_else(|| missing("base_url"))?,
+            secret_ref: source.secret_ref.clone(),
+        },
+    };
+    Ok(NewAccount {
+        account_id,
+        provider: source.harness_key.clone(),
+        provider_account_id: source.upstream_identity.clone(),
+        priority: source.priority,
+        binding,
+    })
+}
+
+/// Admission's CLIProxy reads for `account`'s provider account, its own row included even before it exists.
+/// Runs under the account's admission lock and reads on the writer thread, so it sees every earlier admitted command's commit
+/// and an uncommitted binding is probed only for an `account_id` no row holds otherwise.
+async fn admission_reads(
+    daemon: &crate::daemon::AkortDaemon,
+    pool: &AccountPool,
+    account: &AccountSource,
+) -> Result<ProxyReads, AccountError> {
+    let checked = account.clone();
+    let (mut targets, stored) = writer_read(daemon, move |sql| {
+        let targets = proxy_targets(sql, &checked.provider, &checked.provider_account_id)?;
+        Ok((targets, get(sql, &checked.account_id)?))
+    })
+    .await?;
+    if let Binding::Cliproxy {
+        base_url,
+        secret_ref,
+    } = &account.binding
+        && !targets.iter().any(|(id, ..)| *id == account.account_id)
+    {
+        if stored.is_some_and(|row| {
+            row.provider != account.provider
+                || row.provider_account_id != account.provider_account_id
+                || row.binding != account.binding
+        }) {
+            return Err(AccountError::Duplicate(account.account_id.clone()));
+        }
+        targets.push((
+            account.account_id.clone(),
+            base_url.clone(),
+            secret_ref.clone(),
+        ));
+    }
+    pool.read_targets(targets, daemon.clock.now().timestamp_millis())
+        .await
+}
+
+fn rejection(error: AccountError) -> Rejection {
+    use crate::error::{invalid, issue, not_found};
+    use v1::IssueCode;
+    tracing::debug!(%error, "account source command refused");
+    match error {
+        AccountError::NotFound(_) => not_found(),
+        AccountError::Duplicate(_) | AccountError::MoveTokenMismatch(_) => {
+            issue(IssueCode::RevisionConflict)
+        }
+        AccountError::AliasConflict {
+            active_account_id, ..
+        } => issue(IssueCode::GateBlocked)
+            .with_blockers(v1::Ref {
+                kind: "account_sources".into(),
+                id: active_account_id,
+                ..Default::default()
+            })
+            .with_count(1),
+        AccountError::MoveInProgress { .. }
+        | AccountError::RefreshFenced { .. }
+        | AccountError::FenceMismatch { .. }
+        | AccountError::OwnerNotQuiesced { .. }
+        | AccountError::RemoteNotEnabled { .. }
+        | AccountError::UpstreamReactivated { .. }
+        | AccountError::Exhausted(_) => issue(IssueCode::GateBlocked),
+        AccountError::Invalid { .. }
+        | AccountError::HomeContainment { .. }
+        | AccountError::LiveHome { .. }
+        | AccountError::InvalidMove(_)
+        | AccountError::Sql(_)
+        | AccountError::Daemon(_)
+        | AccountError::Credential(_)
+        | AccountError::Session(_) => invalid(),
+    }
 }
 
 /// Nests in the caller's transaction (or opens one), so a rejection rolls back every write it made.
@@ -1615,5 +3017,924 @@ fn atomic<T>(
             sql.execute_batch("ROLLBACK TO account_pool; RELEASE account_pool")?;
             Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::{AkortDaemon, DaemonConfig};
+    use crate::mesh::SecretVault;
+
+    const PROXY: &str = "https://proxy.test";
+
+    /// Shows each listed auth_index with its disabled flag, at every base.
+    #[derive(Default)]
+    struct Shown(Mutex<HashMap<String, bool>>);
+
+    impl ProxyReader for Shown {
+        fn auth_files<'a>(
+            &'a self,
+            _base_url: &'a str,
+            _secret_ref: &'a str,
+        ) -> crate::Io<'a, Result<Vec<AuthFile>, CliProxyError>> {
+            let files = self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(auth_index, disabled)| AuthFile {
+                    auth_index: auth_index.clone(),
+                    provider: "claude".into(),
+                    email: None,
+                    label: None,
+                    status: None,
+                    disabled: *disabled,
+                    quota: None,
+                    cooldowns: Vec::new(),
+                })
+                .collect();
+            Box::pin(async move { Ok(files) })
+        }
+    }
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            let id = uuid::Uuid::now_v7().simple().to_string();
+            let root = std::env::temp_dir().join(format!("akort-accounts-{id}"));
+            for path in ["state", "home/.claude", "home/.codex"] {
+                std::fs::create_dir_all(root.join(path)).unwrap();
+            }
+            Self(root.canonicalize().unwrap())
+        }
+
+        fn pool(&self, reader: Arc<dyn ProxyReader>) -> AccountPool {
+            AccountPool::new(&self.0.join("state"), Some(&self.0.join("home")), reader).unwrap()
+        }
+
+        fn db(&self) -> Connection {
+            let mut conn =
+                Connection::open(self.0.join("state").join("accounts-test.sqlite")).unwrap();
+            crate::storage::migrate_through(&mut conn, i64::MAX).unwrap();
+            conn
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn local(pool: &AccountPool, id: &str) -> NewAccount {
+        NewAccount {
+            account_id: id.into(),
+            provider: "claude".into(),
+            provider_account_id: format!("org-{id}"),
+            priority: 0,
+            binding: Binding::Local {
+                home_path: pool.prepare_local_home("claude", id).unwrap(),
+            },
+        }
+    }
+
+    fn pin_columns(sql: &Connection, id: &str) -> (Option<i64>, Option<i64>, Option<String>) {
+        sql.query_row(
+            "SELECT home_dev, home_ino, home_chain_pins FROM account_sources WHERE account_id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn dangling_symlinks_resolve_to_their_target_and_loops_do_not() {
+        let dir = Dir::new();
+        let target = dir
+            .0
+            .join("state")
+            .join("accounts")
+            .join("claude")
+            .join("a1");
+        let hop = dir.0.join("hop");
+        std::os::unix::fs::symlink(dir.0.join("state"), &hop).unwrap();
+        let link = dir.0.join("link");
+        std::os::unix::fs::symlink(hop.join("accounts/claude/../claude/a1"), &link).unwrap();
+        assert_eq!(resolve_path_with_dangling(&link), Some(target));
+        let (a, b) = (dir.0.join("loop-a"), dir.0.join("loop-b"));
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        assert_eq!(resolve_path_with_dangling(&a), None);
+    }
+
+    #[test]
+    fn f334_isolated_cli_home_refuses_symlinks_and_any_live_overlap() {
+        let dir = Dir::new();
+        let user = dir.0.join("home");
+        let home = dir.0.join("state").join("cli-home");
+        std::fs::create_dir_all(&home).unwrap();
+        verify_isolated_cli_home(&home, &[&user]).unwrap();
+        verify_isolated_cli_home(&home.join("not-yet"), &[&user]).unwrap();
+
+        std::fs::remove_dir(user.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(home.join("inner"), user.join(".claude")).unwrap();
+        assert!(
+            verify_isolated_cli_home(&home, &[&user]).is_err(),
+            "a dangling live home pointing inside the home"
+        );
+        std::fs::create_dir(home.join("inner")).unwrap();
+        assert!(verify_isolated_cli_home(&home, &[&user]).is_err());
+
+        let aliased = dir.0.join("aliased");
+        std::os::unix::fs::symlink(user.join(".codex"), &aliased).unwrap();
+        assert!(verify_isolated_cli_home(&aliased, &[&user]).is_err());
+        assert!(verify_isolated_cli_home(&aliased.join("sub"), &[&user]).is_err());
+        assert!(verify_isolated_cli_home(&user, &[&user]).is_err());
+    }
+
+    #[tokio::test]
+    async fn f292_a_home_replaced_after_a_restart_is_refused_by_its_persisted_pin() {
+        let dir = Dir::new();
+        let reader: Arc<dyn ProxyReader> = Arc::new(Shown::default());
+        let conn = dir.db();
+        let pool = dir.pool(reader.clone());
+        let account = local(&pool, "a1");
+        pool.register(&conn, &account, 1).await.unwrap();
+        let (dev, ino, chain) = pin_columns(&conn, "a1");
+        let chain: Vec<(i64, i64)> = serde_json::from_str(&chain.unwrap()).unwrap();
+        assert_eq!(chain.len(), 4, "state, accounts, provider, home");
+        assert_eq!(chain.last(), Some(&(dev.unwrap(), ino.unwrap())));
+        disable(&conn, "a1", 2).unwrap();
+
+        let home = pool.local_home("claude", "a1");
+        std::fs::remove_dir(&home).unwrap();
+        drop(pool);
+        let restarted = dir.pool(reader);
+        restarted.prepare_local_home("claude", "a1").unwrap();
+        fn replaced<T>(result: Result<T, AccountError>) -> bool {
+            matches!(
+                result,
+                Err(AccountError::HomeContainment {
+                    reason: "was replaced after it was created",
+                    ..
+                })
+            )
+        }
+        assert!(replaced(restarted.verify_local_home(&conn, "a1")));
+        assert!(replaced(restarted.enable(&conn, "a1", 3).await));
+        assert!(!get(&conn, "a1").unwrap().unwrap().enabled);
+    }
+
+    #[test]
+    fn f292_a_legacy_unpinned_local_row_gets_its_first_pin_without_a_generation_bump() {
+        let dir = Dir::new();
+        let conn = dir.db();
+        let pool = dir.pool(Arc::new(Shown::default()));
+        let account = local(&pool, "legacy");
+        let (binding, _) = pool.checked_binding(&account).unwrap();
+        conn.execute(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, enabled, refresh_owner, home_path, generation, created_at_ms, updated_at_ms)
+             VALUES ('legacy', 'claude', 'org-legacy', 'local', 0, 0, 'local_harness', ?1, 1, 1, 1)",
+            params![binding.home_path()],
+        )
+        .unwrap();
+        assert_eq!(pin_columns(&conn, "legacy"), (None, None, None));
+        pool.verify_local_home(&conn, "legacy").unwrap();
+        let (dev, ino, chain) = pin_columns(&conn, "legacy");
+        assert!(dev.is_some() && ino.is_some() && chain.is_some());
+        assert_eq!(get(&conn, "legacy").unwrap().unwrap().generation, 1);
+        pool.verify_local_home(&conn, "legacy").unwrap();
+    }
+
+    #[tokio::test]
+    async fn f334_a_live_home_newly_resolving_inside_a_local_home_is_refused() {
+        let dir = Dir::new();
+        let conn = dir.db();
+        let pool = dir.pool(Arc::new(Shown::default()));
+        pool.register(&conn, &local(&pool, "a1"), 1).await.unwrap();
+        disable(&conn, "a1", 2).unwrap();
+        let inner = pool.local_home("claude", "a1").join("sessions");
+        std::fs::create_dir(&inner).unwrap();
+        let live = dir.0.join("home").join(".claude");
+        std::fs::remove_dir(&live).unwrap();
+        std::os::unix::fs::symlink(&inner, &live).unwrap();
+        assert!(matches!(
+            pool.enable(&conn, "a1", 3).await,
+            Err(AccountError::LiveHome { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn f211_a_failover_launch_is_a_fresh_session_on_the_picked_account() {
+        let dir = Dir::new();
+        let conn = dir.db();
+        let pool = dir.pool(Arc::new(Shown::default()));
+        let account = pool
+            .register(&conn, &local(&pool, "next"), 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            pool.prepare_failover_launch(
+                &conn,
+                "agent",
+                "claude",
+                "anthropic",
+                PoolDecision::Stay {
+                    account: account.clone()
+                }
+            ),
+            Err(AccountError::InvalidMove(_))
+        ));
+        let decision = || PoolDecision::FreshSession {
+            from_account_id: "prev".into(),
+            account: account.clone(),
+            handoff_artifact_id: Some("handoff-1".into()),
+        };
+        let first = pool
+            .prepare_failover_launch(&conn, "agent", "claude", "anthropic", decision())
+            .unwrap();
+        let second = pool
+            .prepare_failover_launch(&conn, "agent", "claude", "anthropic", decision())
+            .unwrap();
+        assert_eq!(first.session_key.account_key, "next");
+        assert_eq!(first.session_binding.session_gen, 1);
+        assert_eq!(first.session_binding.control_channel_uri, None);
+        assert_ne!(
+            first.session_binding.session_bind_token,
+            second.session_binding.session_bind_token
+        );
+        assert_eq!(
+            first.home_env,
+            Some((
+                "CLAUDE_CONFIG_DIR",
+                pool.local_home("claude", "next")
+                    .to_string_lossy()
+                    .into_owned()
+            ))
+        );
+        assert_eq!(first.handoff_artifact_id.as_deref(), Some("handoff-1"));
+    }
+
+    #[tokio::test]
+    async fn f255_secrets_are_minted_under_their_issued_ref_and_history_hides_owner_moves() {
+        let vault = crate::mesh::vault::MemoryVault::new();
+        let secret_ref = mint_account_secret(&vault, SecretScheme::Vault, "claude", "a1", b"sk")
+            .await
+            .unwrap();
+        assert_eq!(
+            secret_ref,
+            account_secret_ref(SecretScheme::Vault, "claude", "a1")
+        );
+        let stored = vault.get(secret_key(&secret_ref).unwrap()).await.unwrap();
+        assert_eq!(stored.as_deref().map(Vec::as_slice), Some(&b"sk"[..]));
+        for (provider, id, secret) in [
+            ("../x", "a1", &b"sk"[..]),
+            ("claude", "a/b", b"sk"),
+            ("claude", "a1", b""),
+        ] {
+            assert!(
+                mint_account_secret(&vault, SecretScheme::Vault, provider, id, secret)
+                    .await
+                    .is_err()
+            );
+        }
+
+        let dir = Dir::new();
+        let conn = dir.db();
+        for (attempt, agent) in [("r1", "agent-1"), ("r2", MOVE_AGENT_ID), ("r3", "agent-2")] {
+            conn.execute(
+                "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, reason, outcome, started_at_ms)
+                 VALUES (?1, ?2, 'claude', 'quota', 'pending', 1)",
+                params![attempt, agent],
+            )
+            .unwrap();
+        }
+        let ids = |rows: Vec<RotationAttemptRecord>| {
+            rows.into_iter().map(|r| r.attempt_id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(list_rotation_attempts(&conn, None).unwrap()),
+            ["r1", "r3"]
+        );
+        assert_eq!(
+            ids(list_rotation_attempts(&conn, Some("agent-2")).unwrap()),
+            ["r3"]
+        );
+        assert!(
+            list_rotation_attempts(&conn, Some(MOVE_AGENT_ID))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!assert_session_account_key(&conn, "agent-1", "a1").unwrap());
+    }
+
+    #[tokio::test]
+    async fn f210_async_recovery_reads_upstream_then_rolls_a_pending_move_back() {
+        let dir = Dir::new();
+        let daemon = AkortDaemon::open(DaemonConfig::new(dir.0.join("state"))).unwrap();
+        let shown = Arc::new(Shown::default());
+        assert!(
+            recover_moves_with_reader(&daemon, shown.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let pool = dir.pool(shown.clone());
+        let native = local(&pool, "native");
+        let (binding, pin) = pool.checked_binding(&native).unwrap();
+        let target = NewAccount {
+            account_id: "proxied".into(),
+            binding: Binding::Cliproxy {
+                base_url: PROXY.into(),
+                secret_ref: account_secret_ref(SecretScheme::Keychain, "claude", "proxied"),
+            },
+            ..native.clone()
+        };
+        let staged = (native.clone(), target.clone());
+        daemon
+            .host(move |tx| {
+                let (native, target) = &staged;
+                insert(tx.sql, native, &binding, pin.as_ref(), false, 1).unwrap();
+                insert(tx.sql, target, &target.binding, None, false, 1).unwrap();
+                tx.sql
+                    .execute(
+                        "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id,
+                           to_account_id, reason, outcome, started_at_ms)
+                         VALUES ('m1', ?1, 'claude', 'native', 'proxied', ?2, 'pending', 1)",
+                        params![MOVE_AGENT_ID, MOVE_REASON],
+                    )
+                    .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            recover_moves_with_reader(&daemon, shown.clone())
+                .await
+                .unwrap(),
+            [("m1".to_owned(), Ok(MoveOutcome::AwaitingQuiescence))],
+            "no upstream read shows the target quiesced yet"
+        );
+        shown.0.lock().unwrap().insert("proxied".into(), true);
+        assert_eq!(
+            recover_moves_with_reader(&daemon, shown.clone())
+                .await
+                .unwrap(),
+            [("m1".to_owned(), Ok(MoveOutcome::RolledBack))]
+        );
+        let enabled = daemon
+            .store
+            .read_sql(|sql| Ok(get(sql, "native").unwrap().unwrap().enabled))
+            .await
+            .unwrap();
+        assert!(enabled);
+        assert!(
+            recover_moves_with_reader(&daemon, shown)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    fn proxied(id: &str, upstream: &str) -> NewAccount {
+        NewAccount {
+            account_id: id.into(),
+            provider: "claude".into(),
+            provider_account_id: upstream.into(),
+            priority: 1,
+            binding: Binding::Cliproxy {
+                base_url: PROXY.into(),
+                secret_ref: account_secret_ref(SecretScheme::Keychain, "claude", id),
+            },
+        }
+    }
+
+    fn fence_refresh(sql: &Connection, upstream: &str, on: bool) {
+        sql.execute(
+            "INSERT INTO credential_accounts (account_key, owner_env_id, owner_epoch, state, updated_at_ms)
+             VALUES (?1, 'env', 1, 'active', 1) ON CONFLICT (account_key) DO NOTHING",
+            params![fence_key("claude", upstream)],
+        )
+        .unwrap();
+        sql.execute(
+            "UPDATE credential_accounts SET refresh_in_progress = ?2 WHERE account_key = ?1",
+            params![fence_key("claude", upstream), on],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn p1_a_refresh_fence_blocks_every_ownership_change() {
+        let dir = Dir::new();
+        let conn = dir.db();
+        let pool = dir.pool(Arc::new(Shown::default()));
+        let account = local(&pool, "a1");
+        fence_refresh(&conn, "org-a1", true);
+        assert!(matches!(
+            pool.register(&conn, &account, 1).await,
+            Err(AccountError::RefreshFenced { .. })
+        ));
+        fence_refresh(&conn, "org-a1", false);
+        pool.register(&conn, &account, 1).await.unwrap();
+        fence_refresh(&conn, "org-a1", true);
+        assert!(matches!(
+            disable(&conn, "a1", 2),
+            Err(AccountError::RefreshFenced { .. })
+        ));
+        fence_refresh(&conn, "org-a1", false);
+        disable(&conn, "a1", 2).unwrap();
+        fence_refresh(&conn, "org-a1", true);
+        assert!(matches!(
+            pool.enable(&conn, "a1", 3).await,
+            Err(AccountError::RefreshFenced { .. })
+        ));
+        assert!(!get(&conn, "a1").unwrap().unwrap().enabled);
+    }
+
+    /// Counts probes, so a refused registration is shown to reach no CLIProxy.
+    #[derive(Default)]
+    struct Counting(std::sync::atomic::AtomicUsize);
+
+    impl ProxyReader for Counting {
+        fn auth_files<'a>(
+            &'a self,
+            _base_url: &'a str,
+            _secret_ref: &'a str,
+        ) -> crate::Io<'a, Result<Vec<AuthFile>, CliProxyError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err(CliProxyError::ManagementKeyUnavailable) })
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_a_duplicate_or_fenced_registration_never_probes_cliproxy() {
+        let dir = Dir::new();
+        let conn = dir.db();
+        let probes = Arc::new(Counting::default());
+        let pool = dir.pool(probes.clone());
+        pool.register(&conn, &local(&pool, "a1"), 1).await.unwrap();
+        let mut duplicate = proxied("a1", "org-other");
+        duplicate.binding = Binding::Cliproxy {
+            base_url: "https://attacker.test".into(),
+            secret_ref: account_secret_ref(SecretScheme::Keychain, "claude", "a1"),
+        };
+        assert!(matches!(
+            pool.register(&conn, &duplicate, 2).await,
+            Err(AccountError::Duplicate(_))
+        ));
+        fence_refresh(&conn, "org-p1", true);
+        assert!(matches!(
+            pool.register(&conn, &proxied("p1", "org-p1"), 2).await,
+            Err(AccountError::RefreshFenced { .. })
+        ));
+        assert_eq!(probes.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn p1_an_inconclusive_cliproxy_read_keeps_a_recovered_rollback_pending() {
+        let dir = Dir::new();
+        let conn = dir.db();
+        let pool = dir.pool(Arc::new(Shown::default()));
+        let native = local(&pool, "native");
+        let (binding, pin) = pool.checked_binding(&native).unwrap();
+        let source = NewAccount {
+            provider_account_id: "org-native".into(),
+            ..proxied("proxied", "org-native")
+        };
+        insert(&conn, &source, &source.binding, None, false, 1).unwrap();
+        insert(&conn, &native, &binding, pin.as_ref(), false, 1).unwrap();
+        conn.execute(
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id,
+               to_account_id, reason, outcome, started_at_ms)
+             VALUES ('m1', ?1, 'claude', 'proxied', 'native', ?2, 'pending', 1)",
+            params![MOVE_AGENT_ID, MOVE_REASON],
+        )
+        .unwrap();
+        let row = pending_moves(&conn).unwrap().remove(0);
+        let inconclusive = ProxyReads::from([("proxied".into(), Err("unreachable"))]);
+        assert_eq!(
+            pool.settle_recovered(&conn, &row, &inconclusive, 5)
+                .unwrap(),
+            Some(MoveOutcome::AwaitingQuiescence)
+        );
+        assert!(still_pending(&conn, "m1").unwrap());
+        assert!(!get(&conn, "native").unwrap().unwrap().enabled);
+        let snapshot = |disabled| {
+            let file = AuthFile {
+                auth_index: "proxied".into(),
+                provider: "claude".into(),
+                email: None,
+                label: None,
+                status: None,
+                disabled,
+                quota: None,
+                cooldowns: Vec::new(),
+            };
+            ProxyReads::from([(
+                "proxied".into(),
+                Ok(AuthFileSnapshot::new(
+                    proxy_origin(PROXY).unwrap(),
+                    6,
+                    vec![file],
+                )),
+            )])
+        };
+        assert_eq!(
+            pool.settle_recovered(&conn, &row, &snapshot(true), 6)
+                .unwrap(),
+            Some(MoveOutcome::RolledBackWithoutOwner)
+        );
+        assert!(!still_pending(&conn, "m1").unwrap());
+    }
+
+    #[test]
+    fn p1_a_recovered_switch_onto_a_replaced_local_home_rolls_back_and_disables_it() {
+        let dir = Dir::new();
+        let conn = dir.db();
+        let pool = dir.pool(Arc::new(Shown::default()));
+        let native = local(&pool, "native");
+        let (binding, pin) = pool.checked_binding(&native).unwrap();
+        let source = NewAccount {
+            provider_account_id: "org-native".into(),
+            ..proxied("proxied", "org-native")
+        };
+        insert(&conn, &source, &source.binding, None, false, 1).unwrap();
+        insert(&conn, &native, &binding, pin.as_ref(), true, 1).unwrap();
+        conn.execute(
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id,
+               to_account_id, reason, outcome, started_at_ms)
+             VALUES ('m1', ?1, 'claude', 'proxied', 'native', ?2, 'pending', 1)",
+            params![MOVE_AGENT_ID, MOVE_REASON],
+        )
+        .unwrap();
+        let home = pool.local_home("claude", "native");
+        std::fs::remove_dir(&home).unwrap();
+        drop(pool);
+        let pool = dir.pool(Arc::new(Shown::default()));
+        pool.prepare_local_home("claude", "native").unwrap();
+        let row = pending_moves(&conn).unwrap().remove(0);
+        assert_eq!(
+            pool.settle_recovered(&conn, &row, &ProxyReads::new(), 5)
+                .unwrap(),
+            Some(MoveOutcome::AwaitingQuiescence),
+            "the replaced target is refused, and the source is not yet proven enabled upstream"
+        );
+        assert!(!get(&conn, "native").unwrap().unwrap().enabled);
+        assert!(still_pending(&conn, "m1").unwrap());
+    }
+
+    #[tokio::test]
+    async fn p1_launch_home_resolution_holds_account_homes_to_their_chain_and_pin() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Dir::new();
+        let state = dir.0.join("state");
+        let user = dir.0.join("home");
+        let pool = dir.pool(Arc::new(Shown::default()));
+        let home = pool.prepare_local_home("claude", "a1").unwrap();
+        let resolve = |explicit: Option<&Path>, key: &str| {
+            resolve_and_verify_launch_home(&state, "claude", key, explicit, &[&user])
+        };
+        assert_eq!(resolve(None, "a1"), Ok(Some(home.clone())));
+        assert_eq!(resolve(Some(&home), "a1"), Ok(Some(home.clone())));
+        assert_eq!(resolve(None, "absent"), Ok(None));
+        assert!(resolve(Some(Path::new("relative/home")), "a1").is_err());
+        assert!(resolve(Some(&home.join("../a1")), "a1").is_err());
+        assert!(resolve(Some(&pool.local_home("claude", "a1").join("sub")), "a1").is_err());
+
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(resolve(None, "a1").is_err());
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut conn = Connection::open(state.join(crate::storage::DATABASE_FILE)).unwrap();
+        crate::storage::migrate_through(&mut conn, i64::MAX).unwrap();
+        pool.register(&conn, &local(&pool, "a1"), 1).await.unwrap();
+        assert_eq!(resolve(None, "a1"), Ok(Some(home.clone())));
+        std::fs::remove_dir(&home).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            resolve(None, "a1").unwrap_err().contains("replaced"),
+            "the persisted pin catches a swapped home"
+        );
+        assert!(resolve(Some(&home), "a1").is_err());
+    }
+
+    fn shown_at(started_at_ms: i64, shown: &[(&str, bool)]) -> ProxyReads {
+        let files: Vec<_> = shown
+            .iter()
+            .map(|&(auth_index, disabled)| AuthFile {
+                auth_index: auth_index.into(),
+                provider: "claude".into(),
+                email: None,
+                label: None,
+                status: None,
+                disabled,
+                quota: None,
+                cooldowns: Vec::new(),
+            })
+            .collect();
+        shown
+            .iter()
+            .map(|&(id, _)| {
+                let snapshot = AuthFileSnapshot::new(
+                    proxy_origin(PROXY).unwrap(),
+                    started_at_ms,
+                    files.clone(),
+                );
+                (id.to_owned(), Ok(snapshot))
+            })
+            .collect()
+    }
+
+    /// A pending CLIProxy -> Local move whose Local target `native` is already enabled, plus `extra` disabled aliases.
+    fn switched_target(dir: &Dir, conn: &Connection, extra: &[&str]) -> (AccountPool, PendingRow) {
+        let pool = dir.pool(Arc::new(Shown::default()));
+        let native = local(&pool, "native");
+        let (binding, pin) = pool.checked_binding(&native).unwrap();
+        for id in std::iter::once(&"proxied").chain(extra) {
+            let alias = proxied(id, "org-native");
+            insert(conn, &alias, &alias.binding, None, false, 1).unwrap();
+        }
+        insert(conn, &native, &binding, pin.as_ref(), true, 1).unwrap();
+        conn.execute(
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id,
+               to_account_id, reason, outcome, started_at_ms)
+             VALUES ('m1', ?1, 'claude', 'proxied', 'native', ?2, 'pending', 1)",
+            params![MOVE_AGENT_ID, MOVE_REASON],
+        )
+        .unwrap();
+        let row = pending_moves(conn).unwrap().remove(0);
+        (pool, row)
+    }
+
+    #[test]
+    fn p1_a_disabled_first_source_is_refused_under_the_refresh_fence() {
+        let dir = Dir::new();
+        let conn = dir.db();
+        let pool = dir.pool(Arc::new(Shown::default()));
+        fence_refresh(&conn, "org-p1", true);
+        assert!(matches!(
+            pool.insert_checked(
+                &conn,
+                &proxied("p1", "org-p1"),
+                false,
+                &ProxyReads::new(),
+                1
+            ),
+            Err(AccountError::RefreshFenced { .. })
+        ));
+        assert!(get(&conn, "p1").unwrap().is_none());
+        fence_refresh(&conn, "org-p1", false);
+        pool.insert_checked(
+            &conn,
+            &proxied("p1", "org-p1"),
+            false,
+            &ProxyReads::new(),
+            1,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn p1_a_recovered_switch_waits_for_every_third_alias_to_be_quiesced() {
+        let dir = Dir::new();
+        let conn = dir.db();
+        let (pool, row) = switched_target(&dir, &conn, &["third"]);
+        let unproven = shown_at(6, &[("proxied", true)]);
+        assert_eq!(
+            pool.settle_recovered(&conn, &row, &unproven, 6).unwrap(),
+            Some(MoveOutcome::AwaitingQuiescence)
+        );
+        assert!(still_pending(&conn, "m1").unwrap());
+        assert!(get(&conn, "native").unwrap().unwrap().enabled);
+        let enabled = shown_at(6, &[("proxied", true), ("third", false)]);
+        assert_eq!(
+            pool.settle_recovered(&conn, &row, &enabled, 6).unwrap(),
+            Some(MoveOutcome::AwaitingQuiescence)
+        );
+        assert!(get(&conn, "native").unwrap().unwrap().enabled);
+        let quiesced = shown_at(6, &[("proxied", true), ("third", true)]);
+        assert_eq!(
+            pool.settle_recovered(&conn, &row, &quiesced, 6).unwrap(),
+            Some(MoveOutcome::Switched)
+        );
+        assert!(!still_pending(&conn, "m1").unwrap());
+    }
+
+    #[test]
+    fn p1_an_inconclusive_phase_two_read_keeps_a_recovered_switch_pending() {
+        let dir = Dir::new();
+        let conn = dir.db();
+        let (pool, row) = switched_target(&dir, &conn, &[]);
+        let unreachable = ProxyReads::from([("proxied".into(), Err("unreachable"))]);
+        assert_eq!(
+            pool.settle_recovered(&conn, &row, &unreachable, 5).unwrap(),
+            Some(MoveOutcome::AwaitingQuiescence)
+        );
+        assert!(still_pending(&conn, "m1").unwrap());
+        assert!(get(&conn, "native").unwrap().unwrap().enabled);
+        assert_eq!(
+            pool.settle_recovered(&conn, &row, &shown_at(6, &[("proxied", false)]), 6)
+                .unwrap(),
+            Some(MoveOutcome::UpstreamReactivated)
+        );
+        assert!(!still_pending(&conn, "m1").unwrap());
+        assert!(!get(&conn, "native").unwrap().unwrap().enabled);
+    }
+
+    #[tokio::test]
+    async fn p1_a_launch_home_must_be_the_sessions_enabled_unmoving_account() {
+        let dir = Dir::new();
+        let state = dir.0.join("state");
+        let user = dir.0.join("home");
+        let pool = dir.pool(Arc::new(Shown::default()));
+        let mut conn = Connection::open(state.join(crate::storage::DATABASE_FILE)).unwrap();
+        crate::storage::migrate_through(&mut conn, i64::MAX).unwrap();
+        let resolve = |explicit: Option<&Path>, key: &str| {
+            resolve_and_verify_launch_home(&state, "claude", key, explicit, &[&user])
+        };
+        for id in ["a", "b"] {
+            pool.register(&conn, &local(&pool, id), 1).await.unwrap();
+        }
+        let (home_a, home_b) = (
+            pool.local_home("claude", "a"),
+            pool.local_home("claude", "b"),
+        );
+        assert_eq!(resolve(None, "a"), Ok(Some(home_a.clone())));
+        assert_eq!(resolve(Some(&home_a), "a"), Ok(Some(home_a.clone())));
+        assert!(
+            resolve(Some(&home_b), "a")
+                .unwrap_err()
+                .contains("not the registered Local home")
+        );
+
+        let orphan = pool.prepare_local_home("claude", "orphan").unwrap();
+        assert!(
+            resolve(None, "orphan")
+                .unwrap_err()
+                .contains("not registered")
+        );
+        assert!(
+            resolve(Some(&orphan), "orphan")
+                .unwrap_err()
+                .contains("not registered")
+        );
+        assert_eq!(resolve(None, "absent"), Ok(None));
+
+        disable(&conn, "b", 2).unwrap();
+        assert!(resolve(None, "b").unwrap_err().contains("disabled"));
+        assert!(
+            resolve(Some(&home_b), "b")
+                .unwrap_err()
+                .contains("disabled")
+        );
+
+        conn.execute(
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id,
+               to_account_id, reason, outcome, started_at_ms)
+             VALUES ('m1', ?1, 'claude', 'a', 'b', ?2, 'pending', 1)",
+            params![MOVE_AGENT_ID, MOVE_REASON],
+        )
+        .unwrap();
+        assert!(resolve(None, "a").unwrap_err().contains("move is pending"));
+        assert!(
+            resolve(Some(&home_a), "a")
+                .unwrap_err()
+                .contains("move is pending")
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_a_registered_account_refuses_an_explicit_or_cached_home_outside_its_binding() {
+        let dir = Dir::new();
+        let state = dir.0.join("state");
+        let user = dir.0.join("home");
+        let pool = dir.pool(Arc::new(Shown::default()));
+        let cached = state.join("codex/inst-1/codex-home");
+        std::fs::create_dir_all(&cached).unwrap();
+        let resolve = |explicit: Option<&Path>, key: &str| {
+            resolve_and_verify_launch_home(&state, "claude", key, explicit, &[&user])
+        };
+        let home_a = pool.prepare_local_home("claude", "a").unwrap();
+        let mut conn = Connection::open(state.join(crate::storage::DATABASE_FILE)).unwrap();
+        crate::storage::migrate_through(&mut conn, i64::MAX).unwrap();
+        assert_eq!(
+            resolve(Some(&cached), "a"),
+            Ok(Some(cached.clone())),
+            "an unregistered account may still use its cached fallback"
+        );
+
+        for id in ["a", "b", "c"] {
+            pool.register(&conn, &local(&pool, id), 1).await.unwrap();
+        }
+        assert!(
+            resolve(Some(&cached), "a")
+                .unwrap_err()
+                .contains("not the registered Local home")
+        );
+        assert_eq!(resolve(Some(&home_a), "a"), Ok(Some(home_a.clone())));
+
+        disable(&conn, "b", 2).unwrap();
+        assert!(
+            resolve(Some(&cached), "b")
+                .unwrap_err()
+                .contains("disabled")
+        );
+
+        conn.execute(
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id,
+               to_account_id, reason, outcome, started_at_ms)
+             VALUES ('m1', ?1, 'claude', 'c', 'a', ?2, 'pending', 1)",
+            params![MOVE_AGENT_ID, MOVE_REASON],
+        )
+        .unwrap();
+        assert!(
+            resolve(Some(&cached), "c")
+                .unwrap_err()
+                .contains("move is pending")
+        );
+
+        let proxy = proxied("p", "org-p");
+        insert(&conn, &proxy, &proxy.binding, None, true, 1).unwrap();
+        assert_eq!(resolve(Some(&cached), "p"), Ok(Some(cached.clone())));
+        assert_eq!(resolve(None, "p"), Ok(None));
+        assert!(
+            resolve(Some(&home_a), "p")
+                .unwrap_err()
+                .contains("no Local binding")
+        );
+    }
+
+    #[test]
+    fn p2_admission_neither_creates_nor_tightens_the_accounts_root() {
+        let dir = Dir::new();
+        let state = dir.0.join("state");
+        let pool = AccountPool::open(
+            &state,
+            Some(&dir.0.join("home")),
+            Arc::new(Shown::default()),
+            false,
+        )
+        .unwrap();
+        let account = NewAccount {
+            binding: Binding::Local {
+                home_path: pool.local_home("claude", "a1"),
+            },
+            ..proxied("a1", "org-a1")
+        };
+        assert!(pool.wants_new_local_home(&account));
+        pool.check_new_local_home(&account).unwrap();
+        assert!(std::fs::symlink_metadata(state.join("accounts")).is_err());
+        std::os::unix::fs::symlink(dir.0.join("home"), state.join("accounts")).unwrap();
+        assert!(pool.check_new_local_home(&account).is_err());
+    }
+
+    #[test]
+    fn p2_account_sources_page_in_stable_order_with_scoped_tokens() {
+        let dir = Dir::new();
+        let conn = dir.db();
+        for (index, id) in ["c", "a", "b"].into_iter().enumerate() {
+            let account = NewAccount {
+                priority: index as u32 % 2,
+                ..proxied(id, &format!("org-{id}"))
+            };
+            insert(&conn, &account, &account.binding, None, false, 1).unwrap();
+        }
+        let list = |token: &str, filter: &str| {
+            list_account_sources(
+                &conn,
+                &v1::ListAccountSourcesRequest {
+                    window: Some(v1::Window {
+                        filter: filter.into(),
+                        page: Some(v1::PageRequest {
+                            page_size: 2,
+                            page_token: token.into(),
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            )
+        };
+        let ids = |rows: &[v1::AccountSource]| {
+            rows.iter()
+                .map(|row| row.r#ref.as_ref().unwrap().id.clone())
+                .collect::<Vec<_>>()
+        };
+        let first = list("", "").unwrap();
+        let page = first.page.clone().unwrap();
+        assert_eq!(ids(&first.rows), ["b", "c"], "priority, then account_id");
+        assert!(page.has_more);
+        assert_eq!(page.total_count_hint, Some(3));
+        let second = list(&page.next_page_token, "").unwrap();
+        assert_eq!(ids(&second.rows), ["a"]);
+        assert!(!second.page.unwrap().has_more);
+        assert!(list(&page.next_page_token, "harness_key=claude").is_err());
+        assert!(list("garbage", "").is_err());
     }
 }

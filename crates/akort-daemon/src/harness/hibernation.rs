@@ -2536,6 +2536,23 @@ impl Hibernator {
                     Ok(reattached) if self.owner_may_act(&handle.key, claim).await => {
                         terminated(adapter.terminate(&reattached.launch).await)
                     }
+                    Err(ReattachRefused::Mismatch)
+                        if adapter.adapter_key() == "codex"
+                            && self.owner_may_act(&handle.key, claim).await =>
+                    {
+                        match (handle.binding(), handle.external_session_id.as_deref()) {
+                            (Some(binding), Some(external_session_id)) => terminated(
+                                super::adapters::codex::retire_unverified_binding_for_owner(
+                                    self.host.as_ref(),
+                                    &handle.key,
+                                    &binding,
+                                    external_session_id,
+                                )
+                                .await,
+                            ),
+                            _ => RuntimeLiveness::Unknown,
+                        }
+                    }
                     Err(ReattachRefused::Absent) => RuntimeLiveness::Gone,
                     _ => RuntimeLiveness::Unknown,
                 }

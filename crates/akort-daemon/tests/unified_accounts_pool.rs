@@ -3,19 +3,31 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use akort_daemon::Io;
-use akort_daemon::mesh::refresh::AccountLocks;
+use akort_daemon::containment::ContainmentPolicy;
+use akort_daemon::harness::adapters::claude::McpBridge;
+use akort_daemon::harness::pool::{
+    ClaudeCli, ClaudeConfig, LaunchSpec, Prepared, RuntimeAdapter, SessionBinding, SessionKey,
+    TurnAttempt, TurnObserver, TurnOutcome, TurnRequest,
+};
+use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
+use akort_daemon::mesh::credentials::{CredentialConfig, CredentialError};
+use akort_daemon::mesh::refresh::{self, AccountLocks};
+use akort_daemon::mesh::{SecretVault, TokenGrant};
+use akort_daemon::process::ProcfsHost;
 use akort_daemon::routing::accounts::{
-    self, AccountError, AccountPool, AccountSource, Binding, MOVE_AGENT_ID, MoveFence, MoveOutcome,
-    NewAccount, PoolDecision, SecretScheme, account_secret_ref, fence_key, home_env,
+    self, AccountError, AccountPool, AccountSource, Binding, MOVE_AGENT_ID, MOVE_REASON, MoveFence,
+    MoveOutcome, NewAccount, PoolDecision, SecretScheme, account_secret_ref, fence_key, home_env,
 };
 use akort_daemon::routing::cliproxy::{AuthFile, ProxyReader};
 use akort_daemon::storage::migrate_through;
+use akort_daemon::{AkortDaemon, DaemonConfig, v1};
 use common::TestDir;
+use common::mesh::{FakeBootClock, FakeTokenEndpoint, MemoryVault};
 use rusqlite::{Connection, params};
 
 const NOW: i64 = 1_800_000_000_000;
@@ -30,11 +42,16 @@ struct StubProxy {
     failing: Mutex<Vec<String>>,
     after: Mutex<Vec<(usize, &'static str, Option<bool>)>>,
     hooks: Mutex<Vec<(usize, Hook)>>,
+    provider: Mutex<Option<String>>,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
 
 impl StubProxy {
+    fn provider(&self, provider: &str) {
+        *self.provider.lock() = Some(provider.to_owned());
+    }
+
     fn show(&self, auth_index: &str, disabled: bool) {
         self.show_at(PROXY, auth_index, disabled);
     }
@@ -102,6 +119,11 @@ impl ProxyReader for StubProxy {
         if self.failing.lock().iter().any(|base| base == base_url) {
             return Box::pin(async { Err(CliProxyError::Transport) });
         }
+        let provider = self
+            .provider
+            .lock()
+            .clone()
+            .unwrap_or_else(|| "claude".into());
         let files = self
             .shown
             .lock()
@@ -109,7 +131,7 @@ impl ProxyReader for StubProxy {
             .filter(|((base, _), _)| base == base_url)
             .map(|((_, auth_index), disabled)| AuthFile {
                 auth_index: auth_index.clone(),
-                provider: "claude".into(),
+                provider: provider.clone(),
                 email: Some("org-1@example.test".into()),
                 label: None,
                 status: None,
@@ -1559,9 +1581,11 @@ async fn f311_a_dangling_live_home_symlink_target_is_never_prepared() {
 // ---- CLIProxy integration tests: reserved for the lead once routing/cliproxy.rs lands ----
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use akort_daemon::routing::cliproxy::{
     CliProxyClient, CliProxyError, CliProxyLimits, EpochSecs, MANAGEMENT_AUTH_FILES_PATH,
+    VaultProxyReader,
 };
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1611,6 +1635,33 @@ async fn stub(status: u16, body: String) -> Stub {
         }
     });
     Stub { base, requests }
+}
+
+async fn counting_stub(hits: Arc<AtomicUsize>, body: String) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match socket.read(&mut byte).await {
+                        Ok(1) => head.push(byte[0]),
+                        _ => return,
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    base
 }
 
 fn client(base: &str, limits: CliProxyLimits) -> CliProxyClient {
@@ -2122,4 +2173,2059 @@ async fn f326_a_completion_racing_a_finalized_abort_fails() {
     assert_eq!(attempt_outcome(&conn, &pending.attempt_id), "failed");
     assert!(row(&conn, "native").enabled && !row(&conn, "proxied").enabled);
     assert_eq!(enabled_owners(&conn, "org-1"), 1);
+}
+
+// ---- Wave 2B integration suite: durable fences, boot recovery, pins, live-home overlap, secrets, failover ----
+
+fn daemon_db(daemon: &AkortDaemon) -> Connection {
+    let conn = Connection::open(daemon.database_path()).expect("open daemon db");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    conn
+}
+
+fn open_pool_daemon(env: &Env, provider_vault: &Arc<MemoryVault>) -> Arc<AkortDaemon> {
+    let vault: Arc<dyn SecretVault> = provider_vault.clone();
+    let at = chrono::DateTime::from_timestamp_millis(NOW + 1_000_000).expect("test clock");
+    AkortDaemon::open(
+        DaemonConfig::new(&env.state)
+            .with_environment("env-pool", "env-pool")
+            .with_clock(Arc::new(akort_daemon::clock::ManualClock::new(at)))
+            .with_mesh_clock(Arc::new(FakeBootClock::new(NOW)))
+            .with_credentials(CredentialConfig {
+                vault: Some(vault),
+                token_endpoint: None,
+            }),
+    )
+    .expect("open daemon")
+}
+
+fn pin_columns(conn: &Connection, id: &str) -> (Option<i64>, Option<i64>, Option<String>) {
+    conn.query_row(
+        "SELECT home_dev, home_ino, home_chain_pins FROM account_sources WHERE account_id = ?1",
+        params![id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .expect("pin query")
+}
+
+fn refresh_in_progress(conn: &Connection, account_key: &str) -> i64 {
+    conn.query_row(
+        "SELECT refresh_in_progress FROM credential_accounts WHERE account_key = ?1",
+        params![account_key],
+        |row| row.get(0),
+    )
+    .expect("credential account row")
+}
+
+fn token_grant(access: &str, refresh_token: Option<&str>, expires_at_ms: i64) -> TokenGrant {
+    TokenGrant {
+        access_token: Zeroizing::new(access.as_bytes().to_vec()),
+        refresh_token: refresh_token.map(|token| Zeroizing::new(token.as_bytes().to_vec())),
+        expires_at_ms,
+    }
+}
+
+struct HookVault {
+    inner: Arc<MemoryVault>,
+    on_get: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+}
+
+impl HookVault {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: MemoryVault::new(),
+            on_get: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn arm_on_get(&self, hook: impl FnOnce() + Send + 'static) {
+        self.on_get.lock().push(Box::new(hook));
+    }
+}
+
+impl SecretVault for HookVault {
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        secret: &'a [u8],
+    ) -> Io<'a, Result<(), akort_daemon::DaemonError>> {
+        let inner = self.inner.clone();
+        Box::pin(async move { inner.put(key, secret).await })
+    }
+
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> Io<'a, Result<Option<Zeroizing<Vec<u8>>>, akort_daemon::DaemonError>> {
+        let hook = {
+            let mut hooks = self.on_get.lock();
+            (!hooks.is_empty()).then(|| hooks.remove(0))
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        let inner = self.inner.clone();
+        Box::pin(async move { inner.get(key).await })
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> Io<'a, Result<(), akort_daemon::DaemonError>> {
+        let inner = self.inner.clone();
+        Box::pin(async move { inner.delete(key).await })
+    }
+}
+
+#[tokio::test]
+async fn f249_refresh_account_is_fenced_by_pending_moves_and_non_local_owners() {
+    // Enabled Local owner: refresh proceeds and reaches the token endpoint.
+    let env = Env::new("pool-f249-local");
+    env.proxy.provider("opencode");
+    let vault = HookVault::new();
+    let endpoint = FakeTokenEndpoint::new();
+    let vault_trait: Arc<dyn SecretVault> = vault.clone();
+    let daemon = AkortDaemon::open(
+        DaemonConfig::new(&env.state)
+            .with_environment("env-f249", "env-f249")
+            .with_clock(common::clock())
+            .with_mesh_clock(Arc::new(FakeBootClock::new(NOW)))
+            .with_credentials(CredentialConfig {
+                vault: Some(vault_trait),
+                token_endpoint: Some(endpoint.clone()),
+            }),
+    )
+    .expect("open daemon");
+    let conn = daemon_db(&daemon);
+    let pool = AccountPool::new(&env.state, Some(&env.home), env.proxy.clone()).expect("pool");
+    let local = NewAccount {
+        account_id: "local-acct".into(),
+        provider: "opencode".into(),
+        provider_account_id: "org-1".into(),
+        priority: 0,
+        binding: Binding::Local {
+            home_path: pool.prepare_local_home("opencode", "local-acct").unwrap(),
+        },
+    };
+    pool.register(&conn, &local, NOW).await.unwrap();
+    refresh::authorize_account(
+        &daemon,
+        "opencode:org-1",
+        v1::CredentialGrantKind::OauthLease,
+        token_grant("at-1", Some("rt-1"), 0),
+    )
+    .await
+    .unwrap();
+
+    endpoint.grant("at-2", Some("rt-2"), NOW + 3_600_000);
+    refresh::refresh_account(&daemon, "opencode:org-1")
+        .await
+        .expect("enabled local owner refreshes");
+    assert_eq!(
+        endpoint.calls(),
+        vec![("opencode:org-1".to_owned(), b"rt-1".to_vec())]
+    );
+    assert_eq!(refresh_in_progress(&conn, "opencode:org-1"), 0);
+    assert!(vault.inner.contains("akort/cred/opencode:org-1/access"));
+    assert!(vault.inner.contains("akort/cred/opencode:org-1/refresh"));
+
+    // Pending move: refresh is refused before the token endpoint and leaves no refresh marker.
+    let locks = AccountLocks::new();
+    let proxied = NewAccount {
+        account_id: "proxy-acct".into(),
+        provider: "opencode".into(),
+        provider_account_id: "org-1".into(),
+        priority: 0,
+        binding: Binding::Cliproxy {
+            base_url: PROXY.into(),
+            secret_ref: account_secret_ref(SecretScheme::Keychain, "opencode", "proxy-acct"),
+        },
+    };
+    let pending = pool
+        .begin_move(
+            &conn,
+            MoveFence::acquire(&locks, "opencode", "org-1").await,
+            "local-acct",
+            &proxied,
+            NOW + 10,
+        )
+        .unwrap();
+    let calls_before = endpoint.calls().len();
+    assert!(matches!(
+        refresh::refresh_account(&daemon, "opencode:org-1").await,
+        Err(CredentialError::TransferInProgress)
+    ));
+    assert_eq!(
+        endpoint.calls().len(),
+        calls_before,
+        "a fenced refresh never reaches the token endpoint"
+    );
+    assert_eq!(refresh_in_progress(&conn, "opencode:org-1"), 0);
+    assert!(matches!(
+        accounts::refresh_owner(&conn, "opencode", "org-1"),
+        Err(AccountError::MoveInProgress { .. })
+    ));
+
+    // Finish the move with a clean rollback, then disable the owner: zero pending moves, zero enabled owners.
+    env.proxy.show("proxy-acct", true);
+    assert_eq!(
+        pool.abort_move(&conn, &pending, NOW + 11).await.unwrap(),
+        MoveOutcome::RolledBack
+    );
+    drop(pending);
+    let pending_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM rotation_attempts WHERE outcome = 'pending'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending_count, 0);
+    accounts::disable(&conn, "local-acct", NOW + 12).unwrap();
+    let calls_before = endpoint.calls().len();
+    assert!(matches!(
+        refresh::refresh_account(&daemon, "opencode:org-1").await,
+        Err(CredentialError::TransferInProgress)
+    ));
+    assert_eq!(endpoint.calls().len(), calls_before);
+    assert_eq!(refresh_in_progress(&conn, "opencode:org-1"), 0);
+
+    // set_marker re-checks the fence atomically: a pending move inserted after the token read but
+    // before the marker commits still refuses the refresh and leaves no marker.
+    pool.enable(&conn, "local-acct", NOW + 13).await.unwrap();
+    let db = daemon.database_path().to_path_buf();
+    vault.arm_on_get(move || {
+        let side = Connection::open(&db).unwrap();
+        side.execute(
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id,
+               to_account_id, reason, outcome, started_at_ms)
+             VALUES ('marker-race', ?1, 'opencode', 'local-acct', 'proxy-acct', ?2, 'pending', 1)",
+            params![MOVE_AGENT_ID, MOVE_REASON],
+        )
+        .unwrap();
+    });
+    let calls_before = endpoint.calls().len();
+    assert!(matches!(
+        refresh::refresh_account(&daemon, "opencode:org-1").await,
+        Err(CredentialError::TransferInProgress)
+    ));
+    assert_eq!(endpoint.calls().len(), calls_before);
+    assert_eq!(refresh_in_progress(&conn, "opencode:org-1"), 0);
+    assert!(matches!(
+        accounts::refresh_owner(&conn, "opencode", "org-1"),
+        Err(AccountError::MoveInProgress { .. })
+    ));
+    daemon.shutdown();
+
+    // CLIProxy owner: refresh belongs to CLIProxy, so the mesh refresh is denied.
+    let env = Env::new("pool-f249-proxy");
+    env.proxy.provider("opencode");
+    env.proxy.show("proxy-acct", false);
+    let vault = MemoryVault::new();
+    let endpoint = FakeTokenEndpoint::new();
+    let vault_trait: Arc<dyn SecretVault> = vault.clone();
+    let daemon = AkortDaemon::open(
+        DaemonConfig::new(&env.state)
+            .with_environment("env-f249p", "env-f249p")
+            .with_clock(common::clock())
+            .with_mesh_clock(Arc::new(FakeBootClock::new(NOW)))
+            .with_credentials(CredentialConfig {
+                vault: Some(vault_trait),
+                token_endpoint: Some(endpoint.clone()),
+            }),
+    )
+    .expect("open daemon");
+    let conn = daemon_db(&daemon);
+    let pool = AccountPool::new(&env.state, Some(&env.home), env.proxy.clone()).expect("pool");
+    pool.register(
+        &conn,
+        &NewAccount {
+            account_id: "proxy-acct".into(),
+            provider: "opencode".into(),
+            provider_account_id: "org-2".into(),
+            priority: 0,
+            binding: Binding::Cliproxy {
+                base_url: PROXY.into(),
+                secret_ref: account_secret_ref(SecretScheme::Keychain, "opencode", "proxy-acct"),
+            },
+        },
+        NOW,
+    )
+    .await
+    .unwrap();
+    refresh::authorize_account(
+        &daemon,
+        "opencode:org-2",
+        v1::CredentialGrantKind::OauthLease,
+        token_grant("at-1", Some("rt-1"), 0),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        refresh::refresh_account(&daemon, "opencode:org-2").await,
+        Err(CredentialError::Denied(_))
+    ));
+    assert!(endpoint.calls().is_empty());
+    assert_eq!(refresh_in_progress(&conn, "opencode:org-2"), 0);
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn f210_boot_keeps_cliproxy_moves_fenced_and_async_recovery_settles_exactly_one_owner() {
+    // Phase-1 crash: both sides disabled and a pending move; boot leaves it fenced for async proof.
+    let env = Env::new("pool-f210-phase1");
+    let vault = MemoryVault::new();
+    let locks = AccountLocks::new();
+    let attempt;
+    {
+        let daemon = open_pool_daemon(&env, &vault);
+        let conn = daemon_db(&daemon);
+        let pool = AccountPool::new(&env.state, Some(&env.home), env.proxy.clone()).unwrap();
+        pool.register(&conn, &local(&pool, "native", "org-1", 0), NOW)
+            .await
+            .unwrap();
+        let pending = pool
+            .begin_move(
+                &conn,
+                fence(&locks, "org-1").await,
+                "native",
+                &proxy("proxied", "org-1", 0),
+                NOW + 1,
+            )
+            .unwrap();
+        attempt = pending.attempt_id.clone();
+        assert_eq!(enabled_owners(&conn, "org-1"), 0);
+        drop(pending);
+        daemon.shutdown();
+    }
+
+    let daemon = open_pool_daemon(&env, &vault);
+    let conn = daemon_db(&daemon);
+    assert_eq!(attempt_outcome(&conn, &attempt), "pending");
+    assert_eq!(enabled_owners(&conn, "org-1"), 0);
+    assert!(matches!(
+        accounts::refresh_owner(&conn, "claude", "org-1"),
+        Err(AccountError::MoveInProgress { .. })
+    ));
+    let reader: Arc<dyn ProxyReader> = env.proxy.clone();
+    env.proxy.show("proxied", false);
+    assert_eq!(
+        accounts::recover_moves_with_reader(&daemon, reader.clone())
+            .await
+            .unwrap(),
+        vec![(attempt.clone(), Ok(MoveOutcome::AwaitingQuiescence))]
+    );
+    assert_eq!(attempt_outcome(&conn, &attempt), "pending");
+    assert_eq!(enabled_owners(&conn, "org-1"), 0);
+    env.proxy.show("proxied", true);
+    assert_eq!(
+        accounts::recover_moves_with_reader(&daemon, reader)
+            .await
+            .unwrap(),
+        vec![(attempt, Ok(MoveOutcome::RolledBack))]
+    );
+    assert!(row(&conn, "native").enabled && !row(&conn, "proxied").enabled);
+    assert_eq!(enabled_owners(&conn, "org-1"), 1);
+    daemon.shutdown();
+
+    // Phase-2 crash: target alone enabled; async recovery switches once CLIProxy proves source disabled.
+    let env = Env::new("pool-f210-phase2");
+    let vault = MemoryVault::new();
+    let locks = AccountLocks::new();
+    let attempt;
+    {
+        let daemon = open_pool_daemon(&env, &vault);
+        let conn = daemon_db(&daemon);
+        env.proxy.show("proxied", false);
+        let pool = AccountPool::new(&env.state, Some(&env.home), env.proxy.clone()).unwrap();
+        pool.register(&conn, &proxy("proxied", "org-1", 0), NOW)
+            .await
+            .unwrap();
+        let pending = pool
+            .begin_move(
+                &conn,
+                fence(&locks, "org-1").await,
+                "proxied",
+                &local(&pool, "native", "org-1", 0),
+                NOW + 1,
+            )
+            .unwrap();
+        attempt = pending.attempt_id.clone();
+        conn.execute(
+            "UPDATE account_sources SET enabled = 1 WHERE account_id = 'native'",
+            [],
+        )
+        .unwrap();
+        drop(pending);
+        daemon.shutdown();
+    }
+
+    let daemon = open_pool_daemon(&env, &vault);
+    let conn = daemon_db(&daemon);
+    assert_eq!(attempt_outcome(&conn, &attempt), "pending");
+    assert_eq!(enabled_owners(&conn, "org-1"), 1);
+    let reader: Arc<dyn ProxyReader> = env.proxy.clone();
+    env.proxy.show("proxied", true);
+    assert_eq!(
+        accounts::recover_moves_with_reader(&daemon, reader)
+            .await
+            .unwrap(),
+        vec![(attempt.clone(), Ok(MoveOutcome::Switched))]
+    );
+    assert_eq!(attempt_outcome(&conn, &attempt), "switched");
+    assert!(row(&conn, "native").enabled && !row(&conn, "proxied").enabled);
+    assert_eq!(enabled_owners(&conn, "org-1"), 1);
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn p1_refresh_marker_fences_all_account_ownership_mutations() {
+    let env = Env::new("pool-p1-fence");
+    env.proxy.provider("claude");
+    let vault = MemoryVault::new();
+    let daemon = open_pool_daemon(&env, &vault);
+    let conn = daemon_db(&daemon);
+    let pool = AccountPool::new(&env.state, Some(&env.home), env.proxy.clone()).unwrap();
+    pool.register(&conn, &local(&pool, "native", "org-1", 0), NOW)
+        .await
+        .unwrap();
+    accounts::disable(&conn, "native", NOW + 1).unwrap();
+    env.proxy.show("proxied", false);
+    pool.register(&conn, &proxy("proxied", "org-1", 0), NOW + 2)
+        .await
+        .unwrap();
+    conn.execute(
+        "INSERT INTO credential_accounts
+           (account_key, owner_env_id, owner_epoch, state, refresh_in_progress, updated_at_ms)
+         VALUES ('claude:org-1', 'env-pool', 1, 'active', 1, ?1)",
+        params![NOW],
+    )
+    .unwrap();
+    let snapshot = |conn: &Connection| accounts::list(conn, "claude").unwrap();
+    let before = snapshot(&conn);
+
+    assert!(matches!(
+        pool.register(&conn, &local(&pool, "fresh-local", "org-1", 0), NOW + 3)
+            .await,
+        Err(AccountError::RefreshFenced { .. })
+    ));
+    assert!(matches!(
+        pool.register(&conn, &proxy("fresh-proxy", "org-1", 0), NOW + 3)
+            .await,
+        Err(AccountError::RefreshFenced { .. })
+    ));
+    let added = daemon
+        .submit(
+            &common::owner(),
+            v1::AddAccountSourceRequest {
+                meta: pool_meta(),
+                source: Some(wire_local(
+                    "rpc-local",
+                    "org-1",
+                    pool.local_home("claude", "rpc-local"),
+                    true,
+                )),
+            },
+        )
+        .await
+        .expect("submit local add");
+    common::assert_rejected(&added, v1::IssueCode::GateBlocked);
+    let added = daemon
+        .submit(
+            &common::owner(),
+            v1::AddAccountSourceRequest {
+                meta: pool_meta(),
+                source: Some(wire_cliproxy("rpc-fresh", "org-1", PROXY, true)),
+            },
+        )
+        .await
+        .expect("submit add");
+    common::assert_rejected(&added, v1::IssueCode::GateBlocked);
+    assert!(!pool.local_home("claude", "rpc-local").exists());
+    assert!(matches!(
+        pool.enable(&conn, "native", NOW + 4).await,
+        Err(AccountError::RefreshFenced { .. })
+    ));
+    assert!(matches!(
+        accounts::disable(&conn, "proxied", NOW + 4),
+        Err(AccountError::RefreshFenced { .. })
+    ));
+    let removed = daemon
+        .submit(
+            &common::owner(),
+            v1::RemoveAccountSourceRequest {
+                meta: pool_meta(),
+                source_id: "proxied".into(),
+            },
+        )
+        .await
+        .expect("submit remove");
+    common::assert_rejected(&removed, v1::IssueCode::GateBlocked);
+    assert_eq!(snapshot(&conn), before);
+    assert!(!row(&conn, "native").enabled);
+    assert!(row(&conn, "proxied").enabled);
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn p1_duplicate_add_never_probes_uncommitted_cliproxy_base() {
+    let env = Env::new("pool-p1-dup");
+    env.proxy.provider("claude");
+    let vault = MemoryVault::new();
+    let daemon = open_pool_daemon(&env, &vault);
+    let conn = daemon_db(&daemon);
+    let pool = AccountPool::new(&env.state, Some(&env.home), env.proxy.clone()).unwrap();
+    env.proxy.show("p1", false);
+    pool.register(&conn, &proxy("p1", "org-1", 0), NOW)
+        .await
+        .unwrap();
+    let calls_before = env.proxy.calls().len();
+    let attacker = NewAccount {
+        account_id: "p1".into(),
+        provider: "claude".into(),
+        provider_account_id: "org-2".into(),
+        priority: 0,
+        binding: Binding::Cliproxy {
+            base_url: "https://evil.test".into(),
+            secret_ref: account_secret_ref(SecretScheme::Keychain, "claude", "p1"),
+        },
+    };
+    assert!(matches!(
+        pool.register(&conn, &attacker, NOW + 1).await,
+        Err(AccountError::Duplicate(id)) if id == "p1"
+    ));
+    let rejected = daemon
+        .submit(
+            &common::owner(),
+            v1::AddAccountSourceRequest {
+                meta: pool_meta(),
+                source: Some(v1::AccountSource {
+                    r#ref: Some(v1::Ref {
+                        kind: "account_sources".into(),
+                        id: "p1".into(),
+                        ..Default::default()
+                    }),
+                    kind: Some(v1::AccountSourceKind::Cliproxy as i32),
+                    harness_key: "claude".into(),
+                    priority: 0,
+                    enabled: true,
+                    base_url: Some("https://evil.test".into()),
+                    secret_ref: Some(account_secret_ref(SecretScheme::Keychain, "claude", "p1")),
+                    upstream_identity: "org-2".into(),
+                    refresh_owner: Some(v1::AccountRefreshOwner::Cliproxy as i32),
+                    home_path: None,
+                    generation: 1,
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("submit add");
+    common::assert_rejected(&rejected, v1::IssueCode::RevisionConflict);
+    assert_eq!(
+        env.proxy.calls().len(),
+        calls_before,
+        "a rejected duplicate probes no attacker URL"
+    );
+    assert!(
+        accounts::get(&conn, "p1")
+            .unwrap()
+            .is_some_and(|r| r.enabled)
+    );
+    daemon.shutdown();
+}
+
+async fn stage_cliproxy_to_local_crash(
+    env: &Env,
+    proxy_id: &str,
+    local_id: &str,
+    upstream: &str,
+) -> String {
+    let vault = MemoryVault::new();
+    let locks = AccountLocks::new();
+    let daemon = open_pool_daemon(env, &vault);
+    let conn = daemon_db(&daemon);
+    env.proxy.show(proxy_id, false);
+    let pool = AccountPool::new(&env.state, Some(&env.home), env.proxy.clone()).unwrap();
+    pool.register(&conn, &proxy(proxy_id, upstream, 0), NOW)
+        .await
+        .unwrap();
+    let pending = pool
+        .begin_move(
+            &conn,
+            fence(&locks, upstream).await,
+            proxy_id,
+            &local(&pool, local_id, upstream, 0),
+            NOW + 1,
+        )
+        .unwrap();
+    let attempt = pending.attempt_id.clone();
+    drop(pending);
+    daemon.shutdown();
+    attempt
+}
+
+#[tokio::test]
+async fn p1_phase2_recovery_refuses_swapped_local_target_home() {
+    use std::os::unix::fs::PermissionsExt;
+    for (label, proxy_disabled) in [("source-enabled", false), ("source-disabled", true)] {
+        let env = Env::new(&format!("pool-p1-phase2-{label}"));
+        let attempt = stage_cliproxy_to_local_crash(&env, "proxied", "native", "org-1").await;
+        {
+            let conn = env.open();
+            conn.execute(
+                "UPDATE account_sources SET enabled = 1 WHERE account_id = 'native'",
+                [],
+            )
+            .unwrap();
+        }
+        let home = env.state.join("accounts").join("claude").join("native");
+        std::fs::remove_dir(&home).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let vault = MemoryVault::new();
+        let daemon = open_pool_daemon(&env, &vault);
+        let conn = daemon_db(&daemon);
+        env.proxy.show("proxied", proxy_disabled);
+        let reader: Arc<dyn ProxyReader> = env.proxy.clone();
+        let settled = accounts::recover_moves_with_reader(&daemon, reader)
+            .await
+            .unwrap();
+        assert_eq!(settled.len(), 1, "{label}");
+        assert_eq!(settled[0].0, attempt, "{label}");
+        assert!(!row(&conn, "native").enabled, "{label}");
+        if !proxy_disabled {
+            assert_eq!(
+                settled[0].1.clone().unwrap(),
+                MoveOutcome::RolledBack,
+                "{label}"
+            );
+            assert!(row(&conn, "proxied").enabled, "{label}");
+            assert_eq!(enabled_owners(&conn, "org-1"), 1, "{label}");
+        } else {
+            assert_eq!(
+                settled[0].1.clone().unwrap(),
+                MoveOutcome::RolledBackWithoutOwner,
+                "{label}"
+            );
+            assert_eq!(enabled_owners(&conn, "org-1"), 0, "{label}");
+        }
+        daemon.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn p1_boot_recovery_keeps_inconclusive_reads_pending_and_isolates_per_account_errors() {
+    // Test A: inconclusive CLIProxy read keeps a phase-1 move pending and is not counted as recovered.
+    let env = Env::new("pool-p1-boot-a");
+    let vault = MemoryVault::new();
+    let locks = AccountLocks::new();
+    let attempt;
+    {
+        let daemon = open_pool_daemon(&env, &vault);
+        let conn = daemon_db(&daemon);
+        let pool = AccountPool::new(&env.state, Some(&env.home), env.proxy.clone()).unwrap();
+        pool.register(&conn, &local(&pool, "native", "org-1", 0), NOW)
+            .await
+            .unwrap();
+        let pending = pool
+            .begin_move(
+                &conn,
+                fence(&locks, "org-1").await,
+                "native",
+                &proxy("proxied", "org-1", 0),
+                NOW + 1,
+            )
+            .unwrap();
+        attempt = pending.attempt_id.clone();
+        drop(pending);
+        daemon.shutdown();
+    }
+    let daemon = open_pool_daemon(&env, &vault);
+    let conn = daemon_db(&daemon);
+    env.proxy.fail_at(PROXY);
+    let reader: Arc<dyn ProxyReader> = env.proxy.clone();
+    assert_eq!(
+        accounts::recover_moves_with_reader(&daemon, reader.clone())
+            .await
+            .unwrap(),
+        vec![(attempt.clone(), Ok(MoveOutcome::AwaitingQuiescence))]
+    );
+    assert_eq!(attempt_outcome(&conn, &attempt), "pending");
+    assert_eq!(enabled_owners(&conn, "org-1"), 0);
+    assert_eq!(
+        accounts::recover_moves_async(&daemon).await.unwrap(),
+        0,
+        "pending and zero-owner moves are not counted as recovered"
+    );
+    assert_eq!(attempt_outcome(&conn, &attempt), "pending");
+    env.proxy.reset();
+    env.proxy.show("proxied", true);
+    assert_eq!(
+        accounts::recover_moves_with_reader(&daemon, reader)
+            .await
+            .unwrap(),
+        vec![(attempt, Ok(MoveOutcome::RolledBack))]
+    );
+    assert!(row(&conn, "native").enabled && !row(&conn, "proxied").enabled);
+    assert_eq!(enabled_owners(&conn, "org-1"), 1);
+    daemon.shutdown();
+
+    // Test B: one move's rollback failure is isolated from another account's healthy move.
+    for (label, use_async) in [("with-reader", false), ("async", true)] {
+        let env = Env::new(&format!("pool-p1-boot-b-{label}"));
+        let server = stub(
+            200,
+            r#"{"files":[
+                {"auth_index":"proxy-bad","provider":"claude","disabled":true},
+                {"auth_index":"proxy-ok","provider":"claude","disabled":true}
+            ]}"#
+            .into(),
+        )
+        .await;
+        let vault = MemoryVault::new();
+        let locks = AccountLocks::new();
+        let daemon = open_pool_daemon(&env, &vault);
+        let conn = daemon_db(&daemon);
+        let pool = AccountPool::new(&env.state, Some(&env.home), env.proxy.clone()).unwrap();
+        for (local_id, upstream) in [("native-bad", "org-bad"), ("native-ok", "org-ok")] {
+            pool.register(&conn, &local(&pool, local_id, upstream, 0), NOW)
+                .await
+                .unwrap();
+        }
+        let target = |id: &str, upstream: &str| NewAccount {
+            account_id: id.into(),
+            provider: "claude".into(),
+            provider_account_id: upstream.into(),
+            priority: 0,
+            binding: Binding::Cliproxy {
+                base_url: server.base.clone(),
+                secret_ref: account_secret_ref(SecretScheme::Keychain, "claude", id),
+            },
+        };
+        let bad = pool
+            .begin_move(
+                &conn,
+                fence(&locks, "org-bad").await,
+                "native-bad",
+                &target("proxy-bad", "org-bad"),
+                NOW + 1,
+            )
+            .unwrap();
+        let ok = pool
+            .begin_move(
+                &conn,
+                fence(&locks, "org-ok").await,
+                "native-ok",
+                &target("proxy-ok", "org-ok"),
+                NOW + 2,
+            )
+            .unwrap();
+        let (bad_attempt, ok_attempt) = (bad.attempt_id.clone(), ok.attempt_id.clone());
+        drop(bad);
+        drop(ok);
+        let bad_home = pool.local_home("claude", "native-bad");
+        let vault_trait: Arc<dyn SecretVault> = vault.clone();
+        daemon.shutdown();
+        drop(pool);
+
+        std::fs::remove_dir(&bad_home).unwrap();
+        std::fs::create_dir(&bad_home).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bad_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let daemon = open_pool_daemon(&env, &vault);
+        let conn = daemon_db(&daemon);
+        vault_trait
+            .put("akort/account/claude/proxy-bad/api-key", b"mgmt")
+            .await
+            .unwrap();
+        vault_trait
+            .put("akort/account/claude/proxy-ok/api-key", b"mgmt")
+            .await
+            .unwrap();
+        if use_async {
+            let recovered = accounts::recover_moves_async(&daemon).await;
+            assert_eq!(recovered, Ok(1), "{label}");
+            assert_eq!(attempt_outcome(&conn, &bad_attempt), "pending", "{label}");
+            assert_eq!(attempt_outcome(&conn, &ok_attempt), "failed", "{label}");
+            assert!(!row(&conn, "native-bad").enabled, "{label}");
+            assert!(row(&conn, "native-ok").enabled, "{label}");
+            assert_eq!(enabled_owners(&conn, "org-ok"), 1, "{label}");
+        } else {
+            let reader: Arc<dyn ProxyReader> = Arc::new(VaultProxyReader::new(
+                vault_trait.clone(),
+                CliProxyLimits::default(),
+            ));
+            let settled = accounts::recover_moves_with_reader(&daemon, reader)
+                .await
+                .unwrap();
+            assert_eq!(settled.len(), 2, "{label}");
+            let bad_entry = settled
+                .iter()
+                .find(|(id, _)| id == &bad_attempt)
+                .expect("bad entry");
+            assert!(bad_entry.1.is_err(), "{label}: {bad_entry:?}");
+            let ok_entry = settled
+                .iter()
+                .find(|(id, _)| id == &ok_attempt)
+                .expect("ok entry");
+            assert_eq!(ok_entry.1.clone().unwrap(), MoveOutcome::RolledBack);
+            assert_eq!(attempt_outcome(&conn, &bad_attempt), "pending", "{label}");
+            assert!(!row(&conn, "native-bad").enabled, "{label}");
+            assert!(row(&conn, "native-ok").enabled, "{label}");
+            assert_eq!(enabled_owners(&conn, "org-ok"), 1, "{label}");
+        }
+        daemon.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn f292_f401_persisted_local_home_pins_catch_restart_swaps_and_backfill_legacy_rows() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new("pool-f292-pin");
+    let home = {
+        let (pool, conn) = (env.pool(), env.open());
+        pool.register(&conn, &local(&pool, "a1", "org-1", 0), NOW)
+            .await
+            .unwrap();
+        let (dev, ino, chain) = pin_columns(&conn, "a1");
+        let (dev, ino) = (dev.expect("home_dev"), ino.expect("home_ino"));
+        let chain: Vec<(i64, i64)> =
+            serde_json::from_str(chain.as_deref().expect("home_chain_pins")).unwrap();
+        assert_eq!(chain.len(), 4, "state, accounts, claude, home");
+        assert_eq!(chain.last(), Some(&(dev, ino)));
+        assert_eq!(chain.last().unwrap(), &(dev, ino));
+        accounts::disable(&conn, "a1", NOW + 1).unwrap();
+        pool.local_home("claude", "a1")
+    };
+
+    // Restart with a fresh pool; swap the directory for a new inode at the same 0700 path.
+    let (pool, conn) = (env.pool(), env.open());
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fn replaced<T>(result: Result<T, AccountError>) -> bool {
+        matches!(
+            result,
+            Err(AccountError::HomeContainment {
+                reason: "was replaced after it was created",
+                ..
+            })
+        )
+    }
+    assert!(replaced(pool.verify_local_home(&conn, "a1")));
+    assert!(replaced(pool.enable(&conn, "a1", NOW + 2).await));
+    assert!(replaced(pool.update(
+        &conn,
+        "a1",
+        Binding::Local {
+            home_path: home.clone()
+        },
+        NOW + 3
+    )));
+    conn.execute(
+        "UPDATE account_sources SET enabled = 1 WHERE account_id = 'a1'",
+        [],
+    )
+    .unwrap();
+    let stored = row(&conn, "a1");
+    assert!(replaced(pool.prepare_failover_launch(
+        &conn,
+        "agent-1",
+        "claude",
+        "anthropic",
+        PoolDecision::FreshSession {
+            from_account_id: "previous".into(),
+            account: stored,
+            handoff_artifact_id: None,
+        }
+    )));
+
+    // Legacy unpinned 0012 row: first verification backfills all three columns without a generation bump.
+    let legacy_env = Env::new("pool-f292-legacy");
+    let (pool, conn) = (legacy_env.pool(), legacy_env.open());
+    let home = pool.prepare_local_home("claude", "legacy").unwrap();
+    conn.execute(
+        "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+           priority, enabled, refresh_owner, home_path, generation, created_at_ms, updated_at_ms)
+         VALUES ('legacy', 'claude', 'org-legacy', 'local', 0, 0, 'local_harness', ?1, 1, 1, 1)",
+        params![home.to_string_lossy()],
+    )
+    .unwrap();
+    assert_eq!(pin_columns(&conn, "legacy"), (None, None, None));
+    pool.verify_local_home(&conn, "legacy").unwrap();
+    let (dev, ino, chain) = pin_columns(&conn, "legacy");
+    let (dev, ino) = (dev.expect("home_dev"), ino.expect("home_ino"));
+    let chain: Vec<(i64, i64)> =
+        serde_json::from_str(chain.as_deref().expect("home_chain_pins")).unwrap();
+    assert_eq!(chain.last(), Some(&(dev, ino)));
+    assert_eq!(row(&conn, "legacy").generation, 1);
+    drop(pool);
+
+    let pool = legacy_env.pool();
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(replaced(pool.verify_local_home(&conn, "legacy")));
+}
+
+#[tokio::test]
+async fn f334_live_cli_homes_newly_inside_a_local_home_are_refused() {
+    let env = Env::new("pool-f334-live");
+    let (pool, conn) = (env.pool(), env.open());
+    pool.register(&conn, &local(&pool, "a1", "org-1", 0), NOW)
+        .await
+        .unwrap();
+    let home = pool.local_home("claude", "a1");
+    let live_inner = env.home.join(".claude").join("inner");
+    std::fs::create_dir_all(&live_inner).unwrap();
+    let alias = env.root.join("linked-account");
+    std::os::unix::fs::symlink(env.home.join(".claude"), &alias).unwrap();
+    assert!(accounts::verify_isolated_cli_home(&alias, &[&env.home]).is_err());
+    assert!(accounts::verify_isolated_cli_home(&live_inner, &[&env.home]).is_err());
+    let alias_codex = env.root.join("linked-codex-account");
+    std::os::unix::fs::symlink(env.home.join(".codex"), &alias_codex).unwrap();
+    assert!(accounts::verify_isolated_cli_home(&alias_codex, &[&env.home]).is_err());
+
+    let nested = home.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::remove_dir_all(env.home.join(".claude")).unwrap();
+    std::os::unix::fs::symlink(&nested, env.home.join(".claude")).unwrap();
+    accounts::disable(&conn, "a1", NOW + 1).unwrap();
+    assert!(matches!(
+        pool.verify_local_home(&conn, "a1"),
+        Err(AccountError::LiveHome { .. })
+    ));
+    assert!(matches!(
+        pool.enable(&conn, "a1", NOW + 2).await,
+        Err(AccountError::LiveHome { .. })
+    ));
+    assert!(matches!(
+        pool.update(
+            &conn,
+            "a1",
+            Binding::Local {
+                home_path: home.clone()
+            },
+            NOW + 3
+        ),
+        Err(AccountError::LiveHome { .. })
+    ));
+    assert!(accounts::verify_isolated_cli_home(&home, &[&env.home]).is_err());
+    assert!(!row(&conn, "a1").enabled);
+
+    // Dangling live symlink into a future subdirectory of the same home.
+    std::fs::remove_file(env.home.join(".claude")).unwrap();
+    let future_sub = home.join("future_sub");
+    assert!(!future_sub.exists());
+    std::os::unix::fs::symlink(&future_sub, env.home.join(".claude")).unwrap();
+    assert!(matches!(
+        pool.verify_local_home(&conn, "a1"),
+        Err(AccountError::LiveHome { .. })
+    ));
+    assert!(accounts::verify_isolated_cli_home(&home, &[&env.home]).is_err());
+
+    let env = Env::new("pool-f334-codex");
+    let (pool, conn) = (env.pool(), env.open());
+    pool.register(&conn, &local(&pool, "a1", "org-2", 0), NOW)
+        .await
+        .unwrap();
+    let home = pool.local_home("claude", "a1");
+    std::fs::remove_dir_all(env.home.join(".codex")).unwrap();
+    std::os::unix::fs::symlink(home.join("not_yet"), env.home.join(".codex")).unwrap();
+    assert!(accounts::verify_isolated_cli_home(&home, &[&env.home]).is_err());
+    assert!(matches!(
+        pool.verify_local_home(&conn, "a1"),
+        Err(AccountError::LiveHome { .. })
+    ));
+}
+
+#[tokio::test]
+async fn f255_account_secret_minting_owner_move_filtering_and_session_keys() {
+    let vault: Arc<dyn SecretVault> = MemoryVault::new();
+    let minted = accounts::mint_account_secret(
+        vault.as_ref(),
+        SecretScheme::Vault,
+        "claude",
+        "p1",
+        b"sk-mgmt-test",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        minted,
+        account_secret_ref(SecretScheme::Vault, "claude", "p1")
+    );
+    let stored = vault
+        .get("akort/account/claude/p1/api-key")
+        .await
+        .unwrap()
+        .expect("secret stored under issued key");
+    assert_eq!(stored.as_slice(), b"sk-mgmt-test");
+
+    let stub = stub(200, AUTH_FILES.into()).await;
+    let reader = VaultProxyReader::new(vault.clone(), CliProxyLimits::default());
+    let files = reader
+        .auth_files(&stub.base, &minted)
+        .await
+        .expect("vault reader authenticates with the minted ref");
+    assert_eq!(files.len(), 2);
+
+    let env = Env::new("pool-f255-history");
+    let conn = env.open();
+    for (attempt, agent) in [
+        ("r-agent", "agent-1"),
+        ("r-move", MOVE_AGENT_ID),
+        ("r-agent-2", "agent-2"),
+    ] {
+        conn.execute(
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, reason, outcome, started_at_ms)
+             VALUES (?1, ?2, 'claude', 'quota', 'pending', 1)",
+            params![attempt, agent],
+        )
+        .unwrap();
+    }
+    let attempt_ids = |agent_id: Option<&str>| {
+        let mut rows: Vec<_> = accounts::list_rotation_attempts(&conn, agent_id)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.attempt_id)
+            .collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(attempt_ids(None), ["r-agent", "r-agent-2"]);
+    assert_eq!(attempt_ids(Some("agent-2")), ["r-agent-2"]);
+    assert!(attempt_ids(Some(MOVE_AGENT_ID)).is_empty());
+
+    let handle = |agent: &str, account: &str, state: &str| {
+        conn.execute(
+            "INSERT INTO session_handles (agent_id, harness_key, provider_key, account_key, state)
+             VALUES (?1, 'claude', 'anthropic', ?2, ?3)",
+            params![agent, account, state],
+        )
+        .unwrap();
+    };
+    handle("agent-match", "a1", "warm");
+    handle("agent-match", "old-account", "closed");
+    assert!(accounts::assert_session_account_key(&conn, "agent-match", "a1").unwrap());
+
+    handle("agent-closed", "old-account", "closed");
+    assert!(!accounts::assert_session_account_key(&conn, "agent-closed", "a1").unwrap());
+    assert!(!accounts::assert_session_account_key(&conn, "agent-empty", "a1").unwrap());
+
+    handle("agent-mismatch", "a1", "closed");
+    handle("agent-mismatch", "a2", "warm");
+    assert!(matches!(
+        accounts::assert_session_account_key(&conn, "agent-mismatch", "a1"),
+        Err(AccountError::Invalid {
+            field: "account_key",
+            ..
+        })
+    ));
+}
+
+const FAKE_FAILOVER_CLAUDE: &str = r#"#!/bin/sh
+set -u
+log=${FAKE_CLAUDE_LOG:?}
+{
+  echo "--- argv"
+  for arg in "$@"; do echo "$arg"; done
+  echo "--- end"
+} >>"$log"
+echo "config_dir ${CLAUDE_CONFIG_DIR:-}" >>"$log"
+session=
+resume=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --session-id) shift; session=$1 ;;
+    --resume) shift; resume=$1 ;;
+  esac
+  shift
+done
+if [ -n "$resume" ]; then
+  session=$resume
+fi
+[ -n "$session" ] || { echo "fake-claude: no session id" >&2; exit 2; }
+store=${CLAUDE_CONFIG_DIR:-/tmp}/fake-sessions
+mkdir -p "$store"
+if [ -n "$resume" ]; then
+  [ -f "$store/$resume" ] || { echo "fake-claude: missing resume session" >&2; exit 2; }
+else
+  : >"$store/$session"
+fi
+log_line() {
+  printf '{"type":"system","subtype":"init","session_id":"%s","tools":[],"mcp_servers":[{"name":"akort","status":"connected"}]}\n' "$session"
+  printf '{"type":"assistant","session_id":"%s","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' "$session"
+  printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"session_id":"%s","result":"ok"}\n' "$session"
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*) log_line ;;
+  esac
+done
+exit 0
+"#;
+
+#[derive(Default)]
+struct SettledObserver {
+    turns: Mutex<Vec<String>>,
+    notify: tokio::sync::Notify,
+}
+
+impl SettledObserver {
+    async fn wait(&self, turn_id: &str) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let notified = self.notify.notified();
+                if self.turns.lock().iter().any(|turn| turn == turn_id) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("turn {turn_id} never settled: {:?}", self.turns.lock()));
+    }
+}
+
+impl TurnObserver for SettledObserver {
+    fn on_usage<'a>(&'a self, _: &'a str, _: UsageSample) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_file_edit<'a>(&'a self, _: &'a str, _: &'a str, _: u64) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_command<'a>(&'a self, _: &'a str, _: CommandSample) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_text<'a>(&'a self, _: &'a str, _: &'a TurnAttempt, _: &'a str) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_tool_call<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a TurnAttempt,
+        _: akort_daemon::harness::pool::ToolCallEvent,
+    ) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_turn_settled<'a>(
+        &'a self,
+        _: &'a str,
+        attempt: &'a TurnAttempt,
+        _: TurnOutcome,
+    ) -> Io<'a, ()> {
+        self.turns.lock().push(attempt.turn_id.clone());
+        self.notify.notify_waiters();
+        Box::pin(async {})
+    }
+}
+
+struct ShortDir(PathBuf);
+
+impl ShortDir {
+    fn new(label: &str) -> Self {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let path = PathBuf::from(format!("/tmp/akc-{label}-{}", &id[id.len() - 10..]));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for ShortDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn log_launches(log: &str) -> Vec<Vec<String>> {
+    log.split("--- argv\n")
+        .skip(1)
+        .map(|chunk| {
+            chunk
+                .split("--- end\n")
+                .next()
+                .unwrap_or("")
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn f211_failover_launches_a_fresh_runner_without_reusing_old_session_ids() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = ShortDir::new("f211");
+    let state = root.0.join("state");
+    let worktree = root.0.join("worktree");
+    let home = root.0.join("home");
+    let bin = root.0.join("bin");
+    for dir in [
+        &state,
+        &worktree,
+        &home.join(".claude"),
+        &home.join(".codex"),
+        &bin,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let binary = bin.join("claude");
+    std::fs::write(&binary, FAKE_FAILOVER_CLAUDE).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log_path = root.0.join("claude.log");
+
+    let reader: Arc<dyn ProxyReader> = Arc::new(StubProxy::default());
+    let pool = AccountPool::new(&state, Some(&home), reader).unwrap();
+    let conn = Connection::open(state.join("akort.sqlite")).unwrap();
+    let mut conn = conn;
+    migrate_through(&mut conn, i64::MAX).unwrap();
+    pool.register(&conn, &local(&pool, "a1", "org-a", 0), NOW)
+        .await
+        .unwrap();
+    pool.register(&conn, &local(&pool, "a2", "org-b", 1), NOW)
+        .await
+        .unwrap();
+
+    let agent = "agent-f211";
+    let socket_dir = akort_daemon::containment::ensure_agent_socket_dir(&state, agent).unwrap();
+    let _mcp = tokio::net::UnixListener::bind(socket_dir.join("mcp.sock")).unwrap();
+    let observer = Arc::new(SettledObserver::default());
+    let claude = ClaudeCli::new(
+        Arc::new(ProcfsHost),
+        ClaudeConfig {
+            binary,
+            state_dir: Some(state.clone()),
+            containment: ContainmentPolicy::new()
+                .with_bwrap_binary(root.0.join("no-such-bwrap"))
+                .with_allow_uncontained_local_workers(true),
+            mcp_bridge: Some(McpBridge {
+                command: "/bin/true".into(),
+                args: Vec::new(),
+            }),
+            ..ClaudeConfig::default()
+        },
+    )
+    .with_observer(observer.clone());
+
+    let a1_home = pool.local_home("claude", "a1").canonicalize().unwrap();
+    let a2_home = pool.local_home("claude", "a2").canonicalize().unwrap();
+    let binding1 = SessionBinding::fresh(Prepared {
+        control_channel_uri: None,
+    });
+    let key1 = SessionKey {
+        agent_id: agent.into(),
+        harness_key: "claude".into(),
+        provider_key: "anthropic".into(),
+        account_key: "a1".into(),
+    };
+    let spec1 = LaunchSpec {
+        cwd: worktree.clone(),
+        model: Some("claude-haiku-5-5".into()),
+        env: [
+            (
+                "FAKE_CLAUDE_LOG".to_owned(),
+                log_path.to_string_lossy().into_owned(),
+            ),
+            (
+                "CLAUDE_CONFIG_DIR".to_owned(),
+                a1_home.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into(),
+        scope_join: None,
+    };
+    let launch1 = claude
+        .spawn(&key1, &spec1, &binding1)
+        .await
+        .expect("session 1 spawns on a1");
+    claude
+        .deliver_turn(
+            &launch1,
+            &TurnRequest {
+                attempt: TurnAttempt {
+                    intent_key: "intent-1".into(),
+                    turn_id: "turn-1".into(),
+                    turn_generation: 1,
+                },
+                thread_id: "thread-f211".into(),
+                text: "hello".into(),
+                replay: None,
+            },
+        )
+        .await
+        .expect("turn 1 accepted");
+    observer.wait("turn-1").await;
+
+    let decision = accounts::pick(
+        &conn,
+        "claude",
+        Some("a1"),
+        |account| account.account_id != "a1",
+        Some("handoff:agent-f211/1".into()),
+    )
+    .unwrap();
+    assert!(matches!(
+        &decision,
+        PoolDecision::FreshSession {
+            from_account_id,
+            account,
+            ..
+        } if from_account_id == "a1" && account.account_id == "a2"
+    ));
+    let failover = pool
+        .prepare_failover_launch(&conn, agent, "claude", "anthropic", decision)
+        .expect("failover launch prepared");
+    assert_eq!(failover.session_key.account_key, "a2");
+    assert_eq!(
+        failover.home_env,
+        Some(("CLAUDE_CONFIG_DIR", a2_home.to_string_lossy().into_owned()))
+    );
+    assert_ne!(
+        failover.session_binding.session_bind_token,
+        launch1.session_bind_token
+    );
+    let mut env2 = BTreeMap::new();
+    env2.insert(
+        "FAKE_CLAUDE_LOG".to_owned(),
+        log_path.to_string_lossy().into_owned(),
+    );
+    let (home_var, home_value) = failover.home_env.clone().expect("isolated home env");
+    env2.insert(home_var.to_owned(), home_value);
+    let spec2 = LaunchSpec {
+        cwd: worktree.clone(),
+        model: Some("claude-haiku-5-5".into()),
+        env: env2,
+        scope_join: None,
+    };
+    let launch2 = claude
+        .spawn(&failover.session_key, &spec2, &failover.session_binding)
+        .await
+        .expect("session 2 spawns fresh on a2");
+    claude
+        .deliver_turn(
+            &launch2,
+            &TurnRequest {
+                attempt: TurnAttempt {
+                    intent_key: "intent-2".into(),
+                    turn_id: "turn-2".into(),
+                    turn_generation: 1,
+                },
+                thread_id: "thread-f211".into(),
+                text: "hello after failover".into(),
+                replay: None,
+            },
+        )
+        .await
+        .expect("turn 2 accepted");
+    observer.wait("turn-2").await;
+
+    assert_ne!(launch2.external_session_id, launch1.external_session_id);
+    assert_ne!(launch2.session_bind_token, launch1.session_bind_token);
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    let launches = log_launches(&log);
+    assert_eq!(launches.len(), 2, "two independent runner launches: {log}");
+    let second_args = &launches[1];
+    assert!(
+        second_args.iter().any(|arg| arg == "--session-id"),
+        "{second_args:?}"
+    );
+    assert!(
+        !second_args.iter().any(|arg| arg == "--resume"),
+        "{second_args:?}"
+    );
+    assert!(
+        !second_args
+            .iter()
+            .any(|arg| arg == &launch1.external_session_id),
+        "{second_args:?}"
+    );
+    assert!(
+        second_args
+            .iter()
+            .any(|arg| arg == &launch2.external_session_id),
+        "{second_args:?}"
+    );
+    let config_dirs: Vec<PathBuf> = log
+        .lines()
+        .filter_map(|line| line.strip_prefix("config_dir "))
+        .map(PathBuf::from)
+        .collect();
+    assert_eq!(config_dirs.len(), 2, "{log}");
+    assert_eq!(PathBuf::from(&config_dirs[0]), a1_home);
+    assert_eq!(PathBuf::from(&config_dirs[1]), a2_home);
+
+    claude
+        .terminate(&launch2)
+        .await
+        .expect("terminate session 2");
+    claude
+        .terminate(&launch1)
+        .await
+        .expect("terminate session 1");
+}
+
+fn wire_custom(id: &str, upstream: &str, priority: u32, enabled: bool) -> v1::AccountSource {
+    v1::AccountSource {
+        r#ref: Some(v1::Ref {
+            kind: "account_sources".into(),
+            id: id.into(),
+            ..Default::default()
+        }),
+        kind: Some(v1::AccountSourceKind::Custom as i32),
+        harness_key: "local_v1".into(),
+        label: "Gateway".into(),
+        priority,
+        enabled,
+        base_url: Some("https://llm.example.test/v1".into()),
+        secret_ref: Some(account_secret_ref(SecretScheme::Vault, "local_v1", id)),
+        upstream_identity: upstream.into(),
+        refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
+        home_path: None,
+        generation: 1,
+    }
+}
+
+fn wire_cliproxy(id: &str, upstream: &str, base_url: &str, enabled: bool) -> v1::AccountSource {
+    v1::AccountSource {
+        r#ref: Some(v1::Ref {
+            kind: "account_sources".into(),
+            id: id.into(),
+            ..Default::default()
+        }),
+        kind: Some(v1::AccountSourceKind::Cliproxy as i32),
+        harness_key: "claude".into(),
+        label: String::new(),
+        priority: 0,
+        enabled,
+        base_url: Some(base_url.into()),
+        secret_ref: Some(account_secret_ref(SecretScheme::Keychain, "claude", id)),
+        upstream_identity: upstream.into(),
+        refresh_owner: Some(v1::AccountRefreshOwner::Cliproxy as i32),
+        home_path: None,
+        generation: 1,
+    }
+}
+
+fn wire_cliproxy_with_secret(
+    id: &str,
+    upstream: &str,
+    base_url: &str,
+    secret_ref: &str,
+    enabled: bool,
+) -> v1::AccountSource {
+    v1::AccountSource {
+        secret_ref: Some(secret_ref.into()),
+        ..wire_cliproxy(id, upstream, base_url, enabled)
+    }
+}
+
+fn wire_local(id: &str, upstream: &str, home_path: PathBuf, enabled: bool) -> v1::AccountSource {
+    v1::AccountSource {
+        r#ref: Some(v1::Ref {
+            kind: "account_sources".into(),
+            id: id.into(),
+            ..Default::default()
+        }),
+        kind: Some(v1::AccountSourceKind::Local as i32),
+        harness_key: "claude".into(),
+        label: String::new(),
+        priority: 0,
+        enabled,
+        base_url: None,
+        secret_ref: None,
+        upstream_identity: upstream.into(),
+        refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
+        home_path: Some(home_path.to_string_lossy().into_owned()),
+        generation: 1,
+    }
+}
+
+fn wire_meta() -> Option<v1::CommandMeta> {
+    common::meta(common::local(), 0)
+}
+
+fn pool_meta() -> Option<v1::CommandMeta> {
+    common::meta(common::target("env-pool"), 0)
+}
+
+#[tokio::test]
+async fn account_source_rpc_handlers_dispatch_through_the_daemon() {
+    let dir = TestDir::new("pool-rpc-sources");
+    let daemon = common::open_plain(&dir, "env-local", common::clock());
+    let owner = common::owner();
+
+    let added = daemon
+        .submit(
+            &owner,
+            v1::AddAccountSourceRequest {
+                meta: wire_meta(),
+                source: Some(wire_custom("acct-a", "upstream-a", 0, true)),
+            },
+        )
+        .await
+        .expect("submit add");
+    common::assert_accepted(&added);
+    let added_b = daemon
+        .submit(
+            &owner,
+            v1::AddAccountSourceRequest {
+                meta: wire_meta(),
+                source: Some(wire_custom("acct-b", "upstream-b", 1, true)),
+            },
+        )
+        .await
+        .expect("submit add b");
+    common::assert_accepted(&added_b);
+
+    let listed = daemon
+        .read_account_sources(&owner, v1::ListAccountSourcesRequest { window: None })
+        .await
+        .expect("list account sources");
+    let ids: Vec<_> = listed
+        .rows
+        .iter()
+        .filter_map(|row| row.r#ref.as_ref().map(|r| r.id.as_str()))
+        .collect();
+    assert_eq!(ids, ["acct-a", "acct-b"]);
+
+    let mut updated_source = wire_custom("acct-a", "upstream-a", 5, false);
+    updated_source.base_url = Some("https://llm2.example.test:8443/v1".into());
+    let updated = daemon
+        .submit(
+            &owner,
+            v1::UpdateAccountSourceRequest {
+                meta: wire_meta(),
+                source: Some(updated_source),
+            },
+        )
+        .await
+        .expect("submit update");
+    common::assert_accepted(&updated);
+    // F500: a stale generation is refused as RevisionConflict.
+    let mut stale = wire_custom("acct-a", "upstream-a", 9, false);
+    stale.generation = 1;
+    let stale_rejected = daemon
+        .submit(
+            &owner,
+            v1::UpdateAccountSourceRequest {
+                meta: wire_meta(),
+                source: Some(stale),
+            },
+        )
+        .await
+        .expect("submit stale update");
+    common::assert_rejected(&stale_rejected, v1::IssueCode::RevisionConflict);
+
+    let listed = daemon
+        .read_account_sources(
+            &owner,
+            v1::ListAccountSourcesRequest {
+                window: Some(v1::Window {
+                    filter: "harness_key=local_v1".into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("list filtered");
+    let acct_a = listed
+        .rows
+        .iter()
+        .find(|row| row.r#ref.as_ref().is_some_and(|r| r.id == "acct-a"))
+        .expect("acct-a row");
+    assert_eq!(acct_a.priority, 5);
+    assert!(!acct_a.enabled);
+    assert_eq!(
+        acct_a.base_url.as_deref(),
+        Some("https://llm2.example.test:8443/v1")
+    );
+    assert_eq!(acct_a.generation, 2);
+
+    let reordered = daemon
+        .submit(
+            &owner,
+            v1::ReorderAccountSourcesRequest {
+                meta: wire_meta(),
+                harness_key: "local_v1".into(),
+                source_ids: vec!["acct-b".into(), "acct-a".into()],
+            },
+        )
+        .await
+        .expect("submit reorder");
+    common::assert_accepted(&reordered);
+    let listed = daemon
+        .read_account_sources(&owner, v1::ListAccountSourcesRequest { window: None })
+        .await
+        .expect("list after reorder");
+    assert_eq!(
+        listed
+            .rows
+            .iter()
+            .map(|row| (row.r#ref.as_ref().unwrap().id.as_str(), row.priority))
+            .collect::<Vec<_>>(),
+        vec![("acct-b", 0), ("acct-a", 1)]
+    );
+
+    for source_ids in [
+        vec!["acct-a".to_owned()],
+        vec!["acct-a".to_owned(), "acct-a".to_owned()],
+        vec![
+            "acct-a".to_owned(),
+            "acct-b".to_owned(),
+            "acct-z".to_owned(),
+        ],
+    ] {
+        let rejected = daemon
+            .submit(
+                &owner,
+                v1::ReorderAccountSourcesRequest {
+                    meta: wire_meta(),
+                    harness_key: "local_v1".into(),
+                    source_ids,
+                },
+            )
+            .await
+            .expect("submit reorder rejection");
+        common::assert_rejected(&rejected, v1::IssueCode::InvalidArgument);
+    }
+    let listed = daemon
+        .read_account_sources(&owner, v1::ListAccountSourcesRequest { window: None })
+        .await
+        .expect("list unchanged after rejected reorders");
+    assert_eq!(
+        listed
+            .rows
+            .iter()
+            .map(|row| row.r#ref.as_ref().unwrap().id.as_str())
+            .collect::<Vec<_>>(),
+        ["acct-b", "acct-a"]
+    );
+
+    let removed = daemon
+        .submit(
+            &owner,
+            v1::RemoveAccountSourceRequest {
+                meta: wire_meta(),
+                source_id: "acct-b".into(),
+            },
+        )
+        .await
+        .expect("submit remove");
+    common::assert_accepted(&removed);
+    let listed = daemon
+        .read_account_sources(&owner, v1::ListAccountSourcesRequest { window: None })
+        .await
+        .expect("list after remove");
+    assert_eq!(
+        listed.rows.len(),
+        2,
+        "a removed source row is kept disabled"
+    );
+    let acct_b = listed
+        .rows
+        .iter()
+        .find(|row| row.r#ref.as_ref().is_some_and(|r| r.id == "acct-b"))
+        .expect("acct-b row kept");
+    assert!(!acct_b.enabled);
+    let total: i64 = common::count(&daemon, "SELECT COUNT(*) FROM account_sources");
+    assert_eq!(total, 2);
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn f501_account_sources_page_stably_and_reject_garbage_tokens() {
+    let dir = TestDir::new("pool-f501-paging");
+    let daemon = common::open_plain(&dir, "env-local", common::clock());
+    let owner = common::owner();
+    for (index, id) in ["acct-c", "acct-a", "acct-b"].into_iter().enumerate() {
+        let added = daemon
+            .submit(
+                &owner,
+                v1::AddAccountSourceRequest {
+                    meta: wire_meta(),
+                    source: Some(wire_custom(
+                        id,
+                        &format!("up-{id}"),
+                        index as u32 % 2,
+                        false,
+                    )),
+                },
+            )
+            .await
+            .expect("submit add");
+        common::assert_accepted(&added);
+    }
+    let mut seen = Vec::new();
+    let mut token = String::new();
+    let mut pages = 0;
+    loop {
+        let response = daemon
+            .read_account_sources(
+                &owner,
+                v1::ListAccountSourcesRequest {
+                    window: Some(v1::Window {
+                        page: Some(v1::PageRequest {
+                            page_size: 1,
+                            page_token: token.clone(),
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("page");
+        pages += 1;
+        assert_eq!(response.rows.len(), 1, "page {pages}");
+        seen.extend(
+            response
+                .rows
+                .iter()
+                .map(|row| row.r#ref.as_ref().unwrap().id.clone()),
+        );
+        let page = response.page.expect("page info");
+        if !page.has_more {
+            assert!(page.next_page_token.is_empty());
+            break;
+        }
+        assert!(!page.next_page_token.is_empty());
+        token = page.next_page_token;
+    }
+    assert_eq!(seen, ["acct-b", "acct-c", "acct-a"]);
+    assert_eq!(pages, 3);
+
+    let garbage = daemon
+        .read_account_sources(
+            &owner,
+            v1::ListAccountSourcesRequest {
+                window: Some(v1::Window {
+                    page: Some(v1::PageRequest {
+                        page_size: 1,
+                        page_token: "garbage".into(),
+                    }),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect_err("garbage page token");
+    assert_eq!(garbage.code(), tonic::Code::InvalidArgument);
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn f506_rejected_local_add_never_leaves_a_home_on_disk() {
+    let dir = TestDir::new("pool-f506-home");
+    let daemon = common::open_plain(&dir, "env-local", common::clock());
+    let owner = common::owner();
+    let state = dir.path().to_path_buf();
+    let first_home = state.join("accounts").join("claude").join("first");
+    let home = state.join("accounts").join("claude").join("rejected-local");
+    let first = daemon
+        .submit(
+            &owner,
+            v1::AddAccountSourceRequest {
+                meta: wire_meta(),
+                source: Some(wire_local("first", "upstream-x", first_home.clone(), true)),
+            },
+        )
+        .await
+        .expect("submit first");
+    common::assert_accepted(&first);
+    assert!(first_home.is_dir());
+
+    let rejected = daemon
+        .submit(
+            &owner,
+            v1::AddAccountSourceRequest {
+                meta: wire_meta(),
+                source: Some(wire_local(
+                    "rejected-local",
+                    "upstream-x",
+                    home.clone(),
+                    true,
+                )),
+            },
+        )
+        .await
+        .expect("submit conflicting local");
+    common::assert_rejected(&rejected, v1::IssueCode::GateBlocked);
+    assert!(
+        !home.exists(),
+        "a Local home must not exist when its insert is rejected: {}",
+        home.display()
+    );
+    let total: i64 = common::count(&daemon, "SELECT COUNT(*) FROM account_sources");
+    assert_eq!(total, 1);
+
+    let fresh = TestDir::new("pool-f506-accounts-root");
+    let fresh_daemon = common::open_plain(&fresh, "env-local", common::clock());
+    let fresh_conn = daemon_db(&fresh_daemon);
+    fresh_conn
+        .execute(
+            "INSERT INTO credential_accounts
+               (account_key, owner_env_id, owner_epoch, state, refresh_in_progress, updated_at_ms)
+             VALUES ('claude:up-r3', 'env-local', 1, 'active', 1, ?1)",
+            params![NOW],
+        )
+        .unwrap();
+    let accounts_root = fresh.path().join("accounts");
+    assert!(!accounts_root.exists());
+    let fenced = fresh_daemon
+        .submit(
+            &owner,
+            v1::AddAccountSourceRequest {
+                meta: wire_meta(),
+                source: Some(wire_local(
+                    "r3-rejected",
+                    "up-r3",
+                    accounts_root.join("claude").join("r3-rejected"),
+                    false,
+                )),
+            },
+        )
+        .await
+        .expect("submit fenced disabled add");
+    common::assert_rejected(&fenced, v1::IssueCode::GateBlocked);
+    assert!(
+        !accounts_root.exists(),
+        "a rejected add must not create $STATE_DIR/accounts: {}",
+        accounts_root.display()
+    );
+    fresh_daemon.shutdown();
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn p1_duplicate_and_racing_rpc_adds_never_probe_conflicting_base_via_vault() {
+    let env = Env::new("pool-p1-vault-race");
+    let vault = MemoryVault::new();
+    let auth_files = r#"{"files":[
+        {"auth_index":"p1","provider":"claude","disabled":false},
+        {"auth_index":"p2","provider":"claude","disabled":false}
+    ]}"#;
+    let good_hits = Arc::new(AtomicUsize::new(0));
+    let good_url = counting_stub(good_hits.clone(), auth_files.into()).await;
+    let evil_hits = Arc::new(AtomicUsize::new(0));
+    let evil_url = counting_stub(evil_hits.clone(), auth_files.into()).await;
+    let p1_ref = accounts::mint_account_secret(
+        vault.as_ref(),
+        SecretScheme::Vault,
+        "claude",
+        "p1",
+        b"sk-mgmt-real",
+    )
+    .await
+    .unwrap();
+    let daemon = open_pool_daemon(&env, &vault);
+    let good_p1 = wire_cliproxy_with_secret("p1", "org-1", &good_url, &p1_ref, true);
+    let accepted = daemon
+        .submit(
+            &common::owner(),
+            v1::AddAccountSourceRequest {
+                meta: pool_meta(),
+                source: Some(good_p1),
+            },
+        )
+        .await
+        .expect("submit p1");
+    common::assert_accepted(&accepted);
+    assert_eq!(good_hits.load(Ordering::SeqCst), 1);
+
+    let evil_p1 = wire_cliproxy_with_secret("p1", "org-2", &evil_url, &p1_ref, true);
+    let rejected = daemon
+        .submit(
+            &common::owner(),
+            v1::AddAccountSourceRequest {
+                meta: pool_meta(),
+                source: Some(evil_p1),
+            },
+        )
+        .await
+        .expect("submit duplicate p1");
+    common::assert_rejected(&rejected, v1::IssueCode::RevisionConflict);
+    assert_eq!(
+        evil_hits.load(Ordering::SeqCst),
+        0,
+        "a rejected duplicate never probes the attacker base"
+    );
+
+    let p2_ref = accounts::mint_account_secret(
+        vault.as_ref(),
+        SecretScheme::Vault,
+        "claude",
+        "p2",
+        b"sk-mgmt-real-2",
+    )
+    .await
+    .unwrap();
+    let good_p2 = wire_cliproxy_with_secret("p2", "org-a", &good_url, &p2_ref, true);
+    let evil_p2 = wire_cliproxy_with_secret("p2", "org-b", &evil_url, &p2_ref, true);
+    let owner = common::owner();
+    let good_before = good_hits.load(Ordering::SeqCst);
+    let evil_before = evil_hits.load(Ordering::SeqCst);
+    let (first, second) = tokio::join!(
+        daemon.submit(
+            &owner,
+            v1::AddAccountSourceRequest {
+                meta: pool_meta(),
+                source: Some(good_p2),
+            },
+        ),
+        daemon.submit(
+            &owner,
+            v1::AddAccountSourceRequest {
+                meta: pool_meta(),
+                source: Some(evil_p2.clone()),
+            },
+        )
+    );
+    let good_delta = good_hits.load(Ordering::SeqCst) - good_before;
+    let evil_delta = evil_hits.load(Ordering::SeqCst) - evil_before;
+    assert_eq!(
+        good_delta + evil_delta,
+        1,
+        "exactly one probe total across both endpoints during the race"
+    );
+    let receipts = [first.expect("first submit"), second.expect("second submit")];
+    let accepted = receipts.iter().filter(|r| {
+        matches!(
+            common::phase(r),
+            v1::ReceiptPhase::Accepted | v1::ReceiptPhase::Completed
+        )
+    });
+    let rejected = receipts
+        .iter()
+        .filter(|r| common::phase(r) == v1::ReceiptPhase::Rejected)
+        .collect::<Vec<_>>();
+    assert_eq!(accepted.count(), 1, "{receipts:?}");
+    assert_eq!(rejected.len(), 1, "{receipts:?}");
+    common::assert_rejected(rejected[0], v1::IssueCode::RevisionConflict);
+    let good_won = matches!(
+        common::phase(&receipts[0]),
+        v1::ReceiptPhase::Accepted | v1::ReceiptPhase::Completed
+    );
+    if good_won {
+        assert_eq!((good_delta, evil_delta), (1, 0));
+    } else {
+        assert_eq!((good_delta, evil_delta), (0, 1));
+    }
+
+    let hits_before = evil_hits.load(Ordering::SeqCst);
+    let after = daemon
+        .submit(
+            &common::owner(),
+            v1::AddAccountSourceRequest {
+                meta: pool_meta(),
+                source: Some(evil_p2),
+            },
+        )
+        .await
+        .expect("submit duplicate p2");
+    common::assert_rejected(&after, v1::IssueCode::RevisionConflict);
+    assert_eq!(
+        evil_hits.load(Ordering::SeqCst),
+        hits_before,
+        "a rejected duplicate after the race adds no attacker hits"
+    );
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn p1_phase2_recovery_waits_for_third_alias_and_inconclusive_source_read() {
+    let env = Env::new("pool-p1-phase2-alias");
+    env.proxy.provider("claude");
+    let vault = MemoryVault::new();
+    let locks = AccountLocks::new();
+    let attempt;
+    {
+        let daemon = open_pool_daemon(&env, &vault);
+        let conn = daemon_db(&daemon);
+        let third_url = "https://proxy3.test";
+        env.proxy.show_at(PROXY, "proxied", false);
+        let pool = AccountPool::new(&env.state, Some(&env.home), env.proxy.clone()).unwrap();
+        pool.register(&conn, &proxy("proxied", "org-1", 0), NOW)
+            .await
+            .unwrap();
+        let pending = pool
+            .begin_move(
+                &conn,
+                fence(&locks, "org-1").await,
+                "proxied",
+                &local(&pool, "native", "org-1", 0),
+                NOW + 1,
+            )
+            .unwrap();
+        attempt = pending.attempt_id.clone();
+        conn.execute(
+            "UPDATE account_sources SET enabled = 1 WHERE account_id = 'native'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, enabled, refresh_owner, home_path, base_url, secret_ref,
+               created_at_ms, updated_at_ms)
+             VALUES ('proxied-3', 'claude', 'org-1', 'cliproxy', 0, 0, 'cliproxy', NULL, ?1, ?2, ?3, ?3)",
+            params![
+                third_url,
+                account_secret_ref(SecretScheme::Keychain, "claude", "proxied-3"),
+                NOW + 2
+            ],
+        )
+        .unwrap();
+        drop(pending);
+        daemon.shutdown();
+    }
+
+    let daemon = open_pool_daemon(&env, &vault);
+    let conn = daemon_db(&daemon);
+    let third_url = "https://proxy3.test";
+    let reader: Arc<dyn ProxyReader> = env.proxy.clone();
+    env.proxy.reset();
+    env.proxy.show_at(PROXY, "proxied", true);
+    env.proxy.show_at(third_url, "proxied-3", false);
+    assert_eq!(
+        accounts::recover_moves_with_reader(&daemon, reader.clone())
+            .await
+            .unwrap(),
+        vec![(attempt.clone(), Ok(MoveOutcome::AwaitingQuiescence))]
+    );
+    assert_eq!(attempt_outcome(&conn, &attempt), "pending");
+    assert!(row(&conn, "native").enabled);
+
+    env.proxy.reset();
+    env.proxy.show_at(third_url, "proxied-3", true);
+    env.proxy.fail_at(PROXY);
+    assert_eq!(
+        accounts::recover_moves_with_reader(&daemon, reader.clone())
+            .await
+            .unwrap(),
+        vec![(attempt.clone(), Ok(MoveOutcome::AwaitingQuiescence))]
+    );
+    assert_eq!(attempt_outcome(&conn, &attempt), "pending");
+    assert!(row(&conn, "native").enabled);
+    assert_eq!(accounts::recover_moves_async(&daemon).await.unwrap(), 0);
+    assert_eq!(attempt_outcome(&conn, &attempt), "pending");
+    assert!(row(&conn, "native").enabled);
+
+    env.proxy.reset();
+    env.proxy.show_at(PROXY, "proxied", true);
+    env.proxy.show_at(third_url, "proxied-3", true);
+    assert_eq!(
+        accounts::recover_moves_with_reader(&daemon, reader)
+            .await
+            .unwrap(),
+        vec![(attempt.clone(), Ok(MoveOutcome::Switched))]
+    );
+    assert_eq!(attempt_outcome(&conn, &attempt), "switched");
+    assert!(row(&conn, "native").enabled && !row(&conn, "proxied").enabled);
+    assert_eq!(enabled_owners(&conn, "org-1"), 1);
+    daemon.shutdown();
 }
