@@ -482,8 +482,8 @@ pub struct AdoptEvidence {
     pub observed_node_revision: Option<u64>,
     /// Agent revision + turn stamp observed before git collection; catches concurrent turn advancement in writer tx.
     pub observed_agent_stamp: Option<String>,
-    /// Active `(dev, ino, epoch)` token for the `AdoptWorkspaceFenceGuard` held across off-lock check and SQLite writer commit.
-    pub fence_token: Option<(u64, u64, u64)>,
+    /// True when produced by `collect_adopt_evidence` and therefore requires a live `&dyn EditFence` in the writer tx.
+    pub fence_required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -669,6 +669,7 @@ fn verify_adopt_workspace_in_tx(
     request: &AdoptRequest<'_>,
     node: &v1::PlanNode,
     evidence: &AdoptEvidence,
+    fence: Option<&dyn crate::mesh::bundle::EditFence>,
 ) -> Result<(), crate::error::Rejection> {
     if tx
         .internal_ref()
@@ -716,9 +717,11 @@ fn verify_adopt_workspace_in_tx(
     {
         return Err(revision_conflict(node.revision));
     }
-    if let Some((dev, ino, epoch)) = evidence.fence_token
-        && !fence_token_still_held(dev, ino, epoch)
-    {
+    if let Some(edit_fence) = fence {
+        edit_fence
+            .still_held()
+            .map_err(|_| revision_conflict(node.revision))?;
+    } else if evidence.fence_required {
         return Err(revision_conflict(node.revision));
     }
     if let Some(expected_fp) = evidence.snapshot_fingerprint.as_deref() {
@@ -728,12 +731,6 @@ fn verify_adopt_workspace_in_tx(
         ) else {
             return Err(revision_conflict(node.revision));
         };
-        if let Some((dev, ino, _)) = evidence.fence_token {
-            let live_key = worktree_lock_key(wt).map_err(|_| revision_conflict(node.revision))?;
-            if live_key != (dev, ino) {
-                return Err(revision_conflict(node.revision));
-            }
-        }
         let live = resolve_validated_git_dirs(wt, bound_root.as_deref())
             .map_err(|_| revision_conflict(node.revision))?;
         if live.git_dir != gd {
@@ -755,6 +752,18 @@ pub fn adopt_agent(
     request: &AdoptRequest<'_>,
     evidence: &AdoptEvidence,
 ) -> Result<Adoption, crate::error::Rejection> {
+    adopt_agent_fenced(tx, actor, request, evidence, None)
+}
+
+/// `AdoptAgent` with an active [`crate::mesh::bundle::EditFence`] checked directly inside the writer tx
+/// (zero global registry mutex lookup, O(1) non-blocking inotify event drain).
+pub fn adopt_agent_fenced(
+    tx: &mut Tx,
+    actor: &crate::daemon::Actor,
+    request: &AdoptRequest<'_>,
+    evidence: &AdoptEvidence,
+    fence: Option<&dyn crate::mesh::bundle::EditFence>,
+) -> Result<Adoption, crate::error::Rejection> {
     if let Some(adoption) = replay_adoption(tx, actor, request)? {
         return Ok(adoption);
     }
@@ -770,7 +779,7 @@ pub fn adopt_agent(
         return Err(blocked(tx));
     }
     adoptable_agent(tx.state(), request)?;
-    verify_adopt_workspace_in_tx(tx, request, &node, evidence)?;
+    verify_adopt_workspace_in_tx(tx, request, &node, evidence, fence)?;
     let owner_busy = !node.owner.is_empty()
         && node.owner != request.agent_id
         && tx
@@ -1057,7 +1066,7 @@ pub async fn read_adopt_evidence(
         tree_fingerprint: Some(tree_after),
         observed_node_revision: None,
         observed_agent_stamp: None,
-        fence_token: None,
+        fence_required: false,
     })
 }
 
@@ -1067,16 +1076,18 @@ const MAX_GIT_META_BYTES: usize = 64 * 1024;
 const MAX_GIT_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GIT_PACKED_REFS_BYTES: usize = 16 * 1024 * 1024;
 
-struct WorktreeFenceEntry {
+#[derive(Debug)]
+struct WorktreeFenceSlot {
     mutex: std::sync::Arc<tokio::sync::Mutex<()>>,
-    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    waiters: std::sync::atomic::AtomicUsize,
+    waiter_notify: tokio::sync::Notify,
 }
 
-fn adopt_worktree_fences()
--> &'static parking_lot::Mutex<std::collections::HashMap<(u64, u64), WorktreeFenceEntry>> {
-    static FENCES: std::sync::OnceLock<
-        parking_lot::Mutex<std::collections::HashMap<(u64, u64), WorktreeFenceEntry>>,
-    > = std::sync::OnceLock::new();
+type WorktreeFenceMap =
+    parking_lot::Mutex<std::collections::HashMap<(u64, u64), std::sync::Weak<WorktreeFenceSlot>>>;
+
+fn adopt_worktree_fences() -> &'static WorktreeFenceMap {
+    static FENCES: std::sync::OnceLock<WorktreeFenceMap> = std::sync::OnceLock::new();
     FENCES.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -1096,81 +1107,247 @@ fn worktree_lock_key(worktree: &std::path::Path) -> Result<(u64, u64), crate::er
     Ok((hi, lo))
 }
 
-fn fence_token_still_held(dev: u64, ino: u64, captured_epoch: u64) -> bool {
-    use std::sync::atomic::Ordering;
-    let map = adopt_worktree_fences().lock();
-    let Some(entry) = map.get(&(dev, ino)) else {
-        return false;
-    };
-    entry.epoch.load(Ordering::Acquire) == captured_epoch && entry.mutex.try_lock().is_err()
+struct WaiterCountGuard(std::sync::Arc<WorktreeFenceSlot>);
+
+impl Drop for WaiterCountGuard {
+    fn drop(&mut self) {
+        self.0
+            .waiters
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
-/// Exclusive per-worktree write fence held from off-lock evidence collection through SQLite writer commit,
-/// implementing [`crate::mesh::bundle::EditFence`].
+/// Exclusive per-worktree write fence held from off-lock evidence collection strictly past SQLite COMMIT,
+/// implementing [`crate::mesh::bundle::EditFence`]. On Linux, attaches a non-blocking `inotify` watch set
+/// across every worktree directory and Git metadata dir so `still_held()` catches any nested edit in O(1).
 #[derive(Debug)]
 pub struct AdoptWorkspaceFenceGuard {
     key: (u64, u64),
-    _guard: tokio::sync::OwnedMutexGuard<()>,
-    epoch_counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    captured_epoch: u64,
-    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl AdoptWorkspaceFenceGuard {
-    pub fn token(&self) -> (u64, u64, u64) {
-        (self.key.0, self.key.1, self.captured_epoch)
-    }
+    _slot: Option<std::sync::Arc<WorktreeFenceSlot>>,
+    _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    active: std::sync::atomic::AtomicBool,
+    tripped: std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "linux")]
+    inotify_fd: Option<std::os::fd::OwnedFd>,
 }
 
 impl Drop for AdoptWorkspaceFenceGuard {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering;
         self.active.store(false, Ordering::Release);
-        self.epoch_counter.fetch_add(1, Ordering::AcqRel);
+        self._guard.take();
+        self._slot.take();
+        let mut map = adopt_worktree_fences().lock();
+        if map.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+            map.remove(&self.key);
+        }
     }
 }
 
 impl crate::mesh::bundle::EditFence for AdoptWorkspaceFenceGuard {
     fn still_held(&self) -> Result<(), crate::error::DaemonError> {
         use std::sync::atomic::Ordering;
-        if self.active.load(Ordering::Acquire)
-            && self.epoch_counter.load(Ordering::Acquire) == self.captured_epoch
-        {
-            Ok(())
-        } else {
-            Err(crate::error::DaemonError::Invalid(
+        if !self.active.load(Ordering::Acquire) || self.tripped.load(Ordering::Acquire) {
+            return Err(crate::error::DaemonError::Invalid(
                 "adopt workspace edit fence lost".into(),
-            ))
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = self.inotify_fd.as_ref() {
+            let mut buf = [0u8; 256];
+            match rustix::io::read(fd, &mut buf) {
+                Err(err)
+                    if err == rustix::io::Errno::AGAIN || err == rustix::io::Errno::WOULDBLOCK => {}
+                Ok(0) => {}
+                Ok(_) | Err(_) => {
+                    self.tripped.store(true, Ordering::Release);
+                    return Err(crate::error::DaemonError::Invalid(
+                        "adopt workspace mutated while fence held".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn init_adopt_inotify_watches(
+    worktree: &std::path::Path,
+    git_dir: Option<&std::path::Path>,
+    common_dir: Option<&std::path::Path>,
+) -> Result<std::os::fd::OwnedFd, crate::error::Rejection> {
+    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+    use std::os::unix::ffi::OsStrExt;
+
+    let fd =
+        inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).map_err(|_| unsupported())?;
+    let watch_flags = WatchFlags::MODIFY
+        | WatchFlags::CLOSE_WRITE
+        | WatchFlags::CREATE
+        | WatchFlags::DELETE
+        | WatchFlags::DELETE_SELF
+        | WatchFlags::MOVE_SELF
+        | WatchFlags::MOVED_FROM
+        | WatchFlags::MOVED_TO
+        | WatchFlags::ATTRIB
+        | WatchFlags::DONT_FOLLOW
+        | WatchFlags::ONLYDIR;
+
+    // Walk every real directory in `worktree` via `O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK` and register watches.
+    let root_fd = open_dir_nofollow_from_root(worktree)?;
+    let dir_flags =
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let mut stack: Vec<(std::os::fd::OwnedFd, std::path::PathBuf, usize)> =
+        vec![(root_fd, worktree.to_path_buf(), 0)];
+    let mut visited = 0usize;
+    while let Some((dir_fd, dir_path, depth)) = stack.pop() {
+        inotify::add_watch(&fd, &dir_path, watch_flags).map_err(|_| unsupported())?;
+        for entry in rustix::fs::Dir::read_from(&dir_fd).map_err(|_| unsupported())? {
+            let entry = entry.map_err(|_| unsupported())?;
+            let name = entry.file_name();
+            if name == c"." || name == c".." {
+                continue;
+            }
+            if depth == 0 && name == c".git" {
+                continue;
+            }
+            visited += 1;
+            if visited > MAX_ADOPT_TREE_ENTRIES {
+                return Err(invalid());
+            }
+            let stat =
+                statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| unsupported())?;
+            if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+                if depth + 1 > MAX_ADOPT_TREE_DEPTH {
+                    return Err(invalid());
+                }
+                let child_fd =
+                    openat(&dir_fd, name, dir_flags, Mode::empty()).map_err(|_| unsupported())?;
+                let child_path = dir_path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+                stack.push((child_fd, child_path, depth + 1));
+            }
         }
     }
+
+    if let Some(gd) = git_dir {
+        inotify::add_watch(&fd, gd, watch_flags).map_err(|_| unsupported())?;
+        if let Some(cd) = common_dir {
+            if cd != gd {
+                inotify::add_watch(&fd, cd, watch_flags).map_err(|_| unsupported())?;
+            }
+            if let Ok(head_bytes) = read_regular_file_bounded(&gd.join("HEAD"), MAX_GIT_META_BYTES)
+                && let Ok(head_str) = std::str::from_utf8(&head_bytes)
+                && let Some(symref) = head_str.trim().strip_prefix("ref:")
+                && let Ok(rel) = validate_symref_rel_path(symref.trim())
+                && let Some(ref_parent) = rel.parent()
+            {
+                let parent_path = cd.join(ref_parent);
+                if open_dir_nofollow_from_root(&parent_path).is_ok() {
+                    inotify::add_watch(&fd, &parent_path, watch_flags)
+                        .map_err(|_| unsupported())?;
+                }
+            }
+        }
+    }
+    Ok(fd)
+}
+
+async fn acquire_adopt_workspace_fence_with_git(
+    worktree: &std::path::Path,
+    git_dir: Option<&std::path::Path>,
+    common_dir: Option<&std::path::Path>,
+) -> Result<std::sync::Arc<AdoptWorkspaceFenceGuard>, crate::error::Rejection> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let canon = std::fs::canonicalize(worktree).map_err(|_| unsupported())?;
+    let key = worktree_lock_key(&canon)?;
+    let slot = {
+        let mut map = adopt_worktree_fences().lock();
+        if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade) {
+            existing
+        } else {
+            let fresh = Arc::new(WorktreeFenceSlot {
+                mutex: Arc::new(tokio::sync::Mutex::new(())),
+                waiters: AtomicUsize::new(0),
+                waiter_notify: tokio::sync::Notify::new(),
+            });
+            map.insert(key, Arc::downgrade(&fresh));
+            fresh
+        }
+    };
+    let guard = {
+        slot.waiters.fetch_add(1, Ordering::AcqRel);
+        let _waiter = WaiterCountGuard(Arc::clone(&slot));
+        slot.waiter_notify.notify_waiters();
+        slot.mutex.clone().lock_owned().await
+    };
+    #[cfg(target_os = "linux")]
+    let inotify_fd = {
+        let wt = canon.clone();
+        let gd = git_dir.map(std::path::Path::to_path_buf);
+        let cd = common_dir.map(std::path::Path::to_path_buf);
+        Some(
+            tokio::task::spawn_blocking(move || {
+                init_adopt_inotify_watches(&wt, gd.as_deref(), cd.as_deref())
+            })
+            .await
+            .map_err(|_| unsupported())??,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = (git_dir, common_dir);
+    Ok(Arc::new(AdoptWorkspaceFenceGuard {
+        key,
+        _slot: Some(slot),
+        _guard: Some(guard),
+        active: AtomicBool::new(true),
+        tripped: AtomicBool::new(false),
+        #[cfg(target_os = "linux")]
+        inotify_fd,
+    }))
 }
 
 /// Acquires the exclusive per-worktree [`AdoptWorkspaceFenceGuard`] keyed by canonical worktree `(dev, ino)`.
 pub async fn acquire_adopt_workspace_fence(
     worktree: &std::path::Path,
-) -> Result<AdoptWorkspaceFenceGuard, crate::error::Rejection> {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+) -> Result<std::sync::Arc<AdoptWorkspaceFenceGuard>, crate::error::Rejection> {
+    acquire_adopt_workspace_fence_with_git(worktree, None, None).await
+}
 
+/// Waits deterministically until at least one caller is queued behind the held fence on `worktree`.
+pub async fn wait_for_adopt_fence_waiter(
+    worktree: &std::path::Path,
+) -> Result<(), crate::error::Rejection> {
+    use std::sync::atomic::Ordering;
     let canon = std::fs::canonicalize(worktree).map_err(|_| unsupported())?;
     let key = worktree_lock_key(&canon)?;
-    let (mutex, epoch) = {
-        let mut map = adopt_worktree_fences().lock();
-        let entry = map.entry(key).or_insert_with(|| WorktreeFenceEntry {
-            mutex: Arc::new(tokio::sync::Mutex::new(())),
-            epoch: Arc::new(AtomicU64::new(0)),
-        });
-        (entry.mutex.clone(), entry.epoch.clone())
+    let slot = {
+        let map = adopt_worktree_fences().lock();
+        map.get(&key)
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(unsupported)?
     };
-    let guard = mutex.lock_owned().await;
-    let captured_epoch = epoch.fetch_add(1, Ordering::AcqRel) + 1;
-    Ok(AdoptWorkspaceFenceGuard {
-        key,
-        _guard: guard,
-        epoch_counter: epoch,
-        captured_epoch,
-        active: Arc::new(AtomicBool::new(true)),
-    })
+    loop {
+        let notified = slot.waiter_notify.notified();
+        if slot.waiters.load(Ordering::Acquire) > 0 {
+            return Ok(());
+        }
+        notified.await;
+    }
+}
+
+/// Returns whether an active fence slot is currently registered for `worktree` (for leak verification).
+pub fn adopt_fence_slot_present(worktree: &std::path::Path) -> bool {
+    let Ok(canon) = std::fs::canonicalize(worktree) else {
+        return false;
+    };
+    let Ok(key) = worktree_lock_key(&canon) else {
+        return false;
+    };
+    adopt_worktree_fences().lock().contains_key(&key)
 }
 
 const SEALED_GIT_CONFIG: &str = "\
@@ -1843,9 +2020,6 @@ pub async fn verify_adopt_evidence_off_lock(
     use crate::mesh::bundle::EditFence;
     let rev = evidence.observed_node_revision.unwrap_or(0);
     fence.still_held().map_err(|_| revision_conflict(rev))?;
-    if evidence.fence_token != Some(fence.token()) {
-        return Err(revision_conflict(rev));
-    }
     let Some(expected_tree) = evidence.tree_fingerprint.clone() else {
         return Ok(());
     };
@@ -2180,7 +2354,7 @@ pub async fn collect_adopt_evidence(
     daemon: &crate::daemon::AkortDaemon,
     agent_id: &str,
     node_id: Option<&str>,
-) -> Result<(AdoptEvidence, AdoptWorkspaceFenceGuard), crate::error::Rejection> {
+) -> Result<(AdoptEvidence, std::sync::Arc<AdoptWorkspaceFenceGuard>), crate::error::Rejection> {
     use crate::mesh::bundle::EditFence;
     let Some(workspaces) = daemon.workspaces().cloned() else {
         return Err(unsupported());
@@ -2220,7 +2394,12 @@ pub async fn collect_adopt_evidence(
     let worktree = std::fs::canonicalize(&worktree).map_err(|_| unsupported())?;
     let dirs = resolve_validated_git_dirs(&worktree, bound_root.as_deref())?;
     reject_submodules_root(&worktree)?;
-    let fence = acquire_adopt_workspace_fence(&worktree).await?;
+    let fence = acquire_adopt_workspace_fence_with_git(
+        &worktree,
+        Some(&dirs.git_dir),
+        Some(&dirs.common_dir),
+    )
+    .await?;
     fence
         .still_held()
         .map_err(|_| revision_conflict(observed_node_revision.unwrap_or(0)))?;
@@ -2313,7 +2492,7 @@ pub async fn collect_adopt_evidence(
         tree_fingerprint: Some(tree_after),
         observed_node_revision,
         observed_agent_stamp,
-        fence_token: Some(fence.token()),
+        fence_required: true,
     };
     Ok((evidence, fence))
 }

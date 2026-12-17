@@ -1034,7 +1034,15 @@ fn owner_actor_from_tx(tx: &Tx) -> Result<Actor, Rejection> {
 pub(crate) struct AdmittedAdopt {
     actor: Actor,
     evidence: Option<Result<crate::plan_engine::AdoptEvidence, Rejection>>,
-    fence: Option<crate::plan_engine::AdoptWorkspaceFenceGuard>,
+    fence: Option<std::sync::Arc<crate::plan_engine::AdoptWorkspaceFenceGuard>>,
+}
+
+impl AdmittedAdopt {
+    pub(crate) fn commit_fence(&self) -> Option<std::sync::Arc<dyn Send + Sync>> {
+        self.fence
+            .as_ref()
+            .map(|fence| std::sync::Arc::clone(fence) as std::sync::Arc<dyn Send + Sync>)
+    }
 }
 
 pub(crate) async fn admit_adopt_agent(
@@ -1131,7 +1139,6 @@ pub(crate) fn adopt_agent_command(
     request: &v1::AdoptAgentRequest,
     admitted: AdmittedAdopt,
 ) -> Decision {
-    use crate::mesh::bundle::EditFence;
     let (node_id, meta) = command_node_and_mission(tx, &request.meta)?;
     let adopt_req = crate::plan_engine::AdoptRequest {
         agent_id: &request.agent_id,
@@ -1155,10 +1162,13 @@ pub(crate) fn adopt_agent_command(
         .fence
         .as_ref()
         .ok_or_else(|| revision_conflict(current_rev))?;
-    fence
-        .still_held()
-        .map_err(|_| revision_conflict(current_rev))?;
-    let adoption = crate::plan_engine::adopt_agent(tx, &admitted.actor, &adopt_req, &evidence)?;
+    let adoption = crate::plan_engine::adopt_agent_fenced(
+        tx,
+        &admitted.actor,
+        &adopt_req,
+        &evidence,
+        Some(fence.as_ref()),
+    )?;
     let rev = tx
         .get::<v1::PlanNode>(&adoption.node_id)
         .map_or(0, |n| n.revision);

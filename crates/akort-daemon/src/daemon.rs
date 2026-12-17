@@ -1640,7 +1640,11 @@ impl AkortDaemon {
         let receipt = self
             .store
             .run(move |writer| {
-                writer.command_checked(
+                let commit_fence = admission
+                    .as_ref()
+                    .and_then(|a| a.downcast_ref::<crate::design::gate::AdmittedAdopt>())
+                    .and_then(crate::design::gate::AdmittedAdopt::commit_fence);
+                let result = writer.command_checked(
                     &envelope,
                     Some(guard),
                     |sql, state| {
@@ -1648,7 +1652,9 @@ impl AkortDaemon {
                         mesh::policy::fresh_peer(sql, state, fresh_peer_command.as_ref())
                     },
                     |tx| C::decide_admitted(tx, &request, admission),
-                )
+                );
+                drop(commit_fence);
+                result
             })
             .await???;
         Ok(receipt)

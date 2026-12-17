@@ -47,7 +47,7 @@ async fn adopt_evidence(
 ) -> Result<
     (
         plan_engine::AdoptEvidence,
-        plan_engine::AdoptWorkspaceFenceGuard,
+        std::sync::Arc<plan_engine::AdoptWorkspaceFenceGuard>,
     ),
     McpError,
 > {
@@ -109,17 +109,12 @@ async fn adopt_agent(
                     .await
                     .map_err(|rejection| McpError::from_issue(rejection.issue()))?;
                 let actor = actor.clone();
-                // Hold `fence` across the entire SQLite writer queue and commit; release only after commit returns.
-                daemon
+                // Retain `_commit_fence` in this outer async frame so the fence drops strictly AFTER SQLite COMMIT.
+                let _commit_fence = std::sync::Arc::clone(&fence);
+                let fence_for_tx = std::sync::Arc::clone(&fence);
+                let committed = daemon
                     .host(move |tx| {
-                        use crate::mesh::bundle::EditFence;
-                        let _keep_fence = &fence;
-                        fence.still_held().map_err(|_| {
-                            crate::error::revision_conflict(
-                                evidence.observed_node_revision.unwrap_or(0),
-                            )
-                        })?;
-                        plan_engine::adopt_agent(
+                        plan_engine::adopt_agent_fenced(
                             tx,
                             &actor,
                             &plan_engine::AdoptRequest {
@@ -128,11 +123,14 @@ async fn adopt_agent(
                                 mission_id: &mission_id,
                             },
                             &evidence,
+                            Some(fence_for_tx.as_ref()),
                         )
                     })
                     .await
                     .map_err(McpError::from)?
-                    .map_err(|rejection| McpError::from_issue(rejection.issue()))?
+                    .map_err(|rejection| McpError::from_issue(rejection.issue()))?;
+                drop(_commit_fence);
+                committed
             }
             Err(evidence_err) => {
                 let actor = actor.clone();
@@ -232,7 +230,7 @@ mod tests {
                         tree_fingerprint: None,
                         observed_node_revision: None,
                         observed_agent_stamp: None,
-                        fence_token: None,
+                        fence_required: false,
                     },
                 )
             })
@@ -391,7 +389,7 @@ mod tests {
                         tree_fingerprint: None,
                         observed_node_revision: None,
                         observed_agent_stamp: None,
-                        fence_token: None,
+                        fence_required: false,
                     },
                 )
             })
