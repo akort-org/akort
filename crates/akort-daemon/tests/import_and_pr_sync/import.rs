@@ -2173,3 +2173,195 @@ async fn session_import_quoted_yaml_block_incomplete_redacted_and_inline_comment
 
     shutdown(daemon);
 }
+
+#[tokio::test]
+async fn session_import_multiline_json_number_and_yaml_punctuation_never_leak() {
+    let (_dir, daemon) = seeded("import-scrub-num-punct");
+    let source = TestDir::new("import-scrub-num-punct-src");
+    let service = AkortService::new(daemon.clone());
+
+    // 1. Multiline JSON numeric primitive at the same indent (`"password":\n123456`) must be
+    //    redacted and remain visible (not mistaken for an empty key + YAML sibling).
+    let num_same_indent = source.path().join("json-num-same-indent.jsonl");
+    std::fs::write(
+        &num_same_indent,
+        concat!(
+            "{\"role\":\"user\",\"content\":\"\\\"password\\\":\\n123456\"}\n",
+            "{\"role\":\"assistant\",\"content\":\"{\\n\\\"password\\\":\\n987654,\\n\\\"label\\\": \\\"num-visible-ok\\\"\\n}\"}\n",
+        ),
+    )
+    .expect("write json num same indent");
+    let nid =
+        import_id(&preview_as(&daemon, &owner(), "session", &canonical(&num_same_indent)).await);
+    assert_accepted(&stage(&daemon, &nid).await);
+    let n_thread = commit(&daemon, &nid).await.result.expect("num thread");
+
+    let n_rows = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&n_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner sees scrubbed multiline JSON numeric credentials")
+        .into_inner()
+        .rows;
+    assert_eq!(n_rows.len(), 2);
+    let n_combined: String = n_rows
+        .iter()
+        .filter_map(|row| match row.body.as_ref() {
+            Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !n_combined.contains("123456"),
+        "same-indent multiline JSON number 123456 leaked: {n_combined}"
+    );
+    assert!(
+        !n_combined.contains("987654"),
+        "same-indent multiline JSON number 987654 leaked: {n_combined}"
+    );
+    assert!(
+        n_combined.contains("num-visible-ok"),
+        "non-secret JSON field stays: {n_combined}"
+    );
+
+    // 2. Unquoted YAML plain scalars containing punctuation (`,`, `]`, `;`) must redact the full
+    //    scalar through end-of-line (stopping only before ` #` comment), never leaking the tail.
+    let yaml_punct = source.path().join("yaml-punct.jsonl");
+    std::fs::write(
+        &yaml_punct,
+        "{\"role\":\"user\",\"content\":\"password: secret,tail-leak\\napi_key: abc]xyz-leak\\ntoken: part1;part2-leak # keep-comment\\nlabel: punct-ok\"}\n",
+    )
+    .expect("write yaml punct");
+    let pid = import_id(&preview_as(&daemon, &owner(), "session", &canonical(&yaml_punct)).await);
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &pid,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    let p_thread = commit(&daemon, &pid).await.result.expect("punct thread");
+
+    let p_rows = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&p_thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner sees scrubbed YAML scalars with punctuation")
+        .into_inner()
+        .rows;
+    assert_eq!(p_rows.len(), 1);
+    let p_text = match p_rows[0].body.as_ref() {
+        Some(v1::transcript_item::Body::Text(seg)) => seg.text.as_str(),
+        other => panic!("expected text segment: {other:?}"),
+    };
+    for secret in ["secret", "tail-leak", "abc]xyz-leak", "part1", "part2-leak"] {
+        assert!(
+            !p_text.contains(secret),
+            "YAML punctuation tail {secret:?} leaked: {p_text}"
+        );
+    }
+    assert!(
+        p_text.contains("token: [redacted] # keep-comment"),
+        "trailing YAML inline comment should stay after redacting semicolon scalar: {p_text}"
+    );
+    assert!(p_text.contains("label: punct-ok"), "{p_text}");
+
+    // 3. `password: [redacted],tail-leak` and `"password": [redacted],tail-leak` must NEVER be
+    //    accepted as clean `[redacted]` — they fail closed and stay hidden from transcript reads.
+    for (idx, content) in [
+        "password: [redacted],tail-leak",
+        "\\\"password\\\": [redacted],tail-leak",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = source.path().join(format!("redacted-comma-{idx}.jsonl"));
+        std::fs::write(
+            &path,
+            format!("{{\"role\":\"user\",\"content\":\"{content}\"}}\n"),
+        )
+        .expect("write redacted comma");
+        let rid = import_id(&preview_as(&daemon, &owner(), "session", &canonical(&path)).await);
+        assert_accepted(
+            &stage_as(
+                &daemon,
+                &owner(),
+                &rid,
+                1,
+                Some(v1::DuplicatePolicy::KeepBoth),
+            )
+            .await,
+        );
+        let r_thread = commit(&daemon, &rid)
+            .await
+            .result
+            .expect("redacted comma thread");
+
+        let stored = daemon.read(|s| {
+            s.rows::<v1::TranscriptItem>()
+                .values()
+                .find(|item| item.thread_id == r_thread.id)
+                .cloned()
+                .expect("stored redacted comma row")
+        });
+        let Some(v1::transcript_item::Body::Text(seg)) = stored.body.as_ref() else {
+            panic!("expected text body");
+        };
+        let scope =
+            akort_daemon::import::parse_imported_author(&seg.author_id).expect("import scope");
+        assert!(
+            !scope.scrubbed,
+            "`{content}` must fail closed instead of accepting `[redacted],tail-leak` as clean"
+        );
+
+        let direct_rows = service
+            .list_transcript(owner_request(
+                &daemon,
+                v1::ListTranscriptRequest {
+                    window: transcript_window(Some(&r_thread.id)),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("direct list_transcript")
+            .into_inner()
+            .rows;
+        assert!(
+            direct_rows.is_empty(),
+            "unscrubbed `{content}` must not be visible on direct transcript read"
+        );
+
+        let host_wide = service
+            .list_transcript(owner_request(
+                &daemon,
+                v1::ListTranscriptRequest {
+                    window: transcript_window(None),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("host-wide list_transcript")
+            .into_inner()
+            .rows;
+        assert!(
+            host_wide.iter().all(|item| item.thread_id != r_thread.id),
+            "unscrubbed `{content}` must stay hidden from host-wide transcript visibility"
+        );
+    }
+
+    shutdown(daemon);
+}

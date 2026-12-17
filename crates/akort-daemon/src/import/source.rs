@@ -575,14 +575,73 @@ fn has_indented_yaml_child(bytes: &[u8], after_nl: usize, key_indent: usize) -> 
     false
 }
 
-/// True when `text[val_start..]` is the complete `[redacted]` marker (followed by EOF, a
-/// structural delimiter, newline, or whitespace + `# comment`), with no deeper-indented YAML
-/// continuation line beneath it.
+/// Scans an unquoted YAML plain scalar on the current line, stopping only before `\r`/`\n`
+/// or a YAML inline comment (`<ws>#`), and trimming trailing horizontal whitespace so inline
+/// comments and line endings remain intact.
+fn scan_yaml_plain_value(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
+        if bytes[i] == b'#' && i > start && matches!(bytes[i - 1], b' ' | b'\t') {
+            break;
+        }
+        i += 1;
+    }
+    while i > start && matches!(bytes[i - 1], b' ' | b'\t') {
+        i -= 1;
+    }
+    i
+}
+
+/// True when `bytes[pos..]` starts an unquoted YAML mapping key (`ident <ws> :`).
+fn starts_unquoted_mapping_key(bytes: &[u8], pos: usize) -> bool {
+    if pos >= bytes.len() || !is_ident_byte(bytes[pos]) {
+        return false;
+    }
+    let mut k = pos;
+    while k < bytes.len() && is_ident_byte(bytes[k]) {
+        k += 1;
+    }
+    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+        k += 1;
+    }
+    k < bytes.len() && bytes[k] == b':'
+}
+
+/// True when `bytes[delim_pos]` is a valid JSON structural terminator after an unquoted JSON
+/// value (`,` followed by JSON whitespace and a quoted key, or `}`/`]` followed only by
+/// horizontal whitespace and EOF/newline/`,`/`}`/`]`).
+fn is_valid_json_value_terminator(bytes: &[u8], delim_pos: usize) -> bool {
+    if delim_pos >= bytes.len() {
+        return false;
+    }
+    match bytes[delim_pos] {
+        b',' => {
+            let mut next = delim_pos + 1;
+            while next < bytes.len() && is_json_ws(bytes[next]) {
+                next += 1;
+            }
+            next < bytes.len() && matches!(bytes[next], b'"' | b'\'')
+        }
+        b'}' | b']' => {
+            let mut next = delim_pos + 1;
+            while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
+                next += 1;
+            }
+            next == bytes.len() || matches!(bytes[next], b'\r' | b'\n' | b',' | b'}' | b']')
+        }
+        _ => false,
+    }
+}
+
+/// True when `text[val_start..]` is the complete `[redacted]` marker (terminated by EOF, newline,
+/// whitespace + `# comment`, or — when `allow_json_delims` is true — a valid JSON structural
+/// terminator), with no deeper-indented YAML continuation line beneath it.
 fn is_complete_redacted_value(
     text: &str,
     bytes: &[u8],
     val_start: usize,
     key_indent: usize,
+    allow_json_delims: bool,
 ) -> bool {
     if !text[val_start..].starts_with(REDACTED) {
         return false;
@@ -591,7 +650,7 @@ fn is_complete_redacted_value(
     if after == bytes.len() {
         return true;
     }
-    if matches!(bytes[after], b',' | b'}' | b']' | b')' | b';' | b'&') {
+    if allow_json_delims && is_valid_json_value_terminator(bytes, after) {
         return true;
     }
     if !matches!(bytes[after], b' ' | b'\t' | b'\r' | b'\n') {
@@ -604,7 +663,7 @@ fn is_complete_redacted_value(
     if k == bytes.len() {
         return true;
     }
-    if matches!(bytes[k], b',' | b'}' | b']' | b')' | b';' | b'&') {
+    if allow_json_delims && is_valid_json_value_terminator(bytes, k) {
         return true;
     }
     let eol = if bytes[k] == b'#' {
@@ -701,7 +760,7 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
                         break;
                     }
 
-                    if is_complete_redacted_value(text, bytes, val_start, key_indent) {
+                    if is_complete_redacted_value(text, bytes, val_start, key_indent, true) {
                         out.push_str(&text[i..val_start + REDACTED.len()]);
                         i = val_start + REDACTED.len();
                         continue;
@@ -758,51 +817,68 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
                         out.push_str(&text[i..=val_start]);
                         i = val_start + 1;
                         continue;
-                    } else if crossed_newline {
-                        // Across a newline onto an unquoted token: allow JSON `null`/`true`/`false`
-                        // literals; otherwise treat deeper-indented YAML content as unverified and
-                        // leave same/less-indented sibling keys intact for the next iteration.
-                        let val_end = scan_unquoted_value(bytes, val_start, true);
-                        let raw_val = &text[val_start..val_end];
-                        let json_delim =
-                            val_end == bytes.len() || matches!(bytes[val_end], b',' | b'}' | b']');
-                        if matches!(raw_val, "null" | "true" | "false") && json_delim {
-                            out.push_str(&text[i..val_end]);
-                            i = val_end;
+                    } else {
+                        if crossed_newline {
+                            // Only treat the next line as a YAML sibling/comment/sequence when it
+                            // actually starts one; otherwise fall through and redact the JSON/YAML
+                            // primitive value (e.g. `"password":\n123456`).
+                            if bytes[val_start] == b'#'
+                                || starts_unquoted_mapping_key(bytes, val_start)
+                            {
+                                if has_indented_yaml_child(bytes, same_line_start, key_indent) {
+                                    fully_scrubbed = false;
+                                }
+                                out.push_str(&text[i..=j]);
+                                i = j + 1;
+                                continue;
+                            }
+                            if bytes[val_start] == b'-'
+                                && (val_start + 1 == bytes.len()
+                                    || matches!(bytes[val_start + 1], b' ' | b'\t' | b'\r' | b'\n'))
+                            {
+                                fully_scrubbed = false;
+                                out.push_str(&text[i..=j]);
+                                i = j + 1;
+                                continue;
+                            }
+                        }
+                        if matches!(bytes[val_start], b',' | b'}' | b']') {
+                            fully_scrubbed = false;
+                            out.push_str(&text[i..val_start]);
+                            i = val_start;
                             continue;
                         }
-                        if has_indented_yaml_child(bytes, same_line_start, key_indent) {
-                            fully_scrubbed = false;
+                        let json_end = scan_unquoted_value(bytes, val_start, true);
+                        if json_end > val_start && is_valid_json_value_terminator(bytes, json_end) {
+                            let raw_val = &text[val_start..json_end];
+                            if matches!(raw_val, "null" | "true" | "false") {
+                                out.push_str(&text[i..json_end]);
+                            } else {
+                                out.push_str(&text[i..val_start]);
+                                out.push_str(REDACTED);
+                            }
+                            i = json_end;
+                            continue;
                         }
-                        out.push_str(&text[i..=j]);
-                        i = j + 1;
-                        continue;
-                    } else {
-                        let val_end = scan_unquoted_value(bytes, val_start, true);
-                        let raw_val = &text[val_start..val_end];
+                        let yaml_end = scan_yaml_plain_value(bytes, val_start);
+                        let raw_val = &text[val_start..yaml_end];
                         if raw_val.is_empty() {
                             fully_scrubbed = false;
                             out.push_str(&text[i..val_start]);
                             i = val_start;
                             continue;
                         }
+                        let eol = line_end_from(bytes, yaml_end);
+                        if eol < bytes.len() && has_indented_yaml_child(bytes, eol, key_indent) {
+                            fully_scrubbed = false;
+                        }
                         if matches!(raw_val, "null" | "true" | "false") {
-                            out.push_str(&text[i..val_end]);
-                            i = val_end;
-                            continue;
+                            out.push_str(&text[i..yaml_end]);
+                        } else {
+                            out.push_str(&text[i..val_start]);
+                            out.push_str(REDACTED);
                         }
-                        let ended_by_delim = val_end < bytes.len()
-                            && matches!(bytes[val_end], b',' | b'}' | b']' | b')' | b';' | b'&');
-                        if !ended_by_delim {
-                            let eol = line_end_from(bytes, val_end);
-                            if eol < bytes.len() && has_indented_yaml_child(bytes, eol, key_indent)
-                            {
-                                fully_scrubbed = false;
-                            }
-                        }
-                        out.push_str(&text[i..val_start]);
-                        out.push_str(REDACTED);
-                        i = val_end;
+                        i = yaml_end;
                         continue;
                     }
                 }
@@ -875,7 +951,7 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
                             i = key_end + 1;
                             continue;
                         }
-                        if is_complete_redacted_value(text, bytes, val_start, key_indent) {
+                        if is_complete_redacted_value(text, bytes, val_start, key_indent, false) {
                             out.push_str(&text[i..val_start + REDACTED.len()]);
                             i = val_start + REDACTED.len();
                             continue;
@@ -916,26 +992,21 @@ fn scrub_structured_credentials(text: &str) -> ScrubOutcome {
                             let val_end = if header_line {
                                 line_end_from(bytes, val_start)
                             } else {
-                                scan_unquoted_value(bytes, val_start, true)
+                                scan_yaml_plain_value(bytes, val_start)
                             };
                             let raw_val = text[val_start..val_end].trim();
-                            if !raw_val.is_empty() && !matches!(raw_val, "null" | "true" | "false")
+                            let eol = line_end_from(bytes, val_end);
+                            if eol < bytes.len() && has_indented_yaml_child(bytes, eol, key_indent)
                             {
-                                let ended_by_delim = val_end < bytes.len()
-                                    && matches!(
-                                        bytes[val_end],
-                                        b',' | b'}' | b']' | b')' | b';' | b'&'
-                                    );
-                                if !ended_by_delim {
-                                    let eol = line_end_from(bytes, val_end);
-                                    if eol < bytes.len()
-                                        && has_indented_yaml_child(bytes, eol, key_indent)
-                                    {
-                                        fully_scrubbed = false;
-                                    }
+                                fully_scrubbed = false;
+                            }
+                            if !raw_val.is_empty() {
+                                if matches!(raw_val, "null" | "true" | "false") {
+                                    out.push_str(&text[i..val_end]);
+                                } else {
+                                    out.push_str(&text[i..val_start]);
+                                    out.push_str(REDACTED);
                                 }
-                                out.push_str(&text[i..val_start]);
-                                out.push_str(REDACTED);
                                 i = val_end;
                                 continue;
                             }
