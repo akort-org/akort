@@ -1160,17 +1160,188 @@ pub fn boot_absent_attempt(tx: &Tx, agent_id: &str, instance: &str) -> Option<Ac
     .then(|| open.clone())
 }
 
+/// What proves an earlier legacy UUID or procfs-less daemon instance has handed off and can no longer run in-process turns.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum HandoffProof {
+    /// Bound by the owning daemon itself to a verifiable native `DaemonInstance` (`pid@procfs:...` or `pid@flock:v1:...`);
+    /// gone only once that process is verifiably gone.
+    Process(String),
+    /// Recorded by the owning daemon itself inside `Hibernator::drain` after terminating its own in-process sessions;
+    /// valid only on a fresh boot of a different daemon instance.
+    CleanDrain,
+    /// Write-once OS boot id observed by a successor daemon when encountering a pre-upgrade legacy UUID stamp;
+    /// gone only once the machine has rebooted into a different readable boot id.
+    ObservedBoot(String),
+}
+
+/// Durable verified handoff attesting how an earlier daemon instance (such as a legacy UUID stamp) exited or drained.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct VerifiedHandoff {
+    pub from_instance: String,
+    pub proof: HandoffProof,
+}
+
+impl VerifiedHandoff {
+    pub(crate) fn verifiably_gone(
+        &self,
+        current_instance: &str,
+        gone: &dyn Fn(&str) -> bool,
+        current_boot_id: Option<&str>,
+    ) -> bool {
+        if self.from_instance.is_empty() || self.from_instance == current_instance {
+            return false;
+        }
+        match &self.proof {
+            HandoffProof::Process(bound) => bound != current_instance && gone(bound),
+            // Self-attested strictly inside `Hibernator::drain` after closing admission and terminating all in-process sessions.
+            HandoffProof::CleanDrain => true,
+            HandoffProof::ObservedBoot(observed_boot) => {
+                !observed_boot.is_empty()
+                    && current_boot_id.is_some_and(|now| !now.is_empty() && now != observed_boot)
+            }
+        }
+    }
+}
+
+const DAEMON_HANDOFF_META_PREFIX: &str = "daemon_handoff:";
+
+fn write_handoff_meta(tx: &mut Tx, handoff: &VerifiedHandoff) -> Result<(), StoreError> {
+    let key = format!("{DAEMON_HANDOFF_META_PREFIX}{}", handoff.from_instance);
+    let value = serde_json::to_string(handoff)
+        .map_err(|error| StoreError::Corrupt(format!("verified handoff encode: {error}")))?;
+    tx.sql.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// Authorized self-attestation: binds this live daemon's own legacy UUID instance to its own verified native `DaemonInstance`.
+pub(crate) fn record_self_process_handoff(
+    tx: &mut Tx,
+    self_instance: &str,
+    bound_process: &str,
+) -> Result<(), StoreError> {
+    if !crate::daemon::DaemonInstance::is_legacy_uuid(self_instance)
+        || crate::daemon::DaemonInstance::parse(bound_process).is_none()
+    {
+        return Err(StoreError::Corrupt(
+            "process handoff requires a legacy UUID self_instance and parseable DaemonInstance"
+                .into(),
+        ));
+    }
+    write_handoff_meta(
+        tx,
+        &VerifiedHandoff {
+            from_instance: self_instance.to_owned(),
+            proof: HandoffProof::Process(bound_process.to_owned()),
+        },
+    )
+}
+
+/// Authorized self-attestation: recorded strictly by `Hibernator::drain` for `self_instance` after terminating its own in-process sessions.
+pub(crate) fn record_self_clean_drain(tx: &mut Tx, self_instance: &str) -> Result<(), StoreError> {
+    if self_instance.is_empty() {
+        return Err(StoreError::Corrupt(
+            "clean drain handoff requires a non-empty self_instance".into(),
+        ));
+    }
+    write_handoff_meta(
+        tx,
+        &VerifiedHandoff {
+            from_instance: self_instance.to_owned(),
+            proof: HandoffProof::CleanDrain,
+        },
+    )
+}
+
+/// Authorized boot observation: write-once `ObservedBoot` for a pre-upgrade legacy UUID stamp that has no handoff yet.
+fn observe_legacy_boot(
+    tx: &mut Tx,
+    legacy_instance: &str,
+    boot_id: &str,
+) -> Result<(), StoreError> {
+    if !crate::daemon::DaemonInstance::is_legacy_uuid(legacy_instance) || boot_id.is_empty() {
+        return Ok(());
+    }
+    if load_verified_handoff(tx, legacy_instance)?.is_some() {
+        return Ok(());
+    }
+    write_handoff_meta(
+        tx,
+        &VerifiedHandoff {
+            from_instance: legacy_instance.to_owned(),
+            proof: HandoffProof::ObservedBoot(boot_id.to_owned()),
+        },
+    )
+}
+
+/// Loads a recorded verified handoff for `instance`; unreadable records fail closed as `None`.
+pub(crate) fn load_verified_handoff(
+    tx: &Tx,
+    instance: &str,
+) -> Result<Option<VerifiedHandoff>, StoreError> {
+    if instance.is_empty() {
+        return Ok(None);
+    }
+    let key = format!("{DAEMON_HANDOFF_META_PREFIX}{instance}");
+    let raw: Option<String> = rusqlite::OptionalExtension::optional(tx.sql.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    ))?;
+    Ok(raw.and_then(|json| {
+        serde_json::from_str::<VerifiedHandoff>(&json)
+            .ok()
+            .filter(|handoff| handoff.from_instance == instance)
+    }))
+}
+
+/// True when `stamped` is directly verifiably gone OR has a verified handoff whose proof holds.
+pub fn instance_or_handoff_gone(
+    tx: &Tx,
+    stamped: &str,
+    current_instance: &str,
+    gone: &dyn Fn(&str) -> bool,
+    current_boot_id: Option<&str>,
+) -> bool {
+    if stamped.is_empty() || stamped == current_instance {
+        return false;
+    }
+    if gone(stamped) {
+        return true;
+    }
+    load_verified_handoff(tx, stamped)
+        .ok()
+        .flatten()
+        .is_some_and(|handoff| handoff.verifiably_gone(current_instance, gone, current_boot_id))
+}
+
 /// The one absence rule: a stamp naming `open`, reserved on an in-process runtime by a daemon process verifiably
-/// gone; a same-process stamp never, since only this process's runtime could say it holds no such turn. An unstamped
-/// (pre-upgrade) attempt counts only when `unstamped_gone`: an in-process harness and no earlier daemon process live.
+/// gone (directly or via a verified handoff); a same-process stamp never, since only this process's runtime could say
+/// it holds no such turn. An unstamped (pre-upgrade) attempt counts only when `unstamped_gone`.
 fn runtime_died_with_earlier_daemon(
+    tx: &Tx,
     open: &ActiveAttempt,
     stamp: Option<&crate::state::AttemptDaemon>,
+    current_instance: &str,
     gone: &dyn Fn(&str) -> bool,
+    current_boot_id: Option<&str>,
     unstamped_gone: bool,
 ) -> bool {
     match stamp {
-        Some(stamp) => stamp.names(open) && stamp.in_process && gone(&stamp.instance),
+        Some(stamp) => {
+            stamp.names(open)
+                && stamp.in_process
+                && instance_or_handoff_gone(
+                    tx,
+                    &stamp.instance,
+                    current_instance,
+                    gone,
+                    current_boot_id,
+                )
+        }
         None => unstamped_gone,
     }
 }
@@ -1194,24 +1365,33 @@ pub struct OwnerSettles {
     pub attempt: Option<ActiveAttempt>,
     /// Owner-held unreadable Stop cancel rows, each naming that attempt (or none is open) by durable identity.
     pub held_cancels: Vec<String>,
+    /// True when the stamped in-process daemon is already verifiably gone (or boot-absent); false when owning-adapter termination is still required.
+    pub process_exit_proven: bool,
 }
 
 /// What may still be open on `key`'s session that the Owner's proven exit settles: a boot-absent attempt, a Stop's
-/// unreadable cancel (only by its key naming the open attempt), or an in-process attempt this daemon reserved (its own
-/// adapter's terminate proves it) or whose daemon is gone. `None`: a turn stays open that only its own path may end.
+/// unreadable cancel (only by its key naming the open attempt, and for an in-process stamp only when this daemon or a
+/// verifiably-gone daemon owns it), or an in-process attempt this daemon reserved or whose daemon is verifiably gone.
 pub fn owner_settles_on(
     tx: &Tx,
     key: &SessionKey,
     instance: &str,
     gone: &dyn Fn(&str) -> bool,
+    current_boot_id: Option<&str>,
 ) -> Result<Option<OwnerSettles>, StoreError> {
     if let Some(absent) = boot_absent_turn_on(tx, key, instance)? {
         return Ok(Some(OwnerSettles {
             attempt: Some(absent),
             held_cancels: Vec::new(),
+            process_exit_proven: true,
         }));
     }
     let open = attempt_on(tx, key).cloned();
+    let stamp = tx
+        .internal_ref()
+        .agents
+        .get(&key.agent_id)
+        .and_then(|meta| meta.attempt_daemon.as_ref());
     let cancels = crate::mission::unresolved_cancels(tx, &key.agent_id)
         .map_err(|rejection| StoreError::Corrupt(format!("{rejection:?}")))?;
     if !cancels.is_empty() {
@@ -1230,28 +1410,39 @@ pub fn owner_settles_on(
         if !cancels.iter().all(|(cancel, held)| *held && names(cancel)) {
             return Ok(None);
         }
+        let process_exit_proven = match (&open, stamp) {
+            (Some(attempt), Some(stamp)) if stamp.names(attempt) && stamp.in_process => {
+                let stamped_gone =
+                    instance_or_handoff_gone(tx, &stamp.instance, instance, gone, current_boot_id);
+                if stamp.instance != instance && !stamped_gone {
+                    return Ok(None);
+                }
+                stamped_gone
+            }
+            (Some(attempt), None) => {
+                boot_absent_attempt(tx, &key.agent_id, instance).as_ref() == Some(attempt)
+            }
+            _ => false,
+        };
         return Ok(Some(OwnerSettles {
             attempt: open,
             held_cancels: cancels.into_iter().map(|(cancel, _)| cancel).collect(),
+            process_exit_proven,
         }));
     }
     let Some(open) = open else {
         return Ok(None);
     };
-    let stamp = tx
-        .internal_ref()
-        .agents
-        .get(&key.agent_id)
-        .and_then(|meta| meta.attempt_daemon.as_ref());
     Ok(stamp
-        .filter(|stamp| {
-            stamp.names(&open)
-                && stamp.in_process
-                && (stamp.instance == instance || gone(&stamp.instance))
-        })
-        .map(|_| OwnerSettles {
-            attempt: Some(open),
-            held_cancels: Vec::new(),
+        .filter(|stamp| stamp.names(&open) && stamp.in_process)
+        .and_then(|stamp| {
+            let stamped_gone =
+                instance_or_handoff_gone(tx, &stamp.instance, instance, gone, current_boot_id);
+            (stamp.instance == instance || stamped_gone).then_some(OwnerSettles {
+                attempt: Some(open),
+                held_cancels: Vec::new(),
+                process_exit_proven: stamped_gone,
+            })
         }))
 }
 
@@ -1290,28 +1481,96 @@ pub fn record_attempt_daemon(
     }
 }
 
-/// Boot: every open attempt reserved on an in-process runtime by a daemon process verifiably `gone` is proven absent;
-/// the registry's in-process harnesses (`harness_keys`) classify unstamped pre-upgrade attempts, only on a `fresh_boot`.
+/// True when `agent_id` has no open turn/cancel and its last recorded in-process daemon (if any) is verifiably gone.
+pub fn idle_in_process_gone(
+    tx: &Tx,
+    agent_id: &str,
+    current_instance: &str,
+    gone: &dyn Fn(&str) -> bool,
+    fresh_boot: bool,
+    current_boot_id: Option<&str>,
+) -> bool {
+    if !fresh_boot {
+        return false;
+    }
+    match tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.attempt_daemon.as_ref())
+    {
+        Some(stamp) => {
+            stamp.in_process
+                && instance_or_handoff_gone(
+                    tx,
+                    &stamp.instance,
+                    current_instance,
+                    gone,
+                    current_boot_id,
+                )
+        }
+        None => true,
+    }
+}
+
+/// Boot: every open attempt reserved on an in-process runtime by a daemon process verifiably `gone` (directly or via a
+/// verified handoff) is proven absent; the registry's in-process harnesses (`harness_keys`) classify unstamped
+/// pre-upgrade attempts, only on a `fresh_boot`. Pre-upgrade legacy UUID stamps with no handoff record a write-once
+/// `ObservedBoot` so a later OS reboot proves them gone.
 pub fn record_boot_absence(
     tx: &mut Tx,
     harness_keys: &std::collections::BTreeSet<String>,
+    current_instance: &str,
     gone: &dyn Fn(&str) -> bool,
     fresh_boot: bool,
+    current_boot_id: Option<&str>,
 ) {
-    for meta in tx.internal().agents.values_mut() {
-        let proven = meta
-            .active_attempt
-            .as_ref()
-            .filter(|open| {
-                runtime_died_with_earlier_daemon(
-                    open,
-                    meta.attempt_daemon.as_ref(),
-                    gone,
-                    fresh_boot && harness_keys.contains(&open.key.harness_key),
-                )
+    if let Some(boot_id) = current_boot_id {
+        let legacy_stamps: Vec<String> = tx
+            .internal_ref()
+            .agents
+            .values()
+            .filter_map(|meta| {
+                let open = meta.active_attempt.as_ref()?;
+                let stamp = meta.attempt_daemon.as_ref()?;
+                (stamp.names(open)
+                    && stamp.in_process
+                    && stamp.instance != current_instance
+                    && crate::daemon::DaemonInstance::is_legacy_uuid(&stamp.instance))
+                .then(|| stamp.instance.clone())
             })
-            .cloned();
-        if meta.boot_absence != proven {
+            .collect();
+        for legacy_instance in legacy_stamps {
+            let _ = observe_legacy_boot(tx, &legacy_instance, boot_id);
+        }
+    }
+    let updates: Vec<(String, Option<ActiveAttempt>)> = tx
+        .internal_ref()
+        .agents
+        .iter()
+        .map(|(agent_id, meta)| {
+            let proven = meta
+                .active_attempt
+                .as_ref()
+                .filter(|open| {
+                    runtime_died_with_earlier_daemon(
+                        tx,
+                        open,
+                        meta.attempt_daemon.as_ref(),
+                        current_instance,
+                        gone,
+                        current_boot_id,
+                        fresh_boot && harness_keys.contains(&open.key.harness_key),
+                    )
+                })
+                .cloned();
+            (agent_id.clone(), proven)
+        })
+        .collect();
+    for (agent_id, proven) in updates {
+        if let Some(meta) = tx.internal().agents.get_mut(&agent_id)
+            && meta.boot_absence != proven
+        {
             meta.boot_absence = proven;
         }
     }

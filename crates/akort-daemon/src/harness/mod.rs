@@ -17,6 +17,7 @@ use std::sync::Arc;
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
 use akort_proto::v1::{CapabilitySupport, ErrorClass, HarnessConnection, IssueCode};
+use rusqlite::OptionalExtension;
 use tokio::sync::broadcast::error::RecvError;
 use tonic::Status;
 
@@ -448,6 +449,7 @@ pub(crate) fn set_mcp_server(tx: &mut Tx, request: &v1::SetMcpServerRequest) -> 
             let result = server.r#ref.clone();
             tx.put(server);
             if action == A::Disable {
+                close_unreadable_mcp_drains_for_server(tx, &key)?;
                 let event = McpServerDrainEvent {
                     server_key: key.clone(),
                     action: McpServerDrainAction::Disable,
@@ -473,6 +475,7 @@ pub(crate) fn set_mcp_server(tx: &mut Tx, request: &v1::SetMcpServerRequest) -> 
                 .map_err(|_| issue(IssueCode::Unsupported))?;
             set_meta(tx.sql, &generation_meta_key, &rev.to_string())
                 .map_err(|_| issue(IssueCode::Unsupported))?;
+            close_unreadable_mcp_drains_for_server(tx, &key)?;
             let event = McpServerDrainEvent {
                 server_key: key.clone(),
                 action: McpServerDrainAction::Remove,
@@ -513,6 +516,132 @@ fn committed_mcp_server(daemon: &AkortDaemon, server_key: &str) -> Option<(bool,
             )
         })
     })
+}
+
+fn is_readable_mcp_drain(payload: Option<&[u8]>) -> bool {
+    payload.is_some_and(|bytes| serde_json::from_slice::<McpServerDrainEvent>(bytes).is_ok())
+}
+
+fn close_unreadable_mcp_drains_for_server(
+    tx: &mut Tx,
+    server_key: &str,
+) -> Result<usize, crate::error::Rejection> {
+    let rows: Vec<(String, Option<Vec<u8>>)> = {
+        let mut stmt = tx
+            .sql
+            .prepare(
+                "SELECT intent_key, payload FROM outbox
+                 WHERE kind = ?1 AND target_kind = 'mcp_servers' AND target_id = ?2 AND state != 'done'",
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        let mapped = stmt
+            .query_map(
+                rusqlite::params![OUTBOX_KIND_MCP_SERVER_DRAIN, server_key],
+                |row| Ok((row.get(0)?, crate::storage::blob_payload(row, 1)?)),
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        mapped
+            .collect::<Result<_, _>>()
+            .map_err(|_| issue(IssueCode::Unsupported))?
+    };
+    let mut closed = 0;
+    for (intent_key, payload) in rows {
+        if is_readable_mcp_drain(payload.as_deref()) {
+            continue;
+        }
+        tx.sql
+            .execute(
+                "UPDATE outbox SET state = 'done'
+                 WHERE intent_key = ?1 AND kind = ?2 AND state != 'done'",
+                rusqlite::params![intent_key, OUTBOX_KIND_MCP_SERVER_DRAIN],
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        tx.internal().uncertain_outbox_intents.remove(&intent_key);
+        tracing::warn!(%intent_key, %server_key, "closed superseded unreadable mcp drain row");
+        closed += 1;
+    }
+    Ok(closed)
+}
+
+/// Explicitly closes one unreadable `mcp_server_drain` row in `tx`; readable rows are never touched.
+pub fn close_unreadable_mcp_drain_in_tx(
+    tx: &mut Tx,
+    intent_key: &str,
+) -> Result<bool, crate::error::Rejection> {
+    let payload: Option<Option<Vec<u8>>> = tx
+        .sql
+        .query_row(
+            "SELECT payload FROM outbox
+             WHERE intent_key = ?1 AND kind = ?2 AND state != 'done'",
+            rusqlite::params![intent_key, OUTBOX_KIND_MCP_SERVER_DRAIN],
+            |row| crate::storage::blob_payload(row, 0),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    if is_readable_mcp_drain(payload.as_deref()) {
+        return Ok(false);
+    }
+    let updated = tx
+        .sql
+        .execute(
+            "UPDATE outbox SET state = 'done'
+             WHERE intent_key = ?1 AND kind = ?2 AND state != 'done'",
+            rusqlite::params![intent_key, OUTBOX_KIND_MCP_SERVER_DRAIN],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    tx.internal().uncertain_outbox_intents.remove(intent_key);
+    tracing::warn!(%intent_key, "explicitly closed an unreadable mcp drain row");
+    Ok(updated > 0)
+}
+
+/// Drains any live worker for an unreadable `mcp_server_drain` row's `target_id` and then marks the row `done`.
+/// Never closes a readable drain row.
+pub async fn close_unreadable_mcp_drain(
+    daemon: &Arc<AkortDaemon>,
+    pool: &ExternalMcpPool,
+    intent_key: &str,
+) -> Result<bool, Status> {
+    let key = intent_key.to_owned();
+    let row: Option<(String, Option<Vec<u8>>)> = daemon
+        .query_ledger(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT target_id, payload FROM outbox
+                     WHERE intent_key = ?1 AND kind = ?2 AND state != 'done'",
+                    rusqlite::params![key, OUTBOX_KIND_MCP_SERVER_DRAIN],
+                    |row| Ok((row.get(0)?, crate::storage::blob_payload(row, 1)?)),
+                )
+                .optional()?)
+        })
+        .await
+        .map_err(|err| Status::internal(err.to_string()))?;
+    let Some((server_key, payload)) = row else {
+        return Ok(false);
+    };
+    if is_readable_mcp_drain(payload.as_deref()) {
+        return Ok(false);
+    }
+    let through = match committed_mcp_server(daemon, &server_key) {
+        // Never drain or fence the live enabled generation; always drain any strictly older coexisting workers.
+        Some((true, committed)) => (committed > 0).then(|| committed - 1),
+        Some((false, committed)) => Some(
+            pool.pooled_generation(&server_key)
+                .map_or(committed, |pooled| committed.max(pooled)),
+        ),
+        None => pool.pooled_generation(&server_key),
+    };
+    if let Some(through) = through {
+        pool.drain_and_terminate(&server_key, through).await;
+    }
+    let key = intent_key.to_owned();
+    daemon
+        .host(move |tx| close_unreadable_mcp_drain_in_tx(tx, &key))
+        .await
+        .map_err(|err| Status::internal(err.to_string()))?
+        .map_err(|rej| Status::failed_precondition(format!("{rej:?}")))
 }
 
 async fn pending_mcp_drain_intents(daemon: &AkortDaemon) -> Vec<(String, McpServerDrainEvent)> {
@@ -1257,6 +1386,181 @@ mod tests {
 
         daemon.shutdown();
         consumer.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn disable_supersedes_and_closes_an_unreadable_mcp_drain_row_for_same_server() {
+        let (daemon, dir) = temp_daemon();
+        daemon
+            .host(|tx| {
+                tx.sql
+                    .execute(
+                        "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor)
+                         VALUES ('mcp-text-github', ?1, 'mcp_servers', 'github', 'unreadable', 'pending', 0)",
+                        rusqlite::params![OUTBOX_KIND_MCP_SERVER_DRAIN],
+                    )
+                    .map_err(|_| issue(IssueCode::Unsupported))
+            })
+            .await
+            .expect("host")
+            .expect("insert");
+        submit_set_server(&daemon, "github", v1::McpServerAction::Disable).await;
+        let rows = daemon
+            .query_ledger(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT intent_key, state FROM outbox WHERE kind = ?1 AND target_id = 'github' ORDER BY intent_key",
+                )?;
+                let rows = stmt
+                    .query_map(rusqlite::params![OUTBOX_KIND_MCP_SERVER_DRAIN], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .expect("query outbox");
+        assert!(
+            rows.iter()
+                .any(|(key, state)| key == "mcp-text-github" && state == "done"),
+            "fresh Disable supersedes the unreadable drain row for github: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(key, state)| key != "mcp-text-github" && state == "pending"),
+            "the fresh valid drain row stays pending for the drain consumer: {rows:?}"
+        );
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn explicit_close_unreadable_mcp_drain_drains_worker_and_never_closes_readable_row() {
+        use crate::mcp::pool::test_support::{live_pool, start_worker};
+
+        let (daemon, dir) = temp_daemon();
+        let (pool, fake) = live_pool();
+        start_worker(&pool, "legacy").await;
+        let readable_payload = serde_json::to_vec(&McpServerDrainEvent {
+            server_key: "github".into(),
+            action: McpServerDrainAction::Disable,
+            revision: 2,
+        })
+        .expect("serialize");
+        daemon
+            .host(move |tx| {
+                tx.sql
+                    .execute(
+                        "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor)
+                         VALUES ('mcp-text-legacy', ?1, 'mcp_servers', 'legacy', 'unreadable', 'pending', 0)",
+                        rusqlite::params![OUTBOX_KIND_MCP_SERVER_DRAIN],
+                    )
+                    .map_err(|_| issue(IssueCode::Unsupported))?;
+                tx.sql
+                    .execute(
+                        "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor)
+                         VALUES ('mcp-valid-github', ?1, 'mcp_servers', 'github', ?2, 'pending', 1)",
+                        rusqlite::params![OUTBOX_KIND_MCP_SERVER_DRAIN, readable_payload],
+                    )
+                    .map_err(|_| issue(IssueCode::Unsupported))?;
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("insert");
+
+        let closed_valid = close_unreadable_mcp_drain(&daemon, &pool, "mcp-valid-github")
+            .await
+            .expect("valid close check");
+        assert!(
+            !closed_valid,
+            "readable MCP drain rows must never be closed"
+        );
+
+        let closed_legacy = close_unreadable_mcp_drain(&daemon, &pool, "mcp-text-legacy")
+            .await
+            .expect("legacy close");
+        assert!(closed_legacy, "unreadable MCP drain row closes explicitly");
+        terminated(&fake).await;
+        assert!(active_servers(&pool).is_empty());
+        assert_eq!(
+            drain_outbox_states(&daemon).await,
+            [
+                ("legacy".to_owned(), "done".to_owned()),
+                ("github".to_owned(), "pending".to_owned()),
+            ]
+        );
+
+        // Closing an unreadable row for a currently-enabled server must drain any coexisting older-generation workers
+        // while keeping the live enabled generation alive and un-fenced.
+        let (enabled, enabled_rev) = committed_mcp_server(&daemon, "github").expect("github row");
+        assert!(enabled && enabled_rev > 0);
+        let stale_spec = crate::mcp::pool::ExternalMcpServerSpec::new(
+            "github",
+            crate::mcp::pool::ExternalMcpTransport::StreamableHttp {
+                url: "http://127.0.0.1:1/github".into(),
+                headers: Default::default(),
+            },
+            "cred-old",
+            "ws-old",
+        )
+        .with_generation(enabled_rev - 1);
+        pool.register_server(stale_spec)
+            .expect("register stale older github");
+        pool.list_tools_for_scope(&Actor::owner(), "cred-old", "ws-old")
+            .await
+            .expect("start stale older github worker");
+        let github_spec = crate::mcp::pool::ExternalMcpServerSpec::new(
+            "github",
+            crate::mcp::pool::ExternalMcpTransport::StreamableHttp {
+                url: "http://127.0.0.1:1/github".into(),
+                headers: Default::default(),
+            },
+            "cred",
+            "ws",
+        )
+        .with_generation(enabled_rev);
+        pool.register_server(github_spec.clone())
+            .expect("register enabled github");
+        pool.list_tools_for_scope(&Actor::owner(), "cred", "ws")
+            .await
+            .expect("start enabled github worker");
+        assert_eq!(
+            active_servers(&pool),
+            ["github", "github"],
+            "both stale older-generation and live enabled-generation workers coexist before close"
+        );
+        daemon
+            .host(|tx| {
+                tx.sql
+                    .execute(
+                        "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor)
+                         VALUES ('mcp-text-enabled', ?1, 'mcp_servers', 'github', 'unreadable', 'pending', 2)",
+                        rusqlite::params![OUTBOX_KIND_MCP_SERVER_DRAIN],
+                    )
+                    .map_err(|_| issue(IssueCode::Unsupported))
+            })
+            .await
+            .expect("host")
+            .expect("insert enabled unreadable");
+        let closed_enabled = close_unreadable_mcp_drain(&daemon, &pool, "mcp-text-enabled")
+            .await
+            .expect("close enabled unreadable");
+        assert!(closed_enabled);
+        terminated(&fake).await;
+        assert_eq!(
+            active_servers(&pool),
+            ["github"],
+            "stale older worker is drained while live enabled server worker stays alive and un-fenced"
+        );
+        pool.register_server(github_spec)
+            .expect("enabled generation remains registrable after closing unreadable drain row");
+        pool.list_tools_for_scope(&Actor::owner(), "cred", "ws")
+            .await
+            .expect("enabled generation remains admissible after closing unreadable drain row");
+        assert_eq!(active_servers(&pool), ["github"]);
+
+        daemon.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
 

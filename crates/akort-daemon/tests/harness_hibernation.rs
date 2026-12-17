@@ -4671,4 +4671,1956 @@ mod owner_live_release {
             assert_eq!(booted, vec![(session.clone(), Reconciled::RecoveryHold)]);
         }
     }
+
+    #[tokio::test]
+    async fn h1_local_v1_terminate_checks_exact_binding_token() {
+        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+
+        let adapter = LocalOpenAiV1::new(LocalV1Config::default());
+        let session = SessionKey {
+            agent_id: "a1".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct".into(),
+        };
+        let launch = spawn_fresh(&adapter, &session).await;
+        let wrong_token = SessionLaunch {
+            session_bind_token: "wrong-bind-token".into(),
+            ..launch.clone()
+        };
+        assert_eq!(
+            adapter.terminate(&wrong_token).await,
+            Ok(TerminateOutcome::NotRunning),
+            "wrong bind token must never unbind a resident session"
+        );
+        let replacement = LocalOpenAiV1::new(LocalV1Config::default());
+        assert_eq!(
+            replacement.terminate(&launch).await,
+            Ok(TerminateOutcome::NotRunning),
+            "replacement adapter has no record of the session"
+        );
+        assert_eq!(
+            adapter.terminate(&launch).await,
+            Ok(TerminateOutcome::Unbound),
+            "owning adapter proves termination of its exact binding with Unbound"
+        );
+        assert_eq!(
+            adapter.terminate(&launch).await,
+            Ok(TerminateOutcome::Unbound),
+            "owning adapter retains exit proof for the exact unbound binding across retries"
+        );
+        assert_eq!(
+            adapter.terminate(&wrong_token).await,
+            Ok(TerminateOutcome::NotRunning),
+            "wrong bind token still reports NotRunning after unbind"
+        );
+        assert_eq!(
+            replacement.terminate(&launch).await,
+            Ok(TerminateOutcome::NotRunning),
+            "replacement adapter still reports NotRunning after owning adapter unbound"
+        );
+    }
+
+    #[tokio::test]
+    async fn h1_local_v1_terminate_fences_in_flight_post_and_waits_for_stream_exit() {
+        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_daemon::harness::pool::{TurnObserver, TurnOutcome, TurnRequest};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Part A: stalled POST awaiting HTTP response headers — terminate must fence & abort before returning Unbound.
+        let stalled_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let stalled_addr = stalled_listener.local_addr().expect("addr");
+        let accepted_post = Arc::new(tokio::sync::Notify::new());
+        let accepted_post_srv = accepted_post.clone();
+        let hold_socket = Arc::new(tokio::sync::Notify::new());
+        let hold_socket_srv = hold_socket.clone();
+        let stalled_server = tokio::spawn(async move {
+            let (mut socket, _) = stalled_listener.accept().await.expect("accept");
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            accepted_post_srv.notify_one();
+            hold_socket_srv.notified().await;
+            drop(socket);
+        });
+
+        let adapter_a = Arc::new(LocalOpenAiV1::new(LocalV1Config {
+            base_url: format!("http://{stalled_addr}/v1"),
+            request_timeout: std::time::Duration::from_secs(30),
+            ..LocalV1Config::default()
+        }));
+        let session = SessionKey {
+            agent_id: "a1".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct".into(),
+        };
+        let launch_a = spawn_fresh(adapter_a.as_ref(), &session).await;
+        let turn_a = TurnRequest {
+            attempt: TurnAttempt {
+                intent_key: "send:stalled:1".into(),
+                turn_id: "turn-stalled".into(),
+                turn_generation: 1,
+            },
+            thread_id: "th-stalled".into(),
+            text: "hello".into(),
+            replay: None,
+        };
+        let deliver_adapter = adapter_a.clone();
+        let deliver_launch = launch_a.clone();
+        let deliver_task =
+            tokio::spawn(
+                async move { deliver_adapter.deliver_turn(&deliver_launch, &turn_a).await },
+            );
+        accepted_post.notified().await;
+
+        let term_res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            adapter_a.terminate(&launch_a),
+        )
+        .await
+        .expect("terminate must abort stalled POST promptly");
+        assert_eq!(term_res, Ok(TerminateOutcome::Unbound));
+        let deliver_res = deliver_task.await.expect("deliver task joined");
+        assert!(
+            matches!(deliver_res, Err(PoolError::TurnRejected(_))),
+            "stalled POST must be rejected when terminated before headers: {deliver_res:?}"
+        );
+        hold_socket.notify_one();
+        let _ = stalled_server.await;
+
+        // Part B: active streaming SSE turn with slow observer — terminate must NOT return Unbound until observer finishes.
+        struct SlowObserver {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            settled: Arc<AtomicBool>,
+        }
+        impl TurnObserver for SlowObserver {
+            fn on_usage<'a>(
+                &'a self,
+                _agent_id: &'a str,
+                _sample: akort_daemon::mcp::advisories::UsageSample,
+            ) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+
+            fn on_file_edit<'a>(
+                &'a self,
+                _agent_id: &'a str,
+                _path: &'a str,
+                _lines_changed: u64,
+            ) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+
+            fn on_command<'a>(
+                &'a self,
+                _agent_id: &'a str,
+                _sample: akort_daemon::mcp::advisories::CommandSample,
+            ) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+
+            fn on_turn_settled<'a>(
+                &'a self,
+                _agent_id: &'a str,
+                _attempt: &'a TurnAttempt,
+                _outcome: TurnOutcome,
+            ) -> Io<'a, ()> {
+                Box::pin(async move {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    self.settled.store(true, Ordering::SeqCst);
+                })
+            }
+        }
+
+        let stream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stream");
+        let stream_addr = stream_listener.local_addr().expect("stream addr");
+        let stream_hold = Arc::new(tokio::sync::Notify::new());
+        let stream_hold_srv = stream_hold.clone();
+        let stream_server = tokio::spawn(async move {
+            let (mut socket, _) = stream_listener.accept().await.expect("accept stream");
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = socket.write_all(headers.as_bytes()).await;
+            let _ = socket.flush().await;
+            stream_hold_srv.notified().await;
+            drop(socket);
+        });
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let settled = Arc::new(AtomicBool::new(false));
+        let adapter_b = Arc::new(
+            LocalOpenAiV1::new(LocalV1Config {
+                base_url: format!("http://{stream_addr}/v1"),
+                request_timeout: std::time::Duration::from_secs(30),
+                ..LocalV1Config::default()
+            })
+            .with_observer(Arc::new(SlowObserver {
+                entered: entered.clone(),
+                release: release.clone(),
+                settled: settled.clone(),
+            })),
+        );
+        let launch_b = spawn_fresh(adapter_b.as_ref(), &session).await;
+        let turn_b = TurnRequest {
+            attempt: TurnAttempt {
+                intent_key: "send:stream:1".into(),
+                turn_id: "turn-stream".into(),
+                turn_generation: 1,
+            },
+            thread_id: "th-stream".into(),
+            text: "stream".into(),
+            replay: None,
+        };
+        adapter_b
+            .deliver_turn(&launch_b, &turn_b)
+            .await
+            .expect("accepted stream");
+
+        let term_adapter = adapter_b.clone();
+        let term_launch = launch_b.clone();
+        let term_task = tokio::spawn(async move { term_adapter.terminate(&term_launch).await });
+        entered.notified().await;
+        assert!(
+            !term_task.is_finished(),
+            "terminate must NOT return Unbound while observer callback is still running"
+        );
+        assert!(!settled.load(Ordering::SeqCst));
+        release.notify_one();
+        let term_res = tokio::time::timeout(std::time::Duration::from_secs(5), term_task)
+            .await
+            .expect("terminate finishes once observer completes")
+            .expect("join");
+        assert_eq!(term_res, Ok(TerminateOutcome::Unbound));
+        assert!(
+            settled.load(Ordering::SeqCst),
+            "observer must have completely settled before Unbound returned"
+        );
+        stream_hold.notify_one();
+        let _ = stream_server.await;
+    }
+
+    #[tokio::test]
+    async fn h1_replacement_local_v1_not_running_never_proves_text_cancel_exit() {
+        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_daemon::harness::runner::PoolRunner;
+        use akort_daemon::harness::settle::TurnLedger;
+        use akort_daemon::mission::{OUTBOX_KIND_CANCEL_TURN, cancel_intent_key};
+        use akort_daemon::state::{
+            ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
+        };
+
+        let dir = TestDir::new("h1-replacement-local-v1");
+        let clock = common::clock();
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(dir.path())
+                .with_environment(akort_daemon::fixture::ids::ENV_LOCAL, "local")
+                .with_clock(clock.clone()),
+        )
+        .expect("open daemon");
+        seed_agent(&daemon, "a1", v1::AgentState::Running).await;
+        let session = SessionKey {
+            agent_id: "a1".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct".into(),
+        };
+        let owner_adapter = Arc::new(LocalOpenAiV1::new(LocalV1Config::default()));
+        let launch = spawn_fresh(owner_adapter.as_ref(), &session).await;
+        let attempt = ActiveAttempt {
+            intent_key: "send:h1:1".into(),
+            turn_id: "turn-h1".into(),
+            turn_generation: 1,
+            pin_generation: 1,
+            session_gen: 1,
+            session_bind_token: launch.session_bind_token.clone(),
+            key: AttemptKey {
+                harness_key: session.harness_key.clone(),
+                provider_key: session.provider_key.clone(),
+                account_key: session.account_key.clone(),
+            },
+            kind: AttemptKind::Send,
+            phase: AttemptPhase::Accepted {
+                provider_turn_id: Some("pt-h1".into()),
+            },
+        };
+        let cancel_key = cancel_intent_key(&attempt.intent_key);
+        let current_inst = akort_daemon::daemon::DaemonInstance::current()
+            .expect("current daemon instance")
+            .encode();
+        let (s_clone, l_clone, a_clone, c_clone, inst) = (
+            session.clone(),
+            launch.clone(),
+            attempt.clone(),
+            cancel_key.clone(),
+            current_inst,
+        );
+        store::write(&daemon, move |tx| {
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", "a1", 1)),
+                thread_id: "th-a1".into(),
+                state: Some(v1::AgentState::Running as i32),
+                ..Default::default()
+            });
+            let meta = tx.internal().agents.entry("a1".into()).or_default();
+            meta.turn_id = a_clone.turn_id.clone();
+            meta.turn_generation = a_clone.turn_generation;
+            meta.turn_settled = false;
+            meta.active_attempt = Some(a_clone.clone());
+            meta.attempt_daemon = Some(AttemptDaemon {
+                intent_key: a_clone.intent_key.clone(),
+                turn_id: a_clone.turn_id.clone(),
+                turn_generation: a_clone.turn_generation,
+                instance: inst,
+                in_process: true,
+            });
+            store::put_live_pin(tx, &s_clone);
+            let warm = store::create_warm(tx, &s_clone, &l_clone, 0)?;
+            store::hold_for_recovery(tx, &s_clone, warm.fence())?;
+            tx.sql.execute(
+                "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor)
+                 VALUES (?1, ?2, 'agents', 'a1', 'corrupt-text-cancel', 'pending', 0)",
+                rusqlite::params![c_clone, OUTBOX_KIND_CANCEL_TURN],
+            )?;
+            tx.internal()
+                .uncertain_outbox_intents
+                .insert(c_clone, "undecodable outbox payload".into());
+            Ok(())
+        })
+        .await
+        .expect("seed held TEXT cancel");
+
+        let resumed = daemon
+            .submit(
+                &common::owner(),
+                v1::ResumeAgentRequest {
+                    meta: common::meta(common::entity("a1"), 0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("owner resume");
+        common::assert_accepted(&resumed);
+
+        // Replacement LocalOpenAiV1 does NOT own `launch`: its `NotRunning` must NEVER prove exit!
+        let replacement = Arc::new(LocalOpenAiV1::new(LocalV1Config::default()));
+        let rep_registry =
+            akort_daemon::harness::pool::AdapterRegistry::empty().with(replacement.clone());
+        let rep_hib = Arc::new(
+            Hibernator::new(
+                daemon.clone(),
+                Arc::new(FakeSampler::new(10.0)),
+                clock.clone(),
+                Arc::new(akort_daemon::process::ProcfsHost),
+            )
+            .with_launch_specs(test_specs())
+            .with_adapter("local-v1", replacement),
+        );
+        let rep_runner = PoolRunner::new(
+            daemon.clone(),
+            &rep_registry,
+            rep_hib.clone(),
+            Arc::new(TurnLedger::manual(daemon.clone())),
+        );
+        daemon
+            .drain_agent_outbox_gated(&rep_runner, rep_hib)
+            .await
+            .expect("drain with replacement");
+        assert_eq!(
+            get(&daemon, &session).await.state,
+            HandleState::RecoveryHold,
+            "replacement LocalOpenAiV1 NotRunning must NEVER settle a TEXT cancel"
+        );
+        let cancel_state: String = daemon
+            .query_ledger({
+                let key = cancel_key.clone();
+                move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT state FROM outbox WHERE intent_key = ?1",
+                        [&key],
+                        |row| row.get(0),
+                    )?)
+                }
+            })
+            .await
+            .expect("cancel state");
+        assert_eq!(cancel_state, "pending");
+
+        // Now run with the OWNING LocalOpenAiV1 adapter: it proves termination via `Unbound`!
+        let own_registry =
+            akort_daemon::harness::pool::AdapterRegistry::empty().with(owner_adapter.clone());
+        let own_hib = Arc::new(
+            Hibernator::new(
+                daemon.clone(),
+                Arc::new(FakeSampler::new(10.0)),
+                clock,
+                Arc::new(akort_daemon::process::ProcfsHost),
+            )
+            .with_launch_specs(test_specs())
+            .with_adapter("local-v1", owner_adapter),
+        );
+        let own_runner = PoolRunner::new(
+            daemon.clone(),
+            &own_registry,
+            own_hib.clone(),
+            Arc::new(TurnLedger::manual(daemon.clone())),
+        );
+        daemon
+            .drain_agent_outbox_gated(&own_runner, own_hib)
+            .await
+            .expect("drain with owner adapter");
+        assert_eq!(
+            get(&daemon, &session).await.state,
+            HandleState::Hibernated,
+            "owning LocalOpenAiV1 Unbound settles the TEXT cancel and releases cold"
+        );
+        let cancel_state: String = daemon
+            .query_ledger(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT state FROM outbox WHERE intent_key = ?1",
+                    [&cancel_key],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .expect("cancel state");
+        assert_eq!(cancel_state, "done");
+        assert!(
+            daemon.read(|s| s.internal.agents["a1"].active_attempt.is_none()),
+            "open attempt settled once owning adapter unbound it"
+        );
+    }
+
+    #[tokio::test]
+    async fn h1_text_cancel_stamped_by_live_other_daemon_never_settles() {
+        use akort_daemon::daemon::{DaemonInstance, instance_gone};
+        use akort_daemon::mission::{OUTBOX_KIND_CANCEL_TURN, cancel_intent_key};
+        use akort_daemon::state::{
+            ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
+        };
+
+        let dir = TestDir::new("h1-live-other-daemon-cancel");
+        let daemon = AkortDaemon::open(DaemonConfig::new(dir.path())).expect("open daemon");
+        seed_agent(&daemon, "a1", v1::AgentState::Running).await;
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        struct ToggleHost(Arc<std::sync::atomic::AtomicBool>);
+        impl ProcessHost for ToggleHost {
+            fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
+                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    Liveness::Alive
+                } else {
+                    Liveness::Exited
+                }
+            }
+        }
+        let host = ToggleHost(alive.clone());
+        let other = DaemonInstance {
+            pid: 424242,
+            start_identity: "procfs:boot-other:999".into(),
+        };
+        let session = SessionKey {
+            agent_id: "a1".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct".into(),
+        };
+        let attempt = ActiveAttempt {
+            intent_key: "send:h1:other".into(),
+            turn_id: "turn-other".into(),
+            turn_generation: 1,
+            pin_generation: 1,
+            session_gen: 1,
+            session_bind_token: "tok-other".into(),
+            key: AttemptKey {
+                harness_key: session.harness_key.clone(),
+                provider_key: session.provider_key.clone(),
+                account_key: session.account_key.clone(),
+            },
+            kind: AttemptKind::Send,
+            phase: AttemptPhase::Accepted {
+                provider_turn_id: None,
+            },
+        };
+        let cancel_key = cancel_intent_key(&attempt.intent_key);
+        let (a_clone, c_clone, other_enc) = (attempt.clone(), cancel_key.clone(), other.encode());
+        store::write(&daemon, move |tx| {
+            let meta = tx.internal().agents.entry("a1".into()).or_default();
+            meta.active_attempt = Some(a_clone.clone());
+            meta.attempt_daemon = Some(AttemptDaemon {
+                intent_key: a_clone.intent_key.clone(),
+                turn_id: a_clone.turn_id.clone(),
+                turn_generation: a_clone.turn_generation,
+                instance: other_enc,
+                in_process: true,
+            });
+            tx.sql.execute(
+                "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor)
+                 VALUES (?1, ?2, 'agents', 'a1', 'corrupt-text-cancel', 'pending', 0)",
+                rusqlite::params![c_clone, OUTBOX_KIND_CANCEL_TURN],
+            )?;
+            tx.internal()
+                .uncertain_outbox_intents
+                .insert(c_clone, "undecodable outbox payload".into());
+            Ok(())
+        })
+        .await
+        .expect("seed other-daemon cancel");
+
+        let current_inst = DaemonInstance {
+            pid: 111111,
+            start_identity: "procfs:boot-current:111".into(),
+        }
+        .encode();
+        let (s_probe, inst) = (session.clone(), current_inst.clone());
+        let while_alive = store::write(&daemon, move |tx| {
+            store::owner_settles_on(tx, &s_probe, &inst, &|enc| instance_gone(enc, &host), None)
+        })
+        .await
+        .expect("check while alive");
+        assert!(
+            while_alive.is_none(),
+            "TEXT cancel for an in-process attempt stamped by a live other daemon must NOT settle: {while_alive:?}"
+        );
+
+        alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        let host_after = ToggleHost(alive);
+        let (s_probe, inst) = (session.clone(), current_inst);
+        let after_exit = store::write(&daemon, move |tx| {
+            store::owner_settles_on(
+                tx,
+                &s_probe,
+                &inst,
+                &|enc| instance_gone(enc, &host_after),
+                None,
+            )
+        })
+        .await
+        .expect("check after exit");
+        assert!(
+            after_exit
+                .as_ref()
+                .is_some_and(|settles| settles.process_exit_proven),
+            "once the stamped process verifiably exits, Owner recovery proves exit and may settle the TEXT cancel: {after_exit:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn h2_rebuilding_hibernator_in_original_daemon_never_settles_live_acked_seed() {
+        use akort_daemon::state::{
+            ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
+        };
+
+        let dir = TestDir::new("h2-rebuild-original-daemon-seed");
+        let clock = common::clock();
+        // Brand-new daemon: predecessors() is empty (so fresh_boot() is true in the original daemon!).
+        let daemon = AkortDaemon::open(DaemonConfig::new(dir.path()).with_clock(clock.clone()))
+            .expect("open daemon");
+        seed_agent(&daemon, "a1", v1::AgentState::Running).await;
+        let local = Arc::new(FakeAdapter::new("local-v1", RuntimeClass::InProcess));
+        let session = SessionKey {
+            agent_id: "a1".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct".into(),
+        };
+        let launch = spawn_fresh(&*local, &session).await;
+        let seed = ActiveAttempt {
+            intent_key: "restart:h2:seed".into(),
+            turn_id: "turn-h2-seed".into(),
+            turn_generation: 1,
+            pin_generation: 1,
+            session_gen: 1,
+            session_bind_token: launch.session_bind_token.clone(),
+            key: AttemptKey {
+                harness_key: session.harness_key.clone(),
+                provider_key: session.provider_key.clone(),
+                account_key: session.account_key.clone(),
+            },
+            kind: AttemptKind::Seed,
+            phase: AttemptPhase::Accepted {
+                provider_turn_id: Some("seed-ack-h2".into()),
+            },
+        };
+        let current_inst = akort_daemon::daemon::DaemonInstance::current()
+            .expect("current daemon instance")
+            .encode();
+        let (s_clone, l_clone, seed_clone, inst) =
+            (session.clone(), launch.clone(), seed.clone(), current_inst);
+        store::write(&daemon, move |tx| {
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", "a1", 1)),
+                thread_id: "th-a1".into(),
+                state: Some(v1::AgentState::Running as i32),
+                ..Default::default()
+            });
+            store::put_live_pin(tx, &s_clone);
+            store::create_warm(tx, &s_clone, &l_clone, 0)?;
+            let meta = tx.internal().agents.entry("a1".into()).or_default();
+            meta.turn_id = seed_clone.turn_id.clone();
+            meta.turn_generation = seed_clone.turn_generation;
+            meta.turn_settled = false;
+            meta.active_attempt = Some(seed_clone.clone());
+            meta.attempt_daemon = Some(AttemptDaemon {
+                intent_key: seed_clone.intent_key.clone(),
+                turn_id: seed_clone.turn_id.clone(),
+                turn_generation: seed_clone.turn_generation,
+                instance: inst,
+                in_process: true,
+            });
+            Ok(())
+        })
+        .await
+        .expect("seed acked in-process seed");
+
+        // Rebuild the Hibernator in the SAME original daemon while the seed is still live.
+        let rebuilt = Hibernator::new(
+            daemon.clone(),
+            Arc::new(FakeSampler::new(10.0)),
+            clock,
+            Arc::new(akort_daemon::process::ProcfsHost),
+        )
+        .with_launch_specs(test_specs())
+        .with_adapter("local-v1", local);
+        let outcomes = rebuilt.reconcile_on_boot().await.expect("reconcile");
+        assert_eq!(
+            outcomes,
+            vec![(session.clone(), Reconciled::RecoveryHold)],
+            "rebuilding the hibernator in the original daemon must NEVER settle a live acked seed"
+        );
+        assert_eq!(
+            daemon.read(|s| s.internal.agents["a1"].active_attempt.clone()),
+            Some(seed),
+            "live acked seed stays open when absence is not proven inside the settlement tx"
+        );
+    }
+
+    #[tokio::test]
+    async fn h2_ambiguous_effects_hold_without_consuming_boot_absence() {
+        use akort_daemon::daemon::DaemonInstance;
+        use akort_daemon::state::{
+            ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
+        };
+
+        let dir = TestDir::new("h2-ambiguous-effects-preserve-absence");
+        let clock = common::clock();
+        let dead = DaemonInstance {
+            pid: 999999,
+            start_identity: "procfs:dead-boot:1".into(),
+        };
+        let daemon = AkortDaemon::open(DaemonConfig::new(dir.path()).with_clock(clock.clone()))
+            .expect("open daemon");
+        let local = Arc::new(FakeAdapter::new("local-v1", RuntimeClass::InProcess));
+        let session_a = SessionKey {
+            agent_id: "a1".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct-a".into(),
+        };
+        let session_b = SessionKey {
+            agent_id: "a1".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct-b".into(),
+        };
+        let launch_a = spawn_fresh(&*local, &session_a).await;
+        let launch_b = spawn_fresh(&*local, &session_b).await;
+        let seed = ActiveAttempt {
+            intent_key: "restart:h2:ambiguous".into(),
+            turn_id: "turn-h2-ambiguous".into(),
+            turn_generation: 1,
+            pin_generation: 1,
+            session_gen: 1,
+            session_bind_token: launch_a.session_bind_token.clone(),
+            key: AttemptKey {
+                harness_key: session_a.harness_key.clone(),
+                provider_key: session_a.provider_key.clone(),
+                account_key: session_a.account_key.clone(),
+            },
+            kind: AttemptKind::Seed,
+            phase: AttemptPhase::Accepted {
+                provider_turn_id: Some("seed-ack-ambiguous".into()),
+            },
+        };
+        let (sa, sb, la, lb, seed_clone, dead_enc) = (
+            session_a.clone(),
+            session_b.clone(),
+            launch_a.clone(),
+            launch_b.clone(),
+            seed.clone(),
+            dead.encode(),
+        );
+        store::write(&daemon, move |tx| {
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", "a1", 1)),
+                thread_id: "th-a1".into(),
+                state: Some(v1::AgentState::Running as i32),
+                ..Default::default()
+            });
+            store::put_live_pin(tx, &sa);
+            store::create_warm(tx, &sa, &la, 0)?;
+            store::create_warm(tx, &sb, &lb, 0)?;
+            let meta = tx.internal().agents.entry("a1".into()).or_default();
+            meta.turn_id = seed_clone.turn_id.clone();
+            meta.turn_generation = seed_clone.turn_generation;
+            meta.turn_settled = false;
+            meta.active_attempt = Some(seed_clone.clone());
+            meta.attempt_daemon = Some(AttemptDaemon {
+                intent_key: seed_clone.intent_key.clone(),
+                turn_id: seed_clone.turn_id.clone(),
+                turn_generation: seed_clone.turn_generation,
+                instance: dead_enc,
+                in_process: true,
+            });
+            // Claimed effect with two sessions on agent "a1" makes attribution ambiguous (`settle_interrupted_effects` returns None).
+            tx.sql.execute(
+                "INSERT INTO effect_ledger (effect_key, mission_id, target_kind, target_id, claim_generation, state, claimed_cursor)
+                 VALUES ('eff-ambiguous-1', 'm', 'agents', 'a1', 1, 'claimed', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed ambiguous effects");
+
+        let hib = Hibernator::new(
+            daemon.clone(),
+            Arc::new(FakeSampler::new(10.0)),
+            clock,
+            Arc::new(ExitedHost),
+        )
+        .with_launch_specs(test_specs())
+        .with_adapter("local-v1", local);
+        let outcomes = hib.reconcile_on_boot().await.expect("reconcile");
+        assert!(
+            outcomes.contains(&(session_a.clone(), Reconciled::RecoveryHold)),
+            "ambiguous effects must hold the seed: {outcomes:?}"
+        );
+        assert_eq!(
+            daemon.read(|s| s.internal.agents["a1"].active_attempt.clone()),
+            Some(seed.clone()),
+            "seed remains open"
+        );
+        assert_eq!(
+            daemon.read(|s| s.internal.agents["a1"].boot_absence.clone()),
+            Some(seed),
+            "holding on ambiguous effects must NOT consume boot_absence"
+        );
+    }
+
+    #[tokio::test]
+    async fn h3_procfs_less_flock_instance_recovers_across_real_restart() {
+        use akort_daemon::daemon::DaemonInstance;
+        use akort_daemon::state::{
+            ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
+        };
+
+        let dir = TestDir::new("h3-real-restart-flock");
+        let flock_dir = TestDir::new("h3-real-restart-flock-dir");
+        let clock = common::clock();
+        let (flock_inst, lease) =
+            DaemonInstance::new_flock_in(flock_dir.path()).expect("mint private flock identity");
+        let session = SessionKey {
+            agent_id: "a1".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct".into(),
+        };
+        let local1 = Arc::new(FakeAdapter::new("local-v1", RuntimeClass::InProcess));
+        let launch = spawn_fresh(&*local1, &session).await;
+        let seed = ActiveAttempt {
+            intent_key: "restart:h3:flock".into(),
+            turn_id: "turn-h3-flock".into(),
+            turn_generation: 1,
+            pin_generation: 1,
+            session_gen: 1,
+            session_bind_token: launch.session_bind_token.clone(),
+            key: AttemptKey {
+                harness_key: session.harness_key.clone(),
+                provider_key: session.provider_key.clone(),
+                account_key: session.account_key.clone(),
+            },
+            kind: AttemptKind::Seed,
+            phase: AttemptPhase::Accepted {
+                provider_turn_id: Some("seed-ack-flock".into()),
+            },
+        };
+
+        // 1. Daemon 1 runs with its procfs-less `flock:v1:` identity, then releases the store lock while its process lease stays alive.
+        {
+            let d1 = AkortDaemon::open(
+                DaemonConfig::new(dir.path())
+                    .with_clock(clock.clone())
+                    .with_process(flock_inst.clone()),
+            )
+            .expect("open daemon 1");
+            let (s_clone, l_clone, seed_clone, inst_enc) = (
+                session.clone(),
+                launch.clone(),
+                seed.clone(),
+                flock_inst.encode(),
+            );
+            store::write(&d1, move |tx| {
+                tx.put(v1::Agent {
+                    r#ref: Some(tx.make_ref("agents", "a1", 1)),
+                    thread_id: "th-a1".into(),
+                    state: Some(v1::AgentState::Running as i32),
+                    ..Default::default()
+                });
+                store::put_live_pin(tx, &s_clone);
+                store::create_warm(tx, &s_clone, &l_clone, 0)?;
+                let meta = tx.internal().agents.entry("a1".into()).or_default();
+                meta.turn_id = seed_clone.turn_id.clone();
+                meta.turn_generation = seed_clone.turn_generation;
+                meta.turn_settled = false;
+                meta.active_attempt = Some(seed_clone.clone());
+                meta.attempt_daemon = Some(AttemptDaemon {
+                    intent_key: seed_clone.intent_key.clone(),
+                    turn_id: seed_clone.turn_id.clone(),
+                    turn_generation: seed_clone.turn_generation,
+                    instance: inst_enc,
+                    in_process: true,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed flock attempt");
+            d1.shutdown();
+        }
+
+        // 2. Daemon 2 opens the store while Daemon 1's flock lease is still held (alive): must hold!
+        {
+            let d2 = AkortDaemon::open(DaemonConfig::new(dir.path()).with_clock(clock.clone()))
+                .expect("open daemon 2");
+            let local2 = Arc::new(FakeAdapter::new("local-v1", RuntimeClass::InProcess));
+            let hib2 = Hibernator::new(
+                d2.clone(),
+                Arc::new(FakeSampler::new(10.0)),
+                clock.clone(),
+                Arc::new(akort_daemon::process::ProcfsHost),
+            )
+            .with_launch_specs(test_specs())
+            .with_adapter("local-v1", local2);
+            let outcomes = hib2.reconcile_on_boot().await.expect("boot 2");
+            assert_eq!(
+                outcomes,
+                vec![(session.clone(), Reconciled::RecoveryHold)],
+                "live flock predecessor must stay held across store reopen"
+            );
+            assert_eq!(
+                d2.read(|s| s.internal.agents["a1"].active_attempt.clone()),
+                Some(seed.clone())
+            );
+            // Reset handle back to Warm to simulate Daemon 3 opening after real process exit.
+            let s_reset = session.clone();
+            store::write(&d2, move |tx| {
+                let mut row = store::load(tx.sql, &s_reset)?.expect("handle");
+                row.state = HandleState::Warm;
+                store::put_handle(tx, &row)?;
+                Ok(())
+            })
+            .await
+            .expect("reset warm");
+            d2.shutdown();
+        }
+
+        // 3. Daemon 1's process exits (kernel releases flock lease): Daemon 3 automatically proves exit and recovers!
+        drop(lease);
+        let d3 = AkortDaemon::open(DaemonConfig::new(dir.path()).with_clock(clock.clone()))
+            .expect("open daemon 3");
+        let local3 = Arc::new(FakeAdapter::new("local-v1", RuntimeClass::InProcess));
+        let hib3 = Hibernator::new(
+            d3.clone(),
+            Arc::new(FakeSampler::new(10.0)),
+            clock,
+            Arc::new(akort_daemon::process::ProcfsHost),
+        )
+        .with_launch_specs(test_specs())
+        .with_adapter("local-v1", local3);
+        let recovered = hib3.reconcile_on_boot().await.expect("boot 3");
+        assert_eq!(
+            recovered,
+            vec![(session.clone(), Reconciled::SeedSettledInterrupted)],
+            "procfs-less flock identity recovers automatically across a real restart once exited"
+        );
+        assert_eq!(
+            d3.read(|s| s.internal.agents["a1"].active_attempt.clone()),
+            None
+        );
+        d3.shutdown();
+    }
+
+    #[tokio::test]
+    async fn h3_legacy_uuid_recovers_via_observed_boot_reboot_and_clean_drain() {
+        use akort_daemon::daemon::DaemonInstance;
+        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_daemon::state::{
+            ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
+        };
+
+        // Part A: pre-upgrade bare legacy UUID without handoff holds on boot #1 and same-boot restart, then recovers after OS reboot.
+        let dir = TestDir::new("h3-legacy-observed-boot");
+        let clock = common::clock();
+        let daemon = AkortDaemon::open(DaemonConfig::new(dir.path()).with_clock(clock.clone()))
+            .expect("open daemon");
+        let local = Arc::new(FakeAdapter::new("local-v1", RuntimeClass::InProcess));
+        let session = SessionKey {
+            agent_id: "a1".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct".into(),
+        };
+        let launch = spawn_fresh(&*local, &session).await;
+        let legacy_uuid = uuid::Uuid::now_v7().to_string();
+        assert!(DaemonInstance::is_legacy_uuid(&legacy_uuid));
+        let seed = ActiveAttempt {
+            intent_key: "restart:h3:legacy".into(),
+            turn_id: "turn-h3-legacy".into(),
+            turn_generation: 1,
+            pin_generation: 1,
+            session_gen: 1,
+            session_bind_token: launch.session_bind_token.clone(),
+            key: AttemptKey {
+                harness_key: session.harness_key.clone(),
+                provider_key: session.provider_key.clone(),
+                account_key: session.account_key.clone(),
+            },
+            kind: AttemptKind::Seed,
+            phase: AttemptPhase::Accepted {
+                provider_turn_id: Some("seed-ack-h3".into()),
+            },
+        };
+        let (s_clone, l_clone, seed_clone, legacy_clone) = (
+            session.clone(),
+            launch.clone(),
+            seed.clone(),
+            legacy_uuid.clone(),
+        );
+        store::write(&daemon, move |tx| {
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", "a1", 1)),
+                thread_id: "th-a1".into(),
+                state: Some(v1::AgentState::Running as i32),
+                ..Default::default()
+            });
+            store::put_live_pin(tx, &s_clone);
+            store::create_warm(tx, &s_clone, &l_clone, 0)?;
+            let meta = tx.internal().agents.entry("a1".into()).or_default();
+            meta.turn_id = seed_clone.turn_id.clone();
+            meta.turn_generation = seed_clone.turn_generation;
+            meta.turn_settled = false;
+            meta.active_attempt = Some(seed_clone.clone());
+            meta.attempt_daemon = Some(AttemptDaemon {
+                intent_key: seed_clone.intent_key.clone(),
+                turn_id: seed_clone.turn_id.clone(),
+                turn_generation: seed_clone.turn_generation,
+                instance: legacy_clone,
+                in_process: true,
+            });
+            Ok(())
+        })
+        .await
+        .expect("seed legacy UUID attempt");
+
+        // Boot 1 on boot-A: observes legacy UUID and stays held.
+        let hib_boot1 = Hibernator::new(
+            daemon.clone(),
+            Arc::new(FakeSampler::new(10.0)),
+            clock.clone(),
+            Arc::new(akort_daemon::process::ProcfsHost),
+        )
+        .with_boot_id(Some("boot-A".into()))
+        .with_launch_specs(test_specs())
+        .with_adapter("local-v1", local.clone());
+        assert_eq!(
+            hib_boot1.reconcile_on_boot().await.expect("boot 1"),
+            vec![(session.clone(), Reconciled::RecoveryHold)]
+        );
+        assert_eq!(
+            daemon.read(|s| s.internal.agents["a1"].active_attempt.clone()),
+            Some(seed.clone())
+        );
+
+        // Same-boot restart (still boot-A): MUST still hold.
+        let s_reset = session.clone();
+        store::write(&daemon, move |tx| {
+            let mut row = store::load(tx.sql, &s_reset)?.expect("handle");
+            row.state = HandleState::Warm;
+            store::put_handle(tx, &row)?;
+            Ok(())
+        })
+        .await
+        .expect("reset warm");
+        assert_eq!(
+            hib_boot1.reconcile_on_boot().await.expect("same boot"),
+            vec![(session.clone(), Reconciled::RecoveryHold)]
+        );
+
+        // Real OS reboot (boot-B != boot-A): boot proves legacy UUID process died with boot-A and recovers!
+        let s_reset = session.clone();
+        store::write(&daemon, move |tx| {
+            let mut row = store::load(tx.sql, &s_reset)?.expect("handle");
+            row.state = HandleState::Warm;
+            store::put_handle(tx, &row)?;
+            Ok(())
+        })
+        .await
+        .expect("reset warm");
+        let hib_boot2 = Hibernator::new(
+            daemon.clone(),
+            Arc::new(FakeSampler::new(10.0)),
+            clock.clone(),
+            Arc::new(akort_daemon::process::ProcfsHost),
+        )
+        .with_boot_id(Some("boot-B".into()))
+        .with_launch_specs(test_specs())
+        .with_adapter("local-v1", local);
+        assert_eq!(
+            hib_boot2.reconcile_on_boot().await.expect("after reboot"),
+            vec![(session.clone(), Reconciled::SeedSettledInterrupted)]
+        );
+        assert_eq!(
+            daemon.read(|s| s.internal.agents["a1"].active_attempt.clone()),
+            None
+        );
+        daemon.shutdown();
+
+        // Part B: authorized shutdown lifecycle (`Hibernator::drain`) terminates live LocalOpenAiV1 sessions and writes self CleanDrain for successor recovery.
+        let dir_b = TestDir::new("h3-clean-drain-handoff");
+        let owner_inst = DaemonInstance {
+            pid: 555555,
+            start_identity: "procfs:boot-drain:55".into(),
+        };
+        let successor_inst = DaemonInstance {
+            pid: 666666,
+            start_identity: "procfs:boot-drain:66".into(),
+        };
+        let seed_b = {
+            let d1 = AkortDaemon::open(
+                DaemonConfig::new(dir_b.path())
+                    .with_clock(clock.clone())
+                    .with_process(owner_inst.clone()),
+            )
+            .expect("open drain daemon 1");
+            let adapter1 = Arc::new(LocalOpenAiV1::new(LocalV1Config::default()));
+            let launch1 = spawn_fresh(adapter1.as_ref(), &session).await;
+            let seed1 = ActiveAttempt {
+                intent_key: "restart:h3:drain".into(),
+                turn_id: "turn-h3-drain".into(),
+                turn_generation: 1,
+                pin_generation: 1,
+                session_gen: 1,
+                session_bind_token: launch1.session_bind_token.clone(),
+                key: AttemptKey {
+                    harness_key: session.harness_key.clone(),
+                    provider_key: session.provider_key.clone(),
+                    account_key: session.account_key.clone(),
+                },
+                kind: AttemptKind::Seed,
+                phase: AttemptPhase::Accepted {
+                    provider_turn_id: Some("seed-ack-drain".into()),
+                },
+            };
+            let (s_clone, l_clone, seed_clone, inst_enc) = (
+                session.clone(),
+                launch1.clone(),
+                seed1.clone(),
+                owner_inst.encode(),
+            );
+            store::write(&d1, move |tx| {
+                tx.put(v1::Agent {
+                    r#ref: Some(tx.make_ref("agents", "a1", 1)),
+                    thread_id: "th-a1".into(),
+                    state: Some(v1::AgentState::Running as i32),
+                    ..Default::default()
+                });
+                store::put_live_pin(tx, &s_clone);
+                store::create_warm(tx, &s_clone, &l_clone, 0)?;
+                let meta = tx.internal().agents.entry("a1".into()).or_default();
+                meta.turn_id = seed_clone.turn_id.clone();
+                meta.turn_generation = seed_clone.turn_generation;
+                meta.turn_settled = false;
+                meta.active_attempt = Some(seed_clone.clone());
+                meta.attempt_daemon = Some(AttemptDaemon {
+                    intent_key: seed_clone.intent_key.clone(),
+                    turn_id: seed_clone.turn_id.clone(),
+                    turn_generation: seed_clone.turn_generation,
+                    instance: inst_enc,
+                    in_process: true,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed drain attempt");
+            let hib1 = Hibernator::new(
+                d1.clone(),
+                Arc::new(FakeSampler::new(10.0)),
+                clock.clone(),
+                Arc::new(AliveHost),
+            )
+            .with_launch_specs(test_specs())
+            .with_adapter("local-v1", adapter1.clone());
+            let far = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            hib1.drain(far, far).await;
+            d1.shutdown();
+            seed1
+        };
+
+        let d2 = AkortDaemon::open(
+            DaemonConfig::new(dir_b.path())
+                .with_clock(clock.clone())
+                .with_process(successor_inst),
+        )
+        .expect("open drain successor");
+        let hib2 = Hibernator::new(
+            d2.clone(),
+            Arc::new(FakeSampler::new(10.0)),
+            clock,
+            Arc::new(AliveHost),
+        )
+        .with_launch_specs(test_specs())
+        .with_adapter(
+            "local-v1",
+            Arc::new(LocalOpenAiV1::new(LocalV1Config::default())),
+        );
+        assert_eq!(
+            hib2.reconcile_on_boot().await.expect("successor boot"),
+            vec![(session.clone(), Reconciled::SeedSettledInterrupted)],
+            "authorized drain handoff lets successor settle cleanly: {seed_b:?}"
+        );
+        assert_eq!(
+            d2.read(|s| s.internal.agents["a1"].active_attempt.clone()),
+            None
+        );
+        d2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn h1_local_v1_terminate_waits_for_earlier_overlapping_observer_after_second_turn() {
+        use akort_daemon::Io;
+        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_daemon::harness::pool::{TurnAttempt, TurnObserver, TurnOutcome, TurnRequest};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct OverlappingObserver {
+            t1_entered: Arc<tokio::sync::Notify>,
+            t1_release: Arc<tokio::sync::Notify>,
+            t1_done: Arc<AtomicBool>,
+            t2_done: Arc<AtomicBool>,
+        }
+        impl TurnObserver for OverlappingObserver {
+            fn on_usage<'a>(
+                &'a self,
+                _agent_id: &'a str,
+                _sample: akort_daemon::mcp::advisories::UsageSample,
+            ) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+            fn on_file_edit<'a>(
+                &'a self,
+                _agent_id: &'a str,
+                _path: &'a str,
+                _lines_changed: u64,
+            ) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+            fn on_command<'a>(
+                &'a self,
+                _agent_id: &'a str,
+                _sample: akort_daemon::mcp::advisories::CommandSample,
+            ) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+            fn on_turn_settled<'a>(
+                &'a self,
+                _agent_id: &'a str,
+                attempt: &'a TurnAttempt,
+                _outcome: TurnOutcome,
+            ) -> Io<'a, ()> {
+                let is_t1 = attempt.intent_key == "send:overlap:1";
+                Box::pin(async move {
+                    if is_t1 {
+                        self.t1_entered.notify_one();
+                        self.t1_release.notified().await;
+                        self.t1_done.store(true, Ordering::SeqCst);
+                    } else {
+                        self.t2_done.store(true, Ordering::SeqCst);
+                    }
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let t2_hold = Arc::new(tokio::sync::Notify::new());
+        let t2_hold_srv = t2_hold.clone();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = req_count.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = req_count_srv.fetch_add(1, Ordering::SeqCst);
+                let hold = t2_hold_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    if n == 0 {
+                        // Turn 1 completes immediately so `session.active` clears while Turn 1's observer stays blocked.
+                        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.flush().await;
+                    } else {
+                        // Turn 2 stays open streaming until cancelled.
+                        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                        let _ = socket.write_all(headers.as_bytes()).await;
+                        let _ = socket.flush().await;
+                        hold.notified().await;
+                    }
+                });
+            }
+        });
+
+        let t1_entered = Arc::new(tokio::sync::Notify::new());
+        let t1_release = Arc::new(tokio::sync::Notify::new());
+        let t1_done = Arc::new(AtomicBool::new(false));
+        let t2_done = Arc::new(AtomicBool::new(false));
+        let adapter = Arc::new(
+            LocalOpenAiV1::new(LocalV1Config {
+                base_url: format!("http://{addr}/v1"),
+                request_timeout: std::time::Duration::from_secs(30),
+                ..LocalV1Config::default()
+            })
+            .with_observer(Arc::new(OverlappingObserver {
+                t1_entered: t1_entered.clone(),
+                t1_release: t1_release.clone(),
+                t1_done: t1_done.clone(),
+                t2_done: t2_done.clone(),
+            })),
+        );
+        let session = SessionKey {
+            agent_id: "a-overlap".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct".into(),
+        };
+        let launch = spawn_fresh(adapter.as_ref(), &session).await;
+
+        adapter
+            .deliver_turn(
+                &launch,
+                &TurnRequest {
+                    attempt: TurnAttempt {
+                        intent_key: "send:overlap:1".into(),
+                        turn_id: "turn-1".into(),
+                        turn_generation: 1,
+                    },
+                    thread_id: "th-overlap".into(),
+                    text: "first".into(),
+                    replay: None,
+                },
+            )
+            .await
+            .expect("deliver turn 1");
+        // Wait until Turn 1 has cleared `session.active` and entered its slow observer.
+        t1_entered.notified().await;
+
+        // Start Turn 2 while Turn 1's observer callback is still running.
+        adapter
+            .deliver_turn(
+                &launch,
+                &TurnRequest {
+                    attempt: TurnAttempt {
+                        intent_key: "send:overlap:2".into(),
+                        turn_id: "turn-2".into(),
+                        turn_generation: 2,
+                    },
+                    thread_id: "th-overlap".into(),
+                    text: "second".into(),
+                    replay: None,
+                },
+            )
+            .await
+            .expect("deliver turn 2");
+
+        let term_adapter = adapter.clone();
+        let term_launch = launch.clone();
+        let term_task = tokio::spawn(async move { term_adapter.terminate(&term_launch).await });
+
+        // Wait until Turn 2's fast observer has settled; terminate MUST still wait for Turn 1's observer.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !t2_done.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "turn 2 never settled on cancel"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !term_task.is_finished(),
+            "terminate must NOT return Unbound while earlier turn 1 observer is still running"
+        );
+        assert!(!t1_done.load(Ordering::SeqCst));
+
+        t1_release.notify_one();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), term_task)
+            .await
+            .expect("terminate finishes once turn 1 observer completes")
+            .expect("join");
+        assert_eq!(outcome, Ok(TerminateOutcome::Unbound));
+        assert!(t1_done.load(Ordering::SeqCst));
+        assert!(t2_done.load(Ordering::SeqCst));
+        t2_hold.notify_one();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn h1_owner_recovery_rejects_unbound_proof_for_mismatched_gen_or_bind_token() {
+        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_daemon::harness::runner::PoolRunner;
+        use akort_daemon::harness::settle::TurnLedger;
+        use akort_daemon::state::{
+            ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
+        };
+
+        let dir = TestDir::new("h1-mismatched-binding-proof");
+        let clock = common::clock();
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(dir.path())
+                .with_environment(akort_daemon::fixture::ids::ENV_LOCAL, "local")
+                .with_clock(clock.clone()),
+        )
+        .expect("open daemon");
+        seed_agent(&daemon, "a1", v1::AgentState::Running).await;
+        let session = SessionKey {
+            agent_id: "a1".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct".into(),
+        };
+        let adapter = Arc::new(LocalOpenAiV1::new(LocalV1Config::default()));
+        let launch = spawn_fresh(adapter.as_ref(), &session).await;
+        // Pre-unbind `launch` so `adapter.terminate(&launch)` returns `Ok(Unbound)` from retry history.
+        assert_eq!(
+            adapter.terminate(&launch).await.expect("pre-unbind"),
+            TerminateOutcome::Unbound
+        );
+
+        // Held attempt names a DIFFERENT bind token than `handle`/`launch` (same daemon process).
+        let mismatched = ActiveAttempt {
+            intent_key: "send:mismatch:1".into(),
+            turn_id: "turn-mismatch".into(),
+            turn_generation: 1,
+            pin_generation: 1,
+            session_gen: 1,
+            session_bind_token: "other-live-bind-token".into(),
+            key: AttemptKey {
+                harness_key: session.harness_key.clone(),
+                provider_key: session.provider_key.clone(),
+                account_key: session.account_key.clone(),
+            },
+            kind: AttemptKind::Send,
+            phase: AttemptPhase::Accepted {
+                provider_turn_id: None,
+            },
+        };
+        let current_inst = akort_daemon::daemon::DaemonInstance::current()
+            .expect("current daemon instance")
+            .encode();
+        let (s_clone, l_clone, a_clone) = (session.clone(), launch.clone(), mismatched.clone());
+        store::write(&daemon, move |tx| {
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", "a1", 1)),
+                thread_id: "th-a1".into(),
+                state: Some(v1::AgentState::Running as i32),
+                ..Default::default()
+            });
+            let meta = tx.internal().agents.entry("a1".into()).or_default();
+            meta.turn_id = a_clone.turn_id.clone();
+            meta.turn_generation = a_clone.turn_generation;
+            meta.turn_settled = false;
+            meta.active_attempt = Some(a_clone.clone());
+            meta.attempt_daemon = Some(AttemptDaemon {
+                intent_key: a_clone.intent_key.clone(),
+                turn_id: a_clone.turn_id.clone(),
+                turn_generation: a_clone.turn_generation,
+                instance: current_inst,
+                in_process: true,
+            });
+            store::put_live_pin(tx, &s_clone);
+            let warm = store::create_warm(tx, &s_clone, &l_clone, 0)?;
+            store::hold_for_recovery(tx, &s_clone, warm.fence())?;
+            Ok(())
+        })
+        .await
+        .expect("seed mismatched attempt");
+
+        let resumed = daemon
+            .submit(
+                &common::owner(),
+                v1::ResumeAgentRequest {
+                    meta: common::meta(common::entity("a1"), 0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("owner resume");
+        common::assert_accepted(&resumed);
+
+        let registry = akort_daemon::harness::pool::AdapterRegistry::empty().with(adapter.clone());
+        let hib = Arc::new(
+            Hibernator::new(
+                daemon.clone(),
+                Arc::new(FakeSampler::new(10.0)),
+                clock,
+                Arc::new(akort_daemon::process::ProcfsHost),
+            )
+            .with_launch_specs(test_specs())
+            .with_adapter("local-v1", adapter),
+        );
+        let runner = PoolRunner::new(
+            daemon.clone(),
+            &registry,
+            hib.clone(),
+            Arc::new(TurnLedger::manual(daemon.clone())),
+        );
+        daemon
+            .drain_agent_outbox_gated(&runner, hib.clone())
+            .await
+            .expect("drain");
+
+        assert_eq!(
+            get(&daemon, &session).await.state,
+            HandleState::RecoveryHold,
+            "Unbound proof for handle's bind token must NEVER settle an attempt bound to a different token"
+        );
+        assert_eq!(
+            daemon.read(|s| s.internal.agents["a1"].active_attempt.clone()),
+            Some(mismatched.clone())
+        );
+
+        // Now match bind token but mismatch `session_gen` (2 != 1): Unbound proof must STILL be rejected!
+        let mismatched_gen = ActiveAttempt {
+            session_gen: 2,
+            session_bind_token: launch.session_bind_token.clone(),
+            ..mismatched
+        };
+        let gen_clone = mismatched_gen.clone();
+        store::write(&daemon, move |tx| {
+            tx.internal()
+                .agents
+                .get_mut("a1")
+                .expect("meta")
+                .active_attempt = Some(gen_clone);
+            Ok(())
+        })
+        .await
+        .expect("update attempt to mismatched gen");
+        daemon
+            .drain_agent_outbox_gated(&runner, hib)
+            .await
+            .expect("drain mismatched gen");
+        assert_eq!(
+            get(&daemon, &session).await.state,
+            HandleState::RecoveryHold,
+            "Unbound proof for handle's gen=1 must NEVER settle an attempt at gen=2"
+        );
+        assert_eq!(
+            daemon.read(|s| s.internal.agents["a1"].active_attempt.clone()),
+            Some(mismatched_gen)
+        );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn h3_replacement_adapter_drain_never_writes_clean_drain_for_open_attempt() {
+        use akort_daemon::daemon::DaemonInstance;
+        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_daemon::state::{
+            ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
+        };
+
+        let dir = TestDir::new("h3-replacement-drain-no-clean-drain");
+        let clock = common::clock();
+        let owner_inst = DaemonInstance {
+            pid: 551111,
+            start_identity: "procfs:boot-rep-drain:55".into(),
+        };
+        let successor_inst = DaemonInstance {
+            pid: 662222,
+            start_identity: "procfs:boot-rep-drain:66".into(),
+        };
+        let session = SessionKey {
+            agent_id: "a1".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct".into(),
+        };
+
+        let seed = {
+            let d1 = AkortDaemon::open(
+                DaemonConfig::new(dir.path())
+                    .with_clock(clock.clone())
+                    .with_process(owner_inst.clone()),
+            )
+            .expect("open daemon 1");
+            // Original adapter still owns the binding; replacement adapter returns NotRunning!
+            let original_adapter = Arc::new(LocalOpenAiV1::new(LocalV1Config::default()));
+            let launch = spawn_fresh(original_adapter.as_ref(), &session).await;
+            let seed1 = ActiveAttempt {
+                intent_key: "restart:h3:rep-drain".into(),
+                turn_id: "turn-h3-rep-drain".into(),
+                turn_generation: 1,
+                pin_generation: 1,
+                session_gen: 1,
+                session_bind_token: launch.session_bind_token.clone(),
+                key: AttemptKey {
+                    harness_key: session.harness_key.clone(),
+                    provider_key: session.provider_key.clone(),
+                    account_key: session.account_key.clone(),
+                },
+                kind: AttemptKind::Seed,
+                phase: AttemptPhase::Accepted {
+                    provider_turn_id: Some("seed-ack-rep".into()),
+                },
+            };
+            let (s_clone, l_clone, seed_clone, inst_enc) = (
+                session.clone(),
+                launch.clone(),
+                seed1.clone(),
+                owner_inst.encode(),
+            );
+            store::write(&d1, move |tx| {
+                tx.put(v1::Agent {
+                    r#ref: Some(tx.make_ref("agents", "a1", 1)),
+                    thread_id: "th-a1".into(),
+                    state: Some(v1::AgentState::Running as i32),
+                    ..Default::default()
+                });
+                store::put_live_pin(tx, &s_clone);
+                store::create_warm(tx, &s_clone, &l_clone, 0)?;
+                let meta = tx.internal().agents.entry("a1".into()).or_default();
+                meta.turn_id = seed_clone.turn_id.clone();
+                meta.turn_generation = seed_clone.turn_generation;
+                meta.turn_settled = false;
+                meta.active_attempt = Some(seed_clone.clone());
+                meta.attempt_daemon = Some(AttemptDaemon {
+                    intent_key: seed_clone.intent_key.clone(),
+                    turn_id: seed_clone.turn_id.clone(),
+                    turn_generation: seed_clone.turn_generation,
+                    instance: inst_enc,
+                    in_process: true,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed open attempt");
+
+            // Drain with a REPLACEMENT adapter that returns NotRunning instead of Unbound.
+            let replacement_hib = Hibernator::new(
+                d1.clone(),
+                Arc::new(FakeSampler::new(10.0)),
+                clock.clone(),
+                Arc::new(AliveHost),
+            )
+            .with_launch_specs(test_specs())
+            .with_adapter(
+                "local-v1",
+                Arc::new(LocalOpenAiV1::new(LocalV1Config::default())),
+            );
+            let far = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            replacement_hib.drain(far, far).await;
+            drop(original_adapter);
+            d1.shutdown();
+            seed1
+        };
+
+        let d2 = AkortDaemon::open(
+            DaemonConfig::new(dir.path())
+                .with_clock(clock.clone())
+                .with_process(successor_inst),
+        )
+        .expect("open successor");
+        let hib2 = Hibernator::new(
+            d2.clone(),
+            Arc::new(FakeSampler::new(10.0)),
+            clock,
+            Arc::new(AliveHost),
+        )
+        .with_launch_specs(test_specs())
+        .with_adapter(
+            "local-v1",
+            Arc::new(LocalOpenAiV1::new(LocalV1Config::default())),
+        );
+        assert_eq!(
+            hib2.reconcile_on_boot().await.expect("successor boot"),
+            vec![(session.clone(), Reconciled::RecoveryHold)],
+            "replacement adapter NotRunning during drain must NEVER write CleanDrain"
+        );
+        assert_eq!(
+            d2.read(|s| s.internal.agents["a1"].active_attempt.clone()),
+            Some(seed)
+        );
+        d2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn h3_dropping_hibernator_retains_process_flock_lease_while_process_alive() {
+        use akort_daemon::daemon::DaemonInstance;
+        use akort_daemon::state::{
+            ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
+        };
+
+        let dir = TestDir::new("h3-process-lifetime-flock");
+        let clock = common::clock();
+        let flock_inst = DaemonInstance::process_flock_in(&dir.path().join("instances"))
+            .expect("mint process-lifetime flock");
+        let successor_inst = DaemonInstance {
+            pid: 777777,
+            start_identity: "procfs:boot-flock-successor:77".into(),
+        };
+        let session = SessionKey {
+            agent_id: "a1".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct".into(),
+        };
+
+        let seed = {
+            let d1 = AkortDaemon::open(
+                DaemonConfig::new(dir.path())
+                    .with_clock(clock.clone())
+                    .with_process(flock_inst.clone()),
+            )
+            .expect("open daemon 1");
+            let local1 = Arc::new(FakeAdapter::new("local-v1", RuntimeClass::InProcess));
+            let launch1 = spawn_fresh(local1.as_ref(), &session).await;
+            let seed1 = ActiveAttempt {
+                intent_key: "restart:h3:proc-flock".into(),
+                turn_id: "turn-h3-proc-flock".into(),
+                turn_generation: 1,
+                pin_generation: 1,
+                session_gen: 1,
+                session_bind_token: launch1.session_bind_token.clone(),
+                key: AttemptKey {
+                    harness_key: session.harness_key.clone(),
+                    provider_key: session.provider_key.clone(),
+                    account_key: session.account_key.clone(),
+                },
+                kind: AttemptKind::Seed,
+                phase: AttemptPhase::Accepted {
+                    provider_turn_id: Some("seed-ack-proc-flock".into()),
+                },
+            };
+            let (s_clone, l_clone, seed_clone, inst_enc) = (
+                session.clone(),
+                launch1.clone(),
+                seed1.clone(),
+                flock_inst.encode(),
+            );
+            store::write(&d1, move |tx| {
+                tx.put(v1::Agent {
+                    r#ref: Some(tx.make_ref("agents", "a1", 1)),
+                    thread_id: "th-a1".into(),
+                    state: Some(v1::AgentState::Running as i32),
+                    ..Default::default()
+                });
+                store::put_live_pin(tx, &s_clone);
+                store::create_warm(tx, &s_clone, &l_clone, 0)?;
+                let meta = tx.internal().agents.entry("a1".into()).or_default();
+                meta.turn_id = seed_clone.turn_id.clone();
+                meta.turn_generation = seed_clone.turn_generation;
+                meta.turn_settled = false;
+                meta.active_attempt = Some(seed_clone.clone());
+                meta.attempt_daemon = Some(AttemptDaemon {
+                    intent_key: seed_clone.intent_key.clone(),
+                    turn_id: seed_clone.turn_id.clone(),
+                    turn_generation: seed_clone.turn_generation,
+                    instance: inst_enc,
+                    in_process: true,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed flock attempt");
+            let hib1 = Hibernator::new(
+                d1.clone(),
+                Arc::new(FakeSampler::new(10.0)),
+                clock.clone(),
+                Arc::new(akort_daemon::process::ProcfsHost),
+            )
+            .with_launch_specs(test_specs())
+            .with_adapter("local-v1", local1);
+            // Explicitly drop the hibernator and shut down d1 while this OS process stays alive.
+            drop(hib1);
+            d1.shutdown();
+            seed1
+        };
+
+        assert!(
+            !flock_inst.verifiably_gone(&akort_daemon::process::ProcfsHost),
+            "process-lifetime flock lease must stay locked after dropping Hibernator while process is alive"
+        );
+        let d2 = AkortDaemon::open(
+            DaemonConfig::new(dir.path())
+                .with_clock(clock.clone())
+                .with_process(successor_inst),
+        )
+        .expect("open daemon 2");
+        let hib2 = Hibernator::new(
+            d2.clone(),
+            Arc::new(FakeSampler::new(10.0)),
+            clock,
+            Arc::new(akort_daemon::process::ProcfsHost),
+        )
+        .with_launch_specs(test_specs())
+        .with_adapter(
+            "local-v1",
+            Arc::new(FakeAdapter::new("local-v1", RuntimeClass::InProcess)),
+        );
+        assert_eq!(
+            hib2.reconcile_on_boot().await.expect("successor boot"),
+            vec![(session.clone(), Reconciled::RecoveryHold)],
+            "live process-lifetime flock must keep successor in RecoveryHold after Hibernator drop"
+        );
+        assert_eq!(
+            d2.read(|s| s.internal.agents["a1"].active_attempt.clone()),
+            Some(seed)
+        );
+        d2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn h3_drain_respects_late_deadline_when_in_process_terminate_stalls() {
+        use akort_daemon::Io;
+        use akort_daemon::daemon::DaemonInstance;
+        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_daemon::harness::pool::{TurnAttempt, TurnObserver, TurnOutcome, TurnRequest};
+        use akort_daemon::state::{
+            ActiveAttempt, AttemptDaemon, AttemptKey, AttemptKind, AttemptPhase,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct BlockingObserver {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl TurnObserver for BlockingObserver {
+            fn on_usage<'a>(
+                &'a self,
+                _agent_id: &'a str,
+                _sample: akort_daemon::mcp::advisories::UsageSample,
+            ) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+            fn on_file_edit<'a>(
+                &'a self,
+                _agent_id: &'a str,
+                _path: &'a str,
+                _lines_changed: u64,
+            ) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+            fn on_command<'a>(
+                &'a self,
+                _agent_id: &'a str,
+                _sample: akort_daemon::mcp::advisories::CommandSample,
+            ) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+            fn on_turn_settled<'a>(
+                &'a self,
+                _agent_id: &'a str,
+                _attempt: &'a TurnAttempt,
+                _outcome: TurnOutcome,
+            ) -> Io<'a, ()> {
+                Box::pin(async move {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv_hold = Arc::new(tokio::sync::Notify::new());
+        let srv_hold_bg = srv_hold.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = socket.write_all(headers.as_bytes()).await;
+            let _ = socket.flush().await;
+            srv_hold_bg.notified().await;
+        });
+
+        let dir = TestDir::new("h3-drain-late-deadline");
+        let clock = common::clock();
+        let owner_inst = DaemonInstance {
+            pid: 553333,
+            start_identity: "procfs:boot-deadline:55".into(),
+        };
+        let successor_inst = DaemonInstance {
+            pid: 664444,
+            start_identity: "procfs:boot-deadline:66".into(),
+        };
+        let session = SessionKey {
+            agent_id: "a1".into(),
+            harness_key: "local-v1".into(),
+            provider_key: "local".into(),
+            account_key: "acct".into(),
+        };
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let seed = {
+            let d1 = AkortDaemon::open(
+                DaemonConfig::new(dir.path())
+                    .with_clock(clock.clone())
+                    .with_process(owner_inst.clone()),
+            )
+            .expect("open d1");
+            let adapter = Arc::new(
+                LocalOpenAiV1::new(LocalV1Config {
+                    base_url: format!("http://{addr}/v1"),
+                    request_timeout: std::time::Duration::from_secs(30),
+                    ..LocalV1Config::default()
+                })
+                .with_observer(Arc::new(BlockingObserver {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                })),
+            );
+            let launch = spawn_fresh(adapter.as_ref(), &session).await;
+            adapter
+                .deliver_turn(
+                    &launch,
+                    &TurnRequest {
+                        attempt: TurnAttempt {
+                            intent_key: "restart:h3:deadline".into(),
+                            turn_id: "turn-h3-deadline".into(),
+                            turn_generation: 1,
+                        },
+                        thread_id: "th-a1".into(),
+                        text: "stalled".into(),
+                        replay: None,
+                    },
+                )
+                .await
+                .expect("deliver turn");
+            let seed1 = ActiveAttempt {
+                intent_key: "restart:h3:deadline".into(),
+                turn_id: "turn-h3-deadline".into(),
+                turn_generation: 1,
+                pin_generation: 1,
+                session_gen: 1,
+                session_bind_token: launch.session_bind_token.clone(),
+                key: AttemptKey {
+                    harness_key: session.harness_key.clone(),
+                    provider_key: session.provider_key.clone(),
+                    account_key: session.account_key.clone(),
+                },
+                kind: AttemptKind::Seed,
+                phase: AttemptPhase::Accepted {
+                    provider_turn_id: Some("seed-ack-deadline".into()),
+                },
+            };
+            let (s_clone, l_clone, seed_clone, inst_enc) = (
+                session.clone(),
+                launch.clone(),
+                seed1.clone(),
+                owner_inst.encode(),
+            );
+            store::write(&d1, move |tx| {
+                tx.put(v1::Agent {
+                    r#ref: Some(tx.make_ref("agents", "a1", 1)),
+                    thread_id: "th-a1".into(),
+                    state: Some(v1::AgentState::Running as i32),
+                    ..Default::default()
+                });
+                store::put_live_pin(tx, &s_clone);
+                store::create_warm(tx, &s_clone, &l_clone, 0)?;
+                let meta = tx.internal().agents.entry("a1".into()).or_default();
+                meta.turn_id = seed_clone.turn_id.clone();
+                meta.turn_generation = seed_clone.turn_generation;
+                meta.turn_settled = false;
+                meta.active_attempt = Some(seed_clone.clone());
+                meta.attempt_daemon = Some(AttemptDaemon {
+                    intent_key: seed_clone.intent_key.clone(),
+                    turn_id: seed_clone.turn_id.clone(),
+                    turn_generation: seed_clone.turn_generation,
+                    instance: inst_enc,
+                    in_process: true,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed deadline attempt");
+            let hib1 = Hibernator::new(
+                d1.clone(),
+                Arc::new(FakeSampler::new(10.0)),
+                clock.clone(),
+                Arc::new(AliveHost),
+            )
+            .with_launch_specs(test_specs())
+            .with_adapter("local-v1", adapter);
+
+            let now = tokio::time::Instant::now();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                hib1.drain(
+                    now + std::time::Duration::from_millis(20),
+                    now + std::time::Duration::from_millis(80),
+                ),
+            )
+            .await
+            .expect("drain must return at late_deadline even when observer blocks terminate");
+            release.notify_one();
+            srv_hold.notify_one();
+            let _ = server.await;
+            d1.shutdown();
+            seed1
+        };
+
+        let d2 = AkortDaemon::open(
+            DaemonConfig::new(dir.path())
+                .with_clock(clock.clone())
+                .with_process(successor_inst),
+        )
+        .expect("open successor");
+        let hib2 = Hibernator::new(
+            d2.clone(),
+            Arc::new(FakeSampler::new(10.0)),
+            clock,
+            Arc::new(AliveHost),
+        )
+        .with_launch_specs(test_specs())
+        .with_adapter(
+            "local-v1",
+            Arc::new(LocalOpenAiV1::new(LocalV1Config::default())),
+        );
+        assert_eq!(
+            hib2.reconcile_on_boot().await.expect("successor boot"),
+            vec![(session.clone(), Reconciled::RecoveryHold)],
+            "timed-out drain must NEVER write CleanDrain"
+        );
+        assert_eq!(
+            d2.read(|s| s.internal.agents["a1"].active_attempt.clone()),
+            Some(seed)
+        );
+        d2.shutdown();
+    }
 }
