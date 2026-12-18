@@ -43,7 +43,7 @@ pub fn local(rect: Rect, parent: Rect) -> Rect {
     Rect::new(rect.x - parent.x, rect.y - parent.y, rect.w, rect.h)
 }
 
-/// 36px toolbar band with a section title, shared by stub surfaces until Phase 3B fills them.
+/// 36px toolbar band with a section title, shared across view surfaces.
 pub fn toolbar(title: impl Into<SharedString>, bump: f32) -> Div {
     div()
         .flex()

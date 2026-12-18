@@ -12,8 +12,8 @@ use gpui::{
 use crate::components;
 use crate::layout::{LayoutRects, Rect};
 use crate::session::{
-    AgentAction, DesktopSession, ManagementView, OperationalStopKind, PanelTab, RoutingTab,
-    operational_stop_kind,
+    AgentAction, DesktopSession, DetailsSubView, ManagementView, OperationalStopKind, PanelTab,
+    RoutingTab, operational_stop_kind,
 };
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, AgentState};
@@ -28,6 +28,8 @@ mod toasts;
 
 pub const PALETTE_W: f32 = 640.0;
 pub const PALETTE_MAX_H: f32 = 480.0;
+pub const IMPORT_MODAL_W: f32 = 820.0;
+pub const IMPORT_MODAL_MAX_H: f32 = 640.0;
 pub const ROUTE_PICKER_W: f32 = 532.0;
 pub const ROUTE_PICKER_H: f32 = 590.0;
 pub const MENU_W: f32 = 256.0;
@@ -135,6 +137,47 @@ pub fn palette_rect(layout: &LayoutRects) -> Rect {
         PALETTE_W,
         h,
     )
+}
+
+/// Import modal rect: centered, bounded to window margins.
+pub fn import_modal_rect(layout: &LayoutRects) -> Rect {
+    let window = layout.window;
+    let w = IMPORT_MODAL_W.min((window.w - 48.0).max(360.0));
+    let h = IMPORT_MODAL_MAX_H.min((window.h - 72.0).max(320.0));
+    Rect::new(
+        ((window.w - w) / 2.0).max(12.0).round(),
+        ((window.h - h) / 2.0).max(12.0).round(),
+        w.round(),
+        h.round(),
+    )
+}
+
+pub fn is_lightbox_open_for_window(
+    window_id: Option<WindowId>,
+    is_main_window: bool,
+    cx: &gpui::App,
+) -> bool {
+    crate::views::agent_chat::overlays::is_media_overlay_open_for_window(window_id, cx)
+        || (is_main_window
+            && window_id.is_some()
+            && crate::views::agent_chat::overlays::is_media_overlay_open_for_window(None, cx))
+}
+
+pub fn close_lightbox_in_window(
+    window_id: Option<WindowId>,
+    is_main_window: bool,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    if crate::views::agent_chat::overlays::is_media_overlay_open_for_window(window_id, cx) {
+        crate::views::agent_chat::overlays::close_media_overlays_in_window(window_id, window, cx);
+    }
+    if is_main_window
+        && window_id.is_some()
+        && crate::views::agent_chat::overlays::is_media_overlay_open_for_window(None, cx)
+    {
+        crate::views::agent_chat::overlays::close_media_overlays_in_window(None, window, cx);
+    }
 }
 
 /// Route picker rect: anchored above the composer or centered when space is tight.
@@ -247,6 +290,21 @@ pub fn render_overlays_for_window(
             layers = layers.child(render_recovery_banner(session, layout, &banner, cx));
         }
 
+        if session.import_modal_open {
+            any = true;
+            layers = layers
+                .child(
+                    components::scrim("import-modal-scrim", theme::SCRIM_ALPHA)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            s.close_import_modal(cx);
+                        })),
+                )
+                .child(render_import_modal(session, layout, cx));
+        }
+
         if session.command_palette_open {
             any = true;
             let session_id = cx.entity_id();
@@ -287,6 +345,31 @@ pub fn render_overlays_for_window(
         if !session.toasts.is_empty() {
             any = true;
             layers = layers.child(toasts::render_toasts(session, layout, cx));
+        }
+
+        // Register Lightbox/media overlays whenever Coordinator is not already mounting the same window slot.
+        if session.active_management.is_some()
+            && let Some(media) =
+                crate::views::agent_chat::overlays::render_active_media_overlay_for_window(
+                    window_id,
+                    layout.type_bump,
+                    cx,
+                )
+        {
+            any = true;
+            layers = layers.child(media);
+        }
+        if (window_id.is_some()
+            || (session.active_management.is_none() && session.main_window_id.is_some()))
+            && let Some(media) =
+                crate::views::agent_chat::overlays::render_active_media_overlay_for_window(
+                    None,
+                    layout.type_bump,
+                    cx,
+                )
+        {
+            any = true;
+            layers = layers.child(media);
         }
     }
 
@@ -593,12 +676,89 @@ fn render_recovery_banner(
         .into_any_element()
 }
 
-const SCOPE_CHIPS: [(&str, &str); 5] = [
+fn render_import_modal(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let bump = layout.type_bump;
+    let rect = import_modal_rect(layout);
+    let header = div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .h(px(40.0))
+        .px(px(14.0))
+        .bg(theme::NAV)
+        .border_b_1()
+        .border_color(theme::HAIRLINE)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(components::icon("archive", 14.0, theme::ACCENT))
+                .child(
+                    components::text(theme::size::CHROME + bump, theme::INK, "Import Wizard")
+                        .font_weight(FontWeight::SEMIBOLD),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(overlay_keycap("Esc"))
+                .child(
+                    div()
+                        .id("import-modal-close")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(theme::RAISED))
+                        .cursor_pointer()
+                        .child(components::icon("x", 14.0, theme::MUTED))
+                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            s.close_import_modal(cx);
+                        })),
+                ),
+        );
+
+    let surface = components::l6_surface()
+        .key_context("ImportModal")
+        .flex()
+        .flex_col()
+        .size_full()
+        .overflow_hidden()
+        .child(top_highlight_seam())
+        .child(header)
+        .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(
+            crate::views::import_wizard::render_import_wizard(session, layout, cx),
+        ));
+
+    placed(rect)
+        .id("import-modal-card")
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .child(surface)
+        .into_any_element()
+}
+
+const SCOPE_CHIPS: [(&str, &str); 6] = [
     (">", "> Commands"),
     ("@", "@ Agents"),
     ("#", "# PRs"),
     ("t:", "t: Threads"),
     ("~", "~ Harnesses"),
+    ("d:", "d: Docs"),
 ];
 
 fn active_scope(query: &str) -> (Option<&'static str>, &str) {
@@ -610,6 +770,13 @@ fn active_scope(query: &str) -> (Option<&'static str>, &str) {
                 .or_else(|| trimmed.strip_prefix("T:"))
             {
                 return (Some("t:"), rest.trim_start());
+            }
+        } else if prefix == "d:" {
+            if let Some(rest) = trimmed
+                .strip_prefix("d:")
+                .or_else(|| trimmed.strip_prefix("D:"))
+            {
+                return (Some("d:"), rest.trim_start());
             }
         } else if let Some(rest) = trimmed.strip_prefix(prefix) {
             return (Some(prefix), rest.trim_start());
@@ -626,6 +793,12 @@ enum PaletteAction {
     OpenNeedsYou,
     OpenRoutingRegistry,
     OpenNewThread,
+    OpenCreateProject,
+    OpenDocs,
+    OpenImportModal,
+    OpenDesignInspector,
+    OpenSettings,
+    OpenDetailsStages,
     OpenRoutePicker,
     TogglePauseTree,
 }
@@ -737,6 +910,7 @@ fn sync_palette_lifecycle(session: &DesktopSession, cx: &mut Context<DesktopSess
                 TextInputEvent::Change(text) => {
                     session.command_palette_query = text.clone();
                     set_palette_selected_index(session_id, 0, cx);
+                    session.schedule_palette_search(cx);
                     cx.notify();
                 }
                 TextInputEvent::Up => {
@@ -754,6 +928,7 @@ fn sync_palette_lifecycle(session: &DesktopSession, cx: &mut Context<DesktopSess
                     let synced = session.command_palette_query.clone();
                     input.update(cx, |i, cx| i.sync_external(&synced, cx));
                     set_palette_selected_index(session_id, 0, cx);
+                    session.schedule_palette_search(cx);
                     cx.notify();
                 }
                 TextInputEvent::Submit | TextInputEvent::SecondarySubmit => {
@@ -909,13 +1084,36 @@ fn build_palette_sections(
             .then_with(|| a.title.cmp(&b.title))
     });
 
+    let project_labels: HashMap<String, String> = session
+        .all_projects()
+        .into_iter()
+        .filter_map(|p| {
+            let id = p.r#ref.as_ref().map(|r| r.id.clone()).unwrap_or_default();
+            if id.is_empty() {
+                return None;
+            }
+            let name = if p.name.trim().is_empty() {
+                project_display_name(&id)
+            } else {
+                p.name.trim().to_owned()
+            };
+            Some((id, name))
+        })
+        .collect();
+    let resolve_project_label = |project_id: &str| -> String {
+        project_labels
+            .get(project_id)
+            .cloned()
+            .unwrap_or_else(|| project_display_name(project_id))
+    };
+
     let running_count = session
         .active_mission()
         .and_then(|m| m.counts)
         .map_or(active_agents.len() as u64, |c| c.running);
     let active_project_label = session
         .active_mission()
-        .map(|m| project_display_name(&m.project_id))
+        .map(|m| resolve_project_label(&m.project_id))
         .unwrap_or_else(|| "Workspace".to_owned());
     let thread_breadcrumb = session.active_mission().map_or_else(
         || active_project_label.clone(),
@@ -923,6 +1121,7 @@ fn build_palette_sections(
     );
 
     let mut sections: Vec<(String, Vec<PaletteEntry>, bool)> = Vec::new();
+    let mut seen_actions: Vec<PaletteAction> = Vec::new();
 
     if scope.is_none() || scope == Some("t:") {
         let mut threads: Vec<(&String, &v1::Mission, (i64, i32, u64))> = session
@@ -946,11 +1145,13 @@ fn build_palette_sections(
         for (id, thread, _) in threads
             .into_iter()
             .filter(|(_, t, _)| {
-                matches_query(&t.title) || matches_query(&project_display_name(&t.project_id))
+                matches_query(&t.title) || matches_query(&resolve_project_label(&t.project_id))
             })
             .take(if scope == Some("t:") { 6 } else { 2 })
         {
-            let proj = project_display_name(&thread.project_id);
+            let proj = resolve_project_label(&thread.project_id);
+            let action = PaletteAction::SelectThread(id.clone());
+            seen_actions.push(action.clone());
             thread_entries.push(PaletteEntry {
                 id: format!("palette-thread-{id}"),
                 icon: "layers",
@@ -960,7 +1161,7 @@ fn build_palette_sections(
                 shortcut: None,
                 metric: "Thread".to_owned(),
                 breadcrumb: format!("{proj} · {}", thread.title),
-                action: PaletteAction::SelectThread(id.clone()),
+                action,
             });
         }
         if !thread_entries.is_empty() {
@@ -1031,6 +1232,8 @@ fn build_palette_sections(
                 .and_then(|pid| session.agent(pid))
                 .map(|p| format!("{} · {role_label}", p.title))
                 .unwrap_or_else(|| format!("{thread_breadcrumb} · {role_label}"));
+            let action = PaletteAction::OpenAgentInline(id.clone());
+            seen_actions.push(action.clone());
             agent_entries.push(PaletteEntry {
                 id: format!("palette-agent-{id}"),
                 icon: theme::role_icon_name(&agent.role_key),
@@ -1040,7 +1243,7 @@ fn build_palette_sections(
                 shortcut: None,
                 metric: role_label,
                 breadcrumb: parent_crumb,
-                action: PaletteAction::OpenAgentInline(id),
+                action,
             });
         }
         if !agent_entries.is_empty() {
@@ -1066,6 +1269,8 @@ fn build_palette_sections(
             if !matches_query(&label) && !matches_query(&pr.repo_id) && !matches_query("pr") {
                 continue;
             }
+            let action = PaletteAction::OpenPr(id.clone());
+            seen_actions.push(action.clone());
             pr_entries.push(PaletteEntry {
                 id: format!("palette-pr-{id}"),
                 icon: "git-pull-request",
@@ -1075,7 +1280,7 @@ fn build_palette_sections(
                 shortcut: None,
                 metric: pr.head_sha.clone(),
                 breadcrumb: format!("{} · Pull request", pr.repo_id),
-                action: PaletteAction::OpenPr(id.clone()),
+                action,
             });
             if pr_entries.len() >= if scope == Some("#") { 6 } else { 2 } {
                 break;
@@ -1109,6 +1314,117 @@ fn build_palette_sections(
         sections.push(("HARNESSES".to_owned(), harness_entries, false));
     }
 
+    if scope.is_none() && !needle_lower.is_empty() {
+        let mut proj_entries = Vec::new();
+        for project in session.all_projects() {
+            let pid = project
+                .r#ref
+                .as_ref()
+                .map(|r| r.id.clone())
+                .unwrap_or_default();
+            if pid.is_empty() {
+                continue;
+            }
+            let title = if project.name.trim().is_empty() {
+                project_display_name(&pid)
+            } else {
+                project.name.trim().to_owned()
+            };
+            if !matches_query(&title) && !matches_query(&pid) {
+                continue;
+            }
+            let first_thread = session
+                .snapshot
+                .missions
+                .iter()
+                .find(|(_, m)| !m.archived && m.project_id == pid)
+                .map(|(id, _)| id.clone());
+            let action = first_thread
+                .map(PaletteAction::SelectThread)
+                .unwrap_or(PaletteAction::OpenNewThread);
+            if seen_actions.contains(&action) {
+                continue;
+            }
+            seen_actions.push(action.clone());
+            proj_entries.push(PaletteEntry {
+                id: format!("palette-project-{pid}"),
+                icon: "folder",
+                icon_color: theme::ACCENT,
+                title,
+                status: None,
+                shortcut: None,
+                metric: "Project".to_owned(),
+                breadcrumb: pid,
+                action,
+            });
+            if proj_entries.len() >= 4 {
+                break;
+            }
+        }
+        if !proj_entries.is_empty() {
+            sections.push(("PROJECTS".to_owned(), proj_entries, false));
+        }
+    }
+
+    if scope.is_none() || scope == Some("d:") {
+        let mut doc_entries = Vec::new();
+        for (idx, hit) in session.palette_doc_hits.iter().take(6).enumerate() {
+            let title = if hit.heading.trim().is_empty() {
+                hit.rel_path.clone()
+            } else {
+                format!("{} · {}", hit.heading, hit.rel_path)
+            };
+            let breadcrumb = if hit.snippet.trim().is_empty() {
+                hit.rel_path.clone()
+            } else {
+                hit.snippet.trim().to_owned()
+            };
+            doc_entries.push(PaletteEntry {
+                id: format!("palette-doc-{idx}-{}-{}", hit.doc_id, hit.heading),
+                icon: "file-text",
+                icon_color: theme::ACCENT,
+                title,
+                status: None,
+                shortcut: None,
+                metric: "Doc".to_owned(),
+                breadcrumb,
+                action: PaletteAction::OpenDocs,
+            });
+        }
+        if scope == Some("d:") && doc_entries.is_empty() {
+            doc_entries.push(PaletteEntry {
+                id: "palette-doc-open".to_owned(),
+                icon: "file-text",
+                icon_color: theme::ACCENT,
+                title: "Open Docs".to_owned(),
+                status: None,
+                shortcut: Some(shift_chord("D")),
+                metric: "Docs".to_owned(),
+                breadcrumb: "Subsystem docs and review guides".to_owned(),
+                action: PaletteAction::OpenDocs,
+            });
+        }
+        if !doc_entries.is_empty() {
+            sections.push(("DOCS".to_owned(), doc_entries, false));
+        }
+    }
+
+    if !needle_lower.is_empty() && scope != Some("d:") {
+        let mut search_entries = Vec::new();
+        for hit in &session.palette_search_hits {
+            if let Some(entry) = palette_entry_from_search_hit(hit, &seen_actions) {
+                seen_actions.push(entry.action.clone());
+                search_entries.push(entry);
+                if search_entries.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        if !search_entries.is_empty() {
+            sections.push(("SEARCH".to_owned(), search_entries, false));
+        }
+    }
+
     if scope.is_none() || scope == Some(">") {
         let pause_label = if session.is_paused() {
             "Resume thread"
@@ -1127,6 +1443,58 @@ fn build_palette_sections(
                 metric: "Thread".to_owned(),
                 breadcrumb: "Start a new thread in a worktree or branch".to_owned(),
                 action: PaletteAction::OpenNewThread,
+            });
+        }
+        if matches_query("New project") || matches_query("create project") {
+            cmd_entries.push(PaletteEntry {
+                id: "palette-cmd-new-project".to_owned(),
+                icon: "folder",
+                icon_color: theme::ACCENT,
+                title: "New project".to_owned(),
+                status: None,
+                shortcut: None,
+                metric: "Project".to_owned(),
+                breadcrumb: "Bind a local repository or workspace".to_owned(),
+                action: PaletteAction::OpenCreateProject,
+            });
+        }
+        if matches_query("Docs") || matches_query("documentation") {
+            cmd_entries.push(PaletteEntry {
+                id: "palette-cmd-docs".to_owned(),
+                icon: "file-text",
+                icon_color: theme::ACCENT,
+                title: "Docs".to_owned(),
+                status: None,
+                shortcut: Some(shift_chord("D")),
+                metric: "Docs".to_owned(),
+                breadcrumb: "Subsystem map and review guides".to_owned(),
+                action: PaletteAction::OpenDocs,
+            });
+        }
+        if matches_query("Import existing work") || matches_query("import wizard") {
+            cmd_entries.push(PaletteEntry {
+                id: "palette-cmd-import".to_owned(),
+                icon: "archive",
+                icon_color: theme::ACCENT,
+                title: "Import existing work".to_owned(),
+                status: None,
+                shortcut: Some(shift_chord("I")),
+                metric: "Import".to_owned(),
+                breadcrumb: "Preview, stage, and commit imported sessions".to_owned(),
+                action: PaletteAction::OpenImportModal,
+            });
+        }
+        if matches_query("Design Inspector") || matches_query("design gate") {
+            cmd_entries.push(PaletteEntry {
+                id: "palette-cmd-design-inspector".to_owned(),
+                icon: "drafting-compass",
+                icon_color: theme::ACCENT,
+                title: "Design Inspector".to_owned(),
+                status: None,
+                shortcut: Some(shift_chord("E")),
+                metric: "Design".to_owned(),
+                breadcrumb: "Inspect artifacts, layers, and design gates".to_owned(),
+                action: PaletteAction::OpenDesignInspector,
             });
         }
         if matches_query("Switch model / hand off") || matches_query("route picker") {
@@ -1164,6 +1532,97 @@ fn build_palette_sections(
     (sections, running_count)
 }
 
+fn palette_entry_from_search_hit(
+    hit: &v1::SearchHit,
+    seen_actions: &[PaletteAction],
+) -> Option<PaletteEntry> {
+    let kind = hit
+        .kind
+        .and_then(|raw| v1::SearchKind::try_from(raw).ok())?;
+    let ref_id = hit.r#ref.as_ref().map(|r| r.id.clone()).unwrap_or_default();
+    let (icon, icon_color, metric, action) = match kind {
+        v1::SearchKind::Mission => (
+            "layers",
+            theme::ACCENT,
+            "Thread",
+            PaletteAction::SelectThread(ref_id.clone()),
+        ),
+        v1::SearchKind::Agent => (
+            hit.role_key.as_deref().map_or("cpu", theme::role_icon_name),
+            theme::BODY,
+            "Agent",
+            PaletteAction::OpenAgentInline(ref_id.clone()),
+        ),
+        v1::SearchKind::Pr => (
+            "git-pull-request",
+            theme::ACCENT,
+            "PR",
+            PaletteAction::OpenPr(ref_id.clone()),
+        ),
+        v1::SearchKind::Request => (
+            "inbox",
+            AgentState::NeedsYou.color(),
+            "Needs you",
+            PaletteAction::OpenNeedsYou,
+        ),
+        v1::SearchKind::Setting => (
+            "settings",
+            theme::MUTED,
+            "Settings",
+            PaletteAction::OpenSettings,
+        ),
+        v1::SearchKind::Stage => (
+            "list-checks",
+            theme::MUTED,
+            "Stage",
+            PaletteAction::OpenDetailsStages,
+        ),
+        v1::SearchKind::Harness
+        | v1::SearchKind::Model
+        | v1::SearchKind::Pool
+        | v1::SearchKind::Account => (
+            "cpu",
+            theme::MUTED,
+            "Route",
+            PaletteAction::OpenRoutingRegistry,
+        ),
+        v1::SearchKind::Command => {
+            let action = match ref_id.as_str() {
+                "cmd-pause-tree" | "cmd-resume-tree" => PaletteAction::TogglePauseTree,
+                "cmd-open-pr" => PaletteAction::OpenPr(String::new()),
+                _ => return None,
+            };
+            ("zap", theme::MUTED, "Command", action)
+        }
+    };
+    if seen_actions.contains(&action) {
+        return None;
+    }
+    let state = AgentState::from_wire(hit.state);
+    let title = hit
+        .label
+        .replace("mission", "thread")
+        .replace("Mission", "Thread");
+    let breadcrumb = if hit.breadcrumb.trim().is_empty() {
+        metric.to_owned()
+    } else {
+        hit.breadcrumb
+            .replace("mission", "thread")
+            .replace("Mission", "Thread")
+    };
+    Some(PaletteEntry {
+        id: format!("palette-search-{}-{ref_id}", kind as i32),
+        icon,
+        icon_color,
+        title,
+        status: state,
+        shortcut: hit.shortcut_key.clone().map(SharedString::from),
+        metric: metric.to_owned(),
+        breadcrumb,
+        action,
+    })
+}
+
 fn collect_palette_actions(session: &DesktopSession) -> Vec<PaletteAction> {
     let (sections, _) = build_palette_sections(session);
     sections
@@ -1185,6 +1644,7 @@ fn activate_palette_action(
     let session_id = cx.entity_id();
     session.command_palette_open = false;
     session.command_palette_query.clear();
+    session.reset_palette_search_state();
     let input = palette_input(cx);
     input.update(cx, |i, cx| i.sync_external("", cx));
     set_palette_selected_index(session_id, 0, cx);
@@ -1212,7 +1672,9 @@ fn activate_palette_action(
             }
         }
         PaletteAction::OpenPr(pr_id) => {
-            session.selected_pr_id = pr_id;
+            if !pr_id.is_empty() {
+                session.selected_pr_id = pr_id;
+            }
             session.active_management = None;
             session.active_tab = PanelTab::Prs;
             cx.notify();
@@ -1221,11 +1683,30 @@ fn activate_palette_action(
             session.set_tab(PanelTab::NeedsYou, cx);
         }
         PaletteAction::OpenRoutingRegistry => {
-            session.active_management = Some(ManagementView::Routing(RoutingTab::Registry));
-            cx.notify();
+            session.open_management(Some(ManagementView::Routing(RoutingTab::Registry)), cx);
         }
         PaletteAction::OpenNewThread => {
             session.open_new_thread_popover(cx);
+        }
+        PaletteAction::OpenCreateProject => {
+            crate::views::onboarding::open_create_project_flow(session, cx);
+        }
+        PaletteAction::OpenDocs => {
+            session.open_management(Some(ManagementView::Docs), cx);
+        }
+        PaletteAction::OpenImportModal => {
+            session.open_import_modal(cx);
+        }
+        PaletteAction::OpenDesignInspector => {
+            crate::views::details::open_design_inspector(session, None, cx);
+        }
+        PaletteAction::OpenSettings => {
+            session.open_management(None, cx);
+            session.set_settings_open(true, cx);
+        }
+        PaletteAction::OpenDetailsStages => {
+            session.active_details = DetailsSubView::Stages;
+            session.set_tab(PanelTab::Details, cx);
         }
         PaletteAction::OpenRoutePicker => {
             session.open_route_picker_for(None, cx);
@@ -1335,6 +1816,7 @@ fn render_command_palette(
                             let next = s.command_palette_query.clone();
                             chip_input.update(cx, |i, cx| i.sync_external(&next, cx));
                             set_palette_selected_index(session_id, 0, cx);
+                            s.schedule_palette_search(cx);
                             cx.notify();
                         }))
                 })),
@@ -1443,7 +1925,11 @@ fn render_command_palette(
         .child(components::mono(
             theme::size::MONO_COUNTER + bump,
             theme::TERTIARY,
-            format!("{visible_count} shown"),
+            if session.palette_search_loading {
+                format!("Searching… · {visible_count} shown")
+            } else {
+                format!("{visible_count} shown")
+            },
         ));
 
     let mut surface = components::l6_surface()
@@ -1490,6 +1976,7 @@ fn render_command_palette(
                     let next = s.command_palette_query.clone();
                     key_input.update(cx, |i, cx| i.sync_external(&next, cx));
                     set_palette_selected_index(session_id, 0, cx);
+                    s.schedule_palette_search(cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -1498,6 +1985,7 @@ fn render_command_palette(
                     let next = s.command_palette_query.clone();
                     key_input.update(cx, |i, cx| i.sync_external(&next, cx));
                     set_palette_selected_index(session_id, 0, cx);
+                    s.schedule_palette_search(cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -1511,6 +1999,7 @@ fn render_command_palette(
                         let next = s.command_palette_query.clone();
                         key_input.update(cx, |i, cx| i.sync_external(&next, cx));
                         set_palette_selected_index(session_id, 0, cx);
+                        s.schedule_palette_search(cx);
                         cx.stop_propagation();
                         cx.notify();
                     }

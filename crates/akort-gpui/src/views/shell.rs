@@ -1,11 +1,7 @@
 //! Main window: unified 40px chrome, collapsible rail, Coordinator, Control Panel, portrait drawer/splitter, and 34px status strip.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
-use akort_client::shadow::atlas::{
-    ENV_LOCAL, MISSION_IMPORT, MISSION_LIVE, MISSION_SEARCH, MISSION_USAGE, PROJECT_ATLAS,
-    PROJECT_BEACON,
-};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, CursorStyle, Entity, FocusHandle,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -21,8 +17,9 @@ use crate::layout::{
 };
 use crate::session::{
     AgentPresentation, AgentTarget, DesktopSession, DetailsSubView, EnvTab, ManagementView,
-    PanelTab, RoutingTab, WindowKey,
+    OnboardingStep, PanelTab, RoutingTab, SettingsTab, WindowKey,
 };
+use crate::text_input::{TextInputConfig, input_for};
 use crate::theme::{self, AgentState};
 use crate::v1;
 use crate::views::coordinator::{
@@ -35,11 +32,142 @@ use crate::views::shortcuts::{
     resolve_dismiss_state, shift_chord,
 };
 use crate::views::{
-    agent_chat, details, environments, grid, local, needs_you, onboarding, overlays, placed, plan,
-    prs, routing, settings, tree,
+    agent_chat, details, docs, environments, grid, local, needs_you, onboarding, overlays, placed,
+    plan, prs, routing, settings, tree,
 };
 
 const PORTRAIT_DRAWER_W: f32 = 260.0;
+const DOCS_SEARCH_INPUT_KEY: &str = "docs-search-query";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShellRegion {
+    Rail,
+    Coordinator,
+    #[default]
+    Panel,
+}
+
+impl ShellRegion {
+    fn step(self, reverse: bool, include_coordinator: bool) -> Self {
+        let order: &[Self] = if include_coordinator {
+            &[Self::Rail, Self::Coordinator, Self::Panel]
+        } else {
+            &[Self::Rail, Self::Panel]
+        };
+        let idx = order.iter().position(|r| *r == self).unwrap_or(0);
+        let next = if reverse {
+            if idx == 0 { order.len() - 1 } else { idx - 1 }
+        } else {
+            (idx + 1) % order.len()
+        };
+        order[next]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatePillModel {
+    pub label: String,
+    pub icon: &'static str,
+    pub fill: theme::Token,
+    pub color: theme::Token,
+}
+
+/// Projects daemon update status into the footer Update pill; hidden when idle/up-to-date.
+pub fn footer_update_pill(status: Option<&v1::UpdateStatus>) -> Option<UpdatePillModel> {
+    let status = status?;
+    let phase = status
+        .phase
+        .and_then(|raw| v1::UpdatePhase::try_from(raw).ok())
+        .unwrap_or(v1::UpdatePhase::Idle);
+    let available_version = status
+        .available
+        .as_ref()
+        .map(|c| c.version.trim())
+        .filter(|v| !v.is_empty());
+    let staged_version = status
+        .staged
+        .as_ref()
+        .map(|c| c.version.trim())
+        .filter(|v| !v.is_empty());
+    match phase {
+        v1::UpdatePhase::Idle | v1::UpdatePhase::Checking => None,
+        v1::UpdatePhase::Available => Some(UpdatePillModel {
+            label: available_version
+                .map_or_else(|| "Update available".to_owned(), |v| format!("Update v{v}")),
+            icon: "arrow-up",
+            fill: theme::STATUS_BLUE,
+            color: AgentState::Waiting.color(),
+        }),
+        v1::UpdatePhase::Staging => {
+            let label = match status.progress.as_ref() {
+                Some(p) if p.total_bytes > 0 => {
+                    let pct = ((p.downloaded_bytes as f64 / p.total_bytes as f64) * 100.0)
+                        .clamp(0.0, 100.0)
+                        .round() as u32;
+                    format!("Downloading {pct}%")
+                }
+                _ => "Downloading update".to_owned(),
+            };
+            Some(UpdatePillModel {
+                label,
+                icon: "arrow-up",
+                fill: theme::STATUS_WARN,
+                color: theme::RECONNECT,
+            })
+        }
+        v1::UpdatePhase::Staged => Some(UpdatePillModel {
+            label: staged_version.or(available_version).map_or_else(
+                || "Update ready".to_owned(),
+                |v| format!("Update ready · v{v}"),
+            ),
+            icon: "arrow-up",
+            fill: theme::STATUS_PURPLE,
+            color: theme::ACCENT,
+        }),
+        v1::UpdatePhase::Draining => Some(UpdatePillModel {
+            label: "Draining for update".to_owned(),
+            icon: "arrow-up",
+            fill: theme::STATUS_WARN,
+            color: theme::RECONNECT,
+        }),
+        v1::UpdatePhase::Applying => Some(UpdatePillModel {
+            label: "Restarting to update".to_owned(),
+            icon: "rotate-cw",
+            fill: theme::STATUS_WARN,
+            color: theme::RECONNECT,
+        }),
+        v1::UpdatePhase::RolledBack => Some(UpdatePillModel {
+            label: "Update rolled back".to_owned(),
+            icon: "circle-x",
+            fill: theme::STATUS_RED,
+            color: theme::DANGER,
+        }),
+        v1::UpdatePhase::Failed => Some(UpdatePillModel {
+            label: "Update failed".to_owned(),
+            icon: "circle-x",
+            fill: theme::STATUS_RED,
+            color: theme::DANGER,
+        }),
+    }
+}
+
+pub fn open_update_settings(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
+    session.open_management(None, cx);
+    session.set_settings_tab(SettingsTab::General, cx);
+    session.set_settings_open(true, cx);
+    session.refresh_update_status(cx);
+}
+
+pub fn should_auto_enter_create_project(session: &DesktopSession) -> bool {
+    session.projects_loaded
+        && session.is_fresh_empty_state()
+        && !session.fresh_onboarding_dismissed
+        && !session.settings_open
+        && matches!(
+            session.active_management,
+            None | Some(ManagementView::Onboarding(OnboardingStep::Connect))
+        )
+}
 
 #[derive(Debug, Default)]
 struct ShellUiState {
@@ -84,6 +212,9 @@ pub struct RootView {
     splitter_dragging: bool,
     splitter_grab_offset: f32,
     splitter_hovered: bool,
+    focused_region: ShellRegion,
+    render_count: u64,
+    fresh_onboarding_evaluated: bool,
     _observe_session: Subscription,
     _observe_shell: Subscription,
     _observe_coordinator: Subscription,
@@ -99,7 +230,17 @@ impl RootView {
     ) -> Self {
         let shell_ui = cx.new(|_| ShellUiState::default());
         let coordinator_ui = cx.new(|_| CoordinatorUiState::default());
-        let observe_session = cx.observe(&session, |_, _, cx| cx.notify());
+        let observe_session = cx.observe(&session, |this, session, cx| {
+            if !this.fresh_onboarding_evaluated && session.read(cx).projects_loaded {
+                this.fresh_onboarding_evaluated = true;
+                session.update(cx, |s, cx| {
+                    if should_auto_enter_create_project(s) {
+                        onboarding::open_create_project_flow(s, cx);
+                    }
+                });
+            }
+            cx.notify();
+        });
         let observe_shell = cx.observe(&shell_ui, |_, _, cx| cx.notify());
         let observe_coordinator = cx.observe(&coordinator_ui, |_, _, cx| cx.notify());
         let observe_activation = cx.observe_window_activation(window, |this, window, cx| {
@@ -115,8 +256,17 @@ impl RootView {
             }
         });
         let main_window_id = window.window_handle().window_id();
-        session.update(cx, |s, _| {
+        let fresh_onboarding_evaluated = session.update(cx, |s, cx| {
             s.main_window_id = Some(main_window_id);
+            if !s.projects_loaded {
+                s.refresh_projects(cx);
+                false
+            } else {
+                if should_auto_enter_create_project(s) {
+                    onboarding::open_create_project_flow(s, cx);
+                }
+                true
+            }
         });
         let (
             last_inline_target,
@@ -153,6 +303,9 @@ impl RootView {
             splitter_dragging: false,
             splitter_grab_offset: 0.0,
             splitter_hovered: false,
+            focused_region: ShellRegion::Panel,
+            render_count: 0,
+            fresh_onboarding_evaluated,
             _observe_session: observe_session,
             _observe_shell: observe_shell,
             _observe_coordinator: observe_coordinator,
@@ -171,6 +324,14 @@ impl RootView {
 
     pub fn palette_focus_handle(&self) -> &FocusHandle {
         &self.palette_focus
+    }
+
+    pub fn focused_region(&self) -> ShellRegion {
+        self.focused_region
+    }
+
+    pub fn render_count(&self) -> u64 {
+        self.render_count
     }
 
     fn save_prior_focus(&mut self, window: &Window, cx: &App) {
@@ -192,10 +353,23 @@ impl RootView {
         self.session.update(cx, |session, cx| {
             session.command_palette_open = false;
             session.command_palette_query.clear();
+            session.reset_palette_search_state();
             cx.notify();
         });
         self.palette_was_open = false;
         self.restore_prior_focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_prior_focus(window, cx);
+        self.session.update(cx, |session, cx| {
+            session.command_palette_open = true;
+            session.schedule_palette_search(cx);
+            cx.notify();
+        });
+        self.palette_was_open = true;
+        self.palette_focus.focus(window, cx);
         cx.notify();
     }
 
@@ -209,14 +383,7 @@ impl RootView {
         if is_open {
             self.close_command_palette(window, cx);
         } else {
-            self.save_prior_focus(window, cx);
-            self.session.update(cx, |session, cx| {
-                session.command_palette_open = true;
-                cx.notify();
-            });
-            self.palette_was_open = true;
-            self.palette_focus.focus(window, cx);
-            cx.notify();
+            self.open_command_palette(window, cx);
         }
     }
 
@@ -245,6 +412,15 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let window_id = window.window_handle().window_id();
+        if overlays::is_lightbox_open_for_window(Some(window_id), true, cx) {
+            overlays::close_lightbox_in_window(Some(window_id), true, window, cx);
+            cx.notify();
+            return;
+        }
+        if self.session.read(cx).import_modal_open {
+            self.session.update(cx, |s, cx| s.close_import_modal(cx));
+            return;
+        }
         let dropdown_open = self.shell_ui.read(cx).has_open_menu();
         let state = {
             let s = self.session.read(cx);
@@ -482,27 +658,111 @@ impl RootView {
         self.switch_tab(5, cx);
     }
 
-    fn handle_context_menu_key_down(
+    fn cycle_region(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let include_coordinator = self.session.read(cx).active_management.is_none();
+        self.focused_region = self.focused_region.step(reverse, include_coordinator);
+        match self.focused_region {
+            ShellRegion::Coordinator => {
+                let handle = coordinator_composer_focus_handle(cx);
+                handle.focus(window, cx);
+            }
+            ShellRegion::Rail | ShellRegion::Panel => {
+                self.focus.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_capture_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let window_id = window.window_handle().window_id();
-        if !self
+        if self
             .session
             .read(cx)
             .context_menu
             .as_ref()
             .is_some_and(|m| m.matches_window(window_id, true))
         {
+            let handled = self.session.update(cx, |session, cx| {
+                overlays::handle_context_menu_key_for_window(session, event, true, window, cx)
+            });
+            if handled {
+                cx.stop_propagation();
+            }
             return;
         }
-        let handled = self.session.update(cx, |session, cx| {
-            overlays::handle_context_menu_key_for_window(session, event, true, window, cx)
-        });
-        if handled {
+        let ks = &event.keystroke;
+        if ks.key == "f6"
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+            && !ks.modifiers.alt
+            && !self.session.read(cx).main_window_overlay_open()
+        {
+            self.cycle_region(ks.modifiers.shift, window, cx);
             cx.stop_propagation();
+            return;
+        }
+        let primary = ks.modifiers.control || ks.modifiers.platform;
+        if !primary || ks.modifiers.alt {
+            return;
+        }
+        if ks.modifiers.shift {
+            match ks.key.as_str() {
+                "g" => {
+                    self.session.update(cx, |s, cx| {
+                        let target_agent = s
+                            .inline_agent
+                            .as_ref()
+                            .map(|t| t.agent_id.clone())
+                            .or_else(|| s.selected_agent_id.clone())
+                            .or_else(|| s.composer_target_agent_id());
+                        if let Some(agent_id) = target_agent {
+                            let _ = s.pin_to_grid(&agent_id, cx);
+                        } else {
+                            s.set_tab(PanelTab::Grid, cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                }
+                "d" => {
+                    self.session.update(cx, |s, cx| {
+                        if s.active_management == Some(ManagementView::Docs) {
+                            s.open_management(None, cx);
+                        } else {
+                            s.open_management(Some(ManagementView::Docs), cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                }
+                "i" => {
+                    self.session.update(cx, |s, cx| s.toggle_import_modal(cx));
+                    cx.stop_propagation();
+                }
+                "e" => {
+                    self.session
+                        .update(cx, |s, cx| details::open_design_inspector(s, None, cx));
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+        } else if ks.key == "f" {
+            let in_docs = self.session.read(cx).active_management == Some(ManagementView::Docs);
+            if in_docs {
+                let docs_input = input_for(
+                    DOCS_SEARCH_INPUT_KEY,
+                    TextInputConfig::single_line("Search docs…"),
+                    cx,
+                );
+                docs_input.update(cx, |i, cx| i.focus(window, cx));
+                cx.stop_propagation();
+            } else if !self.session.read(cx).command_palette_open {
+                self.open_command_palette(window, cx);
+                cx.stop_propagation();
+            }
         }
     }
 
@@ -592,6 +852,7 @@ impl RootView {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count = self.render_count.saturating_add(1);
         let viewport = window.viewport_size();
         let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
         let portrait = mode_for(width, height) == LayoutMode::Portrait;
@@ -708,7 +969,7 @@ impl Render for RootView {
             .on_action(cx.listener(Self::handle_zoom_reset))
             .on_action(cx.listener(Self::handle_zoom_in))
             .on_action(cx.listener(Self::handle_zoom_out))
-            .capture_key_down(cx.listener(Self::handle_context_menu_key_down))
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .on_key_down(cx.listener(Self::handle_shifted_key_down))
             .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
             .capture_any_mouse_up(cx.listener(Self::handle_root_mouse_up))
@@ -797,6 +1058,7 @@ fn compose_with_state(
                     environments::render_environments(session, layout, cx)
                 }
                 ManagementView::Onboarding(_) => onboarding::render_onboarding(session, layout, cx),
+                ManagementView::Docs => docs::render_docs(session, layout, cx),
             };
             let area = management_area(layout);
             root = root.child(placed(area).child(body));
@@ -1098,11 +1360,11 @@ fn render_chrome(
 
     let mission = session
         .active_mission()
-        .map_or("Live courier tracking", |m| m.title.as_str())
+        .map_or("No active thread", |m| m.title.as_str())
         .to_owned();
     let paused = session.is_paused();
     let requests = session.snapshot.open_requests().len();
-    let stage_label = "Build · 4/6";
+    let stage_label = active_stage_label(session);
 
     let pause_ui = shell_ui.cloned();
     let split_pause = div()
@@ -1209,7 +1471,7 @@ fn render_chrome(
                 .bg(theme::STATUS_PURPLE)
                 .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
                 .text_color(theme::ACCENT)
-                .child("Paused · 6 checkpoints saved"),
+                .child("Paused"),
         );
     }
 
@@ -1355,7 +1617,18 @@ fn management_header_title(view: ManagementView) -> &'static str {
         ManagementView::Routing(_) => "Routing & Accounts",
         ManagementView::Environments(_) => "Environments",
         ManagementView::Onboarding(_) => "Onboarding",
+        ManagementView::Docs => "Docs",
     }
+}
+
+fn active_stage_label(session: &DesktopSession) -> String {
+    if let Some(counts) = session.active_mission().and_then(|m| m.counts.as_ref()) {
+        let total = counts.running + counts.waiting + counts.needs_you + counts.done;
+        if total > 0 {
+            return format!("Stages · {}/{total}", counts.done);
+        }
+    }
+    "Stages".to_owned()
 }
 
 fn render_shell_dropdowns(
@@ -1729,6 +2002,108 @@ fn render_expanded_rail_content(
         );
     }
 
+    let docs_active = matches!(active_mgmt, Some(ManagementView::Docs));
+    let docs_row = div()
+        .id("rail-docs")
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .h(px(30.0))
+        .mx(px(8.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .bg(if docs_active {
+            theme::PANEL
+        } else {
+            theme::NAV
+        })
+        .hover(|s| s.bg(theme::PANEL).text_color(theme::INK))
+        .text_size(theme::type_px(theme::size::CHROME, bump))
+        .text_color(if docs_active {
+            theme::INK
+        } else {
+            theme::MUTED
+        })
+        .cursor_pointer()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(components::icon(
+                    "file-text",
+                    14.0,
+                    if docs_active {
+                        theme::INK
+                    } else {
+                        theme::MUTED
+                    },
+                ))
+                .child("Docs"),
+        )
+        .tooltip(components::tooltip_with_shortcut("Docs", shift_chord("D")))
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+            if s.active_management == Some(ManagementView::Docs) {
+                s.open_management(None, cx);
+            } else {
+                s.open_management(Some(ManagementView::Docs), cx);
+            }
+        }));
+
+    let import_active = session.import_modal_open;
+    let import_row = div()
+        .id("rail-import")
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .h(px(30.0))
+        .mx(px(8.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .bg(if import_active {
+            theme::PANEL
+        } else {
+            theme::NAV
+        })
+        .hover(|s| s.bg(theme::PANEL).text_color(theme::INK))
+        .text_size(theme::type_px(theme::size::CHROME, bump))
+        .text_color(if import_active {
+            theme::INK
+        } else {
+            theme::MUTED
+        })
+        .cursor_pointer()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(components::icon(
+                    "archive",
+                    14.0,
+                    if import_active {
+                        theme::INK
+                    } else {
+                        theme::MUTED
+                    },
+                ))
+                .child("Import"),
+        )
+        .tooltip(components::tooltip_with_shortcut(
+            "Import existing work",
+            shift_chord("I"),
+        ))
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            if in_drawer {
+                s.set_drawer_open(false, cx);
+            }
+            s.toggle_import_modal(cx);
+        }));
+
     let filter_ui = shell_ui.cloned();
     let projects_header = div()
         .flex()
@@ -1739,44 +2114,70 @@ fn render_expanded_rail_content(
         .child(components::section_label("PROJECTS"))
         .child(
             div()
-                .id("rail-projects-filter")
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .size(px(22.0))
-                .rounded(px(5.0))
-                .bg(if filter_active {
-                    theme::PANEL
-                } else {
-                    theme::NAV
-                })
-                .hover(|s| s.bg(theme::PANEL))
-                .cursor_pointer()
-                .child(components::icon(
-                    "list-filter",
-                    13.0,
-                    if filter_active {
-                        theme::ACCENT
-                    } else {
-                        theme::TERTIARY
-                    },
-                ))
-                .tooltip(components::text_tooltip(if filter_active {
-                    "Show all threads"
-                } else {
-                    "Active threads"
-                }))
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    if let Some(ui) = &filter_ui {
-                        ui.update(cx, |s, cx| {
-                            s.filter_active_missions = !s.filter_active_missions;
-                            cx.notify();
-                        });
-                    }
-                })),
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .id("rail-new-project")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(22.0))
+                        .rounded(px(5.0))
+                        .hover(|s| s.bg(theme::PANEL))
+                        .cursor_pointer()
+                        .child(components::icon("plus", 13.0, theme::TERTIARY))
+                        .tooltip(components::text_tooltip("New project"))
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            if in_drawer {
+                                s.set_drawer_open(false, cx);
+                            }
+                            onboarding::open_create_project_flow(s, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("rail-projects-filter")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(22.0))
+                        .rounded(px(5.0))
+                        .bg(if filter_active {
+                            theme::PANEL
+                        } else {
+                            theme::NAV
+                        })
+                        .hover(|s| s.bg(theme::PANEL))
+                        .cursor_pointer()
+                        .child(components::icon(
+                            "list-filter",
+                            13.0,
+                            if filter_active {
+                                theme::ACCENT
+                            } else {
+                                theme::TERTIARY
+                            },
+                        ))
+                        .tooltip(components::text_tooltip(if filter_active {
+                            "Show all threads"
+                        } else {
+                            "Active threads"
+                        }))
+                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            if let Some(ui) = &filter_ui {
+                                ui.update(cx, |s, cx| {
+                                    s.filter_active_missions = !s.filter_active_missions;
+                                    cx.notify();
+                                });
+                            }
+                        })),
+                ),
         );
 
-    let project_groups = grouped_missions(session, filter_active);
+    let project_groups = grouped_projects(session, filter_active);
     let mut projects_list = div()
         .id("rail-projects-scroll")
         .flex_1()
@@ -1787,6 +2188,37 @@ fn render_expanded_rail_content(
         .pt(px(10.0))
         .gap(px(8.0))
         .child(projects_header);
+
+    if project_groups.is_empty() && !filter_active {
+        projects_list = projects_list.child(
+            div()
+                .id("rail-empty-new-project")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .mx(px(10.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .hover(|s| s.border_color(theme::HOVER_EDGE))
+                .cursor_pointer()
+                .child(components::icon("plus", 13.0, theme::ACCENT))
+                .child(
+                    components::text(theme::size::CHROME_SMALL + bump, theme::INK, "New project")
+                        .font_weight(FontWeight::MEDIUM),
+                )
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    if in_drawer {
+                        s.set_drawer_open(false, cx);
+                    }
+                    onboarding::open_create_project_flow(s, cx);
+                })),
+        );
+    }
 
     for group in project_groups {
         let collapsed = collapsed_projects.contains(&group.name);
@@ -1855,6 +2287,32 @@ fn render_expanded_rail_content(
         );
 
         if !collapsed {
+            if group.missions.is_empty() {
+                section = section.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "rail-project-empty-{}",
+                            group.id
+                        )))
+                        .mx(px(10.0))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(theme::PANEL))
+                        .cursor_pointer()
+                        .child(components::text(
+                            theme::size::CHROME_SMALL + bump,
+                            theme::MUTED,
+                            "No threads · New thread",
+                        ))
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            if in_drawer {
+                                s.set_drawer_open(false, cx);
+                            }
+                            s.open_new_thread_popover(cx);
+                        })),
+                );
+            }
             for (id, title) in group.missions {
                 let active = id == session.active_mission_id
                     && active_mgmt.is_none()
@@ -1976,6 +2434,16 @@ fn render_expanded_rail_content(
                 .items_center()
                 .gap(px(4.0))
                 .child(
+                    rail_icon_button("rail-design", "drafting-compass", false)
+                        .tooltip(components::tooltip_with_shortcut(
+                            "Design Inspector",
+                            shift_chord("E"),
+                        ))
+                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                            details::open_design_inspector(s, None, cx);
+                        })),
+                )
+                .child(
                     rail_icon_button("rail-routing", "sliders-horizontal", routing_active)
                         .tooltip(components::text_tooltip("Routing & Accounts"))
                         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
@@ -2014,6 +2482,8 @@ fn render_expanded_rail_content(
         .child(new_thread_btn)
         .child(search_row)
         .child(needs_row)
+        .child(docs_row)
+        .child(import_row)
         .child(projects_list)
         .child(bottom_bar)
         .into_any_element()
@@ -2134,6 +2604,10 @@ fn mission_is_active(session: &DesktopSession, mission_id: &str) -> bool {
         .is_some_and(|c| c.running > 0 || c.needs_you > 0)
 }
 
+fn is_local_env(session: &DesktopSession, env_id: &str) -> bool {
+    env_id.is_empty() || env_id == session.snapshot.environment_id
+}
+
 fn route_kind_label(session: &DesktopSession, env_id: &str) -> &'static str {
     match session
         .snapshot
@@ -2147,7 +2621,7 @@ fn route_kind_label(session: &DesktopSession, env_id: &str) -> &'static str {
         Some(v1::ConnectionRouteKind::Ssh) => "SSH",
         Some(v1::ConnectionRouteKind::SelfHostedRelay) => "Sync",
         Some(v1::ConnectionRouteKind::DirectPublic) => "Direct",
-        None if env_id == ENV_LOCAL => "Local",
+        None if is_local_env(session, env_id) => "Local",
         None => "Sync",
     }
 }
@@ -2173,7 +2647,7 @@ fn mission_status_summary(session: &DesktopSession, mission_id: &str, env_id: &s
             parts.push(format!("{} Done", counts.done));
         }
     }
-    if env_id != ENV_LOCAL {
+    if !is_local_env(session, env_id) {
         let route_label = route_kind_label(session, env_id);
         if route_label != "Local" {
             parts.push(route_label.to_owned());
@@ -2184,6 +2658,13 @@ fn mission_status_summary(session: &DesktopSession, mission_id: &str, env_id: &s
     } else {
         parts.join(" · ")
     }
+}
+
+fn project_monogram(name: &str) -> String {
+    name.chars()
+        .find(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "P".to_owned())
 }
 
 fn render_folded_rail(
@@ -2197,12 +2678,8 @@ fn render_folded_rail(
     let active_project = session
         .active_mission()
         .map(|m| m.project_id.as_str())
-        .unwrap_or(PROJECT_ATLAS);
-
-    let monograms = [
-        ("A", "Atlas", PROJECT_ATLAS, MISSION_LIVE),
-        ("B", "Beacon", PROJECT_BEACON, MISSION_USAGE),
-    ];
+        .filter(|id| !id.is_empty());
+    let project_groups = grouped_projects(session, false);
 
     let mut rail = div()
         .flex()
@@ -2300,43 +2777,73 @@ fn render_folded_rail(
         )
         .child(components::hairline_h().w(px(32.0)));
 
-    for (letter, project_name, project_id, mission_id) in monograms {
-        let active =
-            active_project == project_id && active_mgmt.is_none() && !session.settings_open;
-        let target_mission = mission_id.to_owned();
-        let mut tile = div()
-            .id(SharedString::from(format!("folded-proj-{letter}")))
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(36.0))
-            .rounded(px(8.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_size(theme::type_px(theme::size::CHROME, bump))
-            .text_color(if active { theme::INK } else { theme::MUTED })
-            .cursor_pointer()
-            .tooltip(components::text_tooltip(project_name))
-            .child(letter);
-        if active {
-            tile = tile.bg(theme::PANEL).child(
-                div()
-                    .absolute()
-                    .left(px(-12.0))
-                    .top(px(8.0))
-                    .w(px(2.0))
-                    .h(px(20.0))
-                    .rounded(px(1.0))
-                    .bg(theme::ACCENT),
-            );
-        } else {
-            tile = tile.hover(|s| s.bg(theme::PANEL).text_color(theme::BODY));
+    if project_groups.is_empty() {
+        rail = rail.child(
+            div()
+                .id("folded-new-project")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(36.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .hover(|s| s.border_color(theme::HOVER_EDGE))
+                .cursor_pointer()
+                .child(components::icon("folder", 15.0, theme::ACCENT))
+                .tooltip(components::text_tooltip("New project"))
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                    onboarding::open_create_project_flow(s, cx);
+                })),
+        );
+    } else {
+        for group in project_groups {
+            let letter = project_monogram(&group.name);
+            let active = active_project == Some(group.id.as_str())
+                && active_mgmt.is_none()
+                && !session.settings_open;
+            let first_mission = group.missions.first().map(|(id, _)| id.clone());
+            let mut tile = div()
+                .id(SharedString::from(format!("folded-proj-{}", group.id)))
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(36.0))
+                .rounded(px(8.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(theme::type_px(theme::size::CHROME, bump))
+                .text_color(if active { theme::INK } else { theme::MUTED })
+                .cursor_pointer()
+                .tooltip(components::text_tooltip(group.name))
+                .child(letter);
+            if active {
+                tile = tile.bg(theme::PANEL).child(
+                    div()
+                        .absolute()
+                        .left(px(-12.0))
+                        .top(px(8.0))
+                        .w(px(2.0))
+                        .h(px(20.0))
+                        .rounded(px(1.0))
+                        .bg(theme::ACCENT),
+                );
+            } else {
+                tile = tile.hover(|s| s.bg(theme::PANEL).text_color(theme::BODY));
+            }
+            rail = rail.child(tile.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                if let Some(mission_id) = &first_mission {
+                    s.select_mission(mission_id.clone(), cx);
+                } else {
+                    s.open_new_thread_popover(cx);
+                }
+            })));
         }
-        rail = rail.child(tile.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            s.select_mission(target_mission.clone(), cx);
-        })));
     }
 
+    let docs_active = matches!(active_mgmt, Some(ManagementView::Docs));
+    let import_active = session.import_modal_open;
     let settings_active = session.settings_open && active_mgmt.is_none();
 
     rail = rail.child(div().flex_1()).child(
@@ -2345,6 +2852,27 @@ fn render_folded_rail(
             .flex_col()
             .items_center()
             .gap(px(8.0))
+            .child(
+                rail_icon_button("folded-docs", "file-text", docs_active)
+                    .tooltip(components::tooltip_with_shortcut("Docs", shift_chord("D")))
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                        if s.active_management == Some(ManagementView::Docs) {
+                            s.open_management(None, cx);
+                        } else {
+                            s.open_management(Some(ManagementView::Docs), cx);
+                        }
+                    })),
+            )
+            .child(
+                rail_icon_button("folded-import", "archive", import_active)
+                    .tooltip(components::tooltip_with_shortcut(
+                        "Import existing work",
+                        shift_chord("I"),
+                    ))
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                        s.toggle_import_modal(cx);
+                    })),
+            )
             .child(render_account_avatar_button(
                 "folded-account-avatar",
                 session,
@@ -2385,95 +2913,183 @@ fn render_folded_rail(
     rail.into_any_element()
 }
 
-struct ProjectGroup {
-    name: String,
-    host: String,
-    env_id: String,
-    missions: Vec<(String, String)>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectGroup {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub env_id: String,
+    pub missions: Vec<(String, String)>,
 }
 
-fn group_env_id(session: &DesktopSession, missions: &[(String, String)]) -> String {
+fn project_label_from_id(project_id: &str) -> String {
+    let trimmed = project_id
+        .trim()
+        .strip_prefix("proj-")
+        .or_else(|| project_id.trim().strip_prefix("project-"))
+        .unwrap_or(project_id.trim());
+    if trimmed.is_empty() {
+        return "Workspace".to_owned();
+    }
+    trimmed
+        .split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn group_env_id(
+    session: &DesktopSession,
+    missions: &[(String, String)],
+    fallback_env: &str,
+) -> String {
     missions
         .first()
         .and_then(|(id, _)| session.snapshot.missions.get(id))
         .and_then(|m| m.r#ref.as_ref())
         .map(|r| r.environment_id.as_str())
         .filter(|id| !id.is_empty())
-        .unwrap_or(ENV_LOCAL)
+        .or_else(|| (!fallback_env.is_empty()).then_some(fallback_env))
+        .unwrap_or(session.snapshot.environment_id.as_str())
         .to_owned()
 }
 
-fn grouped_missions(session: &DesktopSession, active_only: bool) -> Vec<ProjectGroup> {
-    let mut atlas = Vec::new();
-    let mut beacon = Vec::new();
-    let mut other = Vec::new();
-
-    let preferred_order = [MISSION_LIVE, MISSION_SEARCH, MISSION_IMPORT, MISSION_USAGE];
-    for id in preferred_order {
-        if let Some(m) = session.snapshot.missions.get(id)
-            && !m.archived
-            && (!active_only || mission_is_active(session, id) || id == session.active_mission_id)
-        {
-            let entry = (id.to_owned(), m.title.clone());
-            match m.project_id.as_str() {
-                PROJECT_ATLAS => atlas.push(entry),
-                PROJECT_BEACON => beacon.push(entry),
-                _ => other.push(entry),
-            }
-        }
+/// Groups real projects from live project records and non-archived missions without fixture literals.
+pub fn grouped_projects(session: &DesktopSession, active_only: bool) -> Vec<ProjectGroup> {
+    let mut project_names: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for project in session.all_projects() {
+        let Some(id) = project
+            .r#ref
+            .as_ref()
+            .map(|r| r.id.trim())
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let env = project
+            .r#ref
+            .as_ref()
+            .map(|r| r.environment_id.clone())
+            .unwrap_or_default();
+        let name = if project.name.trim().is_empty() {
+            project_label_from_id(id)
+        } else {
+            project.name.trim().to_owned()
+        };
+        project_names.insert(id.to_owned(), (name, env));
     }
+
+    let mut missions_by_project: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for pid in project_names.keys() {
+        missions_by_project.entry(pid.clone()).or_default();
+    }
+
     for (id, m) in session.snapshot.missions.iter() {
-        if m.archived || preferred_order.contains(&id.as_str()) {
+        if m.archived {
             continue;
         }
         if active_only && !mission_is_active(session, id) && id != &session.active_mission_id {
             continue;
         }
-        let entry = (id.clone(), m.title.clone());
-        match m.project_id.as_str() {
-            PROJECT_ATLAS => atlas.push(entry),
-            PROJECT_BEACON => beacon.push(entry),
-            _ => other.push(entry),
-        }
+        let pid = if m.project_id.trim().is_empty() {
+            "workspace".to_owned()
+        } else {
+            m.project_id.clone()
+        };
+        project_names
+            .entry(pid.clone())
+            .or_insert_with(|| (project_label_from_id(&pid), String::new()));
+        missions_by_project
+            .entry(pid)
+            .or_default()
+            .push((id.clone(), m.title.clone()));
     }
 
-    let mut groups = Vec::new();
-    if !atlas.is_empty() {
-        let env_id = group_env_id(session, &atlas);
-        let host = route_kind_label(session, &env_id).to_owned();
-        groups.push(ProjectGroup {
-            name: "Atlas".to_owned(),
-            host,
-            env_id,
-            missions: atlas,
-        });
-    }
-    if !beacon.is_empty() {
-        let env_id = group_env_id(session, &beacon);
-        let host = session
-            .snapshot
-            .environments
-            .get(&env_id)
-            .map(|e| e.name.clone())
-            .unwrap_or_else(|| route_kind_label(session, &env_id).to_owned());
-        groups.push(ProjectGroup {
-            name: "Beacon".to_owned(),
-            host,
-            env_id,
-            missions: beacon,
-        });
-    }
-    if !other.is_empty() {
-        let env_id = group_env_id(session, &other);
-        let host = route_kind_label(session, &env_id).to_owned();
-        groups.push(ProjectGroup {
-            name: "Other".to_owned(),
-            host,
-            env_id,
-            missions: other,
-        });
-    }
+    let mut groups: Vec<ProjectGroup> = missions_by_project
+        .into_iter()
+        .filter(|(_, missions)| !active_only || !missions.is_empty())
+        .map(|(pid, mut missions)| {
+            missions.sort_by(|(a_id, a_title), (b_id, b_title)| {
+                (b_id == &session.active_mission_id)
+                    .cmp(&(a_id == &session.active_mission_id))
+                    .then_with(|| a_title.cmp(b_title))
+                    .then_with(|| a_id.cmp(b_id))
+            });
+            let (name, project_env) = project_names
+                .get(&pid)
+                .cloned()
+                .unwrap_or_else(|| (project_label_from_id(&pid), String::new()));
+            let env_id = group_env_id(session, &missions, &project_env);
+            let host = if is_local_env(session, &env_id) {
+                route_kind_label(session, &env_id).to_owned()
+            } else {
+                session
+                    .snapshot
+                    .environments
+                    .get(&env_id)
+                    .map(|e| e.name.clone())
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| route_kind_label(session, &env_id).to_owned())
+            };
+            ProjectGroup {
+                id: pid,
+                name,
+                host,
+                env_id,
+                missions,
+            }
+        })
+        .collect();
+
+    groups.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     groups
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.2}M tok", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k tok", tokens as f64 / 1_000.0)
+    } else {
+        format!("{tokens} tok")
+    }
+}
+
+fn format_status_usage(snapshot: &akort_client::StoreSnapshot) -> String {
+    if snapshot.usage_samples.is_empty() {
+        return "Usage".to_owned();
+    }
+    let mut input = 0u64;
+    let mut cached = 0u64;
+    let mut output = 0u64;
+    let mut cost_micros = 0u64;
+    for sample in snapshot.usage_samples.values() {
+        input = input.saturating_add(sample.input_tokens);
+        cached = cached.saturating_add(sample.cached_tokens);
+        output = output.saturating_add(sample.output_tokens);
+        cost_micros = cost_micros.saturating_add(sample.cost_micros.unwrap_or(0));
+    }
+    let total = input.saturating_add(cached).saturating_add(output);
+    if total == 0 && cost_micros == 0 {
+        return "Usage".to_owned();
+    }
+    let cached_pct = if total > 0 {
+        ((cached as f64 / total as f64) * 100.0).round() as u32
+    } else {
+        0
+    };
+    let cost_usd = cost_micros as f64 / 1_000_000.0;
+    format!(
+        "{} · {cached_pct}% cached · ${cost_usd:.2}",
+        format_compact_tokens(total)
+    )
 }
 
 fn render_status(
@@ -2483,24 +3099,24 @@ fn render_status(
 ) -> AnyElement {
     let bump = layout.type_bump;
     let snapshot = &session.snapshot;
-    let env_label = if snapshot.environment_id == ENV_LOCAL {
-        "Local".to_owned()
-    } else {
-        snapshot
-            .environments
-            .get(&snapshot.environment_id)
-            .map_or_else(|| snapshot.environment_id.clone(), |e| e.name.clone())
-    };
+    let env_label = snapshot
+        .environments
+        .get(&snapshot.environment_id)
+        .map(|e| e.name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "Local".to_owned());
     let latency = match snapshot
         .environments
         .get(&snapshot.environment_id)
         .and_then(|e| e.latency_ms)
     {
-        Some(0) | None => "12 ms".to_owned(),
-        Some(ms) => format!("{ms} ms"),
+        Some(ms) if ms > 0 => format!("{ms} ms"),
+        _ => "Local".to_owned(),
     };
     let connection_text = if session.dev_mode {
         format!("{env_label} · {latency}")
+    } else if latency == "Local" {
+        "Connected".to_owned()
     } else {
         format!("Connected · {latency}")
     };
@@ -2576,26 +3192,53 @@ fn render_status(
         .flex_row()
         .flex_none()
         .items_center()
-        .gap(px(10.0))
-        .child(
+        .gap(px(10.0));
+
+    if let Some(pill) = footer_update_pill(session.update_status()) {
+        right = right.child(
             div()
-                .id("status-usage")
+                .id("status-update-pill")
                 .flex()
+                .flex_row()
+                .flex_none()
                 .items_center()
+                .gap(px(5.0))
                 .h(px(22.0))
-                .px(px(6.0))
-                .rounded(px(5.0))
-                .hover(|s| s.bg(theme::RAISED))
+                .px(px(8.0))
+                .rounded_full()
+                .bg(pill.fill)
+                .border_1()
+                .border_color(pill.color.alpha(0.35))
+                .hover(|s| s.border_color(pill.color))
                 .cursor_pointer()
-                .child(components::mono(
-                    size,
-                    theme::MUTED,
-                    "1.24M tok · 86% cached · $8.42",
-                ))
+                .child(components::icon(pill.icon, 12.0, pill.color))
+                .child(components::mono(size, pill.color, pill.label))
+                .tooltip(components::text_tooltip("Open Settings → Updates"))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.open_management(Some(ManagementView::Routing(RoutingTab::Usage)), cx);
+                    open_update_settings(s, cx);
                 })),
         );
+    }
+
+    right = right.child(
+        div()
+            .id("status-usage")
+            .flex()
+            .items_center()
+            .h(px(22.0))
+            .px(px(6.0))
+            .rounded(px(5.0))
+            .hover(|s| s.bg(theme::RAISED))
+            .cursor_pointer()
+            .child(components::mono(
+                size,
+                theme::MUTED,
+                format_status_usage(snapshot),
+            ))
+            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                s.open_management(Some(ManagementView::Routing(RoutingTab::Usage)), cx);
+            })),
+    );
 
     if session.dev_mode {
         right = right.child(
