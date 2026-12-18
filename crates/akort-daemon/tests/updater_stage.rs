@@ -12,6 +12,7 @@ use akort_daemon::clock::ManualClock;
 use akort_daemon::daemon::{Actor, AkortDaemon, DaemonConfig};
 use akort_daemon::error::DaemonError;
 use akort_daemon::fixture::{at, ids};
+use akort_daemon::storage::LATEST_SCHEMA_VERSION;
 use akort_daemon::updater;
 use akort_daemon::updater::control::{
     DESKTOP_HANDOFF_CLAIM_PREFIX, DESKTOP_HANDOFF_CONSUMED_FILE, DESKTOP_HANDOFF_FAILED_FILE,
@@ -40,6 +41,12 @@ use ed25519_dalek::{Signer, SigningKey};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
+
+const CURRENT_SCHEMA_VERSION: u32 = {
+    assert!(LATEST_SCHEMA_VERSION >= 2);
+    assert!(LATEST_SCHEMA_VERSION <= u32::MAX as i64);
+    LATEST_SCHEMA_VERSION as u32
+};
 
 struct TempDir(PathBuf);
 
@@ -462,7 +469,7 @@ async fn tampered_signature_and_wrong_key_are_rejected_end_to_end() {
     let valid_raw = build_signed_manifest(
         &signing_key,
         "1.1.0",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &sha256_hex(&payload),
         payload.len() as u64,
@@ -504,7 +511,7 @@ async fn tampered_signature_and_wrong_key_are_rejected_end_to_end() {
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &other_key,
         "1.1.0",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &sha256_hex(&payload),
         payload.len() as u64,
@@ -529,7 +536,7 @@ async fn tampered_signature_and_wrong_key_are_rejected_end_to_end() {
     let prod_opts = ManifestVerifyOptions {
         public_key_b64url: &pub_b64,
         current_version: "1.0.0",
-        current_schema_version: 14,
+        current_schema_version: CURRENT_SCHEMA_VERSION,
         target: current_target().expect("host target"),
         allow_http_loopback: false,
         allow_same_version: false,
@@ -568,7 +575,7 @@ async fn downgrade_and_schema_below_current_are_rejected() {
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.4.9",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &sha256_hex(&payload),
         payload.len() as u64,
@@ -605,7 +612,7 @@ async fn downgrade_and_schema_below_current_are_rejected() {
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.5.0-rc.2",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &sha256_hex(&payload),
         payload.len() as u64,
@@ -622,11 +629,11 @@ async fn downgrade_and_schema_below_current_are_rejected() {
         .expect("prerelease downgrade receipt");
     assert_eq!(pre_downgrade.phase, Some(v1::ReceiptPhase::Rejected as i32));
 
-    // 3) Schema below current live SQLite migration version (currently 14).
+    // 3) Schema below current live SQLite migration version.
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.6.0",
-        13,
+        CURRENT_SCHEMA_VERSION - 1,
         &artifact_url,
         &sha256_hex(&payload),
         payload.len() as u64,
@@ -675,7 +682,7 @@ async fn wrong_digest_is_rejected_and_leaves_no_staged_or_partial_artifact() {
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.2.0",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &sha256_hex(&expected_payload),
         expected_payload.len() as u64,
@@ -766,7 +773,7 @@ async fn truncated_download_is_rejected_and_resumes_cleanly_on_retry() {
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.3.0",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &sha256_hex(&full_payload),
         full_payload.len() as u64,
@@ -888,7 +895,7 @@ async fn oversized_download_content_length_and_insecure_redirect_are_rejected() 
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.4.0",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &sha256_hex(&declared_payload),
         9999,
@@ -909,7 +916,7 @@ async fn oversized_download_content_length_and_insecure_redirect_are_rejected() 
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.4.0",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &sha256_hex(&declared_payload),
         declared_payload.len() as u64,
@@ -1045,7 +1052,7 @@ async fn background_auto_stage_supports_opt_out_and_stages_when_enabled() {
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.5.0",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &sha256_hex(&payload),
         payload.len() as u64,
@@ -1161,7 +1168,7 @@ async fn repeated_check_while_auto_staging_does_not_strand_verified_download() {
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.5.1",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &sha256_hex(&payload),
         payload.len() as u64,
@@ -1272,7 +1279,7 @@ async fn stage_update_waiting_on_background_download_cannot_undo_cancel() {
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.5.3",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &sha256_hex(&payload),
         payload.len() as u64,
@@ -1388,7 +1395,7 @@ async fn active_download_cancellation_stops_staging_and_cleans_artifacts() {
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.5.2",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &sha256_hex(&payload),
         payload.len() as u64,
@@ -1474,7 +1481,7 @@ async fn non_owner_callers_are_rejected_on_all_update_rpcs() {
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.9.0",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &sha256_hex(&payload),
         payload.len() as u64,
@@ -1594,7 +1601,7 @@ async fn stale_revision_and_replayed_commands_never_leak_side_effects() {
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.6.5",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &expected_sha,
         payload.len() as u64,
@@ -1823,7 +1830,7 @@ async fn get_update_status_is_non_blocking_while_handoff_lock_and_post_commit_jo
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.6.9",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &expected_sha,
         payload.len() as u64,
@@ -1986,7 +1993,7 @@ async fn desktop_only_apply_signed_anchor_exclusive_claim_and_settle() {
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.7.0",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &expected_sha,
         payload.len() as u64,
@@ -2071,7 +2078,7 @@ async fn desktop_only_apply_signed_anchor_exclusive_claim_and_settle() {
     let floor_opts = DesktopHandoffVerifyOptions {
         public_key_b64url: &pub_b64,
         current_desktop_version: "1.7.0",
-        current_schema_version: 14,
+        current_schema_version: CURRENT_SCHEMA_VERSION,
         target: current_target().expect("host target"),
         allow_http_loopback: true,
     };
@@ -2216,7 +2223,7 @@ async fn desktop_only_apply_signed_anchor_exclusive_claim_and_settle() {
         &DesktopHandoffVerifyOptions {
             public_key_b64url: &pub_b64,
             current_desktop_version: "1.0.0",
-            current_schema_version: 14,
+            current_schema_version: CURRENT_SCHEMA_VERSION,
             target: current_target().expect("host target"),
             allow_http_loopback: true,
         },
@@ -2343,7 +2350,7 @@ async fn daemon_apply_commits_verified_intent_and_dispatches_to_updater_activate
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.8.0",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &artifact_url,
         &expected_sha,
         payload.len() as u64,
@@ -2528,7 +2535,7 @@ async fn staged_desktop_fixture(label: &str, seed: u8) -> DesktopFixture {
     *server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         DESKTOP_VERSION,
-        14,
+        CURRENT_SCHEMA_VERSION,
         &format!("{}/akort-release.tar.gz", server.base_url),
         &sha256_hex(&payload),
         payload.len() as u64,
@@ -3003,7 +3010,7 @@ async fn cancelling_another_version_keeps_the_pending_desktop_handoff() {
     *fx._server.state.manifest_bytes.lock() = build_signed_manifest(
         &signing_key,
         "1.8.0",
-        14,
+        CURRENT_SCHEMA_VERSION,
         &format!("{}/akort-release.tar.gz", fx._server.base_url),
         &sha256_hex(&newer),
         newer.len() as u64,
