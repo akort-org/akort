@@ -20,13 +20,14 @@ use akort_gpui::views::routing::{
     AddSourceDraft, AddSourceSubmissionState, COOLDOWN_TICK_INTERVAL, LocalLoginUiState,
     add_source_submission_state, build_mcp_server_rows, build_new_account_source,
     build_route_history_rows, build_unified_account_row, cached_mcp_servers_for_session,
-    cooldown_remaining_secs, ensure_cooldown_ticker, format_cooldown_countdown,
-    hydrate_role_fallback_chain, move_source_by_delta, reorder_source_ids,
-    reset_add_source_submission_state, reset_cooldown_ticker_for_test,
-    reset_local_login_state_for_test, reset_mcp_cache_for_test, resolve_local_login_state,
+    clear_local_login_state, cooldown_remaining_secs, dismiss_mcp_toggle_error,
+    ensure_cooldown_ticker, format_cooldown_countdown, hydrate_role_fallback_chain,
+    local_login_state, mcp_fetch_count_for_session, mcp_pending_toggles_for_session,
+    mcp_toggle_error_for_session, move_source_by_delta, reorder_source_ids,
+    reset_add_source_submission_state, reset_cooldown_ticker_for_test, reset_mcp_cache_for_test,
     rows_have_active_countdown, set_add_source_panel_open, set_selected_harness,
-    should_advance_cooldown_tick, submit_add_account_source, trigger_local_account_login,
-    unified_account_rows_for_harness,
+    should_advance_cooldown_tick, submit_add_account_source, toggle_mcp_server_state,
+    trigger_local_account_login, unified_account_rows_for_harness,
 };
 use akort_gpui::views::settings::{
     BridgeTokenUiState, FORGE_VAULT_MANAGED_BADGE, ForgeCredentialSourceView,
@@ -1819,6 +1820,61 @@ fn shadow_routing_renders_live_mcp_servers_and_empty_states_without_fakes(cx: &m
         );
     }
 
+    let initial_fetch_count = mcp_fetch_count_for_session(session_id);
+    assert_eq!(initial_fetch_count, 1);
+    h.session.update(&mut h.vcx, |s, cx| {
+        let mut bumped = (*s.snapshot).clone();
+        bumped.revision += 5;
+        s.snapshot = Arc::new(bumped);
+        cx.notify();
+    });
+    h.drive_rt(cx);
+    assert_eq!(
+        mcp_fetch_count_for_session(session_id),
+        initial_fetch_count,
+        "unrelated snapshot revision bumps must not re-fetch MCP servers"
+    );
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        toggle_mcp_server_state(s, "nonexistent-mcp", false, cx);
+    });
+    assert!(
+        mcp_pending_toggles_for_session(session_id).contains("nonexistent-mcp"),
+        "pending toggle state must be tracked while in flight"
+    );
+    h.settle_session(cx, "mcp toggle failure surfaced", |_| {
+        mcp_toggle_error_for_session(session_id).is_some()
+            && !mcp_pending_toggles_for_session(session_id).contains("nonexistent-mcp")
+    });
+    let toggle_err = mcp_toggle_error_for_session(session_id).expect("toggle error");
+    assert!(
+        toggle_err.contains("set mcp server"),
+        "unexpected toggle error: {toggle_err}"
+    );
+    h.session.update(&mut h.vcx, |s, cx| {
+        let mut bumped = (*s.snapshot).clone();
+        bumped.revision += 1;
+        s.snapshot = Arc::new(bumped);
+        cx.notify();
+    });
+    h.drive_rt(cx);
+    assert_eq!(
+        mcp_toggle_error_for_session(session_id).as_deref(),
+        Some(toggle_err.as_str()),
+        "toggle error must survive re-renders until dismissed or retried"
+    );
+    dismiss_mcp_toggle_error(session_id);
+    assert_eq!(mcp_toggle_error_for_session(session_id), None);
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        toggle_mcp_server_state(s, "github", false, cx);
+    });
+    h.settle_session(cx, "mcp disable refreshed server list", |_| {
+        mcp_fetch_count_for_session(session_id) > initial_fetch_count
+            && cached_mcp_servers_for_session(session_id)
+                .is_some_and(|rows| rows.iter().any(|r| r.server_key == "github" && !r.enabled))
+    });
+
     h.session.update(&mut h.vcx, |s, cx| {
         s.snapshot = Arc::new(StoreSnapshot::default());
         s.open_management(Some(ManagementView::Routing(RoutingTab::Pools)), cx);
@@ -1837,7 +1893,7 @@ fn shadow_local_account_login_dispatches_rpc_surfaces_status_and_errors_honestly
 ) {
     let mut h = open_harness(cx);
     let session_id = h.session.entity_id();
-    reset_local_login_state_for_test(session_id);
+    clear_local_login_state(session_id);
     let local = build_new_account_source(&valid_local_draft("src-cli-local", "local-up"), 0)
         .expect("local source");
     let proxy = build_new_account_source(&valid_cliproxy_draft("src-cli-proxy", "proxy-up"), 1)
@@ -1856,22 +1912,35 @@ fn shadow_local_account_login_dispatches_rpc_surfaces_status_and_errors_honestly
     h.session.update(&mut h.vcx, |s, cx| {
         s.last_error = Some("unbind tab: unrelated error".to_owned());
         trigger_local_account_login(s, "src-cli-local", "claude", None, None, cx);
+        let mut snap = (*s.snapshot).clone();
+        let mut receipts = (*snap.receipts).clone();
+        receipts.insert(
+            "unrelated-failed-cmd".to_owned(),
+            v1::Receipt {
+                client_request_id: "unrelated-failed-cmd".to_owned(),
+                phase: Some(v1::ReceiptPhase::Rejected as i32),
+                issue: Some(v1::Issue {
+                    code: Some(v1::IssueCode::PermissionDenied as i32),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        snap.receipts = Arc::new(receipts);
+        s.snapshot = Arc::new(snap);
+        cx.notify();
     });
     assert!(matches!(
-        h.session
-            .read_with(&h.vcx, |s, _| resolve_local_login_state(session_id, s)),
+        local_login_state(session_id),
         LocalLoginUiState::Launching { .. }
     ));
-    h.settle_session(cx, "local login launched for existing source", |s| {
+    h.settle_session(cx, "local login launched for existing source", |_| {
         matches!(
-            resolve_local_login_state(session_id, s),
+            local_login_state(session_id),
             LocalLoginUiState::Launched { .. }
         )
     });
-    match h
-        .session
-        .read_with(&h.vcx, |s, _| resolve_local_login_state(session_id, s))
-    {
+    match local_login_state(session_id) {
         LocalLoginUiState::Launched {
             session_id: login_session_id,
             ..
@@ -1881,7 +1950,7 @@ fn shadow_local_account_login_dispatches_rpc_surfaces_status_and_errors_honestly
                 "unexpected session_id: {login_session_id}"
             );
         }
-        other => panic!("expected Launched, got {other:?}"),
+        other => panic!("expected Launched despite unrelated failed receipt, got {other:?}"),
     }
     assert_eq!(
         h.session
@@ -1892,10 +1961,21 @@ fn shadow_local_account_login_dispatches_rpc_surfaces_status_and_errors_honestly
 
     h.session.update(&mut h.vcx, |s, cx| {
         trigger_local_account_login(s, "", "codex", Some("work".to_owned()), None, cx);
+        clear_local_login_state(session_id);
     });
-    h.settle_session(cx, "new local login launched by provider", |s| {
+    h.drive_rt(cx);
+    assert_eq!(
+        local_login_state(session_id),
+        LocalLoginUiState::Idle,
+        "dismissing an in-flight login must ignore its stale completion"
+    );
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_local_account_login(s, "", "codex", Some("work".to_owned()), None, cx);
+    });
+    h.settle_session(cx, "new local login launched by provider", |_| {
         matches!(
-            resolve_local_login_state(session_id, s),
+            local_login_state(session_id),
             LocalLoginUiState::Launched { .. }
         )
     });
@@ -1903,9 +1983,9 @@ fn shadow_local_account_login_dispatches_rpc_surfaces_status_and_errors_honestly
     h.session.update(&mut h.vcx, |s, cx| {
         trigger_local_account_login(s, "src-cli-proxy", "claude", None, None, cx);
     });
-    h.settle_session(cx, "non-local source login rejected", |s| {
+    h.settle_session(cx, "non-local source login rejected", |_| {
         matches!(
-            resolve_local_login_state(session_id, s),
+            local_login_state(session_id),
             LocalLoginUiState::Failed { .. }
         )
     });
@@ -1913,13 +1993,13 @@ fn shadow_local_account_login_dispatches_rpc_surfaces_status_and_errors_honestly
     h.session.update(&mut h.vcx, |s, cx| {
         trigger_local_account_login(s, "", "invalid-provider", None, None, cx);
     });
-    h.settle_session(cx, "invalid provider login rejected", |s| {
+    h.settle_session(cx, "invalid provider login rejected", |_| {
         matches!(
-            resolve_local_login_state(session_id, s),
+            local_login_state(session_id),
             LocalLoginUiState::Failed { .. }
         )
     });
-    reset_local_login_state_for_test(session_id);
+    clear_local_login_state(session_id);
 }
 
 #[gpui::test]

@@ -91,10 +91,14 @@ pub struct McpServerRow {
 
 #[derive(Debug, Clone, Default)]
 struct CachedMcpServers {
-    fetched_rev: Option<u64>,
+    loaded_env_id: Option<String>,
     in_flight: bool,
+    fetch_seq: u64,
+    fetch_count: u64,
     rows: Vec<v1::McpServer>,
-    error: Option<String>,
+    fetch_error: Option<String>,
+    toggle_error: Option<String>,
+    pending_toggles: HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -127,11 +131,8 @@ pub enum LocalLoginUiState {
     #[default]
     Idle,
     Launching {
+        request_seq: u64,
         target_label: String,
-        source_id: String,
-        provider_key: String,
-        known_receipt_ids: Vec<String>,
-        pending_request_id: Option<String>,
     },
     Launched {
         target_label: String,
@@ -141,6 +142,12 @@ pub enum LocalLoginUiState {
         target_label: String,
         message: String,
     },
+}
+
+#[derive(Debug, Clone, Default)]
+struct LocalLoginEntry {
+    req_seq: u64,
+    state: LocalLoginUiState,
 }
 
 #[derive(Debug, Clone)]
@@ -247,7 +254,7 @@ struct RoutingUiState {
     add_source_secret_ref: String,
     add_source_secret_scheme: Option<String>,
     add_source_subscribed: HashSet<EntityId>,
-    local_login_states: HashMap<EntityId, LocalLoginUiState>,
+    local_login_states: HashMap<EntityId, LocalLoginEntry>,
     cooldown_tickers: HashMap<EntityId, CooldownTickerState>,
 }
 
@@ -467,8 +474,39 @@ pub fn cached_mcp_servers_for_session(session_id: EntityId) -> Option<Vec<McpSer
         .lock()
         .mcp_servers_cache
         .get(&session_id)
-        .filter(|entry| entry.fetched_rev.is_some() && !entry.in_flight)
+        .filter(|entry| entry.loaded_env_id.is_some() && !entry.in_flight)
         .map(|entry| build_mcp_server_rows(&entry.rows))
+}
+
+pub fn mcp_fetch_count_for_session(session_id: EntityId) -> u64 {
+    ui_state()
+        .lock()
+        .mcp_servers_cache
+        .get(&session_id)
+        .map_or(0, |entry| entry.fetch_count)
+}
+
+pub fn mcp_toggle_error_for_session(session_id: EntityId) -> Option<String> {
+    ui_state()
+        .lock()
+        .mcp_servers_cache
+        .get(&session_id)
+        .and_then(|entry| entry.toggle_error.clone())
+}
+
+pub fn mcp_pending_toggles_for_session(session_id: EntityId) -> HashSet<String> {
+    ui_state()
+        .lock()
+        .mcp_servers_cache
+        .get(&session_id)
+        .map(|entry| entry.pending_toggles.clone())
+        .unwrap_or_default()
+}
+
+pub fn dismiss_mcp_toggle_error(session_id: EntityId) {
+    if let Some(entry) = ui_state().lock().mcp_servers_cache.get_mut(&session_id) {
+        entry.toggle_error = None;
+    }
 }
 
 pub fn hydrate_role_fallback_chain(
@@ -495,8 +533,20 @@ pub fn reset_add_source_submission_state(session_id: EntityId) {
     entry.state = AddSourceSubmissionState::Idle;
 }
 
-pub fn reset_local_login_state_for_test(session_id: EntityId) {
-    ui_state().lock().local_login_states.remove(&session_id);
+pub fn clear_local_login_state(session_id: EntityId) {
+    let mut st = ui_state().lock();
+    let entry = st.local_login_states.entry(session_id).or_default();
+    entry.req_seq = entry.req_seq.wrapping_add(1);
+    entry.state = LocalLoginUiState::Idle;
+}
+
+pub fn local_login_state(session_id: EntityId) -> LocalLoginUiState {
+    ui_state()
+        .lock()
+        .local_login_states
+        .get(&session_id)
+        .map(|entry| entry.state.clone())
+        .unwrap_or_default()
 }
 
 pub fn trigger_local_account_login(
@@ -521,177 +571,95 @@ pub fn trigger_local_account_login(
     } else {
         "local account".to_owned()
     };
-    if session
-        .last_error
-        .as_deref()
-        .is_some_and(|err| err.starts_with("launch local account login:"))
-    {
-        session.last_error = None;
-    }
-    let preflight = Command::launch_local_account_login(
-        None,
-        &trimmed_source,
-        &normalized_provider,
-        login_profile.clone(),
-        callback_uri.clone(),
-    );
-    let known_receipt_ids: Vec<String> = session.snapshot.receipts.keys().cloned().collect();
-    ui_state().lock().local_login_states.insert(
-        session_id,
-        match preflight {
-            Ok(_) => LocalLoginUiState::Launching {
-                target_label,
-                source_id: trimmed_source.clone(),
-                provider_key: normalized_provider.clone(),
-                known_receipt_ids,
-                pending_request_id: None,
-            },
-            Err(err) => LocalLoginUiState::Failed {
-                target_label,
-                message: format!("launch local account login: {err}"),
-            },
-        },
-    );
-    session.launch_local_account_login(
+    let seq = {
+        let mut st = ui_state().lock();
+        let entry = st.local_login_states.entry(session_id).or_default();
+        entry.req_seq = entry.req_seq.wrapping_add(1);
+        let seq = entry.req_seq;
+        entry.state = LocalLoginUiState::Launching {
+            request_seq: seq,
+            target_label: target_label.clone(),
+        };
+        seq
+    };
+    let rpc = session.store.launch_local_account_login(
         &trimmed_source,
         &normalized_provider,
         login_profile,
         callback_uri,
-        cx,
     );
-    cx.notify();
-}
-
-pub fn resolve_local_login_state(
-    session_id: EntityId,
-    session: &DesktopSession,
-) -> LocalLoginUiState {
-    let mut st = ui_state().lock();
-    let current = st
-        .local_login_states
-        .get(&session_id)
-        .cloned()
-        .unwrap_or_default();
-    if let LocalLoginUiState::Launching {
-        target_label,
-        source_id,
-        provider_key,
-        known_receipt_ids,
-        mut pending_request_id,
-    } = current
-    {
-        if pending_request_id.is_none() {
-            pending_request_id = session
-                .snapshot
-                .pending
-                .values()
-                .find(|p| {
-                    p.method == "launch_local_account_login"
-                        && !known_receipt_ids
-                            .iter()
-                            .any(|known| known == &p.client_request_id)
-                })
-                .map(|p| p.client_request_id.clone());
-        }
-        let mut next = None;
-        if let Some(ref req_id) = pending_request_id {
-            if let Some(receipt) = session.snapshot.receipts.get(req_id) {
-                next = Some(
-                    match classify_receipt("launch local account login", receipt) {
-                        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                            let login_session_id = receipt
-                                .result
-                                .as_ref()
-                                .map(|r| r.id.clone())
-                                .unwrap_or_default();
-                            LocalLoginUiState::Launched {
-                                target_label: target_label.clone(),
-                                session_id: login_session_id,
-                            }
-                        }
-                        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                            LocalLoginUiState::Failed {
-                                target_label: target_label.clone(),
-                                message,
-                            }
-                        }
-                    },
-                );
+    let handle = session.rt.spawn(rpc);
+    cx.spawn(async move |this, cx| {
+        let outcome = handle.await;
+        this.update(cx, |session, cx| {
+            let is_current = ui_state()
+                .lock()
+                .local_login_states
+                .get(&session_id)
+                .is_some_and(|entry| entry.req_seq == seq);
+            if !is_current {
+                return;
             }
-        } else if let Some((_, receipt)) = session.snapshot.receipts.iter().find(|(id, r)| {
-            !known_receipt_ids.iter().any(|known| known == *id)
-                && r.result
-                    .as_ref()
-                    .is_some_and(|res| res.kind == "local_account_login")
-        }) {
-            next = Some(
-                match classify_receipt("launch local account login", receipt) {
+            match outcome {
+                Ok(Ok(receipt)) => match classify_receipt("launch local account login", &receipt) {
                     ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
                         let login_session_id = receipt
                             .result
                             .as_ref()
                             .map(|r| r.id.clone())
                             .unwrap_or_default();
-                        LocalLoginUiState::Launched {
-                            target_label: target_label.clone(),
+                        ui_state()
+                            .lock()
+                            .local_login_states
+                            .entry(session_id)
+                            .or_default()
+                            .state = LocalLoginUiState::Launched {
+                            target_label,
                             session_id: login_session_id,
-                        }
+                        };
+                        session.refresh_account_sources(cx);
                     }
                     ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                        LocalLoginUiState::Failed {
-                            target_label: target_label.clone(),
+                        ui_state()
+                            .lock()
+                            .local_login_states
+                            .entry(session_id)
+                            .or_default()
+                            .state = LocalLoginUiState::Failed {
+                            target_label,
                             message,
-                        }
+                        };
                     }
                 },
-            );
-        } else if let Some(message) = session
-            .snapshot
-            .receipts
-            .iter()
-            .filter(|(id, _)| !known_receipt_ids.iter().any(|known| known == *id))
-            .find_map(
-                |(_, r)| match classify_receipt("launch local account login", r) {
-                    ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                        Some(message)
-                    }
-                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => None,
-                },
-            )
-        {
-            next = Some(LocalLoginUiState::Failed {
-                target_label: target_label.clone(),
-                message,
-            });
-        } else if let Some(err) = session
-            .last_error
-            .as_deref()
-            .filter(|e| e.starts_with("launch local account login:"))
-        {
-            next = Some(LocalLoginUiState::Failed {
-                target_label: target_label.clone(),
-                message: err.to_owned(),
-            });
-        }
-        if let Some(resolved) = next {
-            st.local_login_states.insert(session_id, resolved);
-        } else {
-            st.local_login_states.insert(
-                session_id,
-                LocalLoginUiState::Launching {
-                    target_label,
-                    source_id,
-                    provider_key,
-                    known_receipt_ids,
-                    pending_request_id,
-                },
-            );
-        }
-    }
-    st.local_login_states
-        .get(&session_id)
-        .cloned()
-        .unwrap_or_default()
+                Ok(Err(error)) => {
+                    ui_state()
+                        .lock()
+                        .local_login_states
+                        .entry(session_id)
+                        .or_default()
+                        .state = LocalLoginUiState::Failed {
+                        target_label,
+                        message: format!("launch local account login: {error}"),
+                    };
+                }
+                Err(join) => {
+                    ui_state()
+                        .lock()
+                        .local_login_states
+                        .entry(session_id)
+                        .or_default()
+                        .state = LocalLoginUiState::Failed {
+                        target_label,
+                        message: format!("launch local account login: {join}"),
+                    };
+                }
+            }
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+    cx.notify();
 }
 
 fn ui_state() -> &'static Mutex<RoutingUiState> {
@@ -2639,7 +2607,7 @@ fn render_unified_account_sources(
     ensure_cooldown_ticker(any_countdown, cx);
 
     let session_id = cx.entity_id();
-    let local_login_state = resolve_local_login_state(session_id, session);
+    let current_local_login = local_login_state(session_id);
     let add_local_harness = normalize_account_harness(selected_harness);
 
     let mut section = div()
@@ -2735,7 +2703,7 @@ fn render_unified_account_sources(
                 ),
         );
 
-    match local_login_state {
+    match current_local_login {
         LocalLoginUiState::Idle => {}
         LocalLoginUiState::Launching { target_label, .. } => {
             section = section.child(
@@ -2754,7 +2722,16 @@ fn render_unified_account_sources(
                         theme::size::CHROME_SMALL + bump,
                         theme::RECONNECT,
                         format!("Launching CLI login for {target_label}…"),
-                    )),
+                    ))
+                    .child(
+                        components::secondary_button("local-login-dismiss-pending", "Dismiss")
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                clear_local_login_state(cx.entity_id());
+                                cx.notify();
+                            })),
+                    ),
             );
         }
         LocalLoginUiState::Launched {
@@ -2785,7 +2762,7 @@ fn render_unified_account_sources(
                             .h(px(22.0))
                             .px(px(8.0))
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                reset_local_login_state_for_test(cx.entity_id());
+                                clear_local_login_state(cx.entity_id());
                                 cx.notify();
                             })),
                     ),
@@ -2817,7 +2794,7 @@ fn render_unified_account_sources(
                             .h(px(22.0))
                             .px(px(8.0))
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                reset_local_login_state_for_test(cx.entity_id());
+                                clear_local_login_state(cx.entity_id());
                                 cx.notify();
                             })),
                     ),
@@ -7811,17 +7788,29 @@ fn ensure_mcp_servers_fetched(
     cx: &mut Context<DesktopSession>,
 ) {
     let session_id = cx.entity_id();
-    let rev = session.snapshot.revision;
-    {
+    let env_id = session.snapshot.environment_id.clone();
+    let seq = {
         let mut st = ui_state().lock();
         let entry = st.mcp_servers_cache.entry(session_id).or_default();
-        if entry.in_flight || (!force && entry.fetched_rev == Some(rev)) {
+        let env_changed = entry.loaded_env_id.as_deref() != Some(env_id.as_str());
+        if !force && !env_changed {
             return;
         }
+        if entry.in_flight && !env_changed && !force {
+            return;
+        }
+        if env_changed {
+            entry.rows.clear();
+            entry.toggle_error = None;
+            entry.pending_toggles.clear();
+        }
         entry.in_flight = true;
-        entry.fetched_rev = Some(rev);
-        entry.error = None;
-    }
+        entry.loaded_env_id = Some(env_id);
+        entry.fetch_seq = entry.fetch_seq.wrapping_add(1);
+        entry.fetch_count = entry.fetch_count.saturating_add(1);
+        entry.fetch_error = None;
+        entry.fetch_seq
+    };
     let client = session.store.client();
     let handle = session.rt.spawn(async move {
         let mut rows = Vec::new();
@@ -7850,35 +7839,52 @@ fn ensure_mcp_servers_fetched(
     });
     cx.spawn(async move |this, cx| {
         let outcome = handle.await;
-        {
+        let updated = {
             let mut st = ui_state().lock();
             let entry = st.mcp_servers_cache.entry(session_id).or_default();
-            entry.in_flight = false;
-            match outcome {
-                Ok(Ok(rows)) => {
-                    entry.rows = rows;
-                    entry.error = None;
+            if entry.fetch_seq != seq {
+                false
+            } else {
+                entry.in_flight = false;
+                match outcome {
+                    Ok(Ok(rows)) => {
+                        entry.rows = rows;
+                        entry.fetch_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        entry.fetch_error = Some(format!("list mcp servers: {err}"));
+                    }
+                    Err(join) => {
+                        entry.fetch_error = Some(format!("list mcp servers: {join}"));
+                    }
                 }
-                Ok(Err(err)) => {
-                    entry.error = Some(format!("list mcp servers: {err}"));
-                }
-                Err(join) => {
-                    entry.error = Some(format!("list mcp servers: {join}"));
-                }
+                true
             }
+        };
+        if updated {
+            let _ = this.update(cx, |_, cx| cx.notify());
         }
-        let _ = this.update(cx, |_, cx| cx.notify());
     })
     .detach();
 }
 
-fn toggle_mcp_server_state(
+pub fn toggle_mcp_server_state(
     session: &mut DesktopSession,
     server_key: &str,
     enable: bool,
     cx: &mut Context<DesktopSession>,
 ) {
     let session_id = cx.entity_id();
+    let server_key_owned = server_key.to_owned();
+    {
+        let mut st = ui_state().lock();
+        let entry = st.mcp_servers_cache.entry(session_id).or_default();
+        if !entry.pending_toggles.insert(server_key_owned.clone()) {
+            return;
+        }
+        entry.toggle_error = None;
+    }
+    cx.notify();
     let action = if enable {
         v1::McpServerAction::Enable
     } else {
@@ -7887,7 +7893,7 @@ fn toggle_mcp_server_state(
     let req = v1::SetMcpServerRequest {
         meta: Some(v1::CommandMeta {
             target: Some(v1::Target {
-                entity_id: Some(server_key.to_owned()),
+                entity_id: Some(server_key_owned.clone()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -7901,36 +7907,30 @@ fn toggle_mcp_server_state(
     cx.spawn(async move |this, cx| {
         let outcome = handle.await;
         this.update(cx, |session, cx| {
-            match outcome {
-                Ok(Ok(receipt)) => match classify_receipt("set mcp server", &receipt) {
-                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                        ensure_mcp_servers_fetched(session, true, cx);
+            let mut should_refresh = false;
+            {
+                let mut st = ui_state().lock();
+                let entry = st.mcp_servers_cache.entry(session_id).or_default();
+                entry.pending_toggles.remove(&server_key_owned);
+                match outcome {
+                    Ok(Ok(receipt)) => match classify_receipt("set mcp server", &receipt) {
+                        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                            should_refresh = true;
+                        }
+                        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                            entry.toggle_error = Some(message);
+                        }
+                    },
+                    Ok(Err(err)) => {
+                        entry.toggle_error = Some(format!("set mcp server: {err}"));
                     }
-                    ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                        ui_state()
-                            .lock()
-                            .mcp_servers_cache
-                            .entry(session_id)
-                            .or_default()
-                            .error = Some(message);
+                    Err(join) => {
+                        entry.toggle_error = Some(format!("set mcp server: {join}"));
                     }
-                },
-                Ok(Err(err)) => {
-                    ui_state()
-                        .lock()
-                        .mcp_servers_cache
-                        .entry(session_id)
-                        .or_default()
-                        .error = Some(format!("set mcp server: {err}"));
                 }
-                Err(join) => {
-                    ui_state()
-                        .lock()
-                        .mcp_servers_cache
-                        .entry(session_id)
-                        .or_default()
-                        .error = Some(format!("set mcp server: {join}"));
-                }
+            }
+            if should_refresh {
+                ensure_mcp_servers_fetched(session, true, cx);
             }
             cx.notify();
         })
@@ -7942,13 +7942,15 @@ fn toggle_mcp_server_state(
 fn render_mcp(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
     ensure_mcp_servers_fetched(session, false, cx);
     let session_id = cx.entity_id();
-    let (servers, loading, error) = {
+    let (servers, loading, fetch_error, toggle_error, pending_toggles) = {
         let st = ui_state().lock();
         let entry = st.mcp_servers_cache.get(&session_id);
         (
             entry.map_or_else(Vec::new, |e| build_mcp_server_rows(&e.rows)),
             entry.is_some_and(|e| e.in_flight),
-            entry.and_then(|e| e.error.clone()),
+            entry.and_then(|e| e.fetch_error.clone()),
+            entry.and_then(|e| e.toggle_error.clone()),
+            entry.map(|e| e.pending_toggles.clone()).unwrap_or_default(),
         )
     };
     let env_id = &session.snapshot.environment_id;
@@ -8000,7 +8002,7 @@ fn render_mcp(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSessi
         );
 
     let mut rows = div().flex().flex_col().p(px(20.0)).gap(px(10.0));
-    if let Some(err) = error {
+    if let Some(err) = fetch_error {
         rows = rows.child(
             div()
                 .flex()
@@ -8018,6 +8020,43 @@ fn render_mcp(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSessi
                     theme::DANGER,
                     err,
                 )),
+        );
+    }
+    if let Some(err) = toggle_error {
+        rows = rows.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(theme::STATUS_RED)
+                .border_1()
+                .border_color(theme::DANGER)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(components::icon("circle-x", 13.0, theme::DANGER))
+                        .child(components::text(
+                            theme::size::CHROME_SMALL + bump,
+                            theme::DANGER,
+                            err,
+                        )),
+                )
+                .child(
+                    components::secondary_button("mcp-toggle-error-dismiss", "Dismiss")
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            dismiss_mcp_toggle_error(cx.entity_id());
+                            cx.notify();
+                        })),
+                ),
         );
     }
 
@@ -8043,6 +8082,7 @@ fn render_mcp(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSessi
         rows = rows.children(servers.into_iter().map(|server| {
             let toggle_key = server.server_key.clone();
             let next_enabled = !server.enabled;
+            let is_toggling = pending_toggles.contains(&server.server_key);
             let toggle_label = if server.enabled { "Disable" } else { "Enable" };
             let tool_word = if server.tool_count == 1 {
                 "tool"
@@ -8053,6 +8093,25 @@ fn render_mcp(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSessi
                 "{} · {} {tool_word}",
                 server.transport_label, server.tool_count
             );
+            let toggle_action: AnyElement = if is_toggling {
+                components::disabled_cta(
+                    SharedString::from(format!("mcp-toggle-{}", server.server_key)),
+                    "Updating…",
+                    "Applying MCP server state change",
+                )
+                .into_any_element()
+            } else {
+                components::secondary_button(
+                    SharedString::from(format!("mcp-toggle-{}", server.server_key)),
+                    toggle_label,
+                )
+                .h(px(26.0))
+                .px(px(10.0))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    toggle_mcp_server_state(s, &toggle_key, next_enabled, cx);
+                }))
+                .into_any_element()
+            };
             div()
                 .flex()
                 .flex_row()
@@ -8098,17 +8157,7 @@ fn render_mcp(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSessi
                             detail,
                         )),
                 )
-                .child(
-                    components::secondary_button(
-                        SharedString::from(format!("mcp-toggle-{}", server.server_key)),
-                        toggle_label,
-                    )
-                    .h(px(26.0))
-                    .px(px(10.0))
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        toggle_mcp_server_state(s, &toggle_key, next_enabled, cx);
-                    })),
-                )
+                .child(toggle_action)
         }));
     }
 
