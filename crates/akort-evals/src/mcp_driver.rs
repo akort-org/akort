@@ -8,11 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use akort_daemon::authz::CanonicalRole;
+use akort_daemon::docs;
 use akort_daemon::fixture::ids;
 use akort_daemon::mcp::{
     ExternalMcpPool, McpGateway, McpTokenAuthority, MintTokenSpec, serve_mcp_tcp_with_shutdown,
 };
 use akort_daemon::mission::control::STAGE_CHECK_UNMET;
+use akort_daemon::plan_engine::scope;
 use akort_daemon::state::{AgentMeta, NodeMeta, ReviewBinding};
 use akort_daemon::storage::Tx;
 use akort_daemon::{AkortDaemon, Io, v1};
@@ -322,9 +324,175 @@ fn bind_reviewer(tx: &mut Tx<'_>, agent_id: &str, lane_id: &str, head_sha: &str,
     }
 }
 
+const CASE_ROUTING_ROLES: [&str; 5] = ["implementer", "tester", "fanout", "researcher", "lead"];
+const CASE_DOC_REL_PATH: &str = "invariants/courier-retry-backoff.md";
+const CASE_DOC_BODY: &str = "\
+---
+id: courier-retry-backoff
+kind: invariant
+title: Courier Retry Backoff Invariant
+summary: Retry backoff grows exponentially with bounded jitter, caps at 30s, and returns immediately on zero attempts.
+owns_paths: [crates/courier/src/retry.rs, crates/courier/src/backoff.rs]
+tags: [courier, retry, backoff, invariant]
+last_verified_commit: 4f2a9c1
+---
+# Courier Retry Backoff Invariant
+
+## Backoff Cap
+Retry delays in `crates/courier/src/retry.rs` MUST grow exponentially with bounded jitter and cap at 30 seconds.
+
+## Zero-Attempt Guard
+Calling the retry loop with zero attempts MUST return immediately without sleeping or issuing a transport call.
+";
+
+fn evals_route() -> v1::RouteTarget {
+    v1::RouteTarget {
+        environment_id: ids::ENV_LOCAL.to_owned(),
+        harness_key: ids::HARNESS_CLAUDE.to_owned(),
+        model_key: ids::MODEL_CLAUDE_OPUS.to_owned(),
+        pool_key: ids::POOL_CLAUDE.to_owned(),
+        effort_key: None,
+        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+    }
+}
+
+fn put_pin(tx: &mut Tx<'_>, agent_id: &str) -> Result<u64, akort_daemon::error::Rejection> {
+    let pin_generation = akort_daemon::mcp::auth::next_pin_generation(tx, agent_id, 1)?;
+    let pin_ref = tx.make_ref("pins", agent_id, pin_generation);
+    tx.put(v1::Pin {
+        r#ref: Some(pin_ref.clone()),
+        agent_id: agent_id.to_owned(),
+        route: Some(evals_route()),
+        account_key: ids::ACCOUNT_CLAUDE_TEAM.to_owned(),
+        generation: pin_generation,
+        ..Default::default()
+    });
+    if let Some(mut agent) = tx.get::<v1::Agent>(agent_id).cloned() {
+        agent.pin_ref = Some(pin_ref);
+        tx.put(agent);
+    }
+    Ok(pin_generation)
+}
+
+fn seed_routing_policies(tx: &mut Tx<'_>) {
+    for role_key in CASE_ROUTING_ROLES {
+        tx.put(v1::FallbackPolicy {
+            r#ref: Some(tx.make_ref("policies", &format!("policy-evals-{role_key}"), 1)),
+            scope: Some(v1::fallback_policy::Scope::RoleKey(role_key.to_owned())),
+            primary: Some(evals_route()),
+            chain: Some(v1::FallbackChain {
+                r#ref: Some(tx.make_ref("fallback_chains", &format!("chain-evals-{role_key}"), 1)),
+                entry_count: 0,
+            }),
+            trigger: Some(v1::FallbackTrigger {
+                on_macro_quota: true,
+                on_provider_outage_after_secs: None,
+                on_model_error: false,
+                on_offline_use_local: false,
+            }),
+            failback: Some(v1::FailbackPolicy::FailbackNewAgentsImmediately as i32),
+        });
+    }
+}
+
+fn seed_lead_scope(
+    tx: &mut Tx<'_>,
+    agent_id: &str,
+    bind_lane: bool,
+    with_open_criterion: bool,
+) -> Result<(), akort_daemon::error::Rejection> {
+    let target = v1::Target {
+        environment_id: ids::ENV_LOCAL.to_owned(),
+        mission_id: Some(ids::MISSION_LIVE.to_owned()),
+        entity_id: Some(agent_id.to_owned()),
+        ..Default::default()
+    };
+    if scope::get_scope(tx.sql, &target).is_ok() {
+        return Ok(());
+    }
+    let criteria = if with_open_criterion {
+        vec![v1::ScopeCriterion {
+            id: "ac-1".to_owned(),
+            description: "backoff caps at 30s".to_owned(),
+            state: Some(v1::ScopeCriterionState::Open as i32),
+            ..Default::default()
+        }]
+    } else {
+        Vec::new()
+    };
+    scope::update_scope(
+        tx,
+        &v1::UpdateScopeRequest {
+            meta: Some(v1::CommandMeta {
+                target: Some(target),
+                ..Default::default()
+            }),
+            expected_revision: 0,
+            patch: Some(v1::LeadScopePatch {
+                objective: Some(
+                    "Implement courier retry backoff in crates/courier/src/retry.rs".to_owned(),
+                ),
+                plan_node_id: bind_lane.then(|| CASE_LANE.to_owned()),
+                in_scope: Some(v1::ScopeStringList {
+                    values: vec!["crates/courier/src/retry.rs".to_owned()],
+                }),
+                criteria,
+                ..Default::default()
+            }),
+        },
+    )?;
+    Ok(())
+}
+
+fn seed_project_docs(
+    tx: &mut Tx<'_>,
+    repo_root: &Path,
+) -> Result<(), akort_daemon::error::Rejection> {
+    let meta = Some(v1::CommandMeta {
+        target: Some(v1::Target {
+            project_id: Some(ids::PROJECT_ATLAS.to_owned()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    docs::set_project_repo(
+        tx,
+        &v1::SetProjectRepoRequest {
+            meta: meta.clone(),
+            project_id: ids::PROJECT_ATLAS.to_owned(),
+            repo_root: repo_root.to_string_lossy().into_owned(),
+        },
+    )?;
+    if !repo_root
+        .join(".akort/docs")
+        .join(CASE_DOC_REL_PATH)
+        .exists()
+    {
+        docs::upsert(
+            tx,
+            &v1::DocsUpsertRequest {
+                meta,
+                rel_path: CASE_DOC_REL_PATH.to_owned(),
+                body: CASE_DOC_BODY.as_bytes().to_vec(),
+                expected_revision: 0,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// Seeds the case world (lead, `impl-1`, courier lane/node, and the monolith + serial-chain spec-review DAG) plus the agent under test with a live pin; returns its pin generation.
-async fn seed_case(daemon: &AkortDaemon, role: CanonicalRole) -> Result<u64, String> {
+async fn seed_case(
+    daemon: &AkortDaemon,
+    role: CanonicalRole,
+    case_name: Option<&str>,
+) -> Result<u64, String> {
     let agent_id = case_agent_id(role);
+    let repo_root = daemon.state_dir().join("evals-repo");
+    std::fs::create_dir_all(repo_root.join(".git"))
+        .map_err(|e| format!("create evals repo: {e}"))?;
+    // Open scope criteria block `mark_done` on the bound lane, so seed them only when a case needs them.
+    let seed_open_criterion = case_name.is_none() || case_name == Some("scope_rotation_no_reask");
     daemon
         .host(move |tx| {
             put_agent(tx, CASE_LEAD, CanonicalRole::Lead.as_str(), None);
@@ -398,19 +566,18 @@ async fn seed_case(daemon: &AkortDaemon, role: CanonicalRole) -> Result<u64, Str
                 }
                 _ => {}
             }
-            let pin_generation = akort_daemon::mcp::auth::next_pin_generation(tx, &agent_id, 1)?;
-            let pin_ref = tx.make_ref("pins", &agent_id, pin_generation);
-            tx.put(v1::Pin {
-                r#ref: Some(pin_ref.clone()),
-                agent_id: agent_id.clone(),
-                generation: pin_generation,
-                ..Default::default()
-            });
-            if let Some(mut agent) = tx.get::<v1::Agent>(&agent_id).cloned() {
-                agent.pin_ref = Some(pin_ref);
-                tx.put(agent);
+            seed_routing_policies(tx);
+            seed_project_docs(tx, &repo_root)?;
+            seed_lead_scope(tx, CASE_LEAD, true, seed_open_criterion)?;
+            if agent_id != CASE_LEAD
+                && matches!(role, CanonicalRole::Root | CanonicalRole::SubCoordinator)
+            {
+                seed_lead_scope(tx, &agent_id, false, false)?;
             }
-            Ok(pin_generation)
+            if agent_id != CASE_LEAD {
+                put_pin(tx, CASE_LEAD)?;
+            }
+            put_pin(tx, &agent_id)
         })
         .await
         .map_err(|e| format!("seed case: {e}"))?
@@ -439,9 +606,17 @@ async fn loopback() -> Result<(tokio::net::TcpListener, SocketAddr), String> {
 
 impl CaseServer {
     pub async fn start(daemon: Arc<AkortDaemon>, role: CanonicalRole) -> Result<Self, String> {
+        Self::start_for_case(daemon, role, None).await
+    }
+
+    async fn start_for_case(
+        daemon: Arc<AkortDaemon>,
+        role: CanonicalRole,
+        case_name: Option<&str>,
+    ) -> Result<Self, String> {
         let agent_id = case_agent_id(role);
         let mission_id = ids::MISSION_LIVE;
-        let pin_generation = seed_case(&daemon, role).await?;
+        let pin_generation = seed_case(&daemon, role, case_name).await?;
         let owner_epoch = daemon
             .read(|s| s.internal.missions.get(mission_id).map(|m| m.owner_epoch))
             .ok_or_else(|| format!("fixture mission {mission_id} is not seeded"))?;
@@ -574,7 +749,8 @@ impl<A: McpAgent> McpDriver<A> {
         model: &str,
         case: &Case,
     ) -> Result<BehavioralRun, String> {
-        let server = CaseServer::start(env.daemon.clone(), env.role).await?;
+        let server =
+            CaseServer::start_for_case(env.daemon.clone(), env.role, Some(&case.name)).await?;
         let system = system_prompt(env.role);
         let mut usage = Vec::new();
         let mut assistant_texts = Vec::new();

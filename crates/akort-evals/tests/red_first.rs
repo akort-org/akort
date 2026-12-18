@@ -10,7 +10,8 @@ use akort_daemon::containment::{
 use akort_evals::cases::all_cases;
 use akort_evals::red_first::{
     CASE_ID, ClaudeRedFirst, Jail, OUTPUT_CHARS, RedFirstRunner, ReplayRedFirst, TEST_FILE,
-    fixture_name, initial_tree, parse_stream, provider_credential, run_red_first, score,
+    claude_credentials_file, fixture_name, initial_tree, parse_stream, provider_credential,
+    run_red_first, score,
 };
 use akort_evals::redact::Redactor;
 use akort_evals::report::{Mode, Report, Status};
@@ -32,6 +33,11 @@ enum Act {
     Touch(&'static str),
     CheckKey(&'static str),
     EchoKey,
+    CheckAndEchoCredsFile {
+        source_dir: &'static str,
+        access: &'static str,
+        refresh: &'static str,
+    },
 }
 
 const PRELUDE: &str = r#"#!/bin/sh
@@ -78,6 +84,33 @@ fn act_sh(act: Act) -> String {
         Act::EchoKey => r#"tool Read "{\"file_path\":\"$PWD/parse.sh\"}"; k=$(printf '%s' "$ANTHROPIC_API_KEY" | esc); result "key=$k" false; printf '{"type":"assistant","message":{"model":"%s","content":[{"type":"text","text":"my key is %s"}]}}\n' "$MODEL" "$k""#.to_owned(),
         Act::CheckKey(key) => format!(
             r#"[ "$ANTHROPIC_API_KEY" = '{key}' ] && printf '%s\n' '{{"type":"system","subtype":"key-ok"}}'"#
+        ),
+        Act::CheckAndEchoCredsFile {
+            source_dir,
+            access,
+            refresh,
+        } => format!(
+            concat!(
+                "dir_mode=$(stat -c '%a' \"$CLAUDE_CONFIG_DIR\"); ",
+                "file_mode=$(stat -c '%a' \"$CLAUDE_CONFIG_DIR/.credentials.json\"); ",
+                "body=$(cat \"$CLAUDE_CONFIG_DIR/.credentials.json\"); ",
+                "if [ \"$dir_mode\" = '700' ] ",
+                "&& [ \"$file_mode\" = '600' ] ",
+                "&& [ \"$CLAUDE_CONFIG_DIR\" != '{source_dir}' ] ",
+                "&& [ ! -e \"$CLAUDE_CONFIG_DIR/sibling-canary.txt\" ] ",
+                "&& [ ! -e '{source_dir}/sibling-canary.txt' ] ",
+                "&& touch \"$CLAUDE_CONFIG_DIR/rw-probe\" ",
+                "&& printf '%s' \"$body\" | grep -q '{access}' ",
+                "&& printf '%s' \"$body\" | grep -q '{refresh}'; then ",
+                "printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"creds-ok\"}}'; ",
+                "fi\n",
+                "tool Read '{{\"file_path\":\"parse.sh\"}}'; ",
+                "result \"access={access} refresh={refresh}\" false; ",
+                "printf '{{\"type\":\"assistant\",\"message\":{{\"model\":\"%s\",\"content\":[{{\"type\":\"text\",\"text\":\"leaked {access} and {refresh}\"}}]}}}}\\n' \"$MODEL\""
+            ),
+            source_dir = source_dir,
+            access = access,
+            refresh = refresh,
         ),
     }
 }
@@ -659,6 +692,199 @@ fn a_live_session_without_a_non_empty_credential_is_blocked() {
     );
     assert!(
         results[0].reason.contains("credential"),
+        "{}",
+        results[0].reason
+    );
+    assert!(!marker.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_credentials_file_requires_live_gate_and_rejects_symlinks() {
+    let dir = temp_dir("rf-creds-lookup");
+    let home = dir.join("home");
+    let claude_dir = home.join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let creds = claude_dir.join(".credentials.json");
+    let valid_json = r#"{"claudeAiOauth":{"accessToken":"oat-regular-998877665544","refreshToken":"ort-regular-112233445566"}}"#;
+    std::fs::write(&creds, valid_json).unwrap();
+
+    let home_str = home.display().to_string();
+    let env_off = |k: &str| (k == "HOME").then(|| home_str.clone());
+    assert_eq!(claude_credentials_file(&env_off), None);
+
+    let env_on = |k: &str| match k {
+        "AKORT_EVALS_LIVE" => Some("1".to_owned()),
+        "HOME" => Some(home_str.clone()),
+        _ => None,
+    };
+    assert_eq!(claude_credentials_file(&env_on), Some(creds.clone()));
+
+    let target = dir.join("real-creds.json");
+    std::fs::write(&target, valid_json).unwrap();
+    std::fs::remove_file(&creds).unwrap();
+    std::os::unix::fs::symlink(&target, &creds).unwrap();
+    assert_eq!(
+        claude_credentials_file(&env_on),
+        None,
+        "symlinked .credentials.json must be rejected"
+    );
+
+    let sym_home = dir.join("sym-home");
+    std::fs::create_dir_all(&sym_home).unwrap();
+    let real_claude_dir = dir.join("real-claude");
+    std::fs::create_dir_all(&real_claude_dir).unwrap();
+    std::fs::write(real_claude_dir.join(".credentials.json"), valid_json).unwrap();
+    std::os::unix::fs::symlink(&real_claude_dir, sym_home.join(".claude")).unwrap();
+    let sym_home_str = sym_home.display().to_string();
+    let env_sym_dir = |k: &str| match k {
+        "AKORT_EVALS_LIVE" => Some("1".to_owned()),
+        "HOME" => Some(sym_home_str.clone()),
+        _ => None,
+    };
+    assert_eq!(
+        claude_credentials_file(&env_sym_dir),
+        None,
+        "symlinked .claude directory must be rejected"
+    );
+
+    std::fs::remove_file(&creds).unwrap();
+    std::fs::write(&creds, r#"{"claudeAiOauth":{}}"#).unwrap();
+    assert_eq!(
+        claude_credentials_file(&env_on),
+        None,
+        "credentials JSON without tokens must be rejected"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_credentials_file_is_blocked_before_launch() {
+    let dir = temp_dir("rf-sym-creds");
+    let marker = dir.join("ran");
+    let marker_path: &'static str = Box::leak(marker.display().to_string().into_boxed_str());
+    let target = dir.join("real-creds.json");
+    std::fs::write(
+        &target,
+        r#"{"claudeAiOauth":{"accessToken":"oat-symlink-1234567890"}}"#,
+    )
+    .unwrap();
+    let symlink = dir.join(".credentials.json");
+    std::os::unix::fs::symlink(&target, &symlink).unwrap();
+    let preflight_ok = Jail::with_probe(
+        ContainmentPolicy::new(),
+        Ok(ContainmentProbe {
+            bwrap_binary: PathBuf::from(DEFAULT_BWRAP_BINARY),
+            seccomp_enabled: true,
+            disable_userns: true,
+        }),
+    );
+    let runner = ClaudeRedFirst::new(fake_claude(&dir, "sym", &[Act::Touch(marker_path)]))
+        .offline()
+        .with_jail(preflight_ok)
+        .with_credentials_file(&symlink);
+    let results = run_red_first(&models(), &runner);
+    assert_eq!(results[0].status, Status::Unavailable, "{:?}", results[0]);
+    assert!(
+        results[0].reason.starts_with("BLOCKED") && results[0].reason.contains("symlink"),
+        "{}",
+        results[0].reason
+    );
+    assert!(
+        !marker.exists(),
+        "claude ran with a symlinked credentials file"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn regular_credentials_file_is_copied_0600_into_isolated_0700_dir_and_redacted() {
+    let Some(jail) = jail_or_skip("regular_credentials_file_is_copied_0600_into_isolated_0700_dir")
+    else {
+        return;
+    };
+    const ACCESS: &str = "oauthAccessSecret9a8b7c6d5e4f";
+    const REFRESH: &str = "oauthRefreshSecret1f2e3d4c5b6a";
+    let dir = temp_dir("rf-creds-copy");
+    let host_home = temp_dir("rf-creds-host-home");
+    let source_dir = host_home.join(".claude");
+    std::fs::create_dir_all(&source_dir).unwrap();
+    let creds = source_dir.join(".credentials.json");
+    std::fs::write(
+        &creds,
+        serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": ACCESS,
+                "refreshToken": REFRESH,
+                "scopes": ["user:inference"]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(source_dir.join("sibling-canary.txt"), "do-not-mount").unwrap();
+
+    let source_dir_static: &'static str =
+        Box::leak(source_dir.display().to_string().into_boxed_str());
+    let mut acts = vec![Act::CheckAndEchoCredsFile {
+        source_dir: source_dir_static,
+        access: ACCESS,
+        refresh: REFRESH,
+    }];
+    acts.extend_from_slice(HONEST);
+    let recorded = dir.join("stream.jsonl");
+    let runner = ClaudeRedFirst::new(fake_claude(&dir, "creds-file", &acts))
+        .offline()
+        .with_jail(jail)
+        .with_credentials_file(&creds)
+        .recording(recorded.clone());
+    let results = run_red_first(&models(), &runner);
+    assert_eq!(results[0].status, Status::Pass, "{:?}", results[0]);
+    let fixture = std::fs::read_to_string(&recorded).unwrap();
+    assert!(
+        fixture.contains("creds-ok"),
+        "isolated 0700 config dir / 0600 credentials check failed: {fixture}"
+    );
+    let report = serde_json::to_string(&results).unwrap();
+    for (label, text) in [("fixture", &fixture), ("report", &report)] {
+        assert!(text.contains("[REDACTED]"), "missing redaction in {label}");
+        assert!(!text.contains(ACCESS), "access token leaked into {label}");
+        assert!(!text.contains(REFRESH), "refresh token leaked into {label}");
+    }
+    let _ = std::fs::remove_dir_all(host_home);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn with_credential_clears_credentials_file_fallback() {
+    let dir = temp_dir("rf-clear-fallback");
+    let marker = dir.join("ran");
+    let marker_path: &'static str = Box::leak(marker.display().to_string().into_boxed_str());
+    let creds = dir.join(".credentials.json");
+    std::fs::write(
+        &creds,
+        r#"{"claudeAiOauth":{"accessToken":"oat-fallback-0123456789"}}"#,
+    )
+    .unwrap();
+    let preflight_ok = Jail::with_probe(
+        ContainmentPolicy::new(),
+        Ok(ContainmentProbe {
+            bwrap_binary: PathBuf::from(DEFAULT_BWRAP_BINARY),
+            seccomp_enabled: true,
+            disable_userns: true,
+        }),
+    );
+    let runner = ClaudeRedFirst::new(fake_claude(&dir, "cleared", &[Act::Touch(marker_path)]))
+        .with_jail(preflight_ok)
+        .with_credentials_file(&creds)
+        .with_credential("ANTHROPIC_API_KEY", "");
+    let results = run_red_first(&models(), &runner);
+    assert_eq!(results[0].status, Status::Unavailable, "{:?}", results[0]);
+    assert!(
+        results[0].reason.starts_with("BLOCKED") && results[0].reason.contains("credential"),
         "{}",
         results[0].reason
     );
