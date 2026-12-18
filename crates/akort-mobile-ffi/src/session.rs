@@ -440,27 +440,32 @@ impl MobileSession {
                 if conn == ConnectionState::Live
                     && !explicit_offline
                     && !is_suspended
-                    && fwd_flush_on_live.swap(false, Ordering::SeqCst)
-                    && fwd_storage.offline_pending_count(&fwd_scope) > 0
+                    && fwd_flush_on_live.load(Ordering::SeqCst)
                     && !fwd_auto_flush.swap(true, Ordering::SeqCst)
                 {
-                    let af_store = fwd_store.clone();
-                    let af_scope = fwd_scope.clone();
-                    let af_storage = fwd_storage.clone();
-                    let af_flag = fwd_auto_flush.clone();
-                    let af_local = fwd_local.clone();
-                    let af_local_tx = fwd_local_tx.clone();
-                    tokio::spawn(async move {
-                        let _ = crate::actions::flush_outbox_async(af_store, af_scope, af_storage)
-                            .await;
-                        af_flag.store(false, Ordering::SeqCst);
-                        let bump = {
-                            let mut guard = af_local.lock();
-                            guard.bump = guard.bump.wrapping_add(1);
-                            guard.bump
-                        };
-                        af_local_tx.send_replace(bump);
-                    });
+                    fwd_flush_on_live.store(false, Ordering::SeqCst);
+                    if fwd_storage.offline_pending_count(&fwd_scope) > 0 {
+                        let af_store = fwd_store.clone();
+                        let af_scope = fwd_scope.clone();
+                        let af_storage = fwd_storage.clone();
+                        let af_flag = fwd_auto_flush.clone();
+                        let af_local = fwd_local.clone();
+                        let af_local_tx = fwd_local_tx.clone();
+                        tokio::spawn(async move {
+                            let _ =
+                                crate::actions::flush_outbox_async(af_store, af_scope, af_storage)
+                                    .await;
+                            af_flag.store(false, Ordering::SeqCst);
+                            let bump = {
+                                let mut guard = af_local.lock();
+                                guard.bump = guard.bump.wrapping_add(1);
+                                guard.bump
+                            };
+                            af_local_tx.send_replace(bump);
+                        });
+                    } else {
+                        fwd_auto_flush.store(false, Ordering::SeqCst);
+                    }
                 }
                 let snap = build_snapshot_from(
                     &fwd_store,

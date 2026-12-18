@@ -30,6 +30,14 @@ pub trait SecureSecretStore: Send + Sync {
     fn delete_secret(&self, key: String) -> Result<(), MobileError>;
 }
 
+impl From<uniffi::UnexpectedUniFFICallbackError> for MobileError {
+    fn from(error: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Storage {
+            message: format!("secret store: {}", error.reason),
+        }
+    }
+}
+
 /// Process-local secret store for Rust unit and integration tests; zeroizes values on overwrite, delete, and drop.
 #[derive(Default)]
 pub struct InMemorySecretStore {
@@ -1937,6 +1945,9 @@ fn load_hosts_with_secrets(
             &entry.meta.device_id,
             "bearer",
         );
+        if !entry.enrollment_keys.0.is_empty() || entry.bearer.is_some() {
+            needs_scrub = true;
+        }
         let stored_keys = secret_store.get_secret(keys_slot.clone())?;
         let enrollment_keys = match stored_keys {
             Some(hex_keys) => {
@@ -1946,7 +1957,6 @@ fn load_hosts_with_secrets(
             None if !entry.enrollment_keys.0.is_empty() => {
                 let encoded = encode_hex(&entry.enrollment_keys.0);
                 secret_store.set_secret(keys_slot, (*encoded).clone())?;
-                needs_scrub = true;
                 entry.enrollment_keys
             }
             None => KeyBytes::default(),
@@ -1957,7 +1967,6 @@ fn load_hosts_with_secrets(
             None => match entry.bearer {
                 Some(legacy_token) if !legacy_token.is_empty() => {
                     secret_store.set_secret(bearer_slot, legacy_token.clone())?;
-                    needs_scrub = true;
                     Some(Zeroizing::new(legacy_token))
                 }
                 _ => None,
@@ -3782,7 +3791,33 @@ mod tests {
         assert!(!scrubbed.contains(legacy_bearer));
         assert!(!scrubbed.contains("\"bearer\""));
         assert!(!scrubbed.contains("\"enrollment_keys\""));
+
+        // Re-write legacy plaintext while secrets are already present in SecureSecretStore (F913):
+        // load must still scrub the plaintext file.
+        fs::write(&hosts_file, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let hosts_reopened = open(Some(&dir), &dialer);
+        let dial_reopened = hosts_reopened.dial_spec("env-legacy").unwrap();
+        assert_eq!(dial_reopened.credential.as_deref(), Some(legacy_bearer));
+        let scrubbed_again = fs::read_to_string(&hosts_file).unwrap();
+        assert!(!scrubbed_again.contains(legacy_bearer));
+        assert!(!scrubbed_again.contains("\"bearer\""));
+        assert!(!scrubbed_again.contains("\"enrollment_keys\""));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unexpected_callback_error_converts_to_storage_error() {
+        let converted: MobileError = uniffi::UnexpectedUniFFICallbackError {
+            reason: "KeyStoreException: user not authenticated".into(),
+        }
+        .into();
+        match converted {
+            MobileError::Storage { message } => {
+                assert!(message.contains("secret store:"));
+                assert!(message.contains("KeyStoreException"));
+            }
+            other => panic!("expected MobileError::Storage, got {other:?}"),
+        }
     }
 
     impl Fixture {
