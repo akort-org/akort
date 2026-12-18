@@ -1,11 +1,10 @@
 //! Plan: layered DAG canvas with shared perf camera, list, findings, land lane triage gate and file ownership.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use akort_client::StoreSnapshot;
-use akort_client::shadow::atlas::{MILESTONE_01, NODE_LOCATION_STREAM, STREAM_RS};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, Div, ElementId, FocusHandle,
     FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
@@ -29,7 +28,6 @@ use crate::theme::{self, AgentState, Token};
 use crate::v1;
 use crate::views::shortcuts::{self, ZoomIn, ZoomOut, ZoomReset};
 
-const PLAN_REVISION: u64 = 12;
 const PLAN_CARD_W: f32 = 220.0;
 const PLAN_CARD_H: f32 = 112.0;
 const PLAN_COL_GAP: f32 = 72.0;
@@ -386,11 +384,346 @@ struct PlanUiState {
     fetched_gates: HashMap<String, u64>,
     pr_checks_cache: HashMap<String, (u64, Vec<v1::PrCheck>)>,
     pr_checks_fetching: HashSet<(String, u64)>,
+    file_locks_cache: HashMap<String, (u64, Vec<v1::FileLock>)>,
+    file_locks_fetching: HashSet<(String, u64)>,
+    milestones_cache: HashMap<String, (u64, Vec<v1::MilestoneSummary>)>,
+    milestones_fetching: HashSet<(String, u64)>,
 }
 
 fn plan_ui_state() -> &'static Mutex<PlanUiState> {
     static STATE: OnceLock<Mutex<PlanUiState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(PlanUiState::default()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileLockConflict {
+    repo_id: String,
+    path: String,
+    holders: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnershipLockRow {
+    file: String,
+    owner: String,
+    repo: String,
+    lock_label: String,
+    conflict: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorktreeRow {
+    repo: String,
+    branch: String,
+    owner: String,
+    status: String,
+}
+
+fn plan_revision(snapshot: &StoreSnapshot) -> u64 {
+    snapshot
+        .plan_nodes
+        .values()
+        .map(|node| node.structural_revision.max(node.revision))
+        .max()
+        .unwrap_or(0)
+}
+
+fn cached_file_locks_for_session(session: &DesktopSession) -> Option<Vec<v1::FileLock>> {
+    let env_id = &session.snapshot.environment_id;
+    plan_ui_state()
+        .lock()
+        .file_locks_cache
+        .get(env_id)
+        .map(|(_, rows)| rows.clone())
+}
+
+fn cached_milestones_for_session(session: &DesktopSession) -> Vec<v1::MilestoneSummary> {
+    let env_id = &session.snapshot.environment_id;
+    plan_ui_state()
+        .lock()
+        .milestones_cache
+        .get(env_id)
+        .map(|(_, rows)| rows.clone())
+        .unwrap_or_default()
+}
+
+fn ensure_file_locks_fetched(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let env_id = session.snapshot.environment_id.clone();
+    let rev = session.snapshot.revision;
+    let key = (env_id.clone(), rev);
+    {
+        let mut st = plan_ui_state().lock();
+        if st
+            .file_locks_cache
+            .get(&env_id)
+            .is_some_and(|(r, _)| *r == rev)
+            || !st.file_locks_fetching.insert(key.clone())
+        {
+            return;
+        }
+    }
+    let client = session.store.client();
+    let window = Some(v1::Window {
+        target: Some(v1::Target {
+            environment_id: env_id.clone(),
+            ..Default::default()
+        }),
+        page: Some(v1::PageRequest {
+            page_size: 200,
+            page_token: String::new(),
+        }),
+        ..Default::default()
+    });
+    let handle = session.rt.spawn(async move {
+        client
+            .list_file_locks(v1::ListFileLocksRequest {
+                window,
+                repo_id: String::new(),
+            })
+            .await
+    });
+    cx.spawn(async move |this, cx| {
+        let result = handle.await;
+        let mut updated = false;
+        {
+            let mut st = plan_ui_state().lock();
+            st.file_locks_fetching.remove(&key);
+            if let Ok(Ok(resp)) = result {
+                st.file_locks_cache.insert(env_id, (rev, resp.rows));
+                updated = true;
+            }
+        }
+        if updated {
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }
+    })
+    .detach();
+}
+
+fn ensure_milestones_fetched(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let env_id = session.snapshot.environment_id.clone();
+    let rev = session.snapshot.revision;
+    let key = (env_id.clone(), rev);
+    {
+        let mut st = plan_ui_state().lock();
+        if st
+            .milestones_cache
+            .get(&env_id)
+            .is_some_and(|(r, _)| *r == rev)
+            || !st.milestones_fetching.insert(key.clone())
+        {
+            return;
+        }
+    }
+    let client = session.store.client();
+    let window = Some(v1::Window {
+        target: Some(v1::Target {
+            environment_id: env_id.clone(),
+            ..Default::default()
+        }),
+        page: Some(v1::PageRequest {
+            page_size: 50,
+            page_token: String::new(),
+        }),
+        ..Default::default()
+    });
+    let handle = session.rt.spawn(async move {
+        client
+            .list_milestones(v1::ListMilestonesRequest { window })
+            .await
+    });
+    cx.spawn(async move |this, cx| {
+        let result = handle.await;
+        let mut updated = false;
+        {
+            let mut st = plan_ui_state().lock();
+            st.milestones_fetching.remove(&key);
+            if let Ok(Ok(resp)) = result {
+                st.milestones_cache.insert(env_id, (rev, resp.rows));
+                updated = true;
+            }
+        }
+        if updated {
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }
+    })
+    .detach();
+}
+
+fn effective_file_locks(
+    snapshot: &StoreSnapshot,
+    fetched: Option<&[v1::FileLock]>,
+) -> Vec<v1::FileLock> {
+    if !snapshot.file_locks.is_empty() {
+        snapshot.file_locks.values().cloned().collect()
+    } else {
+        fetched.unwrap_or(&[]).to_vec()
+    }
+}
+
+fn file_lock_conflicts(locks: &[v1::FileLock]) -> Vec<FileLockConflict> {
+    let mut holders_by_path: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    for lock in locks {
+        if lock.canonical_path.trim().is_empty() || lock.holder_lane_id.trim().is_empty() {
+            continue;
+        }
+        holders_by_path
+            .entry((lock.repo_id.as_str(), lock.canonical_path.as_str()))
+            .or_default()
+            .insert(lock.holder_lane_id.as_str());
+    }
+    holders_by_path
+        .into_iter()
+        .filter(|(_, holders)| holders.len() > 1)
+        .map(|((repo_id, path), holders)| FileLockConflict {
+            repo_id: repo_id.to_owned(),
+            path: path.to_owned(),
+            holders: holders.into_iter().map(str::to_owned).collect(),
+        })
+        .collect()
+}
+
+fn node_has_file_conflict(
+    snapshot: &StoreSnapshot,
+    fetched: Option<&[v1::FileLock]>,
+    node_id: &str,
+) -> bool {
+    if node_id.is_empty() {
+        return false;
+    }
+    let locks = effective_file_locks(snapshot, fetched);
+    file_lock_conflicts(&locks)
+        .iter()
+        .any(|conflict| conflict.holders.iter().any(|holder| holder == node_id))
+}
+
+fn collect_ownership_locks(
+    snapshot: &StoreSnapshot,
+    fetched: Option<&[v1::FileLock]>,
+) -> Vec<OwnershipLockRow> {
+    let locks = effective_file_locks(snapshot, fetched);
+    let conflicts: HashSet<(String, String)> = file_lock_conflicts(&locks)
+        .into_iter()
+        .map(|c| (c.repo_id, c.path))
+        .collect();
+    let mut grouped: BTreeMap<(String, String), (BTreeSet<String>, u64)> = BTreeMap::new();
+    for lock in locks {
+        if lock.canonical_path.trim().is_empty() {
+            continue;
+        }
+        let entry = grouped
+            .entry((lock.repo_id.clone(), lock.canonical_path.clone()))
+            .or_insert_with(|| (BTreeSet::new(), 0));
+        if !lock.holder_lane_id.trim().is_empty() {
+            let label = snapshot
+                .plan_nodes
+                .get(&lock.holder_lane_id)
+                .map(plan_node_title)
+                .unwrap_or_else(|| humanize_node_id(&lock.holder_lane_id));
+            entry.0.insert(label);
+        }
+        entry.1 = entry.1.max(lock.ownership_version);
+    }
+    grouped
+        .into_iter()
+        .map(|((repo_id, file), (owners, version))| {
+            let conflict = conflicts.contains(&(repo_id.clone(), file.clone()));
+            let owner = if owners.is_empty() {
+                "Unassigned".to_owned()
+            } else {
+                owners.into_iter().collect::<Vec<_>>().join(" / ")
+            };
+            let repo = if repo_id.trim().is_empty() {
+                "—".to_owned()
+            } else {
+                repo_id
+            };
+            let lock_label = if conflict {
+                format!("Exclusive · v{version} · Conflict")
+            } else {
+                format!("Exclusive · v{version}")
+            };
+            OwnershipLockRow {
+                file,
+                owner,
+                repo,
+                lock_label,
+                conflict,
+            }
+        })
+        .collect()
+}
+
+fn collect_worktree_rows(
+    snapshot: &StoreSnapshot,
+    fetched: Option<&[v1::FileLock]>,
+) -> Vec<WorktreeRow> {
+    let locks = effective_file_locks(snapshot, fetched);
+    let conflicts = file_lock_conflicts(&locks);
+    let mut rows = Vec::new();
+    for node in snapshot.plan_nodes.values() {
+        let linked_pr = associated_pr_for_lane(snapshot, &node.id);
+        let worktree = node.worktree_ref.as_ref();
+        if worktree.is_none() && linked_pr.is_none() {
+            continue;
+        }
+        let repo = linked_pr
+            .map(|pr| pr.repo_id.as_str())
+            .filter(|r| !r.trim().is_empty())
+            .or_else(|| {
+                worktree
+                    .map(|r| r.environment_id.as_str())
+                    .filter(|e| !e.trim().is_empty())
+            })
+            .unwrap_or("workspace")
+            .to_owned();
+        let branch = linked_pr
+            .map(|pr| pr.branch.as_str())
+            .filter(|b| !b.trim().is_empty())
+            .or_else(|| {
+                worktree
+                    .map(|r| r.id.as_str())
+                    .filter(|id| !id.trim().is_empty())
+            })
+            .unwrap_or("—")
+            .to_owned();
+        let owner = plan_node_title(node);
+        let conflict_path = conflicts
+            .iter()
+            .find(|c| c.holders.iter().any(|h| h == &node.id))
+            .map(|c| c.path.as_str());
+        let sha = linked_pr
+            .map(|pr| pr.head_sha.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                node.reviewed_sha
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let status = if let Some(path) = conflict_path {
+            format!("Conflict on {path}")
+        } else if node.verdict == Some(v1::Verdict::Approve as i32) {
+            match sha {
+                Some(sha) => format!("Verified · {sha}"),
+                None => "Verified".to_owned(),
+            }
+        } else if let Some(sha) = sha {
+            format!("Active · {sha}")
+        } else {
+            "Active".to_owned()
+        };
+        rows.push(WorktreeRow {
+            repo,
+            branch,
+            owner,
+            status,
+        });
+    }
+    rows
+}
+
+fn next_compaction_milestone_id(milestones: &[v1::MilestoneSummary]) -> String {
+    format!("milestone-{:02}", milestones.len() + 1)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -767,7 +1100,7 @@ pub fn render_plan(
         .size_full()
         .bg(theme::BG)
         .font_family(theme::FONT_SANS)
-        .child(render_toolbar(session, bump, cx))
+        .child(render_toolbar(session, &summary, bump, cx))
         .child(render_plan_summary_strip(&summary, bump))
         .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(body))
         .into_any_element()
@@ -868,11 +1201,19 @@ fn render_plan_summary_strip(summary: &PlanSummaryStrip, bump: f32) -> AnyElemen
 
 fn render_toolbar(
     session: &DesktopSession,
+    summary: &PlanSummaryStrip,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let node_count = session.snapshot.plan_nodes.len();
+    let rev = plan_revision(&session.snapshot);
     let untriaged = total_untriaged(session);
+    let milestones = cached_milestones_for_session(session);
+    let milestone_badge_label = if let Some(latest) = milestones.last() {
+        format!("{} · {} archived", latest.title, latest.archived_count)
+    } else {
+        format!("{} verified", summary.completed_nodes)
+    };
 
     let tabs = [
         (PlanSubView::Canvas, "Canvas"),
@@ -954,7 +1295,7 @@ fn render_toolbar(
                     components::mono(
                         theme::size::MONO_COUNTER + bump,
                         theme::INK,
-                        format!("Rev {PLAN_REVISION} · {node_count}"),
+                        format!("Rev {rev} · {node_count}"),
                     )
                     .font_weight(FontWeight::MEDIUM),
                 )
@@ -976,12 +1317,15 @@ fn render_toolbar(
                             cx.notify();
                         })),
                 )
-                .child(toolbar_badge(
-                    "M01 · 18 verified",
-                    theme::PANEL,
-                    theme::TERTIARY,
-                    bump,
-                )),
+                .child(
+                    toolbar_badge(milestone_badge_label, theme::PANEL, theme::TERTIARY, bump)
+                        .id("plan-toolbar-ownership")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|session, _, _, cx| {
+                            session.plan_sub_view = PlanSubView::Ownership;
+                            cx.notify();
+                        })),
+                ),
         )
         .into_any_element()
 }
@@ -1467,6 +1811,104 @@ fn render_canvas(
     let zoom_controls = render_plan_camera_controls(world, vp_w, vp_h, camera, bump, cx);
     graph_layer = graph_layer.child(legend).child(zoom_controls);
 
+    let fetched_locks = cached_file_locks_for_session(session);
+    let active_locks = effective_file_locks(&session.snapshot, fetched_locks.as_deref());
+    let conflicts = file_lock_conflicts(&active_locks);
+    let primary_conflict = conflicts.first();
+
+    let footer_left = if let Some(conflict) = primary_conflict {
+        let holder_names = conflict
+            .holders
+            .iter()
+            .map(|id| plan_node_title_by_id(session, id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(theme::STATUS_RED)
+                    .font_family(theme::FONT_MONO)
+                    .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                    .text_color(AgentState::Failed.color())
+                    .child("Conflict"),
+            )
+            .child(components::text(
+                theme::size::CHROME + bump,
+                theme::BODY,
+                format!("{} is shared by {holder_names}.", conflict.path),
+            ))
+    } else if summary.total_nodes == 0 {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(components::text(
+                theme::size::CHROME + bump,
+                theme::MUTED,
+                "No plan nodes loaded yet.",
+            ))
+    } else {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(components::text(
+                theme::size::CHROME + bump,
+                theme::MUTED,
+                format!(
+                    "{} nodes · {} verified · {} file locks",
+                    summary.total_nodes,
+                    summary.completed_nodes,
+                    active_locks.len()
+                ),
+            ))
+    };
+
+    let mut footer_actions = div().flex().flex_row().items_center().gap(px(8.0));
+    if primary_conflict.is_some() {
+        footer_actions = footer_actions.child(
+            components::secondary_button("plan-resolve-conflict", "Resolve conflict").on_click(
+                cx.listener(|session, _, _, cx| {
+                    session.plan_sub_view = PlanSubView::Ownership;
+                    cx.notify();
+                }),
+            ),
+        );
+    } else {
+        footer_actions = footer_actions.child(
+            components::secondary_button("plan-open-ownership", "File locks").on_click(
+                cx.listener(|session, _, _, cx| {
+                    session.plan_sub_view = PlanSubView::Ownership;
+                    cx.notify();
+                }),
+            ),
+        );
+    }
+    let run_ready_btn: AnyElement = if summary.total_nodes == 0 {
+        components::disabled_cta(
+            "plan-run-ready-disabled",
+            "Run ready",
+            "No plan nodes available to run",
+        )
+        .into_any_element()
+    } else {
+        components::primary_button("plan-run-ready", "Run ready")
+            .on_click(cx.listener(|session, _, _, cx| {
+                session.run_ready_lanes(Vec::new(), cx);
+            }))
+            .into_any_element()
+    };
+    footer_actions = footer_actions.child(run_ready_btn);
+
     let footer = div()
         .flex()
         .flex_row()
@@ -1478,50 +1920,8 @@ fn render_canvas(
         .bg(theme::NAV)
         .border_t_1()
         .border_color(theme::HAIRLINE)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(theme::STATUS_RED)
-                        .font_family(theme::FONT_MONO)
-                        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                        .text_color(AgentState::Failed.color())
-                        .child("Conflict"),
-                )
-                .child(components::text(
-                    theme::size::CHROME + bump,
-                    theme::BODY,
-                    "stream.rs is also owned by Fallback marker.",
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    components::secondary_button("plan-resolve-conflict", "Resolve conflict")
-                        .on_click(cx.listener(|session, _, _, cx| {
-                            session.plan_sub_view = PlanSubView::Ownership;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    components::primary_button("plan-run-ready", "Run ready").on_click(
-                        cx.listener(|session, _, _, cx| {
-                            session.run_ready_lanes(Vec::new(), cx);
-                        }),
-                    ),
-                ),
-        );
+        .child(footer_left)
+        .child(footer_actions);
 
     div()
         .flex()
@@ -1706,8 +2106,9 @@ fn render_dag_card(
 ) -> AnyElement {
     let kind_label = plan_kind_label(node.kind);
     let title = plan_node_title(node);
+    let fetched_locks = cached_file_locks_for_session(session);
     let meta = dag_card_meta(session, node);
-    let is_conflict = node.id == NODE_LOCATION_STREAM;
+    let is_conflict = node_has_file_conflict(&session.snapshot, fetched_locks.as_deref(), &node.id);
     let has_design_block = session.design_gate(&node.id).is_some_and(|gate| {
         matches!(
             gate.state
@@ -2112,6 +2513,95 @@ fn render_list(
         }
     }
 
+    ensure_milestones_fetched(session, cx);
+    let live_milestones = cached_milestones_for_session(session);
+    let approved_count = session
+        .snapshot
+        .plan_nodes
+        .values()
+        .filter(|n| n.verdict == Some(v1::Verdict::Approve as i32))
+        .count();
+    let (compaction_title, compaction_subtitle) = if let Some(latest) = live_milestones.last() {
+        (
+            format!("{} · {} archived", latest.title, latest.archived_count),
+            format!(
+                "Boundary {} · {} live blockers.",
+                plan_node_title_by_id(session, &latest.boundary_node_id),
+                latest.live_blocker_count
+            ),
+        )
+    } else if approved_count > 0 {
+        (
+            format!("{approved_count} verified nodes"),
+            "Compact approved interior nodes into a milestone summary.".to_owned(),
+        )
+    } else {
+        (
+            "No verified nodes yet".to_owned(),
+            "Approved plan nodes can be compacted into milestones once verified.".to_owned(),
+        )
+    };
+    let next_milestone_id = next_compaction_milestone_id(&live_milestones);
+    let compact_btn: AnyElement = if approved_count == 0 {
+        components::disabled_cta(
+            "plan-compact-interior-disabled",
+            "Compact verified interior",
+            "No approved nodes available to compact",
+        )
+        .into_any_element()
+    } else {
+        components::secondary_button("plan-compact-interior", "Compact verified interior")
+            .on_click(cx.listener(move |session, _, _, cx| {
+                let selection = session
+                    .snapshot
+                    .plan_nodes
+                    .values()
+                    .filter(|n| n.verdict == Some(v1::Verdict::Approve as i32))
+                    .map(|n| v1::NodeRevisionPrecondition {
+                        node_id: n.id.clone(),
+                        expected_revision: n.revision,
+                    })
+                    .collect();
+                let rpc = session.store.compact_plan(&next_milestone_id, selection);
+                let handle = session.rt.spawn(rpc);
+                cx.spawn(async move |this, cx| {
+                    let outcome = handle.await;
+                    this.update(cx, |session, cx| {
+                        match outcome {
+                            Ok(Ok(receipt)) => match classify_receipt("compact plan", &receipt) {
+                                ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                                    session.last_error = None;
+                                    session.push_info_toast(
+                                        "Compacted verified interior",
+                                        None,
+                                        cx,
+                                    );
+                                }
+                                ReceiptOutcome::Rejected(msg) | ReceiptOutcome::Failed(msg) => {
+                                    session.last_error = Some(msg.clone());
+                                    session.push_error_toast(msg, None, cx);
+                                }
+                            },
+                            Ok(Err(err)) => {
+                                let msg = format!("compact plan: {err}");
+                                session.last_error = Some(msg.clone());
+                                session.push_error_toast(msg, None, cx);
+                            }
+                            Err(join) => {
+                                let msg = format!("compact plan: {join}");
+                                session.last_error = Some(msg.clone());
+                                session.push_error_toast(msg, None, cx);
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }))
+            .into_any_element()
+    };
+
     let compaction_bar = div()
         .flex()
         .flex_row()
@@ -2128,71 +2618,24 @@ fn render_list(
                 .flex_col()
                 .gap(px(2.0))
                 .child(
-                    components::text(
-                        theme::size::CHROME + bump,
-                        theme::INK,
-                        "Milestone 01 · 18 verified",
-                    )
-                    .font_weight(FontWeight::MEDIUM),
+                    components::text(theme::size::CHROME + bump, theme::INK, compaction_title)
+                        .font_weight(FontWeight::MEDIUM),
                 )
                 .child(components::text(
                     theme::size::CHROME_SMALL + bump,
                     theme::TERTIARY,
-                    "Folded verified interior anchored at Position event (0 live blockers).",
+                    compaction_subtitle,
                 )),
         )
-        .child(
-            components::secondary_button("plan-compact-interior", "Compact verified interior")
-                .on_click(cx.listener(|session, _, _, cx| {
-                    let selection = session
-                        .snapshot
-                        .plan_nodes
-                        .values()
-                        .filter(|n| n.verdict == Some(v1::Verdict::Approve as i32))
-                        .map(|n| v1::NodeRevisionPrecondition {
-                            node_id: n.id.clone(),
-                            expected_revision: n.revision,
-                        })
-                        .collect();
-                    let rpc = session.store.compact_plan(MILESTONE_01, selection);
-                    let handle = session.rt.spawn(rpc);
-                    cx.spawn(async move |this, cx| {
-                        let outcome = handle.await;
-                        this.update(cx, |session, cx| {
-                            match outcome {
-                                Ok(Ok(receipt)) => match classify_receipt("compact plan", &receipt)
-                                {
-                                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                                        session.last_error = None;
-                                        session.push_info_toast(
-                                            "Compacted verified interior",
-                                            None,
-                                            cx,
-                                        );
-                                    }
-                                    ReceiptOutcome::Rejected(msg) | ReceiptOutcome::Failed(msg) => {
-                                        session.last_error = Some(msg.clone());
-                                        session.push_error_toast(msg, None, cx);
-                                    }
-                                },
-                                Ok(Err(err)) => {
-                                    let msg = format!("compact plan: {err}");
-                                    session.last_error = Some(msg.clone());
-                                    session.push_error_toast(msg, None, cx);
-                                }
-                                Err(join) => {
-                                    let msg = format!("compact plan: {join}");
-                                    session.last_error = Some(msg.clone());
-                                    session.push_error_toast(msg, None, cx);
-                                }
-                            }
-                            cx.notify();
-                        })
-                        .ok();
-                    })
-                    .detach();
-                })),
-        );
+        .child(compact_btn);
+
+    if session.snapshot.plan_nodes.is_empty() {
+        rows = rows.child(components::text(
+            theme::size::CHROME_SMALL + bump,
+            theme::MUTED,
+            "No plan nodes loaded yet.",
+        ));
+    }
 
     div()
         .flex()
@@ -3017,57 +3460,14 @@ fn render_land_lane_bar(
 }
 
 fn render_ownership_view(
-    _session: &DesktopSession,
+    session: &DesktopSession,
     bump: f32,
-    _cx: &mut Context<DesktopSession>,
+    cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let locks = [
-        (
-            STREAM_RS,
-            "Location stream / Fallback marker",
-            "atlas-app",
-            "Exclusive · v3 · Conflict",
-            true,
-        ),
-        (
-            "src/delivery/map.rs",
-            "Map view",
-            "atlas-app",
-            "Exclusive · v3",
-            false,
-        ),
-        (
-            "tests/replay.rs",
-            "Route replay",
-            "atlas-app",
-            "Shared read · v2",
-            false,
-        ),
-        (
-            "ios/CourierMap.swift",
-            "Mobile bundle",
-            "atlas-app",
-            "Mutex · ios-01",
-            false,
-        ),
-    ];
-
-    let worktrees = [
-        ("atlas-app", "feat/live-map", "Map view", "Clean · b21a4dc"),
-        (
-            "atlas-app",
-            "feat/location-stream",
-            "Location stream",
-            "Conflict on stream.rs",
-        ),
-        ("atlas-api", "main", "Position event", "Verified · 9f1c2e0"),
-        (
-            "beacon",
-            "fix/export-day",
-            "Usage export",
-            "Running checks · 7d3e5a2",
-        ),
-    ];
+    ensure_file_locks_fetched(session, cx);
+    let fetched_locks = cached_file_locks_for_session(session);
+    let locks = collect_ownership_locks(&session.snapshot, fetched_locks.as_deref());
+    let worktrees = collect_worktree_rows(&session.snapshot, fetched_locks.as_deref());
 
     let header_row = div()
         .flex()
@@ -3095,85 +3495,110 @@ fn render_ownership_view(
         .border_color(theme::CARD_EDGE)
         .child(header_row);
 
-    for (file, owner, repo, lock, conflict) in locks {
-        table = table.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .px(px(12.0))
-                .py(px(9.0))
-                .border_b_1()
-                .border_color(theme::HAIRLINE)
-                .child(div().w(px(220.0)).child(components::mono(
-                    theme::size::MONO_LOG + bump,
-                    theme::INK,
-                    file,
-                )))
-                .child(div().flex_1().child(components::text(
-                    theme::size::CHROME + bump,
-                    theme::BODY,
-                    owner,
-                )))
-                .child(div().w(px(110.0)).child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::MUTED,
-                    repo,
-                )))
-                .child(div().w(px(170.0)).child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    if conflict {
-                        AgentState::Failed.color()
-                    } else {
-                        theme::TERTIARY
-                    },
-                    lock,
-                ))),
-        );
+    if locks.is_empty() {
+        table = table.child(div().px(px(12.0)).py(px(12.0)).child(components::text(
+            theme::size::CHROME_SMALL + bump,
+            theme::MUTED,
+            "No active file locks.",
+        )));
+    } else {
+        for row in locks {
+            table = table.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .border_b_1()
+                    .border_color(theme::HAIRLINE)
+                    .child(div().w(px(220.0)).child(components::mono(
+                        theme::size::MONO_LOG + bump,
+                        theme::INK,
+                        row.file,
+                    )))
+                    .child(div().flex_1().child(components::text(
+                        theme::size::CHROME + bump,
+                        theme::BODY,
+                        row.owner,
+                    )))
+                    .child(div().w(px(110.0)).child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::MUTED,
+                        row.repo,
+                    )))
+                    .child(div().w(px(170.0)).child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        if row.conflict {
+                            AgentState::Failed.color()
+                        } else {
+                            theme::TERTIARY
+                        },
+                        row.lock_label,
+                    ))),
+            );
+        }
     }
 
     let mut wt_list = div().flex().flex_col().gap(px(6.0));
-    for (repo, branch, owner, status) in worktrees {
+    if worktrees.is_empty() {
         wt_list = wt_list.child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
                 .px(px(12.0))
-                .py(px(8.0))
+                .py(px(10.0))
                 .rounded(px(8.0))
                 .bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::CARD_EDGE)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            theme::INK,
-                            repo,
-                        ))
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            theme::ACCENT,
-                            branch,
-                        ))
-                        .child(components::text(
-                            theme::size::CHROME_SMALL + bump,
-                            theme::MUTED,
-                            owner,
-                        )),
-                )
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    status,
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::MUTED,
+                    "No active worktrees.",
                 )),
         );
+    } else {
+        for row in worktrees {
+            wt_list = wt_list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme::PANEL)
+                    .border_1()
+                    .border_color(theme::CARD_EDGE)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(components::mono(
+                                theme::size::MONO_COUNTER + bump,
+                                theme::INK,
+                                row.repo,
+                            ))
+                            .child(components::mono(
+                                theme::size::MONO_COUNTER + bump,
+                                theme::ACCENT,
+                                row.branch,
+                            ))
+                            .child(components::text(
+                                theme::size::CHROME_SMALL + bump,
+                                theme::MUTED,
+                                row.owner,
+                            )),
+                    )
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::TERTIARY,
+                        row.status,
+                    )),
+            );
+        }
     }
 
     div()
@@ -3184,7 +3609,7 @@ fn render_ownership_view(
         .gap(px(14.0))
         .child(components::section_label("FILE OWNERSHIP LOCKS"))
         .child(table)
-        .child(components::section_label("UMBRELLA WORKTREES"))
+        .child(components::section_label("WORKTREES"))
         .child(wt_list)
         .into_any_element()
 }
@@ -3583,14 +4008,15 @@ fn dag_card_meta(session: &DesktopSession, node: &v1::PlanNode) -> DagCardMeta {
         .and_then(DesktopSession::agent_state);
     let approved = node.verdict == Some(v1::Verdict::Approve as i32);
 
-    if node.id == NODE_LOCATION_STREAM {
+    let fetched_locks = cached_file_locks_for_session(session);
+    if node_has_file_conflict(&session.snapshot, fetched_locks.as_deref(), &node.id) {
         return DagCardMeta {
             state: AgentState::Failed,
             badge_text: "File conflict".to_owned(),
             badge_bg: theme::STATUS_RED,
             badge_fg: AgentState::Failed.color(),
-            progress_label: "Spec 2/3".to_owned(),
-            progress: 0.67,
+            progress_label: format!("rev {}", node.revision),
+            progress: 0.5,
         };
     }
     if let Some(res) = &node.exclusive_resource {
@@ -3716,7 +4142,8 @@ fn plan_kind_label(kind: Option<i32>) -> &'static str {
 
 fn node_status_badge(session: &DesktopSession, node: &v1::PlanNode) -> (String, Token, Token) {
     let kind = node.kind.and_then(|k| v1::PlanNodeKind::try_from(k).ok());
-    if node.id == NODE_LOCATION_STREAM {
+    let fetched_locks = cached_file_locks_for_session(session);
+    if node_has_file_conflict(&session.snapshot, fetched_locks.as_deref(), &node.id) {
         return (
             "File conflict".to_owned(),
             theme::STATUS_RED,
@@ -4084,8 +4511,8 @@ mod tests {
     use std::sync::Arc;
 
     use akort_client::shadow::atlas::{
-        ENV_LOCAL, NODE_FALLBACK_MARKER, NODE_MAP_VIEW, NODE_MOBILE_BUNDLE, NODE_POSITION_EVENT,
-        NODE_REFRESH_INTERVAL, NODE_ROUTE_REPLAY,
+        ENV_LOCAL, NODE_FALLBACK_MARKER, NODE_LOCATION_STREAM, NODE_MAP_VIEW, NODE_MOBILE_BUNDLE,
+        NODE_POSITION_EVENT, NODE_REFRESH_INTERVAL, NODE_ROUTE_REPLAY,
     };
     use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
 
@@ -4787,5 +5214,170 @@ mod tests {
                 "run_ready_lanes must surface receipt or error toast feedback"
             );
         });
+    }
+
+    #[gpui::test]
+    fn plan_never_hardcodes_node_location_stream_conflict_without_real_file_locks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use akort_client::{AkortStore, BackendMode, DeviceScope, MemoryDeviceStorage, connect};
+        use gpui::AppContext as _;
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let (store, shadow) = rt.block_on(async {
+            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
+            let scope = DeviceScope {
+                environment_id: "env-live-test".to_owned(),
+                principal_id: "owner-test".to_owned(),
+                device_id: "desktop-test".to_owned(),
+            };
+            let store = AkortStore::with_storage(
+                connected.client.clone(),
+                scope,
+                Arc::new(MemoryDeviceStorage::new()),
+            );
+            (store, connected.shadow)
+        });
+        let session = cx.new(|cx| {
+            DesktopSession::new(rt.clone(), store, shadow, "live", String::new(), false, cx)
+        });
+
+        let node = v1::PlanNode {
+            id: "node-location-stream".to_owned(),
+            title: Some("Custom stream".to_owned()),
+            kind: Some(v1::PlanNodeKind::Lane as i32),
+            ..Default::default()
+        };
+        session.update(cx, |s, _| {
+            let mut snap = (*s.snapshot).clone();
+            snap.plan_nodes = Arc::new(BTreeMap::from([(node.id.clone(), node.clone())]));
+            s.snapshot = Arc::new(snap);
+        });
+        session.read_with(cx, |s, _| {
+            let meta = dag_card_meta(s, &node);
+            assert_ne!(
+                meta.badge_text, "File conflict",
+                "must not hardcode conflict on node-location-stream when file_locks is empty"
+            );
+            let (badge, _, _) = node_status_badge(s, &node);
+            assert_ne!(badge, "File conflict");
+        });
+
+        // Real multi-holder file locks trigger conflicts dynamically on any lane ID.
+        session.update(cx, |s, _| {
+            let mut snap = (*s.snapshot).clone();
+            snap.plan_nodes = Arc::new(BTreeMap::from([
+                (
+                    "lane-alpha".to_owned(),
+                    v1::PlanNode {
+                        id: "lane-alpha".to_owned(),
+                        title: Some("Alpha worker".to_owned()),
+                        kind: Some(v1::PlanNodeKind::Lane as i32),
+                        revision: 4,
+                        worktree_ref: Some(v1::Ref {
+                            kind: "worktree".to_owned(),
+                            id: "feat/alpha".to_owned(),
+                            revision: 1,
+                            environment_id: "repo-core".to_owned(),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "lane-beta".to_owned(),
+                    v1::PlanNode {
+                        id: "lane-beta".to_owned(),
+                        title: Some("Beta worker".to_owned()),
+                        kind: Some(v1::PlanNodeKind::Lane as i32),
+                        revision: 2,
+                        ..Default::default()
+                    },
+                ),
+            ]));
+            snap.file_locks = Arc::new(BTreeMap::from([
+                (
+                    "lock-1".to_owned(),
+                    v1::FileLock {
+                        repo_id: "repo-core".to_owned(),
+                        canonical_path: "src/engine.rs".to_owned(),
+                        holder_lane_id: "lane-alpha".to_owned(),
+                        ownership_version: 2,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "lock-2".to_owned(),
+                    v1::FileLock {
+                        repo_id: "repo-core".to_owned(),
+                        canonical_path: "src/engine.rs".to_owned(),
+                        holder_lane_id: "lane-beta".to_owned(),
+                        ownership_version: 2,
+                        ..Default::default()
+                    },
+                ),
+            ]));
+            s.snapshot = Arc::new(snap);
+        });
+
+        session.read_with(cx, |s, _| {
+            assert_eq!(plan_revision(&s.snapshot), 4);
+            let alpha = s.snapshot.plan_nodes.get("lane-alpha").expect("alpha");
+            assert_eq!(dag_card_meta(s, alpha).badge_text, "File conflict");
+            let rows = collect_ownership_locks(&s.snapshot, None);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].file, "src/engine.rs");
+            assert_eq!(rows[0].repo, "repo-core");
+            assert!(rows[0].conflict);
+            assert!(rows[0].owner.contains("Alpha worker"));
+            assert!(rows[0].owner.contains("Beta worker"));
+
+            let worktrees = collect_worktree_rows(&s.snapshot, None);
+            assert_eq!(worktrees.len(), 1);
+            assert_eq!(worktrees[0].branch, "feat/alpha");
+            assert_eq!(worktrees[0].status, "Conflict on src/engine.rs");
+
+            // Empty snapshot has zero locks, zero worktrees, revision 0, and zero Atlas strings.
+            let empty = StoreSnapshot::default();
+            assert_eq!(plan_revision(&empty), 0);
+            assert!(collect_ownership_locks(&empty, None).is_empty());
+            assert!(collect_worktree_rows(&empty, None).is_empty());
+            assert!(!node_has_file_conflict(
+                &empty,
+                None,
+                "node-location-stream"
+            ));
+        });
+    }
+
+    #[test]
+    fn plan_production_source_contains_no_atlas_or_hardcoded_lock_fixtures() {
+        let src = include_str!("plan.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for forbidden in [
+            "shadow::atlas",
+            "NODE_LOCATION_STREAM",
+            "MILESTONE_01",
+            "STREAM_RS",
+            "Milestone 01",
+            "M01 · 18 verified",
+            "stream.rs",
+            "Fallback marker",
+            "atlas-app",
+            "atlas-api",
+            "CourierMap",
+            "b21a4dc",
+            "9f1c2e0",
+            "7d3e5a2",
+        ] {
+            assert!(
+                !prod.contains(forbidden),
+                "production plan.rs must not contain {forbidden}"
+            );
+        }
     }
 }

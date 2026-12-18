@@ -1,12 +1,9 @@
 //! Environments: 3-mode remote connect, sovereign machines, real routes, and fenced handoffs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use akort_client::StoreSnapshot;
-use akort_client::shadow::atlas::{
-    ENV_LOCAL, ENV_STUDIO, MISSION_USAGE, PROJECT_ATLAS, PROJECT_BEACON,
-};
 use chrono::DateTime;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, Entity, EntityId, FontWeight, InteractiveElement,
@@ -46,13 +43,15 @@ struct EnvUiState {
     ts_code: String,
     direct_host: String,
     handoff_confirm_env: Option<String>,
+    paired_devices_cache: HashMap<String, (u64, Vec<v1::Device>)>,
+    paired_devices_fetching: HashSet<(String, u64)>,
 }
 
 impl Default for EnvUiState {
     fn default() -> Self {
         Self {
             sub_tab: MachinesSubTab::Machines,
-            selected_env: ENV_STUDIO.to_owned(),
+            selected_env: String::new(),
             search_query: String::new(),
             portrait_picker_open: false,
             direct_ip_expanded: false,
@@ -62,6 +61,8 @@ impl Default for EnvUiState {
             ts_code: String::new(),
             direct_host: String::new(),
             handoff_confirm_env: None,
+            paired_devices_cache: HashMap::new(),
+            paired_devices_fetching: HashSet::new(),
         }
     }
 }
@@ -125,15 +126,48 @@ fn route_kind_label(kind: Option<i32>) -> &'static str {
     }
 }
 
+fn is_local_environment(session: &DesktopSession, env_id: &str) -> bool {
+    if env_id.is_empty() {
+        return false;
+    }
+    session
+        .snapshot
+        .preferred_route(env_id)
+        .is_some_and(|route| route.kind == Some(v1::ConnectionRouteKind::Local as i32))
+        || (!session.snapshot.environment_id.is_empty()
+            && env_id == session.snapshot.environment_id)
+}
+
 fn env_transport_label(session: &DesktopSession, env_id: &str) -> &'static str {
     if let Some(route) = session.snapshot.preferred_route(env_id) {
         return route_kind_label(route.kind);
     }
-    if env_id == ENV_LOCAL {
+    if is_local_environment(session, env_id) {
         "Local"
     } else {
         "Unconfigured"
     }
+}
+
+fn resolve_selected_environment<'a>(
+    session: &'a DesktopSession,
+    selected_env: &str,
+    envs: &[&'a v1::Environment],
+) -> Option<&'a v1::Environment> {
+    if !selected_env.is_empty()
+        && let Some(env) = session.snapshot.environments.get(selected_env)
+    {
+        return Some(env);
+    }
+    if !session.snapshot.environment_id.is_empty()
+        && let Some(env) = session
+            .snapshot
+            .environments
+            .get(&session.snapshot.environment_id)
+    {
+        return Some(env);
+    }
+    envs.first().copied()
 }
 
 fn format_proto_ts(seconds: i64, nanos: i32) -> String {
@@ -180,11 +214,10 @@ fn live_environments<'a>(session: &'a DesktopSession, query: &str) -> Vec<&'a v1
     envs.sort_by(|a, b| {
         let a_id = env_id_of(a);
         let b_id = env_id_of(b);
-        let rank = |id: &str, online: bool| match (online, id) {
-            (true, ENV_LOCAL) => 0,
-            (true, ENV_STUDIO) => 1,
-            (true, _) => 2,
-            (false, _) => 3,
+        let rank = |id: &str, online: bool| match (online, is_local_environment(session, id)) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, _) => 2,
         };
         rank(a_id, a.stale_since.is_none())
             .cmp(&rank(b_id, b.stale_since.is_none()))
@@ -200,28 +233,21 @@ fn thread_environment_id<'a>(session: &'a DesktopSession, mission: &'a v1::Missi
     {
         return root.execution_environment_id.as_str();
     }
-    let id = mission.r#ref.as_ref().map_or("", |r| r.id.as_str());
-    if id == MISSION_USAGE {
-        return ENV_STUDIO;
-    }
     mission
         .r#ref
         .as_ref()
         .map(|r| r.environment_id.as_str())
         .filter(|env| !env.is_empty())
-        .unwrap_or(ENV_LOCAL)
+        .unwrap_or(session.snapshot.environment_id.as_str())
 }
 
 fn thread_display_title(mission: &v1::Mission) -> String {
-    let project = match mission.project_id.as_str() {
-        PROJECT_ATLAS => Some("Atlas"),
-        PROJECT_BEACON => Some("Beacon"),
-        "" => None,
-        other => Some(other),
-    };
-    match project {
-        Some(name) => format!("{name} / {}", mission.title),
-        None => mission.title.clone(),
+    let project_id = mission.project_id.trim();
+    if project_id.is_empty() {
+        mission.title.clone()
+    } else {
+        let name = super::overlays::project_display_name(project_id);
+        format!("{name} / {}", mission.title)
     }
 }
 
@@ -364,7 +390,7 @@ pub fn render_environments(
     } else {
         match sub_tab {
             MachinesSubTab::Machines => render_machine_detail(session, &selected_env, bump, cx),
-            MachinesSubTab::PairedDevices => render_paired_devices(bump),
+            MachinesSubTab::PairedDevices => render_paired_devices(session, bump, cx),
             MachinesSubTab::Handoffs => render_handoffs(session, bump),
         }
     };
@@ -535,12 +561,8 @@ fn render_portrait_machine_selector(
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let envs = live_environments(session, "");
-    let current = session
-        .snapshot
-        .environments
-        .get(selected_env)
-        .or_else(|| envs.first().copied());
-    let current_name = current.map_or("Select machine".to_owned(), |e| e.name.clone());
+    let current = resolve_selected_environment(session, selected_env, &envs);
+    let current_name = current.map_or("No environments".to_owned(), |e| e.name.clone());
     let current_summary = current.map_or_else(String::new, |e| env_summary(session, e));
     let current_online = current.is_some_and(|e| e.stale_since.is_none());
 
@@ -700,11 +722,8 @@ fn render_master_list(
         .filter(|env| env.stale_since.is_some())
         .collect();
 
-    let active_id = if session.snapshot.environments.contains_key(selected_env) {
-        selected_env
-    } else {
-        envs.first().map_or("", |e| env_id_of(e))
-    };
+    let active_id =
+        resolve_selected_environment(session, selected_env, &envs).map_or("", env_id_of);
 
     let search_input = bound_input(
         SEARCH_INPUT_KEY,
@@ -781,9 +800,14 @@ fn render_master_list(
     }
 
     if envs.is_empty() {
+        let empty_copy = if session.snapshot.environments.is_empty() {
+            "No environments registered yet."
+        } else {
+            "No machines match your search."
+        };
         list = list.child(div().px(px(14.0)).py(px(10.0)).child(components::metadata(
             theme::size::CHROME_SMALL + bump,
-            "No machines match your search.",
+            empty_copy,
         )));
     }
 
@@ -876,12 +900,7 @@ fn render_machine_detail(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let envs = live_environments(session, "");
-    let Some(live_env) = session
-        .snapshot
-        .environments
-        .get(selected_env)
-        .or_else(|| envs.first().copied())
-    else {
+    let Some(live_env) = resolve_selected_environment(session, selected_env, &envs) else {
         return div()
             .flex()
             .flex_col()
@@ -1046,7 +1065,7 @@ fn render_machine_detail(
                         ))
                         .child(components::icon("arrow-right", 13.0, theme::MUTED))
                         .child(components::icon(
-                            if dest_id == ENV_LOCAL {
+                            if is_local_environment(session, &dest_id) {
                                 "shield-check"
                             } else {
                                 "network"
@@ -1230,7 +1249,7 @@ fn render_machine_detail(
         ));
     }
 
-    if dest_id != ENV_LOCAL {
+    if !is_local_environment(session, &dest_id) {
         action_row = action_row.child(components::disabled_cta(
             "env-revoke-machine-disabled",
             "Revoke",
@@ -1342,14 +1361,68 @@ fn render_machine_detail(
         .into_any_element()
 }
 
-fn render_paired_devices(bump: f32) -> AnyElement {
-    let devices: [(&str, &str, &str); 3] = [
-        ("MacBook Pro", "macos", "Active now"),
-        ("iPhone", "ios", "Last seen 2m ago"),
-        ("Pixel", "android", "Last seen 18m ago"),
-    ];
+fn ensure_paired_devices_fetched(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let env_id = session.snapshot.environment_id.clone();
+    let rev = session.snapshot.revision;
+    let key = (env_id.clone(), rev);
+    {
+        let mut st = ui_state().lock();
+        if st
+            .paired_devices_cache
+            .get(&env_id)
+            .is_some_and(|(r, _)| *r == rev)
+            || !st.paired_devices_fetching.insert(key.clone())
+        {
+            return;
+        }
+    }
+    let client = session.store.client();
+    let window = Some(v1::Window {
+        target: Some(v1::Target {
+            environment_id: env_id.clone(),
+            ..Default::default()
+        }),
+        page: Some(v1::PageRequest {
+            page_size: 100,
+            page_token: String::new(),
+        }),
+        ..Default::default()
+    });
+    let handle = session
+        .rt
+        .spawn(async move { client.list_devices(v1::ListDevicesRequest { window }).await });
+    cx.spawn(async move |this, cx| {
+        let result = handle.await;
+        let mut updated = false;
+        {
+            let mut st = ui_state().lock();
+            st.paired_devices_fetching.remove(&key);
+            if let Ok(Ok(resp)) = result {
+                st.paired_devices_cache.insert(env_id, (rev, resp.rows));
+                updated = true;
+            }
+        }
+        if updated {
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }
+    })
+    .detach();
+}
 
-    div()
+fn render_paired_devices(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    ensure_paired_devices_fetched(session, cx);
+    let devices: Vec<v1::Device> = ui_state()
+        .lock()
+        .paired_devices_cache
+        .get(&session.snapshot.environment_id)
+        .map(|(_, rows)| rows.clone())
+        .unwrap_or_default();
+
+    let mut body = div()
         .id("env-paired-scroll")
         .flex()
         .flex_col()
@@ -1361,61 +1434,113 @@ fn render_paired_devices(bump: f32) -> AnyElement {
         .child(components::section_label(format!(
             "PAIRED DEVICES · {}",
             devices.len()
-        )))
-        .children(devices.into_iter().map(|(label, platform, seen)| {
+        )));
+
+    if devices.is_empty() {
+        body = body.child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
                 .p(px(14.0))
                 .rounded(px(8.0))
                 .bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::CARD_EDGE)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    components::text(theme::size::CHROME + bump, theme::INK, label)
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    "No paired devices registered.",
+                )),
+        );
+    } else {
+        for (idx, device) in devices.into_iter().enumerate() {
+            let label = if device.label.trim().is_empty() {
+                device
+                    .r#ref
+                    .as_ref()
+                    .map(|r| r.id.clone())
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| format!("Device {}", idx + 1))
+            } else {
+                device.label.clone()
+            };
+            let platform = if device.platform_key.trim().is_empty() {
+                "unknown".to_owned()
+            } else {
+                device.platform_key.clone()
+            };
+            let seen = device.last_seen.as_ref().map_or_else(
+                || "Never seen".to_owned(),
+                |ts| format!("Last seen {}", format_proto_ts(ts.seconds, ts.nanos)),
+            );
+            let status_suffix = if device.revoked { " · Revoked" } else { "" };
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(14.0))
+                    .rounded(px(8.0))
+                    .bg(theme::PANEL)
+                    .border_1()
+                    .border_color(theme::CARD_EDGE)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        components::text(
+                                            theme::size::CHROME + bump,
+                                            theme::INK,
+                                            label.clone(),
+                                        )
                                         .font_weight(FontWeight::MEDIUM),
-                                )
-                                .child(components::mono(
-                                    theme::size::MONO_COUNTER + bump,
-                                    theme::MUTED,
-                                    format!("{platform} · {seen}"),
-                                )),
-                        )
-                        .child(components::disabled_cta(
-                            SharedString::from(format!("revoke-disabled-{label}")),
-                            "Revoke",
-                            DAEMON_LINK_RPC_UNAVAILABLE,
-                        )),
-                )
-        }))
-        .into_any_element()
+                                    )
+                                    .child(components::mono(
+                                        theme::size::MONO_COUNTER + bump,
+                                        theme::MUTED,
+                                        format!("{platform} · {seen}{status_suffix}"),
+                                    )),
+                            )
+                            .child(components::disabled_cta(
+                                SharedString::from(format!("revoke-disabled-{idx}-{label}")),
+                                "Revoke",
+                                DAEMON_LINK_RPC_UNAVAILABLE,
+                            )),
+                    ),
+            );
+        }
+    }
+
+    body.into_any_element()
 }
 
 fn render_handoffs(session: &DesktopSession, bump: f32) -> AnyElement {
     let active_thread = session
         .active_mission()
-        .map_or(session.active_mission_id.as_str(), |m| m.title.as_str())
+        .map(|m| m.title.as_str())
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| {
+            (!session.active_mission_id.trim().is_empty())
+                .then_some(session.active_mission_id.as_str())
+        })
+        .unwrap_or("None")
         .to_owned();
     let current_env = session
         .snapshot
         .environments
         .get(&session.snapshot.environment_id)
-        .map_or_else(
-            || session.snapshot.environment_id.clone(),
-            |e| e.name.clone(),
-        );
+        .map(|e| e.name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            (!session.snapshot.environment_id.trim().is_empty())
+                .then(|| session.snapshot.environment_id.clone())
+        })
+        .unwrap_or_else(|| "None".to_owned());
 
     div()
         .flex()
@@ -2118,29 +2243,29 @@ mod tests {
 
         let mut envs = BTreeMap::new();
         envs.insert(
-            ENV_STUDIO.to_owned(),
+            "env-remote-ts".to_owned(),
             v1::Environment {
                 r#ref: Some(v1::Ref {
                     kind: "environment".to_owned(),
-                    id: ENV_STUDIO.to_owned(),
+                    id: "env-remote-ts".to_owned(),
                     revision: 1,
-                    environment_id: ENV_STUDIO.to_owned(),
+                    environment_id: "env-remote-ts".to_owned(),
                 }),
-                name: "Studio".to_owned(),
+                name: "Workstation".to_owned(),
                 ..Default::default()
             },
         );
         let mut routes = BTreeMap::new();
         routes.insert(
-            "route-studio-ts".to_owned(),
+            "route-workstation-ts".to_owned(),
             v1::ConnectionRoute {
                 r#ref: Some(v1::Ref {
                     kind: "route".to_owned(),
-                    id: "route-studio-ts".to_owned(),
+                    id: "route-workstation-ts".to_owned(),
                     revision: 1,
-                    environment_id: ENV_STUDIO.to_owned(),
+                    environment_id: "env-remote-ts".to_owned(),
                 }),
-                environment_id: ENV_STUDIO.to_owned(),
+                environment_id: "env-remote-ts".to_owned(),
                 kind: Some(v1::ConnectionRouteKind::Tailscale as i32),
                 address: "100.64.0.12:7443".to_owned(),
                 preferred: true,
@@ -2178,7 +2303,7 @@ mod tests {
         let paired = tailscale_peer_state(&snap, "100.64.0.12", "");
         assert!(paired.is_paired());
         let (paired_copy, paired_badge) = tailscale_fingerprint_copy(&paired);
-        assert!(paired_copy.contains("Studio"));
+        assert!(paired_copy.contains("Workstation"));
         assert!(!paired_copy.contains("SHA256:9f4c"));
         assert_eq!(paired_badge.map(|(lbl, _)| lbl), Some("Linked"));
         assert_eq!(DAEMON_LINK_RPC_UNAVAILABLE, "Requires daemon link RPC");
@@ -2187,5 +2312,138 @@ mod tests {
             "Requires daemon link RPC"
         );
         assert!(direct_connect_disabled_reason(false, true).contains("TLS certificate"));
+    }
+
+    #[test]
+    fn default_ui_state_and_empty_snapshot_have_no_env_studio_or_atlas_defaults() {
+        let state = EnvUiState::default();
+        assert!(
+            state.selected_env.is_empty(),
+            "EnvUiState::default().selected_env must be empty, got {:?}",
+            state.selected_env
+        );
+        assert!(!state.selected_env.contains("studio"));
+        assert!(!state.selected_env.contains("ENV_STUDIO"));
+
+        let mission = v1::Mission {
+            r#ref: Some(v1::Ref {
+                kind: "mission".to_owned(),
+                id: "mission-usage".to_owned(),
+                revision: 1,
+                environment_id: String::new(),
+            }),
+            project_id: "proj-custom".to_owned(),
+            title: "Nightly sync".to_owned(),
+            ..Default::default()
+        };
+        let title = thread_display_title(&mission);
+        assert_eq!(title, "Custom / Nightly sync");
+        assert!(!title.contains("Atlas"));
+        assert!(!title.contains("Beacon"));
+    }
+
+    #[test]
+    fn environments_production_source_contains_no_atlas_or_env_studio_fixtures() {
+        let src = include_str!("environments.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for forbidden in [
+            "shadow::atlas",
+            "ENV_STUDIO",
+            "ENV_LOCAL",
+            "MISSION_USAGE",
+            "PROJECT_ATLAS",
+            "PROJECT_BEACON",
+            "MacBook Pro",
+            "iPhone",
+            "Pixel",
+        ] {
+            assert!(
+                !prod.contains(forbidden),
+                "production environments.rs must not contain {forbidden}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn environments_empty_and_live_stores_resolve_only_registered_machines(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use akort_client::{AkortStore, BackendMode, DeviceScope, MemoryDeviceStorage, connect};
+        use gpui::AppContext as _;
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let (store, shadow) = rt.block_on(async {
+            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
+            let scope = DeviceScope {
+                environment_id: "env-live-box".to_owned(),
+                principal_id: "owner-test".to_owned(),
+                device_id: "desktop-test".to_owned(),
+            };
+            let store = AkortStore::with_storage(
+                connected.client.clone(),
+                scope,
+                Arc::new(MemoryDeviceStorage::new()),
+            );
+            (store, connected.shadow)
+        });
+        let session = cx.new(|cx| {
+            DesktopSession::new(rt.clone(), store, shadow, "live", String::new(), false, cx)
+        });
+
+        // Empty store returns zero environments and no fallback selection.
+        session.read_with(cx, |s, _| {
+            let envs = live_environments(s, "");
+            assert!(envs.is_empty());
+            assert!(resolve_selected_environment(s, "", &envs).is_none());
+            assert!(resolve_selected_environment(s, "env-studio", &envs).is_none());
+        });
+
+        // Adding live environments resolves only registered machines and threads.
+        session.update(cx, |s, _| {
+            let mut snap = (*s.snapshot).clone();
+            snap.environment_id = "env-live-box".to_owned();
+            snap.environments = Arc::new(BTreeMap::from([(
+                "env-live-box".to_owned(),
+                v1::Environment {
+                    r#ref: Some(v1::Ref {
+                        kind: "environment".to_owned(),
+                        id: "env-live-box".to_owned(),
+                        revision: 1,
+                        environment_id: "env-live-box".to_owned(),
+                    }),
+                    name: "Build Box".to_owned(),
+                    latency_ms: Some(4),
+                    ..Default::default()
+                },
+            )]));
+            s.snapshot = Arc::new(snap);
+        });
+
+        session.read_with(cx, |s, _| {
+            let envs = live_environments(s, "");
+            assert_eq!(envs.len(), 1);
+            let selected = resolve_selected_environment(s, "", &envs).expect("live env");
+            assert_eq!(selected.name, "Build Box");
+            assert_eq!(env_transport_label(s, "env-live-box"), "Local");
+
+            let mission = v1::Mission {
+                r#ref: Some(v1::Ref {
+                    kind: "mission".to_owned(),
+                    id: "mission-usage".to_owned(),
+                    revision: 1,
+                    environment_id: String::new(),
+                }),
+                ..Default::default()
+            };
+            assert_eq!(thread_environment_id(s, &mission), "env-live-box");
+        });
     }
 }

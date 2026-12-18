@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use akort_client::shadow::atlas::{AGENT_EVENTS, AGENT_MAP_VIEW, AGENT_REPLAY_TESTS};
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, EntityId, FontWeight, Global, InteractiveElement,
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
@@ -39,7 +38,7 @@ struct PaneModel {
     reconnecting_attempt: Option<u32>,
     stage: String,
     snippet: String,
-    thoughts: String,
+    thoughts: Option<String>,
     command_chip: String,
 }
 
@@ -55,98 +54,167 @@ fn can_submit_pane_draft(text: &str) -> bool {
     !text.trim().is_empty()
 }
 
-fn steer_mode_label(agent_id: &str) -> &'static str {
-    match agent_id {
-        AGENT_REPLAY_TESTS | "agent-privacy-review" => "Restart & steer",
-        _ => "Live steer",
-    }
-}
-
-fn resolve_harness_account(session: &DesktopSession, agent_id: &str) -> String {
-    if let Some(pin) = session.snapshot.pins.get(agent_id) {
-        let account = session
-            .snapshot
-            .accounts
-            .get(&pin.account_key)
-            .map(|a| a.label.as_str());
-        if let Some(name) = account {
-            return format!("{} · {name}", display_harness(&pin.account_key));
+fn steer_mode_label(state: AgentState) -> &'static str {
+    match state {
+        AgentState::Running | AgentState::NeedsYou | AgentState::Waiting => "Live steer",
+        AgentState::Queued | AgentState::Done | AgentState::Stopped | AgentState::Failed => {
+            "Restart & steer"
         }
-        return pin.account_key.clone();
-    }
-    match agent_id {
-        AGENT_MAP_VIEW => "Codex · North".to_owned(),
-        AGENT_EVENTS => "Claude · Team".to_owned(),
-        AGENT_REPLAY_TESTS => "OpenCode · Lab".to_owned(),
-        "agent-privacy-review" => "Antigravity · Work".to_owned(),
-        "agent-location-stream" => "Codex · North".to_owned(),
-        "agent-client" => "Claude · Team".to_owned(),
-        _ => "Codex · North".to_owned(),
     }
 }
 
-fn display_harness(account_key: &str) -> &'static str {
-    if account_key.starts_with("claude") {
-        "Claude"
-    } else if account_key.starts_with("opencode") {
-        "OpenCode"
-    } else if account_key.starts_with("antigravity") {
-        "Antigravity"
-    } else if account_key.starts_with("local") {
-        "Local /v1"
+fn resolve_harness_account(session: &DesktopSession, agent: &v1::Agent, agent_id: &str) -> String {
+    let pin = agent
+        .pin_ref
+        .as_ref()
+        .and_then(|r| session.snapshot.pins.get(&r.id))
+        .or_else(|| session.snapshot.pins.get(agent_id))
+        .or_else(|| {
+            session
+                .snapshot
+                .pins
+                .values()
+                .find(|pin| pin.agent_id == agent_id)
+        });
+    if let Some(pin) = pin {
+        if let Some(account) = session.snapshot.accounts.get(&pin.account_key) {
+            let harness = session
+                .snapshot
+                .harnesses
+                .get(&account.harness_key)
+                .map(|h| h.label.as_str())
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| display_harness(&account.harness_key, &pin.account_key));
+            if !account.label.trim().is_empty() {
+                return format!("{harness} · {}", account.label);
+            }
+            return harness.to_owned();
+        }
+        if !pin.account_key.trim().is_empty() {
+            return pin.account_key.clone();
+        }
+        if let Some(route) = pin.route.as_ref() {
+            if !route.model_key.trim().is_empty() {
+                return route.model_key.clone();
+            }
+            if !route.harness_key.trim().is_empty() {
+                return route.harness_key.clone();
+            }
+        }
+    }
+    "Unassigned route".to_owned()
+}
+
+fn display_harness<'a>(harness_key: &'a str, account_key: &'a str) -> &'a str {
+    let key = if !harness_key.trim().is_empty() {
+        harness_key
     } else {
+        account_key
+    };
+    if key.starts_with("claude") {
+        "Claude"
+    } else if key.starts_with("opencode") {
+        "OpenCode"
+    } else if key.starts_with("antigravity") {
+        "Antigravity"
+    } else if key.starts_with("local") {
+        "Local /v1"
+    } else if key.starts_with("codex") {
         "Codex"
+    } else if !key.trim().is_empty() {
+        key
+    } else {
+        "Unassigned"
     }
 }
 
 fn stage_label(stage_ref: Option<&v1::Ref>) -> String {
     let Some(r) = stage_ref else {
-        return "Build".to_owned();
+        return "Unstaged".to_owned();
     };
-    let tail = r.id.rsplit('-').next().unwrap_or("build");
+    let tail = r.id.rsplit('-').next().unwrap_or("");
     let mut chars = tail.chars();
     match chars.next() {
         Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-        None => "Build".to_owned(),
+        None => "Unstaged".to_owned(),
     }
 }
 
-fn default_snippet(agent_id: &str, title: &str) -> (&'static str, &'static str, &'static str) {
-    match agent_id {
-        AGENT_MAP_VIEW => (
-            "Binding courier pin interpolation to the 5s position feed and keeping the fallback marker crisp during reconnects.",
-            "Checking whether marker jitter drops below 2px when frames arrive out of order on flaky cellular.",
-            "1 command · 06:43",
-        ),
-        AGENT_EVENTS => (
-            "Streaming PositionEvent deltas on atlas-api with monotonic sequence checks and zero duplicate emits.",
-            "Validating backpressure watermark before widening the batch window to 250ms.",
-            "1 command · 04:18",
-        ),
-        AGENT_REPLAY_TESTS => (
-            "Queued behind Studio GPU slot to run the 8-case offline courier replay fixture against head b21a4dc.",
-            "Waiting for map snapshot approval so golden frames can be compared.",
-            "1 command · 02:11",
-        ),
-        "agent-location-stream" => (
-            "Paused for owner input on refresh cadence before wiring the background stream heartbeat.",
-            "Comparing 5s battery budget against 15s courier ETA drift.",
-            "1 command · 05:09",
-        ),
-        "agent-client" => (
-            "Waiting on Location stream contract confirmation before landing the fallback marker hotfix.",
-            "Keeping the client subscription hook isolated from transport retries.",
-            "1 command · 03:27",
-        ),
-        _ => (
-            if title == "Privacy review" {
-                "Auditing courier telemetry payloads to ensure PII stays stripped before offline log capture."
-            } else {
-                "Active turn in progress against the current thread stage."
-            },
-            "Reviewing latest diff hunks and verifying scope invariants.",
-            "1 command · 01:52",
-        ),
+fn latest_transcript_snippet(session: &DesktopSession, thread_id: &str) -> String {
+    session
+        .snapshot
+        .transcript
+        .values()
+        .rev()
+        .filter(|item| item.thread_id == thread_id)
+        .find_map(|item| match &item.body {
+            Some(v1::transcript_item::Body::Text(seg)) if !seg.text.trim().is_empty() => {
+                Some(seg.text.clone())
+            }
+            Some(v1::transcript_item::Body::Tool(tool)) if !tool.summary.trim().is_empty() => {
+                Some(format!("{}: {}", tool.tool_key, tool.summary))
+            }
+            Some(v1::transcript_item::Body::Marker(marker)) if !marker.label.trim().is_empty() => {
+                Some(marker.label.clone())
+            }
+            Some(v1::transcript_item::Body::Spawn(spawn)) if !spawn.title.trim().is_empty() => {
+                Some(format!("Spawned {}", spawn.title))
+            }
+            Some(v1::transcript_item::Body::Approval(approval))
+                if !approval.summary.trim().is_empty() =>
+            {
+                Some(approval.summary.clone())
+            }
+            Some(v1::transcript_item::Body::Handoff(handoff))
+                if !handoff.to_account_key.trim().is_empty() =>
+            {
+                Some(format!("Handed off to {}", handoff.to_account_key))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| "No transcript output yet.".to_owned())
+}
+
+fn latest_thought_notes(session: &DesktopSession, thread_id: &str) -> Option<String> {
+    session
+        .snapshot
+        .transcript
+        .values()
+        .rev()
+        .filter(|item| item.thread_id == thread_id)
+        .find_map(|item| match &item.body {
+            Some(v1::transcript_item::Body::Marker(marker)) if !marker.label.trim().is_empty() => {
+                Some(marker.label.clone())
+            }
+            Some(v1::transcript_item::Body::Tool(tool)) if !tool.summary.trim().is_empty() => {
+                Some(format!("{} · {}", tool.tool_key, tool.summary))
+            }
+            _ => None,
+        })
+}
+
+fn pane_activity_chip(session: &DesktopSession, thread_id: &str) -> String {
+    let tool_count = session
+        .snapshot
+        .transcript
+        .values()
+        .filter(|item| {
+            item.thread_id == thread_id
+                && matches!(item.body, Some(v1::transcript_item::Body::Tool(_)))
+        })
+        .count();
+    let queued_count = session
+        .snapshot
+        .queue
+        .values()
+        .filter(|item| item.thread_id == thread_id)
+        .count();
+    let tool_word = if tool_count == 1 { "tool" } else { "tools" };
+    match (tool_count, queued_count) {
+        (0, 0) => "No tool calls yet".to_owned(),
+        (t, 0) => format!("{t} {tool_word}"),
+        (0, q) => format!("{q} queued"),
+        (t, q) => format!("{t} {tool_word} · {q} queued"),
     }
 }
 
@@ -164,40 +232,39 @@ fn filter_pinned_ids_for_thread(
 }
 
 fn build_pane_models(session: &DesktopSession, mission_id: &str) -> Vec<PaneModel> {
+    if mission_id.is_empty() || session.snapshot.agents.is_empty() {
+        return Vec::new();
+    }
     let ids = filter_pinned_ids_for_thread(&session.pinned_grid_ids, mission_id, |id| {
         session.mission_id_for_agent(id)
     });
     ids.into_iter()
-        .map(|id| {
-            let agent = session.agent(&id);
-            let title = agent.map_or_else(|| id.clone(), |a| a.title.clone());
-            let role_key = agent.map_or_else(|| "lead".to_owned(), |a| a.role_key.clone());
-            let state = agent
-                .and_then(DesktopSession::agent_state)
-                .unwrap_or(AgentState::Running);
-            let reconnecting_attempt = agent.and_then(|a| {
-                theme::reconnecting_overlay(state, a.overlay.as_ref())
-                    .map(|_| a.overlay.as_ref().map_or(1, |o| o.attempt))
-            });
-            let thread_id = agent.map_or_else(|| format!("thread-{id}"), |a| a.thread_id.clone());
-            let live_snippet = session
-                .snapshot
-                .transcript
-                .values()
-                .rev()
-                .find(|item| item.thread_id == thread_id)
-                .and_then(|item| match &item.body {
-                    Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text.clone()),
-                    _ => None,
-                });
-            let (fallback_snippet, thoughts, command_chip) = default_snippet(&id, &title);
-            let steer_label = steer_mode_label(&id);
-            PaneModel {
-                harness_account: resolve_harness_account(session, &id),
-                stage: stage_label(agent.and_then(|a| a.stage_ref.as_ref())),
-                snippet: live_snippet.unwrap_or_else(|| fallback_snippet.to_owned()),
-                thoughts: thoughts.to_owned(),
-                command_chip: command_chip.to_owned(),
+        .filter_map(|id| {
+            let agent = session.agent(&id)?;
+            let title = if agent.title.trim().is_empty() {
+                id.clone()
+            } else {
+                agent.title.clone()
+            };
+            let role_key = if agent.role_key.trim().is_empty() {
+                "worker".to_owned()
+            } else {
+                agent.role_key.clone()
+            };
+            let state = DesktopSession::agent_state(agent).unwrap_or(AgentState::Waiting);
+            let reconnecting_attempt = theme::reconnecting_overlay(state, agent.overlay.as_ref())
+                .map(|_| agent.overlay.as_ref().map_or(1, |o| o.attempt));
+            let thread_id = agent.thread_id.clone();
+            let snippet = latest_transcript_snippet(session, &thread_id);
+            let thoughts = latest_thought_notes(session, &thread_id);
+            let command_chip = pane_activity_chip(session, &thread_id);
+            let steer_label = steer_mode_label(state);
+            Some(PaneModel {
+                harness_account: resolve_harness_account(session, agent, &id),
+                stage: stage_label(agent.stage_ref.as_ref()),
+                snippet,
+                thoughts,
+                command_chip,
                 id,
                 thread_id,
                 title,
@@ -205,28 +272,14 @@ fn build_pane_models(session: &DesktopSession, mission_id: &str) -> Vec<PaneMode
                 steer_label,
                 state,
                 reconnecting_attempt,
-            }
+            })
         })
         .collect()
 }
 
 fn next_unpinned_agent(session: &DesktopSession, mission_id: &str) -> Option<String> {
-    let preferred = [
-        AGENT_MAP_VIEW,
-        AGENT_EVENTS,
-        AGENT_REPLAY_TESTS,
-        "agent-location-stream",
-        "agent-client",
-        "agent-quality",
-        "agent-route-replay",
-    ];
-    for id in preferred {
-        if session.snapshot.agents.contains_key(id)
-            && session.mission_id_for_agent(id) == mission_id
-            && !session.pinned_grid_ids.iter().any(|p| p == id)
-        {
-            return Some(id.to_owned());
-        }
+    if mission_id.is_empty() {
+        return None;
     }
     session
         .snapshot
@@ -239,20 +292,10 @@ fn next_unpinned_agent(session: &DesktopSession, mission_id: &str) -> Option<Str
 }
 
 fn thread_agent_ids(session: &DesktopSession, mission_id: &str) -> Vec<String> {
-    let mut ids = Vec::new();
-    let preferred = [
-        AGENT_MAP_VIEW,
-        AGENT_EVENTS,
-        AGENT_REPLAY_TESTS,
-        "agent-location-stream",
-    ];
-    for id in preferred {
-        if session.snapshot.agents.contains_key(id)
-            && session.mission_id_for_agent(id) == mission_id
-        {
-            ids.push(id.to_owned());
-        }
+    if mission_id.is_empty() {
+        return Vec::new();
     }
+    let mut ids = Vec::new();
     for id in session.snapshot.agents.keys() {
         if ids.len() >= MAX_GRID_PINS {
             break;
@@ -507,12 +550,6 @@ fn render_grid_inner(
     };
     let focused_id = active_focus_candidate
         .filter(|id| panes.iter().any(|p| &p.id == id))
-        .or_else(|| {
-            panes
-                .iter()
-                .find(|p| p.id == AGENT_MAP_VIEW)
-                .map(|p| p.id.clone())
-        })
         .or_else(|| panes.first().map(|p| p.id.clone()));
 
     let can_pin = pin_count < MAX_GRID_PINS && next_unpinned_agent(session, mission_id).is_some();
@@ -991,7 +1028,7 @@ fn render_pane(
             pane.command_chip.clone(),
         ));
 
-    let command_row = if focused {
+    let command_row = if focused && pane.thoughts.is_some() {
         let thoughts_id = agent_id.clone();
         div()
             .flex()
@@ -1027,9 +1064,9 @@ fn render_pane(
                     })
                     .cursor_pointer()
                     .child(if thoughts_open {
-                        "Thoughts · Hide"
+                        "Activity · Hide"
                     } else {
-                        "Thoughts"
+                        "Activity"
                     })
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
@@ -1065,7 +1102,10 @@ fn render_pane(
         )
         .child(command_row);
 
-    if focused && thoughts_open {
+    if focused
+        && thoughts_open
+        && let Some(notes) = pane.thoughts.as_ref()
+    {
         body = body.child(
             div()
                 .p(px(8.0))
@@ -1075,7 +1115,7 @@ fn render_pane(
                 .border_color(theme::LINE)
                 .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
                 .text_color(theme::TERTIARY)
-                .child(pane.thoughts.clone()),
+                .child(notes.clone()),
         );
     }
 
@@ -1349,9 +1389,35 @@ mod tests {
 
     #[test]
     fn steer_mode_labels_use_human_copy() {
-        assert_eq!(steer_mode_label(AGENT_MAP_VIEW), "Live steer");
-        assert_eq!(steer_mode_label(AGENT_REPLAY_TESTS), "Restart & steer");
-        assert_eq!(steer_mode_label("agent-privacy-review"), "Restart & steer");
+        assert_eq!(steer_mode_label(AgentState::Running), "Live steer");
+        assert_eq!(steer_mode_label(AgentState::NeedsYou), "Live steer");
+        assert_eq!(steer_mode_label(AgentState::Queued), "Restart & steer");
+        assert_eq!(steer_mode_label(AgentState::Done), "Restart & steer");
+    }
+
+    #[test]
+    fn grid_production_source_contains_no_atlas_or_codex_north_fixtures() {
+        let src = include_str!("grid.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for forbidden in [
+            "shadow::atlas",
+            "Atlas",
+            "atlas-api",
+            "Codex · North",
+            "Codex-North",
+            "Claude · Team",
+            "OpenCode · Lab",
+            "Antigravity · Work",
+            "AGENT_MAP_VIEW",
+            "AGENT_EVENTS",
+            "AGENT_REPLAY_TESTS",
+            "b21a4dc",
+        ] {
+            assert!(
+                !prod.contains(forbidden),
+                "production grid.rs must not contain {forbidden}"
+            );
+        }
     }
 
     #[test]
@@ -1367,7 +1433,9 @@ mod tests {
     ) {
         use std::sync::Arc;
 
-        use akort_client::shadow::atlas::{AGENT_CLIENT, ENV_LOCAL, MISSION_LIVE, THREAD_MAP_VIEW};
+        use akort_client::shadow::atlas::{
+            AGENT_CLIENT, AGENT_MAP_VIEW, ENV_LOCAL, MISSION_LIVE, THREAD_MAP_VIEW,
+        };
         use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
         use gpui::AppContext as _;
 
@@ -1501,6 +1569,175 @@ mod tests {
                 );
             }
             assert_eq!(s.selected_agent_id.as_deref(), Some(AGENT_CLIENT));
+        });
+    }
+
+    #[gpui::test]
+    fn grid_empty_and_live_store_never_emit_atlas_or_codex_north_fixtures(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use akort_client::{AkortStore, BackendMode, DeviceScope, MemoryDeviceStorage, connect};
+        use gpui::AppContext as _;
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let (store, shadow) = rt.block_on(async {
+            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
+            let scope = DeviceScope {
+                environment_id: "env-live-test".to_owned(),
+                principal_id: "owner-test".to_owned(),
+                device_id: "desktop-test".to_owned(),
+            };
+            let store = AkortStore::with_storage(
+                connected.client.clone(),
+                scope,
+                Arc::new(MemoryDeviceStorage::new()),
+            );
+            (store, connected.shadow)
+        });
+        let session = cx.new(|cx| {
+            DesktopSession::new(rt.clone(), store, shadow, "live", String::new(), false, cx)
+        });
+
+        session.update(cx, |s, _| {
+            let mut snap = (*s.snapshot).clone();
+            snap.agents = Arc::new(BTreeMap::from([(
+                "agent-worker-1".to_owned(),
+                v1::Agent {
+                    r#ref: Some(v1::Ref {
+                        kind: "agent".to_owned(),
+                        id: "agent-worker-1".to_owned(),
+                        revision: 1,
+                        environment_id: "env-live-test".to_owned(),
+                    }),
+                    title: "Worker One".to_owned(),
+                    thread_id: "thread-worker-1".to_owned(),
+                    role_key: "worker".to_owned(),
+                    state: Some(v1::AgentState::Running as i32),
+                    ..Default::default()
+                },
+            )]));
+            snap.missions = Arc::new(BTreeMap::from([(
+                "mission-live-1".to_owned(),
+                v1::Mission {
+                    r#ref: Some(v1::Ref {
+                        kind: "mission".to_owned(),
+                        id: "mission-live-1".to_owned(),
+                        revision: 1,
+                        environment_id: "env-live-test".to_owned(),
+                    }),
+                    root_id: "agent-worker-1".to_owned(),
+                    title: "Real Mission".to_owned(),
+                    ..Default::default()
+                },
+            )]));
+            s.snapshot = Arc::new(snap);
+            s.active_mission_id = "mission-live-1".to_owned();
+            s.pinned_grid_ids = vec!["agent-worker-1".to_owned()];
+        });
+
+        session.read_with(cx, |s, _| {
+            let empty_panes = build_pane_models(s, "");
+            assert!(empty_panes.is_empty());
+
+            let panes = build_pane_models(s, "mission-live-1");
+            assert_eq!(panes.len(), 1);
+            let pane = &panes[0];
+            assert_eq!(pane.harness_account, "Unassigned route");
+            assert_eq!(pane.snippet, "No transcript output yet.");
+            assert_eq!(pane.thoughts, None);
+            assert_eq!(pane.command_chip, "No tool calls yet");
+            for forbidden in [
+                "Codex · North",
+                "Codex-North",
+                "Claude · Team",
+                "OpenCode · Lab",
+                "Atlas",
+                "atlas-api",
+                "b21a4dc",
+                "1 command ·",
+            ] {
+                assert!(!pane.harness_account.contains(forbidden));
+                assert!(!pane.snippet.contains(forbidden));
+                assert!(!pane.command_chip.contains(forbidden));
+            }
+        });
+
+        // Adding real pin, account, transcript, tool call, and queue item projects live data.
+        session.update(cx, |s, _| {
+            let mut snap = (*s.snapshot).clone();
+            snap.accounts = Arc::new(BTreeMap::from([(
+                "acct-live".to_owned(),
+                v1::Account {
+                    harness_key: "claude".to_owned(),
+                    label: "Work Primary".to_owned(),
+                    ..Default::default()
+                },
+            )]));
+            snap.pins = Arc::new(BTreeMap::from([(
+                "agent-worker-1".to_owned(),
+                v1::Pin {
+                    agent_id: "agent-worker-1".to_owned(),
+                    account_key: "acct-live".to_owned(),
+                    ..Default::default()
+                },
+            )]));
+            snap.transcript = Arc::new(BTreeMap::from([
+                (
+                    "t-1".to_owned(),
+                    v1::TranscriptItem {
+                        thread_id: "thread-worker-1".to_owned(),
+                        ordinal: 1,
+                        body: Some(v1::transcript_item::Body::Tool(v1::ToolSummary {
+                            tool_key: "cargo_test".to_owned(),
+                            summary: "4 tests passed".to_owned(),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "t-2".to_owned(),
+                    v1::TranscriptItem {
+                        thread_id: "thread-worker-1".to_owned(),
+                        ordinal: 2,
+                        body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                            text: "Verified scheduler queue invariants.".to_owned(),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                ),
+            ]));
+            snap.queue = Arc::new(BTreeMap::from([(
+                "q-1".to_owned(),
+                v1::QueueItem {
+                    thread_id: "thread-worker-1".to_owned(),
+                    text_preview: "Next check".to_owned(),
+                    ..Default::default()
+                },
+            )]));
+            s.snapshot = Arc::new(snap);
+        });
+
+        session.read_with(cx, |s, _| {
+            let panes = build_pane_models(s, "mission-live-1");
+            assert_eq!(panes.len(), 1);
+            let pane = &panes[0];
+            assert_eq!(pane.harness_account, "Claude · Work Primary");
+            assert_eq!(pane.snippet, "Verified scheduler queue invariants.");
+            assert_eq!(
+                pane.thoughts.as_deref(),
+                Some("cargo_test · 4 tests passed")
+            );
+            assert_eq!(pane.command_chip, "1 tool · 1 queued");
         });
     }
 }
