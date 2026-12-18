@@ -1013,7 +1013,7 @@ pub(in crate::mcp::tools) mod tests {
                     ..Default::default()
                 });
                 tx.put(v1::StageCheck {
-                    r#ref: Some(tx.make_ref("stage_checks", "chk-second", 3)),
+                    r#ref: Some(tx.make_ref("stage_checks", "chk-a", 3)),
                     stage_id: "stage-a".into(),
                     ordinal: 2,
                     name: "mark_done gate".into(),
@@ -1023,7 +1023,7 @@ pub(in crate::mcp::tools) mod tests {
                     ..Default::default()
                 });
                 tx.put(v1::StageCheck {
-                    r#ref: Some(tx.make_ref("stage_checks", "chk-first", 2)),
+                    r#ref: Some(tx.make_ref("stage_checks", "chk-z", 2)),
                     stage_id: "stage-a".into(),
                     ordinal: 1,
                     name: "pre-delegate".into(),
@@ -1062,7 +1062,7 @@ pub(in crate::mcp::tools) mod tests {
         assert_eq!(
             checks[0],
             json!({
-                "check_id": "chk-first",
+                "check_id": "chk-z",
                 "stage_id": "stage-a",
                 "name": "pre-delegate",
                 "ordinal": 1,
@@ -1076,7 +1076,7 @@ pub(in crate::mcp::tools) mod tests {
         assert_eq!(
             checks[1],
             json!({
-                "check_id": "chk-second",
+                "check_id": "chk-a",
                 "stage_id": "stage-a",
                 "name": "mark_done gate",
                 "ordinal": 2,

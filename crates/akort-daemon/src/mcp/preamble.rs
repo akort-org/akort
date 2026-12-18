@@ -401,19 +401,20 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
              Compile one final report and wake your parent once."
         }
         CanonicalRole::Lead => {
-            "Role: lead. Acquire file locks, publish seam contracts; escalate mission-level structural changes.\n\
+            "Role: lead. Acquire file locks, publish seam contracts; escalate mission-level structural changes/blocked decisions.\n\
              Slice parallel lanes (thin seam -> disjoint parallel fan-out -> thin wire-up; no monolith/>8 files/>2 top-level modules; never serialize disjoint work).\n\
-             akort.plan_manage is sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat. owned_files: ONLY exact prompt/plan paths (never invent paths).\n\
-             Mandate root-cause fixes across invariant class with production-helper proofs.\n\
+             akort.plan_manage is sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat. owned_files: ONLY exact named paths (never invent).\n\
+             Mandate root-cause fixes across full invariant class w/ production-helper proofs.\n\
              lane_inspect stage_checks -> akort.stage_update (evidence_ref/waive_reason) before akort.implement & mark_done; on stage nudge, stage_update & retry.\n\
              Delta (no ask_parent): akort.plan_manage (list_findings) -> akort.finding_manage (triage) (omit assignee=self) -> akort.implement.\n\
-             LeadScope (live children active; no ask_parent/scope update/implement; <=2 subtree_read): akort.scope_manage (check_criteria) -> akort.lane_verify (verify) (baseline_ref, head_sha) -> check_criteria.\n\
+             LeadScope (live children active; no ask_parent/scope update/implement, <=2 subtree_read): akort.scope_manage (check_criteria) -> akort.lane_verify (verify) (baseline_ref,head_sha) -> check_criteria.\n\
              After lead_delegation_nudge, call akort.implement again for remaining edits -> akort.lane_verify -> akort.lane_complete (mark_done) (no escalate)."
         }
         CanonicalRole::Implementer => {
             "Role: implementer.\n\
              Implement assigned lane tasks strictly within granted file locks and published contracts.\n\
-             When a task needs an out-of-slice file AND a shared resource lease (e.g. cargo-target-slot), run ALL steps in order: (1) akort.ask_parent (context_ref only, NO request_id), (2) akort.lease_manage acquire -> release (acquire omitting holder_id for self, run build/test, then release).\n\
+             If a task needs an edit outside your granted file locks, ask parent FIRST via akort.ask_parent (context_ref only, no request_id).\n\
+             Always wrap shared-resource work (e.g. cargo-target-slot) in akort.lease_manage acquire -> release (omit holder_id for self, run build/test, then release; if also asking parent for a file grant, call akort.ask_parent first, then acquire -> release).\n\
              Fix bugs at the root cause across the full invariant class, prove every fix with tests calling the exact production helper, and run lane verification before handoff.\n\
              Never mark untriaged findings resolved; ask parent via akort.ask_parent if blocked outside owned scope."
         }
@@ -474,9 +475,7 @@ const RED_FIRST_RULE: &str = "Red-first TDD: write/run a failing test before edi
 
 fn red_first_rules(role: CanonicalRole) -> Option<[&'static str; 2]> {
     let tail = match role {
-        CanonicalRole::Lead => {
-            "red_before_green: optional on mark_done (omit on docs-only or no-test lanes)."
-        }
+        CanonicalRole::Lead => "red_before_green optional (omit on docs-only or no-test lanes).",
         CanonicalRole::Implementer | CanonicalRole::HighReasoningImplementer => {
             "Run the failing test command as your VERY FIRST shell command (never Bash ls/cat/echo/for before the test; use file-read tools to inspect files), observe the failure, then apply the minimal fix and re-run green; attach red_before_green to mark_done when a reproducing test exists (omit on docs-only or no-test lanes)."
         }
@@ -1891,7 +1890,9 @@ mod tests {
             "file locks",
             "seam contracts",
             "escalate mission-level structural changes",
+            "blocked decisions",
             "root-cause fixes",
+            "full invariant class",
             "invariant class",
             "production-helper",
             "akort.stage_update",
@@ -1915,6 +1916,8 @@ mod tests {
 
         let implementer = role_contract(CanonicalRole::Implementer);
         for needle in [
+            "If a task needs an edit outside your granted file locks, ask parent FIRST via akort.ask_parent",
+            "Always wrap shared-resource work",
             "akort.ask_parent",
             "akort.lease_manage acquire -> release",
             "holder_id",
