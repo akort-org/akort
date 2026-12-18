@@ -6,11 +6,11 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use akort_client::shadow::atlas::{
-    ACCOUNT_NORTH, AGENT_EVENTS, AGENT_MAP_VIEW, ENV_LOCAL, ENV_STUDIO, HARNESS_ANTIGRAVITY,
-    HARNESS_CLAUDE, HARNESS_CODEX, HARNESS_LOCAL_V1, MODEL_CLAUDE_OPUS, MODEL_GPT5, MODEL_NEON,
-    MODEL_QWEN, POOL_ANTIGRAVITY, POOL_CLAUDE, POOL_CODEX_ATLAS, POOL_STUDIO_GPU,
+    ACCOUNT_NORTH, AGENT_EVENTS, AGENT_MAP_VIEW, ENV_LOCAL, HARNESS_ANTIGRAVITY, HARNESS_CLAUDE,
+    HARNESS_CODEX, HARNESS_LOCAL_V1,
 };
-use akort_client::{DelegationEfficiency, ScenarioInput, StoreSnapshot};
+use akort_client::{Command, DelegationEfficiency, ScenarioInput, StoreSnapshot};
+use chrono::DateTime;
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, CursorStyle, Div, EmptyView, Entity,
     EntityId, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -20,7 +20,9 @@ use parking_lot::Mutex;
 
 use crate::components;
 use crate::layout::{LayoutRects, MANAGEMENT_LIST_W};
-use crate::session::{DesktopSession, ManagementView, PanelTab, RoutingTab};
+use crate::session::{
+    DesktopSession, ManagementView, PanelTab, ReceiptOutcome, RoutingTab, classify_receipt,
+};
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme::{self, Token};
 use crate::v1;
@@ -60,29 +62,92 @@ enum UsageScope {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum McpPermission {
-    Allow,
-    Ask,
-    Deferred,
-}
-
-impl McpPermission {
-    const ALL: [Self; 3] = [Self::Allow, Self::Ask, Self::Deferred];
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Allow => "Allow",
-            Self::Ask => "Ask",
-            Self::Deferred => "Deferred",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PoolsSubTab {
     Overview,
     PinnedSubagents,
     HandoffLog,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteHistoryRow {
+    pub event_id: String,
+    pub agent_id: String,
+    pub agent_label: String,
+    pub kind_label: &'static str,
+    pub timestamp_label: String,
+    pub summary: String,
+    pub badge: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerRow {
+    pub server_key: String,
+    pub label: String,
+    pub transport_label: String,
+    pub tool_count: u64,
+    pub state_label: &'static str,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedMcpServers {
+    loaded_env_id: Option<String>,
+    in_flight: bool,
+    fetch_seq: u64,
+    fetch_count: u64,
+    rows: Vec<v1::McpServer>,
+    fetch_error: Option<String>,
+    toggle_error: Option<String>,
+    pending_toggles: HashSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AddSourceSubmissionState {
+    #[default]
+    Idle,
+    Pending {
+        request_seq: u64,
+        source_id: String,
+    },
+    Succeeded {
+        source_id: String,
+        harness_key: String,
+        kind: v1::AccountSourceKind,
+        message: String,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+struct AddSourceSubmissionEntry {
+    req_seq: u64,
+    state: AddSourceSubmissionState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LocalLoginUiState {
+    #[default]
+    Idle,
+    Launching {
+        request_seq: u64,
+        target_label: String,
+    },
+    Launched {
+        target_label: String,
+        session_id: String,
+    },
+    Failed {
+        target_label: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+struct LocalLoginEntry {
+    req_seq: u64,
+    state: LocalLoginUiState,
 }
 
 #[derive(Debug, Clone)]
@@ -122,7 +187,7 @@ impl Default for PolicyDraft {
             dirty: false,
             chain_dirty: false,
             primary_in_chain: true,
-            chain: default_chain(),
+            chain: Vec::new(),
             on_macro_quota: true,
             outage_after_secs: Some(60),
             on_model_error: true,
@@ -172,7 +237,7 @@ struct RoutingUiState {
     pool_exhaust_tier1: bool,
     dev_sim_open: bool,
     usage_scope: UsageScope,
-    mcp_permissions: [McpPermission; 4],
+    mcp_servers_cache: HashMap<EntityId, CachedMcpServers>,
     pi_enabled: bool,
     roi_fetch: Option<RoiFetch>,
     roi_drawer_open: bool,
@@ -181,8 +246,7 @@ struct RoutingUiState {
     add_source_panel_open: bool,
     add_source_kind: v1::AccountSourceKind,
     add_source_harness: String,
-    add_source_error: Option<String>,
-    add_source_notice: Option<String>,
+    add_source_submissions: HashMap<EntityId, AddSourceSubmissionEntry>,
     add_source_id: String,
     add_source_label: String,
     add_source_upstream: String,
@@ -190,6 +254,7 @@ struct RoutingUiState {
     add_source_secret_ref: String,
     add_source_secret_scheme: Option<String>,
     add_source_subscribed: HashSet<EntityId>,
+    local_login_states: HashMap<EntityId, LocalLoginEntry>,
     cooldown_tickers: HashMap<EntityId, CooldownTickerState>,
 }
 
@@ -222,12 +287,7 @@ impl Default for RoutingUiState {
             pool_exhaust_tier1: true,
             dev_sim_open: false,
             usage_scope: UsageScope::Tree,
-            mcp_permissions: [
-                McpPermission::Allow,
-                McpPermission::Ask,
-                McpPermission::Ask,
-                McpPermission::Deferred,
-            ],
+            mcp_servers_cache: HashMap::new(),
             pi_enabled: false,
             roi_fetch: None,
             roi_drawer_open: false,
@@ -236,8 +296,7 @@ impl Default for RoutingUiState {
             add_source_panel_open: false,
             add_source_kind: v1::AccountSourceKind::Local,
             add_source_harness: HARNESS_CLAUDE.to_owned(),
-            add_source_error: None,
-            add_source_notice: None,
+            add_source_submissions: HashMap::new(),
             add_source_id: String::new(),
             add_source_label: String::new(),
             add_source_upstream: String::new(),
@@ -245,62 +304,362 @@ impl Default for RoutingUiState {
             add_source_secret_ref: String::new(),
             add_source_secret_scheme: None,
             add_source_subscribed: HashSet::new(),
+            local_login_states: HashMap::new(),
             cooldown_tickers: HashMap::new(),
         }
     }
 }
 
-fn default_chain() -> Vec<ChainDraft> {
-    vec![
-        ChainDraft {
-            harness_key: HARNESS_CLAUDE.to_owned(),
-            model_key: MODEL_CLAUDE_OPUS.to_owned(),
-            pool_key: POOL_CLAUDE.to_owned(),
-            environment_id: ENV_LOCAL.to_owned(),
-            effort_key: None,
-            display_label: "Claude · Opus".to_owned(),
-            pool_badge: "Team".to_owned(),
-            health_meter: "38%".to_owned(),
-            execution_mode: v1::RouteExecutionMode::LocalExecution,
-            trigger_override: None,
-        },
-        ChainDraft {
-            harness_key: HARNESS_CODEX.to_owned(),
-            model_key: MODEL_GPT5.to_owned(),
-            pool_key: POOL_CODEX_ATLAS.to_owned(),
-            environment_id: ENV_LOCAL.to_owned(),
-            effort_key: None,
-            display_label: "Codex · GPT-5".to_owned(),
-            pool_badge: "North".to_owned(),
-            health_meter: "62%".to_owned(),
-            execution_mode: v1::RouteExecutionMode::LocalExecution,
-            trigger_override: None,
-        },
-        ChainDraft {
-            harness_key: HARNESS_ANTIGRAVITY.to_owned(),
-            model_key: MODEL_NEON.to_owned(),
-            pool_key: POOL_ANTIGRAVITY.to_owned(),
-            environment_id: ENV_LOCAL.to_owned(),
-            effort_key: None,
-            display_label: "Antigravity · Neon".to_owned(),
-            pool_badge: "Main".to_owned(),
-            health_meter: "14%".to_owned(),
-            execution_mode: v1::RouteExecutionMode::LocalExecution,
-            trigger_override: None,
-        },
-        ChainDraft {
-            harness_key: HARNESS_LOCAL_V1.to_owned(),
-            model_key: MODEL_QWEN.to_owned(),
-            pool_key: POOL_STUDIO_GPU.to_owned(),
-            environment_id: ENV_STUDIO.to_owned(),
-            effort_key: None,
-            display_label: "Local /v1 · Qwen4-35B-A3B".to_owned(),
-            pool_badge: "Studio GPU".to_owned(),
-            health_meter: "3/4 slots".to_owned(),
-            execution_mode: v1::RouteExecutionMode::RemoteInferenceLocalExecution,
-            trigger_override: None,
-        },
-    ]
+pub fn build_route_history_rows(
+    snapshot: &StoreSnapshot,
+    harness_filter: Option<&str>,
+) -> Vec<RouteHistoryRow> {
+    let mut events: Vec<&v1::RouteEvent> = snapshot
+        .route_events
+        .values()
+        .filter(|ev| match harness_filter {
+            None => true,
+            Some(harness) => {
+                ev.from_route
+                    .as_ref()
+                    .is_some_and(|r| r.harness_key == harness)
+                    || ev
+                        .to_route
+                        .as_ref()
+                        .is_some_and(|r| r.harness_key == harness)
+                    || snapshot
+                        .accounts
+                        .get(&ev.from_account_key)
+                        .is_some_and(|a| a.harness_key == harness)
+                    || snapshot
+                        .accounts
+                        .get(&ev.to_account_key)
+                        .is_some_and(|a| a.harness_key == harness)
+            }
+        })
+        .collect();
+    events.sort_by(|a, b| {
+        let ts_a = a
+            .occurred_at
+            .as_ref()
+            .map_or((0i64, 0i32), |t| (t.seconds, t.nanos));
+        let ts_b = b
+            .occurred_at
+            .as_ref()
+            .map_or((0i64, 0i32), |t| (t.seconds, t.nanos));
+        let id_a = a.r#ref.as_ref().map_or("", |r| r.id.as_str());
+        let id_b = b.r#ref.as_ref().map_or("", |r| r.id.as_str());
+        ts_b.cmp(&ts_a).then_with(|| id_b.cmp(id_a))
+    });
+    events
+        .into_iter()
+        .map(|ev| {
+            let event_id = ev.r#ref.as_ref().map(|r| r.id.clone()).unwrap_or_default();
+            let agent_label = snapshot
+                .agents
+                .get(&ev.agent_id)
+                .map(|a| a.title.clone())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| ev.agent_id.clone());
+            let kind = ev
+                .kind
+                .and_then(|raw| v1::RouteEventKind::try_from(raw).ok());
+            let kind_label = match kind {
+                Some(v1::RouteEventKind::Rollover) => "CONTEXT HANDOFF",
+                Some(v1::RouteEventKind::Failback) => "SWITCH BACK",
+                Some(v1::RouteEventKind::ManualSwitch) => "MANUAL SWITCH",
+                Some(v1::RouteEventKind::Pinned) => "PINNED",
+                Some(v1::RouteEventKind::Stopped) => "STOPPED",
+                Some(v1::RouteEventKind::Released) => "RELEASED",
+                None => "ROUTE EVENT",
+            };
+            let timestamp_label = ev
+                .occurred_at
+                .as_ref()
+                .and_then(|ts| DateTime::from_timestamp(ts.seconds, ts.nanos.max(0) as u32))
+                .map(|dt| dt.format("%H:%M UTC").to_string())
+                .unwrap_or_else(|| "—".to_owned());
+            let from_label = if ev.from_account_key.is_empty() {
+                String::new()
+            } else {
+                snapshot
+                    .accounts
+                    .get(&ev.from_account_key)
+                    .map_or_else(|| ev.from_account_key.clone(), |a| a.label.clone())
+            };
+            let to_label = if ev.to_account_key.is_empty() {
+                String::new()
+            } else {
+                snapshot
+                    .accounts
+                    .get(&ev.to_account_key)
+                    .map_or_else(|| ev.to_account_key.clone(), |a| a.label.clone())
+            };
+            let mut summary = match (from_label.is_empty(), to_label.is_empty()) {
+                (false, false) => format!("{agent_label}: {from_label} → {to_label}"),
+                (true, false) => format!("{agent_label} → {to_label}"),
+                (false, true) => format!("{agent_label} left {from_label}"),
+                (true, true) => agent_label.clone(),
+            };
+            let reason = ev.reason_code.trim();
+            if !reason.is_empty() {
+                summary.push_str(&format!(" ({reason})"));
+            }
+            let badge = if !reason.is_empty() {
+                reason.to_owned()
+            } else {
+                kind_label.to_owned()
+            };
+            RouteHistoryRow {
+                event_id,
+                agent_id: ev.agent_id.clone(),
+                agent_label,
+                kind_label,
+                timestamp_label,
+                summary,
+                badge,
+            }
+        })
+        .collect()
+}
+
+pub fn build_mcp_server_rows(servers: &[v1::McpServer]) -> Vec<McpServerRow> {
+    let mut rows: Vec<McpServerRow> = servers
+        .iter()
+        .map(|s| {
+            let label = if s.label.trim().is_empty() {
+                s.server_key.clone()
+            } else {
+                s.label.clone()
+            };
+            let transport_label = if s.transport_key.trim().is_empty() {
+                "unknown".to_owned()
+            } else {
+                s.transport_key.clone()
+            };
+            let state = s
+                .state
+                .and_then(|raw| v1::McpServerState::try_from(raw).ok());
+            let (state_label, enabled) = match state {
+                Some(v1::McpServerState::Enabled) => ("Enabled", true),
+                Some(v1::McpServerState::Disabled) => ("Disabled", false),
+                Some(v1::McpServerState::Error) => ("Error", false),
+                None => ("Unknown", false),
+            };
+            McpServerRow {
+                server_key: s.server_key.clone(),
+                label,
+                transport_label,
+                tool_count: s.tool_count,
+                state_label,
+                enabled,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+            .then_with(|| a.server_key.cmp(&b.server_key))
+    });
+    rows
+}
+
+pub fn reset_mcp_cache_for_test(session_id: EntityId) {
+    ui_state().lock().mcp_servers_cache.remove(&session_id);
+}
+
+pub fn cached_mcp_servers_for_session(session_id: EntityId) -> Option<Vec<McpServerRow>> {
+    ui_state()
+        .lock()
+        .mcp_servers_cache
+        .get(&session_id)
+        .filter(|entry| entry.loaded_env_id.is_some() && !entry.in_flight)
+        .map(|entry| build_mcp_server_rows(&entry.rows))
+}
+
+pub fn mcp_fetch_count_for_session(session_id: EntityId) -> u64 {
+    ui_state()
+        .lock()
+        .mcp_servers_cache
+        .get(&session_id)
+        .map_or(0, |entry| entry.fetch_count)
+}
+
+pub fn mcp_toggle_error_for_session(session_id: EntityId) -> Option<String> {
+    ui_state()
+        .lock()
+        .mcp_servers_cache
+        .get(&session_id)
+        .and_then(|entry| entry.toggle_error.clone())
+}
+
+pub fn mcp_pending_toggles_for_session(session_id: EntityId) -> HashSet<String> {
+    ui_state()
+        .lock()
+        .mcp_servers_cache
+        .get(&session_id)
+        .map(|entry| entry.pending_toggles.clone())
+        .unwrap_or_default()
+}
+
+pub fn dismiss_mcp_toggle_error(session_id: EntityId) {
+    if let Some(entry) = ui_state().lock().mcp_servers_cache.get_mut(&session_id) {
+        entry.toggle_error = None;
+    }
+}
+
+pub fn hydrate_role_fallback_chain(
+    snapshot: &StoreSnapshot,
+    role_key: &str,
+) -> Vec<v1::RouteTarget> {
+    let draft = hydrate_policy_draft_with_entries(snapshot, &role_key.to_ascii_lowercase(), None);
+    draft.chain.iter().map(chain_draft_to_route).collect()
+}
+
+pub fn add_source_submission_state(session_id: EntityId) -> AddSourceSubmissionState {
+    ui_state()
+        .lock()
+        .add_source_submissions
+        .get(&session_id)
+        .map(|entry| entry.state.clone())
+        .unwrap_or_default()
+}
+
+pub fn reset_add_source_submission_state(session_id: EntityId) {
+    let mut st = ui_state().lock();
+    let entry = st.add_source_submissions.entry(session_id).or_default();
+    entry.req_seq = entry.req_seq.wrapping_add(1);
+    entry.state = AddSourceSubmissionState::Idle;
+}
+
+pub fn clear_local_login_state(session_id: EntityId) {
+    let mut st = ui_state().lock();
+    let entry = st.local_login_states.entry(session_id).or_default();
+    entry.req_seq = entry.req_seq.wrapping_add(1);
+    entry.state = LocalLoginUiState::Idle;
+}
+
+pub fn local_login_state(session_id: EntityId) -> LocalLoginUiState {
+    ui_state()
+        .lock()
+        .local_login_states
+        .get(&session_id)
+        .map(|entry| entry.state.clone())
+        .unwrap_or_default()
+}
+
+pub fn trigger_local_account_login(
+    session: &mut DesktopSession,
+    source_id: &str,
+    provider_key: &str,
+    login_profile: Option<String>,
+    callback_uri: Option<String>,
+    cx: &mut Context<DesktopSession>,
+) {
+    let session_id = cx.entity_id();
+    let trimmed_source = source_id.trim().to_owned();
+    let normalized_provider = if provider_key.trim().is_empty() {
+        String::new()
+    } else {
+        normalize_account_harness(provider_key)
+    };
+    let target_label = if !trimmed_source.is_empty() {
+        trimmed_source.clone()
+    } else if !normalized_provider.is_empty() {
+        normalized_provider.clone()
+    } else {
+        "local account".to_owned()
+    };
+    let seq = {
+        let mut st = ui_state().lock();
+        let entry = st.local_login_states.entry(session_id).or_default();
+        entry.req_seq = entry.req_seq.wrapping_add(1);
+        let seq = entry.req_seq;
+        entry.state = LocalLoginUiState::Launching {
+            request_seq: seq,
+            target_label: target_label.clone(),
+        };
+        seq
+    };
+    let rpc = session.store.launch_local_account_login(
+        &trimmed_source,
+        &normalized_provider,
+        login_profile,
+        callback_uri,
+    );
+    let handle = session.rt.spawn(rpc);
+    cx.spawn(async move |this, cx| {
+        let outcome = handle.await;
+        this.update(cx, |session, cx| {
+            let is_current = ui_state()
+                .lock()
+                .local_login_states
+                .get(&session_id)
+                .is_some_and(|entry| entry.req_seq == seq);
+            if !is_current {
+                return;
+            }
+            match outcome {
+                Ok(Ok(receipt)) => match classify_receipt("launch local account login", &receipt) {
+                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                        let login_session_id = receipt
+                            .result
+                            .as_ref()
+                            .map(|r| r.id.clone())
+                            .unwrap_or_default();
+                        ui_state()
+                            .lock()
+                            .local_login_states
+                            .entry(session_id)
+                            .or_default()
+                            .state = LocalLoginUiState::Launched {
+                            target_label,
+                            session_id: login_session_id,
+                        };
+                        session.refresh_account_sources(cx);
+                    }
+                    ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                        ui_state()
+                            .lock()
+                            .local_login_states
+                            .entry(session_id)
+                            .or_default()
+                            .state = LocalLoginUiState::Failed {
+                            target_label,
+                            message,
+                        };
+                    }
+                },
+                Ok(Err(error)) => {
+                    ui_state()
+                        .lock()
+                        .local_login_states
+                        .entry(session_id)
+                        .or_default()
+                        .state = LocalLoginUiState::Failed {
+                        target_label,
+                        message: format!("launch local account login: {error}"),
+                    };
+                }
+                Err(join) => {
+                    ui_state()
+                        .lock()
+                        .local_login_states
+                        .entry(session_id)
+                        .or_default()
+                        .state = LocalLoginUiState::Failed {
+                        target_label,
+                        message: format!("launch local account login: {join}"),
+                    };
+                }
+            }
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+    cx.notify();
 }
 
 fn ui_state() -> &'static Mutex<RoutingUiState> {
@@ -570,9 +929,6 @@ pub fn set_add_source_panel_open(open: bool) {
     st.add_source_panel_open = open;
     if open {
         st.add_source_harness = st.selected_harness.clone();
-        st.add_source_error = None;
-    } else {
-        st.add_source_error = None;
     }
 }
 
@@ -1162,7 +1518,7 @@ pub fn render_routing(
         RoutingTab::Registry => render_registry(bump, cx),
         RoutingTab::Roles => render_roles(session, bump, cx),
         RoutingTab::Usage => render_usage(session, bump, cx),
-        RoutingTab::Mcp => render_mcp(bump, cx),
+        RoutingTab::Mcp => render_mcp(session, bump, cx),
     };
 
     let mut body = div().flex().flex_row().flex_1().min_h_0().w_full();
@@ -1651,25 +2007,126 @@ fn clear_add_source_inputs(cx: &mut Context<DesktopSession>) {
     }
 }
 
+pub fn submit_add_account_source(
+    session: &mut DesktopSession,
+    draft: AddSourceDraft,
+    next_priority: u32,
+    cx: &mut Context<DesktopSession>,
+) {
+    let session_id = cx.entity_id();
+    match build_new_account_source(&draft, next_priority) {
+        Ok(source) => {
+            let source_id = source
+                .r#ref
+                .as_ref()
+                .map(|r| r.id.clone())
+                .unwrap_or_else(|| draft.source_id.trim().to_owned());
+            let harness_key = source.harness_key.clone();
+            let kind = account_source_kind(&source);
+            let seq = {
+                let mut st = ui_state().lock();
+                let entry = st.add_source_submissions.entry(session_id).or_default();
+                entry.req_seq = entry.req_seq.wrapping_add(1);
+                let seq = entry.req_seq;
+                entry.state = AddSourceSubmissionState::Pending {
+                    request_seq: seq,
+                    source_id: source_id.clone(),
+                };
+                seq
+            };
+            let rpc = session.store.add_account_source(source);
+            let handle = session.rt.spawn(rpc);
+            cx.spawn(async move |this, cx| {
+                let outcome = handle.await;
+                this.update(cx, |session, cx| {
+                    let is_current = ui_state()
+                        .lock()
+                        .add_source_submissions
+                        .get(&session_id)
+                        .is_some_and(|entry| entry.req_seq == seq);
+                    if !is_current {
+                        return;
+                    }
+                    match outcome {
+                        Ok(Ok(receipt)) => match classify_receipt("add account source", &receipt) {
+                            ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                                {
+                                    let mut st = ui_state().lock();
+                                    let entry =
+                                        st.add_source_submissions.entry(session_id).or_default();
+                                    entry.state = AddSourceSubmissionState::Succeeded {
+                                        source_id: source_id.clone(),
+                                        harness_key,
+                                        kind,
+                                        message: format!("Added source {source_id}."),
+                                    };
+                                }
+                                clear_add_source_inputs(cx);
+                                session.refresh_account_sources(cx);
+                            }
+                            ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                                ui_state()
+                                    .lock()
+                                    .add_source_submissions
+                                    .entry(session_id)
+                                    .or_default()
+                                    .state = AddSourceSubmissionState::Failed { message };
+                            }
+                        },
+                        Ok(Err(error)) => {
+                            ui_state()
+                                .lock()
+                                .add_source_submissions
+                                .entry(session_id)
+                                .or_default()
+                                .state = AddSourceSubmissionState::Failed {
+                                message: format!("add account source: {error}"),
+                            };
+                        }
+                        Err(join) => {
+                            ui_state()
+                                .lock()
+                                .add_source_submissions
+                                .entry(session_id)
+                                .or_default()
+                                .state = AddSourceSubmissionState::Failed {
+                                message: format!("add account source: {join}"),
+                            };
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            cx.notify();
+        }
+        Err(message) => {
+            let mut st = ui_state().lock();
+            let entry = st.add_source_submissions.entry(session_id).or_default();
+            entry.req_seq = entry.req_seq.wrapping_add(1);
+            entry.state = AddSourceSubmissionState::Failed { message };
+            cx.notify();
+        }
+    }
+}
+
 fn render_add_source_panel(
     session: &DesktopSession,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let (kind, harness, error, notice) = {
+    let session_id = cx.entity_id();
+    let (kind, harness, submission_state) = {
         let st = ui_state().lock();
         (
             st.add_source_kind,
             st.add_source_harness.clone(),
-            st.add_source_error.clone(),
-            st.add_source_notice.clone(),
+            st.add_source_submissions
+                .get(&session_id)
+                .map(|entry| entry.state.clone())
+                .unwrap_or_default(),
         )
-    };
-    let session_error = notice.as_ref().and_then(|_| session.last_error.clone());
-    let notice = if session_error.is_none() {
-        notice
-    } else {
-        None
     };
     let id_input = add_source_input(
         ADD_SOURCE_ID_KEY,
@@ -1874,48 +2331,194 @@ fn render_add_source_panel(
         );
     }
 
-    if let Some(error) = error.or(session_error) {
-        panel = panel.child(
-            div()
+    let is_submitting = matches!(submission_state, AddSourceSubmissionState::Pending { .. });
+    match submission_state {
+        AddSourceSubmissionState::Idle => {}
+        AddSourceSubmissionState::Pending { source_id, .. } => {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme::STATUS_WARN)
+                    .border_1()
+                    .border_color(theme::RECONNECT)
+                    .child(components::icon("arrow-up", 13.0, theme::RECONNECT))
+                    .child(components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::RECONNECT,
+                        format!("Submitting source {source_id} — awaiting daemon confirmation"),
+                    )),
+            );
+        }
+        AddSourceSubmissionState::Succeeded {
+            source_id,
+            harness_key,
+            kind: added_kind,
+            message,
+        } => {
+            let mut banner = div()
                 .flex()
                 .flex_row()
                 .items_center()
+                .justify_between()
                 .gap(px(8.0))
                 .px(px(10.0))
                 .py(px(8.0))
                 .rounded(px(6.0))
-                .bg(theme::STATUS_RED)
+                .bg(theme::STATUS_POSITIVE)
                 .border_1()
-                .border_color(theme::DANGER)
-                .child(components::icon("circle-x", 13.0, theme::DANGER))
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::DANGER,
-                    error,
-                )),
-        );
+                .border_color(Token(0x72E0B0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(components::icon("shield-check", 13.0, Token(0x72E0B0)))
+                        .child(components::text(
+                            theme::size::CHROME_SMALL + bump,
+                            Token(0x72E0B0),
+                            message,
+                        )),
+                );
+            if added_kind == v1::AccountSourceKind::Local {
+                let login_source = source_id.clone();
+                let login_harness = harness_key.clone();
+                banner = banner.child(
+                    components::secondary_button("add-source-post-cli-login", "Sign in via CLI")
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            trigger_local_account_login(
+                                s,
+                                &login_source,
+                                &login_harness,
+                                None,
+                                None,
+                                cx,
+                            );
+                        })),
+                );
+            }
+            panel = panel.child(banner);
+        }
+        AddSourceSubmissionState::Failed { message } => {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme::STATUS_RED)
+                    .border_1()
+                    .border_color(theme::DANGER)
+                    .child(components::icon("circle-x", 13.0, theme::DANGER))
+                    .child(components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::DANGER,
+                        message,
+                    )),
+            );
+        }
     }
-    if let Some(notice) = notice {
-        panel = panel.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
+
+    let mut action_buttons = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            components::secondary_button("add-source-cancel", "Cancel")
+                .h(px(26.0))
                 .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(6.0))
-                .bg(theme::STATUS_WARN)
-                .border_1()
-                .border_color(theme::RECONNECT)
-                .child(components::icon("arrow-up", 13.0, theme::RECONNECT))
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::RECONNECT,
-                    notice,
-                )),
+                .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+                    let session_id = cx.entity_id();
+                    let mut st = ui_state().lock();
+                    st.add_source_panel_open = false;
+                    let entry = st.add_source_submissions.entry(session_id).or_default();
+                    entry.req_seq = entry.req_seq.wrapping_add(1);
+                    entry.state = AddSourceSubmissionState::Idle;
+                    cx.notify();
+                })),
+        )
+        .child(
+            components::secondary_button("add-source-clear", "Clear")
+                .h(px(26.0))
+                .px(px(10.0))
+                .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+                    reset_add_source_submission_state(cx.entity_id());
+                    clear_add_source_inputs(cx);
+                    cx.notify();
+                })),
+        );
+
+    if kind == v1::AccountSourceKind::Local {
+        let cli_harness = harness.clone();
+        action_buttons = action_buttons.child(
+            components::secondary_button("add-source-cli-login", "Sign in via CLI")
+                .h(px(26.0))
+                .px(px(10.0))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    let entered_id = ui_state().lock().add_source_id.trim().to_owned();
+                    let exists = !entered_id.is_empty()
+                        && s.snapshot.account_sources.contains_key(&entered_id);
+                    if exists {
+                        trigger_local_account_login(s, &entered_id, &cli_harness, None, None, cx);
+                    } else {
+                        let profile = (!entered_id.is_empty()).then_some(entered_id);
+                        trigger_local_account_login(s, "", &cli_harness, profile, None, cx);
+                    }
+                })),
         );
     }
+
+    action_buttons = action_buttons.child(if is_submitting {
+        components::disabled_cta(
+            "add-source-submit",
+            "Adding…",
+            "Waiting for daemon confirmation",
+        )
+        .into_any_element()
+    } else {
+        components::primary_button("add-source-submit", "Add source")
+            .h(px(26.0))
+            .px(px(10.0))
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                let draft = {
+                    let st = ui_state().lock();
+                    let endpoint = st.add_source_endpoint.trim().to_owned();
+                    AddSourceDraft {
+                        source_id: st.add_source_id.clone(),
+                        harness_key: st.add_source_harness.clone(),
+                        kind: st.add_source_kind,
+                        label: st.add_source_label.clone(),
+                        upstream_identity: st.add_source_upstream.clone(),
+                        base_url: if st.add_source_kind == v1::AccountSourceKind::Local {
+                            String::new()
+                        } else {
+                            endpoint.clone()
+                        },
+                        secret_scheme: st.add_source_secret_scheme.clone(),
+                        secret_ref_override: st.add_source_secret_ref.clone(),
+                        home_path: if st.add_source_kind == v1::AccountSourceKind::Local {
+                            endpoint
+                        } else {
+                            String::new()
+                        },
+                    }
+                };
+                submit_add_account_source(s, draft, next_priority, cx);
+            }))
+            .into_any_element()
+    });
 
     panel.child(
         div()
@@ -1928,91 +2531,7 @@ fn render_add_source_panel(
                 theme::size::CHROME_SMALL + bump,
                 format!("Priority #{next_priority} · Refresh owner follows the source kind."),
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        components::secondary_button("add-source-cancel", "Cancel")
-                            .h(px(26.0))
-                            .px(px(10.0))
-                            .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
-                                let mut st = ui_state().lock();
-                                st.add_source_panel_open = false;
-                                st.add_source_error = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        components::secondary_button("add-source-clear", "Clear")
-                            .h(px(26.0))
-                            .px(px(10.0))
-                            .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
-                                {
-                                    let mut st = ui_state().lock();
-                                    st.add_source_error = None;
-                                    st.add_source_notice = None;
-                                }
-                                clear_add_source_inputs(cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        components::primary_button("add-source-submit", "Add source")
-                            .h(px(26.0))
-                            .px(px(10.0))
-                            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                                let draft = {
-                                    let st = ui_state().lock();
-                                    let endpoint = st.add_source_endpoint.trim().to_owned();
-                                    AddSourceDraft {
-                                        source_id: st.add_source_id.clone(),
-                                        harness_key: st.add_source_harness.clone(),
-                                        kind: st.add_source_kind,
-                                        label: st.add_source_label.clone(),
-                                        upstream_identity: st.add_source_upstream.clone(),
-                                        base_url: if st.add_source_kind
-                                            == v1::AccountSourceKind::Local
-                                        {
-                                            String::new()
-                                        } else {
-                                            endpoint.clone()
-                                        },
-                                        secret_scheme: st.add_source_secret_scheme.clone(),
-                                        secret_ref_override: st.add_source_secret_ref.clone(),
-                                        home_path: if st.add_source_kind
-                                            == v1::AccountSourceKind::Local
-                                        {
-                                            endpoint
-                                        } else {
-                                            String::new()
-                                        },
-                                    }
-                                };
-                                match build_new_account_source(&draft, next_priority) {
-                                    Ok(source) => {
-                                        {
-                                            let mut st = ui_state().lock();
-                                            st.add_source_error = None;
-                                            st.add_source_notice = Some(format!(
-                                                "Submitted source {} — awaiting daemon confirmation",
-                                                draft.source_id.trim()
-                                            ));
-                                        }
-                                        s.add_account_source(source, cx);
-                                    }
-                                    Err(message) => {
-                                        let mut st = ui_state().lock();
-                                        st.add_source_error = Some(message);
-                                        st.add_source_notice = None;
-                                        cx.notify();
-                                    }
-                                }
-                            })),
-                    ),
-            ),
+            .child(action_buttons),
     )
 }
 
@@ -2087,6 +2606,10 @@ fn render_unified_account_sources(
     let any_countdown = rows_have_active_countdown(&rows);
     ensure_cooldown_ticker(any_countdown, cx);
 
+    let session_id = cx.entity_id();
+    let current_local_login = local_login_state(session_id);
+    let add_local_harness = normalize_account_harness(selected_harness);
+
     let mut section = div()
         .mx(px(20.0))
         .mt(px(14.0))
@@ -2142,20 +2665,142 @@ fn render_unified_account_sources(
                                 })),
                         )
                         .child(
+                            components::secondary_button(
+                                "unified-sources-add-local-cli",
+                                "Add Local Account",
+                            )
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .on_click(cx.listener(
+                                move |s, _: &ClickEvent, _, cx| {
+                                    trigger_local_account_login(
+                                        s,
+                                        "",
+                                        &add_local_harness,
+                                        None,
+                                        None,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(
                             components::primary_button("unified-sources-add", "+ Add source")
                                 .h(px(24.0))
                                 .px(px(8.0))
                                 .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+                                    let session_id = cx.entity_id();
                                     let mut st = ui_state().lock();
                                     st.add_source_panel_open = true;
                                     st.add_source_harness = st.selected_harness.clone();
-                                    st.add_source_error = None;
-                                    st.add_source_notice = None;
+                                    let entry =
+                                        st.add_source_submissions.entry(session_id).or_default();
+                                    entry.req_seq = entry.req_seq.wrapping_add(1);
+                                    entry.state = AddSourceSubmissionState::Idle;
                                     cx.notify();
                                 })),
                         ),
                 ),
         );
+
+    match current_local_login {
+        LocalLoginUiState::Idle => {}
+        LocalLoginUiState::Launching { target_label, .. } => {
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .bg(theme::STATUS_WARN)
+                    .border_b_1()
+                    .border_color(theme::HAIRLINE)
+                    .child(components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::RECONNECT,
+                        format!("Launching CLI login for {target_label}…"),
+                    ))
+                    .child(
+                        components::secondary_button("local-login-dismiss-pending", "Dismiss")
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                clear_local_login_state(cx.entity_id());
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        LocalLoginUiState::Launched {
+            target_label,
+            session_id,
+        } => {
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .bg(theme::STATUS_POSITIVE)
+                    .border_b_1()
+                    .border_color(theme::HAIRLINE)
+                    .child(components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        Token(0x72E0B0),
+                        format!(
+                            "CLI login launched for {target_label} ({session_id}). Complete sign-in in your CLI/browser; the account updates once verified by daemon."
+                        ),
+                    ))
+                    .child(
+                        components::secondary_button("local-login-dismiss", "Dismiss")
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                clear_local_login_state(cx.entity_id());
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        LocalLoginUiState::Failed {
+            target_label,
+            message,
+        } => {
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .bg(theme::STATUS_RED)
+                    .border_b_1()
+                    .border_color(theme::HAIRLINE)
+                    .child(components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::DANGER,
+                        format!("CLI login for {target_label} failed: {message}"),
+                    ))
+                    .child(
+                        components::secondary_button("local-login-dismiss-err", "Dismiss")
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                clear_local_login_state(cx.entity_id());
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+    }
 
     if rows.is_empty() {
         section = section.child(
@@ -2338,6 +2983,29 @@ fn render_unified_account_sources(
                     }
                 })),
             );
+
+        if row.kind == v1::AccountSourceKind::Local {
+            let login_source_id = row.source_id.clone();
+            let login_provider = row.harness_key.clone();
+            actions = actions.child(
+                components::secondary_button(
+                    SharedString::from(format!("source-cli-login-{source_id}")),
+                    "Sign in via CLI",
+                )
+                .h(px(24.0))
+                .px(px(8.0))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    trigger_local_account_login(
+                        s,
+                        &login_source_id,
+                        &login_provider,
+                        None,
+                        None,
+                        cx,
+                    );
+                })),
+            );
+        }
 
         if let Some(account_id) = account_id_for_drain.clone() {
             actions = actions.child(
@@ -2713,14 +3381,17 @@ fn render_pools(
         components::primary_button("pools-add-source", "+ Add source")
     };
     let add_btn = add_btn.on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+        let session_id = cx.entity_id();
         let mut st = ui_state().lock();
-        st.add_source_panel_open = !st.add_source_panel_open;
-        if st.add_source_panel_open {
+        let next_open = !st.add_source_panel_open;
+        st.add_source_panel_open = next_open;
+        if next_open {
             st.add_source_harness = st.selected_harness.clone();
-            st.add_source_error = None;
-            st.add_source_notice = None;
-        } else {
-            st.add_source_error = None;
+        }
+        let entry = st.add_source_submissions.entry(session_id).or_default();
+        entry.req_seq = entry.req_seq.wrapping_add(1);
+        if next_open || matches!(entry.state, AddSourceSubmissionState::Failed { .. }) {
+            entry.state = AddSourceSubmissionState::Idle;
         }
         cx.notify();
     }));
@@ -3395,76 +4066,19 @@ fn render_pools(
         );
     }
 
-    let handoff_card = div()
-        .id("pools-handoff-map-view")
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .mx(px(20.0))
-        .mt(px(12.0))
-        .p(px(12.0))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::CARD_EDGE)
-        .cursor_pointer()
-        .hover(|s| s.border_color(theme::HOVER_EDGE).bg(theme::RAISED))
-        .child(
-            div()
+    let route_history = build_route_history_rows(&session.snapshot, Some(&effective_harness));
+    let render_history_row =
+        |entry: &RouteHistoryRow, idx: usize, cx: &mut Context<DesktopSession>| {
+            let target_agent = entry.agent_id.clone();
+            let mut row = div()
+                .id(SharedString::from(format!(
+                    "pools-handoff-{}-{idx}",
+                    entry.event_id
+                )))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .min_w_0()
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    Token(0xFFCA6A),
-                    "10:42 CONTEXT HANDOFF",
-                ))
-                .child(
-                    components::text(
-                        theme::size::CHROME_SMALL + bump,
-                        theme::BODY,
-                        "Studio hit its 5h limit. Map view handed off to North automatically.",
-                    )
-                    .truncate(),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::ACCENT,
-                    "Open Map view",
-                ))
-                .child(components::icon("arrow-right", 12.0, theme::ACCENT)),
-        )
-        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-            if !s.open_agent_inline_by_id(AGENT_MAP_VIEW, cx) {
-                s.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
-                s.active_management = None;
-                s.set_tab(PanelTab::Tree, cx);
-            }
-        }));
-
-    let sub_body = match pools_sub_tab {
-        PoolsSubTab::Overview => div()
-            .flex()
-            .flex_col()
-            .child(pinned_table)
-            .child(handoff_card),
-        PoolsSubTab::PinnedSubagents => div()
-            .flex()
-            .flex_col()
-            .child(pinned_table)
-            .child(handoff_card),
-        PoolsSubTab::HandoffLog => div().flex().flex_col().child(handoff_card).child(
-            div()
+                .justify_between()
                 .mx(px(20.0))
                 .mt(px(8.0))
                 .p(px(12.0))
@@ -3472,20 +4086,95 @@ fn render_pools(
                 .bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::CARD_EDGE)
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(components::metadata(
-                    theme::size::CHROME_SMALL + bump,
-                    "09:58 Events pinned to North (headroom 68% · warm cache 89%).",
-                ))
-                .child(components::mono(
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w_0()
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            Token(0xFFCA6A),
+                            format!("{} {}", entry.timestamp_label, entry.kind_label),
+                        ))
+                        .child(
+                            components::text(
+                                theme::size::CHROME_SMALL + bump,
+                                theme::BODY,
+                                entry.summary.clone(),
+                            )
+                            .truncate(),
+                        ),
+                );
+            if !target_agent.is_empty() {
+                let label = format!("Open {}", entry.agent_label);
+                row = row
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(theme::HOVER_EDGE).bg(theme::RAISED))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(components::mono(
+                                theme::size::MONO_COUNTER + bump,
+                                theme::ACCENT,
+                                label,
+                            ))
+                            .child(components::icon("arrow-right", 12.0, theme::ACCENT)),
+                    )
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        if !s.open_agent_inline_by_id(&target_agent, cx) {
+                            s.selected_agent_id = Some(target_agent.clone());
+                            s.active_management = None;
+                            s.set_tab(PanelTab::Tree, cx);
+                        }
+                    }));
+            } else {
+                row = row.child(components::mono(
                     theme::size::MONO_COUNTER + bump,
                     theme::TERTIARY,
-                    "Pin kept",
-                )),
-        ),
+                    entry.badge.clone(),
+                ));
+            }
+            row
+        };
+    let empty_handoff_card = || {
+        div()
+            .mx(px(20.0))
+            .mt(px(12.0))
+            .p(px(12.0))
+            .rounded(px(8.0))
+            .bg(theme::PANEL)
+            .border_1()
+            .border_color(theme::CARD_EDGE)
+            .child(components::metadata(
+                theme::size::CHROME_SMALL + bump,
+                "No context handoffs recorded yet.",
+            ))
+    };
+
+    let sub_body = match pools_sub_tab {
+        PoolsSubTab::Overview | PoolsSubTab::PinnedSubagents => {
+            let mut body = div().flex().flex_col().child(pinned_table);
+            if let Some(latest) = route_history.first() {
+                body = body.child(render_history_row(latest, 0, cx));
+            }
+            body
+        }
+        PoolsSubTab::HandoffLog => {
+            let mut body = div().flex().flex_col();
+            if route_history.is_empty() {
+                body = body.child(empty_handoff_card());
+            } else {
+                for (idx, entry) in route_history.iter().enumerate() {
+                    body = body.child(render_history_row(entry, idx, cx));
+                }
+            }
+            body
+        }
     };
 
     content.child(sub_tabs).child(sub_body).into_any_element()
@@ -4536,26 +5225,63 @@ fn hydrate_policy_draft_with_entries(
             return draft;
         }
         if let Some(primary) = pol.primary.as_ref() {
-            let primary_draft = route_to_chain_draft(primary, snapshot, None);
-            if role_policy.is_some() {
-                draft.chain = vec![primary_draft];
-                draft.primary_in_chain = true;
-            } else {
-                let mut chain = vec![primary_draft.clone()];
-                for item in default_chain() {
-                    if item.harness_key != primary_draft.harness_key
-                        || item.model_key != primary_draft.model_key
-                        || item.pool_key != primary_draft.pool_key
-                    {
-                        chain.push(item);
-                    }
-                }
-                draft.chain = chain;
-                draft.primary_in_chain = true;
-            }
+            draft.chain = vec![route_to_chain_draft(primary, snapshot, None)];
+            draft.primary_in_chain = true;
         }
     }
     draft
+}
+
+fn next_snapshot_fallback_candidate(
+    snapshot: &StoreSnapshot,
+    draft: &PolicyDraft,
+) -> Option<ChainDraft> {
+    let mut models: Vec<&v1::Model> = snapshot.models.values().collect();
+    models.sort_by(|a, b| {
+        a.harness_key
+            .cmp(&b.harness_key)
+            .then_with(|| a.model_key.cmp(&b.model_key))
+    });
+    for model in models {
+        let pool_key = snapshot
+            .pools
+            .values()
+            .find(|p| p.harness_key == model.harness_key)
+            .map(|p| p.pool_key.clone())
+            .unwrap_or_default();
+        let env_id = if !model.host_environment_id.is_empty() {
+            model.host_environment_id.clone()
+        } else if !snapshot.environment_id.is_empty() {
+            snapshot.environment_id.clone()
+        } else {
+            ENV_LOCAL.to_owned()
+        };
+        let execution_mode =
+            if env_id != snapshot.environment_id && !snapshot.environment_id.is_empty() {
+                v1::RouteExecutionMode::RemoteInferenceLocalExecution
+            } else {
+                v1::RouteExecutionMode::LocalExecution
+            };
+        let dup = draft.chain.iter().any(|c| {
+            c.harness_key == model.harness_key
+                && c.model_key == model.model_key
+                && c.pool_key == pool_key
+                && c.environment_id == env_id
+        });
+        if dup {
+            continue;
+        }
+        let route = v1::RouteTarget {
+            environment_id: env_id,
+            harness_key: model.harness_key.clone(),
+            model_key: model.model_key.clone(),
+            pool_key,
+            effort_key: None,
+            execution_mode: Some(execution_mode as i32),
+        };
+        return Some(route_to_chain_draft(&route, snapshot, None));
+    }
+    None
 }
 
 fn role_policy_revision(snapshot: &StoreSnapshot, role_key: &str) -> Option<u64> {
@@ -4577,26 +5303,9 @@ fn try_add_fallback_entry(
     if !chain_edits_ready(snapshot, role_key, draft) || draft.chain.len() >= 6 {
         return false;
     }
-    let candidate = ChainDraft {
-        harness_key: HARNESS_CLAUDE.to_owned(),
-        model_key: "claude-sonnet".to_owned(),
-        pool_key: POOL_CLAUDE.to_owned(),
-        environment_id: ENV_LOCAL.to_owned(),
-        effort_key: None,
-        display_label: "Claude · Sonnet".to_owned(),
-        pool_badge: "Max".to_owned(),
-        health_meter: "—".to_owned(),
-        execution_mode: v1::RouteExecutionMode::LocalExecution,
-        trigger_override: None,
-    };
-    let dup = draft.chain.iter().any(|c| {
-        c.harness_key == candidate.harness_key
-            && c.model_key == candidate.model_key
-            && c.pool_key == candidate.pool_key
-    });
-    if dup {
+    let Some(candidate) = next_snapshot_fallback_candidate(snapshot, draft) else {
         return false;
-    }
+    };
     draft.chain.push(candidate);
     draft.dirty = true;
     draft.chain_dirty = true;
@@ -4676,18 +5385,14 @@ fn build_fallback_policy_save(
         existing
             .and_then(|p| p.primary.clone())
             .or_else(|| draft.chain.first().map(chain_draft_to_route))
-            .unwrap_or_else(|| chain_draft_to_route(&default_chain()[0]))
     } else if draft.primary_in_chain || existing.and_then(|p| p.primary.as_ref()).is_none() {
         draft
             .chain
             .first()
             .map(chain_draft_to_route)
             .or_else(|| existing.and_then(|p| p.primary.clone()))
-            .unwrap_or_else(|| chain_draft_to_route(&default_chain()[0]))
     } else {
-        existing
-            .and_then(|p| p.primary.clone())
-            .unwrap_or_else(|| chain_draft_to_route(&default_chain()[0]))
+        existing.and_then(|p| p.primary.clone())
     };
 
     let outage_secs = draft
@@ -4702,7 +5407,7 @@ fn build_fallback_policy_save(
             environment_id: env_id,
         }),
         scope: Some(v1::fallback_policy::Scope::RoleKey(role_key)),
-        primary: Some(primary_route),
+        primary: primary_route,
         chain: None,
         trigger: Some(v1::FallbackTrigger {
             on_macro_quota: draft.on_macro_quota,
@@ -4917,6 +5622,12 @@ fn render_roles(
                 }))
         }));
 
+    let can_add_fallback =
+        chain_ready && next_snapshot_fallback_candidate(&session.snapshot, &draft).is_some();
+    let has_saveable_route = !draft.chain.is_empty()
+        || find_policy_for_role(&session.snapshot, &selected_role_key)
+            .and_then(|p| p.primary.as_ref())
+            .is_some();
     let add_role_key = selected_role_key.clone();
     let save_role_name = selected_role.clone();
     let save_role_key = selected_role_key.clone();
@@ -4957,7 +5668,7 @@ fn render_roles(
                         )
                         .child(components::metadata(
                             theme::size::CHROME_SMALL + bump,
-                            format!("Thread → Role → Pool · Atlas · Revision {policy_rev}"),
+                            format!("Thread → Role → Pool · Revision {policy_rev}"),
                         )),
                 ),
         )
@@ -4967,7 +5678,7 @@ fn render_roles(
                 .flex_row()
                 .flex_none()
                 .gap(px(8.0))
-                .child(if chain_ready {
+                .child(if can_add_fallback {
                     components::secondary_button("chain-add", "Add fallback")
                         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                             let mut st = ui_state().lock();
@@ -4978,16 +5689,17 @@ fn render_roles(
                         }))
                         .into_any_element()
                 } else {
-                    components::disabled_cta(
-                        "chain-add-loading",
-                        "Add fallback",
-                        disabled_chain_tip,
-                    )
-                    .into_any_element()
+                    let tip = if !chain_ready {
+                        disabled_chain_tip
+                    } else {
+                        "No additional discovered model routes available"
+                    };
+                    components::disabled_cta("chain-add-loading", "Add fallback", tip)
+                        .into_any_element()
                 })
-                .child(
-                    components::primary_button("chain-save", "Save").on_click(cx.listener(
-                        move |s, _: &ClickEvent, _, cx| {
+                .child(if has_saveable_route {
+                    components::primary_button("chain-save", "Save")
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                             let current_draft = {
                                 let mut st = ui_state().lock();
                                 let d = st.role_drafts.entry(save_role_key.clone()).or_default();
@@ -5002,18 +5714,40 @@ fn render_roles(
                                 &current_draft,
                             );
                             s.set_fallback_policy(policy, entries, cx);
-                        },
-                    )),
-                ),
+                        }))
+                        .into_any_element()
+                } else {
+                    components::disabled_cta(
+                        "chain-save-empty",
+                        "Save",
+                        "Add a route before saving this role policy",
+                    )
+                    .into_any_element()
+                }),
         );
 
     let chain_role_key = selected_role_key.clone();
-    let chain_list = div()
+    let mut chain_list = div()
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .child(components::section_label("TIER 2 · ORDERED FALLBACK CHAIN"))
-        .children(chain.into_iter().enumerate().map(|(idx, entry)| {
+        .child(components::section_label("TIER 2 · ORDERED FALLBACK CHAIN"));
+    if chain.is_empty() {
+        chain_list = chain_list.child(
+            div()
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(7.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    "No fallback routes configured for this role yet.",
+                )),
+        );
+    } else {
+        chain_list = chain_list.children(chain.into_iter().enumerate().map(|(idx, entry)| {
             let rk_up = chain_role_key.clone();
             let rk_down = chain_role_key.clone();
             let rk_rm = chain_role_key.clone();
@@ -5023,11 +5757,19 @@ fn render_roles(
                     "Remote inference · Local execution"
                 }
             };
-            let meter_color = if entry.health_meter.contains("62%") {
-                Token(0xFFCA6A)
-            } else {
-                Token(0x72E0B0)
-            };
+            let meter_color = entry
+                .health_meter
+                .strip_suffix('%')
+                .and_then(|raw| raw.parse::<u32>().ok())
+                .map_or(theme::MUTED, |pct| {
+                    if pct >= 95 {
+                        theme::DANGER
+                    } else if pct >= 60 {
+                        Token(0xFFCA6A)
+                    } else {
+                        Token(0x72E0B0)
+                    }
+                });
             div()
                 .flex()
                 .flex_row()
@@ -5165,6 +5907,7 @@ fn render_roles(
                         }),
                 )
         }));
+    }
 
     let rk_macro = selected_role_key.clone();
     let rk_outage = selected_role_key.clone();
@@ -7039,22 +7782,191 @@ fn render_usage(
     page.into_any_element()
 }
 
-fn render_mcp(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
-    let perms = ui_state().lock().mcp_permissions;
-    let servers: [(&str, &str, &str); 4] = [
-        ("Route fixtures", "Local · stdio · 12 tools", "Connected"),
+fn ensure_mcp_servers_fetched(
+    session: &DesktopSession,
+    force: bool,
+    cx: &mut Context<DesktopSession>,
+) {
+    let session_id = cx.entity_id();
+    let env_id = session.snapshot.environment_id.clone();
+    let seq = {
+        let mut st = ui_state().lock();
+        let entry = st.mcp_servers_cache.entry(session_id).or_default();
+        let env_changed = entry.loaded_env_id.as_deref() != Some(env_id.as_str());
+        if !force && !env_changed {
+            return;
+        }
+        if entry.in_flight && !env_changed && !force {
+            return;
+        }
+        if env_changed {
+            entry.rows.clear();
+            entry.toggle_error = None;
+            entry.pending_toggles.clear();
+        }
+        entry.in_flight = true;
+        entry.loaded_env_id = Some(env_id);
+        entry.fetch_seq = entry.fetch_seq.wrapping_add(1);
+        entry.fetch_count = entry.fetch_count.saturating_add(1);
+        entry.fetch_error = None;
+        entry.fetch_seq
+    };
+    let client = session.store.client();
+    let handle = session.rt.spawn(async move {
+        let mut rows = Vec::new();
+        let mut page_token = String::new();
+        for _ in 0..20 {
+            let resp = client
+                .list_mcp_servers(v1::ListMcpServersRequest {
+                    window: Some(v1::Window {
+                        page: Some(v1::PageRequest {
+                            page_size: 100,
+                            page_token: page_token.clone(),
+                        }),
+                        ..Default::default()
+                    }),
+                })
+                .await?;
+            rows.extend(resp.rows);
+            match resp.page {
+                Some(page) if page.has_more && !page.next_page_token.is_empty() => {
+                    page_token = page.next_page_token;
+                }
+                _ => break,
+            }
+        }
+        Ok::<Vec<v1::McpServer>, akort_client::ClientError>(rows)
+    });
+    cx.spawn(async move |this, cx| {
+        let outcome = handle.await;
+        let updated = {
+            let mut st = ui_state().lock();
+            let entry = st.mcp_servers_cache.entry(session_id).or_default();
+            if entry.fetch_seq != seq {
+                false
+            } else {
+                entry.in_flight = false;
+                match outcome {
+                    Ok(Ok(rows)) => {
+                        entry.rows = rows;
+                        entry.fetch_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        entry.fetch_error = Some(format!("list mcp servers: {err}"));
+                    }
+                    Err(join) => {
+                        entry.fetch_error = Some(format!("list mcp servers: {join}"));
+                    }
+                }
+                true
+            }
+        };
+        if updated {
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }
+    })
+    .detach();
+}
+
+pub fn toggle_mcp_server_state(
+    session: &mut DesktopSession,
+    server_key: &str,
+    enable: bool,
+    cx: &mut Context<DesktopSession>,
+) {
+    let session_id = cx.entity_id();
+    let server_key_owned = server_key.to_owned();
+    {
+        let mut st = ui_state().lock();
+        let entry = st.mcp_servers_cache.entry(session_id).or_default();
+        if !entry.pending_toggles.insert(server_key_owned.clone()) {
+            return;
+        }
+        entry.toggle_error = None;
+    }
+    cx.notify();
+    let action = if enable {
+        v1::McpServerAction::Enable
+    } else {
+        v1::McpServerAction::Disable
+    };
+    let req = v1::SetMcpServerRequest {
+        meta: Some(v1::CommandMeta {
+            target: Some(v1::Target {
+                entity_id: Some(server_key_owned.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        action: Some(action as i32),
+        config_ref: None,
+        config: None,
+    };
+    let rpc = session.store.submit(Command::SetMcpServer(req));
+    let handle = session.rt.spawn(rpc);
+    cx.spawn(async move |this, cx| {
+        let outcome = handle.await;
+        this.update(cx, |session, cx| {
+            let mut should_refresh = false;
+            {
+                let mut st = ui_state().lock();
+                let entry = st.mcp_servers_cache.entry(session_id).or_default();
+                entry.pending_toggles.remove(&server_key_owned);
+                match outcome {
+                    Ok(Ok(receipt)) => match classify_receipt("set mcp server", &receipt) {
+                        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                            should_refresh = true;
+                        }
+                        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                            entry.toggle_error = Some(message);
+                        }
+                    },
+                    Ok(Err(err)) => {
+                        entry.toggle_error = Some(format!("set mcp server: {err}"));
+                    }
+                    Err(join) => {
+                        entry.toggle_error = Some(format!("set mcp server: {join}"));
+                    }
+                }
+            }
+            if should_refresh {
+                ensure_mcp_servers_fetched(session, true, cx);
+            }
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+}
+
+fn render_mcp(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
+    ensure_mcp_servers_fetched(session, false, cx);
+    let session_id = cx.entity_id();
+    let (servers, loading, fetch_error, toggle_error, pending_toggles) = {
+        let st = ui_state().lock();
+        let entry = st.mcp_servers_cache.get(&session_id);
         (
-            "Design library",
-            "Remote · Streamable HTTP · OAuth · 6 tools",
-            "Connected",
-        ),
-        (
-            "Release notes",
-            "Remote · Streamable HTTP · OAuth",
-            "Sign in",
-        ),
-        ("Old search", "Local · stdio · 4 tools", "Off"),
-    ];
+            entry.map_or_else(Vec::new, |e| build_mcp_server_rows(&e.rows)),
+            entry.is_some_and(|e| e.in_flight),
+            entry.and_then(|e| e.fetch_error.clone()),
+            entry.and_then(|e| e.toggle_error.clone()),
+            entry.map(|e| e.pending_toggles.clone()).unwrap_or_default(),
+        )
+    };
+    let env_id = &session.snapshot.environment_id;
+    let env_label = session
+        .snapshot
+        .environments
+        .get(env_id)
+        .map(|e| e.name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| {
+            if env_id.is_empty() {
+                "Connected environment".to_owned()
+            } else {
+                env_id.clone()
+            }
+        });
 
     let header = div()
         .flex()
@@ -7077,89 +7989,185 @@ fn render_mcp(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 .child(components::text(
                     theme::size::CHROME_SMALL + bump,
                     theme::MUTED,
-                    "This Mac · no hosted proxy",
+                    format!("{env_label} · {} configured", servers.len()),
                 )),
         )
-        .child(components::primary_button("mcp-add", "Add server"));
+        .child(
+            components::secondary_button("mcp-refresh", "Refresh").on_click(cx.listener(
+                |s, _: &ClickEvent, _, cx| {
+                    ensure_mcp_servers_fetched(s, true, cx);
+                    cx.notify();
+                },
+            )),
+        );
 
-    let rows = div().flex().flex_col().p(px(20.0)).gap(px(10.0)).children(
-        servers
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (name, detail, status))| {
-                let current = perms[idx];
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .p(px(14.0))
-                    .rounded(px(8.0))
-                    .bg(theme::PANEL)
-                    .border_1()
-                    .border_color(theme::CARD_EDGE)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        components::text(
-                                            theme::size::CHROME + bump,
-                                            theme::INK,
-                                            name,
-                                        )
-                                        .font_weight(FontWeight::MEDIUM),
+    let mut rows = div().flex().flex_col().p(px(20.0)).gap(px(10.0));
+    if let Some(err) = fetch_error {
+        rows = rows.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(theme::STATUS_RED)
+                .border_1()
+                .border_color(theme::DANGER)
+                .child(components::icon("circle-x", 13.0, theme::DANGER))
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::DANGER,
+                    err,
+                )),
+        );
+    }
+    if let Some(err) = toggle_error {
+        rows = rows.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(theme::STATUS_RED)
+                .border_1()
+                .border_color(theme::DANGER)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(components::icon("circle-x", 13.0, theme::DANGER))
+                        .child(components::text(
+                            theme::size::CHROME_SMALL + bump,
+                            theme::DANGER,
+                            err,
+                        )),
+                )
+                .child(
+                    components::secondary_button("mcp-toggle-error-dismiss", "Dismiss")
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            dismiss_mcp_toggle_error(cx.entity_id());
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+
+    if servers.is_empty() {
+        let empty_text = if loading {
+            "Loading MCP servers…"
+        } else {
+            "No MCP servers configured on this environment."
+        };
+        rows = rows.child(
+            div()
+                .p(px(14.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    empty_text,
+                )),
+        );
+    } else {
+        rows = rows.children(servers.into_iter().map(|server| {
+            let toggle_key = server.server_key.clone();
+            let next_enabled = !server.enabled;
+            let is_toggling = pending_toggles.contains(&server.server_key);
+            let toggle_label = if server.enabled { "Disable" } else { "Enable" };
+            let tool_word = if server.tool_count == 1 {
+                "tool"
+            } else {
+                "tools"
+            };
+            let detail = format!(
+                "{} · {} {tool_word}",
+                server.transport_label, server.tool_count
+            );
+            let toggle_action: AnyElement = if is_toggling {
+                components::disabled_cta(
+                    SharedString::from(format!("mcp-toggle-{}", server.server_key)),
+                    "Updating…",
+                    "Applying MCP server state change",
+                )
+                .into_any_element()
+            } else {
+                components::secondary_button(
+                    SharedString::from(format!("mcp-toggle-{}", server.server_key)),
+                    toggle_label,
+                )
+                .h(px(26.0))
+                .px(px(10.0))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    toggle_mcp_server_state(s, &toggle_key, next_enabled, cx);
+                }))
+                .into_any_element()
+            };
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .p(px(14.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    components::text(
+                                        theme::size::CHROME + bump,
+                                        theme::INK,
+                                        server.label,
                                     )
-                                    .child(components::mono(
-                                        theme::size::MONO_COUNTER + bump,
-                                        match status {
-                                            "Connected" => Token(0x72E0B0),
-                                            "Sign in" => Token(0xFFCA6A),
-                                            _ => theme::DISABLED,
-                                        },
-                                        status,
-                                    )),
-                            )
-                            .child(components::text(
-                                theme::size::CHROME_SMALL + bump,
-                                theme::MUTED,
-                                detail,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .children(McpPermission::ALL.into_iter().map(|perm| {
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "mcp-perm-{idx}-{}",
-                                        perm.label()
-                                    )))
-                                    .cursor_pointer()
-                                    .child(components::pill_chip(perm.label(), current == perm))
-                                    .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                                        ui_state().lock().mcp_permissions[idx] = perm;
-                                        cx.notify();
-                                    }))
-                            })),
-                    )
-            }),
-    );
+                                    .font_weight(FontWeight::MEDIUM),
+                                )
+                                .child(components::mono(
+                                    theme::size::MONO_COUNTER + bump,
+                                    match server.state_label {
+                                        "Enabled" => Token(0x72E0B0),
+                                        "Error" => theme::DANGER,
+                                        _ => theme::DISABLED,
+                                    },
+                                    server.state_label,
+                                )),
+                        )
+                        .child(components::text(
+                            theme::size::CHROME_SMALL + bump,
+                            theme::MUTED,
+                            detail,
+                        )),
+                )
+                .child(toggle_action)
+        }));
+    }
 
     div()
+        .id("mcp-scroll")
         .flex()
         .flex_col()
         .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
         .child(header)
         .child(rows)
         .into_any_element()
@@ -7169,6 +8177,10 @@ fn render_mcp(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    use akort_client::shadow::atlas::{
+        ENV_STUDIO, MODEL_CLAUDE_OPUS, MODEL_QWEN, POOL_CLAUDE, POOL_STUDIO_GPU,
+    };
 
     use super::*;
 
