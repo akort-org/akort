@@ -45,6 +45,8 @@ class VersionGateTests(unittest.TestCase):
         nix_text = (REPO_ROOT / "nix/package.nix").read_text(encoding="utf-8")
         if '"akort-browser-host"' not in nix_text:
             expected.append("cargoBuildFlags is missing shipped binary 'akort-browser-host'")
+        if '"akort-shim"' not in nix_text:
+            expected.append("cargoBuildFlags is missing shipped binary 'akort-shim'")
         if expected:
             self.assertNotEqual(result.returncode, 0)
             for needle in expected:
@@ -80,7 +82,7 @@ class VersionGateTests(unittest.TestCase):
             '{\n  inherit (cargoToml.workspace.package) version;\n'
             '  cargoBuildFlags = [\n    "-p"\n    "akort-daemon"\n    "--bin"\n    "akortd"\n'
             '    "--bin"\n    "akort-mcp-bridge"\n    "--bin"\n    "akort-desktop"\n'
-            '    "--bin"\n    "akort-browser-host"\n  ];\n}\n',
+            '    "--bin"\n    "akort-browser-host"\n    "--bin"\n    "akort-shim"\n  ];\n}\n',
             encoding="utf-8",
         )
         for rel in (
@@ -138,6 +140,14 @@ class VersionGateTests(unittest.TestCase):
         result = run(["bash", str(CHECK_VERSIONS), "--root", str(root)])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("akort-browser-host", result.stderr)
+
+    def test_nix_missing_shim_bin_fails(self) -> None:
+        root = self.make_fixture()
+        path = root / "nix/package.nix"
+        path.write_text(path.read_text().replace('    "akort-shim"\n', ""), encoding="utf-8")
+        result = run(["bash", str(CHECK_VERSIONS), "--root", str(root)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("akort-shim", result.stderr)
 
     def test_mismatched_browser_extension_fails(self) -> None:
         root = self.make_fixture()

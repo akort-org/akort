@@ -154,14 +154,14 @@ if require_file "$NIX_FILE"; then
     fail "$NIX_FILE: cargoBuildFlags block not found"
   else
     NIX_BINS_OK=1
-    for bin in akortd akort-desktop akort-mcp-bridge akort-browser-host; do
+    for bin in akortd akort-desktop akort-mcp-bridge akort-browser-host akort-shim; do
       if ! printf '%s\n' "$NIX_BINS_BLOCK" | grep -qE "\"${bin}\""; then
         fail "$NIX_FILE: cargoBuildFlags is missing shipped binary '$bin'"
         NIX_BINS_OK=0
       fi
     done
     if [ "$NIX_BINS_OK" -eq 1 ]; then
-      echo "check-versions: ok nix/package.nix cargoBuildFlags include akortd, akort-desktop, akort-mcp-bridge, akort-browser-host"
+      echo "check-versions: ok nix/package.nix cargoBuildFlags include akortd, akort-desktop, akort-mcp-bridge, akort-browser-host, akort-shim"
     fi
   fi
 fi
