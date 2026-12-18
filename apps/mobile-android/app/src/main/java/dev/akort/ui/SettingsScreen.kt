@@ -17,19 +17,17 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -40,22 +38,41 @@ import androidx.compose.ui.unit.dp
 import dev.akort.R
 import dev.akort.bridge.AkortUiState
 import dev.akort.bridge.HarnessCapabilityRow
+import dev.akort.bridge.PairedHostRecord
 import dev.akort.theme.AkortColors
 import dev.akort.theme.AkortDimens
+import dev.akort.ui.inbox.DaemonUpdatesSection
+import dev.akort.ui.inbox.DocsMapSection
+import dev.akort.ui.inbox.EnableRelayDialog
+import dev.akort.ui.inbox.EnableTunnelDialog
+import dev.akort.ui.inbox.ForgetHostDialog
+import dev.akort.ui.inbox.PairMachineDialog
+import dev.akort.ui.inbox.PairedHostCard
+import dev.akort.ui.inbox.PendingPairingCard
+import dev.akort.ui.inbox.RoiUsageSection
+import dev.akort.ui.inbox.SettingsActions
+import dev.akort.ui.inbox.SettingsErrorBanner
 
 @Composable
 fun SettingsScreen(
     state: AkortUiState,
-    onOpenAccounts: () -> Unit
+    onOpenAccounts: () -> Unit,
+    actions: SettingsActions = SettingsActions()
 ) {
     var showPairingDialog by rememberSaveable { mutableStateOf(false) }
-    var pairingCode by rememberSaveable { mutableStateOf("") }
+    var relayTargetHost by remember { mutableStateOf<PairedHostRecord?>(null) }
+    var tunnelTargetHost by remember { mutableStateOf<PairedHostRecord?>(null) }
+    var forgetTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    val machinesById = remember(state.machines) { state.machines.associateBy { it.id } }
+    val activeProjectId = state.missions.firstOrNull()?.project.orEmpty()
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .background(AkortColors.Bg)
-            .padding(horizontal = AkortDimens.SideGutter),
+            .padding(horizontal = AkortDimens.SideGutter)
+            .testTag("settings.list"),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
@@ -65,6 +82,12 @@ fun SettingsScreen(
                 color = AkortColors.Ink,
                 modifier = Modifier.padding(top = 16.dp)
             )
+        }
+
+        state.lastBridgeError?.let { errorMessage ->
+            item {
+                SettingsErrorBanner(message = errorMessage)
+            }
         }
 
         item {
@@ -83,8 +106,16 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(stringResource(R.string.settings_routing_accounts), style = MaterialTheme.typography.titleMedium, color = AkortColors.Ink)
-                        Text(stringResource(R.string.settings_routing_accounts_subtitle), style = MaterialTheme.typography.labelMedium, color = AkortColors.Muted)
+                        Text(
+                            text = stringResource(R.string.settings_routing_accounts),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = AkortColors.Ink
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_routing_accounts_subtitle),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AkortColors.Muted
+                        )
                     }
                     Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = AkortColors.Muted)
                 }
@@ -97,35 +128,156 @@ fun SettingsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(stringResource(R.string.settings_environments), style = MaterialTheme.typography.titleMedium, color = AkortColors.Ink)
-                Button(
-                    onClick = { showPairingDialog = true },
-                    modifier = Modifier.heightIn(min = AkortDimens.MinTarget).testTag("settings.pair_machine.button"),
-                    colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Primary, contentColor = AkortColors.OnPrimary),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text(stringResource(R.string.settings_pair_machine))
+                Text(
+                    text = stringResource(R.string.settings_paired_hosts_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = AkortColors.Ink,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = actions.onRefreshPairedHosts,
+                        modifier = Modifier
+                            .heightIn(min = AkortDimens.MinTarget)
+                            .testTag("settings.hosts.refresh")
+                    ) {
+                        Text(stringResource(R.string.settings_refresh_hosts), color = AkortColors.Accent)
+                    }
+                    Button(
+                        onClick = { showPairingDialog = true },
+                        modifier = Modifier
+                            .heightIn(min = AkortDimens.MinTarget)
+                            .testTag("settings.pair_machine.button"),
+                        colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Primary, contentColor = AkortColors.OnPrimary),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(stringResource(R.string.settings_pair_machine))
+                    }
                 }
             }
         }
 
-        items(state.machines, key = { it.id }) { machine ->
-            Surface(
-                modifier = Modifier.fillMaxWidth().testTag("settings.machine.${machine.id}"),
-                shape = RoundedCornerShape(AkortDimens.CardRadius),
-                color = AkortColors.Panel,
-                border = BorderStroke(1.dp, if (machine.isCurrent) AkortColors.Focus else AkortColors.CardEdge)
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("${machine.name} · ${machine.transport.label}", style = MaterialTheme.typography.titleMedium, color = AkortColors.Ink)
-                        Text("${machine.latencyMs}ms", style = MaterialTheme.typography.labelMedium, color = AkortColors.Muted)
-                    }
-                    Text("${machine.loadSummary} · ${machine.activeRoots} roots · last ok ${machine.lastContact}", style = MaterialTheme.typography.labelMedium, color = AkortColors.Muted)
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Stale after ${machine.staleInterval}", style = MaterialTheme.typography.labelMedium, color = AkortColors.Tertiary)
-                        TextButton(onClick = {}) {
-                            Text(stringResource(R.string.settings_revoke_device), color = AkortColors.Danger)
+        state.pendingPairing?.let { pending ->
+            item(key = "pending_pairing_${pending.pendingId}") {
+                PendingPairingCard(
+                    pending = pending,
+                    onConfirm = actions.onConfirmPairing,
+                    onReject = actions.onRejectPairing
+                )
+            }
+        }
+
+        if (state.pairedHosts.isEmpty()) {
+            item {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings.hosts.empty"),
+                    shape = RoundedCornerShape(AkortDimens.CardRadius),
+                    color = AkortColors.Panel,
+                    border = BorderStroke(1.dp, AkortColors.CardEdge)
+                ) {
+                    Text(
+                        text = stringResource(R.string.settings_paired_hosts_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = AkortColors.Muted,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            }
+        } else {
+            items(state.pairedHosts, key = { "host_${it.envId}" }) { host ->
+                val linkedMachine = machinesById[host.envId]
+                PairedHostCard(
+                    host = host,
+                    linkedMachine = linkedMachine,
+                    onConnect = actions.onConnectHost,
+                    onRequestEnableRelay = { relayTargetHost = it },
+                    onDisableRelay = actions.onDisableCoordination,
+                    onRequestEnableTunnel = { tunnelTargetHost = it },
+                    onDisableTunnel = actions.onDisableDirectPublic,
+                    onSetRouteOrder = actions.onSetRouteOrder,
+                    onDiscardRetiredIntents = actions.onDiscardRetiredIntents,
+                    onRequestForget = { forgetTarget = it.envId to (linkedMachine?.name ?: it.envId) }
+                )
+            }
+        }
+
+        if (state.machines.isNotEmpty()) {
+            item {
+                Text(
+                    text = stringResource(R.string.settings_environments),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = AkortColors.Ink
+                )
+            }
+
+            items(state.machines, key = { "machine_${it.id}" }) { machine ->
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings.machine.${machine.id}"),
+                    shape = RoundedCornerShape(AkortDimens.CardRadius),
+                    color = AkortColors.Panel,
+                    border = BorderStroke(1.dp, if (machine.isCurrent) AkortColors.Focus else AkortColors.CardEdge)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(
+                                text = stringResource(R.string.settings_machine_title, machine.name, machine.transport.label),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = AkortColors.Ink
+                            )
+                            Text(
+                                text = stringResource(R.string.settings_machine_latency, machine.latencyMs),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = AkortColors.Muted
+                            )
+                        }
+                        Text(
+                            text = stringResource(
+                                R.string.settings_machine_meta,
+                                machine.loadSummary,
+                                machine.activeRoots,
+                                machine.lastContact
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AkortColors.Muted
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = stringResource(R.string.settings_machine_stale, machine.staleInterval),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = AkortColors.Tertiary
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(
+                                    onClick = { actions.onConnectHost(machine.id) },
+                                    modifier = Modifier
+                                        .heightIn(min = AkortDimens.MinTarget)
+                                        .testTag("settings.machine.connect.${machine.id}")
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            if (machine.isCurrent) R.string.settings_host_connected
+                                            else R.string.settings_host_connect
+                                        ),
+                                        color = AkortColors.Accent
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { forgetTarget = machine.id to machine.name },
+                                    modifier = Modifier
+                                        .heightIn(min = AkortDimens.MinTarget)
+                                        .testTag("settings.machine.revoke.${machine.id}")
+                                ) {
+                                    Text(stringResource(R.string.settings_revoke_device), color = AkortColors.Danger)
+                                }
+                            }
                         }
                     }
                 }
@@ -133,10 +285,47 @@ fun SettingsScreen(
         }
 
         item {
-            Text(stringResource(R.string.settings_capability_matrix), style = MaterialTheme.typography.titleMedium, color = AkortColors.Ink)
+            RoiUsageSection(
+                efficiency = state.delegationEfficiency,
+                missionRoiSummaries = state.missionRoiSummaries,
+                missions = state.missions,
+                onRefreshMissionRoi = actions.onRefreshMissionRoi
+            )
         }
 
-        items(state.capabilities, key = { it.id }) { row ->
+        item {
+            DocsMapSection(
+                projectId = activeProjectId,
+                docsIndex = state.docsIndex,
+                staleDocs = state.staleDocs,
+                onRefreshDocs = actions.onRefreshDocs,
+                onSearchDocs = actions.onSearchDocs,
+                onReadDoc = actions.onReadDoc,
+                onRefreshStaleDocs = actions.onRefreshStaleDocs
+            )
+        }
+
+        item {
+            DaemonUpdatesSection(
+                updateStatus = state.updateStatus,
+                onRefreshStatus = actions.onRefreshUpdateStatus,
+                onCheckForUpdate = actions.onCheckForUpdate,
+                onStageUpdate = actions.onStageUpdate,
+                onApplyUpdate = actions.onApplyUpdate,
+                onCancelUpdate = actions.onCancelUpdate,
+                onSavePolicy = actions.onSaveUpdatePolicy
+            )
+        }
+
+        item {
+            Text(
+                text = stringResource(R.string.settings_capability_matrix),
+                style = MaterialTheme.typography.titleMedium,
+                color = AkortColors.Ink
+            )
+        }
+
+        items(state.capabilities, key = { "cap_${it.id}" }) { row ->
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(AkortDimens.CardRadius),
@@ -144,14 +333,32 @@ fun SettingsScreen(
                 border = BorderStroke(1.dp, AkortColors.CardEdge)
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(row.name, style = MaterialTheme.typography.titleMedium, color = AkortColors.Ink)
-                        Text(row.statusLabel, style = MaterialTheme.typography.labelMedium, color = AkortColors.Muted)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(row.statusLabel, style = MaterialTheme.typography.labelMedium, color = AkortColors.Muted)
+                            TextButton(
+                                onClick = { actions.onRefreshHarnessCapabilities(row.id) },
+                                modifier = Modifier
+                                    .heightIn(min = AkortDimens.MinTarget)
+                                    .testTag("settings.capability.refresh.${row.id}")
+                            ) {
+                                Text(stringResource(R.string.settings_capability_refresh), color = AkortColors.Accent)
+                            }
+                        }
                     }
                     HarnessCapabilityRow.orderedColumns.zip(row.fields).forEach { (col, support) ->
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text(col, style = MaterialTheme.typography.labelMedium, color = AkortColors.Muted)
-                            Text("${support.glyph} ${support.accessibleLabel}", style = MaterialTheme.typography.labelMedium, color = AkortColors.Body)
+                            Text(
+                                text = stringResource(R.string.settings_capability_support, support.glyph, support.accessibleLabel),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = AkortColors.Body
+                            )
                         }
                     }
                 }
@@ -162,45 +369,35 @@ fun SettingsScreen(
     }
 
     if (showPairingDialog) {
-        AlertDialog(
-            onDismissRequest = { showPairingDialog = false },
-            containerColor = AkortColors.Palette,
-            title = { Text(stringResource(R.string.settings_pair_manual_title), color = AkortColors.Ink) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(stringResource(R.string.settings_pair_manual_hint), style = MaterialTheme.typography.bodyMedium, color = AkortColors.Muted)
-                    OutlinedTextField(
-                        value = pairingCode,
-                        onValueChange = { pairingCode = it },
-                        singleLine = true,
-                        placeholder = { Text("XXXX-XXXX", color = AkortColors.Muted) },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = AkortColors.Composer,
-                            unfocusedContainerColor = AkortColors.Composer,
-                            focusedBorderColor = AkortColors.Focus,
-                            unfocusedBorderColor = AkortColors.InputEdge,
-                            focusedTextColor = AkortColors.Ink,
-                            unfocusedTextColor = AkortColors.Ink
-                        )
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    pairingCode = ""
-                    showPairingDialog = false
-                }) {
-                    Text(stringResource(R.string.common_cancel), color = AkortColors.Muted)
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = { showPairingDialog = false },
-                    colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Primary, contentColor = AkortColors.OnPrimary)
-                ) {
-                    Text(stringResource(R.string.settings_pair_confirm))
-                }
-            }
+        PairMachineDialog(
+            onDismiss = { showPairingDialog = false },
+            onBeginQr = actions.onBeginPairingQr,
+            onBeginTyped = actions.onBeginPairingTyped
+        )
+    }
+
+    relayTargetHost?.let { host ->
+        EnableRelayDialog(
+            host = host,
+            onDismiss = { relayTargetHost = null },
+            onConfirm = actions.onEnableCoordination
+        )
+    }
+
+    tunnelTargetHost?.let { host ->
+        EnableTunnelDialog(
+            host = host,
+            onDismiss = { tunnelTargetHost = null },
+            onConfirm = actions.onEnableDirectPublic
+        )
+    }
+
+    forgetTarget?.let { (envId, displayName) ->
+        ForgetHostDialog(
+            envId = envId,
+            displayName = displayName,
+            onDismiss = { forgetTarget = null },
+            onConfirm = actions.onForgetHost
         )
     }
 }
