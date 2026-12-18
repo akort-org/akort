@@ -1,7 +1,20 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use akort_client::{AkortStore, BackendMode, DeviceScope, MemoryDeviceStorage, connect};
+use akort_gpui::RootView;
 use akort_gpui::layout::{
     LayoutMode, LayoutRects, PORTRAIT_SPLIT_MAX, PORTRAIT_SPLIT_MIN, PORTRAIT_TOP_FRACTION, Rect,
     compute_layout, compute_layout_with_split, portrait_fraction_from_pointer_y,
 };
+use akort_gpui::session::{DesktopSession, ManagementView, OnboardingStep, SettingsTab};
+use akort_gpui::v1;
+use akort_gpui::views::onboarding::reset_onboarding_ui_state;
+use akort_gpui::views::shell::{
+    footer_update_pill, grouped_projects, open_update_settings, should_auto_enter_create_project,
+};
+use akort_gpui::views::shortcuts::register_keybindings;
+use gpui::{AppContext as _, TestAppContext, px, size};
 
 fn at(w: f32, h: f32) -> LayoutRects {
     compute_layout(w, h, false, false)
@@ -313,4 +326,258 @@ fn sidebar_collapse_is_reversible() {
     let restored = compute_layout(1440.0, 900.0, false, false);
     assert_eq!(base, restored);
     assert!(!restored.folded);
+}
+
+#[test]
+fn shell_source_has_no_atlas_beacon_or_shadow_fixtures() {
+    let full = include_str!("../src/views/shell.rs");
+    let prod = full.split("#[cfg(test)]").next().unwrap_or(full);
+    for forbidden in [
+        "shadow::atlas",
+        "PROJECT_ATLAS",
+        "PROJECT_BEACON",
+        "MISSION_LIVE",
+        "MISSION_SEARCH",
+        "MISSION_IMPORT",
+        "MISSION_USAGE",
+        "\"Atlas\"",
+        "\"Beacon\"",
+        "Live courier tracking",
+        "1.24M tok",
+    ] {
+        assert!(
+            !prod.contains(forbidden),
+            "production shell.rs must not contain fixture reference `{forbidden}`"
+        );
+    }
+}
+
+fn open_fresh_empty_root(
+    cx: &mut TestAppContext,
+) -> (
+    gpui::Entity<DesktopSession>,
+    gpui::Entity<RootView>,
+    gpui::VisualTestContext,
+) {
+    reset_onboarding_ui_state();
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime"),
+    );
+    let connected = rt
+        .block_on(connect(BackendMode::Shadow))
+        .expect("shadow connects");
+    let scope = DeviceScope {
+        environment_id: "env-fresh-test".to_owned(),
+        principal_id: "owner-test".to_owned(),
+        device_id: "desktop-fresh".to_owned(),
+    };
+    let store = AkortStore::with_storage(
+        connected.client.clone(),
+        scope,
+        Arc::new(MemoryDeviceStorage::new()),
+    );
+    cx.update(register_keybindings);
+    let session = cx.new(|cx| {
+        let mut s = DesktopSession::new(rt.clone(), store, None, "Local", String::new(), false, cx);
+        // Mark projects loaded as empty so this fresh-install test exercises 0 projects + 0 missions.
+        s.projects_loaded = true;
+        s
+    });
+    let (root, vcx) = cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
+    let vcx = vcx.clone();
+    vcx.simulate_resize(size(px(1440.0), px(900.0)));
+    vcx.run_until_parked();
+    (session, root, vcx)
+}
+
+#[gpui::test]
+fn fresh_empty_shell_auto_enters_create_project_onboarding_and_surfaces_real_projects(
+    cx: &mut TestAppContext,
+) {
+    let (session, _root, mut vcx) = open_fresh_empty_root(cx);
+
+    session.read_with(&vcx, |s, _| {
+        assert!(s.is_fresh_empty_state());
+        assert_eq!(
+            s.active_management,
+            Some(ManagementView::Onboarding(OnboardingStep::Project)),
+            "F847: fresh empty shell must auto-enter Onboarding(Project) without Atlas seed"
+        );
+        assert!(grouped_projects(s, false).is_empty());
+    });
+
+    // Reverse state: closing onboarding must stay closed and never re-trap the user.
+    session.update(&mut vcx, |s, cx| s.open_management(None, cx));
+    vcx.run_until_parked();
+    session.read_with(&vcx, |s, _| {
+        assert_eq!(s.active_management, None);
+        assert!(s.fresh_onboarding_dismissed);
+        assert!(!should_auto_enter_create_project(s));
+    });
+
+    // Real projects appear dynamically in the rail without any Atlas/Beacon hardcoding.
+    session.update(&mut vcx, |s, cx| {
+        s.projects.push(v1::Project {
+            r#ref: Some(v1::Ref {
+                kind: "projects".to_owned(),
+                id: "project-acme-core".to_owned(),
+                revision: 1,
+                environment_id: "env-fresh-test".to_owned(),
+            }),
+            name: "Acme Core".to_owned(),
+            workspace_ref: None,
+            created_at: None,
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    session.read_with(&vcx, |s, _| {
+        assert!(!s.is_fresh_empty_state());
+        let groups = grouped_projects(s, false);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, "project-acme-core");
+        assert_eq!(groups[0].name, "Acme Core");
+        assert!(groups[0].missions.is_empty());
+    });
+}
+
+#[gpui::test]
+fn footer_update_pill_reflects_live_phases_and_navigates_to_updates_settings(
+    cx: &mut TestAppContext,
+) {
+    assert_eq!(footer_update_pill(None), None);
+    let make_status = |phase: v1::UpdatePhase| v1::UpdateStatus {
+        current_version: "1.0.0".to_owned(),
+        phase: Some(phase as i32),
+        available: Some(v1::UpdateCandidate {
+            version: "1.1.0".to_owned(),
+            ..Default::default()
+        }),
+        staged: Some(v1::UpdateCandidate {
+            version: "1.1.0".to_owned(),
+            ..Default::default()
+        }),
+        progress: Some(v1::UpdateProgress {
+            downloaded_bytes: 50,
+            total_bytes: 100,
+        }),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        footer_update_pill(Some(&make_status(v1::UpdatePhase::Idle))),
+        None
+    );
+    assert_eq!(
+        footer_update_pill(Some(&make_status(v1::UpdatePhase::Checking))),
+        None
+    );
+    assert_eq!(
+        footer_update_pill(Some(&make_status(v1::UpdatePhase::Available)))
+            .expect("available pill")
+            .label,
+        "Update v1.1.0"
+    );
+    assert_eq!(
+        footer_update_pill(Some(&make_status(v1::UpdatePhase::Staging)))
+            .expect("staging pill")
+            .label,
+        "Downloading 50%"
+    );
+    assert_eq!(
+        footer_update_pill(Some(&make_status(v1::UpdatePhase::Staged)))
+            .expect("staged pill")
+            .label,
+        "Update ready · v1.1.0"
+    );
+    assert_eq!(
+        footer_update_pill(Some(&make_status(v1::UpdatePhase::Draining)))
+            .expect("draining pill")
+            .label,
+        "Draining for update"
+    );
+    assert_eq!(
+        footer_update_pill(Some(&make_status(v1::UpdatePhase::Applying)))
+            .expect("applying pill")
+            .label,
+        "Restarting to update"
+    );
+    assert_eq!(
+        footer_update_pill(Some(&make_status(v1::UpdatePhase::RolledBack)))
+            .expect("rolled back pill")
+            .label,
+        "Update rolled back"
+    );
+    assert_eq!(
+        footer_update_pill(Some(&make_status(v1::UpdatePhase::Failed)))
+            .expect("failed pill")
+            .label,
+        "Update failed"
+    );
+
+    let (session, _root, mut vcx) = open_fresh_empty_root(cx);
+    session.update(&mut vcx, |s, cx| {
+        Arc::make_mut(&mut s.snapshot).update_status =
+            Some(Arc::new(make_status(v1::UpdatePhase::Staged)));
+        open_update_settings(s, cx);
+    });
+    vcx.run_until_parked();
+    session.read_with(&vcx, |s, _| {
+        assert!(s.settings_open);
+        assert_eq!(s.settings_tab, SettingsTab::General);
+        assert_eq!(s.active_management, None);
+    });
+}
+
+#[gpui::test]
+fn idle_shell_has_zero_continuous_repaints_over_ten_seconds(cx: &mut TestAppContext) {
+    let (session, root, mut vcx) = open_fresh_empty_root(cx);
+    session.update(&mut vcx, |s, cx| {
+        s.open_management(None, cx);
+        Arc::make_mut(&mut s.snapshot).update_status = Some(Arc::new(v1::UpdateStatus {
+            current_version: "1.0.0".to_owned(),
+            phase: Some(v1::UpdatePhase::Staging as i32),
+            progress: Some(v1::UpdateProgress {
+                downloaded_bytes: 40,
+                total_bytes: 100,
+            }),
+            ..Default::default()
+        }));
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    let settled_frames = root.read_with(&vcx, |r, _| r.render_count());
+    assert!(settled_frames >= 1, "shell must render at least once");
+
+    for _ in 0..20 {
+        vcx.executor().advance_clock(Duration::from_millis(500));
+        vcx.run_until_parked();
+    }
+    let after_idle = root.read_with(&vcx, |r, _| r.render_count());
+    assert_eq!(
+        after_idle, settled_frames,
+        "idle shell must emit zero continuous repaint frames over 10s"
+    );
+
+    // One explicit state mutation renders cleanly and then settles right back to 0 idle frames.
+    session.update(&mut vcx, |s, cx| s.toggle_sidebar(cx));
+    vcx.run_until_parked();
+    let after_toggle = root.read_with(&vcx, |r, _| r.render_count());
+    assert!(
+        after_toggle > settled_frames,
+        "deliberate state change must render"
+    );
+    for _ in 0..20 {
+        vcx.executor().advance_clock(Duration::from_millis(500));
+        vcx.run_until_parked();
+    }
+    assert_eq!(
+        root.read_with(&vcx, |r, _| r.render_count()),
+        after_toggle,
+        "shell must remain completely idle after state change settles"
+    );
 }

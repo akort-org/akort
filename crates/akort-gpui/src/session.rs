@@ -106,6 +106,7 @@ pub enum ManagementView {
     Routing(RoutingTab),
     Environments(EnvTab),
     Onboarding(OnboardingStep),
+    Docs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -370,6 +371,14 @@ const TOAST_INFO_MS: u64 = 3_500;
 const TOAST_UNDO_MS: u64 = 5_000;
 const MAX_VISIBLE_TOASTS: usize = 5;
 
+struct StagedSendRequest {
+    label: &'static str,
+    agent_id: String,
+    thread_id: String,
+    expected_draft: String,
+    handoff: StagedHandoff,
+}
+
 pub struct DesktopSession {
     pub rt: Arc<tokio::runtime::Runtime>,
     pub store: AkortStore,
@@ -422,6 +431,19 @@ pub struct DesktopSession {
     pub composer_steer_native: bool,
     pub command_palette_open: bool,
     pub command_palette_query: String,
+    pub palette_search_hits: Vec<v1::SearchHit>,
+    pub palette_doc_hits: Vec<v1::DocSectionHit>,
+    pub palette_search_loading: bool,
+    pub palette_search_error: Option<String>,
+    palette_search_gen: u64,
+    palette_search_in_flight: bool,
+    palette_search_pending: Option<String>,
+    palette_search_last_query: Option<String>,
+    pub projects: Vec<v1::Project>,
+    pub projects_loaded: bool,
+    projects_fetch_in_flight: bool,
+    pub fresh_onboarding_dismissed: bool,
+    pub import_modal_open: bool,
     pub route_picker_open: bool,
     pub context_menu: Option<ContextMenuState>,
     pub recovery_banner_dismissed: bool,
@@ -492,6 +514,21 @@ impl DesktopSession {
                 .ok();
             }
         });
+        let pinned_grid_ids: Vec<String> = [
+            AGENT_LOCATION_STREAM,
+            AGENT_MAP_VIEW,
+            AGENT_CLIENT,
+            AGENT_EVENTS,
+        ]
+        .into_iter()
+        .filter(|id| snapshot.agents.contains_key(*id))
+        .map(str::to_owned)
+        .collect();
+        let selected_pr_id = if snapshot.prs.contains_key(PR_248) {
+            PR_248.to_owned()
+        } else {
+            snapshot.prs.keys().next().cloned().unwrap_or_default()
+        };
         let mut session = Self {
             rt,
             store,
@@ -534,15 +571,8 @@ impl DesktopSession {
             toast_timer_gen: HashMap::new(),
             capture_hover_agent: None,
             capture_menu_agent: None,
-            pinned_grid_ids: [
-                AGENT_LOCATION_STREAM,
-                AGENT_MAP_VIEW,
-                AGENT_CLIENT,
-                AGENT_EVENTS,
-            ]
-            .map(str::to_owned)
-            .to_vec(),
-            selected_pr_id: PR_248.to_owned(),
+            pinned_grid_ids,
+            selected_pr_id,
             pr_diff_open: false,
             pr_sub_tab: PrSubTab::Overview,
             plan_sub_view: PlanSubView::Canvas,
@@ -550,6 +580,19 @@ impl DesktopSession {
             composer_steer_native: true,
             command_palette_open: false,
             command_palette_query: String::new(),
+            palette_search_hits: Vec::new(),
+            palette_doc_hits: Vec::new(),
+            palette_search_loading: false,
+            palette_search_error: None,
+            palette_search_gen: 0,
+            palette_search_in_flight: false,
+            palette_search_pending: None,
+            palette_search_last_query: None,
+            projects: Vec::new(),
+            projects_loaded: false,
+            projects_fetch_in_flight: false,
+            fresh_onboarding_dismissed: false,
+            import_modal_open: false,
             route_picker_open: false,
             context_menu: None,
             recovery_banner_dismissed: false,
@@ -759,6 +802,8 @@ impl DesktopSession {
         self.clear_main_window_context_menu();
         self.command_palette_open = false;
         self.command_palette_query.clear();
+        self.reset_palette_search_state();
+        self.import_modal_open = false;
         self.route_picker_open = false;
         self.selected_agent_id = Some(target.agent_id.clone());
         self.inline_steer_armed = false;
@@ -830,6 +875,8 @@ impl DesktopSession {
                 self.clear_main_window_context_menu();
                 self.command_palette_open = false;
                 self.command_palette_query.clear();
+                self.reset_palette_search_state();
+                self.import_modal_open = false;
                 self.route_picker_open = false;
             }
             cx.notify();
@@ -1219,6 +1266,7 @@ impl DesktopSession {
         self.drawer_open = false;
         self.set_new_thread_popover_open(false);
         self.account_popover_open = false;
+        self.import_modal_open = false;
         self.route_picker_target_agent = None;
         self.recovery_drawer_open = false;
         self.queue_editor_open = false;
@@ -1309,12 +1357,244 @@ impl DesktopSession {
     }
 
     pub fn open_management(&mut self, view: Option<ManagementView>, cx: &mut Context<Self>) {
+        if view.is_none() && matches!(self.active_management, Some(ManagementView::Onboarding(_))) {
+            self.fresh_onboarding_dismissed = true;
+        }
         self.active_management = view;
         if view.is_some() {
             self.settings_open = false;
             self.drawer_open = false;
         }
         cx.notify();
+    }
+
+    /// Merges live `list_projects` rows with any cached onboarding projects for the active environment.
+    pub fn all_projects(&self) -> Vec<v1::Project> {
+        let mut seen = HashSet::new();
+        let mut merged = Vec::new();
+        for project in self.projects.iter().chain(
+            crate::views::onboarding::cached_projects_for_env(&self.snapshot.environment_id).iter(),
+        ) {
+            let key = project
+                .r#ref
+                .as_ref()
+                .map(|r| r.id.as_str())
+                .filter(|id| !id.is_empty())
+                .unwrap_or(project.name.as_str());
+            if !key.is_empty() && seen.insert(key.to_owned()) {
+                merged.push(project.clone());
+            }
+        }
+        merged
+    }
+
+    pub fn is_fresh_empty_state(&self) -> bool {
+        self.snapshot.missions.is_empty()
+            && self.active_mission_id.is_empty()
+            && self.all_projects().is_empty()
+    }
+
+    pub fn refresh_projects(&mut self, cx: &mut Context<Self>) {
+        if self.projects_fetch_in_flight {
+            return;
+        }
+        self.projects_fetch_in_flight = true;
+        let rpc = self
+            .store
+            .client()
+            .list_projects(v1::ListProjectsRequest { window: None });
+        let handle = self.rt.spawn(rpc);
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            this.update(cx, |session, cx| {
+                session.projects_fetch_in_flight = false;
+                if let Ok(Ok(response)) = outcome {
+                    let changed = session.projects != response.rows || !session.projects_loaded;
+                    session.projects = response.rows;
+                    session.projects_loaded = true;
+                    if changed {
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn open_import_modal(&mut self, cx: &mut Context<Self>) {
+        self.clear_main_window_context_menu();
+        self.account_popover_open = false;
+        self.route_picker_open = false;
+        self.set_new_thread_popover_open(false);
+        self.command_palette_open = false;
+        self.command_palette_query.clear();
+        self.reset_palette_search_state();
+        self.import_modal_open = true;
+        self.refresh_imports(cx);
+        cx.notify();
+    }
+
+    pub fn close_import_modal(&mut self, cx: &mut Context<Self>) {
+        if self.import_modal_open {
+            self.import_modal_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_import_modal(&mut self, cx: &mut Context<Self>) {
+        if self.import_modal_open {
+            self.close_import_modal(cx);
+        } else {
+            self.open_import_modal(cx);
+        }
+    }
+
+    pub fn search_query(&self, raw_query: &str, page: v1::PageRequest) -> Rpc<v1::SearchResponse> {
+        self.store.search(raw_query, page)
+    }
+
+    pub(crate) fn reset_palette_search_state(&mut self) {
+        self.palette_search_gen = self.palette_search_gen.wrapping_add(1);
+        self.palette_search_pending = None;
+        self.palette_search_loading = false;
+        self.palette_search_error = None;
+        self.palette_search_last_query = None;
+    }
+
+    /// Single-flight SearchService (+ DocsService) query tracker for the ⌘K Command Palette.
+    pub fn schedule_palette_search(&mut self, cx: &mut Context<Self>) {
+        if !self.command_palette_open {
+            self.reset_palette_search_state();
+            return;
+        }
+        let query = self.command_palette_query.trim().to_owned();
+        if self.palette_search_in_flight {
+            self.palette_search_gen = self.palette_search_gen.wrapping_add(1);
+            self.palette_search_pending = Some(query);
+            self.palette_search_loading = true;
+            return;
+        }
+        if self.palette_search_last_query.as_deref() == Some(query.as_str())
+            && self.palette_search_error.is_none()
+        {
+            return;
+        }
+        self.dispatch_palette_search(query, cx);
+    }
+
+    fn dispatch_palette_search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.palette_search_gen = self.palette_search_gen.wrapping_add(1);
+        let search_gen = self.palette_search_gen;
+        self.palette_search_in_flight = true;
+        self.palette_search_loading = true;
+        self.palette_search_error = None;
+        self.palette_search_pending = None;
+
+        let trimmed = query.trim();
+        let (doc_only, doc_needle) = if let Some(rest) = trimmed
+            .strip_prefix("d:")
+            .or_else(|| trimmed.strip_prefix("D:"))
+        {
+            (true, rest.trim().to_owned())
+        } else if trimmed.starts_with(['>', '@', '#', '~'])
+            || trimmed.starts_with("t:")
+            || trimmed.starts_with("T:")
+        {
+            (false, String::new())
+        } else {
+            (false, trimmed.to_owned())
+        };
+
+        let search_rpc = (!doc_only).then(|| {
+            self.search_query(
+                trimmed,
+                v1::PageRequest {
+                    page_size: 20,
+                    page_token: String::new(),
+                },
+            )
+        });
+        let docs_rpc = (!doc_needle.is_empty())
+            .then(|| crate::views::docs::active_docs_project_id(self))
+            .flatten()
+            .map(|pid| {
+                self.docs_search(
+                    &pid,
+                    &doc_needle,
+                    None,
+                    v1::PageRequest {
+                        page_size: 10,
+                        page_token: String::new(),
+                    },
+                )
+            });
+
+        let handle = self.rt.spawn(async move {
+            let search_res = match search_rpc {
+                Some(rpc) => Some(rpc.await),
+                None => None,
+            };
+            let docs_res = match docs_rpc {
+                Some(rpc) => Some(rpc.await),
+                None => None,
+            };
+            (search_res, docs_res)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            this.update(cx, |session, cx| {
+                session.palette_search_in_flight = false;
+                if !session.command_palette_open {
+                    session.reset_palette_search_state();
+                    return;
+                }
+                if let Some(pending) = session.palette_search_pending.take() {
+                    session.dispatch_palette_search(pending, cx);
+                    return;
+                }
+                if search_gen != session.palette_search_gen {
+                    return;
+                }
+                session.palette_search_loading = false;
+                session.palette_search_last_query = Some(query);
+                match outcome {
+                    Ok((search_res, docs_res)) => {
+                        match search_res {
+                            Some(Ok(resp)) => {
+                                session.palette_search_hits = resp.rows;
+                                session.palette_search_error = None;
+                            }
+                            Some(Err(error)) => {
+                                session.palette_search_hits.clear();
+                                session.palette_search_error = Some(error.to_string());
+                            }
+                            None => {
+                                session.palette_search_hits.clear();
+                                session.palette_search_error = None;
+                            }
+                        }
+                        match docs_res {
+                            Some(Ok(resp)) => {
+                                session.palette_doc_hits = resp.rows;
+                            }
+                            Some(Err(_)) | None => {
+                                session.palette_doc_hits.clear();
+                            }
+                        }
+                    }
+                    Err(join) => {
+                        session.palette_search_hits.clear();
+                        session.palette_doc_hits.clear();
+                        session.palette_search_error = Some(join.to_string());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn select_agent(&mut self, agent_id: Option<String>, cx: &mut Context<Self>) {
@@ -1394,6 +1674,9 @@ impl DesktopSession {
         self.command_palette_open = !self.command_palette_open;
         if !self.command_palette_open {
             self.command_palette_query.clear();
+            self.reset_palette_search_state();
+        } else {
+            self.schedule_palette_search(cx);
         }
         cx.notify();
     }
@@ -1481,7 +1764,8 @@ impl DesktopSession {
 
     /// True when an overlay owned by the main window should suppress main-window primary CTAs.
     pub fn main_window_overlay_open(&self) -> bool {
-        self.command_palette_open
+        self.import_modal_open
+            || self.command_palette_open
             || self.route_picker_open
             || self.new_thread_popover_open
             || self.account_popover_open
@@ -1492,6 +1776,11 @@ impl DesktopSession {
     pub fn dismiss_top_layer(&mut self, cx: &mut Context<Self>) {
         use crate::views::shortcuts::{DismissState, DismissTarget, resolve_dismiss_state};
 
+        if self.import_modal_open {
+            self.import_modal_open = false;
+            cx.notify();
+            return;
+        }
         let target = resolve_dismiss_state(&DismissState {
             context_menu_open: self.context_menu_owned_by_main_window(),
             account_popover_open: self.account_popover_open,
@@ -1521,6 +1810,7 @@ impl DesktopSession {
             Some(DismissTarget::CommandPalette) => {
                 self.command_palette_open = false;
                 self.command_palette_query.clear();
+                self.reset_palette_search_state();
             }
             Some(DismissTarget::ShellDropdown) => {}
             Some(DismissTarget::RecoveryDrawer) => self.recovery_drawer_open = false,
@@ -1530,7 +1820,12 @@ impl DesktopSession {
             Some(DismissTarget::FocusedSubtree) => self.tree_focused_subtree = None,
             Some(DismissTarget::SelectedAgent) => self.selected_agent_id = None,
             Some(DismissTarget::Settings) => self.settings_open = false,
-            Some(DismissTarget::ManagementView) => self.active_management = None,
+            Some(DismissTarget::ManagementView) => {
+                if matches!(self.active_management, Some(ManagementView::Onboarding(_))) {
+                    self.fresh_onboarding_dismissed = true;
+                }
+                self.active_management = None;
+            }
             None => {}
         }
         cx.notify();
@@ -1981,6 +2276,114 @@ impl DesktopSession {
         );
     }
 
+    pub fn agent_id_for_thread(&self, thread_id: &str) -> Option<String> {
+        if let Some(target) = self
+            .inline_agent
+            .as_ref()
+            .filter(|t| t.thread_id == thread_id)
+        {
+            return Some(target.agent_id.clone());
+        }
+        self.snapshot
+            .agents
+            .iter()
+            .find(|(_, agent)| agent.thread_id == thread_id)
+            .map(|(id, _)| id.clone())
+    }
+
+    fn take_local_staged_handoff(&mut self, agent_id: &str) -> Option<StagedHandoff> {
+        if self.backend_queued_handoffs.contains_key(agent_id) {
+            None
+        } else {
+            self.staged_handoffs.remove(agent_id)
+        }
+    }
+
+    fn dispatch_send_with_staged_handoff(
+        &mut self,
+        req: StagedSendRequest,
+        send_fn: impl FnOnce(AkortStore) -> Rpc<v1::Receipt> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let StagedSendRequest {
+            label,
+            agent_id,
+            thread_id,
+            expected_draft,
+            handoff,
+        } = req;
+        let store = self.store.clone();
+        let agent_for_rpc = agent_id.clone();
+        let route = handoff.target_route.clone();
+        let policy = to_proto_context_policy(handoff.context_mode);
+        let account_opt = (!handoff.account_key.is_empty()).then(|| handoff.account_key.clone());
+        let rpc: Rpc<v1::Receipt> = Box::pin(async move {
+            let route_receipt = store
+                .set_agent_route(
+                    &agent_for_rpc,
+                    route,
+                    policy,
+                    v1::RouteApplyTiming::Immediate,
+                    account_opt,
+                )
+                .await?;
+            match classify_receipt("switch route", &route_receipt) {
+                ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {}
+                ReceiptOutcome::Rejected(_) | ReceiptOutcome::Failed(_) => {
+                    return Ok(route_receipt);
+                }
+            }
+            send_fn(store).await
+        });
+        let display_label = handoff.display_label.clone();
+        let handle = self.rt.spawn(rpc);
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            this.update(cx, |session, cx| {
+                match outcome {
+                    Ok(Ok(receipt)) => match classify_receipt(label, &receipt) {
+                        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                            session.last_error = None;
+                            session.clear_thread_draft_if_unchanged(
+                                &thread_id,
+                                &expected_draft,
+                                cx,
+                            );
+                            session.push_info_toast(
+                                format!("Switched to {display_label} and sent"),
+                                None,
+                                cx,
+                            );
+                        }
+                        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                            session.staged_handoffs.entry(agent_id).or_insert(handoff);
+                            session.status_notice = None;
+                            session.last_error = Some(message.clone());
+                            session.push_error_toast(message, None, cx);
+                        }
+                    },
+                    Ok(Err(error)) => {
+                        let message = format!("{label}: {error}");
+                        session.staged_handoffs.entry(agent_id).or_insert(handoff);
+                        session.status_notice = None;
+                        session.last_error = Some(message.clone());
+                        session.push_error_toast(message, None, cx);
+                    }
+                    Err(join) => {
+                        let message = format!("{label}: {join}");
+                        session.staged_handoffs.entry(agent_id).or_insert(handoff);
+                        session.status_notice = None;
+                        session.last_error = Some(message.clone());
+                        session.push_error_toast(message, None, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn send_or_queue_for_target(
         &mut self,
         target: &AgentTarget,
@@ -1993,86 +2396,20 @@ impl DesktopSession {
         }
         let thread_id = target.thread_id.clone();
         let expected_draft = self.expected_draft_snapshot(&thread_id, &text);
-        let staged = if self.backend_queued_handoffs.contains_key(&target.agent_id) {
-            None
-        } else {
-            self.staged_handoffs.remove(&target.agent_id)
-        };
-        if let Some(handoff) = staged {
-            let store = self.store.clone();
-            let agent_id = target.agent_id.clone();
+        if let Some(handoff) = self.take_local_staged_handoff(&target.agent_id) {
             let thread_for_rpc = thread_id.clone();
             let text_for_rpc = trimmed;
-            let route = handoff.target_route.clone();
-            let policy = to_proto_context_policy(handoff.context_mode);
-            let account_opt =
-                (!handoff.account_key.is_empty()).then(|| handoff.account_key.clone());
-            let rpc: Rpc<v1::Receipt> = Box::pin(async move {
-                let route_receipt = store
-                    .set_agent_route(
-                        &agent_id,
-                        route,
-                        policy,
-                        v1::RouteApplyTiming::Immediate,
-                        account_opt,
-                    )
-                    .await?;
-                match classify_receipt("switch route", &route_receipt) {
-                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {}
-                    ReceiptOutcome::Rejected(_) | ReceiptOutcome::Failed(_) => {
-                        return Ok(route_receipt);
-                    }
-                }
-                store.enter_message(&thread_for_rpc, &text_for_rpc).await
-            });
-            let agent_key = target.agent_id.clone();
-            let display_label = handoff.display_label.clone();
-            let handle = self.rt.spawn(rpc);
-            cx.spawn(async move |this, cx| {
-                let outcome = handle.await;
-                this.update(cx, |session, cx| {
-                    match outcome {
-                        Ok(Ok(receipt)) => match classify_receipt("send", &receipt) {
-                            ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                                session.last_error = None;
-                                session.clear_thread_draft_if_unchanged(
-                                    &thread_id,
-                                    &expected_draft,
-                                    cx,
-                                );
-                                session.push_info_toast(
-                                    format!("Switched to {display_label} and sent"),
-                                    None,
-                                    cx,
-                                );
-                            }
-                            ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                                session.staged_handoffs.entry(agent_key).or_insert(handoff);
-                                session.status_notice = None;
-                                session.last_error = Some(message.clone());
-                                session.push_error_toast(message, None, cx);
-                            }
-                        },
-                        Ok(Err(error)) => {
-                            let message = format!("send: {error}");
-                            session.staged_handoffs.entry(agent_key).or_insert(handoff);
-                            session.status_notice = None;
-                            session.last_error = Some(message.clone());
-                            session.push_error_toast(message, None, cx);
-                        }
-                        Err(join) => {
-                            let message = format!("send: {join}");
-                            session.staged_handoffs.entry(agent_key).or_insert(handoff);
-                            session.status_notice = None;
-                            session.last_error = Some(message.clone());
-                            session.push_error_toast(message, None, cx);
-                        }
-                    }
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
+            self.dispatch_send_with_staged_handoff(
+                StagedSendRequest {
+                    label: "send",
+                    agent_id: target.agent_id.clone(),
+                    thread_id,
+                    expected_draft,
+                    handoff,
+                },
+                move |store| store.enter_message(&thread_for_rpc, &text_for_rpc),
+                cx,
+            );
             return;
         }
         let rpc = self.store.enter_message(&thread_id, &trimmed);
@@ -2207,6 +2544,24 @@ impl DesktopSession {
             return self.fail("send: no Coordinator thread", cx);
         };
         if text.is_empty() {
+            return;
+        }
+        if let Some(agent_id) = self.coordinator_agent_id()
+            && let Some(handoff) = self.take_local_staged_handoff(&agent_id)
+        {
+            let thread_for_rpc = thread.clone();
+            let text_for_rpc = text;
+            self.dispatch_send_with_staged_handoff(
+                StagedSendRequest {
+                    label: "send",
+                    agent_id,
+                    thread_id: thread,
+                    expected_draft: raw_draft,
+                    handoff,
+                },
+                move |store| store.enter_message(&thread_for_rpc, &text_for_rpc),
+                cx,
+            );
             return;
         }
         let rpc = self.store.enter_message(&thread, &text);
@@ -2632,6 +2987,8 @@ impl DesktopSession {
         self.capture_menu_agent = None;
         self.command_palette_open = false;
         self.command_palette_query.clear();
+        self.reset_palette_search_state();
+        self.import_modal_open = false;
         self.route_picker_open = false;
         self.selected_agent_id = None;
         self.context_menu = None;
@@ -3611,11 +3968,39 @@ impl DesktopSession {
         attachment_refs: Vec<v1::Ref>,
         cx: &mut Context<Self>,
     ) {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() && attachment_refs.is_empty() {
+            return;
+        }
         let thread = thread_id.to_owned();
         let expected_draft = self.expected_draft_snapshot(thread_id, text);
+        if let Some(agent_id) = self.agent_id_for_thread(thread_id)
+            && let Some(handoff) = self.take_local_staged_handoff(&agent_id)
+        {
+            let thread_for_rpc = thread.clone();
+            let text_for_rpc = trimmed;
+            self.dispatch_send_with_staged_handoff(
+                StagedSendRequest {
+                    label: "send with attachments",
+                    agent_id,
+                    thread_id: thread,
+                    expected_draft,
+                    handoff,
+                },
+                move |store| {
+                    store.send_message_with_attachments(
+                        &thread_for_rpc,
+                        &text_for_rpc,
+                        attachment_refs,
+                    )
+                },
+                cx,
+            );
+            return;
+        }
         let rpc = self
             .store
-            .send_message_with_attachments(thread_id, text, attachment_refs);
+            .send_message_with_attachments(thread_id, &trimmed, attachment_refs);
         self.run_receipt("send with attachments", rpc, cx, move |session, _, cx| {
             session.clear_thread_draft_if_unchanged(&thread, &expected_draft, cx);
         });

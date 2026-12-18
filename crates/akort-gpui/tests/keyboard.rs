@@ -3,26 +3,30 @@ use std::time::Duration;
 
 use akort_client::shadow::atlas::{
     ACCOUNT_CLAUDE_MAX, ACCOUNT_CODEX_TEAM, AGENT_CLIENT, AGENT_COORDINATOR, AGENT_MAP_VIEW,
-    AGENT_PR_WATCH, ENV_LOCAL, HARNESS_CLAUDE, HARNESS_CODEX, MISSION_LIVE, THREAD_MAP_VIEW,
+    AGENT_PR_WATCH, ENV_LOCAL, HARNESS_CLAUDE, HARNESS_CODEX, MISSION_LIVE, MODEL_CLAUDE_OPUS,
+    POOL_CLAUDE, THREAD_MAP_VIEW,
 };
 use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
 use akort_gpui::perf::{cull, layout_tree};
 use akort_gpui::session::{
-    DesktopSession, HandoffContextMode, ManagementView, MenuAnchor, PanelTab, RoutingTab,
-    bootstrap_store, default_context_mode,
+    DesktopSession, HandoffContextMode, HandoffTiming, ManagementView, MenuAnchor, PanelTab,
+    RoutingTab, StagedHandoff, bootstrap_store, default_context_mode,
 };
 use akort_gpui::text_input::input_for;
 use akort_gpui::v1;
+use akort_gpui::views::agent_chat::overlays::{
+    MediaPreviewItem, is_media_overlay_open_for_window, open_lightbox,
+};
 use akort_gpui::views::coordinator::coordinator_composer_focus_handle;
-use akort_gpui::views::overlays::{MENU_H, menu_rect};
+use akort_gpui::views::overlays::{MENU_H, is_lightbox_open_for_window, menu_rect};
 use akort_gpui::views::popout::PopoutView;
-use akort_gpui::views::shell::layout_for;
+use akort_gpui::views::shell::{ShellRegion, layout_for};
 use akort_gpui::views::shortcuts::{TogglePalette, register_keybindings};
 use akort_gpui::views::tree::{self, TreeViewState};
 use akort_gpui::{RootView, TextInput, TextInputConfig, TextInputEvent, WindowKey};
 use gpui::{
-    AppContext as _, Entity, FocusHandle, Modifiers, TestAppContext, VisualTestContext, point, px,
-    size,
+    AppContext as _, Entity, FocusHandle, Modifiers, TestAppContext, VisualContext as _,
+    VisualTestContext, point, px, size,
 };
 
 struct Harness {
@@ -1375,5 +1379,443 @@ fn create_empty_with_prefilled_text_closes_popover_and_selects_new_thread(cx: &m
             "Create empty must select the newly created thread"
         );
     });
+    store.close();
+}
+
+#[gpui::test]
+fn f6_cycles_shell_regions_and_shift_f6_reverses(cx: &mut TestAppContext) {
+    let mut h = open_root(cx);
+    assert_eq!(
+        h.root.read_with(&h.vcx, |r, _| r.focused_region()),
+        ShellRegion::Panel
+    );
+
+    h.vcx.simulate_keystrokes("f6");
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.root.read_with(&h.vcx, |r, _| r.focused_region()),
+        ShellRegion::Rail
+    );
+
+    h.vcx.simulate_keystrokes("f6");
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.root.read_with(&h.vcx, |r, _| r.focused_region()),
+        ShellRegion::Coordinator
+    );
+    let coord_focus = h.vcx.update(|_, cx| coordinator_composer_focus_handle(cx));
+    assert_eq!(
+        h.focused_handle(),
+        Some(coord_focus),
+        "F6 moving into Coordinator must focus the coordinator composer"
+    );
+
+    h.vcx.simulate_keystrokes("f6");
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.root.read_with(&h.vcx, |r, _| r.focused_region()),
+        ShellRegion::Panel
+    );
+    assert!(h.root_focused());
+
+    h.vcx.simulate_keystrokes("shift-f6");
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.root.read_with(&h.vcx, |r, _| r.focused_region()),
+        ShellRegion::Coordinator
+    );
+
+    h.vcx.simulate_keystrokes("shift-f6");
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.root.read_with(&h.vcx, |r, _| r.focused_region()),
+        ShellRegion::Rail
+    );
+
+    // Management views hide Coordinator, so F6 cycles Rail <-> Panel directly.
+    h.vcx.simulate_keystrokes("ctrl-shift-d");
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.session.read_with(&h.vcx, |s, _| s.active_management),
+        Some(ManagementView::Docs)
+    );
+    h.vcx.simulate_keystrokes("f6");
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.root.read_with(&h.vcx, |r, _| r.focused_region()),
+        ShellRegion::Panel
+    );
+    h.vcx.simulate_keystrokes("f6");
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.root.read_with(&h.vcx, |r, _| r.focused_region()),
+        ShellRegion::Rail
+    );
+}
+
+#[gpui::test]
+fn ctrl_shift_g_toggles_agent_pin_in_grid(cx: &mut TestAppContext) {
+    let mut h = open_root(cx);
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.select_agent(Some(AGENT_MAP_VIEW.to_owned()), cx);
+    });
+    h.vcx.run_until_parked();
+    assert!(
+        h.session
+            .read_with(&h.vcx, |s, _| s.is_pinned_to_grid(AGENT_MAP_VIEW))
+    );
+
+    h.vcx.simulate_keystrokes("ctrl-shift-g");
+    h.vcx.run_until_parked();
+    assert!(
+        !h.session
+            .read_with(&h.vcx, |s, _| s.is_pinned_to_grid(AGENT_MAP_VIEW)),
+        "Ctrl+Shift+G unpins an already-pinned selected agent"
+    );
+
+    h.vcx.simulate_keystrokes("ctrl-shift-g");
+    h.vcx.run_until_parked();
+    assert!(
+        h.session
+            .read_with(&h.vcx, |s, _| s.is_pinned_to_grid(AGENT_MAP_VIEW)),
+        "Ctrl+Shift+G pins the selected agent back to Grid"
+    );
+}
+
+#[gpui::test]
+fn ctrl_f_searches_focused_record_and_focuses_docs_input(cx: &mut TestAppContext) {
+    let mut h = open_root(cx);
+    assert!(!h.palette_open());
+
+    h.vcx.simulate_keystrokes("ctrl-f");
+    h.vcx.run_until_parked();
+    assert!(h.palette_open(), "Ctrl+F opens search on workspace");
+    assert!(h.palette_focused());
+
+    h.vcx.simulate_keystrokes("escape");
+    h.vcx.run_until_parked();
+    assert!(!h.palette_open());
+
+    h.vcx.simulate_keystrokes("ctrl-shift-d");
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.session.read_with(&h.vcx, |s, _| s.active_management),
+        Some(ManagementView::Docs)
+    );
+
+    h.vcx.simulate_keystrokes("ctrl-f");
+    h.vcx.run_until_parked();
+    assert!(
+        !h.palette_open(),
+        "Ctrl+F inside Docs focuses Docs search instead of opening palette"
+    );
+    let docs_input = h.vcx.update(|_, cx| {
+        input_for(
+            "docs-search-query",
+            TextInputConfig::single_line("Search docs…"),
+            cx,
+        )
+    });
+    assert!(
+        h.vcx
+            .update(|window, cx| docs_input.read(cx).is_focused(window)),
+        "Docs search input must be focused by Ctrl+F"
+    );
+}
+
+#[gpui::test]
+fn docs_import_modal_design_inspector_and_lightbox_reverse_states(cx: &mut TestAppContext) {
+    let mut h = open_root(cx);
+    let win_id = h.vcx.window_handle().window_id();
+
+    // Docs shortcut + toggle reverse state.
+    h.vcx.simulate_keystrokes("ctrl-shift-d");
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.session.read_with(&h.vcx, |s, _| s.active_management),
+        Some(ManagementView::Docs)
+    );
+
+    // Lightbox registered in overlays.rs works over ManagementView::Docs and closes cleanly on Escape.
+    let preview = MediaPreviewItem {
+        id: "shot-docs".to_owned(),
+        title: "shot-docs.png".to_owned(),
+        media_type: "image/png".to_owned(),
+        width: 800,
+        height: 600,
+        byte_size: 4096,
+        image: None,
+    };
+    h.vcx.update(|_, cx| open_lightbox(preview, cx));
+    h.vcx.refresh().expect("refresh after lightbox open");
+    h.vcx.run_until_parked();
+    assert!(
+        h.vcx
+            .update(|_, cx| is_lightbox_open_for_window(Some(win_id), true, cx))
+    );
+    h.vcx.simulate_keystrokes("escape");
+    h.vcx.run_until_parked();
+    assert!(
+        !h.vcx
+            .update(|_, cx| is_media_overlay_open_for_window(None, cx)),
+        "Escape must close lightbox first"
+    );
+    assert_eq!(
+        h.session.read_with(&h.vcx, |s, _| s.active_management),
+        Some(ManagementView::Docs),
+        "Escape closing lightbox must preserve Docs surface underneath"
+    );
+
+    // Toggle Docs off.
+    h.vcx.simulate_keystrokes("ctrl-shift-d");
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.session.read_with(&h.vcx, |s, _| s.active_management),
+        None
+    );
+
+    // Import modal: open via Ctrl+Shift+I, close via Escape, reopen and close via backdrop click.
+    h.vcx.simulate_keystrokes("ctrl-shift-i");
+    h.vcx.run_until_parked();
+    assert!(h.session.read_with(&h.vcx, |s, _| s.import_modal_open));
+    h.vcx.simulate_keystrokes("escape");
+    h.vcx.run_until_parked();
+    assert!(!h.session.read_with(&h.vcx, |s, _| s.import_modal_open));
+
+    h.vcx.simulate_keystrokes("ctrl-shift-i");
+    h.vcx.run_until_parked();
+    assert!(h.session.read_with(&h.vcx, |s, _| s.import_modal_open));
+    h.vcx
+        .simulate_click(point(px(10.0), px(10.0)), Modifiers::default());
+    h.vcx.run_until_parked();
+    assert!(
+        !h.session.read_with(&h.vcx, |s, _| s.import_modal_open),
+        "backdrop scrim click must close Import modal"
+    );
+
+    // Design Inspector shortcut + return to Tree.
+    h.vcx.simulate_keystrokes("ctrl-shift-e");
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.session.read_with(&h.vcx, |s, _| s.active_tab),
+        PanelTab::Details
+    );
+    h.vcx.simulate_keystrokes("ctrl-1");
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.session.read_with(&h.vcx, |s, _| s.active_tab),
+        PanelTab::Tree
+    );
+}
+
+#[gpui::test]
+fn command_palette_queries_live_search_service_with_single_flight(cx: &mut TestAppContext) {
+    let mut h = open_root(cx);
+    let rt = h.session.read_with(&h.vcx, |s, _| s.rt.clone());
+
+    h.vcx.simulate_keystrokes("ctrl-k");
+    h.vcx.run_until_parked();
+    h.vcx.simulate_input("map");
+    for _ in 0..16 {
+        rt.block_on(tokio::task::yield_now());
+        h.vcx.run_until_parked();
+    }
+
+    h.session.read_with(&h.vcx, |s, _| {
+        assert!(!s.palette_search_loading);
+        assert_eq!(s.palette_search_error, None);
+        assert!(
+            s.palette_search_hits
+                .iter()
+                .any(|hit| hit.r#ref.as_ref().is_some_and(|r| r.id == AGENT_MAP_VIEW)),
+            "SearchService must return live Map view hit, got: {:?}",
+            s.palette_search_hits
+        );
+    });
+
+    // Rapid follow-up edits coalesce via single-flight and settle on the latest query.
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.command_palette_query = "co".to_owned();
+        s.schedule_palette_search(cx);
+        s.command_palette_query = "courier".to_owned();
+        s.schedule_palette_search(cx);
+    });
+    for _ in 0..24 {
+        rt.block_on(tokio::task::yield_now());
+        h.vcx.run_until_parked();
+    }
+    h.session.read_with(&h.vcx, |s, _| {
+        assert!(!s.palette_search_loading);
+        assert_eq!(s.palette_search_error, None);
+        assert!(
+            s.palette_search_hits
+                .iter()
+                .any(|hit| hit.r#ref.as_ref().is_some_and(|r| r.id == MISSION_LIVE)),
+            "coalesced SearchService query must resolve to live courier thread hit"
+        );
+    });
+
+    h.vcx.simulate_keystrokes("escape");
+    h.vcx.run_until_parked();
+    assert!(!h.palette_open());
+}
+
+#[gpui::test]
+fn f904_attachment_send_trims_text_and_honors_staged_handoff(cx: &mut TestAppContext) {
+    let mut h = open_root(cx);
+    let (rt, store) = h
+        .session
+        .read_with(&h.vcx, |s, _| (s.rt.clone(), s.store.clone()));
+
+    let thread_id = h.session.read_with(&h.vcx, |s, _| {
+        s.agent(AGENT_PR_WATCH)
+            .expect("idle PR watch agent present")
+            .thread_id
+            .clone()
+    });
+    let uploaded = rt
+        .block_on(store.upload_artifact(
+            "image/png",
+            "frame.png",
+            b"\x89PNG\r\n\x1a\nfake".to_vec(),
+            Some(thread_id.clone()),
+            Some(MISSION_LIVE.to_owned()),
+        ))
+        .expect("upload_artifact succeeds");
+    let artifact_ref = uploaded.artifact_ref.expect("artifact_ref present");
+
+    let handoff = StagedHandoff {
+        target_route: v1::RouteTarget {
+            environment_id: ENV_LOCAL.to_owned(),
+            harness_key: HARNESS_CLAUDE.to_owned(),
+            model_key: MODEL_CLAUDE_OPUS.to_owned(),
+            pool_key: POOL_CLAUDE.to_owned(),
+            effort_key: None,
+            execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+        },
+        account_key: ACCOUNT_CLAUDE_MAX.to_owned(),
+        context_mode: HandoffContextMode::SmartSummary,
+        timing: HandoffTiming::AfterCurrentTurn,
+        display_label: "Claude Opus (Max)".to_owned(),
+    };
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.staged_handoffs
+            .insert(AGENT_PR_WATCH.to_owned(), handoff.clone());
+        s.set_thread_draft(&thread_id, "   inspect attached png   ".to_owned(), cx);
+        s.send_message_with_attachments(
+            &thread_id,
+            "   inspect attached png   ",
+            vec![artifact_ref],
+            cx,
+        );
+    });
+    rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            store.wait_for(|snap| {
+                snap.pins
+                    .get(AGENT_PR_WATCH)
+                    .is_some_and(|p| p.account_key == ACCOUNT_CLAUDE_MAX)
+            }),
+        )
+        .await
+        .expect("staged handoff repins agent before attachment send")
+        .expect("store stream alive");
+    });
+    for _ in 0..16 {
+        rt.block_on(tokio::task::yield_now());
+        h.vcx.run_until_parked();
+    }
+
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(s.last_error, None);
+        assert!(
+            !s.staged_handoffs.contains_key(AGENT_PR_WATCH),
+            "staged handoff must be consumed on successful attachment send"
+        );
+        assert_eq!(s.thread_draft(&thread_id), "");
+        assert!(
+            s.toasts
+                .iter()
+                .any(|t| t.title.as_ref() == "Switched to Claude Opus (Max) and sent"),
+            "expected handoff confirmation toast, got {:?}",
+            s.toasts
+        );
+    });
+
+    // Verify trimmed message body reached the thread (not untrimmed leading/trailing spaces).
+    fn item_text(item: &v1::TranscriptItem) -> Option<&str> {
+        match item.body.as_ref() {
+            Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text.as_str()),
+            _ => None,
+        }
+    }
+    let raw_bytes = rt.block_on(async {
+        store.open_interest(akort_client::InterestSpec {
+            interest_id: "f904-transcript".to_owned(),
+            collection: akort_client::Collection::Transcript,
+            target: v1::Target {
+                thread_id: Some(thread_id.clone()),
+                ..Default::default()
+            },
+            filter: String::new(),
+            page_size: 200,
+        });
+        let tid = thread_id.clone();
+        let tx = tokio::time::timeout(
+            Duration::from_secs(5),
+            store.wait_for(move |snap| {
+                snap.transcript.values().any(|item| {
+                    item.thread_id == tid
+                        && item_text(item).is_some_and(|t| t.contains("inspect attached png"))
+                })
+            }),
+        )
+        .await
+        .expect("transcript item arrives")
+        .expect("store alive");
+        tx.transcript
+            .values()
+            .filter(|item| item.thread_id == thread_id)
+            .filter_map(|item| item_text(item).map(str::to_owned))
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        raw_bytes.iter().any(|text| text == "inspect attached png"),
+        "expected exact trimmed text in transcript, got {raw_bytes:?}"
+    );
+
+    // Failure path: invalid attachment must restore staged handoff and keep draft intact.
+    let invalid_attachment = v1::Ref {
+        kind: "imports".to_owned(),
+        id: "imp-bad".to_owned(),
+        ..Default::default()
+    };
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.staged_handoffs
+            .insert(AGENT_PR_WATCH.to_owned(), handoff.clone());
+        s.set_thread_draft(&thread_id, "  keep me  ".to_owned(), cx);
+        s.send_message_with_attachments(&thread_id, "  keep me  ", vec![invalid_attachment], cx);
+    });
+    for _ in 0..16 {
+        rt.block_on(tokio::task::yield_now());
+        h.vcx.run_until_parked();
+    }
+    h.session.read_with(&h.vcx, |s, _| {
+        assert!(
+            s.last_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("send with attachments:")),
+            "unexpected error: {:?}",
+            s.last_error
+        );
+        assert!(
+            s.staged_handoffs.contains_key(AGENT_PR_WATCH),
+            "failed attachment send must restore staged handoff"
+        );
+        assert_eq!(s.thread_draft(&thread_id), "  keep me  ");
+    });
+
     store.close();
 }
