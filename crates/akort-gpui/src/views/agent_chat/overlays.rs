@@ -208,6 +208,7 @@ pub struct WindowMediaOverlayState {
     pub viewport_size: (f32, f32),
     pub stage_bounds: Option<Bounds<Pixels>>,
     focus_handle: Option<FocusHandle>,
+    needs_focus: bool,
 }
 
 #[derive(Default)]
@@ -229,7 +230,10 @@ pub fn open_lightbox(item: MediaPreviewItem, cx: &mut App) {
 }
 
 pub fn open_lightbox_for_window(window_id: Option<WindowId>, item: MediaPreviewItem, cx: &mut App) {
-    overlay_entry_mut(cx, window_id).lightbox = Some(LightboxState::new(item));
+    let entry = overlay_entry_mut(cx, window_id);
+    entry.lightbox = Some(LightboxState::new(item));
+    entry.swipe_diff = None;
+    entry.needs_focus = true;
 }
 
 pub fn open_swipe_diff(before: MediaPreviewItem, after: MediaPreviewItem, cx: &mut App) {
@@ -242,7 +246,10 @@ pub fn open_swipe_diff_for_window(
     after: MediaPreviewItem,
     cx: &mut App,
 ) {
-    overlay_entry_mut(cx, window_id).swipe_diff = Some(SwipeDiffState::new(before, after));
+    let entry = overlay_entry_mut(cx, window_id);
+    entry.swipe_diff = Some(SwipeDiffState::new(before, after));
+    entry.lightbox = None;
+    entry.needs_focus = true;
 }
 
 pub fn close_media_overlays(cx: &mut App) {
@@ -254,6 +261,7 @@ pub fn close_media_overlays_for_window(window_id: Option<WindowId>, cx: &mut App
     if let Some(entry) = state.by_window.get_mut(&window_id) {
         entry.lightbox = None;
         entry.swipe_diff = None;
+        entry.needs_focus = false;
     }
 }
 
@@ -329,8 +337,15 @@ fn viewport_tracker(
             let size = window.viewport_size();
             let actual = (f32::from(size.width), f32::from(size.height));
             let changed = cache_viewport(window_id, actual, cx);
-            if !focus_handle.is_focused(window) {
-                window.focus(&focus_handle, cx);
+            let should_focus = cx
+                .try_global::<ChatMediaOverlayState>()
+                .and_then(|s| s.by_window.get(&window_id))
+                .is_some_and(|entry| entry.needs_focus);
+            if should_focus {
+                overlay_entry_mut(cx, window_id).needs_focus = false;
+                if !focus_handle.is_focused(window) {
+                    window.focus(&focus_handle, cx);
+                }
             }
             if changed {
                 cx.notify(render_view_id);
@@ -1161,21 +1176,31 @@ pub fn render_active_media_overlay_for_window(
         )
     };
     Some(
-        div()
-            .key_context(key_context)
-            .track_focus(&focus_handle)
-            .on_action(cx.listener(move |_, _: &DismissTopLayer, _window, cx| {
-                close_media_overlays_for_window(window_id, cx);
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _window, cx| {
-                if handle_overlay_key(window_id, event, cx) {
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
-            .children(Some(content))
-            .into_any_element(),
+        gpui::deferred(
+            gpui::anchored()
+                .position(gpui::point(px(0.0), px(0.0)))
+                .child(
+                    div()
+                        .relative()
+                        .w(px(view_w))
+                        .h(px(view_h))
+                        .key_context(key_context)
+                        .track_focus(&focus_handle)
+                        .on_action(cx.listener(move |_, _: &DismissTopLayer, _window, cx| {
+                            close_media_overlays_for_window(window_id, cx);
+                            cx.notify();
+                        }))
+                        .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _window, cx| {
+                            if handle_overlay_key(window_id, event, cx) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .child(content),
+                ),
+        )
+        .with_priority(10)
+        .into_any_element(),
     )
 }
 

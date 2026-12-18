@@ -1233,11 +1233,11 @@ fn svg_physical_units_and_doctype_rules_are_enforced() {
 
 #[test]
 fn entity_normalization_is_linear_on_200k_ampersands() {
-    let input = "&".repeat(200_000);
+    let input = format!("{};", "&".repeat(200_000));
     let started = std::time::Instant::now();
     let normalized = sanitize::normalize_for_scheme_check(&input);
     let elapsed = started.elapsed();
-    assert_eq!(normalized.len(), 200_000);
+    assert_eq!(normalized.len(), 200_001);
     assert!(
         elapsed < std::time::Duration::from_millis(500),
         "entity decode took {elapsed:?}, expected linear time"
@@ -1294,17 +1294,125 @@ fn lightbox_pan_allows_panning_small_image_at_800_percent() {
 }
 
 #[gpui::test]
-fn overlays_are_isolated_per_window_and_viewport_does_not_shrink(cx: &mut TestAppContext) {
-    use gpui::VisualContext as _;
-    let win_a = cx.add_empty_window();
-    let id_a = Some(win_a.window_handle().window_id());
+fn overlays_are_isolated_per_window_and_clipped_host_handles_scrim_and_close_clicks(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{
+        Context, InteractiveElement as _, IntoElement, Modifiers, MouseButton, ParentElement as _,
+        Render, StatefulInteractiveElement as _, Styled as _, VisualContext as _, Window, div,
+        point, px, size,
+    };
+
+    struct ShellLikeHost {
+        session: gpui::Entity<DesktopSession>,
+        panel_clicks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Render for ShellLikeHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let win_id = Some(window.window_handle().window_id());
+            let overlay = self.session.update(cx, |_, cx| {
+                overlays::render_active_media_overlay_for_window(win_id, 0.0, cx)
+            });
+            let panel_clicks = self.panel_clicks.clone();
+            div()
+                .flex()
+                .flex_row()
+                .size_full()
+                .child(
+                    div()
+                        .relative()
+                        .w(px(600.0))
+                        .h_full()
+                        .overflow_hidden()
+                        .children(overlay),
+                )
+                .child(div().id("sibling-inline-panel").flex_1().h_full().on_click(
+                    move |_, _, _| {
+                        panel_clicks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    },
+                ))
+        }
+    }
+
+    let session = shadow_session(cx);
+    let panel_clicks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let clicks_for_host = panel_clicks.clone();
+    let session_for_host = session.clone();
+    let (_host, vcx) = cx.add_window_view(move |_window, cx| {
+        cx.observe(&session_for_host, |_, _, cx| cx.notify())
+            .detach();
+        ShellLikeHost {
+            session: session_for_host,
+            panel_clicks: clicks_for_host,
+        }
+    });
+    let mut vcx = vcx.clone();
+    vcx.simulate_resize(size(px(1440.0), px(900.0)));
+    vcx.run_until_parked();
+
+    let id_a = Some(vcx.window_handle().window_id());
     let win_b = cx.add_empty_window();
     let id_b = Some(win_b.window_handle().window_id());
-    cx.update(|cx| {
+
+    // Open overlay on window A: isolated from window B.
+    vcx.update(|_, cx| {
         overlays::open_lightbox_for_window(id_a, item("win-a-shot", 800, 600), cx);
         assert!(overlays::is_media_overlay_open_for_window(id_a, cx));
         assert!(!overlays::is_media_overlay_open_for_window(id_b, cx));
-        overlays::close_media_overlays_for_window(id_a, cx);
-        assert!(!overlays::is_media_overlay_open_for_window(id_a, cx));
+        session.update(cx, |_, cx| cx.notify());
     });
+    vcx.refresh().expect("refresh 1");
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        session.update(cx, |_, cx| cx.notify());
+    });
+    vcx.refresh().expect("refresh 2");
+    vcx.run_until_parked();
+
+    // Viewport must stay stable at 1440x900 (no self-shrinking feedback loop).
+    let viewport = vcx.update(|_, cx| {
+        cx.try_global::<overlays::ChatMediaOverlayState>()
+            .and_then(|s| s.by_window.get(&id_a))
+            .map(|e| e.viewport_size)
+            .expect("viewport cached")
+    });
+    assert!(
+        (viewport.0 - 1440.0).abs() < 1.0 && (viewport.1 - 900.0).abs() < 1.0,
+        "expected stable 1440x900 viewport, got {viewport:?}"
+    );
+
+    // Clicking the scrim at (5, 5) closes the overlay.
+    vcx.simulate_click(point(px(5.0), px(5.0)), Modifiers::default());
+    vcx.run_until_parked();
+    assert!(!vcx.update(|_, cx| overlays::is_media_overlay_open_for_window(id_a, cx)));
+
+    // Re-open and click the close button on the right half (x > 600, over sibling panel).
+    vcx.update(|_, cx| {
+        overlays::open_lightbox_for_window(id_a, item("win-a-shot", 800, 600), cx);
+        session.update(cx, |_, cx| cx.notify());
+    });
+    vcx.refresh().expect("refresh 3");
+    vcx.run_until_parked();
+    // Lightbox occupies [24..1416] x [24..876]; header height is 40px, close button is at far right (px(12) padding, 24px button -> center ~(1392, 44)).
+    vcx.simulate_mouse_down(
+        point(px(1392.0), px(44.0)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(1392.0), px(44.0)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_, cx| overlays::is_media_overlay_open_for_window(id_a, cx)),
+        "close button on right half of clipped 600px host must close the overlay"
+    );
+    assert_eq!(
+        panel_clicks.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "clicks on the overlay must not bleed through to the sibling panel underneath"
+    );
 }

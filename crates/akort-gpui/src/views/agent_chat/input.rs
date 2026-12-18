@@ -241,9 +241,6 @@ const LOCAL_ONLY_TOOLTIP: &str =
 fn compose_submission(thread_id: &str, text: &str, cx: &mut App) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        if !staged_attachments(thread_id, cx).is_empty() {
-            clear_staged_attachments(thread_id, cx);
-        }
         return None;
     }
     clear_staged_attachments(thread_id, cx);
