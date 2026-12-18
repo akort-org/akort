@@ -38,7 +38,6 @@ pub struct StagedComposerAttachment {
     pub width: u32,
     pub height: u32,
     pub byte_size: usize,
-    pub bytes: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -76,7 +75,6 @@ fn push_staged_attachment(
         width: validated.width,
         height: validated.height,
         byte_size: validated.byte_size,
-        bytes: validated.sanitized_bytes,
     };
     entries.push(attachment.clone());
     Ok(attachment)
@@ -183,7 +181,21 @@ pub fn stage_clipboard_item(
                 staged += 1;
             }
             ClipboardEntry::ExternalPaths(paths) => {
-                staged += stage_dropped_paths(thread_id, paths.paths(), cx)?;
+                let image_paths: Vec<PathBuf> = paths
+                    .paths()
+                    .iter()
+                    .filter(|path| {
+                        path.extension()
+                            .and_then(|ext| ext.to_str())
+                            .and_then(SupportedImageFormat::from_extension)
+                            .is_some()
+                            && !path.is_dir()
+                    })
+                    .cloned()
+                    .collect();
+                if !image_paths.is_empty() {
+                    staged += stage_dropped_paths(thread_id, &image_paths, cx)?;
+                }
             }
             ClipboardEntry::String(_) => {}
         }
@@ -223,45 +235,19 @@ fn format_staged_byte_size(bytes: usize) -> String {
     }
 }
 
-fn staged_attachment_summary(entries: &[StagedComposerAttachment]) -> String {
-    entries
-        .iter()
-        .map(|entry| {
-            format!(
-                "{} ({} {}×{}, {})",
-                entry.name,
-                entry.format.label(),
-                entry.width,
-                entry.height,
-                format_staged_byte_size(entry.byte_size)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
+const LOCAL_ONLY_TOOLTIP: &str =
+    "Local preview only — attachment upload is not yet supported in v1 protocol; not sent to agent";
 
-fn compose_submission_with_attachments(
-    thread_id: &str,
-    text: &str,
-    cx: &mut App,
-) -> Option<String> {
-    let staged = staged_attachments(thread_id, cx);
+fn compose_submission(thread_id: &str, text: &str, cx: &mut App) -> Option<String> {
     let trimmed = text.trim();
-    if trimmed.is_empty() && staged.is_empty() {
+    if trimmed.is_empty() {
+        if !staged_attachments(thread_id, cx).is_empty() {
+            clear_staged_attachments(thread_id, cx);
+        }
         return None;
     }
-    let body = if staged.is_empty() {
-        trimmed.to_owned()
-    } else {
-        clear_staged_attachments(thread_id, cx);
-        let summary = staged_attachment_summary(&staged);
-        if trimmed.is_empty() {
-            format!("Attached: {summary}")
-        } else {
-            format!("{trimmed}\n\nAttached: {summary}")
-        }
-    };
-    (!body.trim().is_empty()).then_some(body)
+    clear_staged_attachments(thread_id, cx);
+    Some(trimmed.to_owned())
 }
 
 fn render_staged_chip(
@@ -291,6 +277,7 @@ fn render_staged_chip(
         .bg(theme::RAISED)
         .border_1()
         .border_color(theme::CARD_EDGE)
+        .tooltip(components::text_tooltip(LOCAL_ONLY_TOOLTIP))
         .child(components::icon("paperclip", 12.0, theme::ACCENT))
         .child(
             div()
@@ -322,6 +309,21 @@ fn render_staged_chip(
                     .min_w_0()
                     .truncate(),
                 ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .h(px(16.0))
+                .px(px(5.0))
+                .flex()
+                .items_center()
+                .rounded(px(4.0))
+                .bg(theme::STATUS_WARN)
+                .child(components::text(
+                    theme::size::TRAY_LABEL + bump - 1.0,
+                    theme::BRAND,
+                    "Local only",
+                )),
         )
         .child(
             div()
@@ -626,28 +628,30 @@ fn ensure_agent_composer_input(
                 TextInputEvent::Submit => {
                     let current = entity.read(cx).text().to_owned();
                     let thread_id = sub_target.thread_id.clone();
-                    if let Some(payload) =
-                        compose_submission_with_attachments(&thread_id, &current, cx)
-                    {
+                    if let Some(payload) = compose_submission(&thread_id, &current, cx) {
                         if presentation == AgentPresentation::Inline && session.inline_steer_armed {
                             session.inline_steer_armed = false;
                         }
-                        if current.trim().is_empty() {
-                            session.set_thread_draft(&thread_id, String::new(), cx);
-                        }
                         session.send_or_queue_for_target(&sub_target, payload, cx);
+                    } else if !staged_attachments(&thread_id, cx).is_empty() {
+                        session.push_info_toast(
+                            "Attachment upload isn't supported yet — enter a message to send",
+                            None,
+                            cx,
+                        );
                     }
                 }
                 TextInputEvent::SecondarySubmit => {
                     let current = entity.read(cx).text().to_owned();
                     let thread_id = sub_target.thread_id.clone();
-                    if let Some(payload) =
-                        compose_submission_with_attachments(&thread_id, &current, cx)
-                    {
-                        if current.trim().is_empty() {
-                            session.set_thread_draft(&thread_id, String::new(), cx);
-                        }
+                    if let Some(payload) = compose_submission(&thread_id, &current, cx) {
                         session.steer_thread(&sub_target, payload, cx);
+                    } else if !staged_attachments(&thread_id, cx).is_empty() {
+                        session.push_info_toast(
+                            "Attachment upload isn't supported yet — enter a message to send",
+                            None,
+                            cx,
+                        );
                     }
                 }
                 TextInputEvent::TertiarySubmit
@@ -744,7 +748,7 @@ pub(crate) fn render_composer(
     );
     let draft_text = input_entity.read(cx).text().to_owned();
     let staged = staged_attachments(&target.thread_id, cx);
-    let draft_is_blank = draft_text.trim().is_empty() && staged.is_empty();
+    let draft_is_blank = draft_text.trim().is_empty();
     let has_staged = !staged.is_empty();
     let thread_id = target.thread_id.clone();
 
@@ -810,16 +814,11 @@ pub(crate) fn render_composer(
             }))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 let text = queue_input.read(cx).text().to_owned();
-                let Some(payload) =
-                    compose_submission_with_attachments(&queue_thread_id, &text, cx)
-                else {
+                let Some(payload) = compose_submission(&queue_thread_id, &text, cx) else {
                     return;
                 };
                 if presentation == AgentPresentation::Inline && s.inline_steer_armed {
                     s.inline_steer_armed = false;
-                }
-                if text.trim().is_empty() {
-                    s.set_thread_draft(&queue_thread_id, String::new(), cx);
                 }
                 s.send_or_queue_for_target(&queue_target, payload, cx);
             }));
@@ -868,14 +867,9 @@ pub(crate) fn render_composer(
             ))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 let text = steer_input.read(cx).text().to_owned();
-                let Some(payload) =
-                    compose_submission_with_attachments(&steer_thread_id, &text, cx)
-                else {
+                let Some(payload) = compose_submission(&steer_thread_id, &text, cx) else {
                     return;
                 };
-                if text.trim().is_empty() {
-                    s.set_thread_draft(&steer_thread_id, String::new(), cx);
-                }
                 s.steer_thread(&steer_target, payload, cx);
             }));
         if !compact {
@@ -1081,24 +1075,24 @@ pub(crate) fn render_composer(
             let Some(item) = cx.read_from_clipboard() else {
                 return;
             };
-            let has_media = item.entries().iter().any(|entry| {
-                matches!(
-                    entry,
-                    ClipboardEntry::Image(_) | ClipboardEntry::ExternalPaths(_)
-                )
+            let has_image_entry = item.entries().iter().any(|entry| match entry {
+                ClipboardEntry::Image(_) => true,
+                ClipboardEntry::ExternalPaths(paths) => paths.paths().iter().any(|path| {
+                    path.extension()
+                        .and_then(|ext| ext.to_str())
+                        .and_then(SupportedImageFormat::from_extension)
+                        .is_some()
+                        && !path.is_dir()
+                }),
+                ClipboardEntry::String(_) => false,
             });
-            if !has_media {
+            if !has_image_entry {
                 return;
             }
-            let has_text = item.text().is_some();
             match stage_clipboard_item(&paste_thread_id, &item, cx) {
-                Ok(0) => {
-                    if !has_text {
-                        cx.stop_propagation();
-                    }
-                }
+                Ok(0) => {}
                 Ok(_) => {
-                    s.push_info_toast("Attachment staged", None, cx);
+                    s.push_info_toast("Attachment staged · local only", None, cx);
                     cx.stop_propagation();
                 }
                 Err(error) => {
@@ -1124,7 +1118,6 @@ pub(crate) fn render_composer(
                 Ok(0) => {}
                 Ok(_) => {
                     drop_session.update(cx, |_, cx| cx.notify());
-                    cx.refresh_windows();
                 }
                 Err(error) => {
                     drop_session.update(cx, |s, cx| {
@@ -1134,7 +1127,6 @@ pub(crate) fn render_composer(
                             cx,
                         );
                     });
-                    cx.refresh_windows();
                 }
             }
         })

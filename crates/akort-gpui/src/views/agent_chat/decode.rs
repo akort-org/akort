@@ -3,7 +3,10 @@
 use std::fmt;
 use std::sync::Arc;
 
-use gpui::{BackgroundExecutor, Image, ImageFormat, RenderImage, SvgRenderer, Task};
+use gpui::{
+    BackgroundExecutor, DevicePixels, Image, ImageFormat, RenderImage, SvgRenderer, SvgSize, Task,
+    size,
+};
 
 use super::sanitize::{MAX_SVG_BYTES, SanitizeViolation, sanitize_svg};
 
@@ -446,10 +449,24 @@ pub fn decode_validated_image(
     validated: ValidatedImage,
     svg_renderer: SvgRenderer,
 ) -> Result<(Arc<RenderImage>, u32, u32), DecodeError> {
-    let image = Image::from_bytes(validated.format.to_gpui_format(), validated.sanitized_bytes);
-    let render_image = image
-        .to_image_data(svg_renderer)
-        .map_err(|err| DecodeError::DecodeFailed(err.to_string()))?;
+    check_dimensions(validated.width, validated.height)?;
+    let render_image = if validated.format == SupportedImageFormat::Svg {
+        let parsed = svg_renderer
+            .parse_svg(&validated.sanitized_bytes)
+            .map_err(|err| DecodeError::DecodeFailed(format!("SVG parse failed: {err}")))?;
+        let target_size = size(
+            DevicePixels(validated.width as i32),
+            DevicePixels(validated.height as i32),
+        );
+        svg_renderer
+            .render_parsed(&parsed, SvgSize::ExactSize(target_size))
+            .map_err(|err| DecodeError::DecodeFailed(format!("SVG rasterize failed: {err}")))?
+    } else {
+        let image = Image::from_bytes(validated.format.to_gpui_format(), validated.sanitized_bytes);
+        image
+            .to_image_data(svg_renderer)
+            .map_err(|err| DecodeError::DecodeFailed(err.to_string()))?
+    };
     if render_image.frame_count() != 1 {
         return Err(DecodeError::AnimatedMediaDisallowed(format!(
             "{} frames decoded",
@@ -563,6 +580,37 @@ mod tests {
         assert_eq!((webp.width, webp.height), (4, 3));
         let svg = validate_image_bytes(SupportedImageFormat::Svg, SVG).expect("svg valid");
         assert_eq!((svg.width, svg.height), (32, 24));
+        for (raw, expected) in [
+            (r#"<svg width="1in" height="1in"><rect /></svg>"#, (96, 96)),
+            (
+                r#"<svg width="2.54cm" height="25.4mm"><rect /></svg>"#,
+                (96, 96),
+            ),
+            (r#"<svg width="72pt" height="6pc"><rect /></svg>"#, (96, 96)),
+            (r#"<svg width="4q" height="1in"><rect /></svg>"#, (4, 96)),
+            (
+                r#"<svg width="50%" height="2em" viewBox="0 0 40 30"><rect /></svg>"#,
+                (40, 30),
+            ),
+        ] {
+            let validated = validate_image_bytes(SupportedImageFormat::Svg, raw.as_bytes())
+                .unwrap_or_else(|err| panic!("{raw}: {err}"));
+            assert_eq!((validated.width, validated.height), expected, "{raw}");
+        }
+        assert!(matches!(
+            validate_image_bytes(
+                SupportedImageFormat::Svg,
+                br#"<svg width="86in" height="10"><rect /></svg>"#,
+            ),
+            Err(DecodeError::DimensionCapExceeded { .. })
+        ));
+        assert!(matches!(
+            validate_image_bytes(
+                SupportedImageFormat::Svg,
+                br#"<svg width="300cm" height="10"><rect /></svg>"#,
+            ),
+            Err(DecodeError::DimensionCapExceeded { .. })
+        ));
         let fallback = validate_image_bytes(
             SupportedImageFormat::Svg,
             br#"<svg xmlns="http://www.w3.org/2000/svg"><rect /></svg>"#,
@@ -714,6 +762,6 @@ mod tests {
             .block_on(svg_task)
             .expect("svg decodes");
         assert_eq!(svg_image.frame_count(), 1);
-        assert!(svg_w > 0 && svg_h > 0);
+        assert_eq!((svg_w, svg_h), (32, 24));
     }
 }

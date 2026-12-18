@@ -216,6 +216,8 @@ pub fn render_coordinator_with_state(
     ui: Option<&Entity<CoordinatorUiState>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    agent_chat::media::begin_media_frame(cx);
+    agent_chat::rich_text::begin_rich_text_frame(cx);
     let bump = layout.type_bump;
     let frame = layout.coordinator;
     let jump_filter = ui.map_or(JumpFilter::Latest, |u| u.read(cx).jump_filter);
@@ -243,7 +245,7 @@ pub fn render_coordinator_with_state(
         ui,
         cx,
     );
-    let composer = render_composer(session, layout, &root_id, &composer_target, false, cx);
+    let composer = render_composer(session, layout, &composer_target, false, cx);
 
     let jump_local = local(layout.jump_strip, frame);
     let body_rect = Rect::new(
@@ -316,7 +318,11 @@ pub fn render_coordinator_with_state(
         )
         .child(bottom_dock);
 
-    let overlay = agent_chat::overlays::render_active_media_overlay(bump, cx);
+    let overlay = agent_chat::overlays::render_active_media_overlay_for_window(
+        session.main_window_id,
+        bump,
+        cx,
+    );
 
     div()
         .relative()
@@ -474,7 +480,6 @@ pub fn render_agent_surface(
                 .child(render_composer(
                     session,
                     &composer_layout,
-                    agent_id,
                     &target,
                     true,
                     cx,
@@ -784,7 +789,9 @@ fn render_thread_column(
                                     bump,
                                 ))
                             } else {
-                                Some(render_attributed_text_segment(session, seg, &time, bump))
+                                Some(render_attributed_text_segment(
+                                    session, item_key, seg, &time, bump, cx,
+                                ))
                             }
                         }
                         Some(v1::transcript_item::Body::Handoff(notice)) => {
@@ -809,12 +816,13 @@ fn render_thread_column(
                     let attachments = if item.attachments.is_empty() {
                         None
                     } else {
-                        agent_chat::media::render_item_attachments(
+                        agent_chat::media::render_item_attachments_for_window(
                             session,
                             &coord_target,
                             item,
                             item_key,
                             bump,
+                            session.main_window_id,
                             cx,
                         )
                     };
@@ -1087,9 +1095,11 @@ enum SpeakerStyle<'a> {
 
 fn render_attributed_text_segment(
     session: &DesktopSession,
+    item_key: &str,
     seg: &v1::TextSegment,
     time: &str,
     bump: f32,
+    cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let identity = agent_chat::resolve_text_author(session, None, None, seg);
     let (author, style) = match identity {
@@ -1102,7 +1112,21 @@ fn render_attributed_text_segment(
         }
         agent_chat::AuthorIdentity::System(name) => (name.to_owned(), SpeakerStyle::System),
     };
-    render_message_block(&author, time, &seg.text, style, None, bump)
+    let body_color = match style {
+        SpeakerStyle::Owner => theme::INK,
+        SpeakerStyle::Coordinator | SpeakerStyle::Agent(_) => theme::BODY,
+        SpeakerStyle::System => theme::MUTED,
+    };
+    let body_element = agent_chat::rich_text::render_rich_message_body_for_window(
+        session,
+        item_key,
+        &seg.text,
+        body_color,
+        bump,
+        session.main_window_id,
+        cx,
+    );
+    render_message_block_with_body(&author, time, body_element, style, None, bump)
 }
 
 fn render_message_block(
@@ -1113,7 +1137,32 @@ fn render_message_block(
     evidence_chip: Option<&str>,
     bump: f32,
 ) -> AnyElement {
-    let (avatar, author_color, body_color) = match style {
+    let body_color = match style {
+        SpeakerStyle::Owner => theme::INK,
+        SpeakerStyle::Coordinator | SpeakerStyle::Agent(_) => theme::BODY,
+        SpeakerStyle::System => theme::MUTED,
+    };
+    let body_element = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .text_size(px(MESSAGE_TEXT_SIZE + bump))
+        .line_height(px(MESSAGE_LINE_HEIGHT + bump))
+        .text_color(body_color)
+        .child(body.to_owned())
+        .into_any_element();
+    render_message_block_with_body(author, time, body_element, style, evidence_chip, bump)
+}
+
+fn render_message_block_with_body(
+    author: &str,
+    time: &str,
+    body_element: AnyElement,
+    style: SpeakerStyle<'_>,
+    evidence_chip: Option<&str>,
+    bump: f32,
+) -> AnyElement {
+    let (avatar, author_color, _body_color) = match style {
         SpeakerStyle::Owner => (
             div()
                 .flex_none()
@@ -1211,16 +1260,7 @@ fn render_message_block(
         .overflow_hidden()
         .gap(px(4.0))
         .child(header)
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .text_size(px(MESSAGE_TEXT_SIZE + bump))
-                .line_height(px(MESSAGE_LINE_HEIGHT + bump))
-                .text_color(body_color)
-                .child(body.to_owned()),
-        );
+        .child(body_element);
 
     if let Some(chip) = evidence_chip {
         content = content.child(
@@ -2108,14 +2148,12 @@ fn ensure_coordinator_input(
 fn render_composer(
     session: &DesktopSession,
     layout: &LayoutRects,
-    root_id: &str,
     target: &AgentTarget,
     standalone_popout: bool,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let targeting_specific_agent = !standalone_popout && target.agent_id != root_id;
-    let target_name = if targeting_specific_agent {
+    let target_name = if standalone_popout {
         session
             .agent(&target.agent_id)
             .map(|a| a.title.clone())
@@ -2324,60 +2362,27 @@ fn render_composer(
         .child(steer_cta)
         .child(send_cta);
 
-    let target_pill = if targeting_specific_agent {
-        div()
-            .id("composer-target-pill")
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .h(px(20.0))
-            .px(px(7.0))
-            .rounded(px(5.0))
-            .bg(theme::STATUS_PURPLE)
-            .border_1()
-            .border_color(theme::ACCENT.alpha(0.55))
-            .hover(|s| s.border_color(theme::ACCENT))
-            .cursor_pointer()
-            .tooltip(components::text_tooltip("Reset target to Coordinator"))
-            .child(
-                components::text(
-                    theme::size::TRAY_LABEL + bump,
-                    theme::INK,
-                    format!("To: {target_name}"),
-                )
-                .font_weight(FontWeight::MEDIUM)
-                .truncate(),
+    let target_pill = div()
+        .id("composer-target-pill")
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(px(20.0))
+        .px(px(7.0))
+        .rounded(px(5.0))
+        .bg(theme::RAISED)
+        .border_1()
+        .border_color(theme::hairline_rgba())
+        .child(
+            components::text(
+                theme::size::TRAY_LABEL + bump,
+                theme::MUTED,
+                "To: Coordinator",
             )
-            .child(components::icon("x", 11.0, theme::MUTED))
-            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                s.select_agent(None, cx);
-            }))
-            .into_any_element()
-    } else {
-        div()
-            .id("composer-target-pill")
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .h(px(20.0))
-            .px(px(7.0))
-            .rounded(px(5.0))
-            .bg(theme::RAISED)
-            .border_1()
-            .border_color(theme::hairline_rgba())
-            .child(
-                components::text(
-                    theme::size::TRAY_LABEL + bump,
-                    theme::MUTED,
-                    "To: Coordinator",
-                )
-                .font_weight(FontWeight::MEDIUM),
-            )
-            .into_any_element()
-    };
+            .font_weight(FontWeight::MEDIUM),
+        )
+        .into_any_element();
 
     let mut container = div()
         .id(SharedString::from(format!("composer-box-{draft_key}")))
@@ -2392,11 +2397,7 @@ fn render_composer(
         .rounded(px(layout.composer_radius))
         .bg(theme::COMPOSER)
         .border_1()
-        .border_color(if targeting_specific_agent {
-            theme::ACCENT.alpha(0.6)
-        } else {
-            gpui::Hsla::from(theme::CARD_EDGE)
-        });
+        .border_color(gpui::Hsla::from(theme::CARD_EDGE));
 
     if !standalone_popout {
         container = container.child(

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, Global, ImageSource, InteractiveElement,
     IntoElement, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage as _, div, img, px,
+    StyledImage as _, WindowId, div, img, px,
 };
 use tokio_stream::StreamExt as _;
 
@@ -22,6 +22,8 @@ use super::overlays::{self, MediaPreviewItem};
 use super::sanitize::{self, InertHtmlResult, MAX_HTML_BYTES};
 
 pub const MAX_CACHED_MEDIA_ENTRIES: usize = 64;
+pub const MAX_CONCURRENT_MEDIA_LOADS: usize = 8;
+pub const MAX_CACHED_DECODED_BYTES: usize = 128 * 1024 * 1024;
 
 const PREVIEW_MAX_W: f32 = 420.0;
 const PREVIEW_MAX_H: f32 = 260.0;
@@ -120,17 +122,51 @@ impl MediaLoadState {
     }
 }
 
+struct CacheEntry {
+    state: MediaLoadState,
+    decoded_bytes: usize,
+    last_used_gen: u64,
+}
+
+impl CacheEntry {
+    fn new(state: MediaLoadState) -> Self {
+        let decoded_bytes = match &state {
+            MediaLoadState::Ready(item) => (item.width as usize)
+                .saturating_mul(item.height as usize)
+                .saturating_mul(4),
+            _ => 0,
+        };
+        Self {
+            state,
+            decoded_bytes,
+            last_used_gen: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct MediaArtifactCache {
-    entries: HashMap<String, MediaLoadState>,
+    entries: HashMap<String, CacheEntry>,
     lru: Vec<String>,
     in_flight: HashSet<String>,
+    frame_gen: u64,
+    advance_pending: bool,
+    total_decoded_bytes: usize,
 }
 
 impl Global for MediaArtifactCache {}
 
+pub fn begin_media_frame(cx: &mut gpui::App) {
+    cx.default_global::<MediaArtifactCache>().begin_frame();
+}
+
 impl MediaArtifactCache {
     pub const MAX_ENTRIES: usize = MAX_CACHED_MEDIA_ENTRIES;
+
+    pub fn begin_frame(&mut self) {
+        self.frame_gen = self.frame_gen.wrapping_add(1);
+        self.advance_pending = false;
+    }
 
     fn touch(&mut self, key: &str) {
         if let Some(pos) = self.lru.iter().position(|k| k == key) {
@@ -140,8 +176,17 @@ impl MediaArtifactCache {
     }
 
     fn get(&mut self, key: &str) -> Option<MediaLoadState> {
-        let state = self.entries.get(key).cloned()?;
+        let state = self.entries.get(key)?.state.clone();
+        if self.advance_pending {
+            self.frame_gen = self.frame_gen.wrapping_add(1);
+            self.advance_pending = false;
+        }
+        let frame_gen = self.frame_gen;
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_used_gen = frame_gen;
+        }
         self.touch(key);
+        self.evict();
         Some(state)
     }
 
@@ -149,23 +194,67 @@ impl MediaArtifactCache {
         self.in_flight.contains(key)
     }
 
+    pub fn has_capacity_for_load(&self) -> bool {
+        self.in_flight.len() < MAX_CONCURRENT_MEDIA_LOADS
+    }
+
     fn begin(&mut self, key: &str) {
         self.in_flight.insert(key.to_owned());
     }
 
-    fn insert(&mut self, key: String, state: MediaLoadState) {
-        self.in_flight.remove(&key);
-        self.entries.insert(key.clone(), state);
-        self.touch(&key);
-        while self.lru.len() > MAX_CACHED_MEDIA_ENTRIES {
-            if let Some(evicted) = self.lru.pop() {
-                self.entries.remove(&evicted);
+    fn evict(&mut self) {
+        let current_gen = self.frame_gen;
+        while self.entries.len() > MAX_CACHED_MEDIA_ENTRIES
+            || self.total_decoded_bytes > MAX_CACHED_DECODED_BYTES
+        {
+            let Some(pos) = self.lru.iter().rposition(|key| {
+                self.entries
+                    .get(key)
+                    .is_some_and(|entry| current_gen.saturating_sub(entry.last_used_gen) > 1)
+            }) else {
+                break;
+            };
+            let key = self.lru.remove(pos);
+            if let Some(entry) = self.entries.remove(&key) {
+                self.total_decoded_bytes =
+                    self.total_decoded_bytes.saturating_sub(entry.decoded_bytes);
             }
+        }
+    }
+
+    fn insert(&mut self, key: String, state: MediaLoadState) {
+        self.insert_inner(key, state, true);
+    }
+
+    fn insert_rendered(&mut self, key: String, state: MediaLoadState) {
+        self.insert_inner(key, state, false);
+    }
+
+    fn insert_inner(&mut self, key: String, state: MediaLoadState, mark_pending: bool) {
+        self.in_flight.remove(&key);
+        let frame_gen = self.frame_gen;
+        let old = self.entries.remove(&key);
+        if let Some(old) = &old {
+            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(old.decoded_bytes);
+        }
+        let mut entry = old.unwrap_or_else(|| CacheEntry::new(state.clone()));
+        entry.state = state;
+        entry.last_used_gen = frame_gen;
+        self.total_decoded_bytes = self.total_decoded_bytes.saturating_add(entry.decoded_bytes);
+        self.entries.insert(key.clone(), entry);
+        self.touch(&key);
+        self.evict();
+        if mark_pending {
+            self.advance_pending = true;
         }
     }
 
     pub fn cached_entry_count(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn cached_decoded_bytes(&self) -> usize {
+        self.total_decoded_bytes
     }
 
     pub fn in_flight_count(&self) -> usize {
@@ -224,7 +313,8 @@ fn fail_immediately(
     cx: &mut Context<DesktopSession>,
 ) -> MediaLoadState {
     let returned = state.clone();
-    cx.default_global::<MediaArtifactCache>().insert(key, state);
+    cx.default_global::<MediaArtifactCache>()
+        .insert_rendered(key, state);
     returned
 }
 
@@ -236,17 +326,6 @@ pub fn ensure_inline_svg_decoded(
     cx: &mut Context<DesktopSession>,
 ) -> Option<MediaLoadState> {
     let key = cache_key.to_owned();
-    {
-        let cache = cx.default_global::<MediaArtifactCache>();
-        if let Some(state) = cache.get(&key) {
-            return Some(state);
-        }
-        if cache.is_in_flight(&key) {
-            return Some(MediaLoadState::Loading);
-        }
-        cache.begin(&key);
-    }
-
     let byte_size = svg_bytes.len();
     if byte_size > sanitize::MAX_SVG_BYTES {
         let state = MediaLoadState::Blocked {
@@ -257,10 +336,20 @@ pub fn ensure_inline_svg_decoded(
             }
             .to_string(),
         };
-        let _ = fail_immediately(key, state, cx);
-        return cx
-            .try_global::<MediaArtifactCache>()
-            .and_then(|cache| cache.entries.get(cache_key).cloned());
+        return Some(fail_immediately(key, state, cx));
+    }
+    {
+        let cache = cx.default_global::<MediaArtifactCache>();
+        if let Some(state) = cache.get(&key) {
+            return Some(state);
+        }
+        if cache.is_in_flight(&key) {
+            return Some(MediaLoadState::Loading);
+        }
+        if !cache.has_capacity_for_load() {
+            return Some(MediaLoadState::Loading);
+        }
+        cache.begin(&key);
     }
 
     let svg_renderer = cx.svg_renderer();
@@ -273,7 +362,7 @@ pub fn ensure_inline_svg_decoded(
     );
     let title_owned = title.to_owned();
     let cache_key_owned = cache_key.to_owned();
-    cx.spawn(async move |_this, cx| {
+    cx.spawn(async move |this, cx| {
         let result = decode_task.await;
         let state = match result {
             Ok((image, width, height)) => MediaLoadState::Ready(MediaPreviewItem {
@@ -287,10 +376,10 @@ pub fn ensure_inline_svg_decoded(
             }),
             Err(error) => MediaLoadState::from_decode_error(&title_owned, error),
         };
-        cx.update(|cx| {
+        let _ = this.update(cx, |_, cx| {
             let cache = cx.default_global::<MediaArtifactCache>();
             cache.insert(cache_key_owned.clone(), state);
-            cx.refresh_windows();
+            cx.notify();
         });
     })
     .detach();
@@ -396,7 +485,13 @@ pub fn ensure_attachment_loaded(
         return fail_immediately(key, state, cx);
     }
 
-    cx.default_global::<MediaArtifactCache>().begin(&key);
+    {
+        let cache = cx.default_global::<MediaArtifactCache>();
+        if !cache.has_capacity_for_load() {
+            return MediaLoadState::Loading;
+        }
+        cache.begin(&key);
+    }
     let artifact_target = build_transcript_attachment_target(session, target, item, attachment);
     let expected_sha = attachment.sha256.clone();
     let rpc = session.fetch_artifact(artifact_target, &artifact_id, &expected_sha);
@@ -414,7 +509,8 @@ pub fn ensure_attachment_loaded(
     let key_for_task = key.clone();
     let name_for_task = name.clone();
 
-    cx.spawn(async move |_this, cx| {
+    let sanitize_executor = executor.clone();
+    cx.spawn(async move |this, cx| {
         let final_state = match fetch_handle.await {
             Ok(Ok(bytes)) => {
                 if let Some(fmt) = format {
@@ -432,10 +528,15 @@ pub fn ensure_attachment_loaded(
                         Err(error) => MediaLoadState::from_decode_error(&name_for_task, error),
                     }
                 } else {
-                    let text = String::from_utf8_lossy(&bytes);
-                    let preview = sanitize::inspect_html_inert(&text);
+                    let name_for_html = name_for_task.clone();
+                    let preview = sanitize_executor
+                        .spawn(async move {
+                            let text = String::from_utf8_lossy(&bytes);
+                            sanitize::inspect_html_inert(&text)
+                        })
+                        .await;
                     MediaLoadState::InertHtml {
-                        name: name_for_task.clone(),
+                        name: name_for_html,
                         preview,
                     }
                 }
@@ -446,10 +547,10 @@ pub fn ensure_attachment_loaded(
                 reason: error.to_string(),
             },
         };
-        cx.update(|cx| {
+        let _ = this.update(cx, |_, cx| {
             let cache = cx.default_global::<MediaArtifactCache>();
             cache.insert(key_for_task.clone(), final_state);
-            cx.refresh_windows();
+            cx.notify();
         });
     })
     .detach();
@@ -538,6 +639,7 @@ fn render_image_ready_card(
     attachment: &v1::Attachment,
     preview_item: &MediaPreviewItem,
     bump: f32,
+    window_id: Option<WindowId>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let title = if preview_item.title.is_empty() {
@@ -561,7 +663,7 @@ fn render_image_ready_card(
             .justify_center()
             .cursor_pointer()
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                overlays::open_lightbox(lightbox_item.clone(), cx);
+                overlays::open_lightbox_for_window(window_id, lightbox_item.clone(), cx);
             }))
             .child(
                 img(ImageSource::from(image))
@@ -655,7 +757,7 @@ fn render_image_ready_card(
                             "Inspect",
                         ))
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            overlays::open_lightbox(inspect_item.clone(), cx);
+                            overlays::open_lightbox_for_window(window_id, inspect_item.clone(), cx);
                         })),
                 ),
         )
@@ -865,6 +967,19 @@ pub fn render_item_attachments(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
+    render_item_attachments_for_window(session, target, item, item_key, bump, None, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_item_attachments_for_window(
+    session: &DesktopSession,
+    target: &AgentTarget,
+    item: &v1::TranscriptItem,
+    item_key: &str,
+    bump: f32,
+    window_id: Option<WindowId>,
+    cx: &mut Context<DesktopSession>,
+) -> Option<AnyElement> {
     if item.attachments.is_empty() {
         return None;
     }
@@ -920,6 +1035,7 @@ pub fn render_item_attachments(
                         attachment,
                         &preview,
                         bump,
+                        window_id,
                         cx,
                     ));
                 }
@@ -1004,6 +1120,7 @@ pub fn render_item_attachments(
                     attachment,
                     &preview,
                     bump,
+                    window_id,
                     cx,
                 )),
             }
@@ -1040,7 +1157,7 @@ pub fn render_item_attachments(
             .child(components::icon("arrow-left-right", 12.0, theme::ACCENT))
             .child("Compare Before/After")
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                overlays::open_swipe_diff(before.clone(), after.clone(), cx);
+                overlays::open_swipe_diff_for_window(window_id, before.clone(), after.clone(), cx);
             }));
         cards.push(compare_button.into_any_element());
     }
@@ -1127,9 +1244,20 @@ mod tests {
     fn cache_is_bounded_with_lru_eviction(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             let cache = cx.default_global::<MediaArtifactCache>();
-            for i in 0..MAX_CACHED_MEDIA_ENTRIES + 5 {
+            for i in 0..MAX_CACHED_MEDIA_ENTRIES {
+                cache.begin_frame();
                 cache.insert(
                     format!("k-{i}"),
+                    MediaLoadState::Blocked {
+                        name: "x".to_owned(),
+                        reason: "r".to_owned(),
+                    },
+                );
+            }
+            cache.begin_frame();
+            for i in 0..5 {
+                cache.insert(
+                    format!("k-{}", MAX_CACHED_MEDIA_ENTRIES + i),
                     MediaLoadState::Blocked {
                         name: "x".to_owned(),
                         reason: "r".to_owned(),
@@ -1139,6 +1267,7 @@ mod tests {
             assert_eq!(cache.cached_entry_count(), MAX_CACHED_MEDIA_ENTRIES);
             assert!(cache.get("k-0").is_none());
             assert!(cache.get("k-5").is_some());
+            cache.begin_frame();
             cache.insert(
                 "k-new".to_owned(),
                 MediaLoadState::Blocked {
@@ -1229,8 +1358,7 @@ mod tests {
             let Some(MediaLoadState::Ready(item)) = cached else {
                 panic!("expected decoded inline svg, got missing");
             };
-            assert_eq!(item.width, item.height * 4 / 3);
-            assert!(item.width >= 32 && item.height >= 24);
+            assert_eq!((item.width, item.height), (32, 24));
             assert!(item.image.is_some());
         });
 

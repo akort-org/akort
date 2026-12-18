@@ -1,20 +1,22 @@
 //! Pure rich-markdown parsing, syntax highlighting, inert Mermaid/HTML/SVG blocks, and workspace file links.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, ElementId, Entity, FontWeight, HighlightStyle,
-    ImageSource, InteractiveElement, InteractiveText, IntoElement, ObjectFit, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage as _, StyledText, TextAlign,
-    UnderlineStyle, div, img, px,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FontWeight, Global,
+    HighlightStyle, ImageSource, InteractiveElement, InteractiveText, IntoElement, ObjectFit,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, StyledText,
+    TextAlign, UnderlineStyle, WindowId, div, img, px,
 };
 
 use crate::components;
 use crate::session::DesktopSession;
 use crate::theme::{self, AgentState};
 
-use super::links::{self, WorkspaceFileLink};
+use super::links;
 use super::media;
 use super::overlays;
 use super::sanitize::{self, InertHtmlResult, SanitizeViolation};
@@ -43,6 +45,139 @@ pub enum RichBlock {
     InertSvgBlock {
         raw: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreparedRichBlock {
+    Plain(RichBlock),
+    MermaidOk(MermaidDiagram),
+    MermaidBlocked(String),
+    Html(InertHtmlResult),
+    SvgSanitized(Arc<sanitize::SanitizedSvg>),
+    SvgBlocked(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreparedRichMessage {
+    blocks: Vec<PreparedRichBlock>,
+}
+
+struct RichTextCacheEntry {
+    message: Arc<PreparedRichMessage>,
+    last_used_gen: u64,
+}
+
+#[derive(Default)]
+pub struct RichTextCache {
+    entries: HashMap<(u64, usize, String), RichTextCacheEntry>,
+    lru: Vec<(u64, usize, String)>,
+    frame_gen: u64,
+}
+
+impl Global for RichTextCache {}
+
+pub const MAX_RICH_TEXT_CACHE_ENTRIES: usize = 256;
+
+fn hash_text_bytes(text: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+impl RichTextCache {
+    pub fn begin_frame(&mut self) {
+        self.frame_gen = self.frame_gen.wrapping_add(1);
+    }
+
+    fn get(&mut self, text: &str) -> Option<Arc<PreparedRichMessage>> {
+        let key = (hash_text_bytes(text), text.len(), text.to_owned());
+        let frame_gen = self.frame_gen;
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_used_gen = frame_gen;
+        let message = Arc::clone(&entry.message);
+        self.touch(&key);
+        Some(message)
+    }
+
+    fn touch(&mut self, key: &(u64, usize, String)) {
+        if let Some(pos) = self.lru.iter().position(|existing| existing == key) {
+            self.lru.remove(pos);
+        }
+        self.lru.insert(0, key.clone());
+    }
+
+    fn insert(&mut self, text: &str, message: Arc<PreparedRichMessage>) {
+        let key = (hash_text_bytes(text), text.len(), text.to_owned());
+        let frame_gen = self.frame_gen;
+        self.entries.insert(
+            key.clone(),
+            RichTextCacheEntry {
+                message,
+                last_used_gen: frame_gen,
+            },
+        );
+        self.touch(&key);
+        while self.entries.len() > MAX_RICH_TEXT_CACHE_ENTRIES {
+            let pos = self
+                .lru
+                .iter()
+                .rposition(|candidate| {
+                    self.entries
+                        .get(candidate)
+                        .is_some_and(|entry| entry.last_used_gen != frame_gen)
+                })
+                .unwrap_or_else(|| self.lru.len().saturating_sub(1));
+            let evicted = self.lru.remove(pos);
+            self.entries.remove(&evicted);
+        }
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+pub fn begin_rich_text_frame(cx: &mut App) {
+    cx.default_global::<RichTextCache>().begin_frame();
+}
+
+fn prepare_rich_block(block: RichBlock) -> PreparedRichBlock {
+    match block {
+        RichBlock::MermaidBlock { source } => match parse_inert_mermaid(&source) {
+            Ok(diagram) => PreparedRichBlock::MermaidOk(diagram),
+            Err(violation) => PreparedRichBlock::MermaidBlocked(violation.to_string()),
+        },
+        RichBlock::InertHtmlBlock { raw } => {
+            PreparedRichBlock::Html(sanitize::inspect_html_inert(&raw))
+        }
+        RichBlock::InertSvgBlock { raw } => match sanitize::sanitize_svg(raw.as_bytes()) {
+            Ok(sanitized) => PreparedRichBlock::SvgSanitized(Arc::new(sanitized)),
+            Err(violation) => PreparedRichBlock::SvgBlocked(violation.to_string()),
+        },
+        other => PreparedRichBlock::Plain(other),
+    }
+}
+
+fn prepare_rich_message(text: &str) -> PreparedRichMessage {
+    PreparedRichMessage {
+        blocks: parse_rich_blocks(text)
+            .into_iter()
+            .map(prepare_rich_block)
+            .collect(),
+    }
+}
+
+fn cached_rich_message(text: &str, cx: &mut App) -> Arc<PreparedRichMessage> {
+    if let Some(message) = cx.default_global::<RichTextCache>().get(text) {
+        return message;
+    }
+    let message = Arc::new(prepare_rich_message(text));
+    cx.default_global::<RichTextCache>()
+        .insert(text, Arc::clone(&message));
+    message
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,7 +382,9 @@ pub fn parse_rich_blocks(text: &str) -> Vec<RichBlock> {
 }
 
 fn is_raw_svg_start(trimmed: &str) -> bool {
-    trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("<svg")
+    trimmed
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("<svg"))
 }
 
 fn is_diff_start(lines: &[&str], idx: usize) -> bool {
@@ -813,21 +950,23 @@ fn render_paragraph(
     message_key: &str,
     block_idx: usize,
     text: &str,
-    root: &Path,
+    root: Option<&Path>,
     body_color: theme::Token,
     bump: f32,
 ) -> AnyElement {
     let code_ranges = inline_code_ranges(text);
-    let mut clickable: Vec<(Range<usize>, WorkspaceFileLink)> = Vec::new();
-    for (range, token) in links::extract_file_line_tokens(text) {
-        if code_ranges
-            .iter()
-            .any(|code| code.start < range.end && range.start < code.end)
-        {
-            continue;
-        }
-        if let Ok(link) = links::resolve_workspace_file_link(root, &token) {
-            clickable.push((range, link));
+    let mut clickable: Vec<(Range<usize>, String)> = Vec::new();
+    if let Some(root) = root {
+        for (range, token) in links::extract_file_line_tokens(text) {
+            if code_ranges
+                .iter()
+                .any(|code| code.start < range.end && range.start < code.end)
+            {
+                continue;
+            }
+            if links::validate_workspace_file_link_lexical(root, &token).is_ok() {
+                clickable.push((range, token));
+            }
         }
     }
 
@@ -888,23 +1027,40 @@ fn render_paragraph(
 
     let click_ranges: Vec<Range<usize>> =
         clickable.iter().map(|(range, _)| range.clone()).collect();
-    let linked: Vec<WorkspaceFileLink> = clickable.into_iter().map(|(_, link)| link).collect();
+    let linked: Vec<String> = clickable.into_iter().map(|(_, raw)| raw).collect();
     let entity = session_entity.clone();
+    let resolve_root = root.map(Path::to_path_buf);
     let element_id = ElementId::Name(SharedString::from(format!(
         "rich-link-{message_key}-{block_idx}"
     )));
     let interactive = InteractiveText::new(element_id, styled).on_click(
         click_ranges,
         move |index, _window, cx| {
-            let Some(link) = linked.get(index).cloned() else {
+            let Some(raw) = linked.get(index).cloned() else {
                 return;
             };
-            let display = link.display.clone();
-            links::activate_workspace_link(link, cx);
-            cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
-            entity.update(cx, |session, cx| {
-                session.push_info_toast(format!("Opened {display}"), None, cx);
-            });
+            let Some(root) = resolve_root.as_deref() else {
+                return;
+            };
+            match links::resolve_workspace_file_link(root, &raw) {
+                Ok(verified) => {
+                    let display = verified.display.clone();
+                    links::activate_workspace_link(verified, cx);
+                    cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
+                    entity.update(cx, |session, cx| {
+                        session.push_info_toast(format!("Copied {display}"), None, cx);
+                    });
+                }
+                Err(error) => {
+                    entity.update(cx, |session, cx| {
+                        session.push_error_toast(
+                            "Link blocked",
+                            Some(error.to_string().into()),
+                            cx,
+                        );
+                    });
+                }
+            }
         },
     );
     wrapper.child(interactive).into_any_element()
@@ -1262,7 +1418,7 @@ fn render_mermaid_edge_row(edge: &MermaidEdge, bump: f32) -> AnyElement {
     row.into_any_element()
 }
 
-fn render_mermaid_inert(diagram: MermaidDiagram, bump: f32) -> AnyElement {
+fn render_mermaid_inert(diagram: &MermaidDiagram, bump: f32) -> AnyElement {
     let card = div()
         .w_full()
         .min_w_0()
@@ -1306,12 +1462,12 @@ fn render_mermaid_inert(diagram: MermaidDiagram, bump: f32) -> AnyElement {
                     .gap(px(6.0))
                     .w_full()
                     .min_w_0();
-                for node in &nodes {
+                for node in nodes {
                     pills = pills.child(render_mermaid_node_pill(&node.label, bump));
                 }
                 body = body.child(pills);
             }
-            for edge in &edges {
+            for edge in edges {
                 body = body.child(render_mermaid_edge_row(edge, bump));
             }
             card.child(mermaid_header_card("Mermaid · flowchart", bump))
@@ -1337,12 +1493,12 @@ fn render_mermaid_inert(diagram: MermaidDiagram, bump: f32) -> AnyElement {
                     .gap(px(6.0))
                     .w_full()
                     .min_w_0();
-                for participant in &participants {
+                for participant in participants {
                     pills = pills.child(render_mermaid_node_pill(participant, bump));
                 }
                 body = body.child(pills);
             }
-            for message in &messages {
+            for message in messages {
                 let mut row = div()
                     .flex()
                     .flex_row()
@@ -1385,7 +1541,7 @@ fn render_mermaid_inert(diagram: MermaidDiagram, bump: f32) -> AnyElement {
                 .w_full()
                 .min_w_0()
                 .p(px(10.0));
-            for transition in &transitions {
+            for transition in transitions {
                 body = body.child(render_mermaid_edge_row(transition, bump));
             }
             card.child(mermaid_header_card("Mermaid · state", bump))
@@ -1404,9 +1560,9 @@ fn render_mermaid_inert(diagram: MermaidDiagram, bump: f32) -> AnyElement {
                 .text_size(px(theme::size::MONO_COUNTER + bump))
                 .line_height(px(theme::size::MONO_COUNTER_LINE + bump))
                 .text_color(theme::MUTED)
-                .child(SharedString::from(truncate_chars(&header, 120)));
+                .child(SharedString::from(truncate_chars(header, 120)));
             for line in lines {
-                body = body.child(SharedString::from(truncate_chars(&line, 200)));
+                body = body.child(SharedString::from(truncate_chars(line, 200)));
             }
             card.child(mermaid_header_card("Mermaid · inert source", bump))
                 .child(body)
@@ -1415,8 +1571,7 @@ fn render_mermaid_inert(diagram: MermaidDiagram, bump: f32) -> AnyElement {
     }
 }
 
-fn render_inert_html_block(raw: &str, bump: f32) -> AnyElement {
-    let inspected: InertHtmlResult = sanitize::inspect_html_inert(raw);
+fn render_inert_html_block(inspected: &InertHtmlResult, bump: f32) -> AnyElement {
     let violation_count = inspected.violations.len();
     let (header_icon, header_color, badge) = if violation_count == 0 {
         (
@@ -1543,18 +1698,14 @@ fn fit_dimensions(width: u32, height: u32, max_w: f32, max_h: f32) -> (f32, f32)
 fn render_inline_svg_block(
     message_key: &str,
     block_idx: usize,
-    raw: &str,
+    sanitized: &sanitize::SanitizedSvg,
     bump: f32,
+    window_id: Option<WindowId>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let sanitized = match sanitize::sanitize_svg(raw.as_bytes()) {
-        Ok(sanitized) => sanitized,
-        Err(violation) => {
-            return security_banner("circle-x", "SVG blocked", violation.to_string(), bump);
-        }
-    };
     let cache_key = media::inline_svg_cache_key(&sanitized.bytes);
-    let state = media::ensure_inline_svg_decoded(&cache_key, "Inline SVG", sanitized.bytes, cx);
+    let state =
+        media::ensure_inline_svg_decoded(&cache_key, "Inline SVG", sanitized.bytes.clone(), cx);
 
     let header = div()
         .flex()
@@ -1589,7 +1740,7 @@ fn render_inline_svg_block(
                     .p(px(10.0))
                     .cursor_pointer()
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        overlays::open_lightbox(preview.clone(), cx);
+                        overlays::open_lightbox_for_window(window_id, preview.clone(), cx);
                     }))
                     .child(
                         img(ImageSource::from(image))
@@ -1651,45 +1802,54 @@ fn render_inline_svg_block(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_block(
+fn render_prepared_block(
     session_entity: &Entity<DesktopSession>,
     message_key: &str,
     block_idx: usize,
-    block: RichBlock,
-    root: &Path,
+    block: &PreparedRichBlock,
+    root: Option<&Path>,
     body_color: theme::Token,
     bump: f32,
+    window_id: Option<WindowId>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     match block {
-        RichBlock::Paragraph(text) => render_paragraph(
+        PreparedRichBlock::Plain(RichBlock::Paragraph(text)) => render_paragraph(
             session_entity,
             message_key,
             block_idx,
-            &text,
+            text,
             root,
             body_color,
             bump,
         ),
-        RichBlock::CodeBlock { language, code } => {
-            render_code_block(message_key, block_idx, language.as_deref(), &code, bump)
+        PreparedRichBlock::Plain(RichBlock::CodeBlock { language, code }) => {
+            render_code_block(message_key, block_idx, language.as_deref(), code, bump)
         }
-        RichBlock::DiffBlock { lines } => render_diff_block(message_key, block_idx, &lines, bump),
-        RichBlock::TableBlock {
+        PreparedRichBlock::Plain(RichBlock::DiffBlock { lines }) => {
+            render_diff_block(message_key, block_idx, lines, bump)
+        }
+        PreparedRichBlock::Plain(RichBlock::TableBlock {
             headers,
             alignments,
             rows,
-        } => render_table_block(&headers, &alignments, &rows, bump),
-        RichBlock::MermaidBlock { source } => match parse_inert_mermaid(&source) {
-            Ok(diagram) => render_mermaid_inert(diagram, bump),
-            Err(violation) => {
-                security_banner("circle-x", "Mermaid blocked", violation.to_string(), bump)
-            }
-        },
-        RichBlock::InertHtmlBlock { raw } => render_inert_html_block(&raw, bump),
-        RichBlock::InertSvgBlock { raw } => {
-            render_inline_svg_block(message_key, block_idx, &raw, bump, cx)
+        }) => render_table_block(headers, alignments, rows, bump),
+        PreparedRichBlock::MermaidOk(diagram) => render_mermaid_inert(diagram, bump),
+        PreparedRichBlock::MermaidBlocked(reason) => {
+            security_banner("circle-x", "Mermaid blocked", reason.clone(), bump)
         }
+        PreparedRichBlock::Html(inspected) => render_inert_html_block(inspected, bump),
+        PreparedRichBlock::SvgSanitized(sanitized) => {
+            render_inline_svg_block(message_key, block_idx, sanitized, bump, window_id, cx)
+        }
+        PreparedRichBlock::SvgBlocked(reason) => {
+            security_banner("circle-x", "SVG blocked", reason.clone(), bump)
+        }
+        PreparedRichBlock::Plain(
+            RichBlock::MermaidBlock { .. }
+            | RichBlock::InertHtmlBlock { .. }
+            | RichBlock::InertSvgBlock { .. },
+        ) => unreachable!("rich media blocks are prepared before render"),
     }
 }
 
@@ -1712,6 +1872,18 @@ fn has_markdown_or_rich_syntax(text: &str) -> bool {
     !links::extract_file_line_tokens(text).is_empty()
 }
 
+fn plain_body_element(text: &str, body_color: theme::Token, bump: f32) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .text_size(px(14.0 + bump))
+        .line_height(px(21.7 + bump))
+        .text_color(body_color)
+        .child(SharedString::from(text.to_owned()))
+        .into_any_element()
+}
+
 pub fn render_rich_message_body(
     session: &DesktopSession,
     message_key: &str,
@@ -1720,33 +1892,29 @@ pub fn render_rich_message_body(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let _ = session;
+    render_rich_message_body_for_window(session, message_key, text, body_color, bump, None, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_rich_message_body_for_window(
+    session: &DesktopSession,
+    message_key: &str,
+    text: &str,
+    body_color: theme::Token,
+    bump: f32,
+    window_id: Option<WindowId>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
     if !has_markdown_or_rich_syntax(text) {
-        return div()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .text_size(px(14.0 + bump))
-            .line_height(px(21.7 + bump))
-            .text_color(body_color)
-            .child(SharedString::from(text.to_owned()))
-            .into_any_element();
+        return plain_body_element(text, body_color, bump);
     }
 
-    let blocks = parse_rich_blocks(text);
-    if blocks.is_empty() {
-        return div()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .text_size(px(14.0 + bump))
-            .line_height(px(21.7 + bump))
-            .text_color(body_color)
-            .child(SharedString::from(text.to_owned()))
-            .into_any_element();
+    let prepared = cached_rich_message(text, cx);
+    if prepared.blocks.is_empty() {
+        return plain_body_element(text, body_color, bump);
     }
 
-    let root = links::workspace_root(cx);
+    let root = links::workspace_root_for_session(session, cx);
     let entity = cx.entity();
     let mut column = div()
         .w_full()
@@ -1757,15 +1925,16 @@ pub fn render_rich_message_body(
         .text_size(px(14.0 + bump))
         .line_height(px(21.7 + bump))
         .text_color(body_color);
-    for (idx, block) in blocks.into_iter().enumerate() {
-        column = column.child(render_block(
+    for (idx, block) in prepared.blocks.iter().enumerate() {
+        column = column.child(render_prepared_block(
             &entity,
             message_key,
             idx,
             block,
-            &root,
+            root.as_deref(),
             body_color,
             bump,
+            window_id,
             cx,
         ));
     }
@@ -1990,14 +2159,15 @@ fn parse_sequence_lines(lines: &[&str]) -> (Vec<String>, Vec<SequenceMessage>) {
     };
     for raw_line in lines {
         let line = raw_line.trim();
-        for keyword in ["participant ", "actor "] {
-            if let Some(rest) = line.strip_prefix(keyword) {
-                let label = rest
-                    .split_once(" as ")
-                    .map_or(rest.trim(), |(_, label)| label.trim());
-                register(&mut participants, label);
-                continue;
-            }
+        if let Some(rest) = line
+            .strip_prefix("participant ")
+            .or_else(|| line.strip_prefix("actor "))
+        {
+            let label = rest
+                .split_once(" as ")
+                .map_or(rest.trim(), |(_, label)| label.trim());
+            register(&mut participants, label);
+            continue;
         }
         if line.starts_with("Note ") || line.starts_with("loop ") || line.starts_with("end") {
             continue;

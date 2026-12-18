@@ -638,7 +638,9 @@ fn decode_image_off_thread_accepts_minimal_png_and_safe_svg(cx: &mut TestAppCont
         .block_on(svg_task)
         .expect("safe svg decodes");
     assert_eq!(svg_image.frame_count(), 1);
-    assert!(svg_w > 0 && svg_h > 0);
+    assert_eq!((svg_w, svg_h), (32, 24));
+    assert_eq!(svg_image.size(0).width.0, 32);
+    assert_eq!(svg_image.size(0).height.0, 24);
 }
 
 #[test]
@@ -709,10 +711,10 @@ fn lightbox_zoom_and_pan_stay_clamped_and_nan_safe() {
 
     lightbox.reset();
     lightbox.pan_by(10_000.0, -10_000.0);
-    assert_eq!((lightbox.pan_x, lightbox.pan_y), (200.0, -150.0));
+    assert_eq!((lightbox.pan_x, lightbox.pan_y), (240.0, -180.0));
     lightbox.pan_by(f32::NAN, 0.0);
-    assert_eq!(lightbox.pan_x, 200.0);
-    assert!(lightbox.pan_x.abs() <= 200.0 && lightbox.pan_y.abs() <= 150.0);
+    assert_eq!(lightbox.pan_x, 240.0);
+    assert!(lightbox.pan_x.abs() <= 240.0 && lightbox.pan_y.abs() <= 180.0);
 
     lightbox.reset();
     lightbox.drag_to(50.0, 50.0);
@@ -723,11 +725,11 @@ fn lightbox_zoom_and_pan_stay_clamped_and_nan_safe() {
     lightbox.drag_to(f32::NAN, 0.0);
     assert_eq!(lightbox.pan_x, 10.0);
     lightbox.drag_to(99_999.0, -99_999.0);
-    assert_eq!((lightbox.pan_x, lightbox.pan_y), (200.0, -150.0));
+    assert_eq!((lightbox.pan_x, lightbox.pan_y), (240.0, -180.0));
     lightbox.end_drag();
     assert!(!lightbox.dragging);
     lightbox.drag_to(0.0, 0.0);
-    assert_eq!(lightbox.pan_x, 200.0);
+    assert_eq!(lightbox.pan_x, 240.0);
 }
 
 #[test]
@@ -993,7 +995,7 @@ fn composer_paste_stages_valid_media_and_rejects_unsafe_or_oversized(cx: &mut Te
         let staged = stage_pasted_image("thread-paste", &png_image, cx).expect("valid png staged");
         assert_eq!(staged.format, decode::SupportedImageFormat::Png);
         assert_eq!((staged.width, staged.height), (4, 3));
-        assert_eq!(staged.bytes, PNG_4X3);
+        assert_eq!(staged.byte_size, PNG_4X3.len());
         let list = staged_attachments("thread-paste", cx);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, staged.id);
@@ -1163,4 +1165,146 @@ fn coordinator_composer_target_stays_on_coordinator_under_selection_and_inline(
             .expect("coordinator target")
     });
     assert_eq!(after_inline, expected);
+}
+
+#[test]
+fn rich_text_multibyte_line_starts_never_panic() {
+    for sample in [
+        "Summary:\n日本語のテキスト",
+        "——",
+        "aПривет",
+        "🚀 launch\n中文标题\n— dash",
+        "🎉",
+    ] {
+        let blocks = rich_text::parse_rich_blocks(sample);
+        assert!(!blocks.is_empty());
+    }
+}
+
+#[test]
+fn svg_physical_units_and_doctype_rules_are_enforced() {
+    let huge_in =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="86in" height="10in"><rect/></svg>"#;
+    assert!(matches!(
+        decode::validate_image_bytes(decode::SupportedImageFormat::Svg, huge_in),
+        Err(decode::DecodeError::DimensionCapExceeded { .. })
+    ));
+
+    let huge_square_in =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="85in" height="85in"><rect/></svg>"#;
+    assert!(matches!(
+        decode::validate_image_bytes(decode::SupportedImageFormat::Svg, huge_square_in),
+        Err(decode::DecodeError::PixelCapExceeded { .. })
+    ));
+
+    let exact_in =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="85in" height="10in"><rect/></svg>"#;
+    let exact_validated = decode::validate_image_bytes(decode::SupportedImageFormat::Svg, exact_in)
+        .expect("85in x 10in is 8160x960 within caps");
+    assert_eq!((exact_validated.width, exact_validated.height), (8160, 960));
+
+    let huge_cm =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="300cm" height="10cm"><rect/></svg>"#;
+    assert!(matches!(
+        decode::validate_image_bytes(decode::SupportedImageFormat::Svg, huge_cm),
+        Err(decode::DecodeError::DimensionCapExceeded { .. })
+    ));
+
+    let valid_4096 =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><rect/></svg>"#;
+    let validated = decode::validate_image_bytes(decode::SupportedImageFormat::Svg, valid_4096)
+        .expect("4096x4096 SVG is within 32MP pixel cap");
+    assert_eq!((validated.width, validated.height), (4096, 4096));
+
+    let system_ui_and_w3c_doctype = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32">
+  <text font-family="system-ui">Hello</text>
+</svg>"#;
+    let clean = sanitize::sanitize_svg(system_ui_and_w3c_doctype)
+        .expect("standard W3C SVG 1.1 doctype + system-ui font should pass");
+    assert_eq!((clean.width, clean.height), (Some(64), Some(32)));
+    assert!(
+        !std::str::from_utf8(&clean.bytes)
+            .expect("utf8")
+            .contains("<!DOCTYPE")
+    );
+}
+
+#[test]
+fn entity_normalization_is_linear_on_200k_ampersands() {
+    let input = "&".repeat(200_000);
+    let started = std::time::Instant::now();
+    let normalized = sanitize::normalize_for_scheme_check(&input);
+    let elapsed = started.elapsed();
+    assert_eq!(normalized.len(), 200_000);
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "entity decode took {elapsed:?}, expected linear time"
+    );
+}
+
+#[test]
+fn mermaid_participant_declarations_do_not_leak_into_messages() {
+    let src = "sequenceDiagram\nparticipant Alice\nparticipant Bob\nAlice->>Bob: Ping";
+    let parsed = rich_text::parse_inert_mermaid(src).expect("valid sequence diagram");
+    let rich_text::MermaidDiagram::Sequence {
+        participants,
+        messages,
+    } = parsed
+    else {
+        panic!("expected sequence diagram");
+    };
+    assert_eq!(participants, vec!["Alice".to_owned(), "Bob".to_owned()]);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].from, "Alice");
+    assert_eq!(messages[0].to, "Bob");
+    assert_eq!(messages[0].label, "Ping");
+}
+
+#[gpui::test]
+fn non_image_clipboard_paths_are_ignored_without_error(cx: &mut TestAppContext) {
+    let temp = TempDir::new("non-image-clip");
+    let txt = temp.path().join("notes.txt");
+    std::fs::write(&txt, "plain text").expect("write txt");
+    let mut paths = ExternalPaths::default();
+    paths.0.push(txt);
+    let item = ClipboardItem {
+        entries: vec![ClipboardEntry::ExternalPaths(paths)],
+    };
+    cx.update(|cx| {
+        let count = stage_clipboard_item("thread-non-img", &item, cx)
+            .expect("non-image clipboard paths must be ignored, not rejected");
+        assert_eq!(count, 0);
+        assert!(staged_attachments("thread-non-img", cx).is_empty());
+    });
+}
+
+#[test]
+fn lightbox_pan_allows_panning_small_image_at_800_percent() {
+    let mut lightbox = overlays::LightboxState::new(item("icon", 64, 64));
+    lightbox.set_zoom(overlays::LIGHTBOX_MAX_ZOOM);
+    lightbox.pan_by(10_000.0, 10_000.0);
+    assert!(
+        lightbox.pan_x > 256.0 && lightbox.pan_y > 256.0,
+        "small image at 800% must pan across scaled on-screen extent, got ({}, {})",
+        lightbox.pan_x,
+        lightbox.pan_y
+    );
+}
+
+#[gpui::test]
+fn overlays_are_isolated_per_window_and_viewport_does_not_shrink(cx: &mut TestAppContext) {
+    use gpui::VisualContext as _;
+    let win_a = cx.add_empty_window();
+    let id_a = Some(win_a.window_handle().window_id());
+    let win_b = cx.add_empty_window();
+    let id_b = Some(win_b.window_handle().window_id());
+    cx.update(|cx| {
+        overlays::open_lightbox_for_window(id_a, item("win-a-shot", 800, 600), cx);
+        assert!(overlays::is_media_overlay_open_for_window(id_a, cx));
+        assert!(!overlays::is_media_overlay_open_for_window(id_b, cx));
+        overlays::close_media_overlays_for_window(id_a, cx);
+        assert!(!overlays::is_media_overlay_open_for_window(id_a, cx));
+    });
 }

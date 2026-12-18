@@ -74,10 +74,23 @@ pub struct InertHtmlResult {
     pub violations: Vec<SanitizeViolation>,
 }
 
+fn is_scheme_normalized(input: &str) -> bool {
+    input
+        .bytes()
+        .all(|b| b > 0x20 && b != 0x7f && !b.is_ascii_uppercase())
+}
+
 pub fn normalize_for_scheme_check(input: &str) -> String {
-    let mut current = input.to_owned();
+    let mut current: String = input.to_owned();
     for _ in 0..4 {
         let decoded = decode_entities_once(&current);
+        if is_scheme_normalized(&decoded) {
+            return if decoded == current {
+                current
+            } else {
+                decoded.into_owned()
+            };
+        }
         let stripped: String = decoded
             .chars()
             .filter(|c| {
@@ -100,31 +113,43 @@ pub fn normalize_for_scheme_check(input: &str) -> String {
     current
 }
 
-fn decode_entities_once(input: &str) -> String {
-    if !input.contains('&') {
-        return input.to_owned();
+fn decode_entities_once(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.contains('&') || !input.contains(';') {
+        return std::borrow::Cow::Borrowed(input);
     }
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'&'
-            && let Some(semi_rel) = input[i + 1..].find(';')
-            && semi_rel <= 16
-        {
-            let semi = i + 1 + semi_rel;
-            let body = &input[i + 1..semi];
-            if let Some(decoded) = decode_entity_body(body) {
-                out.push(decoded);
-                i = semi + 1;
-                continue;
-            }
+        let Some(rel_amp) = bytes[i..].iter().position(|b| *b == b'&') else {
+            out.push_str(&input[i..]);
+            break;
+        };
+        if rel_amp > 0 {
+            out.push_str(&input[i..i + rel_amp]);
+            i += rel_amp;
         }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        let limit = bytes.len().min(i + 18);
+        let mut semi = None;
+        let mut j = i + 1;
+        while j < limit {
+            if bytes[j] == b';' {
+                semi = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        if let Some(semi) = semi
+            && let Some(decoded) = decode_entity_body(&input[i + 1..semi])
+        {
+            out.push(decoded);
+            i = semi + 1;
+            continue;
+        }
+        out.push('&');
+        i += 1;
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 fn decode_entity_body(body: &str) -> Option<char> {
@@ -134,21 +159,29 @@ fn decode_entity_body(body: &str) -> Option<char> {
     if let Some(dec) = body.strip_prefix('#') {
         return dec.parse::<u32>().ok().and_then(char::from_u32);
     }
-    match body.to_ascii_lowercase().as_str() {
-        "colon" => Some(':'),
-        "tab" => Some('\t'),
-        "newline" => Some('\n'),
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        _ => None,
+    if body.eq_ignore_ascii_case("colon") {
+        Some(':')
+    } else if body.eq_ignore_ascii_case("tab") {
+        Some('\t')
+    } else if body.eq_ignore_ascii_case("newline") {
+        Some('\n')
+    } else if body.eq_ignore_ascii_case("amp") {
+        Some('&')
+    } else if body.eq_ignore_ascii_case("lt") {
+        Some('<')
+    } else if body.eq_ignore_ascii_case("gt") {
+        Some('>')
+    } else if body.eq_ignore_ascii_case("quot") {
+        Some('"')
+    } else if body.eq_ignore_ascii_case("apos") {
+        Some('\'')
+    } else {
+        None
     }
 }
 
 fn decode_html_entities(input: &str) -> String {
-    decode_entities_once(input)
+    decode_entities_once(input).into_owned()
 }
 
 fn is_allowed_xmlns_value(value: &str) -> bool {
@@ -288,7 +321,7 @@ fn extract_url_args(css: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut i = 0;
     while i + 4 <= bytes.len() {
-        if &lower[i..i + 4] == "url(" {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"url(") {
             let start = i + 4;
             if let Some(rel_close) = css[start..].find(')') {
                 let raw = css[start..start + rel_close].trim();
@@ -542,9 +575,7 @@ fn scan_markup(input: &str, collect_text: bool) -> MarkupScan {
             let decl = input[lt..end].to_ascii_lowercase();
             if decl.starts_with("<!entity")
                 || decl.starts_with("<!doctype")
-                    && (decl.contains("system")
-                        || decl.contains(" public")
-                        || decl.contains("public"))
+                    && (decl.contains("system") || decl.contains("public") || decl.contains('['))
             {
                 scan.violations
                     .push(SanitizeViolation::ExternalEntityOrStylesheet);
@@ -740,21 +771,156 @@ fn scan_markup(input: &str, collect_text: bool) -> MarkupScan {
 
 fn parse_svg_length(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
-    let trimmed = trimmed
-        .strip_suffix("px")
-        .or_else(|| trimmed.strip_suffix("PX"))
-        .unwrap_or(trimmed)
-        .trim();
-    let value: f64 = trimmed.parse().ok()?;
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const UNITS: [(&str, Option<f64>); 14] = [
+        ("rem", None),
+        ("px", Some(1.0)),
+        ("em", None),
+        ("ex", None),
+        ("ch", None),
+        ("vw", None),
+        ("vh", None),
+        ("in", Some(96.0)),
+        ("cm", Some(96.0 / 2.54)),
+        ("mm", Some(96.0 / 25.4)),
+        ("pt", Some(96.0 / 72.0)),
+        ("pc", Some(16.0)),
+        ("q", Some(96.0 / 101.6)),
+        ("%", None),
+    ];
+    let mut number = lower.as_str();
+    let mut factor = Some(1.0);
+    let mut matched_unit = false;
+    for (suffix, scale) in UNITS {
+        if let Some(stripped) = lower.strip_suffix(suffix) {
+            number = stripped;
+            factor = scale;
+            matched_unit = true;
+            break;
+        }
+    }
+    if !matched_unit
+        && lower
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '%')
+    {
+        return None;
+    }
+    let factor = factor?;
+    let value: f64 = number.trim().parse().ok()?;
     if !value.is_finite() || value <= 0.0 {
         return None;
     }
-    let ceil = value.ceil();
-    if ceil >= u32::MAX as f64 {
-        Some(u32::MAX)
-    } else {
-        Some(ceil as u32)
+    let scaled = value * factor;
+    if scaled >= u32::MAX as f64 {
+        return Some(u32::MAX);
     }
+    if !scaled.is_finite() || scaled <= 0.0 {
+        return None;
+    }
+    Some(scaled.ceil() as u32)
+}
+
+fn take_doctype_token<'a>(rest: &'a str, token: &str) -> Option<&'a str> {
+    let rest = rest.trim_start();
+    if rest.len() < token.len()
+        || !rest.as_bytes()[..token.len()].eq_ignore_ascii_case(token.as_bytes())
+    {
+        return None;
+    }
+    Some(rest[token.len()..].trim_start())
+}
+
+fn take_quoted(rest: &str) -> Option<(&str, &str)> {
+    let rest = rest.trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let after = &rest[quote.len_utf8()..];
+    let end = after.find(quote)?;
+    Some((&after[..end], &after[end + quote.len_utf8()..]))
+}
+
+fn is_w3c_svg_doctype(decl_lower: &str) -> bool {
+    let Some(rest) = decl_lower.strip_prefix("<!doctype") else {
+        return false;
+    };
+    let rest = rest.trim();
+    let Some(rest) = take_doctype_token(rest, "svg") else {
+        return false;
+    };
+    let Some(rest) = take_doctype_token(rest, "public") else {
+        return false;
+    };
+    let Some((public_id, rest)) = take_quoted(rest) else {
+        return false;
+    };
+    let Some((system_id, rest)) = take_quoted(rest) else {
+        return false;
+    };
+    if !rest.trim_start().starts_with('>') {
+        return false;
+    }
+    matches!(
+        (public_id, system_id),
+        (
+            "-//w3c//dtd svg 1.1//en",
+            "http://www.w3.org/graphics/svg/1.1/dtd/svg11.dtd"
+        ) | (
+            "-//w3c//dtd svg 1.0//en",
+            "http://www.w3.org/tr/2001/rec-svg-20010904/dtd/svg10.dtd"
+        )
+    )
+}
+
+fn validate_and_strip_svg_doctypes(text: &str) -> Result<String, SanitizeViolation> {
+    let lower = text.to_ascii_lowercase();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find("<!doctype") {
+        let start = search_from + rel;
+        let mut end = text.len();
+        let mut depth = 0i32;
+        for (rel, ch) in text[start + 2..].char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                '>' if depth <= 0 => {
+                    end = start + 2 + rel + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let decl = &text[start..end];
+        if decl.contains('[') {
+            return Err(SanitizeViolation::ExternalEntityOrStylesheet);
+        }
+        let decl_lower = &lower[start..end];
+        if decl_lower.contains("system") || decl_lower.contains("public") {
+            if !is_w3c_svg_doctype(decl_lower) {
+                return Err(SanitizeViolation::ExternalEntityOrStylesheet);
+            }
+            ranges.push((start, end));
+        }
+        search_from = end;
+    }
+    if ranges.is_empty() {
+        return Ok(text.to_owned());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in ranges {
+        out.push_str(&text[cursor..start]);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    Ok(out)
 }
 
 fn parse_view_box(raw: &str) -> (Option<u32>, Option<u32>) {
@@ -777,13 +943,11 @@ pub fn sanitize_svg(bytes: &[u8]) -> Result<SanitizedSvg, SanitizeViolation> {
     }
     let text = std::str::from_utf8(bytes).map_err(|_| SanitizeViolation::InvalidUtf8)?;
     let lower = text.to_ascii_lowercase();
-    if lower.contains("<!entity")
-        || lower.contains("<?xml-stylesheet")
-        || lower.contains("<!doctype") && (lower.contains("system") || lower.contains("public"))
-    {
+    if lower.contains("<!entity") || lower.contains("<?xml-stylesheet") {
         return Err(SanitizeViolation::ExternalEntityOrStylesheet);
     }
-    let scan = scan_markup(text, false);
+    let stripped_text = validate_and_strip_svg_doctypes(text)?;
+    let scan = scan_markup(&stripped_text, false);
     if let Some(first) = scan.violations.first() {
         return Err(first.clone());
     }
@@ -815,8 +979,13 @@ pub fn sanitize_svg(bytes: &[u8]) -> Result<SanitizedSvg, SanitizeViolation> {
         .as_deref()
         .and_then(parse_svg_length)
         .or(wb_h);
+    let sanitized_bytes = if stripped_text.len() == text.len() && stripped_text == text {
+        bytes.to_vec()
+    } else {
+        stripped_text.into_bytes()
+    };
     Ok(SanitizedSvg {
-        bytes: bytes.to_vec(),
+        bytes: sanitized_bytes,
         width,
         height,
     })
@@ -1229,6 +1398,62 @@ mod tests {
                 max: MAX_HTML_BYTES,
             }]
         );
+    }
+
+    #[test]
+    fn entity_decode_is_linear_for_many_ampersands() {
+        let input = "&".repeat(200_000);
+        let start = std::time::Instant::now();
+        let normalized = normalize_for_scheme_check(&input);
+        assert_eq!(normalized.len(), 200_000);
+        assert!(start.elapsed() < std::time::Duration::from_millis(20));
+    }
+
+    #[test]
+    fn svg_doctype_w3c_public_allowed_stripped_and_internal_subset_rejected() {
+        let w3c = br#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg width="10" height="10"><text font-family="system-ui">x</text></svg>"#;
+        let sanitized = sanitize_svg(w3c).expect("w3c svg doctype allowed");
+        assert!(!sanitized.bytes.windows(9).any(|w| w == b"<!DOCTYPE"));
+        assert_eq!(
+            sanitize_svg(br#"<!DOCTYPE svg [ <!ENTITY xxe "x"> ]><svg height="10" width="10" />"#),
+            Err(SanitizeViolation::ExternalEntityOrStylesheet)
+        );
+        assert_eq!(
+            sanitize_svg(
+                br#"<!DOCTYPE svg PUBLIC "-//Example//DTD X//EN" "http://x.test/x.dtd"><svg />"#
+            ),
+            Err(SanitizeViolation::ExternalEntityOrStylesheet)
+        );
+    }
+
+    #[test]
+    fn svg_physical_units_convert_and_relative_units_fall_back() {
+        for (raw, expected) in [
+            (r#"<svg width="1in" height="1in"><rect /></svg>"#, (96, 96)),
+            (
+                r#"<svg width="2.54cm" height="25.4mm"><rect /></svg>"#,
+                (96, 96),
+            ),
+            (r#"<svg width="72pt" height="6pc"><rect /></svg>"#, (96, 96)),
+            (r#"<svg width="4q" height="1in"><rect /></svg>"#, (4, 96)),
+            (
+                r#"<svg width="50%" height="2em" viewBox="0 0 40 30"><rect /></svg>"#,
+                (40, 30),
+            ),
+        ] {
+            let sanitized = sanitize_svg(raw.as_bytes()).expect("svg allowed");
+            assert_eq!(
+                (sanitized.width, sanitized.height),
+                (Some(expected.0), Some(expected.1)),
+                "{raw}"
+            );
+        }
+        let large =
+            sanitize_svg(br#"<svg width="85in" height="10"><rect /></svg>"#).expect("svg allowed");
+        assert_eq!(large.width, Some(8160));
+        let huge =
+            sanitize_svg(br#"<svg width="300cm" height="10"><rect /></svg>"#).expect("svg allowed");
+        assert_eq!(huge.width, Some(11339));
     }
 
     #[test]

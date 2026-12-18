@@ -6,6 +6,8 @@ use std::path::{Component, Path, PathBuf};
 
 use gpui::{App, Global};
 
+use crate::session::DesktopSession;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceFileLink {
     pub display: String,
@@ -52,10 +54,33 @@ pub struct FileLinkState {
 
 impl Global for FileLinkState {}
 
+pub const MAX_LINK_HISTORY: usize = 32;
+
 pub fn workspace_root(cx: &App) -> PathBuf {
     cx.try_global::<FileLinkState>()
         .and_then(|state| state.workspace_root_override.clone())
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+pub fn workspace_root_for_session(session: &DesktopSession, cx: &App) -> Option<PathBuf> {
+    if let Some(root) = cx
+        .try_global::<FileLinkState>()
+        .and_then(|state| state.workspace_root_override.clone())
+    {
+        return Some(root);
+    }
+    for node in session.snapshot.plan_nodes.values() {
+        let Some(worktree_ref) = node.worktree_ref.as_ref() else {
+            continue;
+        };
+        let path = Path::new(&worktree_ref.id);
+        let is_nonempty = !worktree_ref.id.trim().is_empty();
+        if is_nonempty && path.is_absolute() && path.parent().is_some() {
+            return Some(path.to_path_buf());
+        }
+    }
+    let cwd = std::env::current_dir().ok()?;
+    cwd.parent().is_some().then_some(cwd)
 }
 
 pub fn set_workspace_root_for_test(root: Option<PathBuf>, cx: &mut App) {
@@ -65,6 +90,9 @@ pub fn set_workspace_root_for_test(root: Option<PathBuf>, cx: &mut App) {
 pub fn activate_workspace_link(link: WorkspaceFileLink, cx: &mut App) {
     let state = cx.default_global::<FileLinkState>();
     state.last_activated = Some(link.clone());
+    while state.activation_history.len() >= MAX_LINK_HISTORY {
+        state.activation_history.remove(0);
+    }
     state.activation_history.push(link);
 }
 
@@ -250,14 +278,7 @@ fn lexical_normalize(path: &Path) -> Option<PathBuf> {
 
 fn normalize_against_root(root: &Path, raw_path: &str) -> Result<(PathBuf, String), LinkError> {
     let raw = Path::new(raw_path);
-    let absolute_root = if root.is_absolute() {
-        root.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(root))
-            .unwrap_or_else(|_| root.to_path_buf())
-    };
-    let normalized_root = lexical_normalize(&absolute_root).unwrap_or(absolute_root);
+    let normalized_root = lexical_normalize(root).unwrap_or_else(|| root.to_path_buf());
     if raw.is_absolute() {
         let normalized = lexical_normalize(raw).ok_or(LinkError::AbsoluteOutsideWorkspace)?;
         if !normalized.starts_with(&normalized_root) {
@@ -322,7 +343,7 @@ fn check_symlink_escape(workspace_root: &Path, resolved: &Path) -> Result<(), Li
     Ok(())
 }
 
-pub fn resolve_workspace_file_link(
+pub fn validate_workspace_file_link_lexical(
     workspace_root: &Path,
     raw: &str,
 ) -> Result<WorkspaceFileLink, LinkError> {
@@ -353,7 +374,6 @@ pub fn resolve_workspace_file_link(
     }
     check_disallowed_scheme(path_part)?;
     let (resolved_path, relative_path) = normalize_against_root(workspace_root, path_part)?;
-    check_symlink_escape(workspace_root, &resolved_path)?;
     Ok(WorkspaceFileLink {
         display: trimmed.to_owned(),
         relative_path,
@@ -362,6 +382,25 @@ pub fn resolve_workspace_file_link(
         end_line: suffix.end_line,
         column: suffix.column,
     })
+}
+
+pub fn resolve_workspace_file_link(
+    workspace_root: &Path,
+    raw: &str,
+) -> Result<WorkspaceFileLink, LinkError> {
+    let absolute_root = if workspace_root.is_absolute() {
+        workspace_root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(workspace_root))
+            .unwrap_or_else(|_| workspace_root.to_path_buf())
+    };
+    let mut link = validate_workspace_file_link_lexical(&absolute_root, raw)?;
+    if !absolute_root.is_absolute() {
+        link.resolved_path = absolute_root.join(link.relative_path.as_str());
+    }
+    check_symlink_escape(&absolute_root, &link.resolved_path)?;
+    Ok(link)
 }
 
 const KNOWN_EXTENSIONS: [&str; 22] = [
@@ -602,6 +641,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn activation_history_is_bounded_and_lexical_validation_avoids_filesystem() {
+        let nonexistent = PathBuf::from("/nonexistent/akort/workspace");
+        let lexical =
+            validate_workspace_file_link_lexical(&nonexistent, "src/lib.rs:4").expect("lexical");
+        assert_eq!(lexical.relative_path, "src/lib.rs");
+        assert_eq!(lexical.resolved_path, nonexistent.join("src/lib.rs"));
+        assert_eq!(
+            validate_workspace_file_link_lexical(&nonexistent, "../outside.rs:1"),
+            Err(LinkError::TraversalOutsideWorkspace)
+        );
+    }
+
     #[gpui::test]
     fn workspace_root_state_override_and_activation(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -612,6 +664,14 @@ mod tests {
             let state = cx.try_global::<FileLinkState>().expect("state created");
             assert_eq!(state.last_activated.as_ref(), Some(&link));
             assert_eq!(state.activation_history.len(), 1);
+            for i in 0..(MAX_LINK_HISTORY + 8) {
+                let link =
+                    resolve_workspace_file_link(&PathBuf::from("/tmp/ws"), &format!("a{i}.rs:2"))
+                        .unwrap();
+                activate_workspace_link(link, cx);
+            }
+            let state = cx.try_global::<FileLinkState>().expect("state created");
+            assert_eq!(state.activation_history.len(), MAX_LINK_HISTORY);
             set_workspace_root_for_test(None, cx);
             assert_ne!(workspace_root(cx), PathBuf::from("/tmp/ws"));
         });

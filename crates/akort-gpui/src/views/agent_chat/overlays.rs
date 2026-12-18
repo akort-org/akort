@@ -1,17 +1,19 @@
 //! Lightbox and Before/After swipe-diff state plus GPUI renderers for chat media.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, Global, ImageSource,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    ParentElement, Pixels, RenderImage, ScrollDelta, ScrollEvent, StatefulInteractiveElement,
-    Styled, StyledImage as _, div, img, px,
+    AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, FocusHandle, Global, ImageSource,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ObjectFit, ParentElement, Pixels, RenderImage, ScrollDelta, ScrollEvent,
+    StatefulInteractiveElement, Styled, StyledImage as _, WindowId, div, img, px,
 };
 
 use crate::components;
 use crate::session::DesktopSession;
 use crate::theme;
+use crate::views::shortcuts::DismissTopLayer;
 
 pub const LIGHTBOX_MIN_ZOOM: f32 = 0.25;
 pub const LIGHTBOX_MAX_ZOOM: f32 = 8.0;
@@ -94,8 +96,8 @@ impl LightboxState {
         let img_w = self.item.width.max(1) as f32;
         let img_h = self.item.height.max(1) as f32;
         let zoom = Self::clamp_zoom(self.zoom);
-        let max_x = (img_w * zoom * 0.5).max(0.0);
-        let max_y = (img_h * zoom * 0.5).max(0.0);
+        let max_x = (img_w.max(480.0) * zoom * 0.5).max(0.0);
+        let max_y = (img_h.max(360.0) * zoom * 0.5).max(0.0);
         (max_x, max_y)
     }
 
@@ -200,58 +202,90 @@ impl SwipeDiffState {
 }
 
 #[derive(Default)]
-pub struct ChatMediaOverlayState {
+pub struct WindowMediaOverlayState {
     pub lightbox: Option<LightboxState>,
     pub swipe_diff: Option<SwipeDiffState>,
+    pub viewport_size: (f32, f32),
+    pub stage_bounds: Option<Bounds<Pixels>>,
+    focus_handle: Option<FocusHandle>,
+}
+
+#[derive(Default)]
+pub struct ChatMediaOverlayState {
+    pub by_window: HashMap<Option<WindowId>, WindowMediaOverlayState>,
 }
 
 impl Global for ChatMediaOverlayState {}
 
-#[derive(Default, Clone, Copy)]
-struct MediaOverlayViewport {
-    size: Option<(f32, f32)>,
+fn overlay_entry_mut(cx: &mut App, window_id: Option<WindowId>) -> &mut WindowMediaOverlayState {
+    cx.default_global::<ChatMediaOverlayState>()
+        .by_window
+        .entry(window_id)
+        .or_default()
 }
 
-impl Global for MediaOverlayViewport {}
-
 pub fn open_lightbox(item: MediaPreviewItem, cx: &mut App) {
-    cx.default_global::<ChatMediaOverlayState>().lightbox = Some(LightboxState::new(item));
+    open_lightbox_for_window(None, item, cx);
+}
+
+pub fn open_lightbox_for_window(window_id: Option<WindowId>, item: MediaPreviewItem, cx: &mut App) {
+    overlay_entry_mut(cx, window_id).lightbox = Some(LightboxState::new(item));
 }
 
 pub fn open_swipe_diff(before: MediaPreviewItem, after: MediaPreviewItem, cx: &mut App) {
-    cx.default_global::<ChatMediaOverlayState>().swipe_diff =
-        Some(SwipeDiffState::new(before, after));
+    open_swipe_diff_for_window(None, before, after, cx);
+}
+
+pub fn open_swipe_diff_for_window(
+    window_id: Option<WindowId>,
+    before: MediaPreviewItem,
+    after: MediaPreviewItem,
+    cx: &mut App,
+) {
+    overlay_entry_mut(cx, window_id).swipe_diff = Some(SwipeDiffState::new(before, after));
 }
 
 pub fn close_media_overlays(cx: &mut App) {
+    close_media_overlays_for_window(None, cx);
+}
+
+pub fn close_media_overlays_for_window(window_id: Option<WindowId>, cx: &mut App) {
     let state = cx.default_global::<ChatMediaOverlayState>();
-    state.lightbox = None;
-    state.swipe_diff = None;
+    if let Some(entry) = state.by_window.get_mut(&window_id) {
+        entry.lightbox = None;
+        entry.swipe_diff = None;
+    }
 }
 
 pub fn is_media_overlay_open(cx: &App) -> bool {
+    is_media_overlay_open_for_window(None, cx)
+}
+
+pub fn is_media_overlay_open_for_window(window_id: Option<WindowId>, cx: &App) -> bool {
     cx.try_global::<ChatMediaOverlayState>()
-        .is_some_and(|state| state.lightbox.is_some() || state.swipe_diff.is_some())
+        .and_then(|state| state.by_window.get(&window_id))
+        .is_some_and(|entry| entry.lightbox.is_some() || entry.swipe_diff.is_some())
 }
 
-fn cache_viewport(size: (f32, f32), cx: &mut App) {
+fn cache_viewport(window_id: Option<WindowId>, size: (f32, f32), cx: &mut App) -> bool {
     if !size.0.is_finite() || !size.1.is_finite() || size.0 <= 0.0 || size.1 <= 0.0 {
-        return;
+        return false;
     }
-    let state = cx.default_global::<MediaOverlayViewport>();
-    if let Some((w, h)) = state.size
-        && (w - size.0).abs() < 0.5
-        && (h - size.1).abs() < 0.5
+    let entry = overlay_entry_mut(cx, window_id);
+    if (entry.viewport_size.0 - size.0).abs() < 0.5 && (entry.viewport_size.1 - size.1).abs() < 0.5
     {
-        return;
+        return false;
     }
-    state.size = Some(size);
+    entry.viewport_size = size;
+    true
 }
 
-fn fallback_viewport(cx: &App) -> (f32, f32) {
+fn fallback_viewport(window_id: Option<WindowId>, cx: &App) -> (f32, f32) {
     if let Some((w, h)) = cx
-        .try_global::<MediaOverlayViewport>()
-        .and_then(|state| state.size)
+        .try_global::<ChatMediaOverlayState>()
+        .and_then(|state| state.by_window.get(&window_id))
+        .map(|entry| entry.viewport_size)
+        .filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
     {
         return (w, h);
     }
@@ -276,21 +310,28 @@ fn format_byte_size(bytes: usize) -> String {
     }
 }
 
-fn capture_viewport(window: &gpui::Window, cx: &mut App) {
+fn capture_viewport(window_id: Option<WindowId>, window: &gpui::Window, cx: &mut App) {
     let size = window.viewport_size();
-    cache_viewport((f32::from(size.width), f32::from(size.height)), cx);
+    cache_viewport(
+        window_id,
+        (f32::from(size.width), f32::from(size.height)),
+        cx,
+    );
 }
 
-fn viewport_tracker(render_view_id: gpui::EntityId) -> AnyElement {
+fn viewport_tracker(
+    window_id: Option<WindowId>,
+    render_view_id: gpui::EntityId,
+    focus_handle: FocusHandle,
+) -> AnyElement {
     gpui::canvas(
-        move |bounds: Bounds<Pixels>, _window, cx| {
-            let actual = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-            let before = cx
-                .try_global::<MediaOverlayViewport>()
-                .and_then(|state| state.size);
-            let changed = before
-                .is_none_or(|(w, h)| (w - actual.0).abs() >= 0.5 || (h - actual.1).abs() >= 0.5);
-            cache_viewport(actual, cx);
+        move |_bounds: Bounds<Pixels>, window, cx| {
+            let size = window.viewport_size();
+            let actual = (f32::from(size.width), f32::from(size.height));
+            let changed = cache_viewport(window_id, actual, cx);
+            if !focus_handle.is_focused(window) {
+                window.focus(&focus_handle, cx);
+            }
             if changed {
                 cx.notify(render_view_id);
             }
@@ -300,6 +341,50 @@ fn viewport_tracker(render_view_id: gpui::EntityId) -> AnyElement {
     .absolute()
     .size_full()
     .into_any_element()
+}
+
+fn stage_bounds_probe(window_id: Option<WindowId>) -> AnyElement {
+    gpui::canvas(
+        move |bounds: Bounds<Pixels>, _window, cx| {
+            overlay_entry_mut(cx, window_id).stage_bounds = Some(bounds);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+    .into_any_element()
+}
+
+fn handle_overlay_key(window_id: Option<WindowId>, event: &KeyDownEvent, cx: &mut App) -> bool {
+    let ks = &event.keystroke;
+    if ks.key == "escape" {
+        close_media_overlays_for_window(window_id, cx);
+        return true;
+    }
+    let entry = overlay_entry_mut(cx, window_id);
+    if let Some(lightbox) = entry.lightbox.as_mut() {
+        match ks.key.as_str() {
+            "+" | "=" => lightbox.zoom_in(),
+            "-" => lightbox.zoom_out(),
+            "0" => lightbox.reset(),
+            _ => return false,
+        }
+        return true;
+    }
+    if let Some(swipe) = entry.swipe_diff.as_mut() {
+        let step = if ks.modifiers.shift {
+            0.01
+        } else {
+            SWIPE_NUDGE_STEP
+        };
+        match ks.key.as_str() {
+            "left" => swipe.nudge(-step),
+            "right" => swipe.nudge(step),
+            _ => return false,
+        }
+        return true;
+    }
+    false
 }
 
 fn render_image_or_placeholder(
@@ -363,12 +448,15 @@ fn icon_button(
         .child(components::icon(icon_name, 13.0, theme::BODY))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_lightbox(
+    window_id: Option<WindowId>,
     state: &LightboxState,
     view_w: f32,
     view_h: f32,
     bump: f32,
     render_view_id: gpui::EntityId,
+    focus_handle: FocusHandle,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let item = state.item.clone();
@@ -400,33 +488,26 @@ fn render_lightbox(
         })
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|_, event: &MouseDownEvent, window, cx| {
+            cx.listener(move |_, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                capture_viewport(window, cx);
+                capture_viewport(window_id, window, cx);
                 let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
-                if let Some(lightbox) = cx
-                    .default_global::<ChatMediaOverlayState>()
-                    .lightbox
-                    .as_mut()
-                {
+                if let Some(lightbox) = overlay_entry_mut(cx, window_id).lightbox.as_mut() {
                     lightbox.begin_drag(x, y);
                 }
                 cx.notify();
             }),
         )
-        .on_mouse_move(cx.listener(|_, event: &MouseMoveEvent, _, cx| {
+        .on_mouse_move(cx.listener(move |_, event: &MouseMoveEvent, _, cx| {
             let active = cx
                 .try_global::<ChatMediaOverlayState>()
-                .and_then(|s| s.lightbox.as_ref())
+                .and_then(|s| s.by_window.get(&window_id))
+                .and_then(|w| w.lightbox.as_ref())
                 .is_some_and(|l| l.dragging);
             if !active {
                 return;
             }
-            if let Some(lightbox) = cx
-                .default_global::<ChatMediaOverlayState>()
-                .lightbox
-                .as_mut()
-            {
+            if let Some(lightbox) = overlay_entry_mut(cx, window_id).lightbox.as_mut() {
                 if event.dragging() {
                     lightbox.drag_to(f32::from(event.position.x), f32::from(event.position.y));
                 } else {
@@ -437,12 +518,8 @@ fn render_lightbox(
         }))
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|_, _, _, cx| {
-                if let Some(lightbox) = cx
-                    .default_global::<ChatMediaOverlayState>()
-                    .lightbox
-                    .as_mut()
-                {
+            cx.listener(move |_, _, _, cx| {
+                if let Some(lightbox) = overlay_entry_mut(cx, window_id).lightbox.as_mut() {
                     lightbox.end_drag();
                 }
                 cx.notify();
@@ -450,28 +527,20 @@ fn render_lightbox(
         )
         .on_mouse_up_out(
             MouseButton::Left,
-            cx.listener(|_, _, _, cx| {
-                if let Some(lightbox) = cx
-                    .default_global::<ChatMediaOverlayState>()
-                    .lightbox
-                    .as_mut()
-                {
+            cx.listener(move |_, _, _, cx| {
+                if let Some(lightbox) = overlay_entry_mut(cx, window_id).lightbox.as_mut() {
                     lightbox.end_drag();
                 }
                 cx.notify();
             }),
         )
-        .on_scroll(cx.listener(|_, event: &ScrollEvent, window, cx| {
-            capture_viewport(window, cx);
+        .on_scroll(cx.listener(move |_, event: &ScrollEvent, window, cx| {
+            capture_viewport(window_id, window, cx);
             let delta_y = match event.delta {
                 ScrollDelta::Pixels(delta) => f32::from(delta.y),
                 ScrollDelta::Lines(delta) => delta.y * 24.0,
             };
-            if let Some(lightbox) = cx
-                .default_global::<ChatMediaOverlayState>()
-                .lightbox
-                .as_mut()
-            {
+            if let Some(lightbox) = overlay_entry_mut(cx, window_id).lightbox.as_mut() {
                 lightbox.zoom_by_wheel(delta_y);
             }
             cx.notify();
@@ -545,11 +614,9 @@ fn render_lightbox(
                 )
                 .child(
                     icon_button("chat-media-lightbox-zoom-out", "minus", "Zoom out").on_click(
-                        cx.listener(|_, _: &ClickEvent, _, cx| {
-                            if let Some(lightbox) = cx
-                                .default_global::<ChatMediaOverlayState>()
-                                .lightbox
-                                .as_mut()
+                        cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            if let Some(lightbox) =
+                                overlay_entry_mut(cx, window_id).lightbox.as_mut()
                             {
                                 lightbox.zoom_out();
                             }
@@ -563,12 +630,8 @@ fn render_lightbox(
                         "rotate-ccw",
                         "Reset zoom and pan",
                     )
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        if let Some(lightbox) = cx
-                            .default_global::<ChatMediaOverlayState>()
-                            .lightbox
-                            .as_mut()
-                        {
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        if let Some(lightbox) = overlay_entry_mut(cx, window_id).lightbox.as_mut() {
                             lightbox.reset();
                         }
                         cx.notify();
@@ -576,11 +639,9 @@ fn render_lightbox(
                 )
                 .child(
                     icon_button("chat-media-lightbox-zoom-in", "plus", "Zoom in").on_click(
-                        cx.listener(|_, _: &ClickEvent, _, cx| {
-                            if let Some(lightbox) = cx
-                                .default_global::<ChatMediaOverlayState>()
-                                .lightbox
-                                .as_mut()
+                        cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            if let Some(lightbox) =
+                                overlay_entry_mut(cx, window_id).lightbox.as_mut()
                             {
                                 lightbox.zoom_in();
                             }
@@ -590,9 +651,9 @@ fn render_lightbox(
                 )
                 .child(
                     icon_button("chat-media-lightbox-close", "x", "Close preview").on_click(
-                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.listener(move |_, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
-                            close_media_overlays(cx);
+                            close_media_overlays_for_window(window_id, cx);
                             cx.notify();
                         }),
                     ),
@@ -651,7 +712,7 @@ fn render_lightbox(
         .border_color(theme::LIP)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(viewport_tracker(render_view_id))
+        .child(viewport_tracker(window_id, render_view_id, focus_handle))
         .child(header)
         .child(stage)
         .child(footer);
@@ -663,8 +724,8 @@ fn render_lightbox(
         .occlude()
         .child(
             components::scrim("chat-media-lightbox-scrim", theme::SCRIM_ALPHA).on_click(
-                cx.listener(|_, _: &ClickEvent, _, cx| {
-                    close_media_overlays(cx);
+                cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    close_media_overlays_for_window(window_id, cx);
                     cx.notify();
                 }),
             ),
@@ -681,12 +742,15 @@ fn render_lightbox(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_swipe_diff(
+    window_id: Option<WindowId>,
     state: &SwipeDiffState,
     view_w: f32,
     view_h: f32,
     bump: f32,
     render_view_id: gpui::EntityId,
+    focus_handle: FocusHandle,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let before = state.before.clone();
@@ -711,34 +775,45 @@ fn render_swipe_diff(
             MouseButton::Left,
             cx.listener(move |_, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                capture_viewport(window, cx);
-                let local_x = f32::from(event.position.x) - 24.0;
-                if let Some(swipe) = cx
-                    .default_global::<ChatMediaOverlayState>()
-                    .swipe_diff
-                    .as_mut()
-                {
+                capture_viewport(window_id, window, cx);
+                let (origin_x, width) = cx
+                    .try_global::<ChatMediaOverlayState>()
+                    .and_then(|state| state.by_window.get(&window_id))
+                    .and_then(|entry| entry.stage_bounds)
+                    .map_or((0.0, stage_w), |bounds| {
+                        (f32::from(bounds.origin.x), f32::from(bounds.size.width))
+                    });
+                let local_x = f32::from(event.position.x) - origin_x;
+                if let Some(swipe) = overlay_entry_mut(cx, window_id).swipe_diff.as_mut() {
                     swipe.dragging = true;
-                    swipe.split_from_pointer(local_x, stage_w);
+                    swipe.split_from_pointer(local_x, width);
                 }
                 cx.notify();
             }),
         )
         .on_mouse_move(cx.listener(move |_, event: &MouseMoveEvent, _, cx| {
-            let dragging = cx
+            let Some((dragging, origin_x, width, fallback_width)) = cx
                 .try_global::<ChatMediaOverlayState>()
-                .and_then(|s| s.swipe_diff.as_ref())
-                .is_some_and(|s| s.dragging);
+                .and_then(|state| state.by_window.get(&window_id))
+                .and_then(|entry| {
+                    entry.swipe_diff.as_ref().map(|swipe| {
+                        let (origin_x, width) =
+                            entry.stage_bounds.map_or((0.0, stage_w), |bounds| {
+                                (f32::from(bounds.origin.x), f32::from(bounds.size.width))
+                            });
+                        (swipe.dragging, origin_x, width, stage_w)
+                    })
+                })
+            else {
+                return;
+            };
             if !dragging {
                 return;
             }
-            if let Some(swipe) = cx
-                .default_global::<ChatMediaOverlayState>()
-                .swipe_diff
-                .as_mut()
-            {
+            let _ = fallback_width;
+            if let Some(swipe) = overlay_entry_mut(cx, window_id).swipe_diff.as_mut() {
                 if event.dragging() {
-                    swipe.split_from_pointer(f32::from(event.position.x) - 24.0, stage_w);
+                    swipe.split_from_pointer(f32::from(event.position.x) - origin_x, width);
                 } else {
                     swipe.dragging = false;
                 }
@@ -747,12 +822,8 @@ fn render_swipe_diff(
         }))
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|_, _, _, cx| {
-                if let Some(swipe) = cx
-                    .default_global::<ChatMediaOverlayState>()
-                    .swipe_diff
-                    .as_mut()
-                {
+            cx.listener(move |_, _, _, cx| {
+                if let Some(swipe) = overlay_entry_mut(cx, window_id).swipe_diff.as_mut() {
                     swipe.dragging = false;
                 }
                 cx.notify();
@@ -760,17 +831,14 @@ fn render_swipe_diff(
         )
         .on_mouse_up_out(
             MouseButton::Left,
-            cx.listener(|_, _, _, cx| {
-                if let Some(swipe) = cx
-                    .default_global::<ChatMediaOverlayState>()
-                    .swipe_diff
-                    .as_mut()
-                {
+            cx.listener(move |_, _, _, cx| {
+                if let Some(swipe) = overlay_entry_mut(cx, window_id).swipe_diff.as_mut() {
                     swipe.dragging = false;
                 }
                 cx.notify();
             }),
         )
+        .child(stage_bounds_probe(window_id))
         .child(
             div()
                 .absolute()
@@ -889,11 +957,9 @@ fn render_swipe_diff(
                 )
                 .child(
                     icon_button("chat-media-swipe-nudge-left", "minus", "Nudge left").on_click(
-                        cx.listener(|_, _: &ClickEvent, _, cx| {
-                            if let Some(swipe) = cx
-                                .default_global::<ChatMediaOverlayState>()
-                                .swipe_diff
-                                .as_mut()
+                        cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            if let Some(swipe) =
+                                overlay_entry_mut(cx, window_id).swipe_diff.as_mut()
                             {
                                 swipe.nudge(-SWIPE_NUDGE_STEP);
                             }
@@ -903,11 +969,9 @@ fn render_swipe_diff(
                 )
                 .child(
                     icon_button("chat-media-swipe-reset", "rotate-ccw", "Reset to 50%").on_click(
-                        cx.listener(|_, _: &ClickEvent, _, cx| {
-                            if let Some(swipe) = cx
-                                .default_global::<ChatMediaOverlayState>()
-                                .swipe_diff
-                                .as_mut()
+                        cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            if let Some(swipe) =
+                                overlay_entry_mut(cx, window_id).swipe_diff.as_mut()
                             {
                                 swipe.set_split(0.5);
                             }
@@ -917,11 +981,9 @@ fn render_swipe_diff(
                 )
                 .child(
                     icon_button("chat-media-swipe-nudge-right", "plus", "Nudge right").on_click(
-                        cx.listener(|_, _: &ClickEvent, _, cx| {
-                            if let Some(swipe) = cx
-                                .default_global::<ChatMediaOverlayState>()
-                                .swipe_diff
-                                .as_mut()
+                        cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            if let Some(swipe) =
+                                overlay_entry_mut(cx, window_id).swipe_diff.as_mut()
                             {
                                 swipe.nudge(SWIPE_NUDGE_STEP);
                             }
@@ -935,11 +997,9 @@ fn render_swipe_diff(
                         .px(px(9.0))
                         .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
                         .child(components::icon("arrow-left-right", 12.0, theme::BODY))
-                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                            if let Some(swipe) = cx
-                                .default_global::<ChatMediaOverlayState>()
-                                .swipe_diff
-                                .as_mut()
+                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            if let Some(swipe) =
+                                overlay_entry_mut(cx, window_id).swipe_diff.as_mut()
                             {
                                 swipe.swap();
                             }
@@ -948,9 +1008,9 @@ fn render_swipe_diff(
                 )
                 .child(
                     icon_button("chat-media-swipe-close", "x", "Close diff").on_click(cx.listener(
-                        |_, _: &ClickEvent, _, cx| {
+                        move |_, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
-                            close_media_overlays(cx);
+                            close_media_overlays_for_window(window_id, cx);
                             cx.notify();
                         },
                     )),
@@ -1000,7 +1060,7 @@ fn render_swipe_diff(
         .border_color(theme::LIP)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(viewport_tracker(render_view_id))
+        .child(viewport_tracker(window_id, render_view_id, focus_handle))
         .child(header)
         .child(stage)
         .child(footer);
@@ -1012,8 +1072,8 @@ fn render_swipe_diff(
         .occlude()
         .child(
             components::scrim("chat-media-swipe-scrim", theme::SCRIM_ALPHA).on_click(cx.listener(
-                |_, _: &ClickEvent, _, cx| {
-                    close_media_overlays(cx);
+                move |_, _: &ClickEvent, _, cx| {
+                    close_media_overlays_for_window(window_id, cx);
                     cx.notify();
                 },
             )),
@@ -1034,23 +1094,89 @@ pub fn render_active_media_overlay(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
-    let (lightbox, swipe_diff) = {
-        let state = cx.try_global::<ChatMediaOverlayState>()?;
-        (state.lightbox.clone(), state.swipe_diff.clone())
+    render_active_media_overlay_for_window(None, bump, cx)
+}
+
+pub fn render_active_media_overlay_for_window(
+    window_id: Option<WindowId>,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Option<AnyElement> {
+    let (lightbox, swipe_diff, focus_handle) = {
+        let (lightbox, swipe_diff, existing_handle) = {
+            let state = cx.try_global::<ChatMediaOverlayState>()?;
+            let entry = state.by_window.get(&window_id)?;
+            if entry.lightbox.is_none() && entry.swipe_diff.is_none() {
+                return None;
+            }
+            (
+                entry.lightbox.clone(),
+                entry.swipe_diff.clone(),
+                entry.focus_handle.clone(),
+            )
+        };
+        let handle = existing_handle.unwrap_or_else(|| {
+            let created = cx.focus_handle();
+            if let Some(entry) = cx
+                .default_global::<ChatMediaOverlayState>()
+                .by_window
+                .get_mut(&window_id)
+            {
+                entry.focus_handle = Some(created.clone());
+            }
+            created
+        });
+        (lightbox, swipe_diff, handle)
     };
-    let (view_w, view_h) = fallback_viewport(cx);
+    let (view_w, view_h) = fallback_viewport(window_id, cx);
     let entity_id = cx.entity_id();
-    if let Some(lightbox) = lightbox.as_ref() {
-        return Some(render_lightbox(
-            lightbox, view_w, view_h, bump, entity_id, cx,
-        ));
-    }
-    if let Some(swipe_diff) = swipe_diff.as_ref() {
-        return Some(render_swipe_diff(
-            swipe_diff, view_w, view_h, bump, entity_id, cx,
-        ));
-    }
-    None
+    let (content, key_context) = if let Some(lightbox) = lightbox.as_ref() {
+        (
+            render_lightbox(
+                window_id,
+                lightbox,
+                view_w,
+                view_h,
+                bump,
+                entity_id,
+                focus_handle.clone(),
+                cx,
+            ),
+            "ChatMediaLightbox",
+        )
+    } else {
+        let swipe_diff = swipe_diff.as_ref()?;
+        (
+            render_swipe_diff(
+                window_id,
+                swipe_diff,
+                view_w,
+                view_h,
+                bump,
+                entity_id,
+                focus_handle.clone(),
+                cx,
+            ),
+            "ChatMediaSwipeDiff",
+        )
+    };
+    Some(
+        div()
+            .key_context(key_context)
+            .track_focus(&focus_handle)
+            .on_action(cx.listener(move |_, _: &DismissTopLayer, _window, cx| {
+                close_media_overlays_for_window(window_id, cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _window, cx| {
+                if handle_overlay_key(window_id, event, cx) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .children(Some(content))
+            .into_any_element(),
+    )
 }
 
 #[cfg(test)]
@@ -1205,7 +1331,8 @@ mod tests {
         let state = vcx.update(|_, cx| {
             let lightbox = cx
                 .try_global::<ChatMediaOverlayState>()
-                .and_then(|s| s.lightbox.clone())
+                .and_then(|s| s.by_window.get(&None))
+                .and_then(|w| w.lightbox.clone())
                 .expect("lightbox open");
             (lightbox.zoom, lightbox.item.id.clone())
         });
