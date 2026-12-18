@@ -71,6 +71,15 @@ pub trait TurnObserver: Send + Sync {
         Box::pin(async {})
     }
 
+    /// Real quota window telemetry reported by a provider (e.g. Claude `rate_limit_info`), even on allowed turns.
+    fn on_quota_telemetry<'a>(
+        &'a self,
+        _account_key: &'a str,
+        _windows: Vec<QuotaWindowSample>,
+    ) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
     /// Streamed text of `attempt`; adapters forward only the attempt they accepted, and consumers gate persistence on it.
     fn on_text<'a>(
         &'a self,
@@ -100,6 +109,15 @@ pub trait TurnObserver: Send + Sync {
     ) -> Io<'a, ()> {
         Box::pin(async {})
     }
+}
+
+/// One real provider-reported quota window sample (e.g. `five_hour` or `seven_day`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaWindowSample {
+    pub window_key: String,
+    pub used_fraction: f64,
+    pub resets_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub measured_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// A tool invocation the runtime made during a turn; `arguments_json` is the provider's raw JSON.
@@ -321,6 +339,17 @@ impl TurnObserver for UsageRecorder {
         _sample: UsageSample,
     ) -> Io<'a, ()> {
         Box::pin(async {})
+    }
+
+    fn on_quota_telemetry<'a>(
+        &'a self,
+        account_key: &'a str,
+        windows: Vec<QuotaWindowSample>,
+    ) -> Io<'a, ()> {
+        Box::pin(async move {
+            crate::routing::accounts::record_quota_windows(&self.daemon, account_key, windows)
+                .await;
+        })
     }
 
     fn on_file_edit<'a>(
@@ -1091,6 +1120,13 @@ impl FakeAdapter {
             observer
                 .on_provider_error(&key.agent_id, attempt, signal)
                 .await;
+        }
+    }
+
+    /// Reports quota window telemetry for `key`'s account through the observer; a no-op without one.
+    pub async fn emit_quota_telemetry(&self, key: &SessionKey, windows: Vec<QuotaWindowSample>) {
+        if let Some(observer) = &self.observer {
+            observer.on_quota_telemetry(&key.account_key, windows).await;
         }
     }
 

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Passive-only CLIProxy client: `GET /v0/management/auth-files` reads, never `api-call` probes.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,12 +16,14 @@ use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
+use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer};
 use zeroize::Zeroizing;
 
 use super::accounts::secret_key;
 use crate::Io;
 use crate::harness::adapters::local_v1::{route_uri, tls_client_config};
+use crate::harness::pool::QuotaWindowSample;
 use crate::mesh::SecretVault;
 
 /// The only path this client ever requests.
@@ -334,6 +338,43 @@ impl AuthFile {
     pub fn is_disabled(&self) -> bool {
         self.disabled || self.status.as_deref() == Some("disabled")
     }
+
+    /// Extracts real 5h/7d quota window samples from this auth file's CLIProxy signals (never fabricates).
+    pub fn quota_window_samples(
+        &self,
+        measured_at: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<QuotaWindowSample> {
+        let Some(signals) = self.quota.as_ref().and_then(|quota| quota.signals.as_ref()) else {
+            return Vec::new();
+        };
+        [
+            ("five_hour", signals.five_hour.as_ref()),
+            ("seven_day", signals.seven_day.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(window_key, signal)| {
+            let signal = signal?;
+            let exhausted = signal.status.as_deref().is_some_and(|status| {
+                ["rejected", "exhausted", "rate_limited"]
+                    .iter()
+                    .any(|exhausted| exhausted.eq_ignore_ascii_case(status))
+            });
+            let used_fraction = match signal.utilization.filter(|u| u.is_finite() && *u >= 0.0) {
+                Some(utilization) => utilization.min(1.0),
+                None if exhausted => 1.0,
+                None => return None,
+            };
+            Some(QuotaWindowSample {
+                window_key: window_key.to_owned(),
+                used_fraction,
+                resets_at: signal
+                    .reset
+                    .and_then(|EpochSecs(secs)| chrono::DateTime::from_timestamp(secs, 0)),
+                measured_at,
+            })
+        })
+        .collect()
+    }
 }
 
 /// The auth files of one read, the endpoint origin they came from and the caller's clock before the request; `Debug` prints only the count.
@@ -410,6 +451,26 @@ impl AuthFileSnapshot {
         matches.next().is_none().then(|| file.is_disabled())
     }
 
+    /// Whether the enabled file with exactly this `auth_index` under `provider` has a cooldown running at `now` (Unix seconds); `None` when there is no enabled match or more than one.
+    pub fn auth_index_in_cooldown(
+        &self,
+        provider: &str,
+        auth_index: &str,
+        now: i64,
+    ) -> Option<bool> {
+        let mut matches = self.files.iter().filter(|file| {
+            file.auth_index == auth_index
+                && file.provider.eq_ignore_ascii_case(provider)
+                && !file.is_disabled()
+        });
+        let file = matches.next()?;
+        matches.next().is_none().then(|| {
+            file.cooldowns
+                .iter()
+                .any(|cooldown| cooldown.is_active(self.request_started_at_ms, now))
+        })
+    }
+
     /// True when `provider` has at least one enabled account and every enabled one has a cooldown (of any scope) running at `now` (Unix seconds).
     pub fn all_in_cooldown(&self, provider: &str, now: i64) -> bool {
         let mut enabled = self
@@ -422,6 +483,67 @@ impl AuthFileSnapshot {
                 file.cooldowns
                     .iter()
                     .any(|cooldown| cooldown.is_active(self.request_started_at_ms, now))
+            })
+    }
+}
+
+/// The latest auth-files snapshot per `(state_dir, origin)`, so routing can read cooldowns without a request.
+#[derive(Default)]
+pub struct CliProxySnapshotCache {
+    snapshots: Mutex<HashMap<(PathBuf, String), AuthFileSnapshot>>,
+}
+
+/// The process-wide snapshot cache.
+pub fn snapshot_cache() -> &'static CliProxySnapshotCache {
+    static CACHE: OnceLock<CliProxySnapshotCache> = OnceLock::new();
+    CACHE.get_or_init(CliProxySnapshotCache::default)
+}
+
+/// The map key of a state dir: symlinked and relative spellings of one directory share a key.
+pub fn cache_dir_key(state_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf())
+}
+
+impl CliProxySnapshotCache {
+    /// Replaces the cached snapshot for `snapshot`'s origin unless the cached one was read later.
+    pub fn record(&self, state_dir: &Path, snapshot: AuthFileSnapshot) {
+        let key = (cache_dir_key(state_dir), snapshot.origin.clone());
+        let mut snapshots = self.snapshots.lock();
+        if snapshots
+            .get(&key)
+            .is_none_or(|cached| cached.request_started_at_ms <= snapshot.request_started_at_ms)
+        {
+            snapshots.insert(key, snapshot);
+        }
+    }
+
+    pub fn get(&self, state_dir: &Path, origin: &str) -> Option<AuthFileSnapshot> {
+        let key = (cache_dir_key(state_dir), origin.to_owned());
+        self.snapshots.lock().get(&key).cloned()
+    }
+
+    pub fn clear_state_dir(&self, state_dir: &Path) {
+        let key = cache_dir_key(state_dir);
+        self.snapshots.lock().retain(|(dir, _), _| *dir != key);
+    }
+
+    /// True when the cached snapshot for `(state_dir, origin)` shows every enabled `provider` account in cooldown, or `auth_index`'s own account; false without a snapshot or once the cooldowns expired.
+    pub fn is_origin_in_cooldown(
+        &self,
+        state_dir: &Path,
+        origin: &str,
+        provider: &str,
+        auth_index: Option<&str>,
+        now_secs: i64,
+    ) -> bool {
+        let key = (cache_dir_key(state_dir), origin.to_owned());
+        let snapshots = self.snapshots.lock();
+        let Some(snapshot) = snapshots.get(&key) else {
+            return false;
+        };
+        snapshot.all_in_cooldown(provider, now_secs)
+            || auth_index.is_some_and(|index| {
+                snapshot.auth_index_in_cooldown(provider, index, now_secs) == Some(true)
             })
     }
 }
@@ -855,6 +977,125 @@ mod tests {
         );
         let only_disabled = snapshot(r#"[{"auth_index":"c","provider":"claude","disabled":true}]"#);
         assert!(!only_disabled.all_in_cooldown("claude", 1_200));
+    }
+
+    #[test]
+    fn quota_window_samples_use_real_signals_only() {
+        let at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let files = snapshot(
+            r#"[{"auth_index":"a","provider":"claude","quota":{"signals":{
+                  "5h":{"Utilization":0.42,"Reset":1800000000},
+                  "7d":{"Status":"rejected","Reset":"2027-01-01T00:00:00Z"}}}},
+                {"auth_index":"b","provider":"claude","quota":{"signals":{
+                  "5h":{"Status":"allowed"},"7d":{"Utilization":7.5}}}},
+                {"auth_index":"c","provider":"claude"}]"#,
+        )
+        .files;
+        let a = files[0].quota_window_samples(at);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].window_key, "five_hour");
+        assert_eq!(a[0].used_fraction, 0.42);
+        assert_eq!(
+            a[0].resets_at,
+            chrono::DateTime::from_timestamp(1_800_000_000, 0)
+        );
+        assert_eq!(a[0].measured_at, at);
+        assert_eq!(a[1].window_key, "seven_day");
+        assert_eq!(
+            a[1].used_fraction, 1.0,
+            "rejected without utilization is full"
+        );
+        assert_eq!(
+            a[1].resets_at,
+            chrono::DateTime::from_timestamp(1_798_761_600, 0)
+        );
+        let b = files[1].quota_window_samples(at);
+        assert_eq!(b.len(), 1, "allowed without utilization is omitted");
+        assert_eq!(b[0].window_key, "seven_day");
+        assert_eq!(b[0].used_fraction, 1.0, "utilization clamps to 1.0");
+        assert!(files[2].quota_window_samples(at).is_empty());
+    }
+
+    #[test]
+    fn auth_index_in_cooldown_needs_one_enabled_match() {
+        let snap = snapshot(
+            r#"[{"auth_index":"a","provider":"claude","cooldowns":[{"retry_at":2000}]},
+                {"auth_index":"b","provider":"claude"},
+                {"auth_index":"c","provider":"claude","disabled":true,"cooldowns":[{"retry_at":2000}]},
+                {"auth_index":"d","provider":"claude"},{"auth_index":"d","provider":"claude"}]"#,
+        );
+        assert_eq!(
+            snap.auth_index_in_cooldown("claude", "a", 1_200),
+            Some(true)
+        );
+        assert_eq!(
+            snap.auth_index_in_cooldown("CLAUDE", "a", 2_000),
+            Some(false)
+        );
+        assert_eq!(
+            snap.auth_index_in_cooldown("claude", "b", 1_200),
+            Some(false)
+        );
+        assert_eq!(snap.auth_index_in_cooldown("claude", "c", 1_200), None);
+        assert_eq!(snap.auth_index_in_cooldown("claude", "d", 1_200), None);
+        assert_eq!(snap.auth_index_in_cooldown("claude", "zz", 1_200), None);
+        assert_eq!(snap.auth_index_in_cooldown("codex", "a", 1_200), None);
+    }
+
+    #[test]
+    fn snapshot_cache_reports_cooldown_until_it_expires() {
+        let cache = CliProxySnapshotCache::default();
+        let dir = Path::new("/state/one");
+        let origin = "https://proxy.example.com:443";
+        assert!(!cache.is_origin_in_cooldown(dir, origin, "claude", None, 1_200));
+        cache.record(
+            dir,
+            snapshot(
+                r#"[{"auth_index":"a","provider":"claude","cooldowns":[{"retry_at":2000}]},
+                    {"auth_index":"b","provider":"claude"}]"#,
+            ),
+        );
+        assert!(cache.get(dir, origin).is_some());
+        assert!(!cache.is_origin_in_cooldown(dir, origin, "claude", None, 1_200));
+        assert!(cache.is_origin_in_cooldown(dir, origin, "claude", Some("a"), 1_200));
+        assert!(!cache.is_origin_in_cooldown(dir, origin, "claude", Some("b"), 1_200));
+        assert!(!cache.is_origin_in_cooldown(dir, origin, "claude", Some("a"), 2_000));
+        assert!(!cache.is_origin_in_cooldown(
+            Path::new("/state/two"),
+            origin,
+            "claude",
+            Some("a"),
+            1_200
+        ));
+        cache.record(
+            dir,
+            snapshot(r#"[{"auth_index":"a","provider":"claude","cooldowns":[{"retry_at":3000}]}]"#),
+        );
+        assert!(cache.is_origin_in_cooldown(dir, origin, "claude", None, 2_500));
+        cache.clear_state_dir(dir);
+        assert!(cache.get(dir, origin).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_cache_matches_across_a_symlinked_state_dir() {
+        let root = std::env::temp_dir().join(format!("akort-cache-key-{}", std::process::id()));
+        let real = root.join("real");
+        let link = root.join("link");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&real).expect("create state dir");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink state dir");
+        let origin = "https://proxy.example.com:443";
+        let cache = CliProxySnapshotCache::default();
+        cache.record(
+            &real,
+            snapshot(r#"[{"auth_index":"a","provider":"claude","cooldowns":[{"retry_at":2000}]}]"#),
+        );
+        assert!(cache.get(&link, origin).is_some());
+        assert!(cache.is_origin_in_cooldown(&link, origin, "claude", Some("a"), 1_200));
+        cache.clear_state_dir(&link);
+        assert!(cache.get(&real, origin).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
