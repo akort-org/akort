@@ -1,8 +1,9 @@
 //! Routing & Accounts: pools, 9-column capability matrix, registry, roles/fallback, usage and MCP.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Component;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use akort_client::shadow::atlas::{
     ACCOUNT_NORTH, AGENT_EVENTS, AGENT_MAP_VIEW, ENV_LOCAL, ENV_STUDIO, HARNESS_ANTIGRAVITY,
@@ -11,15 +12,16 @@ use akort_client::shadow::atlas::{
 };
 use akort_client::{DelegationEfficiency, ScenarioInput, StoreSnapshot};
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, EntityId, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px, relative,
+    AnyElement, AppContext as _, ClickEvent, Context, CursorStyle, Div, EmptyView, Entity,
+    EntityId, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px, relative,
 };
 use parking_lot::Mutex;
 
 use crate::components;
 use crate::layout::{LayoutRects, MANAGEMENT_LIST_W};
 use crate::session::{DesktopSession, ManagementView, PanelTab, RoutingTab};
-use crate::text_input::{self, TextInputConfig, TextInputEvent};
+use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme::{self, Token};
 use crate::v1;
 
@@ -137,6 +139,12 @@ struct CachedFallbackEntries {
     completed_final_page: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+struct CooldownTickerState {
+    in_flight: bool,
+    last_tick: Option<Instant>,
+}
+
 struct RoutingUiState {
     selected_harness: String,
     selected_account: Option<String>,
@@ -170,6 +178,19 @@ struct RoutingUiState {
     roi_drawer_open: bool,
     roi_fingerprint_cache: Option<(String, u64, RoiFingerprint)>,
     usage_breakdown_cache: Option<(String, RoiFingerprint, UsageBreakdown)>,
+    add_source_panel_open: bool,
+    add_source_kind: v1::AccountSourceKind,
+    add_source_harness: String,
+    add_source_error: Option<String>,
+    add_source_notice: Option<String>,
+    add_source_id: String,
+    add_source_label: String,
+    add_source_upstream: String,
+    add_source_endpoint: String,
+    add_source_secret_ref: String,
+    add_source_secret_scheme: Option<String>,
+    add_source_subscribed: HashSet<EntityId>,
+    cooldown_tickers: HashMap<EntityId, CooldownTickerState>,
 }
 
 impl Default for RoutingUiState {
@@ -212,6 +233,19 @@ impl Default for RoutingUiState {
             roi_drawer_open: false,
             roi_fingerprint_cache: None,
             usage_breakdown_cache: None,
+            add_source_panel_open: false,
+            add_source_kind: v1::AccountSourceKind::Local,
+            add_source_harness: HARNESS_CLAUDE.to_owned(),
+            add_source_error: None,
+            add_source_notice: None,
+            add_source_id: String::new(),
+            add_source_label: String::new(),
+            add_source_upstream: String::new(),
+            add_source_endpoint: String::new(),
+            add_source_secret_ref: String::new(),
+            add_source_secret_scheme: None,
+            add_source_subscribed: HashSet::new(),
+            cooldown_tickers: HashMap::new(),
         }
     }
 }
@@ -272,6 +306,581 @@ fn default_chain() -> Vec<ChainDraft> {
 fn ui_state() -> &'static Mutex<RoutingUiState> {
     static STATE: OnceLock<Mutex<RoutingUiState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(RoutingUiState::default()))
+}
+
+pub const COOLDOWN_TICK_INTERVAL: Duration = Duration::from_secs(1);
+
+pub fn should_advance_cooldown_tick(last_tick: Option<Instant>, now: Instant) -> bool {
+    last_tick.is_none_or(|t| now.saturating_duration_since(t) >= COOLDOWN_TICK_INTERVAL)
+}
+
+pub fn rows_have_active_countdown(rows: &[UnifiedAccountRow]) -> bool {
+    rows.iter()
+        .any(|row| row.in_cooldown && row.cooldown_remaining_secs.is_some_and(|secs| secs > 0))
+}
+
+pub fn cooldown_remaining_secs(resets_at_secs: Option<i64>, now_unix_secs: i64) -> Option<u64> {
+    resets_at_secs.map(|reset| reset.saturating_sub(now_unix_secs).max(0) as u64)
+}
+
+pub fn format_cooldown_countdown(remaining_secs: u64) -> String {
+    if remaining_secs == 0 {
+        return "Ready".to_owned();
+    }
+    let hours = remaining_secs / 3600;
+    let mins = (remaining_secs % 3600) / 60;
+    let secs = remaining_secs % 60;
+    if hours > 0 {
+        format!("{hours}h {mins:02}m {secs:02}s")
+    } else if mins > 0 {
+        format!("{mins}m {secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaBarModel {
+    pub window_label: &'static str,
+    pub used_fraction: f32,
+    pub pct_label: String,
+    pub resets_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnifiedAccountRow {
+    pub source_id: String,
+    pub harness_key: String,
+    pub label: String,
+    pub kind: v1::AccountSourceKind,
+    pub kind_label: &'static str,
+    pub priority: u32,
+    pub enabled: bool,
+    pub refresh_owner_label: &'static str,
+    pub upstream_identity: String,
+    pub endpoint_or_home: Option<String>,
+    pub secret_ref_configured: bool,
+    pub quota_5h: Option<QuotaBarModel>,
+    pub quota_7d: Option<QuotaBarModel>,
+    pub in_cooldown: bool,
+    pub cooldown_remaining_secs: Option<u64>,
+    pub cooldown_label: Option<String>,
+    pub account_id: Option<String>,
+    pub account_status: Option<v1::AccountLifecycleStatus>,
+    pub pinned_count: usize,
+}
+
+fn account_source_kind(source: &v1::AccountSource) -> v1::AccountSourceKind {
+    source
+        .kind
+        .and_then(|kind| v1::AccountSourceKind::try_from(kind).ok())
+        .unwrap_or(v1::AccountSourceKind::Local)
+}
+
+fn account_source_kind_label(kind: v1::AccountSourceKind) -> &'static str {
+    match kind {
+        v1::AccountSourceKind::Local => "Local",
+        v1::AccountSourceKind::Cliproxy => "CLIProxy",
+        v1::AccountSourceKind::Custom => "Custom",
+    }
+}
+
+fn account_refresh_owner_label(source: &v1::AccountSource) -> &'static str {
+    match source
+        .refresh_owner
+        .and_then(|owner| v1::AccountRefreshOwner::try_from(owner).ok())
+    {
+        Some(v1::AccountRefreshOwner::LocalHarness) => "Local harness",
+        Some(v1::AccountRefreshOwner::Cliproxy) => "CLIProxy",
+        Some(v1::AccountRefreshOwner::None) | None => "None",
+    }
+}
+
+fn format_quota_resets_label(resets_at: Option<i64>, now_unix_secs: i64) -> String {
+    let Some(reset) = resets_at else {
+        return "—".to_owned();
+    };
+    let delta = reset.saturating_sub(now_unix_secs);
+    if delta <= 0 {
+        return "Ready".to_owned();
+    }
+    if delta >= 86_400 {
+        let days = delta / 86_400;
+        let hours = (delta % 86_400) / 3600;
+        format!("{days}d {hours:02}h")
+    } else if delta >= 3600 {
+        let hours = delta / 3600;
+        let mins = (delta % 3600) / 60;
+        format!("{hours}h {mins:02}m")
+    } else if delta >= 60 {
+        format!("{}m", delta / 60)
+    } else {
+        format!("{delta}s")
+    }
+}
+
+fn quota_bar_model(
+    window_label: &'static str,
+    quota: Option<&v1::QuotaWindow>,
+    now_unix_secs: i64,
+) -> Option<QuotaBarModel> {
+    let quota = quota?;
+    let used_fraction = (quota.used_fraction as f32).clamp(0.0, 1.0);
+    Some(QuotaBarModel {
+        window_label,
+        used_fraction,
+        pct_label: format!("{}%", (used_fraction * 100.0).round() as u32),
+        resets_label: format_quota_resets_label(
+            quota.resets_at.as_ref().map(|ts| ts.seconds),
+            now_unix_secs,
+        ),
+    })
+}
+
+pub fn build_unified_account_row(
+    snapshot: &StoreSnapshot,
+    source: &v1::AccountSource,
+    now_unix_secs: i64,
+) -> UnifiedAccountRow {
+    let source_id = source
+        .r#ref
+        .as_ref()
+        .map(|r| r.id.clone())
+        .unwrap_or_default();
+    let status = snapshot.account_source_status(&source_id);
+    let kind = account_source_kind(source);
+    let (window_5h, window_7d, in_cooldown_raw, account) = match status {
+        Some(status) => (
+            status.window_5h,
+            status.window_7d,
+            status.in_cooldown,
+            status.account,
+        ),
+        None => (None, None, None, None),
+    };
+    let account_id = account
+        .and_then(|account| account.r#ref.as_ref().map(|r| r.id.clone()))
+        .filter(|id| !id.is_empty());
+    let account_status = account
+        .and_then(|account| account.status)
+        .and_then(|status| v1::AccountLifecycleStatus::try_from(status).ok());
+    let in_cooldown = in_cooldown_raw.unwrap_or_else(|| {
+        account_status == Some(v1::AccountLifecycleStatus::AccountStatusCooldown)
+    });
+    let resets_at_secs = window_5h
+        .and_then(|q| q.resets_at.as_ref().map(|ts| ts.seconds))
+        .or_else(|| account.and_then(|a| a.resets_at.as_ref().map(|ts| ts.seconds)));
+    let cooldown_remaining_secs = if in_cooldown {
+        cooldown_remaining_secs(resets_at_secs, now_unix_secs)
+    } else {
+        None
+    };
+    let cooldown_label =
+        cooldown_remaining_secs.map(|secs| format!("Cooldown {}", format_cooldown_countdown(secs)));
+    let pinned_count = account
+        .and_then(|account| account.r#ref.as_ref().map(|r| r.id.clone()))
+        .filter(|id| !id.is_empty())
+        .map_or_else(|| snapshot.pins_on(&source_id), |id| snapshot.pins_on(&id));
+    let label = if source.label.trim().is_empty() {
+        format!(
+            "{} · {}",
+            account_source_kind_label(kind),
+            source.upstream_identity
+        )
+    } else {
+        source.label.clone()
+    };
+    let endpoint_or_home = source.base_url.clone().or_else(|| source.home_path.clone());
+
+    UnifiedAccountRow {
+        source_id,
+        harness_key: source.harness_key.clone(),
+        label,
+        kind,
+        kind_label: account_source_kind_label(kind),
+        priority: source.priority,
+        enabled: source.enabled,
+        refresh_owner_label: account_refresh_owner_label(source),
+        upstream_identity: source.upstream_identity.clone(),
+        endpoint_or_home,
+        secret_ref_configured: source.secret_ref.is_some(),
+        quota_5h: quota_bar_model("5h", window_5h, now_unix_secs),
+        quota_7d: quota_bar_model("7d", window_7d, now_unix_secs),
+        in_cooldown,
+        cooldown_remaining_secs,
+        cooldown_label,
+        account_id,
+        account_status,
+        pinned_count,
+    }
+}
+
+pub fn unified_account_rows_for_harness(
+    snapshot: &StoreSnapshot,
+    harness_key: &str,
+    now_unix_secs: i64,
+) -> Vec<UnifiedAccountRow> {
+    snapshot
+        .account_sources_for_harness(harness_key)
+        .into_iter()
+        .map(|source| build_unified_account_row(snapshot, source, now_unix_secs))
+        .collect()
+}
+
+pub fn reorder_source_ids(ids: &[String], from_idx: usize, to_idx: usize) -> Option<Vec<String>> {
+    if from_idx >= ids.len() || to_idx >= ids.len() || from_idx == to_idx {
+        return None;
+    }
+    let mut next = ids.to_vec();
+    let moved = next.remove(from_idx);
+    next.insert(to_idx, moved);
+    Some(next)
+}
+
+pub fn move_source_by_delta(ids: &[String], source_id: &str, delta: isize) -> Option<Vec<String>> {
+    let from_idx = ids.iter().position(|id| id == source_id)?;
+    if delta == 0 {
+        return None;
+    }
+    let to_idx = from_idx.checked_add_signed(delta)?;
+    reorder_source_ids(ids, from_idx, to_idx)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddSourceDraft {
+    pub source_id: String,
+    pub harness_key: String,
+    pub kind: v1::AccountSourceKind,
+    pub label: String,
+    pub upstream_identity: String,
+    pub base_url: String,
+    pub secret_scheme: Option<String>,
+    pub secret_ref_override: String,
+    pub home_path: String,
+}
+
+pub fn set_selected_harness(harness_key: &str) {
+    let mut st = ui_state().lock();
+    st.selected_harness = harness_key.to_owned();
+    st.add_source_harness = harness_key.to_owned();
+}
+
+pub fn set_add_source_panel_open(open: bool) {
+    let mut st = ui_state().lock();
+    st.add_source_panel_open = open;
+    if open {
+        st.add_source_harness = st.selected_harness.clone();
+        st.add_source_error = None;
+    } else {
+        st.add_source_error = None;
+    }
+}
+
+const ACCOUNT_PROVIDERS: [&str; 5] = ["claude", "codex", "antigravity", "opencode", "local_v1"];
+
+fn normalize_account_harness(harness_key: &str) -> String {
+    let trimmed = harness_key.trim();
+    if trimmed == HARNESS_LOCAL_V1 {
+        "local_v1".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn single_path_component(value: &str) -> bool {
+    let mut components = std::path::Path::new(value).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(part)), None) if part == value
+    )
+}
+
+fn canonical_account_home(home_path: &str, harness_key: &str, source_id: &str) -> String {
+    let trimmed = home_path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let path = std::path::Path::new(trimmed);
+    let tail: Vec<Component> = path.components().rev().take(3).collect();
+    let tail_matches = tail.len() == 3
+        && tail[0] == Component::Normal(source_id.as_ref())
+        && tail[1] == Component::Normal(harness_key.as_ref())
+        && tail[2] == Component::Normal("accounts".as_ref());
+    if path.is_absolute() && !path.components().any(|c| c == Component::ParentDir) && tail_matches {
+        trimmed.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn account_secret_scheme_label(scheme: Option<&str>) -> Result<Option<&'static str>, String> {
+    let Some(raw) = scheme.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lowered = raw.to_ascii_lowercase();
+    match lowered.as_str() {
+        "keychain" | "keychain:" => Ok(Some("keychain")),
+        "vault" | "vault:" => Ok(Some("vault")),
+        _ => {
+            if raw.contains("://") || raw.contains(' ') || raw.starts_with("sk-") || raw.len() > 64
+            {
+                return Err(
+                    "Secret must be a keychain: or vault: reference; paste raw API keys into the vault field."
+                        .to_owned(),
+                );
+            }
+            Err("Secret scheme must be keychain or vault; raw token strings are not stored on the source."
+                .to_owned())
+        }
+    }
+}
+
+fn validate_source_base_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Base URL is required for CLIProxy and Custom sources.".to_owned());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .filter(|rest| !rest.is_empty())
+        .ok_or_else(|| "Base URL must start with https:// or http://.".to_owned())?;
+    if rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Base URL must not contain whitespace or control characters.".to_owned());
+    }
+    if rest.contains(['@', '?', '#']) {
+        return Err("Base URL must not carry userinfo, a query, or a fragment.".to_owned());
+    }
+    if trimmed.len() > 2_048 {
+        return Err("Base URL is longer than 2048 bytes.".to_owned());
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    let valid_port = |port: &str| {
+        (1..=5).contains(&port.len())
+            && !port.starts_with('0')
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok()
+    };
+    let valid_host_name = |host: &str| {
+        let dns = host.strip_suffix('.').unwrap_or(host);
+        !dns.is_empty()
+            && dns.len() <= 253
+            && dns.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    };
+    let valid = match authority.strip_prefix('[') {
+        Some(bracketed) => {
+            let (host, after) = bracketed
+                .split_once(']')
+                .ok_or_else(|| "Base URL authority must be a plain host[:port].".to_owned())?;
+            let ipv6 = host.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
+                && host.parse::<std::net::Ipv6Addr>().is_ok();
+            let port_ok = match after {
+                "" => true,
+                _ => after.strip_prefix(':').is_some_and(valid_port),
+            };
+            ipv6 && port_ok
+        }
+        None => {
+            let (host, port) = match authority.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            };
+            valid_host_name(host) && port.is_none_or(valid_port)
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err("Base URL authority must be a plain host[:port]; use https:// unless targeting loopback or a local gateway."
+            .to_owned())
+    }
+}
+
+fn resolve_secret_ref(
+    draft: &AddSourceDraft,
+    harness_key: &str,
+    source_id: &str,
+) -> Result<Option<String>, String> {
+    let scheme = account_secret_scheme_label(draft.secret_scheme.as_deref())?;
+    let override_ref = draft.secret_ref_override.trim();
+    if override_ref.is_empty() {
+        return Ok(scheme
+            .map(|scheme| format!("{scheme}:akort/account/{harness_key}/{source_id}/api-key")));
+    }
+    let expected_keychain = format!("keychain:akort/account/{harness_key}/{source_id}/api-key");
+    let expected_vault = format!("vault:akort/account/{harness_key}/{source_id}/api-key");
+    if override_ref == expected_keychain || override_ref == expected_vault {
+        return Ok(Some(override_ref.to_owned()));
+    }
+    let Some((ref_scheme, ref_name)) = override_ref.split_once(':') else {
+        return Err(
+            "Secret reference must use keychain: or vault:; raw token strings are never stored inline."
+                .to_owned(),
+        );
+    };
+    if ref_scheme != "keychain" && ref_scheme != "vault" {
+        return Err(
+            "Secret reference must use keychain: or vault:; raw token strings are never stored inline."
+                .to_owned(),
+        );
+    }
+    if ref_name.is_empty() || ref_name.chars().any(char::is_control) {
+        return Err(
+            "Secret reference must use keychain: or vault:; raw token strings are never stored inline."
+                .to_owned(),
+        );
+    }
+    let expected = format!("akort/account/{harness_key}/{source_id}/api-key");
+    if ref_name != expected {
+        return Err(format!(
+            "Secret reference must be {ref_scheme}:akort/account/{harness_key}/{source_id}/api-key for this account."
+        ));
+    }
+    Ok(Some(override_ref.to_owned()))
+}
+
+pub fn build_new_account_source(
+    draft: &AddSourceDraft,
+    next_priority: u32,
+) -> Result<v1::AccountSource, String> {
+    let source_id = draft.source_id.trim();
+    if !single_path_component(source_id) {
+        return Err("Source ID must be one path component (letters, digits, hyphens, underscores; no slashes or ..)."
+            .to_owned());
+    }
+    let label = draft.label.trim();
+    if label.is_empty() {
+        return Err("Label is required.".to_owned());
+    }
+    let upstream_identity = draft.upstream_identity.trim();
+    if upstream_identity.is_empty() {
+        return Err("Upstream identity is required.".to_owned());
+    }
+    if upstream_identity.len() > 256 {
+        return Err("Upstream identity is longer than 256 bytes.".to_owned());
+    }
+    let harness_key = normalize_account_harness(&draft.harness_key);
+    if !ACCOUNT_PROVIDERS.contains(&harness_key.as_str()) {
+        return Err(format!(
+            "Harness key must be one of {}.",
+            ACCOUNT_PROVIDERS.join(", ")
+        ));
+    }
+
+    let (refresh_owner, base_url, secret_ref, home_path) = match draft.kind {
+        v1::AccountSourceKind::Local => {
+            if draft.home_path.trim().is_empty() {
+                return Err(format!(
+                    "Local account requires an explicit home path under your daemon $STATE_DIR/accounts/{harness_key}/{source_id}."
+                ));
+            }
+            let home = canonical_account_home(&draft.home_path, &harness_key, source_id);
+            if home.is_empty() {
+                return Err(format!(
+                    "Home path must be an absolute path ending in accounts/{harness_key}/{source_id} with no .. components."
+                ));
+            }
+            (
+                v1::AccountRefreshOwner::LocalHarness,
+                None,
+                None,
+                Some(home),
+            )
+        }
+        v1::AccountSourceKind::Cliproxy => {
+            validate_source_base_url(&draft.base_url)?;
+            let secret_ref =
+                resolve_secret_ref(draft, &harness_key, source_id)?.ok_or_else(|| {
+                    "CLIProxy sources require a keychain: or vault: secret reference.".to_owned()
+                })?;
+            (
+                v1::AccountRefreshOwner::Cliproxy,
+                Some(draft.base_url.trim().to_owned()),
+                Some(secret_ref),
+                None,
+            )
+        }
+        v1::AccountSourceKind::Custom => {
+            validate_source_base_url(&draft.base_url)?;
+            let secret_ref = resolve_secret_ref(draft, &harness_key, source_id)?;
+            (
+                v1::AccountRefreshOwner::None,
+                Some(draft.base_url.trim().to_owned()),
+                secret_ref,
+                None,
+            )
+        }
+    };
+
+    Ok(v1::AccountSource {
+        r#ref: Some(v1::Ref {
+            kind: "account_sources".to_owned(),
+            id: source_id.to_owned(),
+            revision: 1,
+            environment_id: String::new(),
+        }),
+        kind: Some(draft.kind as i32),
+        harness_key,
+        label: label.to_owned(),
+        priority: next_priority,
+        enabled: true,
+        base_url,
+        secret_ref,
+        upstream_identity: upstream_identity.to_owned(),
+        refresh_owner: Some(refresh_owner as i32),
+        home_path,
+        generation: 1,
+    })
+}
+
+pub fn ensure_cooldown_ticker(has_active_countdown: bool, cx: &mut Context<DesktopSession>) {
+    if !has_active_countdown {
+        return;
+    }
+    let session_id = cx.entity_id();
+    let now = cx.background_executor().now();
+    let delay = {
+        let mut st = ui_state().lock();
+        let ticker = st.cooldown_tickers.entry(session_id).or_default();
+        if ticker.in_flight {
+            return;
+        }
+        let remaining = if should_advance_cooldown_tick(ticker.last_tick, now) {
+            COOLDOWN_TICK_INTERVAL
+        } else {
+            ticker.last_tick.map_or(Duration::ZERO, |last| {
+                COOLDOWN_TICK_INTERVAL.saturating_sub(now.saturating_duration_since(last))
+            })
+        };
+        ticker.in_flight = true;
+        remaining
+    };
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(delay).await;
+        {
+            let mut st = ui_state().lock();
+            let now = cx.background_executor().now();
+            if let Some(ticker) = st.cooldown_tickers.get_mut(&session_id) {
+                ticker.in_flight = false;
+                ticker.last_tick = Some(now);
+            }
+        }
+        if this.update(cx, |_, cx| cx.notify()).is_err() {
+            ui_state().lock().cooldown_tickers.remove(&session_id);
+        }
+    })
+    .detach();
+}
+
+pub fn reset_cooldown_ticker_for_test(session_id: EntityId) {
+    ui_state().lock().cooldown_tickers.remove(&session_id);
 }
 
 const MATRIX_COLS: [(&str, &str); 9] = [
@@ -963,6 +1572,923 @@ fn render_master_list(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
         )
 }
 
+#[derive(Clone)]
+struct SourceDragItem {
+    source_id: String,
+    harness_key: String,
+}
+
+const ADD_SOURCE_ID_KEY: &str = "routing-add-source-id";
+const ADD_SOURCE_LABEL_KEY: &str = "routing-add-source-label";
+const ADD_SOURCE_UPSTREAM_KEY: &str = "routing-add-source-upstream";
+const ADD_SOURCE_ENDPOINT_KEY: &str = "routing-add-source-endpoint";
+const ADD_SOURCE_SECRET_KEY: &str = "routing-add-source-secret";
+
+fn add_source_input(
+    key: &'static str,
+    placeholder: &'static str,
+    field: fn(&mut RoutingUiState) -> &mut String,
+    cx: &mut Context<DesktopSession>,
+) -> Entity<TextInput> {
+    let mut cfg = TextInputConfig::single_line(placeholder);
+    cfg.monospace = true;
+    cfg.font_size = theme::size::MONO_LOG;
+    cfg.line_height = theme::size::MONO_LOG_LINE;
+    let input = text_input::input_for(key, cfg, cx);
+    let id = input.entity_id();
+    let is_new = ui_state().lock().add_source_subscribed.insert(id);
+    if is_new {
+        input.update(cx, |field_input, cx| {
+            let initial = {
+                let mut st = ui_state().lock();
+                field(&mut st).clone()
+            };
+            field_input.sync_external(&initial, cx);
+        });
+        cx.subscribe(&input, move |_session, _entity, event, cx| {
+            if let TextInputEvent::Change(next) = event {
+                let mut st = ui_state().lock();
+                *field(&mut st) = next.clone();
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+    input
+}
+
+fn clear_add_source_inputs(cx: &mut Context<DesktopSession>) {
+    {
+        let mut st = ui_state().lock();
+        st.add_source_id.clear();
+        st.add_source_label.clear();
+        st.add_source_upstream.clear();
+        st.add_source_endpoint.clear();
+        st.add_source_secret_ref.clear();
+    }
+    for (key, placeholder) in [
+        (ADD_SOURCE_ID_KEY, "Source ID (e.g. claude-local)"),
+        (ADD_SOURCE_LABEL_KEY, "Label (e.g. Claude Team)"),
+        (
+            ADD_SOURCE_UPSTREAM_KEY,
+            "Upstream identity (e.g. team@example)",
+        ),
+        (
+            ADD_SOURCE_ENDPOINT_KEY,
+            "<state_dir>/accounts/claude/claude-local or https://proxy.example",
+        ),
+        (
+            ADD_SOURCE_SECRET_KEY,
+            "keychain: or vault: reference (never a raw token)",
+        ),
+    ] {
+        let mut cfg = TextInputConfig::single_line(placeholder);
+        cfg.monospace = true;
+        cfg.font_size = theme::size::MONO_LOG;
+        cfg.line_height = theme::size::MONO_LOG_LINE;
+        let input = text_input::input_for(key, cfg, cx);
+        input.update(cx, |field, cx| field.sync_external("", cx));
+    }
+}
+
+fn render_add_source_panel(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let (kind, harness, error, notice) = {
+        let st = ui_state().lock();
+        (
+            st.add_source_kind,
+            st.add_source_harness.clone(),
+            st.add_source_error.clone(),
+            st.add_source_notice.clone(),
+        )
+    };
+    let session_error = notice.as_ref().and_then(|_| session.last_error.clone());
+    let notice = if session_error.is_none() {
+        notice
+    } else {
+        None
+    };
+    let id_input = add_source_input(
+        ADD_SOURCE_ID_KEY,
+        "Source ID (e.g. claude-local)",
+        |st| &mut st.add_source_id,
+        cx,
+    );
+    let label_input = add_source_input(
+        ADD_SOURCE_LABEL_KEY,
+        "Label (e.g. Claude Team)",
+        |st| &mut st.add_source_label,
+        cx,
+    );
+    let upstream_input = add_source_input(
+        ADD_SOURCE_UPSTREAM_KEY,
+        "Upstream identity (e.g. team@example)",
+        |st| &mut st.add_source_upstream,
+        cx,
+    );
+    let endpoint_placeholder = match kind {
+        v1::AccountSourceKind::Local => "<state_dir>/accounts/<provider>/<source_id>",
+        _ => "https://proxy.example",
+    };
+    let endpoint_input = add_source_input(
+        ADD_SOURCE_ENDPOINT_KEY,
+        endpoint_placeholder,
+        |st| &mut st.add_source_endpoint,
+        cx,
+    );
+    let secret_input = add_source_input(
+        ADD_SOURCE_SECRET_KEY,
+        "keychain: or vault: reference (never a raw token)",
+        |st| &mut st.add_source_secret_ref,
+        cx,
+    );
+
+    let kind_pill = |target: v1::AccountSourceKind, label: &'static str| {
+        div()
+            .id(SharedString::from(format!("add-source-kind-{label}")))
+            .cursor_pointer()
+            .child(components::pill_chip(label, kind == target))
+            .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
+                ui_state().lock().add_source_kind = target;
+                cx.notify();
+            }))
+    };
+
+    let harness_pills = ["claude", "codex", "antigravity", "opencode", "local_v1"]
+        .into_iter()
+        .map(|key| {
+            let active = harness == key;
+            let label = match key {
+                "local_v1" => "Local /v1",
+                other => other,
+            };
+            div()
+                .id(SharedString::from(format!("add-source-harness-{key}")))
+                .cursor_pointer()
+                .child(components::pill_chip(label, active))
+                .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
+                    ui_state().lock().add_source_harness = key.to_owned();
+                    cx.notify();
+                }))
+        });
+
+    let secret_scheme = ui_state().lock().add_source_secret_scheme.clone();
+    let scheme_pills = [("keychain", "Keychain"), ("vault", "Vault")]
+        .into_iter()
+        .map(|(key, label)| {
+            let active = secret_scheme.as_deref() == Some(key);
+            div()
+                .id(SharedString::from(format!("add-source-scheme-{key}")))
+                .cursor_pointer()
+                .child(components::pill_chip(label, active))
+                .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
+                    let mut st = ui_state().lock();
+                    st.add_source_secret_scheme =
+                        if st.add_source_secret_scheme.as_deref() == Some(key) {
+                            None
+                        } else {
+                            Some(key.to_owned())
+                        };
+                    cx.notify();
+                }))
+        });
+
+    let input_box = |label: &'static str, input: Entity<TextInput>| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .flex_1()
+            .min_w_0()
+            .child(components::section_label(label))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme::RAISED)
+                    .border_1()
+                    .border_color(theme::CARD_EDGE)
+                    .child(input),
+            )
+    };
+
+    let endpoint_label = match kind {
+        v1::AccountSourceKind::Local => "ISOLATED HOME PATH",
+        v1::AccountSourceKind::Cliproxy | v1::AccountSourceKind::Custom => "BASE URL",
+    };
+
+    let next_priority = session
+        .snapshot
+        .account_sources_for_harness(&harness)
+        .iter()
+        .map(|src| src.priority)
+        .max()
+        .map_or(0, |p| p.saturating_add(1));
+
+    let mut panel = div()
+        .mx(px(20.0))
+        .mt(px(12.0))
+        .p(px(14.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(components::section_label("ADD ACCOUNT SOURCE"))
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    "Credentials are keychain: or vault: references only.",
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(components::section_label("KIND").w(px(44.0)))
+                .child(kind_pill(v1::AccountSourceKind::Local, "Local"))
+                .child(kind_pill(v1::AccountSourceKind::Cliproxy, "CLIProxy"))
+                .child(kind_pill(
+                    v1::AccountSourceKind::Custom,
+                    "Custom / Local /v1",
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(components::section_label("HARNESS").w(px(60.0)))
+                .children(harness_pills),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(input_box("SOURCE ID", id_input))
+                .child(input_box("LABEL", label_input)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(input_box("UPSTREAM IDENTITY", upstream_input))
+                .child(input_box(endpoint_label, endpoint_input)),
+        );
+
+    if kind != v1::AccountSourceKind::Local {
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(components::section_label("SECRET SCHEME"))
+                        .children(scheme_pills),
+                )
+                .child(input_box("SECRET REFERENCE", secret_input)),
+        );
+    }
+
+    if let Some(error) = error.or(session_error) {
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(6.0))
+                .bg(theme::STATUS_RED)
+                .border_1()
+                .border_color(theme::DANGER)
+                .child(components::icon("circle-x", 13.0, theme::DANGER))
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::DANGER,
+                    error,
+                )),
+        );
+    }
+    if let Some(notice) = notice {
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(6.0))
+                .bg(theme::STATUS_WARN)
+                .border_1()
+                .border_color(theme::RECONNECT)
+                .child(components::icon("arrow-up", 13.0, theme::RECONNECT))
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::RECONNECT,
+                    notice,
+                )),
+        );
+    }
+
+    panel.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(components::metadata(
+                theme::size::CHROME_SMALL + bump,
+                format!("Priority #{next_priority} · Refresh owner follows the source kind."),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        components::secondary_button("add-source-cancel", "Cancel")
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+                                let mut st = ui_state().lock();
+                                st.add_source_panel_open = false;
+                                st.add_source_error = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        components::secondary_button("add-source-clear", "Clear")
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+                                {
+                                    let mut st = ui_state().lock();
+                                    st.add_source_error = None;
+                                    st.add_source_notice = None;
+                                }
+                                clear_add_source_inputs(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        components::primary_button("add-source-submit", "Add source")
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                                let draft = {
+                                    let st = ui_state().lock();
+                                    let endpoint = st.add_source_endpoint.trim().to_owned();
+                                    AddSourceDraft {
+                                        source_id: st.add_source_id.clone(),
+                                        harness_key: st.add_source_harness.clone(),
+                                        kind: st.add_source_kind,
+                                        label: st.add_source_label.clone(),
+                                        upstream_identity: st.add_source_upstream.clone(),
+                                        base_url: if st.add_source_kind
+                                            == v1::AccountSourceKind::Local
+                                        {
+                                            String::new()
+                                        } else {
+                                            endpoint.clone()
+                                        },
+                                        secret_scheme: st.add_source_secret_scheme.clone(),
+                                        secret_ref_override: st.add_source_secret_ref.clone(),
+                                        home_path: if st.add_source_kind
+                                            == v1::AccountSourceKind::Local
+                                        {
+                                            endpoint
+                                        } else {
+                                            String::new()
+                                        },
+                                    }
+                                };
+                                match build_new_account_source(&draft, next_priority) {
+                                    Ok(source) => {
+                                        {
+                                            let mut st = ui_state().lock();
+                                            st.add_source_error = None;
+                                            st.add_source_notice = Some(format!(
+                                                "Submitted source {} — awaiting daemon confirmation",
+                                                draft.source_id.trim()
+                                            ));
+                                        }
+                                        s.add_account_source(source, cx);
+                                    }
+                                    Err(message) => {
+                                        let mut st = ui_state().lock();
+                                        st.add_source_error = Some(message);
+                                        st.add_source_notice = None;
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    ),
+            ),
+    )
+}
+
+fn quota_bar_cell(label: &'static str, model: Option<&QuotaBarModel>, bump: f32) -> Div {
+    let mut cell = div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .w(px(118.0))
+        .flex_none()
+        .child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::TERTIARY,
+            label,
+        ));
+    if let Some(model) = model {
+        let fill = if model.used_fraction >= 0.95 {
+            theme::DANGER
+        } else if model.used_fraction >= 0.6 {
+            Token(0xFFCA6A)
+        } else {
+            Token(0x72E0B0)
+        };
+        cell = cell
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::BODY,
+                        model.pct_label.clone(),
+                    ))
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::MUTED,
+                        model.resets_label.clone(),
+                    )),
+            )
+            .child(components::progress_bar(model.used_fraction, fill));
+    } else {
+        cell = cell.child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::MUTED,
+            "—",
+        ));
+    }
+    cell
+}
+
+fn render_unified_account_sources(
+    session: &DesktopSession,
+    selected_harness: &str,
+    now_unix_secs: i64,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let harness_rows =
+        unified_account_rows_for_harness(&session.snapshot, selected_harness, now_unix_secs);
+    let (rows, fallback_all) = if harness_rows.is_empty() {
+        let all: Vec<UnifiedAccountRow> = session
+            .account_sources()
+            .into_iter()
+            .map(|source| build_unified_account_row(&session.snapshot, source, now_unix_secs))
+            .collect();
+        (all, true)
+    } else {
+        (harness_rows, false)
+    };
+    let any_countdown = rows_have_active_countdown(&rows);
+    ensure_cooldown_ticker(any_countdown, cx);
+
+    let mut section = div()
+        .mx(px(20.0))
+        .mt(px(14.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .h(px(34.0))
+                .px(px(14.0))
+                .border_b_1()
+                .border_color(theme::HAIRLINE)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(components::section_label(
+                            "UNIFIED ACCOUNT SOURCES (PRIORITY ORDER)",
+                        ))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::TERTIARY,
+                            if fallback_all {
+                                format!("{} sources · all harnesses", rows.len())
+                            } else {
+                                format!("{} sources · {selected_harness}", rows.len())
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            components::secondary_button("unified-sources-refresh", "Refresh")
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                                    s.refresh_account_sources(cx);
+                                })),
+                        )
+                        .child(
+                            components::primary_button("unified-sources-add", "+ Add source")
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+                                    let mut st = ui_state().lock();
+                                    st.add_source_panel_open = true;
+                                    st.add_source_harness = st.selected_harness.clone();
+                                    st.add_source_error = None;
+                                    st.add_source_notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+
+    if rows.is_empty() {
+        section = section.child(
+            div().px(px(14.0)).py(px(12.0)).child(components::metadata(
+                theme::size::CHROME_SMALL + bump,
+                "No unified account sources yet. Use + Add source to register a Local, CLIProxy, or Custom endpoint.",
+            )),
+        );
+        return section;
+    }
+
+    for (idx, row) in rows.iter().enumerate() {
+        let row_harness = row.harness_key.clone();
+        let row_harness_for_ids = row.harness_key.clone();
+        let source_id = row.source_id.clone();
+        let source_clone = row.source_id.clone();
+        let can_up = idx > 0 && !fallback_all;
+        let can_down = idx + 1 < rows.len() && !fallback_all;
+
+        let mut rank_badge = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(px(22.0))
+            .px(px(6.0))
+            .rounded(px(5.0))
+            .bg(theme::RAISED)
+            .child(components::mono(
+                theme::size::MONO_COUNTER + bump,
+                theme::BODY,
+                format!("#{}", row.priority + 1),
+            ));
+        if fallback_all {
+            rank_badge = rank_badge.child(components::mono(
+                theme::size::MONO_COUNTER + bump,
+                theme::TERTIARY,
+                format!(" · {}", row.harness_key),
+            ));
+        }
+
+        let mut status_badge = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(22.0))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .bg(if row.enabled {
+                theme::STATUS_POSITIVE
+            } else {
+                theme::STATUS_RED
+            })
+            .child(components::text(
+                theme::size::TRAY_LABEL + bump,
+                if row.enabled {
+                    Token(0x72E0B0)
+                } else {
+                    theme::DANGER
+                },
+                if row.enabled { "Enabled" } else { "Disabled" },
+            ));
+        if row.in_cooldown {
+            status_badge = status_badge.bg(theme::STATUS_WARN).child(components::text(
+                theme::size::TRAY_LABEL + bump,
+                Token(0xFFCA6A),
+                row.cooldown_label
+                    .clone()
+                    .unwrap_or_else(|| "Cooldown".to_owned()),
+            ));
+        }
+
+        let accessible_reorder = {
+            let mut left = div().flex().flex_row().items_center().gap(px(2.0));
+            if can_up {
+                let up_harness = row_harness.clone();
+                let up_source = source_id.clone();
+                left = left.child(
+                    icon_button(
+                        SharedString::from(format!("source-move-up-{source_id}")),
+                        "arrow-up",
+                        "Move up",
+                    )
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        let ids: Vec<String> = s
+                            .account_sources_for_harness(&up_harness)
+                            .into_iter()
+                            .filter_map(|src| src.r#ref.as_ref().map(|r| r.id.clone()))
+                            .collect();
+                        if let Some(next) = move_source_by_delta(&ids, &up_source, -1) {
+                            s.reorder_account_sources(&up_harness, next, cx);
+                        }
+                    })),
+                );
+            }
+            if can_down {
+                let down_harness = row_harness.clone();
+                let down_source = source_id.clone();
+                left = left.child(
+                    icon_button(
+                        SharedString::from(format!("source-move-down-{source_id}")),
+                        "arrow-down",
+                        "Move down",
+                    )
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        let ids: Vec<String> = s
+                            .account_sources_for_harness(&down_harness)
+                            .into_iter()
+                            .filter_map(|src| src.r#ref.as_ref().map(|r| r.id.clone()))
+                            .collect();
+                        if let Some(next) = move_source_by_delta(&ids, &down_source, 1) {
+                            s.reorder_account_sources(&down_harness, next, cx);
+                        }
+                    })),
+                );
+            }
+            left
+        };
+
+        let drag_handle = div()
+            .id(SharedString::from(format!("source-drag-{source_id}")))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(22.0))
+            .rounded(px(5.0))
+            .cursor(CursorStyle::OpenHand)
+            .hover(|s| s.bg(theme::RAISED))
+            .tooltip(components::text_tooltip("Drag to reorder priority"))
+            .child(components::icon("grip-vertical", 13.0, theme::MUTED))
+            .on_drag(
+                SourceDragItem {
+                    source_id: source_clone.clone(),
+                    harness_key: row.harness_key.clone(),
+                },
+                |_, _, _, cx| cx.new(|_| EmptyView),
+            );
+
+        let current_source = session
+            .snapshot
+            .account_sources
+            .get(&row.source_id)
+            .cloned();
+        let enable_target = current_source.clone().map(|mut source| {
+            source.enabled = !source.enabled;
+            source
+        });
+        let enable_label = if row.enabled { "Disable" } else { "Enable" };
+
+        let account_id_for_drain = row.account_id.clone();
+        let harness_for_drain = row.harness_key.clone();
+        let drain_next =
+            if row.account_status == Some(v1::AccountLifecycleStatus::AccountStatusDraining) {
+                v1::AccountLifecycleStatus::AccountStatusActive
+            } else {
+                v1::AccountLifecycleStatus::AccountStatusDraining
+            };
+        let drain_label = if drain_next == v1::AccountLifecycleStatus::AccountStatusActive {
+            "Resume"
+        } else {
+            "Drain"
+        };
+
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .flex_none()
+            .child(
+                components::secondary_button(
+                    SharedString::from(format!("source-toggle-{source_id}")),
+                    enable_label,
+                )
+                .h(px(24.0))
+                .px(px(8.0))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    if let Some(source) = enable_target.clone() {
+                        s.update_account_source(source, cx);
+                    }
+                })),
+            );
+
+        if let Some(account_id) = account_id_for_drain.clone() {
+            actions = actions.child(
+                components::secondary_button(
+                    SharedString::from(format!("source-drain-{source_id}")),
+                    drain_label,
+                )
+                .h(px(24.0))
+                .px(px(8.0))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.set_account_status(
+                        &harness_for_drain,
+                        &account_id,
+                        drain_next,
+                        v1::AccountDrainPolicy::AccountDrainKeepPins,
+                        cx,
+                    );
+                })),
+            );
+        }
+
+        let remove_id = row.source_id.clone();
+        actions = actions.child(
+            icon_button(
+                SharedString::from(format!("source-remove-{source_id}")),
+                "trash",
+                "Remove account source",
+            )
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.remove_account_source(&remove_id, cx);
+            })),
+        );
+
+        let row_element = div()
+            .id(SharedString::from(format!("unified-source-{source_id}")))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .min_h(px(54.0))
+            .px(px(14.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(theme::HAIRLINE)
+            .child(drag_handle)
+            .child(accessible_reorder)
+            .child(rank_badge)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                components::text(
+                                    theme::size::CHROME + bump,
+                                    theme::INK,
+                                    row.label.clone(),
+                                )
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate(),
+                            )
+                            .child(components::mono(
+                                theme::size::MONO_COUNTER + bump,
+                                theme::ACCENT,
+                                row.kind_label,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(components::mono(
+                                theme::size::MONO_COUNTER + bump,
+                                theme::TERTIARY,
+                                format!(
+                                    "{} · owner {}",
+                                    row.upstream_identity, row.refresh_owner_label
+                                ),
+                            ))
+                            .child(components::mono(
+                                theme::size::MONO_COUNTER + bump,
+                                theme::MUTED,
+                                row.endpoint_or_home
+                                    .clone()
+                                    .unwrap_or_else(|| "—".to_owned()),
+                            ))
+                            .child(components::mono(
+                                theme::size::MONO_COUNTER + bump,
+                                theme::TERTIARY,
+                                if row.secret_ref_configured {
+                                    "secret ref"
+                                } else {
+                                    "no secret"
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_none()
+                    .child(quota_bar_cell("5h", row.quota_5h.as_ref(), bump))
+                    .child(quota_bar_cell("7d", row.quota_7d.as_ref(), bump)),
+            )
+            .child(status_badge)
+            .child(actions);
+
+        let drop_target_id = row.source_id.clone();
+        let drop_harness = row_harness_for_ids.clone();
+        section = section.child(
+            div()
+                .id(SharedString::from(format!("unified-drop-{source_id}")))
+                .on_drop(cx.listener(move |s, item: &SourceDragItem, _, cx| {
+                    if item.harness_key != drop_harness {
+                        return;
+                    }
+                    let ids: Vec<String> = s
+                        .account_sources_for_harness(&drop_harness)
+                        .into_iter()
+                        .filter_map(|src| src.r#ref.as_ref().map(|r| r.id.clone()))
+                        .collect();
+                    let Some(from_idx) = ids.iter().position(|id| id == &item.source_id) else {
+                        return;
+                    };
+                    let Some(to_idx) = ids.iter().position(|id| id == &drop_target_id) else {
+                        return;
+                    };
+                    if let Some(next) = reorder_source_ids(&ids, from_idx, to_idx) {
+                        s.reorder_account_sources(&drop_harness, next, cx);
+                    }
+                }))
+                .child(row_element),
+        );
+    }
+
+    section
+}
+
 fn lifecycle_badge(
     status: v1::AccountLifecycleStatus,
     pending: Option<v1::AccountLifecycleStatus>,
@@ -1178,11 +2704,26 @@ fn render_pools(
     });
     let pinned_display = live_pins.len();
 
+    let add_source_panel_open = ui_state().lock().add_source_panel_open;
     let add_btn = if modal_open {
-        components::secondary_button("pools-add-account", "Add account")
+        components::secondary_button("pools-add-source", "+ Add source")
+    } else if add_source_panel_open {
+        components::secondary_button("pools-add-source", "Close add source")
     } else {
-        components::primary_button("pools-add-account", "Add account")
+        components::primary_button("pools-add-source", "+ Add source")
     };
+    let add_btn = add_btn.on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+        let mut st = ui_state().lock();
+        st.add_source_panel_open = !st.add_source_panel_open;
+        if st.add_source_panel_open {
+            st.add_source_harness = st.selected_harness.clone();
+            st.add_source_error = None;
+            st.add_source_notice = None;
+        } else {
+            st.add_source_error = None;
+        }
+        cx.notify();
+    }));
 
     let header = div()
         .flex()
@@ -1552,6 +3093,35 @@ fn render_pools(
         }
     }
 
+    let now_unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let unified_sources =
+        render_unified_account_sources(session, &selected_harness, now_unix_secs, bump, cx);
+    let add_source_panel = if ui_state().lock().add_source_panel_open {
+        Some(render_add_source_panel(session, bump, cx))
+    } else {
+        None
+    };
+    let runtime_table_heading = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(20.0))
+        .pt(px(16.0))
+        .pb(px(8.0))
+        .border_b_1()
+        .border_color(theme::HAIRLINE)
+        .child(components::section_label(format!(
+            "RUNTIME ACCOUNTS · {harness_label}"
+        )))
+        .child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::TERTIARY,
+            format!("{account_count} runtime accounts"),
+        ));
+
     let mut content = div()
         .id("pools-detail-scroll")
         .flex()
@@ -1562,6 +3132,12 @@ fn render_pools(
         .pb(px(16.0))
         .child(header)
         .child(sticky_bar)
+        .child(unified_sources);
+    if let Some(panel) = add_source_panel {
+        content = content.child(panel);
+    }
+    content = content
+        .child(runtime_table_heading)
         .child(table_header)
         .child(rows);
 
