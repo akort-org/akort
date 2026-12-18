@@ -743,15 +743,39 @@ class UniFfiBridgeAdapter private constructor(
 
     override suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> = hostsIo { it.retiredIntents(envId) }.map(::mapOutboxEntry)
 
-    suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord {
-        val mapped = mapReceipt(io { it.queueMessageFenced(threadId, text, expectedRevision.toWireULong(), ownerEpoch.toWireULong()) })
+    override suspend fun sendMessage(threadId: String, text: String): ReceiptRecord =
+        receipt("sendMessage") { it.sendMessage(threadId, text) }
+
+    override suspend fun steerAgent(
+        agentId: String,
+        turnId: String,
+        method: SteerMethod,
+        text: String?,
+        promoteItemId: String?
+    ): ReceiptRecord = receipt("steerAgent") {
+        it.steerAgent(agentId, turnId, mobileSteerMethod(method), text, promoteItemId)
+    }
+
+    override suspend fun stopAgent(agentId: String, turnId: String): ReceiptRecord =
+        receipt("stopAgent") { it.stopAgent(agentId, turnId) }
+
+    override suspend fun pauseMission(missionId: String): ReceiptRecord =
+        receipt("pauseMission") { it.pauseTree(missionId) }
+
+    override suspend fun resumeMission(missionId: String): ReceiptRecord =
+        receipt("resumeMission") { it.resumeTree(missionId) }
+
+    override suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord {
+        require(expectedRevision >= 0L) { "expectedRevision must be non-negative" }
+        require(ownerEpoch >= 0L) { "ownerEpoch must be non-negative" }
+        val mapped = mapReceipt(io { it.queueMessageFenced(threadId, text, expectedRevision.toULong(), ownerEpoch.toULong()) })
         refreshCached()
         return mapped
     }
 
-    suspend fun revokeDevice(deviceId: String): ReceiptRecord = receipt("revokeDevice") { it.revokeDevice(deviceId) }
+    override suspend fun revokeDevice(deviceId: String): ReceiptRecord = receipt("revokeDevice") { it.revokeDevice(deviceId) }
 
-    suspend fun registerPushToken(token: String, privacy: PushPrivacy): ReceiptRecord =
+    override suspend fun registerPushToken(token: String, privacy: PushPrivacy): ReceiptRecord =
         receipt("registerPushToken") {
             it.registerPushToken(
                 MobilePushPlatform.ANDROID,
@@ -763,36 +787,40 @@ class UniFfiBridgeAdapter private constructor(
             )
         }
 
-    suspend fun unregisterPushToken(): ReceiptRecord = receipt("unregisterPushToken") { it.unregisterPushToken(MobilePushPlatform.ANDROID) }
+    override suspend fun unregisterPushToken(): ReceiptRecord = receipt("unregisterPushToken") { it.unregisterPushToken(MobilePushPlatform.ANDROID) }
 
-    suspend fun suspendSync() {
+    override suspend fun suspendSync() {
         withContext(Dispatchers.IO) { activeSessionOrNull()?.suspend() }
     }
 
-    suspend fun resumeSync() {
+    override suspend fun resumeSync() {
         withContext(Dispatchers.IO) { activeSessionOrNull()?.resume() }
         if (hasActiveSession()) refreshCached()
     }
 
-    fun isSyncSuspended(): Boolean = activeSessionOrNull()?.isSuspended() ?: false
+    override fun isSyncSuspended(): Boolean = activeSessionOrNull()?.isSuspended() ?: false
 
-    suspend fun listTranscriptPage(
+    override suspend fun listTranscriptPage(
         threadId: String,
         pageToken: String?,
-        afterOrdinal: Long? = null,
-        tail: Int? = null,
-        maxTokens: Int? = null,
-        maxItems: Int? = null
+        afterOrdinal: Long?,
+        tail: Int?,
+        maxTokens: Int?,
+        maxItems: Int?
     ): TranscriptPageRecord {
+        afterOrdinal?.let { require(it >= 0L) { "afterOrdinal must be non-negative" } }
+        tail?.let { require(it >= 0) { "tail must be non-negative" } }
+        maxTokens?.let { require(it >= 0) { "maxTokens must be non-negative" } }
+        maxItems?.let { require(it >= 0) { "maxItems must be non-negative" } }
         val page = io {
             it.listTranscriptPage(
                 threadId,
                 PAGE_SIZE,
                 pageToken.orEmpty(),
-                afterOrdinal?.toWireULong(),
-                tail?.toWireUInt(),
-                maxTokens?.toWireUInt(),
-                maxItems?.toWireUInt()
+                afterOrdinal?.toULong(),
+                tail?.toUInt(),
+                maxTokens?.toUInt(),
+                maxItems?.toUInt()
             )
         }
         return TranscriptPageRecord(
@@ -803,7 +831,7 @@ class UniFfiBridgeAdapter private constructor(
         )
     }
 
-    suspend fun listMissionsPage(projectId: String?, pageToken: String?): CursorPage<MissionRow> {
+    override suspend fun listMissionsPage(projectId: String?, pageToken: String?): CursorPage<MissionRow> {
         val page = io { it.listMissionsPage(projectId, PAGE_SIZE, pageToken.orEmpty()) }
         val snapshot = current()
         return CursorPage(
@@ -812,33 +840,36 @@ class UniFfiBridgeAdapter private constructor(
         )
     }
 
-    suspend fun listRequestsPage(missionId: String?, pageToken: String?): CursorPage<NeedsYouItem> {
+    override suspend fun listRequestsPage(missionId: String?, pageToken: String?): CursorPage<NeedsYouItem> {
         val page = io { it.listRequestsPage(missionId, PAGE_SIZE, pageToken.orEmpty()) }
         return CursorPage(mapNeedsYouRows(page.rows, current()), PageInfo(page.nextPageToken.ifEmpty { null }, page.hasMore))
     }
 
-    suspend fun listDevicesPage(pageToken: String?): CursorPage<MobilePairedDevice> {
+    override suspend fun listDevicesPage(pageToken: String?): CursorPage<MobilePairedDevice> {
         val page = io { it.listDevicesPage(PAGE_SIZE, pageToken.orEmpty()) }
         return CursorPage(page.rows, PageInfo(page.nextPageToken.ifEmpty { null }, page.hasMore))
     }
 
-    suspend fun listMarkersPage(threadId: String, pageToken: String?): CursorPage<MobileMarker> {
+    override suspend fun listMarkersPage(threadId: String, pageToken: String?): CursorPage<MobileMarker> {
         val page = io { it.listMarkersPage(threadId, pageToken?.ifEmpty { null }) }
-        return CursorPage(page.rows, PageInfo(page.nextPageToken?.ifEmpty { null }, !page.complete))
+        val nextToken = page.nextPageToken?.ifEmpty { null }
+        return CursorPage(page.rows, PageInfo(nextToken, !page.complete && nextToken != null))
     }
 
-    suspend fun docsForFiles(projectId: String, paths: List<String>): DocsForFilesRecord {
+    override suspend fun docsForFiles(projectId: String, paths: List<String>): DocsForFilesRecord {
         val result = io { it.docsForFiles(projectId, paths) }
         return DocsForFilesRecord(result.rows.map(::mapDocMeta), result.truncated)
     }
 
-    suspend fun markDocVerified(projectId: String, docId: String, commit: String): Boolean =
+    override suspend fun markDocVerified(projectId: String, docId: String, commit: String): Boolean =
         confirmed("markDocVerified") { it.markDocVerified(projectId, docId, commit) }
 
-    suspend fun upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: Long): ReceiptRecord =
-        receipt("upsertDoc") { it.upsertDoc(projectId, relPath, markdown, expectedRevision.toWireULong()) }
+    override suspend fun upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: Long): ReceiptRecord {
+        require(expectedRevision >= 0L) { "expectedRevision must be non-negative" }
+        return receipt("upsertDoc") { it.upsertDoc(projectId, relPath, markdown, expectedRevision.toULong()) }
+    }
 
-    suspend fun rebuildDocsIndex(projectId: String): Boolean = confirmed("rebuildDocsIndex") { it.rebuildDocsIndex(projectId) }
+    override suspend fun rebuildDocsIndex(projectId: String): Boolean = confirmed("rebuildDocsIndex") { it.rebuildDocsIndex(projectId) }
 
     private fun toRecord(snapshot: MobileSnapshot): FfiSnapshotRecord {
         val names = snapshot.harnesses.associate { it.harnessKey to it.displayName }
@@ -1057,8 +1088,15 @@ private fun mapMission(mission: MobileMission, snapshot: MobileSnapshot): Missio
         overlay = root?.overlay?.let(::mapOverlay),
         activeAgentCount = active.toSafeInt(),
         updatedLabel = mission.staleSinceMs?.let { "stale ${formatAge(it)}" } ?: "live",
-        rootThreadId = root?.threadId ?: mission.rootId
+        rootThreadId = root?.threadId ?: mission.rootId,
+        rootAgentId = mission.rootId,
+        pausePhase = mission.pausePhase
     )
+}
+
+private fun mobileSteerMethod(method: SteerMethod): MobileSteerMethod = when (method) {
+    SteerMethod.SendNow -> MobileSteerMethod.SEND_NOW
+    SteerMethod.SafeRestart -> MobileSteerMethod.SAFE_RESTART
 }
 
 private fun mapCapability(value: MobileCapabilitySupport): CapabilitySupport = when (value) {

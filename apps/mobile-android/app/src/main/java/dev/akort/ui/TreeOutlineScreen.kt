@@ -79,18 +79,21 @@ fun TreeOutlineScreen(
 ) {
     var selectedNodeId by rememberSaveable { mutableStateOf<String?>(null) }
     var breadcrumbAnchorId by rememberSaveable { mutableStateOf<String?>(null) }
+    var handledFocusNodeId by rememberSaveable { mutableStateOf<String?>(null) }
 
     LaunchedEffect(focusedNodeId, state.treeNodes) {
-        if (focusedNodeId != null) {
-            selectedNodeId = focusedNodeId
-            val node = state.treeNodes.firstOrNull { it.id == focusedNodeId }
-            if (node != null) {
-                if (node.depth >= AkortDimens.TreeMaxVisibleDepth) {
-                    breadcrumbAnchorId = node.parentId ?: node.id
-                }
-                onConsumeFocusedNode?.invoke()
-            }
+        if (focusedNodeId == null) {
+            handledFocusNodeId = null
+            return@LaunchedEffect
         }
+        if (handledFocusNodeId == focusedNodeId) return@LaunchedEffect
+        val node = state.treeNodes.firstOrNull { it.id == focusedNodeId } ?: return@LaunchedEffect
+        selectedNodeId = node.id
+        if (node.depth >= AkortDimens.TreeMaxVisibleDepth) {
+            breadcrumbAnchorId = node.parentId ?: node.id
+        }
+        handledFocusNodeId = focusedNodeId
+        onConsumeFocusedNode?.invoke()
     }
 
     val selectedNode = state.treeNodes.firstOrNull { it.id == selectedNodeId }
@@ -130,7 +133,13 @@ fun TreeOutlineScreen(
                     items(state.missions, key = { it.id }) { mission ->
                         val selected = mission.id == currentMissionId
                         Button(
-                            onClick = { onOpenMissionTree?.invoke(mission.id) },
+                            onClick = {
+                                handledFocusNodeId = focusedNodeId
+                                onConsumeFocusedNode?.invoke()
+                                selectedNodeId = null
+                                breadcrumbAnchorId = null
+                                onOpenMissionTree?.invoke(mission.id)
+                            },
                             enabled = onOpenMissionTree != null,
                             modifier = Modifier
                                 .heightIn(min = AkortDimens.MinTarget)
@@ -204,6 +213,8 @@ fun TreeOutlineScreen(
                                 .fillMaxWidth()
                                 .heightIn(min = AkortDimens.TreeRowHeight)
                                 .clickable {
+                                    handledFocusNodeId = focusedNodeId
+                                    onConsumeFocusedNode?.invoke()
                                     selectedNodeId = node.id
                                     if (relativeDepth >= AkortDimens.TreeMaxVisibleDepth) {
                                         breadcrumbAnchorId = node.parentId ?: node.id
@@ -365,7 +376,11 @@ fun TreeOutlineScreen(
                             AgentStateBadge(state = selectedNode.state, overlay = selectedNode.overlay)
                         }
                         IconButton(
-                            onClick = { selectedNodeId = null },
+                            onClick = {
+                                handledFocusNodeId = focusedNodeId
+                                onConsumeFocusedNode?.invoke()
+                                selectedNodeId = null
+                            },
                             modifier = Modifier.testTag("tree.sheet.close")
                         ) {
                             Icon(
