@@ -2408,29 +2408,48 @@ async fn serve_ingress_exec(
     Ok(code)
 }
 
+#[cfg(test)]
+fn unique_temp_dir(prefix: &str) -> PathBuf {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nonce = (RandomState::new().hash_one((pid, n)) & 0xffff_ffff) as u32;
+        let dir = std::env::temp_dir().join(format!("{prefix}-{pid}-{nonce:08x}-{n}"));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("create temp dir {}: {error}", dir.display()),
+        }
+    }
+    panic!("failed to create unique temp dir after 64 attempts");
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::os::fd::AsFd;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio::net::UnixListener;
 
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-    struct TempSock(PathBuf);
+    struct TempSock(PathBuf, PathBuf);
 
     impl TempSock {
         fn new() -> Self {
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            Self(std::env::temp_dir().join(format!("akb-{}-{n}.sock", std::process::id())))
+            let dir = unique_temp_dir("akb");
+            Self(dir.join("s.sock"), dir)
         }
     }
 
     impl Drop for TempSock {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_dir_all(&self.1);
         }
     }
 
@@ -5433,11 +5452,7 @@ mod portable_tests {
 
     impl TempDir {
         fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("akb-dir-{}-{n}", std::process::id()));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
+            Self(unique_temp_dir("akb-dir"))
         }
 
         fn entries(&self) -> Vec<PathBuf> {
