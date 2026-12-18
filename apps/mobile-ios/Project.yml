@@ -55,6 +55,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.akort.mobile
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "10000"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         OTHER_LDFLAGS: "$(inherited) -lc++ -lakort_mobile_ffi"
         SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift"
