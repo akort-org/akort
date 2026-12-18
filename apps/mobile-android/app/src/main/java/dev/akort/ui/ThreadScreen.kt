@@ -95,7 +95,12 @@ fun ThreadScreen(
     onEditOutboxEntry: ((clientRequestId: String, newBody: String) -> Unit)? = null,
     onFlushOutbox: (() -> Unit)? = null,
     onOpenThreadLifecycle: ((threadId: String) -> Unit)? = null,
-    onCloseThreadLifecycle: ((threadId: String) -> Unit)? = null
+    onCloseThreadLifecycle: ((threadId: String) -> Unit)? = null,
+    onSendMessage: ((String) -> Unit)? = null,
+    onSteerAgent: ((agentId: String, text: String) -> Unit)? = null,
+    onStopAgent: ((agentId: String) -> Unit)? = null,
+    onPauseMission: ((missionId: String) -> Unit)? = null,
+    onResumeMission: ((missionId: String) -> Unit)? = null
 ) {
     DisposableEffect(threadId) {
         onOpenThreadLifecycle?.invoke(threadId)
@@ -126,6 +131,9 @@ fun ThreadScreen(
     val pendingDesignGates = missionDesignGates.filter { it.state == DesignGateState.Pending }
     val pendingForThread = state.pendingOutbox.filter { it.threadId == threadId }
     val activeReadGrants = state.threadReadGrants.count { it.threadId == threadId && it.revokedAtMs == null }
+    val targetAgentId = state.treeNodes.firstOrNull { it.threadId == threadId }?.id
+        ?: mission.rootAgentId.takeIf { it.isNotBlank() }
+        ?: state.treeNodes.firstOrNull { it.missionId == mission.id && it.parentId == null }?.id
 
     val isAtLatest by remember {
         derivedStateOf {
@@ -149,11 +157,13 @@ fun ThreadScreen(
 
     val statusRes = when {
         state.isEnvironmentDisconnected -> R.string.thread_status_offline
+        mission.isPaused -> R.string.thread_paused_badge
         mission.state == AgentState.Running -> R.string.thread_status_streaming
         else -> R.string.thread_status_live
     }
     val statusColor = when {
         state.isEnvironmentDisconnected -> AkortColors.Danger
+        mission.isPaused -> AkortColors.StateStopped
         mission.state == AgentState.Running -> AkortColors.StateRunning
         else -> AkortColors.StateDone
     }
@@ -438,41 +448,116 @@ fun ThreadScreen(
             }
         }
 
-        // 48dp action band + 358x56dp r28 message field aligned to Android board 302
-        Row(
+        LazyRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = AkortDimens.ActionBandHeight)
-                .padding(horizontal = AkortDimens.SideGutter, vertical = 6.dp),
+                .padding(vertical = 6.dp)
+                .testTag("thread.action_band"),
+            contentPadding = PaddingValues(horizontal = AkortDimens.SideGutter),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Button(
-                onClick = { onQueueMessage(draft) },
-                modifier = Modifier
-                    .heightIn(min = AkortDimens.MinTarget)
-                    .testTag("thread.composer.queue"),
-                colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Primary, contentColor = AkortColors.OnPrimary),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Text(stringResource(if (state.isEnvironmentDisconnected) R.string.composer_queue_offline else R.string.composer_queue))
-            }
-
-            if (!state.isEnvironmentDisconnected) {
-                Button(
-                    onClick = {},
-                    modifier = Modifier.heightIn(min = AkortDimens.MinTarget),
-                    colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Tray, contentColor = AkortColors.Ink),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text(stringResource(R.string.composer_steer))
+            if (state.isEnvironmentDisconnected) {
+                item(key = "queue-offline") {
+                    Button(
+                        onClick = { onQueueMessage(draft) },
+                        enabled = draft.isNotBlank(),
+                        modifier = Modifier
+                            .heightIn(min = AkortDimens.MinTarget)
+                            .testTag("thread.composer.queue"),
+                        colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Primary, contentColor = AkortColors.OnPrimary),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(stringResource(R.string.composer_queue_offline))
+                    }
                 }
-                Button(
-                    onClick = {},
-                    modifier = Modifier.heightIn(min = AkortDimens.MinTarget),
-                    colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Tray, contentColor = AkortColors.Danger),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text(stringResource(R.string.composer_stop))
+            } else {
+                item(key = "send-live") {
+                    Button(
+                        onClick = { (onSendMessage ?: onQueueMessage)(draft) },
+                        enabled = draft.isNotBlank(),
+                        modifier = Modifier
+                            .heightIn(min = AkortDimens.MinTarget)
+                            .testTag("thread.composer.send"),
+                        colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Primary, contentColor = AkortColors.OnPrimary),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(stringResource(R.string.composer_send))
+                    }
+                }
+                item(key = "queue-live") {
+                    Button(
+                        onClick = { onQueueMessage(draft) },
+                        enabled = draft.isNotBlank(),
+                        modifier = Modifier
+                            .heightIn(min = AkortDimens.MinTarget)
+                            .testTag("thread.composer.queue"),
+                        colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Tray, contentColor = AkortColors.Ink),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(stringResource(R.string.composer_queue))
+                    }
+                }
+                item(key = "steer-live") {
+                    Button(
+                        onClick = {
+                            val agentId = targetAgentId ?: return@Button
+                            onSteerAgent?.invoke(agentId, draft)
+                        },
+                        enabled = onSteerAgent != null && targetAgentId != null && draft.isNotBlank(),
+                        modifier = Modifier
+                            .heightIn(min = AkortDimens.MinTarget)
+                            .testTag("thread.composer.steer"),
+                        colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Tray, contentColor = AkortColors.Ink),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(stringResource(R.string.composer_steer))
+                    }
+                }
+                item(key = "stop-live") {
+                    Button(
+                        onClick = {
+                            val agentId = targetAgentId ?: return@Button
+                            onStopAgent?.invoke(agentId)
+                        },
+                        enabled = onStopAgent != null && targetAgentId != null,
+                        modifier = Modifier
+                            .heightIn(min = AkortDimens.MinTarget)
+                            .testTag("thread.composer.stop"),
+                        colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Tray, contentColor = AkortColors.Danger),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(stringResource(R.string.composer_stop))
+                    }
+                }
+                if (mission.isPaused) {
+                    item(key = "resume-tree") {
+                        Button(
+                            onClick = { onResumeMission?.invoke(mission.id) },
+                            enabled = onResumeMission != null,
+                            modifier = Modifier
+                                .heightIn(min = AkortDimens.MinTarget)
+                                .testTag("thread.action.resume_tree"),
+                            colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Raised, contentColor = AkortColors.StateRunning),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text(stringResource(R.string.composer_resume_tree))
+                        }
+                    }
+                } else {
+                    item(key = "pause-tree") {
+                        Button(
+                            onClick = { onPauseMission?.invoke(mission.id) },
+                            enabled = onPauseMission != null,
+                            modifier = Modifier
+                                .heightIn(min = AkortDimens.MinTarget)
+                                .testTag("thread.action.pause_tree"),
+                            colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Tray, contentColor = AkortColors.StateStopped),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text(stringResource(R.string.composer_pause_tree))
+                        }
+                    }
                 }
             }
         }

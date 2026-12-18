@@ -1,16 +1,35 @@
 package dev.akort.bridge
 
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.akort.ffi.MobileDeepLinkTarget
+import dev.akort.ffi.MobileException
+import dev.akort.ffi.MobileMarker
+import dev.akort.ffi.MobilePairedDevice
+import dev.akort.ffi.SecureSecretStore
 import dev.akort.theme.AgentState
 import dev.akort.theme.ReconnectingOverlay
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 sealed interface BackendMode {
     data object Shadow : BackendMode
@@ -117,8 +136,163 @@ data class MissionRow(
     val overlay: ReconnectingOverlay?,
     val activeAgentCount: Int,
     val updatedLabel: String,
-    val rootThreadId: String
-)
+    val rootThreadId: String,
+    val rootAgentId: String = "",
+    val pausePhase: String = ""
+) {
+    val isPaused: Boolean
+        get() = pausePhase.equals("Paused", ignoreCase = true) ||
+            pausePhase.equals("PausePending", ignoreCase = true)
+}
+
+enum class SteerMethod(val wireName: String) {
+    SendNow("SEND_NOW"),
+    SafeRestart("SAFE_RESTART")
+}
+
+interface LastHostPreference {
+    fun getLastHostId(): String?
+    fun setLastHostId(envId: String?)
+}
+
+class SharedPreferencesHostPreference(context: Context) : LastHostPreference {
+    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    override fun getLastHostId(): String? = prefs.getString(KEY_LAST_HOST_ID, null)?.takeIf { it.isNotBlank() }
+
+    override fun setLastHostId(envId: String?) {
+        prefs.edit().apply {
+            if (envId.isNullOrBlank()) remove(KEY_LAST_HOST_ID) else putString(KEY_LAST_HOST_ID, envId)
+        }.apply()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "dev.akort.host_prefs"
+        private const val KEY_LAST_HOST_ID = "last_connected_env_id"
+    }
+}
+
+class AndroidKeystoreSecretStore(context: Context) : SecureSecretStore {
+    private val lock = Any()
+    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun getOrCreateKey(): SecretKey {
+        val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        if (keyStore.containsAlias(KEY_ALIAS)) {
+            val entry = keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+                ?: throw MobileException.Storage("Keystore alias $KEY_ALIAS is not a SecretKey")
+            return entry.secretKey
+        }
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+        val spec = KeyGenParameterSpec.Builder(
+            KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setRandomizedEncryptionRequired(true)
+            .build()
+        generator.init(spec)
+        return generator.generateKey()
+    }
+
+    override fun getSecret(key: String): String? = synchronized(lock) {
+        if (key.isBlank()) throw MobileException.Storage("Secret key must not be blank")
+        val encoded = prefs.getString(key, null) ?: return@synchronized null
+        try {
+            val combined = Base64.decode(encoded, Base64.NO_WRAP)
+            if (combined.size <= GCM_IV_BYTES) {
+                throw MobileException.Storage("Corrupted secret payload for key '$key'")
+            }
+            val iv = combined.copyOfRange(0, GCM_IV_BYTES)
+            val ciphertext = combined.copyOfRange(GCM_IV_BYTES, combined.size)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        } catch (error: MobileException) {
+            throw error
+        } catch (error: Throwable) {
+            throw MobileException.Storage("Failed to decrypt secret '$key': ${error.message ?: error::class.simpleName}")
+        }
+    }
+
+    override fun setSecret(key: String, value: String) = synchronized(lock) {
+        if (key.isBlank()) throw MobileException.Storage("Secret key must not be blank")
+        try {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+            val iv = cipher.iv
+            if (iv == null || iv.size != GCM_IV_BYTES) {
+                throw MobileException.Storage("Unexpected AES-GCM IV length for key '$key'")
+            }
+            val ciphertext = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+            val combined = ByteArray(iv.size + ciphertext.size)
+            System.arraycopy(iv, 0, combined, 0, iv.size)
+            System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
+            val encoded = Base64.encodeToString(combined, Base64.NO_WRAP)
+            if (!prefs.edit().putString(key, encoded).commit()) {
+                throw MobileException.Storage("Failed to commit secret '$key' to private preferences")
+            }
+        } catch (error: MobileException) {
+            throw error
+        } catch (error: Throwable) {
+            throw MobileException.Storage("Failed to encrypt secret '$key': ${error.message ?: error::class.simpleName}")
+        }
+    }
+
+    override fun deleteSecret(key: String) = synchronized(lock) {
+        if (key.isBlank()) throw MobileException.Storage("Secret key must not be blank")
+        try {
+            if (!prefs.edit().remove(key).commit()) {
+                throw MobileException.Storage("Failed to delete secret '$key' from private preferences")
+            }
+        } catch (error: MobileException) {
+            throw error
+        } catch (error: Throwable) {
+            throw MobileException.Storage("Failed to delete secret '$key': ${error.message ?: error::class.simpleName}")
+        }
+    }
+
+    companion object {
+        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+        private const val KEY_ALIAS = "dev.akort.mobile.secret_store.v1"
+        private const val PREFS_NAME = "dev.akort.secure_secrets"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val GCM_IV_BYTES = 12
+        private const val GCM_TAG_BITS = 128
+    }
+}
+
+object AkortPushTokenBridge {
+    private val lock = Any()
+    private var pendingToken: Pair<String, PushPrivacy>? = null
+    private var listener: ((String, PushPrivacy) -> Unit)? = null
+
+    fun onTokenReceived(token: String, privacy: PushPrivacy = PushPrivacy.Generic) {
+        val trimmed = token.trim()
+        if (trimmed.isEmpty()) return
+        val activeListener = synchronized(lock) {
+            pendingToken = trimmed to privacy
+            listener
+        }
+        activeListener?.invoke(trimmed, privacy)
+    }
+
+    fun attach(onToken: (String, PushPrivacy) -> Unit) {
+        val queued = synchronized(lock) {
+            listener = onToken
+            pendingToken
+        }
+        queued?.let { (token, privacy) -> onToken(token, privacy) }
+    }
+
+    fun detach(onToken: (String, PushPrivacy) -> Unit) {
+        synchronized(lock) {
+            if (listener === onToken) listener = null
+        }
+    }
+}
 
 data class ThreadMessage(
     val id: String,
@@ -839,8 +1013,26 @@ data class PendingPairingRecord(
 
 interface AkortMobileClient {
     val mode: BackendMode
+    fun close() {}
     suspend fun refreshSnapshot() {}
+    suspend fun sendMessage(threadId: String, text: String): ReceiptRecord =
+        throw UnsupportedOperationException("sendMessage is not implemented by ${mode::class.simpleName}")
     suspend fun queueMessage(threadId: String, text: String): ReceiptRecord
+    suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord =
+        throw UnsupportedOperationException("queueMessageFenced is not implemented by ${mode::class.simpleName}")
+    suspend fun steerAgent(
+        agentId: String,
+        turnId: String = "",
+        method: SteerMethod = SteerMethod.SendNow,
+        text: String? = null,
+        promoteItemId: String? = null
+    ): ReceiptRecord = throw UnsupportedOperationException("steerAgent is not implemented by ${mode::class.simpleName}")
+    suspend fun stopAgent(agentId: String, turnId: String = ""): ReceiptRecord =
+        throw UnsupportedOperationException("stopAgent is not implemented by ${mode::class.simpleName}")
+    suspend fun pauseMission(missionId: String): ReceiptRecord =
+        throw UnsupportedOperationException("pauseMission is not implemented by ${mode::class.simpleName}")
+    suspend fun resumeMission(missionId: String): ReceiptRecord =
+        throw UnsupportedOperationException("resumeMission is not implemented by ${mode::class.simpleName}")
     suspend fun answerRequest(requestId: String, answer: String, optionKey: String? = null): ReceiptRecord
     suspend fun fetchPendingOutbox(): List<PendingOutboxItem> = emptyList()
     suspend fun fetchDesignGates(): List<DesignGateRecord> = emptyList()
@@ -939,15 +1131,66 @@ interface AkortMobileClient {
     suspend fun setRouteOrder(envId: String, order: List<RouteMode>): HostModesRecord? = null
     suspend fun discardRetiredIntents(envId: String, clientRequestIds: List<String>): Int = 0
     suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> = emptyList()
+
+    suspend fun revokeDevice(deviceId: String): ReceiptRecord =
+        throw UnsupportedOperationException("revokeDevice is not implemented by ${mode::class.simpleName}")
+    suspend fun registerPushToken(token: String, privacy: PushPrivacy = PushPrivacy.Generic): ReceiptRecord =
+        throw UnsupportedOperationException("registerPushToken is not implemented by ${mode::class.simpleName}")
+    suspend fun unregisterPushToken(): ReceiptRecord =
+        throw UnsupportedOperationException("unregisterPushToken is not implemented by ${mode::class.simpleName}")
+    suspend fun suspendSync() {}
+    suspend fun resumeSync() {}
+    fun isSyncSuspended(): Boolean = false
+
+    suspend fun listTranscriptPage(
+        threadId: String,
+        pageToken: String? = null,
+        afterOrdinal: Long? = null,
+        tail: Int? = null,
+        maxTokens: Int? = null,
+        maxItems: Int? = null
+    ): TranscriptPageRecord = TranscriptPageRecord(emptyList(), PageInfo(null, false), truncated = false, nextAfterOrdinal = null)
+    suspend fun listMissionsPage(projectId: String? = null, pageToken: String? = null): CursorPage<MissionRow> =
+        CursorPage(emptyList(), PageInfo(null, false))
+    suspend fun listRequestsPage(missionId: String? = null, pageToken: String? = null): CursorPage<NeedsYouItem> =
+        CursorPage(emptyList(), PageInfo(null, false))
+    suspend fun listDevicesPage(pageToken: String? = null): CursorPage<MobilePairedDevice> =
+        CursorPage(emptyList(), PageInfo(null, false))
+    suspend fun listMarkersPage(threadId: String, pageToken: String? = null): CursorPage<MobileMarker> =
+        CursorPage(emptyList(), PageInfo(null, false))
+
+    suspend fun docsForFiles(projectId: String, paths: List<String>): DocsForFilesRecord =
+        DocsForFilesRecord(emptyList(), truncated = false)
+    suspend fun markDocVerified(projectId: String, docId: String, commit: String): Boolean = false
+    suspend fun upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: Long): ReceiptRecord =
+        throw UnsupportedOperationException("upsertDoc is not implemented by ${mode::class.simpleName}")
+    suspend fun rebuildDocsIndex(projectId: String): Boolean = false
 }
 
 class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shadow) : AkortMobileClient {
     private val pendingOutbox = mutableListOf<PendingOutboxItem>()
     private val queuedMessagesByThread = mutableMapOf<String, MutableList<ThreadMessage>>()
     private val resolvedRequestIds = mutableSetOf<String>()
+    private val stoppedAgentIds = mutableSetOf<String>()
+    private val pausedMissionIds = mutableSetOf<String>()
+    private var syncSuspended = false
+    private var registeredPushToken: String? = null
     private var isOffline = false
     private var receiptRevision = 0L
     private var currentEnvironmentId = "env-studio"
+
+    private val shadowDevices = mutableListOf(
+        MobilePairedDevice(
+            id = "android-local",
+            revision = 1uL,
+            label = "Akort Android (Shadow)",
+            principalId = "principal-android",
+            platformKey = "android",
+            pairedAtMs = 1_734_000_000_000L,
+            lastSeenMs = 1_734_100_000_000L,
+            revoked = false
+        )
+    )
 
     private val artifactBytes: Map<String, ByteArray> by lazy {
         mapOf(
@@ -1017,7 +1260,94 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
         return ReceiptRecord(clientRequestId, ReceiptPhase.Completed, receiptRevision, resultId = requestId)
     }
 
+    override suspend fun sendMessage(threadId: String, text: String): ReceiptRecord {
+        val trimmed = text.trim()
+        val clientRequestId = UUID.randomUUID().toString()
+        if (isOffline) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "OFFLINE_ACTION_FORBIDDEN")
+        if (trimmed.isEmpty()) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "EMPTY_MESSAGE")
+        receiptRevision += 1L
+        val queued = queuedMessagesByThread.getOrPut(threadId) { mutableListOf() }
+        queued.add(
+            ThreadMessage(
+                id = clientRequestId,
+                author = "You",
+                roleBadge = "Sent",
+                body = trimmed,
+                timestamp = "Now",
+                isDecision = false,
+                isError = false,
+                ordinal = 100L + queued.size
+            )
+        )
+        return ReceiptRecord(clientRequestId, ReceiptPhase.Completed, receiptRevision, resultId = clientRequestId)
+    }
+
     override suspend fun queueMessage(threadId: String, text: String): ReceiptRecord = queueLocally(threadId, text)
+
+    override suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord {
+        require(expectedRevision >= 0L) { "expectedRevision must be non-negative" }
+        require(ownerEpoch >= 0L) { "ownerEpoch must be non-negative" }
+        return queueLocally(threadId, text)
+    }
+
+    override suspend fun steerAgent(
+        agentId: String,
+        turnId: String,
+        method: SteerMethod,
+        text: String?,
+        promoteItemId: String?
+    ): ReceiptRecord {
+        val clientRequestId = UUID.randomUUID().toString()
+        if (isOffline) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "OFFLINE_ACTION_FORBIDDEN")
+        if (agentId.isBlank()) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "INVALID_AGENT")
+        receiptRevision += 1L
+        stoppedAgentIds.remove(agentId)
+        val trimmed = text?.trim().orEmpty()
+        if (trimmed.isNotEmpty()) {
+            val threadId = fetchTreeNodes("mission-atlas").firstOrNull { it.id == agentId }?.threadId ?: "thread-atlas-root"
+            val queued = queuedMessagesByThread.getOrPut(threadId) { mutableListOf() }
+            queued.add(
+                ThreadMessage(
+                    id = clientRequestId,
+                    author = "You",
+                    roleBadge = "Steer",
+                    body = trimmed,
+                    timestamp = "Now",
+                    isDecision = false,
+                    isError = false,
+                    ordinal = 100L + queued.size
+                )
+            )
+        }
+        return ReceiptRecord(clientRequestId, ReceiptPhase.Completed, receiptRevision, resultId = agentId)
+    }
+
+    override suspend fun stopAgent(agentId: String, turnId: String): ReceiptRecord {
+        val clientRequestId = UUID.randomUUID().toString()
+        if (isOffline) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "OFFLINE_ACTION_FORBIDDEN")
+        if (agentId.isBlank()) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "INVALID_AGENT")
+        receiptRevision += 1L
+        stoppedAgentIds.add(agentId)
+        return ReceiptRecord(clientRequestId, ReceiptPhase.Completed, receiptRevision, resultId = agentId)
+    }
+
+    override suspend fun pauseMission(missionId: String): ReceiptRecord {
+        val clientRequestId = UUID.randomUUID().toString()
+        if (isOffline) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "OFFLINE_ACTION_FORBIDDEN")
+        if (missionId.isBlank()) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "INVALID_MISSION")
+        receiptRevision += 1L
+        pausedMissionIds.add(missionId)
+        return ReceiptRecord(clientRequestId, ReceiptPhase.Completed, receiptRevision, resultId = missionId)
+    }
+
+    override suspend fun resumeMission(missionId: String): ReceiptRecord {
+        val clientRequestId = UUID.randomUUID().toString()
+        if (isOffline) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "OFFLINE_ACTION_FORBIDDEN")
+        if (missionId.isBlank()) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "INVALID_MISSION")
+        receiptRevision += 1L
+        pausedMissionIds.remove(missionId)
+        return ReceiptRecord(clientRequestId, ReceiptPhase.Completed, receiptRevision, resultId = missionId)
+    }
 
     override suspend fun answerRequest(requestId: String, answer: String, optionKey: String?): ReceiptRecord =
         answerLocally(requestId, answer, optionKey)
@@ -1501,9 +1831,45 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
     )
 
     override suspend fun fetchMissions(): List<MissionRow> = listOf(
-        MissionRow("mission-atlas", "Atlas", "Live courier tracking", "studio-mbp · LAN", AgentState.Running, ReconnectingOverlay(2, 18), 6, "14s", "thread-atlas-root"),
-        MissionRow("mission-beacon", "Beacon", "Release pipeline #92", "north-box · Tailscale", AgentState.NeedsYou, null, 3, "2m", "thread-beacon-root"),
-        MissionRow("mission-cedar", "Cedar", "Schema migration audit", "studio-mbp · LAN", AgentState.Waiting, null, 2, "9m", "thread-cedar-root")
+        MissionRow(
+            "mission-atlas",
+            "Atlas",
+            "Live courier tracking",
+            "studio-mbp · LAN",
+            if ("mission-atlas" in pausedMissionIds) AgentState.Stopped else AgentState.Running,
+            ReconnectingOverlay(2, 18),
+            6,
+            "14s",
+            "thread-atlas-root",
+            rootAgentId = "node-root",
+            pausePhase = if ("mission-atlas" in pausedMissionIds) "Paused" else "Live"
+        ),
+        MissionRow(
+            "mission-beacon",
+            "Beacon",
+            "Release pipeline #92",
+            "north-box · Tailscale",
+            if ("mission-beacon" in pausedMissionIds) AgentState.Stopped else AgentState.NeedsYou,
+            null,
+            3,
+            "2m",
+            "thread-beacon-root",
+            rootAgentId = "node-root",
+            pausePhase = if ("mission-beacon" in pausedMissionIds) "Paused" else "Live"
+        ),
+        MissionRow(
+            "mission-cedar",
+            "Cedar",
+            "Schema migration audit",
+            "studio-mbp · LAN",
+            if ("mission-cedar" in pausedMissionIds) AgentState.Stopped else AgentState.Waiting,
+            null,
+            2,
+            "9m",
+            "thread-cedar-root",
+            rootAgentId = "node-root",
+            pausePhase = if ("mission-cedar" in pausedMissionIds) "Paused" else "Live"
+        )
     )
 
     private val sampleHandoff = HandoffNoticeRecord(
@@ -1567,7 +1933,9 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
         TreeNodeRow("node-cluster", "node-map", missionId, "Pin clustering pass", "Worker", 3, AgentState.NeedsYou, null, 0, false, "thread-cluster", planNodeId = "node-cluster"),
         TreeNodeRow("node-tile-cache", "node-cluster", missionId, "Viewport tile cache", "Worker", 4, AgentState.Queued, null, 118, false, "thread-tile-cache"),
         TreeNodeRow("node-deep-verify", "node-tile-cache", missionId, "Offline replay check", "Verifier", 5, AgentState.Running, null, 0, false, "thread-deep-verify")
-    )
+    ).map { node ->
+        if (node.id in stoppedAgentIds || missionId in pausedMissionIds) node.copy(state = AgentState.Stopped) else node
+    }
 
     override suspend fun fetchNeedsYou(): List<NeedsYouItem> =
         needsYouFixture().filterNot { it.requestId in resolvedRequestIds }
@@ -2292,6 +2660,130 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
     override suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> =
         retiredIntentsByEnv[envId].orEmpty().toList()
 
+    override suspend fun revokeDevice(deviceId: String): ReceiptRecord {
+        val clientRequestId = UUID.randomUUID().toString()
+        if (isOffline) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "OFFLINE_ACTION_FORBIDDEN")
+        val idx = shadowDevices.indexOfFirst { it.id == deviceId }
+        if (idx < 0) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "NOT_FOUND")
+        receiptRevision += 1L
+        val current = shadowDevices[idx]
+        shadowDevices[idx] = current.copy(revision = current.revision + 1uL, revoked = true)
+        return ReceiptRecord(clientRequestId, ReceiptPhase.Completed, receiptRevision, resultId = deviceId)
+    }
+
+    override suspend fun registerPushToken(token: String, privacy: PushPrivacy): ReceiptRecord {
+        val clientRequestId = UUID.randomUUID().toString()
+        if (token.isBlank()) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "INVALID_TOKEN")
+        receiptRevision += 1L
+        registeredPushToken = token.trim()
+        return ReceiptRecord(clientRequestId, ReceiptPhase.Completed, receiptRevision, resultId = registeredPushToken)
+    }
+
+    override suspend fun unregisterPushToken(): ReceiptRecord {
+        val clientRequestId = UUID.randomUUID().toString()
+        receiptRevision += 1L
+        registeredPushToken = null
+        return ReceiptRecord(clientRequestId, ReceiptPhase.Completed, receiptRevision)
+    }
+
+    override suspend fun suspendSync() {
+        syncSuspended = true
+    }
+
+    override suspend fun resumeSync() {
+        syncSuspended = false
+    }
+
+    override fun isSyncSuspended(): Boolean = syncSuspended
+
+    override suspend fun listTranscriptPage(
+        threadId: String,
+        pageToken: String?,
+        afterOrdinal: Long?,
+        tail: Int?,
+        maxTokens: Int?,
+        maxItems: Int?
+    ): TranscriptPageRecord {
+        var messages = fetchThreadMessages(threadId)
+        if (afterOrdinal != null) messages = messages.filter { it.ordinal > afterOrdinal }
+        if (tail != null && tail >= 0) messages = messages.takeLast(tail)
+        if (maxItems != null && maxItems >= 0) messages = messages.take(maxItems)
+        return TranscriptPageRecord(
+            messages = messages,
+            pageInfo = PageInfo(null, false),
+            truncated = false,
+            nextAfterOrdinal = messages.lastOrNull()?.ordinal
+        )
+    }
+
+    override suspend fun listMissionsPage(projectId: String?, pageToken: String?): CursorPage<MissionRow> {
+        val rows = fetchMissions().filter { projectId == null || it.project == projectId }
+        return CursorPage(rows, PageInfo(null, false))
+    }
+
+    override suspend fun listRequestsPage(missionId: String?, pageToken: String?): CursorPage<NeedsYouItem> =
+        CursorPage(fetchNeedsYou(), PageInfo(null, false))
+
+    override suspend fun listDevicesPage(pageToken: String?): CursorPage<MobilePairedDevice> =
+        CursorPage(shadowDevices.toList(), PageInfo(null, false))
+
+    override suspend fun listMarkersPage(threadId: String, pageToken: String?): CursorPage<MobileMarker> =
+        CursorPage(emptyList(), PageInfo(null, false))
+
+    override suspend fun docsForFiles(projectId: String, paths: List<String>): DocsForFilesRecord {
+        val matching = docsIndexCatalog.filter { doc ->
+            paths.any { path -> doc.ownsPaths.any { prefix -> path.startsWith(prefix) } }
+        }
+        return DocsForFilesRecord(matching, truncated = false)
+    }
+
+    override suspend fun markDocVerified(projectId: String, docId: String, commit: String): Boolean {
+        val idx = docsIndexCatalog.indexOfFirst { it.id == docId }
+        if (idx < 0) return false
+        val current = docsIndexCatalog[idx]
+        docsIndexCatalog[idx] = current.copy(
+            lastVerifiedCommit = commit,
+            stale = false,
+            staleFiles = emptyList(),
+            revision = current.revision + 1L
+        )
+        return true
+    }
+
+    override suspend fun upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: Long): ReceiptRecord {
+        require(expectedRevision >= 0L) { "expectedRevision must be non-negative" }
+        val clientRequestId = UUID.randomUUID().toString()
+        receiptRevision += 1L
+        val idx = docsIndexCatalog.indexOfFirst { it.relPath == relPath }
+        val docId = if (idx >= 0) {
+            val current = docsIndexCatalog[idx]
+            docsIndexCatalog[idx] = current.copy(revision = current.revision + 1L, stale = false, staleFiles = emptyList())
+            current.id
+        } else {
+            val id = "doc-${UUID.randomUUID()}"
+            docsIndexCatalog.add(
+                DocMetaRecord(
+                    id = id,
+                    kind = DocKind.Domain,
+                    title = relPath.substringAfterLast('/'),
+                    summary = markdown.lines().firstOrNull { it.isNotBlank() }.orEmpty(),
+                    ownsPaths = emptyList(),
+                    tags = emptyList(),
+                    lastVerifiedCommit = "HEAD",
+                    stale = false,
+                    staleFiles = emptyList(),
+                    tokenEstimate = (markdown.length / 4L).coerceAtLeast(1L),
+                    revision = 1L,
+                    relPath = relPath
+                )
+            )
+            id
+        }
+        return ReceiptRecord(clientRequestId, ReceiptPhase.Completed, receiptRevision, resultId = docId)
+    }
+
+    override suspend fun rebuildDocsIndex(projectId: String): Boolean = true
+
     private fun updateHostModes(envId: String, transform: (HostModesRecord) -> HostModesRecord): HostModesRecord? {
         val idx = pairedHosts.indexOfFirst { it.envId == envId }
         if (idx < 0) return null
@@ -2304,7 +2796,7 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
 }
 
 data class AkortUiState(
-    val backendMode: BackendMode = BackendMode.Shadow,
+    val backendMode: BackendMode = BackendMode.Grpc(""),
     val missions: List<MissionRow> = emptyList(),
     val messagesByThread: Map<String, List<ThreadMessage>> = emptyMap(),
     val treeNodes: List<TreeNodeRow> = emptyList(),
@@ -2336,7 +2828,16 @@ data class AkortUiState(
     val staleCollections: Set<String> = emptySet(),
     val lastBridgeError: String? = null,
     val pairedHosts: List<PairedHostRecord> = emptyList(),
-    val pendingPairing: PendingPairingRecord? = null
+    val pendingPairing: PendingPairingRecord? = null,
+    val connectionError: String? = null,
+    val isBootstrapping: Boolean = false,
+    val hasActiveSession: Boolean = false,
+    val isSyncSuspended: Boolean = false,
+    val pairedDevices: List<MobilePairedDevice> = emptyList(),
+    val pendingDeepLink: MobileDeepLinkTarget? = null,
+    val activeDeepLinkPrId: String? = null,
+    val activeDeepLinkDoc: MobileDeepLinkTarget.Doc? = null,
+    val registeredPushToken: String? = null
 ) {
     val confirmedRecoveryBannerCount: Int
         get() = if (!isRecoveryBannerDismissed && recoveryBatch != null && recoveryBatch.unresolvedCount > 0) {
@@ -2347,9 +2848,15 @@ data class AkortUiState(
 }
 
 class AkortMobileViewModel(
-    private val client: AkortMobileClient = ShadowAkortMobileClient()
+    private val client: AkortMobileClient,
+    private val lastHostPreference: LastHostPreference? = null
 ) : ViewModel() {
-    private val _uiState = MutableStateFlow(AkortUiState(backendMode = client.mode))
+    private val _uiState = MutableStateFlow(
+        AkortUiState(
+            backendMode = client.mode,
+            hasActiveSession = client.hasActiveSession()
+        )
+    )
     val uiState: StateFlow<AkortUiState> = _uiState.asStateFlow()
 
     private var snapshotSubscription: Long? = null
@@ -2357,9 +2864,17 @@ class AkortMobileViewModel(
     private var snapshotRefreshGeneration = 0L
     private var snapshotRefreshRunning = false
     private var snapshotRefreshPending = false
-    private val snapshotRefreshMutex = kotlinx.coroutines.sync.Mutex()
+    private val snapshotRefreshMutex = Mutex()
     private val recoveryGroupKeys = mutableMapOf<String, String>()
-    private var activeMissionTreeId: String? = null
+    private val missionTreeGeneration = AtomicLong(0L)
+    private val missionTreeMutex = Mutex()
+    @Volatile
+    private var desiredMissionTreeId: String? = null
+    private var openedMissionTreeId: String? = null
+    private val threadTranscriptGenerations = ConcurrentHashMap<String, Long>()
+    private val nextThreadTranscriptGen = AtomicLong(0L)
+    @Volatile
+    private var pendingPushRegistration: Pair<String, PushPrivacy>? = null
 
     init {
         viewModelScope.launch { bootstrap() }
@@ -2369,6 +2884,7 @@ class AkortMobileViewModel(
     override fun onCleared() {
         snapshotSubscription?.let { client.unsubscribeSnapshots(it) }
         snapshotSubscription = null
+        client.close()
         super.onCleared()
     }
 
@@ -2435,12 +2951,17 @@ class AkortMobileViewModel(
             if (!client.hasActiveSession()) return
             val record = client.fetchSnapshotRecord() ?: return
             val current = _uiState.value
-            val treeMissionId = current.treeNodes.firstOrNull()?.missionId ?: record.missions.firstOrNull()?.id
+            val targetGen = missionTreeGeneration.get()
+            val treeMissionId = desiredMissionTreeId ?: current.treeNodes.firstOrNull()?.missionId ?: record.missions.firstOrNull()?.id
             val tree = treeMissionId?.let { client.fetchTreeNodes(it) }.orEmpty()
             val messages = current.messagesByThread.keys.associateWith { client.fetchThreadMessages(it) }
             val outbox = client.fetchPendingOutbox()
             _uiState.update { state ->
+                val resolvedTree = if (missionTreeGeneration.get() == targetGen) tree else state.treeNodes
                 state.copy(
+                    backendMode = client.mode,
+                    hasActiveSession = client.hasActiveSession(),
+                    isSyncSuspended = client.isSyncSuspended(),
                     missions = record.missions,
                     needsYouItems = record.needsYou,
                     accounts = record.accounts,
@@ -2457,13 +2978,13 @@ class AkortMobileViewModel(
                     delegationEfficiency = record.delegationEfficiency ?: state.delegationEfficiency,
                     staleCollections = record.staleCollections,
                     isEnvironmentDisconnected = record.isOffline,
-                    treeNodes = tree,
+                    treeNodes = resolvedTree,
                     messagesByThread = state.messagesByThread + messages,
                     pendingOutbox = outbox
                 )
             }
             record.recoveryBanner?.let { applyConfirmedRecoveryBatch(it) }
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
             reportBridgeError(error)
@@ -2472,92 +2993,210 @@ class AkortMobileViewModel(
         }
     }
 
+    fun retryBootstrap() {
+        viewModelScope.launch { bootstrap() }
+    }
+
+    private fun deepLinkEnvironmentId(target: MobileDeepLinkTarget?): String? = when (target) {
+        is MobileDeepLinkTarget.Mission -> target.environmentId
+        is MobileDeepLinkTarget.Thread -> target.environmentId
+        is MobileDeepLinkTarget.NeedsYou -> target.environmentId
+        is MobileDeepLinkTarget.Pr -> target.environmentId
+        is MobileDeepLinkTarget.Doc -> target.environmentId
+        null -> null
+    }?.takeIf { it.isNotBlank() }
+
     suspend fun bootstrap() {
-        val pairedHosts = client.fetchPairedHosts()
-        if (!client.hasActiveSession()) {
-            _uiState.update { it.copy(pairedHosts = pairedHosts, isEnvironmentDisconnected = true, lastBridgeError = null) }
-            return
-        }
-        client.refreshSnapshot()
-        val missions = client.fetchMissions()
-        val firstMission = missions.firstOrNull()
-        if (firstMission != null) {
-            client.openMissionTree(firstMission.id)
-            activeMissionTreeId = firstMission.id
-            client.openThreadTranscript(firstMission.rootThreadId)
-        } else {
-            activeMissionTreeId = null
-        }
-        val needsYou = client.fetchNeedsYou()
-        val machines = client.fetchMachines()
-        val capabilities = client.fetchCapabilities()
-        val accounts = client.fetchAccounts()
-        var bootstrapError: String? = null
-        val policy = try {
-            client.fetchFallbackPolicy()
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (error: Throwable) {
-            bootstrapError = error.message ?: error::class.simpleName
-            null
-        }
-        val batch = client.fetchRecoveryBatch()
-        val leads = batch?.let { listAllRecoveryLeads(it.recoveryId) }.orEmpty()
-        val tree = firstMission?.let { client.fetchTreeNodes(it.id) }.orEmpty()
-        val rootMessages = firstMission?.let { mapOf(it.rootThreadId to client.fetchThreadMessages(it.rootThreadId)) }.orEmpty()
-        val pendingOutbox = client.fetchPendingOutbox()
-        val accountSources = client.refreshAccountSources()
-        val tabBindings = client.refreshTabBindings()
-        val modelApprovalPolicies = client.fetchModelApprovalPolicies()
-        val threadReadGrants = client.refreshThreadReadGrants()
-        val updateStatus = client.refreshUpdateStatus()
-        val delegationEfficiency = client.fetchDelegationEfficiency()
-        val designGates = client.fetchDesignGates()
-        val planAdoptions = client.fetchPlanAdoptions()
-        val missionRoiSummaries = client.fetchMissionRoiSummaries()
-        val record = client.fetchSnapshotRecord()
-
-        _uiState.update { state ->
-            state.copy(
-                missions = missions,
-                needsYouItems = needsYou,
-                machines = machines,
-                capabilities = capabilities,
-                accounts = accounts,
-                fallbackPolicy = mergeFallbackPolicy(state.fallbackPolicy, policy),
-                treeNodes = tree,
-                messagesByThread = rootMessages,
-                recoveryLeads = leads,
-                pendingOutbox = pendingOutbox,
-                accountSources = accountSources,
-                modelApprovalPolicies = modelApprovalPolicies,
-                tabBindings = tabBindings,
-                designGates = designGates,
-                designArtifacts = designGates.mapNotNull { it.artifact },
-                planAdoptions = planAdoptions,
-                threadReadGrants = threadReadGrants,
-                updateStatus = updateStatus,
-                delegationEfficiency = delegationEfficiency,
-                missionRoiSummaries = missionRoiSummaries,
-                pairedHosts = pairedHosts,
-                staleCollections = record?.staleCollections ?: state.staleCollections,
-                isEnvironmentDisconnected = record?.isOffline ?: state.isEnvironmentDisconnected,
-                lastBridgeError = bootstrapError ?: state.lastBridgeError
-            )
-        }
-        if (batch != null) {
-            applyConfirmedRecoveryBatch(batch)
-        }
-
-        val projectId = firstMission?.project ?: return
+        _uiState.update { it.copy(isBootstrapping = true, connectionError = null) }
         try {
-            val docsIndex = client.refreshDocs(projectId)
-            val staleDocs = client.refreshStaleDocs(projectId)
-            _uiState.update { it.copy(docsIndex = docsIndex, staleDocs = staleDocs) }
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            val pairedHosts = client.fetchPairedHosts()
+            if (!client.hasActiveSession()) {
+                val deepLinkEnvId = deepLinkEnvironmentId(_uiState.value.pendingDeepLink)
+                    ?.takeIf { envId -> pairedHosts.any { it.envId == envId } }
+                val preferredEnvId = deepLinkEnvId
+                    ?: lastHostPreference?.getLastHostId()
+                        ?.takeIf { envId -> pairedHosts.any { it.envId == envId } }
+                    ?: pairedHosts.firstOrNull { it.status == HostStatus.Ready }?.envId
+                if (preferredEnvId != null) {
+                    try {
+                        val connected = client.connectHost(preferredEnvId)
+                        if (connected) {
+                            lastHostPreference?.setLastHostId(preferredEnvId)
+                            subscribeToSnapshots()
+                        } else {
+                            _uiState.update {
+                                it.copy(
+                                    backendMode = client.mode,
+                                    pairedHosts = pairedHosts,
+                                    hasActiveSession = false,
+                                    isEnvironmentDisconnected = true,
+                                    connectionError = "Could not connect to host $preferredEnvId",
+                                    lastBridgeError = "Could not connect to host $preferredEnvId"
+                                )
+                            }
+                            return
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        val detail = error.message ?: error::class.simpleName ?: "Connection failed"
+                        _uiState.update {
+                            it.copy(
+                                backendMode = client.mode,
+                                pairedHosts = pairedHosts,
+                                hasActiveSession = false,
+                                isEnvironmentDisconnected = true,
+                                connectionError = detail,
+                                lastBridgeError = detail
+                            )
+                        }
+                        return
+                    }
+                }
+            }
+            if (!client.hasActiveSession()) {
+                _uiState.update {
+                    it.copy(
+                        backendMode = client.mode,
+                        pairedHosts = pairedHosts,
+                        hasActiveSession = false,
+                        isEnvironmentDisconnected = true,
+                        connectionError = null,
+                        lastBridgeError = null
+                    )
+                }
+                return
+            }
+            client.refreshSnapshot()
+            val missions = client.fetchMissions()
+            val firstMission = missions.firstOrNull()
+            val (bootstrapTreeGen, bootstrapTreeMissionId) = missionTreeMutex.withLock {
+                val currentDesired = desiredMissionTreeId
+                val targetId = currentDesired?.takeIf { id -> missions.any { it.id == id } } ?: firstMission?.id
+                val gen = if (currentDesired == null) {
+                    desiredMissionTreeId = targetId
+                    missionTreeGeneration.incrementAndGet()
+                } else {
+                    missionTreeGeneration.get()
+                }
+                if (targetId != null && openedMissionTreeId != targetId) {
+                    openedMissionTreeId?.let { prev -> client.closeMissionTree(prev) }
+                    client.openMissionTree(targetId)
+                    openedMissionTreeId = targetId
+                } else if (targetId == null) {
+                    openedMissionTreeId = null
+                }
+                gen to targetId
+            }
+            if (firstMission != null) {
+                client.openThreadTranscript(firstMission.rootThreadId)
+            }
+            val needsYou = client.fetchNeedsYou()
+            val machines = client.fetchMachines()
+            val capabilities = client.fetchCapabilities()
+            val accounts = client.fetchAccounts()
+            var bootstrapError: String? = null
+            val policy = try {
+                client.fetchFallbackPolicy()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                bootstrapError = error.message ?: error::class.simpleName
+                null
+            }
+            val batch = client.fetchRecoveryBatch()
+            val leads = batch?.let { listAllRecoveryLeads(it.recoveryId) }.orEmpty()
+            val tree = bootstrapTreeMissionId?.let { client.fetchTreeNodes(it) }.orEmpty()
+            val rootMessages = firstMission?.let { mapOf(it.rootThreadId to client.fetchThreadMessages(it.rootThreadId)) }.orEmpty()
+            val pendingOutbox = client.fetchPendingOutbox()
+            val accountSources = client.refreshAccountSources()
+            val tabBindings = client.refreshTabBindings()
+            val modelApprovalPolicies = client.fetchModelApprovalPolicies()
+            val threadReadGrants = client.refreshThreadReadGrants()
+            val updateStatus = client.refreshUpdateStatus()
+            val delegationEfficiency = client.fetchDelegationEfficiency()
+            val designGates = client.fetchDesignGates()
+            val planAdoptions = client.fetchPlanAdoptions()
+            val missionRoiSummaries = client.fetchMissionRoiSummaries()
+            val pairedDevices = try {
+                client.listDevicesPage(null).rows
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            val record = client.fetchSnapshotRecord()
+
+            _uiState.update { state ->
+                val resolvedTree = if (missionTreeGeneration.get() == bootstrapTreeGen) tree else state.treeNodes
+                state.copy(
+                    backendMode = client.mode,
+                    hasActiveSession = client.hasActiveSession(),
+                    isSyncSuspended = client.isSyncSuspended(),
+                    connectionError = null,
+                    missions = missions,
+                    needsYouItems = needsYou,
+                    machines = machines,
+                    capabilities = capabilities,
+                    accounts = accounts,
+                    fallbackPolicy = mergeFallbackPolicy(state.fallbackPolicy, policy),
+                    treeNodes = resolvedTree,
+                    messagesByThread = state.messagesByThread + rootMessages,
+                    recoveryLeads = leads,
+                    pendingOutbox = pendingOutbox,
+                    accountSources = accountSources,
+                    modelApprovalPolicies = modelApprovalPolicies,
+                    tabBindings = tabBindings,
+                    designGates = designGates,
+                    designArtifacts = designGates.mapNotNull { it.artifact },
+                    planAdoptions = planAdoptions,
+                    threadReadGrants = threadReadGrants,
+                    updateStatus = updateStatus,
+                    delegationEfficiency = delegationEfficiency,
+                    missionRoiSummaries = missionRoiSummaries,
+                    pairedHosts = pairedHosts,
+                    pairedDevices = pairedDevices,
+                    staleCollections = record?.staleCollections ?: state.staleCollections,
+                    isEnvironmentDisconnected = record?.isOffline ?: state.isEnvironmentDisconnected,
+                    lastBridgeError = bootstrapError ?: state.lastBridgeError
+                )
+            }
+            if (batch != null) {
+                applyConfirmedRecoveryBatch(batch)
+            }
+            try {
+                flushPendingPushToken()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                reportBridgeError(error)
+            }
+
+            val projectId = firstMission?.project ?: return
+            try {
+                val docsIndex = client.refreshDocs(projectId)
+                val staleDocs = client.refreshStaleDocs(projectId)
+                _uiState.update { it.copy(docsIndex = docsIndex, staleDocs = staleDocs) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                reportBridgeError(error)
+            }
+        } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
-            reportBridgeError(error)
+            val detail = error.message ?: error::class.simpleName ?: "Bootstrap failed"
+            _uiState.update {
+                it.copy(
+                    backendMode = client.mode,
+                    hasActiveSession = client.hasActiveSession(),
+                    isEnvironmentDisconnected = true,
+                    connectionError = detail,
+                    lastBridgeError = detail
+                )
+            }
+        } finally {
+            _uiState.update { it.copy(isBootstrapping = false) }
         }
     }
 
@@ -2649,6 +3288,189 @@ class AkortMobileViewModel(
     fun setEnvironmentDisconnected(disconnected: Boolean) {
         (client as? ShadowAkortMobileClient)?.setOffline(disconnected)
         _uiState.update { it.copy(isEnvironmentDisconnected = disconnected) }
+    }
+
+    fun sendMessage(threadId: String, text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        if (_uiState.value.isEnvironmentDisconnected) {
+            _uiState.update { it.copy(lastBridgeError = "Sending live messages requires an active host connection") }
+            return
+        }
+        viewModelScope.launch { sendMessageAsync(threadId, trimmed) }
+    }
+
+    suspend fun sendMessageAsync(threadId: String, text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        if (_uiState.value.isEnvironmentDisconnected) {
+            _uiState.update { it.copy(lastBridgeError = "Sending live messages requires an active host connection") }
+            return
+        }
+        try {
+            val receipt = client.sendMessage(threadId, trimmed)
+            if (!receipt.isConfirmed) throw BridgeReceiptException("sendMessage", receipt)
+            val messages = client.fetchThreadMessages(threadId)
+            _uiState.update { state ->
+                state.copy(
+                    messagesByThread = state.messagesByThread + (threadId to messages),
+                    draftsByThread = clearedDraft(state.draftsByThread, threadId, trimmed),
+                    lastBridgeError = null
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            reportBridgeError(error)
+        }
+    }
+
+    fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        launchAction {
+            val receipt = client.queueMessageFenced(threadId, trimmed, expectedRevision, ownerEpoch)
+            if (!receipt.isConfirmed) throw BridgeReceiptException("queueMessageFenced", receipt)
+            val outbox = client.fetchPendingOutbox()
+            val messages = client.fetchThreadMessages(threadId)
+            _uiState.update { state ->
+                state.copy(
+                    pendingOutbox = outbox,
+                    messagesByThread = state.messagesByThread + (threadId to messages),
+                    draftsByThread = clearedDraft(state.draftsByThread, threadId, trimmed)
+                )
+            }
+        }
+    }
+
+    fun steerAgent(
+        agentId: String,
+        text: String? = null,
+        method: SteerMethod = SteerMethod.SendNow,
+        turnId: String = "",
+        promoteItemId: String? = null,
+        threadId: String? = null
+    ) {
+        if (agentId.isBlank()) return
+        if (_uiState.value.isEnvironmentDisconnected) {
+            _uiState.update { it.copy(lastBridgeError = "Steering an agent requires an active host connection") }
+            return
+        }
+        viewModelScope.launch { steerAgentAsync(agentId, text, method, turnId, promoteItemId, threadId) }
+    }
+
+    suspend fun steerAgentAsync(
+        agentId: String,
+        text: String? = null,
+        method: SteerMethod = SteerMethod.SendNow,
+        turnId: String = "",
+        promoteItemId: String? = null,
+        threadId: String? = null
+    ) {
+        if (agentId.isBlank()) return
+        if (_uiState.value.isEnvironmentDisconnected) {
+            _uiState.update { it.copy(lastBridgeError = "Steering an agent requires an active host connection") }
+            return
+        }
+        val trimmed = text?.trim()?.takeIf { it.isNotEmpty() }
+        try {
+            val receipt = client.steerAgent(agentId, turnId, method, trimmed, promoteItemId)
+            if (!receipt.isConfirmed) throw BridgeReceiptException("steerAgent", receipt)
+            val missions = client.fetchMissions()
+            val activeMissionId = desiredMissionTreeId ?: _uiState.value.treeNodes.firstOrNull()?.missionId
+            val refreshedTree = activeMissionId?.let { client.fetchTreeNodes(it) }
+            val refreshedMessages = threadId?.let { client.fetchThreadMessages(it) }
+            _uiState.update { state ->
+                state.copy(
+                    missions = missions,
+                    treeNodes = refreshedTree ?: state.treeNodes,
+                    messagesByThread = if (threadId != null && refreshedMessages != null) {
+                        state.messagesByThread + (threadId to refreshedMessages)
+                    } else {
+                        state.messagesByThread
+                    },
+                    draftsByThread = if (threadId != null && trimmed != null) {
+                        clearedDraft(state.draftsByThread, threadId, trimmed)
+                    } else {
+                        state.draftsByThread
+                    },
+                    lastBridgeError = null
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            reportBridgeError(error)
+        }
+    }
+
+    fun stopAgent(agentId: String, turnId: String = "") {
+        if (agentId.isBlank()) return
+        if (_uiState.value.isEnvironmentDisconnected) {
+            _uiState.update { it.copy(lastBridgeError = "Stopping an agent requires an active host connection") }
+            return
+        }
+        launchAction {
+            val receipt = client.stopAgent(agentId, turnId)
+            if (!receipt.isConfirmed) throw BridgeReceiptException("stopAgent", receipt)
+            val missions = client.fetchMissions()
+            val activeMissionId = desiredMissionTreeId ?: _uiState.value.treeNodes.firstOrNull()?.missionId
+            val tree = activeMissionId?.let { client.fetchTreeNodes(it) }
+            _uiState.update { state ->
+                state.copy(
+                    missions = missions,
+                    treeNodes = tree ?: state.treeNodes
+                )
+            }
+        }
+    }
+
+    fun pauseMission(missionId: String) {
+        if (missionId.isBlank()) return
+        if (_uiState.value.isEnvironmentDisconnected) {
+            _uiState.update { it.copy(lastBridgeError = "Pausing a mission requires an active host connection") }
+            return
+        }
+        launchAction {
+            val receipt = client.pauseMission(missionId)
+            if (!receipt.isConfirmed) throw BridgeReceiptException("pauseMission", receipt)
+            val missions = client.fetchMissions()
+            val tree = if (desiredMissionTreeId == missionId || _uiState.value.treeNodes.firstOrNull()?.missionId == missionId) {
+                client.fetchTreeNodes(missionId)
+            } else {
+                null
+            }
+            _uiState.update { state ->
+                state.copy(
+                    missions = missions,
+                    treeNodes = tree ?: state.treeNodes
+                )
+            }
+        }
+    }
+
+    fun resumeMission(missionId: String) {
+        if (missionId.isBlank()) return
+        if (_uiState.value.isEnvironmentDisconnected) {
+            _uiState.update { it.copy(lastBridgeError = "Resuming a mission requires an active host connection") }
+            return
+        }
+        launchAction {
+            val receipt = client.resumeMission(missionId)
+            if (!receipt.isConfirmed) throw BridgeReceiptException("resumeMission", receipt)
+            val missions = client.fetchMissions()
+            val tree = if (desiredMissionTreeId == missionId || _uiState.value.treeNodes.firstOrNull()?.missionId == missionId) {
+                client.fetchTreeNodes(missionId)
+            } else {
+                null
+            }
+            _uiState.update { state ->
+                state.copy(
+                    missions = missions,
+                    treeNodes = tree ?: state.treeNodes
+                )
+            }
+        }
     }
 
     fun queueMessage(threadId: String, text: String) {
@@ -2778,44 +3600,278 @@ class AkortMobileViewModel(
     fun connectHost(envId: String) {
         launchAction {
             if (!client.connectHost(envId)) throw IllegalStateException("Could not connect to host $envId")
-            activeMissionTreeId = null
+            lastHostPreference?.setLastHostId(envId)
+            missionTreeGeneration.incrementAndGet()
+            desiredMissionTreeId = null
+            missionTreeMutex.withLock { openedMissionTreeId = null }
             recoveryGroupKeys.clear()
-            _uiState.update { it.copy(fallbackPolicy = null) }
+            _uiState.update {
+                it.copy(
+                    backendMode = client.mode,
+                    hasActiveSession = client.hasActiveSession(),
+                    connectionError = null,
+                    fallbackPolicy = null
+                )
+            }
             subscribeToSnapshots()
             bootstrap()
         }
     }
 
     fun openMissionTree(missionId: String) {
-        launchAction {
-            val previous = activeMissionTreeId
-            if (previous != null && previous != missionId) {
-                client.closeMissionTree(previous)
+        val requestGen = missionTreeGeneration.incrementAndGet()
+        desiredMissionTreeId = missionId
+        viewModelScope.launch {
+            try {
+                missionTreeMutex.withLock {
+                    if (missionTreeGeneration.get() != requestGen) return@withLock
+                    val previous = openedMissionTreeId
+                    if (previous != null && previous != missionId) {
+                        client.closeMissionTree(previous)
+                        openedMissionTreeId = null
+                    }
+                    if (missionTreeGeneration.get() != requestGen) return@withLock
+                    if (openedMissionTreeId != missionId) {
+                        client.openMissionTree(missionId)
+                        openedMissionTreeId = missionId
+                    }
+                    if (missionTreeGeneration.get() != requestGen) return@withLock
+                    val nodes = client.fetchTreeNodes(missionId)
+                    if (missionTreeGeneration.get() != requestGen || desiredMissionTreeId != missionId) return@withLock
+                    _uiState.update { it.copy(treeNodes = nodes, lastBridgeError = null) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                if (missionTreeGeneration.get() == requestGen) {
+                    reportBridgeError(error)
+                }
             }
-            activeMissionTreeId = missionId
-            client.openMissionTree(missionId)
-            val nodes = client.fetchTreeNodes(missionId)
-            _uiState.update { it.copy(treeNodes = nodes) }
         }
     }
 
     fun closeMissionTree(missionId: String) {
-        if (activeMissionTreeId == missionId) {
-            activeMissionTreeId = null
+        if (desiredMissionTreeId == missionId) {
+            desiredMissionTreeId = null
+            missionTreeGeneration.incrementAndGet()
         }
-        launchAction { client.closeMissionTree(missionId) }
+        launchAction {
+            missionTreeMutex.withLock {
+                if (openedMissionTreeId == missionId && desiredMissionTreeId != missionId) {
+                    client.closeMissionTree(missionId)
+                    openedMissionTreeId = null
+                }
+            }
+        }
     }
 
     fun openThreadTranscript(threadId: String) {
-        launchAction {
-            client.openThreadTranscript(threadId)
-            val messages = client.fetchThreadMessages(threadId)
-            _uiState.update { state -> state.copy(messagesByThread = state.messagesByThread + (threadId to messages)) }
+        val requestGen = nextThreadTranscriptGen.incrementAndGet()
+        threadTranscriptGenerations[threadId] = requestGen
+        viewModelScope.launch {
+            try {
+                client.openThreadTranscript(threadId)
+                val messages = client.fetchThreadMessages(threadId)
+                if (threadTranscriptGenerations[threadId] != requestGen) return@launch
+                _uiState.update { state ->
+                    state.copy(
+                        messagesByThread = state.messagesByThread + (threadId to messages),
+                        lastBridgeError = null
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                if (threadTranscriptGenerations[threadId] == requestGen) {
+                    reportBridgeError(error)
+                }
+            }
         }
     }
 
     fun closeThreadTranscript(threadId: String) {
+        threadTranscriptGenerations[threadId] = nextThreadTranscriptGen.incrementAndGet()
         launchAction { client.closeThreadTranscript(threadId) }
+    }
+
+    fun revokeDevice(deviceId: String) {
+        if (deviceId.isBlank()) return
+        launchAction {
+            val receipt = client.revokeDevice(deviceId)
+            if (!receipt.isConfirmed) throw BridgeReceiptException("revokeDevice", receipt)
+            val devices = client.listDevicesPage(null).rows
+            _uiState.update { it.copy(pairedDevices = devices) }
+        }
+    }
+
+    fun refreshPairedDevices(pageToken: String? = null) {
+        launchAction {
+            val page = client.listDevicesPage(pageToken)
+            _uiState.update { it.copy(pairedDevices = page.rows) }
+        }
+    }
+
+    fun registerPushToken(token: String, privacy: PushPrivacy = PushPrivacy.Generic) {
+        val trimmed = token.trim()
+        if (trimmed.isEmpty()) return
+        pendingPushRegistration = trimmed to privacy
+        if (!client.hasActiveSession()) return
+        launchAction { flushPendingPushToken() }
+    }
+
+    private suspend fun flushPendingPushToken() {
+        val pending = pendingPushRegistration ?: return
+        if (!client.hasActiveSession()) return
+        val (token, privacy) = pending
+        val receipt = client.registerPushToken(token, privacy)
+        if (!receipt.isConfirmed) throw BridgeReceiptException("registerPushToken", receipt)
+        if (pendingPushRegistration == pending) {
+            pendingPushRegistration = null
+        }
+        _uiState.update { it.copy(registeredPushToken = token) }
+    }
+
+    fun unregisterPushToken() {
+        pendingPushRegistration = null
+        if (!client.hasActiveSession()) {
+            _uiState.update { it.copy(registeredPushToken = null) }
+            return
+        }
+        launchAction {
+            val receipt = client.unregisterPushToken()
+            if (!receipt.isConfirmed) throw BridgeReceiptException("unregisterPushToken", receipt)
+            _uiState.update { it.copy(registeredPushToken = null) }
+        }
+    }
+
+    fun suspendSync() {
+        viewModelScope.launch {
+            try {
+                if (client.hasActiveSession()) {
+                    client.suspendSync()
+                }
+                _uiState.update { it.copy(isSyncSuspended = client.isSyncSuspended()) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                reportBridgeError(error)
+            }
+        }
+    }
+
+    fun resumeSync() {
+        viewModelScope.launch {
+            try {
+                if (client.hasActiveSession()) {
+                    client.resumeSync()
+                    refreshFromSnapshot()
+                }
+                _uiState.update { it.copy(isSyncSuspended = client.isSyncSuspended()) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                reportBridgeError(error)
+            }
+        }
+    }
+
+    fun isSyncSuspended(): Boolean = client.isSyncSuspended()
+
+    fun handleDeepLink(url: String): Boolean {
+        val target = try {
+            UniFfiBridgeAdapter.parseDeepLink(url)
+        } catch (error: Throwable) {
+            reportBridgeError(error)
+            return false
+        }
+        val targetEnvId = when (target) {
+            is MobileDeepLinkTarget.Mission -> target.environmentId
+            is MobileDeepLinkTarget.Thread -> target.environmentId
+            is MobileDeepLinkTarget.NeedsYou -> target.environmentId
+            is MobileDeepLinkTarget.Pr -> target.environmentId
+            is MobileDeepLinkTarget.Doc -> target.environmentId
+        }
+        _uiState.update { state ->
+            state.copy(
+                pendingDeepLink = target,
+                activeDeepLinkPrId = if (target is MobileDeepLinkTarget.Pr) target.prId else state.activeDeepLinkPrId,
+                activeDeepLinkDoc = if (target is MobileDeepLinkTarget.Doc) target else state.activeDeepLinkDoc,
+                lastBridgeError = null
+            )
+        }
+        val currentEnvId = _uiState.value.machines.firstOrNull { it.isCurrent }?.id
+        if (!targetEnvId.isNullOrBlank() && targetEnvId != currentEnvId && _uiState.value.pairedHosts.any { it.envId == targetEnvId }) {
+            connectHost(targetEnvId)
+        }
+        return true
+    }
+
+    fun consumePendingDeepLink() {
+        _uiState.update { it.copy(pendingDeepLink = null) }
+    }
+
+    fun clearActiveDeepLinkPr() {
+        _uiState.update { it.copy(activeDeepLinkPrId = null) }
+    }
+
+    fun clearActiveDeepLinkDoc() {
+        _uiState.update { it.copy(activeDeepLinkDoc = null) }
+    }
+
+    suspend fun listTranscriptPage(
+        threadId: String,
+        pageToken: String? = null,
+        afterOrdinal: Long? = null,
+        tail: Int? = null,
+        maxTokens: Int? = null,
+        maxItems: Int? = null
+    ): TranscriptPageRecord = bridgeRead {
+        client.listTranscriptPage(threadId, pageToken, afterOrdinal, tail, maxTokens, maxItems)
+    } ?: TranscriptPageRecord(emptyList(), PageInfo(null, false), truncated = false, nextAfterOrdinal = null)
+
+    suspend fun listMissionsPage(projectId: String? = null, pageToken: String? = null): CursorPage<MissionRow> =
+        bridgeRead { client.listMissionsPage(projectId, pageToken) } ?: CursorPage(emptyList(), PageInfo(null, false))
+
+    suspend fun listRequestsPage(missionId: String? = null, pageToken: String? = null): CursorPage<NeedsYouItem> =
+        bridgeRead { client.listRequestsPage(missionId, pageToken) } ?: CursorPage(emptyList(), PageInfo(null, false))
+
+    suspend fun listDevicesPage(pageToken: String? = null): CursorPage<MobilePairedDevice> =
+        bridgeRead { client.listDevicesPage(pageToken) } ?: CursorPage(emptyList(), PageInfo(null, false))
+
+    suspend fun listMarkersPage(threadId: String, pageToken: String? = null): CursorPage<MobileMarker> =
+        bridgeRead { client.listMarkersPage(threadId, pageToken) } ?: CursorPage(emptyList(), PageInfo(null, false))
+
+    suspend fun docsForFiles(projectId: String, paths: List<String>): DocsForFilesRecord =
+        bridgeRead { client.docsForFiles(projectId, paths) } ?: DocsForFilesRecord(emptyList(), truncated = false)
+
+    fun markDocVerified(projectId: String, docId: String, commit: String) {
+        launchAction {
+            if (client.markDocVerified(projectId, docId, commit)) {
+                val docs = client.refreshDocs(projectId)
+                val stale = client.refreshStaleDocs(projectId)
+                _uiState.update { it.copy(docsIndex = docs, staleDocs = stale) }
+            }
+        }
+    }
+
+    fun upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: Long) {
+        launchAction {
+            val receipt = client.upsertDoc(projectId, relPath, markdown, expectedRevision)
+            if (!receipt.isConfirmed) throw BridgeReceiptException("upsertDoc", receipt)
+            val docs = client.refreshDocs(projectId)
+            val stale = client.refreshStaleDocs(projectId)
+            _uiState.update { it.copy(docsIndex = docs, staleDocs = stale) }
+        }
+    }
+
+    fun rebuildDocsIndex(projectId: String) {
+        launchAction {
+            if (client.rebuildDocsIndex(projectId)) {
+                val docs = client.refreshDocs(projectId)
+                val stale = client.refreshStaleDocs(projectId)
+                _uiState.update { it.copy(docsIndex = docs, staleDocs = stale) }
+            }
+        }
     }
 
     fun openThreadQueue(threadId: String) {
@@ -3500,6 +4556,57 @@ interface FfiSessionBridge {
     suspend fun cancelOutboxEntry(clientRequestId: String): Boolean = false
     suspend fun editOutboxEntry(clientRequestId: String, newBody: String): PendingOutboxItem? = null
     suspend fun flushOutbox(): List<PendingOutboxItem> = emptyList()
+
+    suspend fun sendMessage(threadId: String, text: String): ReceiptRecord =
+        throw UnsupportedOperationException("sendMessage is not implemented")
+    suspend fun steerAgent(
+        agentId: String,
+        turnId: String = "",
+        method: SteerMethod = SteerMethod.SendNow,
+        text: String? = null,
+        promoteItemId: String? = null
+    ): ReceiptRecord = throw UnsupportedOperationException("steerAgent is not implemented")
+    suspend fun stopAgent(agentId: String, turnId: String = ""): ReceiptRecord =
+        throw UnsupportedOperationException("stopAgent is not implemented")
+    suspend fun pauseMission(missionId: String): ReceiptRecord =
+        throw UnsupportedOperationException("pauseMission is not implemented")
+    suspend fun resumeMission(missionId: String): ReceiptRecord =
+        throw UnsupportedOperationException("resumeMission is not implemented")
+    suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord =
+        throw UnsupportedOperationException("queueMessageFenced is not implemented")
+    suspend fun revokeDevice(deviceId: String): ReceiptRecord =
+        throw UnsupportedOperationException("revokeDevice is not implemented")
+    suspend fun registerPushToken(token: String, privacy: PushPrivacy = PushPrivacy.Generic): ReceiptRecord =
+        throw UnsupportedOperationException("registerPushToken is not implemented")
+    suspend fun unregisterPushToken(): ReceiptRecord =
+        throw UnsupportedOperationException("unregisterPushToken is not implemented")
+    suspend fun suspendSync() {}
+    suspend fun resumeSync() {}
+    fun isSyncSuspended(): Boolean = false
+
+    suspend fun listTranscriptPage(
+        threadId: String,
+        pageToken: String? = null,
+        afterOrdinal: Long? = null,
+        tail: Int? = null,
+        maxTokens: Int? = null,
+        maxItems: Int? = null
+    ): TranscriptPageRecord = TranscriptPageRecord(emptyList(), PageInfo(null, false), truncated = false, nextAfterOrdinal = null)
+    suspend fun listMissionsPage(projectId: String? = null, pageToken: String? = null): CursorPage<MissionRow> =
+        CursorPage(emptyList(), PageInfo(null, false))
+    suspend fun listRequestsPage(missionId: String? = null, pageToken: String? = null): CursorPage<NeedsYouItem> =
+        CursorPage(emptyList(), PageInfo(null, false))
+    suspend fun listDevicesPage(pageToken: String? = null): CursorPage<MobilePairedDevice> =
+        CursorPage(emptyList(), PageInfo(null, false))
+    suspend fun listMarkersPage(threadId: String, pageToken: String? = null): CursorPage<MobileMarker> =
+        CursorPage(emptyList(), PageInfo(null, false))
+
+    suspend fun docsForFiles(projectId: String, paths: List<String>): DocsForFilesRecord =
+        DocsForFilesRecord(emptyList(), truncated = false)
+    suspend fun markDocVerified(projectId: String, docId: String, commit: String): Boolean = false
+    suspend fun upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: Long): ReceiptRecord =
+        throw UnsupportedOperationException("upsertDoc is not implemented")
+    suspend fun rebuildDocsIndex(projectId: String): Boolean = false
 }
 
 interface FfiHostsBridge {
@@ -3522,14 +4629,29 @@ interface FfiHostsBridge {
 interface FfiBridgeAdapter : FfiSessionBridge, FfiHostsBridge
 
 class FfiAkortMobileClient(
-    override val mode: BackendMode,
+    @Suppress("UNUSED_PARAMETER") initialMode: BackendMode,
     private val adapter: FfiBridgeAdapter
 ) : AkortMobileClient {
+    override val mode: BackendMode get() = adapter.mode
     private val bridge: FfiSessionBridge get() = adapter
     private val hostBridge: FfiHostsBridge get() = adapter
 
+    override fun close() = bridge.close()
     override suspend fun refreshSnapshot() = bridge.refreshSnapshot()
+    override suspend fun sendMessage(threadId: String, text: String): ReceiptRecord = bridge.sendMessage(threadId, text)
     override suspend fun queueMessage(threadId: String, text: String): ReceiptRecord = bridge.queueMessage(threadId, text)
+    override suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord =
+        bridge.queueMessageFenced(threadId, text, expectedRevision, ownerEpoch)
+    override suspend fun steerAgent(
+        agentId: String,
+        turnId: String,
+        method: SteerMethod,
+        text: String?,
+        promoteItemId: String?
+    ): ReceiptRecord = bridge.steerAgent(agentId, turnId, method, text, promoteItemId)
+    override suspend fun stopAgent(agentId: String, turnId: String): ReceiptRecord = bridge.stopAgent(agentId, turnId)
+    override suspend fun pauseMission(missionId: String): ReceiptRecord = bridge.pauseMission(missionId)
+    override suspend fun resumeMission(missionId: String): ReceiptRecord = bridge.resumeMission(missionId)
     override suspend fun answerRequest(requestId: String, answer: String, optionKey: String?): ReceiptRecord =
         bridge.answerRequest(requestId, answer, optionKey)
     override suspend fun fetchPendingOutbox(): List<PendingOutboxItem> = bridge.fetchPendingOutbox()
@@ -3647,4 +4769,296 @@ class FfiAkortMobileClient(
         hostBridge.discardRetiredIntents(envId, clientRequestIds)
     override suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> =
         hostBridge.fetchRetiredIntents(envId)
+
+    override suspend fun revokeDevice(deviceId: String): ReceiptRecord = bridge.revokeDevice(deviceId)
+    override suspend fun registerPushToken(token: String, privacy: PushPrivacy): ReceiptRecord = bridge.registerPushToken(token, privacy)
+    override suspend fun unregisterPushToken(): ReceiptRecord = bridge.unregisterPushToken()
+    override suspend fun suspendSync() = bridge.suspendSync()
+    override suspend fun resumeSync() = bridge.resumeSync()
+    override fun isSyncSuspended(): Boolean = bridge.isSyncSuspended()
+
+    override suspend fun listTranscriptPage(
+        threadId: String,
+        pageToken: String?,
+        afterOrdinal: Long?,
+        tail: Int?,
+        maxTokens: Int?,
+        maxItems: Int?
+    ): TranscriptPageRecord = bridge.listTranscriptPage(threadId, pageToken, afterOrdinal, tail, maxTokens, maxItems)
+    override suspend fun listMissionsPage(projectId: String?, pageToken: String?): CursorPage<MissionRow> =
+        bridge.listMissionsPage(projectId, pageToken)
+    override suspend fun listRequestsPage(missionId: String?, pageToken: String?): CursorPage<NeedsYouItem> =
+        bridge.listRequestsPage(missionId, pageToken)
+    override suspend fun listDevicesPage(pageToken: String?): CursorPage<MobilePairedDevice> =
+        bridge.listDevicesPage(pageToken)
+    override suspend fun listMarkersPage(threadId: String, pageToken: String?): CursorPage<MobileMarker> =
+        bridge.listMarkersPage(threadId, pageToken)
+
+    override suspend fun docsForFiles(projectId: String, paths: List<String>): DocsForFilesRecord =
+        bridge.docsForFiles(projectId, paths)
+    override suspend fun markDocVerified(projectId: String, docId: String, commit: String): Boolean =
+        bridge.markDocVerified(projectId, docId, commit)
+    override suspend fun upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: Long): ReceiptRecord =
+        bridge.upsertDoc(projectId, relPath, markdown, expectedRevision)
+    override suspend fun rebuildDocsIndex(projectId: String): Boolean = bridge.rebuildDocsIndex(projectId)
+}
+
+class LazyUniFfiBridgeAdapter(
+    private val storageDir: String,
+    private val deviceId: String,
+    private val principalId: String,
+    private val deviceLabel: String,
+    private val secretStore: SecureSecretStore,
+    private val directGrpcEndpoint: String? = null,
+    private val directEnvironmentId: String = "env-studio"
+) : FfiBridgeAdapter {
+    private val initMutex = Mutex()
+    private val observerLock = Any()
+    private val nextObserverId = AtomicLong(0L)
+    private val pendingObservers = ConcurrentHashMap<Long, (FfiSnapshotRecord) -> Unit>()
+    private val delegatedSubscriptions = ConcurrentHashMap<Long, Long>()
+
+    @Volatile
+    private var delegate: UniFfiBridgeAdapter? = null
+
+    @Volatile
+    private var closed: Boolean = false
+
+    override val mode: BackendMode
+        get() = delegate?.mode ?: BackendMode.Grpc(directGrpcEndpoint.orEmpty())
+
+    override fun hasActiveSession(): Boolean = delegate?.hasActiveSession() == true
+
+    override fun isSyncSuspended(): Boolean = delegate?.isSyncSuspended() ?: false
+
+    private suspend fun ensureAdapter(): UniFfiBridgeAdapter {
+        delegate?.let { return it }
+        return initMutex.withLock {
+            if (closed) throw IllegalStateException("UniFFI bridge adapter is closed")
+            delegate?.let { return@withLock it }
+            val opened = if (!directGrpcEndpoint.isNullOrBlank()) {
+                UniFfiBridgeAdapter.connect(
+                    mode = BackendMode.Grpc(directGrpcEndpoint),
+                    environmentId = directEnvironmentId,
+                    principalId = principalId,
+                    deviceId = deviceId,
+                    secretStore = secretStore,
+                    storageDir = storageDir
+                )
+            } else {
+                UniFfiBridgeAdapter.openHosts(
+                    storageDir = storageDir,
+                    deviceId = deviceId,
+                    principalId = principalId,
+                    deviceLabel = deviceLabel,
+                    secretStore = secretStore,
+                    initialEnvId = null
+                )
+            }
+            val shouldClose = synchronized(observerLock) {
+                if (closed) {
+                    true
+                } else {
+                    delegate = opened
+                    pendingObservers.forEach { (localId, observer) ->
+                        delegatedSubscriptions[localId] = opened.subscribe(observer)
+                    }
+                    false
+                }
+            }
+            if (shouldClose) {
+                opened.close()
+                throw IllegalStateException("UniFFI bridge adapter was closed during initialization")
+            }
+            opened
+        }
+    }
+
+    override fun close() {
+        val toClose = synchronized(observerLock) {
+            closed = true
+            pendingObservers.clear()
+            delegatedSubscriptions.clear()
+            val current = delegate
+            delegate = null
+            current
+        }
+        toClose?.close()
+    }
+
+    override fun subscribe(observer: (FfiSnapshotRecord) -> Unit): Long {
+        val localId = nextObserverId.incrementAndGet()
+        synchronized(observerLock) {
+            if (closed) return localId
+            pendingObservers[localId] = observer
+            delegate?.let { active ->
+                delegatedSubscriptions[localId] = active.subscribe(observer)
+            }
+        }
+        return localId
+    }
+
+    override fun unsubscribe(subscriptionId: Long) {
+        synchronized(observerLock) {
+            pendingObservers.remove(subscriptionId)
+            val remoteId = delegatedSubscriptions.remove(subscriptionId)
+            if (remoteId != null) {
+                delegate?.unsubscribe(remoteId)
+            }
+        }
+    }
+
+    override suspend fun snapshot(): FfiSnapshotRecord = ensureAdapter().snapshot()
+    override suspend fun refreshSnapshot() = ensureAdapter().refreshSnapshot()
+    override suspend fun sendMessage(threadId: String, text: String): ReceiptRecord = ensureAdapter().sendMessage(threadId, text)
+    override suspend fun queueMessage(threadId: String, text: String): ReceiptRecord = ensureAdapter().queueMessage(threadId, text)
+    override suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord =
+        ensureAdapter().queueMessageFenced(threadId, text, expectedRevision, ownerEpoch)
+    override suspend fun steerAgent(agentId: String, turnId: String, method: SteerMethod, text: String?, promoteItemId: String?): ReceiptRecord =
+        ensureAdapter().steerAgent(agentId, turnId, method, text, promoteItemId)
+    override suspend fun stopAgent(agentId: String, turnId: String): ReceiptRecord = ensureAdapter().stopAgent(agentId, turnId)
+    override suspend fun pauseMission(missionId: String): ReceiptRecord = ensureAdapter().pauseMission(missionId)
+    override suspend fun resumeMission(missionId: String): ReceiptRecord = ensureAdapter().resumeMission(missionId)
+    override suspend fun answerRequest(requestId: String, answer: String, optionKey: String?): ReceiptRecord =
+        ensureAdapter().answerRequest(requestId, answer, optionKey)
+    override suspend fun fetchPendingOutbox(): List<PendingOutboxItem> = ensureAdapter().fetchPendingOutbox()
+    override suspend fun fetchDesignGates(): List<DesignGateRecord> = ensureAdapter().fetchDesignGates()
+    override suspend fun fetchPlanAdoptions(): List<PlanAdoptionRecord> = ensureAdapter().fetchPlanAdoptions()
+    override suspend fun fetchMissionRoiSummaries(): Map<String, MissionRoiSummaryRecord> = ensureAdapter().fetchMissionRoiSummaries()
+    override suspend fun openMissionTree(missionId: String) = ensureAdapter().openMissionTree(missionId)
+    override suspend fun closeMissionTree(missionId: String) = ensureAdapter().closeMissionTree(missionId)
+    override suspend fun openThreadTranscript(threadId: String) = ensureAdapter().openThreadTranscript(threadId)
+    override suspend fun closeThreadTranscript(threadId: String) = ensureAdapter().closeThreadTranscript(threadId)
+    override suspend fun openThreadQueue(threadId: String) = ensureAdapter().openThreadQueue(threadId)
+    override suspend fun closeThreadQueue(threadId: String) = ensureAdapter().closeThreadQueue(threadId)
+    override suspend fun refreshHarnessCapabilities(harnessKey: String): List<CapabilitySupport> =
+        ensureAdapter().refreshHarnessCapabilities(harnessKey)
+    override suspend fun fetchMissions(): List<MissionRow> = ensureAdapter().fetchMissions()
+    override suspend fun fetchThreadMessages(threadId: String): List<ThreadMessage> = ensureAdapter().fetchThreadMessages(threadId)
+    override suspend fun fetchTreeNodes(missionId: String): List<TreeNodeRow> = ensureAdapter().fetchTreeNodes(missionId)
+    override suspend fun fetchNeedsYou(): List<NeedsYouItem> = ensureAdapter().fetchNeedsYou()
+    override suspend fun fetchMachines(): List<SovereignMachine> = ensureAdapter().fetchMachines()
+    override suspend fun fetchCapabilities(): List<HarnessCapabilityRow> = ensureAdapter().fetchCapabilities()
+    override suspend fun fetchAccounts(): List<AccountRecord> = ensureAdapter().fetchAccounts()
+    override suspend fun fetchFallbackPolicy(): FallbackPolicy = ensureAdapter().fetchFallbackPolicy()
+    override suspend fun fetchRecoveryBatch(): RecoveryBatch? = ensureAdapter().fetchRecoveryBatch()
+    override suspend fun listRecoveryLeads(recoveryId: String, pageToken: String?): RecoveryLeadPage =
+        ensureAdapter().listRecoveryLeads(recoveryId, pageToken)
+    override suspend fun resumeAll(recoveryId: String, leadIds: List<String>, idempotencyKey: String): ResumeAllResponse =
+        ensureAdapter().resumeAll(recoveryId, leadIds, idempotencyKey)
+    override suspend fun listRecoveryOutcomes(recoveryId: String, idempotencyKey: String, pageToken: String?): ResumeAllResponse =
+        ensureAdapter().listRecoveryOutcomes(recoveryId, idempotencyKey, pageToken)
+    override suspend fun setAccountStatus(request: SetAccountStatusRequest): AccountRecord? = ensureAdapter().setAccountStatus(request)
+    override suspend fun setFallbackPolicy(policy: FallbackPolicy): FallbackPolicy = ensureAdapter().setFallbackPolicy(policy)
+    override suspend fun refreshAccountSources(): List<AccountSourceRecord> = ensureAdapter().refreshAccountSources()
+    override suspend fun addAccountSource(input: AccountSourceInput): AccountSourceRecord? = ensureAdapter().addAccountSource(input)
+    override suspend fun updateAccountSource(input: AccountSourceInput): AccountSourceRecord? = ensureAdapter().updateAccountSource(input)
+    override suspend fun setAccountSourceEnabled(sourceId: String, enabled: Boolean): AccountSourceRecord? =
+        ensureAdapter().setAccountSourceEnabled(sourceId, enabled)
+    override suspend fun removeAccountSource(sourceId: String): Boolean = ensureAdapter().removeAccountSource(sourceId)
+    override suspend fun reorderAccountSources(harnessKey: String, sourceIds: List<String>): List<AccountSourceRecord> =
+        ensureAdapter().reorderAccountSources(harnessKey, sourceIds)
+    override suspend fun approveModel(requestId: String, binding: ModelApprovalBindingRecord): Boolean =
+        ensureAdapter().approveModel(requestId, binding)
+    override suspend fun denyModel(requestId: String): Boolean = ensureAdapter().denyModel(requestId)
+    override suspend fun fetchModelApprovalPolicy(roleKey: String, modelKey: String): ModelApprovalPolicyRecord? =
+        ensureAdapter().fetchModelApprovalPolicy(roleKey, modelKey)
+    override suspend fun fetchModelApprovalPolicies(): List<ModelApprovalPolicyRecord> = ensureAdapter().fetchModelApprovalPolicies()
+    override suspend fun saveModelApprovalPolicy(policy: ModelApprovalPolicyRecord): ModelApprovalPolicyRecord =
+        ensureAdapter().saveModelApprovalPolicy(policy)
+    override suspend fun answerBrowserOriginApproval(requestId: String, decision: ApprovalDecision): Boolean =
+        ensureAdapter().answerBrowserOriginApproval(requestId, decision)
+    override suspend fun refreshTabBindings(): List<BrowserTabBindingRecord> = ensureAdapter().refreshTabBindings()
+    override suspend fun fetchArtifact(artifactId: String, expectedSha256: String, maxBytes: Long?): Result<ArtifactBytesResult> =
+        ensureAdapter().fetchArtifact(artifactId, expectedSha256, maxBytes)
+    override suspend fun latestHandoff(threadId: String): HandoffNoticeRecord? = ensureAdapter().latestHandoff(threadId)
+    override suspend fun switchAgentRoute(agentId: String, target: RouteTargetRecord, applyTiming: ApplyTiming, contextPolicy: ContextPolicy): Boolean =
+        ensureAdapter().switchAgentRoute(agentId, target, applyTiming, contextPolicy)
+    override suspend fun restartAgent(agentId: String, contextPolicy: ContextPolicy): Boolean =
+        ensureAdapter().restartAgent(agentId, contextPolicy)
+    override suspend fun failbackAgent(agentId: String, pinGeneration: Long): Boolean = ensureAdapter().failbackAgent(agentId, pinGeneration)
+    override suspend fun handoffMission(missionId: String, destinationEnvironmentId: String, checkpoint: EntityRefRecord?, handoffFence: Long): Boolean =
+        ensureAdapter().handoffMission(missionId, destinationEnvironmentId, checkpoint, handoffFence)
+    override suspend fun refreshDesignGate(nodeId: String): DesignGateRecord? = ensureAdapter().refreshDesignGate(nodeId)
+    override suspend fun approveDesign(nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, contentDigest: String): Boolean =
+        ensureAdapter().approveDesign(nodeId, reviewedStructuralRevision, artifactRevision, contentDigest)
+    override suspend fun reviseDesign(nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, feedback: String): Boolean =
+        ensureAdapter().reviseDesign(nodeId, reviewedStructuralRevision, artifactRevision, feedback)
+    override suspend fun waiveDesignGate(nodeId: String, reviewedStructuralRevision: Long, reason: String): Boolean =
+        ensureAdapter().waiveDesignGate(nodeId, reviewedStructuralRevision, reason)
+    override suspend fun adoptAgent(nodeId: String, agentId: String): Boolean = ensureAdapter().adoptAgent(nodeId, agentId)
+    override suspend fun inspectLane(nodeId: String): LaneInspectionRecord? = ensureAdapter().inspectLane(nodeId)
+    override suspend fun refreshThreadReadGrants(): List<ThreadReadGrantRecord> = ensureAdapter().refreshThreadReadGrants()
+    override suspend fun createThreadReadGrant(threadId: String, granteeId: String, granteeKind: ThreadReadGranteeKind): Boolean =
+        ensureAdapter().createThreadReadGrant(threadId, granteeId, granteeKind)
+    override suspend fun revokeThreadReadGrant(grantId: String): Boolean = ensureAdapter().revokeThreadReadGrant(grantId)
+    override suspend fun refreshMissionRoi(missionId: String): MissionRoiSummaryRecord? = ensureAdapter().refreshMissionRoi(missionId)
+    override suspend fun fetchDelegationEfficiency(): DelegationEfficiencyRecord? = ensureAdapter().fetchDelegationEfficiency()
+    override suspend fun refreshDocs(projectId: String, kind: DocKind?): List<DocMetaRecord> = ensureAdapter().refreshDocs(projectId, kind)
+    override suspend fun searchDocs(projectId: String, query: String, kind: DocKind?): List<DocSectionHitRecord> =
+        ensureAdapter().searchDocs(projectId, query, kind)
+    override suspend fun readDoc(projectId: String, docId: String, tocOnly: Boolean, section: String?): DocReadResultRecord? =
+        ensureAdapter().readDoc(projectId, docId, tocOnly, section)
+    override suspend fun refreshStaleDocs(projectId: String): List<DocMetaRecord> = ensureAdapter().refreshStaleDocs(projectId)
+    override suspend fun docsForFiles(projectId: String, paths: List<String>): DocsForFilesRecord =
+        ensureAdapter().docsForFiles(projectId, paths)
+    override suspend fun markDocVerified(projectId: String, docId: String, commit: String): Boolean =
+        ensureAdapter().markDocVerified(projectId, docId, commit)
+    override suspend fun upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: Long): ReceiptRecord =
+        ensureAdapter().upsertDoc(projectId, relPath, markdown, expectedRevision)
+    override suspend fun rebuildDocsIndex(projectId: String): Boolean = ensureAdapter().rebuildDocsIndex(projectId)
+    override suspend fun refreshUpdateStatus(): UpdateStatusRecord? = ensureAdapter().refreshUpdateStatus()
+    override suspend fun checkForUpdate(manifestUrl: String?): UpdateStatusRecord? = ensureAdapter().checkForUpdate(manifestUrl)
+    override suspend fun stageUpdate(version: String): UpdateStatusRecord? = ensureAdapter().stageUpdate(version)
+    override suspend fun applyUpdate(version: String, target: UpdateApplyTarget?, drainMode: UpdateDrainMode?, graceSecs: Int?): UpdateStatusRecord? =
+        ensureAdapter().applyUpdate(version, target, drainMode, graceSecs)
+    override suspend fun cancelUpdate(version: String?): UpdateStatusRecord? = ensureAdapter().cancelUpdate(version)
+    override suspend fun saveUpdatePolicy(policy: UpdatePolicyRecord): UpdateStatusRecord? = ensureAdapter().saveUpdatePolicy(policy)
+    override suspend fun cancelOutboxEntry(clientRequestId: String): Boolean = ensureAdapter().cancelOutboxEntry(clientRequestId)
+    override suspend fun editOutboxEntry(clientRequestId: String, newBody: String): PendingOutboxItem? =
+        ensureAdapter().editOutboxEntry(clientRequestId, newBody)
+    override suspend fun flushOutbox(): List<PendingOutboxItem> = ensureAdapter().flushOutbox()
+    override suspend fun revokeDevice(deviceId: String): ReceiptRecord = ensureAdapter().revokeDevice(deviceId)
+    override suspend fun registerPushToken(token: String, privacy: PushPrivacy): ReceiptRecord = ensureAdapter().registerPushToken(token, privacy)
+    override suspend fun unregisterPushToken(): ReceiptRecord = ensureAdapter().unregisterPushToken()
+    override suspend fun suspendSync() {
+        delegate?.suspendSync()
+    }
+    override suspend fun resumeSync() {
+        delegate?.resumeSync()
+    }
+    override suspend fun listTranscriptPage(
+        threadId: String,
+        pageToken: String?,
+        afterOrdinal: Long?,
+        tail: Int?,
+        maxTokens: Int?,
+        maxItems: Int?
+    ): TranscriptPageRecord = ensureAdapter().listTranscriptPage(threadId, pageToken, afterOrdinal, tail, maxTokens, maxItems)
+    override suspend fun listMissionsPage(projectId: String?, pageToken: String?): CursorPage<MissionRow> =
+        ensureAdapter().listMissionsPage(projectId, pageToken)
+    override suspend fun listRequestsPage(missionId: String?, pageToken: String?): CursorPage<NeedsYouItem> =
+        ensureAdapter().listRequestsPage(missionId, pageToken)
+    override suspend fun listDevicesPage(pageToken: String?): CursorPage<MobilePairedDevice> = ensureAdapter().listDevicesPage(pageToken)
+    override suspend fun listMarkersPage(threadId: String, pageToken: String?): CursorPage<MobileMarker> =
+        ensureAdapter().listMarkersPage(threadId, pageToken)
+    override suspend fun connectHost(envId: String): Boolean = ensureAdapter().connectHost(envId)
+    override suspend fun fetchPairedHosts(): List<PairedHostRecord> = ensureAdapter().fetchPairedHosts()
+    override suspend fun beginPairingQr(qrText: String, address: String): PendingPairingRecord? =
+        ensureAdapter().beginPairingQr(qrText, address)
+    override suspend fun beginPairingTyped(address: String, code: String): PendingPairingRecord? =
+        ensureAdapter().beginPairingTyped(address, code)
+    override suspend fun confirmPairing(pendingId: String): PairedHostRecord? = ensureAdapter().confirmPairing(pendingId)
+    override suspend fun rejectPairing(pendingId: String): Boolean = ensureAdapter().rejectPairing(pendingId)
+    override suspend fun forgetHost(envId: String): Boolean = ensureAdapter().forgetHost(envId)
+    override suspend fun enableCoordination(envId: String, coordinationUrl: String): HostModesRecord? =
+        ensureAdapter().enableCoordination(envId, coordinationUrl)
+    override suspend fun disableCoordination(envId: String): HostModesRecord? = ensureAdapter().disableCoordination(envId)
+    override suspend fun enableDirectPublic(envId: String, endpoint: String, allowedCidrs: List<String>, riskAcknowledged: Boolean): HostModesRecord? =
+        ensureAdapter().enableDirectPublic(envId, endpoint, allowedCidrs, riskAcknowledged)
+    override suspend fun disableDirectPublic(envId: String): HostModesRecord? = ensureAdapter().disableDirectPublic(envId)
+    override suspend fun setRouteOrder(envId: String, order: List<RouteMode>): HostModesRecord? = ensureAdapter().setRouteOrder(envId, order)
+    override suspend fun discardRetiredIntents(envId: String, clientRequestIds: List<String>): Int =
+        ensureAdapter().discardRetiredIntents(envId, clientRequestIds)
+    override suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> = ensureAdapter().fetchRetiredIntents(envId)
 }

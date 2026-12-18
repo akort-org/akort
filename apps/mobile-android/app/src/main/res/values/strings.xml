@@ -18,10 +18,21 @@
     <string name="thread_jump_errors">Errors</string>
 
     <string name="composer_placeholder">Message Coordinator...</string>
+    <string name="composer_send">Send</string>
     <string name="composer_queue">Queue</string>
     <string name="composer_queue_offline">Queue offline</string>
     <string name="composer_steer">Steer</string>
     <string name="composer_stop">Stop</string>
+    <string name="composer_pause_tree">Pause tree</string>
+    <string name="composer_resume_tree">Resume tree</string>
+    <string name="thread_paused_badge">Paused</string>
+
+    <string name="connection_error_title">Unable to connect to host</string>
+    <string name="connection_unpaired_title">No sovereign machine paired</string>
+    <string name="connection_unpaired_body">Pair a host daemon in Settings to sync missions and threads.</string>
+    <string name="connection_disconnected_title">Host session disconnected</string>
+    <string name="connection_retry">Retry</string>
+    <string name="connection_pair_action">Pair machine</string>
 
     <string name="recovery_resume_all">Resume all</string>
 
