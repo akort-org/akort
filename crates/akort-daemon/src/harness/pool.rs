@@ -24,6 +24,72 @@ use crate::process::{ProcessHost, ProcfsHost};
 use crate::telemetry::{UsageCall, UsageCallSink};
 
 pub const LOW_MEMORY_CAPABILITY: usize = 8;
+pub const ENV_AGENT_ROLE: &str = "AKORT_AGENT_ROLE";
+
+const CLAUDE_COMPETING_ORCHESTRATION_TOOLS: &[&str] = &[
+    "Agent",
+    "Task",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
+    "TaskOutput",
+    "TaskStop",
+    "TodoWrite",
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "EnterWorktree",
+    "ExitWorktree",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "ScheduleWakeup",
+    "RemoteTrigger",
+    "SendMessage",
+    "TeamCreate",
+    "TeamDelete",
+];
+const CLAUDE_WRITE_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
+const OPENCODE_COMPETING_ORCHESTRATION_TOOLS: &[&str] = &["task", "todowrite", "todoread"];
+const OPENCODE_WRITE_TOOLS: &[&str] = &["write", "edit", "patch"];
+
+pub const fn role_is_read_only(role: CanonicalRole) -> bool {
+    matches!(
+        role,
+        CanonicalRole::Researcher
+            | CanonicalRole::Reviewer
+            | CanonicalRole::SpecReviewer
+            | CanonicalRole::Watcher
+    )
+}
+
+pub fn claude_disallowed_tools(role: Option<CanonicalRole>) -> Vec<&'static str> {
+    let mut tools = CLAUDE_COMPETING_ORCHESTRATION_TOOLS.to_vec();
+    if role.is_some_and(role_is_read_only) {
+        tools.extend_from_slice(CLAUDE_WRITE_TOOLS);
+    }
+    tools
+}
+
+pub fn claude_disallowed_tools_arg(role: Option<CanonicalRole>) -> String {
+    claude_disallowed_tools(role).join(",")
+}
+
+pub fn opencode_disabled_tools(role: Option<CanonicalRole>) -> Vec<&'static str> {
+    let mut tools = OPENCODE_COMPETING_ORCHESTRATION_TOOLS.to_vec();
+    if role.is_some_and(role_is_read_only) {
+        tools.extend_from_slice(OPENCODE_WRITE_TOOLS);
+    }
+    tools
+}
+
+pub fn codex_disabled_features(role: Option<CanonicalRole>) -> Vec<&'static str> {
+    let mut features = vec!["features.multi_agent"];
+    if role.is_some_and(role_is_read_only) {
+        features.push("features.apply_patch_freeform");
+    }
+    features
+}
 
 /// Turn events an adapter observes for the agent that owns a session; anything persisting turn output must buffer it per attempt until `commit_turn_accepted` commits.
 pub trait TurnObserver: Send + Sync {
@@ -415,6 +481,20 @@ pub struct LaunchSpec {
     pub env: BTreeMap<String, String>,
     /// The lease scope a contained launch joins before bubblewrap forks; its outcome is the join acknowledgement.
     pub scope_join: Option<crate::containment::ScopeJoin>,
+}
+
+impl LaunchSpec {
+    pub fn role(&self) -> Option<CanonicalRole> {
+        self.env
+            .get(ENV_AGENT_ROLE)
+            .and_then(|value| CanonicalRole::parse(value.trim()))
+    }
+
+    pub fn with_role(mut self, role: CanonicalRole) -> Self {
+        self.env
+            .insert(ENV_AGENT_ROLE.to_owned(), role.as_str().to_owned());
+        self
+    }
 }
 
 impl std::fmt::Debug for LaunchSpec {
@@ -2270,5 +2350,78 @@ mod tests {
             Err(ReattachRefused::Mismatch)
         );
         assert_eq!(fake.live_sessions(&key("a")), 1);
+    }
+
+    #[test]
+    fn tool_suppression_policy_covers_all_canonical_roles() {
+        assert_eq!(LaunchSpec::default().role(), None);
+        let mut unknown = LaunchSpec::default();
+        unknown
+            .env
+            .insert(ENV_AGENT_ROLE.to_owned(), "unknown-role".to_owned());
+        assert_eq!(unknown.role(), None);
+        let mut alias = LaunchSpec::default();
+        alias
+            .env
+            .insert(ENV_AGENT_ROLE.to_owned(), "speccer".to_owned());
+        assert_eq!(alias.role(), Some(CanonicalRole::Researcher));
+
+        let mut read_only_count = 0usize;
+        for role in CanonicalRole::ALL {
+            let spec = LaunchSpec::default().with_role(role);
+            assert_eq!(spec.role(), Some(role));
+            let expected_ro = matches!(
+                role,
+                CanonicalRole::Researcher
+                    | CanonicalRole::Reviewer
+                    | CanonicalRole::SpecReviewer
+                    | CanonicalRole::Watcher
+            );
+            assert_eq!(role_is_read_only(role), expected_ro, "{role:?}");
+            if expected_ro {
+                read_only_count += 1;
+            }
+
+            let claude = claude_disallowed_tools(Some(role));
+            for tool in CLAUDE_COMPETING_ORCHESTRATION_TOOLS {
+                assert!(claude.contains(tool), "{role:?} missing {tool}");
+            }
+            for tool in CLAUDE_WRITE_TOOLS {
+                assert_eq!(claude.contains(tool), expected_ro, "{role:?} {tool}");
+            }
+            for coding_tool in ["Read", "Bash", "Grep", "Glob"] {
+                assert!(
+                    !claude.contains(&coding_tool),
+                    "{role:?} must keep {coding_tool}"
+                );
+            }
+            assert_eq!(claude_disallowed_tools_arg(Some(role)), claude.join(","));
+
+            let opencode = opencode_disabled_tools(Some(role));
+            for tool in OPENCODE_COMPETING_ORCHESTRATION_TOOLS {
+                assert!(opencode.contains(tool), "{role:?} missing {tool}");
+            }
+            for tool in OPENCODE_WRITE_TOOLS {
+                assert_eq!(opencode.contains(tool), expected_ro, "{role:?} {tool}");
+            }
+
+            let codex = codex_disabled_features(Some(role));
+            assert!(codex.contains(&"features.multi_agent"));
+            assert_eq!(
+                codex.contains(&"features.apply_patch_freeform"),
+                expected_ro,
+                "{role:?}"
+            );
+        }
+        assert_eq!(read_only_count, 4);
+        assert_eq!(
+            claude_disallowed_tools(None),
+            CLAUDE_COMPETING_ORCHESTRATION_TOOLS
+        );
+        assert_eq!(
+            opencode_disabled_tools(None),
+            OPENCODE_COMPETING_ORCHESTRATION_TOOLS
+        );
+        assert_eq!(codex_disabled_features(None), vec!["features.multi_agent"]);
     }
 }

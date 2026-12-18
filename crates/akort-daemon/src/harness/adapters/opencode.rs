@@ -28,6 +28,7 @@ use super::shared_host::{
     SharedHostSupervisor, StartedHost, UnbindProof, terminate_detached,
 };
 use crate::Io;
+use crate::authz::CanonicalRole;
 use crate::containment::{
     ContainmentError, ContainmentPolicy, ENV_AGENT_TOKEN, ENV_MCP_SOCK, NetworkMode, SpawnIo,
     WorkerSandboxSpec, agent_home_dir, ensure_agent_home_dir, ensure_agent_socket_dir,
@@ -39,7 +40,7 @@ use crate::harness::pool::{
     CancelOutcome, HandoffReplay, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached,
     RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
     ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
-    TurnRequest, terminate_verified,
+    TurnRequest, opencode_disabled_tools, terminate_verified,
 };
 use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
 use crate::process::{Liveness, ProcessHost, ProcfsHost};
@@ -147,11 +148,11 @@ fn bridge_command(bridge: &McpBridge, endpoint: &str) -> Vec<String> {
         .collect()
 }
 
-/// `base` (a JSON object, or empty) with `mcp.akort` set to the bridge on `endpoint`.
-fn config_content_with_mcp(
+/// `base` (a JSON object, or empty) with optional `mcp.akort` and suppressed `tools` entries forced to `false`.
+fn config_content_with_policy(
     base: Option<&str>,
-    bridge: &McpBridge,
-    endpoint: &str,
+    mcp: Option<(&McpBridge, &str)>,
+    role: Option<CanonicalRole>,
 ) -> Result<String, PoolError> {
     let mut content = match base {
         Some(base) => serde_json::from_str::<Value>(base).map_err(|err| {
@@ -164,16 +165,27 @@ fn config_content_with_mcp(
             "opencode: {ENV_CONFIG_CONTENT} is not a JSON object"
         )));
     };
-    let mcp = root.entry("mcp").or_insert_with(|| json!({}));
-    let Some(mcp) = mcp.as_object_mut() else {
+    if let Some((bridge, endpoint)) = mcp {
+        let mcp = root.entry("mcp").or_insert_with(|| json!({}));
+        let Some(mcp) = mcp.as_object_mut() else {
+            return Err(PoolError::LaunchRefused(format!(
+                "opencode: {ENV_CONFIG_CONTENT} mcp is not an object"
+            )));
+        };
+        mcp.insert(
+            MCP_SERVER_NAME.into(),
+            json!({ "type": "local", "command": bridge_command(bridge, endpoint), "enabled": true }),
+        );
+    }
+    let tools = root.entry("tools").or_insert_with(|| json!({}));
+    let Some(tools) = tools.as_object_mut() else {
         return Err(PoolError::LaunchRefused(format!(
-            "opencode: {ENV_CONFIG_CONTENT} mcp is not an object"
+            "opencode: {ENV_CONFIG_CONTENT} tools is not an object"
         )));
     };
-    mcp.insert(
-        MCP_SERVER_NAME.into(),
-        json!({ "type": "local", "command": bridge_command(bridge, endpoint), "enabled": true }),
-    );
+    for tool in opencode_disabled_tools(role) {
+        tools.insert(tool.into(), json!(false));
+    }
     Ok(content.to_string())
 }
 
@@ -1239,6 +1251,7 @@ struct AgentHost {
     worktree: PathBuf,
     /// The agent's canonical MCP socket; always set when an MCP bridge is configured, which points `mcp.akort` at it.
     mcp_endpoint: Option<String>,
+    role: Option<CanonicalRole>,
 }
 
 /// Starts, reconnects and tracks bindings for `opencode serve` hosts.
@@ -1363,9 +1376,11 @@ impl OpenCodeLauncher {
                     launcher: None,
                 },
             )?;
-            self.backend
-                .start(&dir, port, &password, &self.config.env)
-                .await?;
+            let mut env = self.config.env.clone();
+            let base = env.get(ENV_CONFIG_CONTENT).map(String::as_str);
+            let content = config_content_with_policy(base, None, None)?;
+            env.insert(ENV_CONFIG_CONTENT.into(), content);
+            self.backend.start(&dir, port, &password, &env).await?;
             self.await_ready(&mut host).await?;
             Ok(StartedHost {
                 handle: Arc::new(host),
@@ -1389,11 +1404,14 @@ impl OpenCodeLauncher {
         let staged = async {
             let port = free_port()?;
             let mut env = self.config.env.clone();
-            if let (Some(bridge), Some(endpoint)) = (&self.config.mcp_bridge, &agent.mcp_endpoint) {
-                let base = env.get(ENV_CONFIG_CONTENT).map(String::as_str);
-                let content = config_content_with_mcp(base, bridge, endpoint)?;
-                env.insert(ENV_CONFIG_CONTENT.into(), content);
-            }
+            let mcp = self
+                .config
+                .mcp_bridge
+                .as_ref()
+                .zip(agent.mcp_endpoint.as_deref());
+            let base = env.get(ENV_CONFIG_CONTENT).map(String::as_str);
+            let content = config_content_with_policy(base, mcp, agent.role)?;
+            env.insert(ENV_CONFIG_CONTENT.into(), content);
             let serve = AgentServe {
                 agent_id: &agent.agent_id,
                 instance_id,
@@ -2147,6 +2165,7 @@ impl OpenCodeServe {
                     agent_id: key.agent_id.clone(),
                     worktree,
                     mcp_endpoint,
+                    role: spec.role(),
                 },
             );
         }
@@ -3467,5 +3486,52 @@ mod tests {
             sockets.is_empty(),
             "shim socket should be cleaned up: {sockets:?}"
         );
+    }
+
+    #[test]
+    fn config_content_with_policy_suppresses_competing_and_read_only_tools() {
+        let bridge = McpBridge {
+            command: "/opt/akort-mcp-bridge".into(),
+            args: vec!["stdio".into()],
+        };
+        let base = r#"{"model":"sonnet","tools":{"task":true,"bash":true,"write":true}}"#;
+        let impl_cfg: Value = serde_json::from_str(
+            &config_content_with_policy(
+                Some(base),
+                Some((&bridge, "/tmp/mcp.sock")),
+                Some(CanonicalRole::Implementer),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(impl_cfg["model"], "sonnet");
+        assert_eq!(impl_cfg["mcp"]["akort"]["enabled"], true);
+        assert_eq!(impl_cfg["tools"]["task"], false);
+        assert_eq!(impl_cfg["tools"]["todowrite"], false);
+        assert_eq!(impl_cfg["tools"]["todoread"], false);
+        assert_eq!(impl_cfg["tools"]["bash"], true);
+        assert_eq!(impl_cfg["tools"]["write"], true);
+        assert!(impl_cfg["tools"].get("edit").is_none());
+        assert!(impl_cfg["tools"].get("patch").is_none());
+
+        for role in [
+            CanonicalRole::Researcher,
+            CanonicalRole::Reviewer,
+            CanonicalRole::SpecReviewer,
+            CanonicalRole::Watcher,
+        ] {
+            let ro_cfg: Value = serde_json::from_str(
+                &config_content_with_policy(Some(base), None, Some(role)).unwrap(),
+            )
+            .unwrap();
+            assert!(ro_cfg.get("mcp").is_none());
+            assert_eq!(ro_cfg["tools"]["task"], false);
+            assert_eq!(ro_cfg["tools"]["todowrite"], false);
+            assert_eq!(ro_cfg["tools"]["todoread"], false);
+            assert_eq!(ro_cfg["tools"]["write"], false);
+            assert_eq!(ro_cfg["tools"]["edit"], false);
+            assert_eq!(ro_cfg["tools"]["patch"], false);
+            assert_eq!(ro_cfg["tools"]["bash"], true);
+        }
     }
 }
