@@ -594,16 +594,23 @@ impl TurnLedger {
         self.inner.tick().await
     }
 
-    /// Drains ready buffered output and terminals across `TICK_BYTES` chunks until empty or a tick makes zero progress.
-    pub async fn flush_durably(&self) {
+    /// Drains ready buffered output and terminals across `TICK_BYTES` chunks; returns `false` if any write failed or stalled.
+    pub async fn flush_durably(&self) -> bool {
+        let mut all_flushed = true;
         loop {
             let before = {
                 let ledger = self.inner.entries.lock();
                 (ledger.total, ledger.entries.len())
             };
             let report = self.tick().await;
-            if report.transactions == 0 || report.failed {
-                break;
+            if report.failed {
+                return false;
+            }
+            if !report.faults.is_empty() {
+                all_flushed = false;
+            }
+            if report.transactions == 0 {
+                return all_flushed;
             }
             let after = {
                 let ledger = self.inner.entries.lock();
@@ -615,7 +622,7 @@ impl TurnLedger {
                 || after.0 < before.0
                 || after.1 < before.1;
             if !progressed {
-                break;
+                return false;
             }
         }
     }
@@ -1438,7 +1445,7 @@ impl TurnObserver for SettlementBridge {
         Box::pin(async {})
     }
 
-    fn flush_durably<'a>(&'a self) -> Io<'a, ()> {
+    fn flush_durably<'a>(&'a self) -> Io<'a, bool> {
         Box::pin(self.ledger.flush_durably())
     }
 }
@@ -1588,11 +1595,15 @@ impl TurnObserver for FanOut {
         })
     }
 
-    fn flush_durably<'a>(&'a self) -> Io<'a, ()> {
+    fn flush_durably<'a>(&'a self) -> Io<'a, bool> {
         Box::pin(async move {
+            let mut all_flushed = true;
             for observer in &self.0 {
-                observer.flush_durably().await;
+                if !observer.flush_durably().await {
+                    all_flushed = false;
+                }
             }
+            all_flushed
         })
     }
 }
@@ -2130,7 +2141,7 @@ mod tests {
             .push_output("a1", &attempt, Output::Text("before-restart ".into()))
             .await;
         ledger1.push_output("a1", &attempt, tool()).await;
-        ledger1.flush_durably().await;
+        assert!(ledger1.flush_durably().await);
 
         let before_ids: Vec<String> = daemon.read(|state| {
             let mut ids: Vec<String> = state.rows::<v1::TranscriptItem>().keys().cloned().collect();
@@ -2153,7 +2164,7 @@ mod tests {
             .push_output("a1", &attempt, Output::Text("after-restart".into()))
             .await;
         ledger2.push_output("a1", &attempt, tool()).await;
-        ledger2.flush_durably().await;
+        assert!(ledger2.flush_durably().await);
 
         let rows: BTreeMap<String, v1::TranscriptItem> =
             daemon.read(|state| state.rows::<v1::TranscriptItem>().clone());
@@ -2218,9 +2229,9 @@ mod tests {
                 Box::pin(async {})
             }
 
-            fn flush_durably<'a>(&'a self) -> Io<'a, ()> {
+            fn flush_durably<'a>(&'a self) -> Io<'a, bool> {
                 self.0.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async {})
+                Box::pin(async { true })
             }
         }
 
@@ -2275,7 +2286,7 @@ mod tests {
             Arc::new(SettlementBridge::new(ledger.clone())),
             Arc::new(CountingObserver(count2.clone())),
         ]);
-        fanout.flush_durably().await;
+        assert!(fanout.flush_durably().await);
 
         assert_eq!(count1.load(Ordering::SeqCst), 1);
         assert_eq!(count2.load(Ordering::SeqCst), 1);
@@ -2296,5 +2307,216 @@ mod tests {
         });
         assert_eq!(persisted.len(), big.len());
         daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn flush_durably_returns_true_on_clean_drain_and_false_on_writer_stopped() {
+        use crate::daemon::DaemonConfig;
+        use crate::fixture::ids;
+        use crate::harness::session_store::test_support::{self as ts, TempDir};
+
+        const AGENT: &str = ids::AGENT_MAP_VIEW;
+        let dir = TempDir::new("settle-flush-writer-stopped");
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(dir.0.join("state"))
+                .with_clock(ts::clock())
+                .with_atlas_seed(),
+        )
+        .expect("open seeded daemon");
+        daemon
+            .host(|tx| {
+                let meta = tx.internal().agents.get_mut(AGENT).expect("agent meta");
+                meta.turn_id = "turn-flush-1".to_owned();
+                meta.turn_generation = 1;
+                meta.turn_settled = false;
+                let mut row = tx.get::<v1::Agent>(AGENT).cloned().expect("agent");
+                row.state = Some(v1::AgentState::Running as i32);
+                tx.put(row);
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let pin = daemon.active_turn(AGENT).expect("pinned agent").1;
+        let ledger = TurnLedger::manual(daemon.clone());
+
+        let attempt1 = TurnAttempt {
+            intent_key: "intent-flush-ok".into(),
+            turn_id: "turn-flush-1".into(),
+            turn_generation: 1,
+        };
+        let unstarted = TurnAttempt {
+            intent_key: "intent-flush-unstarted".into(),
+            turn_id: "turn-flush-unstarted".into(),
+            turn_generation: 1,
+        };
+        ledger.expect(AGENT, &attempt1, pin);
+        ledger.started(&attempt1.intent_key).await;
+        ledger
+            .push_output(AGENT, &attempt1, Output::Text("persisted".into()))
+            .await;
+        ledger.settled(AGENT, &attempt1, TurnOutcome::Completed);
+        ledger.expect(AGENT, &unstarted, pin);
+        ledger
+            .push_output(AGENT, &unstarted, Output::Text("still-unstarted".into()))
+            .await;
+
+        assert!(
+            ledger.flush_durably().await,
+            "clean drain with an unstarted entry must return true"
+        );
+        assert!(!ledger.tracks(&attempt1.intent_key));
+        assert!(ledger.tracks(&unstarted.intent_key));
+
+        let attempt2 = TurnAttempt {
+            intent_key: "intent-flush-stopped".into(),
+            turn_id: "turn-flush-2".into(),
+            turn_generation: 2,
+        };
+        ledger.expect(AGENT, &attempt2, pin);
+        ledger.started(&attempt2.intent_key).await;
+        ledger
+            .push_output(AGENT, &attempt2, Output::Text("unpersisted".into()))
+            .await;
+
+        daemon.shutdown();
+        assert!(
+            !ledger.flush_durably().await,
+            "WriterStopped with pending output must return false"
+        );
+        assert!(ledger.tracks(&attempt2.intent_key));
+
+        ledger.settled(AGENT, &attempt2, TurnOutcome::Completed);
+        assert!(
+            !ledger.flush_durably().await,
+            "WriterStopped with pending terminal must return false"
+        );
+        assert!(ledger.tracks(&attempt2.intent_key));
+    }
+
+    #[tokio::test]
+    async fn flush_durably_returns_false_on_attempt_savepoint_fault() {
+        use crate::daemon::DaemonConfig;
+        use crate::fixture::ids;
+        use crate::harness::session_store::test_support::{self as ts, TempDir};
+
+        const AGENT: &str = ids::AGENT_MAP_VIEW;
+        let dir = TempDir::new("settle-flush-savepoint-fault");
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(dir.0.join("state"))
+                .with_clock(ts::clock())
+                .with_atlas_seed(),
+        )
+        .expect("open seeded daemon");
+        daemon
+            .host(|tx| {
+                let meta = tx.internal().agents.get_mut(AGENT).expect("agent meta");
+                meta.turn_id = "turn-fault".to_owned();
+                meta.turn_generation = 1;
+                meta.turn_settled = false;
+                let mut row = tx.get::<v1::Agent>(AGENT).cloned().expect("agent");
+                row.state = Some(v1::AgentState::Running as i32);
+                tx.put(row);
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let pin = daemon.active_turn(AGENT).expect("pinned agent").1;
+        let ledger = TurnLedger::manual(daemon.clone());
+        ledger.set_outage_terminal(Arc::new(|_, _| {
+            Err(crate::error::issue(v1::IssueCode::Unsupported))
+        }));
+
+        let attempt = TurnAttempt {
+            intent_key: "intent-savepoint-fault".into(),
+            turn_id: "turn-fault".into(),
+            turn_generation: 1,
+        };
+        ledger.expect(AGENT, &attempt, pin);
+        ledger.started(&attempt.intent_key).await;
+        ledger
+            .push_output(AGENT, &attempt, Output::Text("faulted".into()))
+            .await;
+        ledger.record_provider_signal(
+            AGENT,
+            &attempt,
+            ProviderSignal {
+                network_failure: true,
+                ..Default::default()
+            },
+        );
+        ledger.settled(AGENT, &attempt, TurnOutcome::Completed);
+
+        assert!(
+            !ledger.flush_durably().await,
+            "per-attempt savepoint failure must return false"
+        );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn fanout_flush_durably_returns_false_if_any_observer_fails_and_flushes_all() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FixedObserver {
+            count: Arc<AtomicUsize>,
+            result: bool,
+        }
+
+        impl TurnObserver for FixedObserver {
+            fn on_usage<'a>(&'a self, _agent_id: &'a str, _sample: UsageSample) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+
+            fn on_file_edit<'a>(
+                &'a self,
+                _agent_id: &'a str,
+                _path: &'a str,
+                _changed_loc: u64,
+            ) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+
+            fn on_command<'a>(&'a self, _agent_id: &'a str, _sample: CommandSample) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+
+            fn flush_durably<'a>(&'a self) -> Io<'a, bool> {
+                self.count.fetch_add(1, Ordering::SeqCst);
+                let result = self.result;
+                Box::pin(async move { result })
+            }
+        }
+
+        let c1 = Arc::new(AtomicUsize::new(0));
+        let c2 = Arc::new(AtomicUsize::new(0));
+        let c3 = Arc::new(AtomicUsize::new(0));
+        let fanout = FanOut(vec![
+            Arc::new(FixedObserver {
+                count: c1.clone(),
+                result: true,
+            }),
+            Arc::new(FixedObserver {
+                count: c2.clone(),
+                result: false,
+            }),
+            Arc::new(FixedObserver {
+                count: c3.clone(),
+                result: true,
+            }),
+        ]);
+
+        assert!(
+            !fanout.flush_durably().await,
+            "FanOut must return false when any inner observer fails"
+        );
+        assert_eq!(c1.load(Ordering::SeqCst), 1);
+        assert_eq!(c2.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            c3.load(Ordering::SeqCst),
+            1,
+            "FanOut must still flush observers after a failing one"
+        );
     }
 }

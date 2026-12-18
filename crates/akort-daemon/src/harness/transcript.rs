@@ -308,7 +308,7 @@ impl TurnObserver for TranscriptBridge {
         )
     }
 
-    fn flush_durably<'a>(&'a self) -> Io<'a, ()> {
+    fn flush_durably<'a>(&'a self) -> Io<'a, bool> {
         Box::pin(self.ledger.flush_durably())
     }
 }

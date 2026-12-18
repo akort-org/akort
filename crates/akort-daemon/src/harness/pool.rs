@@ -110,9 +110,9 @@ pub trait TurnObserver: Send + Sync {
         Box::pin(async {})
     }
 
-    /// Drains any buffered turn output and settlements durably before acknowledging upstream state.
-    fn flush_durably<'a>(&'a self) -> Io<'a, ()> {
-        Box::pin(async {})
+    /// Drains any buffered turn output and settlements durably before acknowledging upstream state; returns `false` if any write failed.
+    fn flush_durably<'a>(&'a self) -> Io<'a, bool> {
+        Box::pin(async { true })
     }
 }
 

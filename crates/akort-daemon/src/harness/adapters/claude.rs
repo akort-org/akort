@@ -1615,6 +1615,7 @@ async fn read_shim_stream(
     let mut stderr_buf = Vec::new();
     let mut stdout_pending_start: Option<u64> = None;
     let mut stderr_pending_start: Option<u64> = None;
+    let mut unflushed_stdout_start: Option<u64> = None;
     let mut max_completed_seq: u64 = 0;
     let mut last_acked_seq: u64 = 0;
 
@@ -1634,7 +1635,7 @@ async fn read_shim_stream(
                     if more {
                         continue;
                     }
-                    stdout_pending_start = None;
+                    let line_start_seq = stdout_pending_start.take().unwrap_or(seq);
                     max_completed_seq = max_completed_seq.max(seq);
                     let full = std::mem::take(&mut stdout_buf);
                     let raw = String::from_utf8_lossy(&full);
@@ -1649,13 +1650,26 @@ async fn read_shim_stream(
                             );
                         }
                     }
-                    if let Some(observer) = &observer {
-                        observer.flush_durably().await;
+                    let flushed = match &observer {
+                        Some(observer) => observer.flush_durably().await,
+                        None => true,
+                    };
+                    if flushed {
+                        unflushed_stdout_start = None;
+                    } else {
+                        tracing::warn!(
+                            session = %session.external_session_id,
+                            seq,
+                            "durable flush failed; withholding shim ack"
+                        );
+                        unflushed_stdout_start.get_or_insert(line_start_seq);
+                        continue;
                     }
                     let safe_seq = safe_ack_seq(
                         max_completed_seq,
                         stdout_pending_start,
                         stderr_pending_start,
+                        unflushed_stdout_start,
                     );
                     if safe_seq > last_acked_seq {
                         let _ = shim
@@ -1686,6 +1700,7 @@ async fn read_shim_stream(
                         max_completed_seq,
                         stdout_pending_start,
                         stderr_pending_start,
+                        unflushed_stdout_start,
                     );
                     if safe_seq > last_acked_seq {
                         let _ = shim
@@ -1724,10 +1739,19 @@ async fn read_shim_stream(
         }
     }
     if let Some(seq) = exited_seq {
-        if let Some(observer) = &observer {
-            observer.flush_durably().await;
+        let flushed = match &observer {
+            Some(observer) => observer.flush_durably().await,
+            None => true,
+        };
+        if flushed {
+            let _ = shim.send_frame(&akort_shim::ClientFrame::Ack { seq }).await;
+        } else {
+            tracing::warn!(
+                session = %session.external_session_id,
+                seq,
+                "durable flush failed; withholding shim Exited ack"
+            );
         }
-        let _ = shim.send_frame(&akort_shim::ClientFrame::Ack { seq }).await;
     }
 }
 
@@ -1736,12 +1760,16 @@ fn safe_ack_seq(
     max_completed_seq: u64,
     stdout_pending_start: Option<u64>,
     stderr_pending_start: Option<u64>,
+    unflushed_stdout_start: Option<u64>,
 ) -> u64 {
-    let earliest_pending = match (stdout_pending_start, stderr_pending_start) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-    };
+    let earliest_pending = [
+        stdout_pending_start,
+        stderr_pending_start,
+        unflushed_stdout_start,
+    ]
+    .into_iter()
+    .flatten()
+    .min();
     match earliest_pending {
         Some(start) => max_completed_seq.min(start.saturating_sub(1)),
         None => max_completed_seq,
@@ -2340,11 +2368,21 @@ mod tests {
 
     #[test]
     fn safe_ack_seq_holds_back_until_incomplete_multichunk_lines_finish() {
-        assert_eq!(safe_ack_seq(5, None, None), 5);
-        assert_eq!(safe_ack_seq(5, Some(3), None), 2);
-        assert_eq!(safe_ack_seq(5, Some(1), None), 0);
-        assert_eq!(safe_ack_seq(8, Some(6), Some(4)), 3);
-        assert_eq!(safe_ack_seq(8, None, None), 8);
+        assert_eq!(safe_ack_seq(5, None, None, None), 5);
+        assert_eq!(safe_ack_seq(5, Some(3), None, None), 2);
+        assert_eq!(safe_ack_seq(5, Some(1), None, None), 0);
+        assert_eq!(safe_ack_seq(8, Some(6), Some(4), None), 3);
+        assert_eq!(safe_ack_seq(8, None, None, None), 8);
+    }
+
+    #[test]
+    fn safe_ack_seq_holds_back_across_stderr_until_unflushed_stdout_clears() {
+        assert_eq!(safe_ack_seq(4, None, None, Some(4)), 3);
+        assert_eq!(safe_ack_seq(5, None, None, Some(4)), 3);
+        assert_eq!(safe_ack_seq(7, None, Some(6), Some(4)), 3);
+        assert_eq!(safe_ack_seq(7, Some(3), None, Some(4)), 2);
+        assert_eq!(safe_ack_seq(7, None, None, Some(1)), 0);
+        assert_eq!(safe_ack_seq(8, None, None, None), 8);
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -79,6 +79,7 @@ struct Recorder {
     seen: Mutex<Vec<Seen>>,
     changed: Notify,
     flushes: AtomicUsize,
+    fail_flush: AtomicBool,
 }
 
 impl Recorder {
@@ -95,6 +96,8 @@ impl Recorder {
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
                 if done(&self.seen.lock()) {
                     return;
                 }
@@ -179,9 +182,11 @@ impl TurnObserver for Recorder {
         Box::pin(async {})
     }
 
-    fn flush_durably<'a>(&'a self) -> Io<'a, ()> {
+    fn flush_durably<'a>(&'a self) -> Io<'a, bool> {
         self.flushes.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {})
+        self.changed.notify_waiters();
+        let ok = !self.fail_flush.load(Ordering::SeqCst);
+        Box::pin(async move { ok })
     }
 }
 
@@ -1456,4 +1461,340 @@ async fn no_shim_config_keeps_legacy_direct_launch() {
         Ok(TerminateOutcome::NotRunning)
     );
     assert_gone(&launch);
+}
+
+#[tokio::test]
+async fn shim_withholds_ack_when_flush_durably_fails_and_replays_on_reattach() {
+    let rig = Rig::new().await;
+    let k = key();
+    let recorder1 = Arc::new(Recorder::default());
+    let claude1 = rig.shim_adapter(recorder1.clone());
+
+    let prepared = claude1.prepare(&k, &rig.spec).await.unwrap();
+    let shim_id =
+        akort_shim::parse_shim_uri(prepared.control_channel_uri.as_deref().unwrap()).unwrap();
+
+    let gate = rig.worktree.join("gate");
+    std::fs::write(&gate, b"hold").unwrap();
+    let mut spec = rig.spec.clone();
+    spec.env.insert("FAKE_CLAUDE_GATE".into(), path_str(&gate));
+
+    let binding = SessionBinding::fresh(prepared);
+    let launch = claude1.spawn(&k, &spec, &binding).await.unwrap();
+    let shim_pid = launch.pid.expect("shim pid");
+    let shim_identity = launch.start_identity.as_deref().expect("shim identity");
+
+    let turn_t = turn(
+        "intent-shim-fail-flush",
+        "turn-shim-fail-flush",
+        "hello-fail-flush",
+    );
+    claude1.deliver_turn(&launch, &turn_t).await.unwrap();
+
+    // Wait for all three pre-gate stdout lines (init, echo, tool_use) to flush cleanly.
+    recorder1
+        .until(|seen| {
+            seen.iter()
+                .any(|s| matches!(s, Seen::Tool(id, _) if id == "turn-shim-fail-flush"))
+                && recorder1.flushes.load(Ordering::SeqCst) >= 3
+        })
+        .await;
+
+    let flushes_before = recorder1.flushes.load(Ordering::SeqCst);
+    recorder1.fail_flush.store(true, Ordering::SeqCst);
+    std::fs::remove_file(&gate).unwrap();
+
+    recorder1
+        .until(|seen| {
+            seen.iter().any(|s| {
+                matches!(
+                    s,
+                    Seen::Text(id, text)
+                        if id == "turn-shim-fail-flush"
+                            && text == "after-gate[1]: hello-fail-flush"
+                )
+            }) && seen.iter().any(|s| {
+                matches!(
+                    s,
+                    Seen::Settled(id, TurnOutcome::Completed) if id == "turn-shim-fail-flush"
+                )
+            }) && recorder1.flushes.load(Ordering::SeqCst) >= flushes_before + 2
+        })
+        .await;
+
+    drop(claude1);
+    assert_eq!(
+        ProcfsHost.inspect(shim_pid, shim_identity),
+        Liveness::Alive,
+        "shim must stay alive across adapter drop"
+    );
+
+    let recorder2 = Arc::new(Recorder::default());
+    let claude2 = rig.shim_adapter(recorder2.clone());
+    let reattached = claude2.reattach(&k, &binding).await.unwrap();
+    claude2
+        .resume_tracking(&reattached.launch, &turn_t.attempt, None)
+        .await
+        .unwrap();
+    recorder2.settled("turn-shim-fail-flush").await;
+
+    let seen2 = recorder2.take();
+    assert!(
+        seen2.contains(&Seen::Text(
+            "turn-shim-fail-flush".into(),
+            "after-gate[1]: hello-fail-flush".into(),
+        )),
+        "un-acked post-gate output must replay on reattach: {seen2:?}"
+    );
+    let settled: Vec<_> = seen2
+        .iter()
+        .filter(|s| matches!(s, Seen::Settled(id, _) if id == "turn-shim-fail-flush"))
+        .collect();
+    assert_eq!(
+        settled,
+        vec![&Seen::Settled(
+            "turn-shim-fail-flush".into(),
+            TurnOutcome::Completed
+        )],
+        "un-acked settlement must replay cleanly on reattach: {seen2:?}"
+    );
+    assert!(recorder2.flushes.load(Ordering::SeqCst) > 0);
+
+    assert_eq!(
+        claude2.terminate(&reattached.launch).await,
+        Ok(TerminateOutcome::NotRunning)
+    );
+    let socket = akort_shim::socket_path(&rig.state_dir, &shim_id).unwrap();
+    assert!(!socket.exists(), "shim socket must be removed on terminate");
+}
+
+#[tokio::test]
+async fn shim_withholds_exited_ack_when_flush_durably_fails_and_replays_on_reattach() {
+    let rig = Rig::new().await;
+    let k = key();
+    let recorder1 = Arc::new(Recorder::default());
+    let claude1 = rig.shim_adapter(recorder1.clone());
+
+    let prepared = claude1.prepare(&k, &rig.spec).await.unwrap();
+    let shim_id =
+        akort_shim::parse_shim_uri(prepared.control_channel_uri.as_deref().unwrap()).unwrap();
+    let socket = akort_shim::socket_path(&rig.state_dir, &shim_id).unwrap();
+
+    let binding = SessionBinding::fresh(prepared);
+    let launch = claude1.spawn(&k, &rig.spec, &binding).await.unwrap();
+    let shim_pid = launch.pid.expect("shim pid");
+    let shim_identity = launch.start_identity.as_deref().expect("shim identity");
+
+    let turn_t = turn("intent-shim-exited", "turn-shim-exited", "SLOW");
+    claude1.deliver_turn(&launch, &turn_t).await.unwrap();
+
+    recorder1
+        .until(|seen| {
+            seen.iter()
+                .any(|s| matches!(s, Seen::Tool(id, _) if id == "turn-shim-exited"))
+                && recorder1.flushes.load(Ordering::SeqCst) >= 3
+        })
+        .await;
+
+    // Locate the shim's direct child host PID so killing it works inside or outside a PID namespace.
+    let child_pid = std::fs::read_dir(format!("/proc/{shim_pid}/task"))
+        .expect("read shim proc task dir")
+        .filter_map(Result::ok)
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("children")).ok())
+        .flat_map(|s| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+        .next()
+        .expect("shim must have a direct child process");
+
+    let flushes_before = recorder1.flushes.load(Ordering::SeqCst);
+    recorder1.fail_flush.store(true, Ordering::SeqCst);
+
+    let status = std::process::Command::new("kill")
+        .args(["-KILL", &child_pid])
+        .status()
+        .expect("kill shim child");
+    assert!(status.success(), "kill -KILL {child_pid} failed");
+
+    recorder1
+        .until(|seen| {
+            seen.iter().any(|s| {
+                matches!(
+                    s,
+                    Seen::Settled(id, TurnOutcome::Failed(_)) if id == "turn-shim-exited"
+                )
+            }) && recorder1.flushes.load(Ordering::SeqCst) > flushes_before
+        })
+        .await;
+
+    drop(claude1);
+    assert_eq!(
+        ProcfsHost.inspect(shim_pid, shim_identity),
+        Liveness::Alive,
+        "shim must stay alive when Exited ack is withheld"
+    );
+    assert!(
+        socket.exists(),
+        "shim socket must stay present until Exited is acked"
+    );
+
+    let recorder2 = Arc::new(Recorder::default());
+    let claude2 = rig.shim_adapter(recorder2.clone());
+    let reattached = claude2.reattach(&k, &binding).await.unwrap();
+    claude2
+        .resume_tracking(&reattached.launch, &turn_t.attempt, None)
+        .await
+        .unwrap();
+    recorder2.settled("turn-shim-exited").await;
+
+    let seen2 = recorder2.take();
+    assert!(
+        seen2.contains(&Seen::Settled(
+            "turn-shim-exited".into(),
+            TurnOutcome::Failed("claude exited".into()),
+        )),
+        "un-acked Exited frame must replay on reattach: {seen2:?}"
+    );
+    assert_eq!(
+        claude2.terminate(&reattached.launch).await,
+        Ok(TerminateOutcome::NotRunning)
+    );
+    assert!(!socket.exists(), "shim socket must be removed after ack");
+}
+
+#[tokio::test]
+async fn shim_transient_flush_failure_keeps_reader_alive_and_recovers_ack() {
+    let rig = Rig::new().await;
+    rig.install_script(
+        r#"#!/bin/sh
+set -u
+n=0
+while IFS= read -r line; do
+  case "$line" in *'"type":"user"'*) ;; *) continue ;; esac
+  n=$((n + 1))
+  printf '{"type":"assistant","session_id":"s","message":{"role":"assistant","content":[{"type":"text","text":"turn%s-unflushed"}]}}\n' "$n"
+  printf 'turn%s-stderr\n' "$n" >&2
+  printf '{"type":"assistant","session_id":"s","message":{"role":"assistant","content":[{"type":"text","text":"turn%s-after-stderr"}]}}\n' "$n"
+  gate="${GATE_PREFIX}_${n}"
+  while [ -e "$gate" ]; do sleep 0.05; done
+  printf '{"type":"assistant","session_id":"s","message":{"role":"assistant","content":[{"type":"text","text":"turn%s-recovered"}]}}\n' "$n"
+  printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"session_id":"s","result":"done","usage":{"input_tokens":1,"output_tokens":1}}\n'
+done
+"#,
+    );
+
+    let k = key();
+    let recorder1 = Arc::new(Recorder::default());
+    let claude1 = rig.shim_adapter(recorder1.clone());
+
+    let prepared = claude1.prepare(&k, &rig.spec).await.unwrap();
+    let shim_id =
+        akort_shim::parse_shim_uri(prepared.control_channel_uri.as_deref().unwrap()).unwrap();
+    let gate_prefix = rig.worktree.join("gate");
+    let gate1 = rig.worktree.join("gate_1");
+    let gate2 = rig.worktree.join("gate_2");
+    std::fs::write(&gate1, b"hold").unwrap();
+    std::fs::write(&gate2, b"hold").unwrap();
+
+    let mut spec = rig.spec.clone();
+    spec.env
+        .insert("GATE_PREFIX".into(), path_str(&gate_prefix));
+
+    let binding = SessionBinding::fresh(prepared);
+    let launch = claude1.spawn(&k, &spec, &binding).await.unwrap();
+
+    // Turn 1: fail flush on stdout + interleaved stderr, then recover and complete on the same live session.
+    recorder1.fail_flush.store(true, Ordering::SeqCst);
+    let turn1 = turn("intent-f1002-1", "turn-f1002-1", "first");
+    claude1.deliver_turn(&launch, &turn1).await.unwrap();
+
+    recorder1
+        .until(|seen| {
+            seen.contains(&Seen::Text(
+                "turn-f1002-1".into(),
+                "turn1-after-stderr".into(),
+            )) && recorder1.flushes.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+
+    recorder1.fail_flush.store(false, Ordering::SeqCst);
+    std::fs::remove_file(&gate1).unwrap();
+
+    recorder1
+        .until(|seen| {
+            seen.contains(&Seen::Settled(
+                "turn-f1002-1".into(),
+                TurnOutcome::Completed,
+            )) && recorder1.flushes.load(Ordering::SeqCst) >= 4
+        })
+        .await;
+    let seen1 = recorder1.take();
+    assert!(seen1.contains(&Seen::Text("turn-f1002-1".into(), "turn1-recovered".into())));
+
+    // Turn 2 on the same live session: fail flush across interleaved stderr and drop before recovery to prove ack stayed held.
+    let flushes_before = recorder1.flushes.load(Ordering::SeqCst);
+    recorder1.fail_flush.store(true, Ordering::SeqCst);
+    let turn2 = turn("intent-f1002-2", "turn-f1002-2", "second");
+    claude1.deliver_turn(&launch, &turn2).await.unwrap();
+
+    recorder1
+        .until(|seen| {
+            seen.contains(&Seen::Text(
+                "turn-f1002-2".into(),
+                "turn2-after-stderr".into(),
+            )) && recorder1.flushes.load(Ordering::SeqCst) >= flushes_before + 2
+        })
+        .await;
+
+    drop(claude1);
+
+    let recorder2 = Arc::new(Recorder::default());
+    let claude2 = rig.shim_adapter(recorder2.clone());
+    let reattached = claude2.reattach(&k, &binding).await.unwrap();
+    claude2
+        .resume_tracking(&reattached.launch, &turn2.attempt, None)
+        .await
+        .unwrap();
+    std::fs::remove_file(&gate2).unwrap();
+    recorder2.settled("turn-f1002-2").await;
+
+    let seen2 = recorder2.take();
+    assert!(
+        !seen2
+            .iter()
+            .any(|s| matches!(s, Seen::Text(_, text) if text.starts_with("turn1-"))),
+        "recovered turn 1 must have advanced cumulative ack so it does not replay: {seen2:?}"
+    );
+    assert!(
+        seen2.contains(&Seen::Text("turn-f1002-2".into(), "turn2-unflushed".into())),
+        "interleaved stderr must not ack past unflushed stdout: {seen2:?}"
+    );
+    assert!(
+        seen2.contains(&Seen::Text(
+            "turn-f1002-2".into(),
+            "turn2-after-stderr".into(),
+        )),
+        "subsequent unflushed stdout must replay on reattach: {seen2:?}"
+    );
+    assert!(
+        seen2.contains(&Seen::Text("turn-f1002-2".into(), "turn2-recovered".into())),
+        "post-gate stdout must deliver after reattach: {seen2:?}"
+    );
+    let settled: Vec<_> = seen2
+        .iter()
+        .filter(|s| matches!(s, Seen::Settled(id, _) if id == "turn-f1002-2"))
+        .collect();
+    assert_eq!(
+        settled,
+        vec![&Seen::Settled(
+            "turn-f1002-2".into(),
+            TurnOutcome::Completed
+        )],
+        "turn 2 must settle Completed once: {seen2:?}"
+    );
+
+    assert_eq!(
+        claude2.terminate(&reattached.launch).await,
+        Ok(TerminateOutcome::NotRunning)
+    );
+    let socket = akort_shim::socket_path(&rig.state_dir, &shim_id).unwrap();
+    assert!(!socket.exists(), "shim socket must be removed on terminate");
 }
