@@ -2671,13 +2671,14 @@ public struct MobileAgentRow: Equatable, Hashable {
      * The authoritative mission of the agent's tree; filter tree views by this, never by cache relabeling.
      */
     public var missionId: String?
+    public var planNodeId: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(id: String, revision: UInt64, parentId: String?, threadId: String, title: String, roleKey: String, depth: UInt8, actualDepth: UInt32, state: MobileAgentState, overlay: MobileReconnectingOverlay?, childCount: UInt64, waveId: String?, executionEnvironmentId: String, 
         /**
          * The authoritative mission of the agent's tree; filter tree views by this, never by cache relabeling.
-         */missionId: String?) {
+         */missionId: String?, planNodeId: String?) {
         self.id = id
         self.revision = revision
         self.parentId = parentId
@@ -2692,6 +2693,7 @@ public struct MobileAgentRow: Equatable, Hashable {
         self.waveId = waveId
         self.executionEnvironmentId = executionEnvironmentId
         self.missionId = missionId
+        self.planNodeId = planNodeId
     }
 
     
@@ -2723,7 +2725,8 @@ public struct FfiConverterTypeMobileAgentRow: FfiConverterRustBuffer {
                 childCount: FfiConverterUInt64.read(from: &buf), 
                 waveId: FfiConverterOptionString.read(from: &buf), 
                 executionEnvironmentId: FfiConverterString.read(from: &buf), 
-                missionId: FfiConverterOptionString.read(from: &buf)
+                missionId: FfiConverterOptionString.read(from: &buf), 
+                planNodeId: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -2742,6 +2745,7 @@ public struct FfiConverterTypeMobileAgentRow: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.waveId, into: &buf)
         FfiConverterString.write(value.executionEnvironmentId, into: &buf)
         FfiConverterOptionString.write(value.missionId, into: &buf)
+        FfiConverterOptionString.write(value.planNodeId, into: &buf)
     }
 }
 

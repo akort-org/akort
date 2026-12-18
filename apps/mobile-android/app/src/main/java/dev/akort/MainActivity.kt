@@ -46,6 +46,9 @@ import dev.akort.ui.MissionsScreen
 import dev.akort.ui.SettingsScreen
 import dev.akort.ui.ThreadScreen
 import dev.akort.ui.TreeOutlineScreen
+import dev.akort.ui.inbox.AccountsActions
+import dev.akort.ui.inbox.InboxActions
+import dev.akort.ui.inbox.SettingsActions
 
 enum class RootTab(val labelRes: Int, val icon: ImageVector, val tag: String) {
     Missions(R.string.tab_missions, Icons.Outlined.Layers, "nav.missions"),
@@ -72,14 +75,20 @@ fun AkortAppShell(viewModel: AkortMobileViewModel) {
     val state by viewModel.uiState.collectAsState()
     var currentTab by rememberSaveable { mutableStateOf(RootTab.Missions) }
     var activeThreadMissionId by rememberSaveable { mutableStateOf<String?>(null) }
+    var activeThreadId by rememberSaveable { mutableStateOf<String?>(null) }
+    var focusedTreeNodeId by rememberSaveable { mutableStateOf<String?>(null) }
     var showAccounts by rememberSaveable { mutableStateOf(false) }
 
     val activeThreadMission = state.missions.firstOrNull { it.id == activeThreadMissionId }
+    val resolvedThreadId = activeThreadId ?: activeThreadMission?.rootThreadId
     val unresolvedNeedsYouCount = state.needsYouItems.count { it.desktopOutcome == null }
 
     BackHandler(enabled = activeThreadMission != null || showAccounts) {
         when {
-            activeThreadMission != null -> activeThreadMissionId = null
+            activeThreadMission != null -> {
+                activeThreadMissionId = null
+                activeThreadId = null
+            }
             showAccounts -> showAccounts = false
         }
     }
@@ -143,14 +152,43 @@ fun AkortAppShell(viewModel: AkortMobileViewModel) {
                 .padding(innerPadding)
         ) {
             when {
-                activeThreadMission != null -> ThreadScreen(
+                activeThreadMission != null && resolvedThreadId != null -> ThreadScreen(
                     state = state,
                     mission = activeThreadMission,
-                    onBack = { activeThreadMissionId = null },
-                    onDraftChange = { viewModel.updateDraft(activeThreadMission.rootThreadId, it) },
-                    onQueueMessage = { viewModel.queueMessage(activeThreadMission.rootThreadId, it) },
+                    threadId = resolvedThreadId,
+                    onBack = {
+                        activeThreadMissionId = null
+                        activeThreadId = null
+                    },
+                    onDraftChange = { viewModel.updateDraft(resolvedThreadId, it) },
+                    onQueueMessage = { viewModel.queueMessage(resolvedThreadId, it) },
                     onResumeAll = { viewModel.resumeAllUnresolvedLeads() },
-                    onDismissRecovery = { viewModel.dismissRecoveryBanner() }
+                    onDismissRecovery = { viewModel.dismissRecoveryBanner() },
+                    onFetchArtifact = { artifactId, expectedSha256, maxBytes ->
+                        viewModel.fetchArtifact(artifactId, expectedSha256, maxBytes)
+                    },
+                    onOpenSubtree = { nodeId ->
+                        focusedTreeNodeId = nodeId
+                        activeThreadMissionId = null
+                        activeThreadId = null
+                        viewModel.openMissionTree(activeThreadMission.id)
+                        currentTab = RootTab.Tree
+                    },
+                    onApproveDesign = viewModel::approveDesign,
+                    onReviseDesign = viewModel::reviseDesign,
+                    onWaiveDesignGate = viewModel::waiveDesignGate,
+                    onRefreshDesignGate = viewModel::refreshDesignGate,
+                    onCancelOutboxEntry = viewModel::cancelOutboxEntry,
+                    onEditOutboxEntry = viewModel::editOutboxEntry,
+                    onFlushOutbox = viewModel::flushOutbox,
+                    onOpenThreadLifecycle = { tid ->
+                        viewModel.openThreadTranscript(tid)
+                        viewModel.openThreadQueue(tid)
+                    },
+                    onCloseThreadLifecycle = { tid ->
+                        viewModel.closeThreadTranscript(tid)
+                        viewModel.closeThreadQueue(tid)
+                    }
                 )
 
                 showAccounts -> AccountsScreen(
@@ -159,33 +197,63 @@ fun AkortAppShell(viewModel: AkortMobileViewModel) {
                     onUpdateAccountStatus = { harnessId, accountId, status, drainPolicy ->
                         viewModel.updateAccountStatus(harnessId, accountId, status, drainPolicy)
                     },
-                    onSaveFallbackPolicy = { viewModel.saveFallbackPolicy(it) }
+                    onSaveFallbackPolicy = { viewModel.saveFallbackPolicy(it) },
+                    actions = AccountsActions.from(viewModel)
                 )
 
                 else -> when (currentTab) {
                     RootTab.Missions -> MissionsScreen(
                         state = state,
-                        onOpenMission = { activeThreadMissionId = it.id },
+                        onOpenMission = {
+                            activeThreadMissionId = it.id
+                            activeThreadId = it.rootThreadId
+                        },
                         onOpenNeedsYou = { currentTab = RootTab.NeedsYou },
                         onResumeAll = { viewModel.resumeAllUnresolvedLeads() },
-                        onDismissRecovery = { viewModel.dismissRecoveryBanner() }
+                        onDismissRecovery = { viewModel.dismissRecoveryBanner() },
+                        onOpenTree = { mission ->
+                            viewModel.openMissionTree(mission.id)
+                            currentTab = RootTab.Tree
+                        }
                     )
 
                     RootTab.Tree -> TreeOutlineScreen(
                         state = state,
-                        onOpenThread = { activeThreadMissionId = state.missions.firstOrNull()?.id }
+                        onOpenThread = {
+                            val mission = state.missions.firstOrNull()
+                            activeThreadMissionId = mission?.id
+                            activeThreadId = mission?.rootThreadId
+                        },
+                        onOpenNodeThread = { node ->
+                            val mission = state.missions.firstOrNull { it.id == node.missionId }
+                                ?: state.missions.firstOrNull()
+                            activeThreadMissionId = mission?.id
+                            activeThreadId = node.threadId
+                        },
+                        onInspectLane = viewModel::inspectLane,
+                        onAdoptAgent = viewModel::adoptAgent,
+                        onRestartAgent = viewModel::restartAgent,
+                        onFailbackAgent = viewModel::failbackAgent,
+                        onApproveDesign = viewModel::approveDesign,
+                        onReviseDesign = viewModel::reviseDesign,
+                        onWaiveDesignGate = viewModel::waiveDesignGate,
+                        onOpenMissionTree = viewModel::openMissionTree,
+                        focusedNodeId = focusedTreeNodeId,
+                        onConsumeFocusedNode = { focusedTreeNodeId = null }
                     )
 
                     RootTab.NeedsYou -> InboxScreen(
                         state = state,
                         onSubmitAnswer = { requestId, answer ->
                             viewModel.submitNeedsYouAnswer(requestId, answer)
-                        }
+                        },
+                        actions = InboxActions.from(viewModel)
                     )
 
                     RootTab.Settings -> SettingsScreen(
                         state = state,
-                        onOpenAccounts = { showAccounts = true }
+                        onOpenAccounts = { showAccounts = true },
+                        actions = SettingsActions.from(viewModel)
                     )
                 }
             }

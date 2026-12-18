@@ -246,7 +246,8 @@ class UniFfiBridgeAdapter private constructor(
                 overlay = agent.overlay?.let(::mapOverlay),
                 foldedCount = (agent.childCount.toSafeLong() - (visibleChildren[agent.id] ?: 0)).coerceAtLeast(0L).toInt(),
                 hasBlockingDescendant = agent.id in blockingAncestors,
-                threadId = agent.threadId
+                threadId = agent.threadId,
+                planNodeId = agent.planNodeId
             )
         }
     }
@@ -726,6 +727,8 @@ class UniFfiBridgeAdapter private constructor(
 
     override suspend fun discardRetiredIntents(envId: String, clientRequestIds: List<String>): Int =
         hostsIo { it.discardRetiredIntents(envId, clientRequestIds) }.toSafeInt()
+
+    override suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> = hostsIo { it.retiredIntents(envId) }.map(::mapOutboxEntry)
 
     private fun toRecord(snapshot: MobileSnapshot): FfiSnapshotRecord {
         val names = snapshot.harnesses.associate { it.harnessKey to it.displayName }

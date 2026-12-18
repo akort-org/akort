@@ -46,6 +46,7 @@ import dev.akort.bridge.DocReadResultRecord
 import dev.akort.bridge.DocSectionHitRecord
 import dev.akort.bridge.HostStatus
 import dev.akort.bridge.PairedHostRecord
+import dev.akort.bridge.PendingOutboxItem
 import dev.akort.bridge.PendingPairingRecord
 import dev.akort.bridge.RouteKind
 import dev.akort.bridge.RouteMode
@@ -80,7 +81,9 @@ data class SettingsActions(
     val onApplyUpdate: (String, UpdateApplyTarget?, UpdateDrainMode?, Int?) -> Unit = { _, _, _, _ -> },
     val onCancelUpdate: (String?) -> Unit = {},
     val onSaveUpdatePolicy: (UpdatePolicyRecord) -> Unit = {},
-    val onRefreshHarnessCapabilities: (String) -> Unit = {}
+    val onRefreshHarnessCapabilities: (String) -> Unit = {},
+    val onFetchRetiredIntents: suspend (String) -> Result<List<PendingOutboxItem>> = { Result.success(emptyList()) },
+    val onDiscardRetiredIntents: (String, List<String>) -> Unit = { _, _ -> }
 ) {
     companion object {
         fun from(viewModel: AkortMobileViewModel): SettingsActions = SettingsActions(
@@ -107,7 +110,9 @@ data class SettingsActions(
             onApplyUpdate = viewModel::applyUpdate,
             onCancelUpdate = viewModel::cancelUpdate,
             onSaveUpdatePolicy = viewModel::saveUpdatePolicy,
-            onRefreshHarnessCapabilities = viewModel::refreshHarnessCapabilities
+            onRefreshHarnessCapabilities = viewModel::refreshHarnessCapabilities,
+            onFetchRetiredIntents = viewModel::fetchRetiredIntents,
+            onDiscardRetiredIntents = viewModel::discardRetiredIntents
         )
     }
 }
@@ -272,6 +277,8 @@ fun PairedHostCard(
     onDisableTunnel: (String) -> Unit,
     onSetRouteOrder: (String, List<RouteMode>) -> Unit,
     onRequestForget: (PairedHostRecord) -> Unit,
+    onFetchRetiredIntents: suspend (String) -> Result<List<PendingOutboxItem>> = { Result.success(emptyList()) },
+    onDiscardRetiredIntents: (String, List<String>) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val isCurrent = linkedMachine?.isCurrent == true
@@ -359,6 +366,12 @@ fun PairedHostCard(
                         text = stringResource(R.string.settings_host_retired_mobile_note),
                         style = MaterialTheme.typography.labelSmall,
                         color = AkortColors.Muted
+                    )
+                    RetiredIntentsDiscardControl(
+                        envId = host.envId,
+                        buttonTag = "settings.host.retired_discard.${host.envId}",
+                        onFetchRetiredIntents = onFetchRetiredIntents,
+                        onDiscardRetiredIntents = onDiscardRetiredIntents
                     )
                 }
             }

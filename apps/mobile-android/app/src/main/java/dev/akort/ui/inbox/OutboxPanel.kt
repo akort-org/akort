@@ -191,7 +191,7 @@ fun OutboxPanel(
             }
 
             retiredHosts.forEach { host ->
-                RetiredIntentsRow(host = host)
+                RetiredIntentsRow(host = host, actions = actions)
             }
         }
     }
@@ -291,7 +291,8 @@ fun OutboxPanel(
 
 @Composable
 private fun RetiredIntentsRow(
-    host: PairedHostRecord
+    host: PairedHostRecord,
+    actions: InboxActions
 ) {
     Surface(
         modifier = Modifier
@@ -314,6 +315,12 @@ private fun RetiredIntentsRow(
                 text = stringResource(R.string.inbox_outbox_retired_mobile_note),
                 style = MaterialTheme.typography.labelSmall,
                 color = AkortColors.Muted
+            )
+            RetiredIntentsDiscardControl(
+                envId = host.envId,
+                buttonTag = "inbox.outbox.retired_discard.${host.envId}",
+                onFetchRetiredIntents = actions.onFetchRetiredIntents,
+                onDiscardRetiredIntents = actions.onDiscardRetiredIntents
             )
         }
     }

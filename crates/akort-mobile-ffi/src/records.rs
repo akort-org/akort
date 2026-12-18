@@ -213,6 +213,7 @@ pub struct MobileAgentRow {
     pub execution_environment_id: String,
     /// The authoritative mission of the agent's tree; filter tree views by this, never by cache relabeling.
     pub mission_id: Option<String>,
+    pub plan_node_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -722,6 +723,22 @@ pub(crate) fn project_snapshot(
         });
     }
 
+    let mut agent_plan_nodes: BTreeMap<&str, String> = BTreeMap::new();
+    for node in snap.plan_nodes.values() {
+        if !node.owner.is_empty() && !node.id.is_empty() {
+            agent_plan_nodes
+                .entry(node.owner.as_str())
+                .or_insert(node.id.clone());
+        }
+    }
+    for adoption in snap.live_plan_adoptions() {
+        if !adoption.agent_id.is_empty() && !adoption.node_id.is_empty() {
+            agent_plan_nodes
+                .entry(adoption.agent_id.as_str())
+                .or_insert(adoption.node_id.clone());
+        }
+    }
+
     let mut agents = Vec::with_capacity(snap.agents.len().min(limit));
     for (idx, (id, a)) in snap.agents.iter().enumerate() {
         if idx >= limit {
@@ -763,6 +780,7 @@ pub(crate) fn project_snapshot(
             wave_id: a.wave_id.clone(),
             execution_environment_id: a.execution_environment_id.clone(),
             mission_id: snap.agent_mission(id),
+            plan_node_id: agent_plan_nodes.get(id.as_str()).cloned(),
         });
     }
 

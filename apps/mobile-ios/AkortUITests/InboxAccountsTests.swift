@@ -164,8 +164,89 @@ final class InboxAccountsTests: XCTestCase {
 
         store.isEnvironmentDisconnected = false
         await store.flushOutbox()
+        XCTAssertTrue(store.pendingOutbox.isEmpty)
         let remainingAfterFlush = await client.fetchOutbox()
         XCTAssertTrue(remainingAfterFlush.isEmpty)
+    }
+
+    func testRetiredIntentsFetchEmptyDiscardAndStoreDiscardRefresh() async throws {
+        let client = ShadowAkortMobileClient(mode: .shadow)
+        let store = AkortMobileStore(client: client)
+        await store.bootstrap()
+
+        let fetched = try await client.fetchRetiredIntents(envId: "env-north")
+        XCTAssertEqual(fetched.count, 2)
+        XCTAssertEqual(Set(fetched.map(\.clientRequestId)).count, 2)
+        XCTAssertTrue(fetched.allSatisfy { $0.environmentId == "env-north" })
+
+        let storeFetched = try await store.fetchRetiredIntents(envId: "env-north")
+        XCTAssertEqual(storeFetched.map(\.clientRequestId), fetched.map(\.clientRequestId))
+
+        // Empty id list discards none, matching FFI semantics.
+        let removedEmpty = await client.discardRetiredIntents(envId: "env-north", clientRequestIds: [])
+        XCTAssertEqual(removedEmpty, 0)
+        let afterEmpty = try await client.fetchRetiredIntents(envId: "env-north")
+        XCTAssertEqual(afterEmpty.count, 2)
+        let hostBefore = try XCTUnwrap(store.pairedHosts.first { $0.envId == "env-north" })
+        XCTAssertGreaterThan(hostBefore.retiredIntentCount, 0)
+
+        await store.discardRetiredIntents(envId: "env-north", clientRequestIds: [])
+        XCTAssertEqual(store.pairedHosts.first { $0.envId == "env-north" }?.retiredIntentCount, hostBefore.retiredIntentCount)
+
+        let firstId = fetched[0].clientRequestId
+        let removedPartial = await client.discardRetiredIntents(envId: "env-north", clientRequestIds: [firstId])
+        XCTAssertEqual(removedPartial, 1)
+        let remainingAfterPartial = try await client.fetchRetiredIntents(envId: "env-north")
+        XCTAssertEqual(remainingAfterPartial.count, 1)
+        XCTAssertNotEqual(remainingAfterPartial.first?.clientRequestId, firstId)
+
+        await store.discardRetiredIntents(
+            envId: "env-north",
+            clientRequestIds: storeFetched.map(\.clientRequestId)
+        )
+        let remainingFinal = try await client.fetchRetiredIntents(envId: "env-north")
+        XCTAssertTrue(remainingFinal.isEmpty)
+        let hostAfter = try XCTUnwrap(store.pairedHosts.first { $0.envId == "env-north" })
+        XCTAssertEqual(hostAfter.retiredIntentCount, 0)
+        let hostsAfter = await client.listPairedHosts()
+        let clientHostAfter = try XCTUnwrap(hostsAfter.first { $0.envId == "env-north" })
+        XCTAssertEqual(clientHostAfter.retiredIntentCount, 0)
+    }
+
+    func testFlushOutboxEmptiesStoreOutboxAndAnsweredRequestsStayResolved() async throws {
+        let client = ShadowAkortMobileClient(mode: .shadow)
+        let store = AkortMobileStore(client: client)
+        await store.bootstrap()
+
+        let threadId = try XCTUnwrap(store.missions.first?.rootThreadId)
+        store.isEnvironmentDisconnected = true
+        await store.queueMessageAsync(threadId: threadId, text: "Queued until reconnect")
+        XCTAssertEqual(store.pendingOutbox.count, 1)
+
+        store.isEnvironmentDisconnected = false
+        await store.flushOutbox()
+        XCTAssertTrue(store.pendingOutbox.isEmpty)
+        let remaining = await client.fetchOutbox()
+        XCTAssertTrue(remaining.isEmpty)
+
+        let modelRequest = try XCTUnwrap(store.needsYouItems.first { $0.kind == .modelApproval })
+        let binding = try XCTUnwrap(modelRequest.modelApproval).binding
+        await store.approveModel(requestId: modelRequest.requestId, binding: binding)
+        let afterApprove = await client.fetchNeedsYou()
+        XCTAssertFalse(afterApprove.contains { $0.requestId == modelRequest.requestId })
+
+        let browserRequest = try XCTUnwrap(store.needsYouItems.first { $0.kind == .browserOrigin })
+        await store.answerBrowserOriginApproval(requestId: browserRequest.requestId, decision: .allowOnce)
+        let afterBrowser = await client.fetchNeedsYou()
+        XCTAssertFalse(afterBrowser.contains { $0.requestId == browserRequest.requestId })
+
+        let denyClient = ShadowAkortMobileClient(mode: .shadow)
+        let denyStore = AkortMobileStore(client: denyClient)
+        await denyStore.bootstrap()
+        let denyRequest = try XCTUnwrap(denyStore.needsYouItems.first { $0.kind == .modelApproval })
+        await denyStore.denyModel(requestId: denyRequest.requestId)
+        let afterDeny = await denyClient.fetchNeedsYou()
+        XCTAssertFalse(afterDeny.contains { $0.requestId == denyRequest.requestId })
     }
 
     func testUnifiedAccountsPoolQuotaBarsAndMutations() async throws {

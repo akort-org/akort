@@ -2116,6 +2116,163 @@ fn agent_rows_carry_their_authoritative_mission() {
 }
 
 #[test]
+fn agent_rows_carry_their_plan_node_id_from_owner_and_live_adoption() {
+    let agent = |id: &str, parent: Option<&str>| v1::Agent {
+        r#ref: wire_ref("agent", id, 1),
+        parent_id: parent.map(str::to_owned),
+        thread_id: format!("thread-{id}"),
+        title: id.to_owned(),
+        ..Default::default()
+    };
+    let node = |id: &str, owner: &str| v1::PlanNode {
+        id: id.to_owned(),
+        owner: owner.to_owned(),
+        ..Default::default()
+    };
+    let adoption = |node: &str, agent: &str| v1::PlanAdoption {
+        node_id: node.to_owned(),
+        agent_id: agent.to_owned(),
+        ..Default::default()
+    };
+    let snap = StoreSnapshot {
+        agents: Arc::new(
+            [
+                ("agent-owned".to_owned(), agent("agent-owned", None)),
+                (
+                    "agent-adopted".to_owned(),
+                    agent("agent-adopted", Some("agent-owned")),
+                ),
+                (
+                    "agent-unassigned".to_owned(),
+                    agent("agent-unassigned", Some("agent-owned")),
+                ),
+                ("agent-moved".to_owned(), agent("agent-moved", None)),
+            ]
+            .into(),
+        ),
+        plan_nodes: Arc::new(
+            [
+                ("node-owned".to_owned(), node("node-owned", "agent-owned")),
+                ("node-adopted".to_owned(), node("node-adopted", "")),
+                (
+                    "node-moved".to_owned(),
+                    node("node-moved", "agent-owner-elsewhere"),
+                ),
+                ("node-other".to_owned(), node("node-other", "")),
+            ]
+            .into(),
+        ),
+        plan_adoptions: Arc::new(
+            [
+                (
+                    "node-adopted".to_owned(),
+                    adoption("node-adopted", "agent-adopted"),
+                ),
+                (
+                    "node-moved".to_owned(),
+                    adoption("node-moved", "agent-moved"),
+                ),
+                (
+                    "node-other".to_owned(),
+                    adoption("node-other", "agent-owned"),
+                ),
+            ]
+            .into(),
+        ),
+        ..Default::default()
+    };
+    let projected = project_store_snapshot(&snap, false, DEFAULT_MAX_ROWS);
+    let plan_node = |id: &str| {
+        projected
+            .agents
+            .iter()
+            .find(|a| a.id == id)
+            .unwrap_or_else(|| panic!("{id} projected"))
+            .plan_node_id
+            .clone()
+    };
+    assert_eq!(plan_node("agent-owned").as_deref(), Some("node-owned"));
+    assert_eq!(plan_node("agent-adopted").as_deref(), Some("node-adopted"));
+    assert_eq!(plan_node("agent-unassigned"), None);
+    assert_eq!(
+        plan_node("agent-moved"),
+        None,
+        "owner moved on, so the adoption is no longer live"
+    );
+}
+
+#[test]
+fn discard_retired_intents_with_no_ids_keeps_the_warning_until_ids_are_passed() {
+    let dir = std::env::temp_dir().join(format!("akort-retired-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let env = "env-retired";
+    let scope = DeviceScope {
+        environment_id: env.to_owned(),
+        principal_id: "principal-retired".to_owned(),
+        device_id: "device-retired-old".to_owned(),
+    };
+    let storage = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
+    let queued = storage
+        .enqueue_offline_queue(&scope, "thread-1", "queued under the old enrollment")
+        .unwrap();
+    let mut keys = vec![0u8; 65];
+    keys[0] = 1;
+    let hosts_json = serde_json::json!({
+        env: {
+            "env_id": env,
+            "address": "100.64.0.7:7443",
+            "device_id": "device-retired-current",
+            "origin_ed25519_pub": vec![0u8; 32],
+            "spki_sha256": vec![0u8; 32],
+            "rotation_record": Vec::<u8>::new(),
+            "rotation_signature": Vec::<u8>::new(),
+            "scopes": ["read"],
+            "bearer": null,
+            "paired_at_ms": 1,
+            "needs_reconfirm": false,
+            "modes": { "coordination_url": null, "public": null, "order": ["Direct"] },
+            "enrollment_keys": keys,
+            "retired_device_ids": ["device-retired-old"]
+        }
+    });
+    std::fs::write(
+        dir.join("hosts__principal-retired__device-retired-current.json"),
+        serde_json::to_vec(&hosts_json).unwrap(),
+    )
+    .unwrap();
+
+    let hosts = MobileHosts::open(
+        Some(dir.to_string_lossy().into_owned()),
+        "device-retired-current".to_owned(),
+        "principal-retired".to_owned(),
+        "Pixel 9".to_owned(),
+    )
+    .unwrap();
+    assert_eq!(hosts.host(env.to_owned()).unwrap().retired_intent_count, 1);
+    let before = hosts.retired_intents(env.to_owned()).unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].client_request_id, queued.client_request_id);
+
+    assert_eq!(
+        hosts
+            .discard_retired_intents(env.to_owned(), vec![])
+            .unwrap(),
+        0
+    );
+    assert_eq!(hosts.retired_intents(env.to_owned()).unwrap(), before);
+    assert_eq!(hosts.host(env.to_owned()).unwrap().retired_intent_count, 1);
+
+    let ids = before.into_iter().map(|e| e.client_request_id).collect();
+    assert_eq!(
+        hosts.discard_retired_intents(env.to_owned(), ids).unwrap(),
+        1
+    );
+    assert!(hosts.retired_intents(env.to_owned()).unwrap().is_empty());
+    assert_eq!(hosts.host(env.to_owned()).unwrap().retired_intent_count, 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn harness_rows_project_status_and_canonical_capability_columns() {
     let harness = v1::Harness {
         r#ref: wire_ref("harness", HARNESS_CODEX, 4),

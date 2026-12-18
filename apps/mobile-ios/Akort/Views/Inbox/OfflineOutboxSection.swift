@@ -1,5 +1,117 @@
 import SwiftUI
 
+internal struct RetiredIntentsDiscardControl: View {
+    @Bindable var store: AkortMobileStore
+    let envId: String
+    let buttonIdentifier: String
+
+    @State private var prompt: RetiredIntentsDiscardPrompt?
+    @State private var isLoading = false
+    @State private var fetchError: String?
+
+    var body: some View {
+        Button {
+            loadRetiredIntents()
+        } label: {
+            Text(String(localized: "inbox.outbox.retired_discard_action", table: "Inbox"))
+                .font(AkortTypography.badge)
+                .foregroundStyle(AkortColor.danger)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
+                .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .disabled(isLoading)
+        .accessibilityIdentifier(buttonIdentifier)
+        .alert(
+            String(localized: "inbox.outbox.retired_discard_title", table: "Inbox"),
+            isPresented: Binding(
+                get: { prompt != nil || fetchError != nil },
+                set: { if !$0 { prompt = nil; fetchError = nil } }
+            )
+        ) {
+            if let active = prompt {
+                Button(String(localized: "inbox.outbox.retired_discard_confirm", table: "Inbox"), role: .destructive) {
+                    let ids = active.items.map(\.clientRequestId)
+                    self.prompt = nil
+                    guard !ids.isEmpty else { return }
+                    Task { await store.discardRetiredIntents(envId: active.envId, clientRequestIds: ids) }
+                }
+                .disabled(active.items.isEmpty)
+                Button("common.cancel", role: .cancel) {
+                    self.prompt = nil
+                }
+            } else if fetchError != nil {
+                Button(String(localized: "inbox.outbox.retired_discard_retry", table: "Inbox")) {
+                    loadRetiredIntents()
+                }
+                Button("common.cancel", role: .cancel) {
+                    fetchError = nil
+                }
+            }
+        } message: {
+            if let active = prompt {
+                Text(retiredMessage(for: active))
+            } else if let fetchError {
+                Text(
+                    InboxFormat.render(
+                        String(localized: "inbox.outbox.retired_discard_fetch_failed", table: "Inbox"),
+                        ["host": envId, "error": fetchError]
+                    )
+                )
+            }
+        }
+    }
+
+    private func loadRetiredIntents() {
+        isLoading = true
+        fetchError = nil
+        Task {
+            do {
+                let items = try await store.fetchRetiredIntents(envId: envId)
+                prompt = RetiredIntentsDiscardPrompt(envId: envId, items: items)
+            } catch {
+                fetchError = error.localizedDescription
+            }
+            isLoading = false
+        }
+    }
+
+    private func retiredMessage(for active: RetiredIntentsDiscardPrompt) -> String {
+        guard !active.items.isEmpty else {
+            return InboxFormat.render(
+                String(localized: "inbox.outbox.retired_discard_empty", table: "Inbox"),
+                ["host": active.envId]
+            )
+        }
+        let summary = InboxFormat.render(
+            String(localized: "inbox.outbox.retired_discard_summary", table: "Inbox"),
+            ["host": active.envId, "count": "\(active.items.count)"]
+        )
+        let previews = active.items.prefix(3).map { item in
+            InboxFormat.render(
+                String(localized: "inbox.outbox.retired_discard_preview", table: "Inbox"),
+                ["body": item.body, "thread": item.threadId]
+            )
+        }
+        var lines = [summary] + previews
+        if active.items.count > previews.count {
+            lines.append(
+                InboxFormat.render(
+                    String(localized: "inbox.outbox.retired_discard_more", table: "Inbox"),
+                    ["count": "\(active.items.count - previews.count)"]
+                )
+            )
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+private struct RetiredIntentsDiscardPrompt: Identifiable {
+    let envId: String
+    let items: [PendingOutboxItem]
+    var id: String { envId }
+}
+
 internal struct OfflineOutboxSection: View {
     @Bindable var store: AkortMobileStore
 
@@ -167,6 +279,11 @@ internal struct OfflineOutboxSection: View {
                     Text(String(localized: "inbox.outbox.retired_intents_note", table: "Inbox"))
                         .font(AkortTypography.badge)
                         .foregroundStyle(AkortColor.muted)
+                    RetiredIntentsDiscardControl(
+                        store: store,
+                        envId: host.envId,
+                        buttonIdentifier: "inbox.outbox.retired_discard.\(host.envId)"
+                    )
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)

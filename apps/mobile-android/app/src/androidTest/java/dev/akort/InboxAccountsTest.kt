@@ -17,6 +17,7 @@ import dev.akort.bridge.AccountLifecycleStatus
 import dev.akort.bridge.AccountRefreshOwner
 import dev.akort.bridge.AccountSourceInput
 import dev.akort.bridge.AccountSourceKind
+import dev.akort.bridge.AkortMobileClient
 import dev.akort.bridge.AkortMobileViewModel
 import dev.akort.bridge.AkortUiState
 import dev.akort.bridge.ApprovalDecision
@@ -24,6 +25,7 @@ import dev.akort.bridge.DesignGateState
 import dev.akort.bridge.DocContent
 import dev.akort.bridge.DocKind
 import dev.akort.bridge.FailbackPolicy
+import dev.akort.bridge.PendingOutboxItem
 import dev.akort.bridge.RouteMode
 import dev.akort.bridge.ShadowAkortMobileClient
 import dev.akort.bridge.ThreadReadGranteeKind
@@ -504,6 +506,63 @@ class InboxAccountsTest {
         composeRule.onNodeWithTag("settings.updates.apply_confirm").performClick()
         composeRule.waitForIdle()
         assertEquals("1.0.1", appliedUpdateVersion)
+    }
+
+    @Test
+    fun retiredIntentsFetchAndDiscardMatchFfiSemantics() = runBlocking {
+        val client = ShadowAkortMobileClient()
+        val viewModel = AkortMobileViewModel(client)
+        viewModel.bootstrap()
+
+        val fetched = client.fetchRetiredIntents("env-north")
+        assertEquals(2, fetched.size)
+        assertEquals(2, fetched.map { it.clientRequestId }.toSet().size)
+        assertTrue(fetched.all { it.environmentId == "env-north" })
+
+        val viewModelFetched = viewModel.fetchRetiredIntents("env-north")
+        assertTrue(viewModelFetched.isSuccess)
+        assertEquals(fetched.map { it.clientRequestId }, viewModelFetched.getOrThrow().map { it.clientRequestId })
+
+        val emptyClient = object : AkortMobileClient by client {
+            override suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> = emptyList()
+        }
+        val emptyViewModel = AkortMobileViewModel(emptyClient)
+        val emptyResult = emptyViewModel.fetchRetiredIntents("env-north")
+        assertTrue(emptyResult.isSuccess)
+        assertTrue(emptyResult.getOrThrow().isEmpty())
+
+        val failingClient = object : AkortMobileClient by client {
+            override suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> =
+                throw IllegalStateException("retired fetch failed")
+        }
+        val failingViewModel = AkortMobileViewModel(failingClient)
+        val failedResult = failingViewModel.fetchRetiredIntents("env-north")
+        assertTrue(failedResult.isFailure)
+        assertEquals("retired fetch failed", failedResult.exceptionOrNull()?.message)
+        assertEquals("retired fetch failed", failingViewModel.uiState.value.lastBridgeError)
+
+        // Empty id list discards none, matching FFI semantics
+        assertEquals(0, client.discardRetiredIntents("env-north", emptyList()))
+        assertEquals(2, client.fetchRetiredIntents("env-north").size)
+        assertTrue(client.fetchPairedHosts().first { it.envId == "env-north" }.retiredIntentCount > 0L)
+
+        // Discarding the fetched ids removes them and zeroes the host counter
+        val removed = client.discardRetiredIntents("env-north", fetched.map { it.clientRequestId })
+        assertEquals(2, removed)
+        assertTrue(client.fetchRetiredIntents("env-north").isEmpty())
+        assertEquals(0L, client.fetchPairedHosts().first { it.envId == "env-north" }.retiredIntentCount)
+    }
+
+    @Test
+    fun treeNodePlanNodeIdResolvesOnShadowData() = runBlocking {
+        val client = ShadowAkortMobileClient()
+        val viewModel = AkortMobileViewModel(client)
+        viewModel.bootstrap()
+
+        val nodes = viewModel.uiState.value.treeNodes
+        assertEquals("node-map", nodes.first { it.id == "node-map" }.planNodeId)
+        assertEquals("node-location", nodes.first { it.id == "node-location" }.planNodeId)
+        assertNull(nodes.first { it.id == "node-socket" }.planNodeId)
     }
 
     @Test

@@ -3,7 +3,7 @@ import XCTest
 
 @MainActor
 final class RoutingTests: XCTestCase {
-    func testAccountDrainAndForceMigrateLifecycle() async {
+    func testAccountDrainAndForceMigrateLifecycle() async throws {
         let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
         await store.bootstrap()
 
@@ -34,7 +34,7 @@ final class RoutingTests: XCTestCase {
         XCTAssertEqual(disconnected.activePins, 0)
     }
 
-    func testFallbackChainAndFailbackPolicySaveAndRollback() async {
+    func testFallbackChainAndFailbackPolicySaveAndRollback() async throws {
         let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
         await store.bootstrap()
 

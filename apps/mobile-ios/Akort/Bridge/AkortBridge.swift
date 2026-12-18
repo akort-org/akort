@@ -276,6 +276,35 @@ public struct TreeNodeRow: Equatable, Identifiable, Sendable {
     public let foldedCount: Int
     public let hasBlockingDescendant: Bool
     public let threadId: String
+    public let planNodeId: String?
+
+    public init(
+        id: String,
+        parentId: String?,
+        missionId: String,
+        title: String,
+        roleLabel: String,
+        depth: Int,
+        state: AgentState,
+        overlay: ReconnectingOverlay?,
+        foldedCount: Int,
+        hasBlockingDescendant: Bool,
+        threadId: String,
+        planNodeId: String? = nil
+    ) {
+        self.id = id
+        self.parentId = parentId
+        self.missionId = missionId
+        self.title = title
+        self.roleLabel = roleLabel
+        self.depth = depth
+        self.state = state
+        self.overlay = overlay
+        self.foldedCount = foldedCount
+        self.hasBlockingDescendant = hasBlockingDescendant
+        self.threadId = threadId
+        self.planNodeId = planNodeId
+    }
 }
 
 public struct NeedsYouOption: Equatable, Identifiable, Sendable {
@@ -1846,6 +1875,7 @@ public protocol AkortMobileClient: Sendable {
     func enableDirectPublic(envId: String, endpoint: String, allowedCidrs: [String], riskAcknowledged: Bool) async -> HostModesRecord?
     func disableDirectPublic(envId: String) async -> HostModesRecord?
     func setRouteOrder(envId: String, order: [RouteMode]) async -> HostModesRecord?
+    func fetchRetiredIntents(envId: String) async throws -> [PendingOutboxItem]
     func discardRetiredIntents(envId: String, clientRequestIds: [String]) async -> UInt64
 }
 
@@ -1899,6 +1929,26 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
             relPath: "docs/invariants/refresh.md"
         )
     ]
+    private var retiredIntentsByEnv: [String: [PendingOutboxItem]] = [
+        "env-north": [
+            PendingOutboxItem(
+                clientRequestId: "retired-north-01",
+                threadId: "thread-north-root",
+                body: "Retry the release pipeline check after re-pairing",
+                createdAtLabel: "Queued 09:14",
+                environmentId: "env-north",
+                deviceId: "ios-prev"
+            ),
+            PendingOutboxItem(
+                clientRequestId: "retired-north-02",
+                threadId: "thread-north-ci",
+                body: "Re-run integration smoke on the previous pairing",
+                createdAtLabel: "Queued 09:22",
+                environmentId: "env-north",
+                deviceId: "ios-prev"
+            )
+        ]
+    ]
     private var pairedHosts: [PairedHostRecord] = [
         PairedHostRecord(
             envId: "env-studio",
@@ -1912,6 +1962,23 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
             status: .ready,
             modes: HostModesRecord(directEndpoint: "studio-mbp.local:7443", order: [.direct], hops: [RouteHopRecord(kind: .directTls, endpoint: "studio-mbp.local:7443")]),
             retiredIntentCount: 0
+        ),
+        PairedHostRecord(
+            envId: "env-north",
+            address: nil,
+            deviceId: "ios-local",
+            deviceFingerprint: "devfp-ios-local",
+            originFingerprint: "origfp-north",
+            spkiFingerprint: nil,
+            scopes: ["read", "act"],
+            pairedAtMs: 1_733_900_000_000,
+            status: .ready,
+            modes: HostModesRecord(
+                coordinationUrl: "https://coord.akort.example",
+                order: [.coordination],
+                hops: [RouteHopRecord(kind: .coord, endpoint: "https://coord.akort.example")]
+            ),
+            retiredIntentCount: 2
         )
     ]
     private var pendingPairings: [String: PendingPairingRecord] = [:]
@@ -2290,11 +2357,11 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
 
     public func fetchTreeNodes(missionId: String) async -> [TreeNodeRow] {
         [
-            TreeNodeRow(id: "node-root", parentId: nil, missionId: missionId, title: "Atlas Coordinator", roleLabel: "Root", depth: 0, state: .running, overlay: nil, foldedCount: 0, hasBlockingDescendant: true, threadId: "thread-atlas-root"),
-            TreeNodeRow(id: "node-location", parentId: "node-root", missionId: missionId, title: "Location stream", roleLabel: "Lead", depth: 1, state: .running, overlay: nil, foldedCount: 0, hasBlockingDescendant: false, threadId: "thread-location"),
+            TreeNodeRow(id: "node-root", parentId: nil, missionId: missionId, title: "Atlas Coordinator", roleLabel: "Root", depth: 0, state: .running, overlay: nil, foldedCount: 0, hasBlockingDescendant: true, threadId: "thread-atlas-root", planNodeId: "node-root"),
+            TreeNodeRow(id: "node-location", parentId: "node-root", missionId: missionId, title: "Location stream", roleLabel: "Lead", depth: 1, state: .running, overlay: nil, foldedCount: 0, hasBlockingDescendant: false, threadId: "thread-location", planNodeId: "node-location"),
             TreeNodeRow(id: "node-socket", parentId: "node-location", missionId: missionId, title: "Courier frame parser", roleLabel: "Worker", depth: 2, state: .done, overlay: nil, foldedCount: 0, hasBlockingDescendant: false, threadId: "thread-socket"),
-            TreeNodeRow(id: "node-map", parentId: "node-location", missionId: missionId, title: "Map view", roleLabel: "Worker", depth: 2, state: .waiting, overlay: ReconnectingOverlay(attempt: 2, probeFailingSecondsAgo: 18), foldedCount: 0, hasBlockingDescendant: true, threadId: "thread-map"),
-            TreeNodeRow(id: "node-cluster", parentId: "node-map", missionId: missionId, title: "Pin clustering pass", roleLabel: "Worker", depth: 3, state: .needsYou, overlay: nil, foldedCount: 0, hasBlockingDescendant: false, threadId: "thread-cluster"),
+            TreeNodeRow(id: "node-map", parentId: "node-location", missionId: missionId, title: "Map view", roleLabel: "Worker", depth: 2, state: .waiting, overlay: ReconnectingOverlay(attempt: 2, probeFailingSecondsAgo: 18), foldedCount: 0, hasBlockingDescendant: true, threadId: "thread-map", planNodeId: "node-map"),
+            TreeNodeRow(id: "node-cluster", parentId: "node-map", missionId: missionId, title: "Pin clustering pass", roleLabel: "Worker", depth: 3, state: .needsYou, overlay: nil, foldedCount: 0, hasBlockingDescendant: false, threadId: "thread-cluster", planNodeId: "node-cluster"),
             TreeNodeRow(id: "node-tile-cache", parentId: "node-cluster", missionId: missionId, title: "Viewport tile cache", roleLabel: "Worker", depth: 4, state: .queued, overlay: nil, foldedCount: 118, hasBlockingDescendant: false, threadId: "thread-tile-cache"),
             TreeNodeRow(id: "node-deep-verify", parentId: "node-tile-cache", missionId: missionId, title: "Offline replay check", roleLabel: "Verifier", depth: 5, state: .running, overlay: nil, foldedCount: 0, hasBlockingDescendant: false, threadId: "thread-deep-verify")
         ]
@@ -2756,11 +2823,13 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
 
     public func approveModel(requestId: String, binding: ModelApprovalBindingRecord) async -> Bool {
         guard ShadowAkortMobileClient.knownRequestIds.contains(requestId) else { return false }
+        answeredRequestIds.insert(requestId)
         return true
     }
 
     public func denyModel(requestId: String) async -> Bool {
         guard ShadowAkortMobileClient.knownRequestIds.contains(requestId) else { return false }
+        answeredRequestIds.insert(requestId)
         return true
     }
 
@@ -2809,6 +2878,7 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
                 externalOriginApproval: approval
             )
         }
+        answeredRequestIds.insert(requestId)
         return true
     }
 
@@ -3274,7 +3344,21 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
     public func flushOutbox() async -> [PendingOutboxItem] {
         let flushed = outbox
         outbox = []
-        return flushed
+        for item in flushed {
+            recordLocalMessage(
+                ThreadMessage(
+                    id: item.clientRequestId,
+                    author: "You",
+                    roleBadge: "Queued",
+                    body: item.body,
+                    timestamp: "Now",
+                    isDecision: false,
+                    isError: false
+                ),
+                threadId: item.threadId
+            )
+        }
+        return outbox
     }
 
     public func listPairedHosts() async -> [PairedHostRecord] {
@@ -3438,10 +3522,34 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
         return modes
     }
 
+    public func fetchRetiredIntents(envId: String) async throws -> [PendingOutboxItem] {
+        retiredIntentsByEnv[envId] ?? []
+    }
+
     public func discardRetiredIntents(envId: String, clientRequestIds: [String]) async -> UInt64 {
-        _ = envId
-        _ = clientRequestIds
-        return 0
+        guard !clientRequestIds.isEmpty else { return 0 }
+        let entries = retiredIntentsByEnv[envId] ?? []
+        let requested = Set(clientRequestIds)
+        let remaining = entries.filter { !requested.contains($0.clientRequestId) }
+        let removed = entries.count - remaining.count
+        retiredIntentsByEnv[envId] = remaining
+        if let idx = pairedHosts.firstIndex(where: { $0.envId == envId }) {
+            let current = pairedHosts[idx]
+            pairedHosts[idx] = PairedHostRecord(
+                envId: current.envId,
+                address: current.address,
+                deviceId: current.deviceId,
+                deviceFingerprint: current.deviceFingerprint,
+                originFingerprint: current.originFingerprint,
+                spkiFingerprint: current.spkiFingerprint,
+                scopes: current.scopes,
+                pairedAtMs: current.pairedAtMs,
+                status: current.status,
+                modes: current.modes,
+                retiredIntentCount: UInt64(remaining.count)
+            )
+        }
+        return UInt64(removed)
     }
 
     private static let knownRequestIds: Set<String> = [
@@ -4386,8 +4494,14 @@ public final class AkortMobileStore {
     }
 
     public func discardRetiredIntents(envId: String, clientRequestIds: [String]) async {
+        guard !clientRequestIds.isEmpty else { return }
         _ = await client.discardRetiredIntents(envId: envId, clientRequestIds: clientRequestIds)
+        pairedHosts = await client.listPairedHosts()
         syncDiagnostics()
+    }
+
+    public func fetchRetiredIntents(envId: String) async throws -> [PendingOutboxItem] {
+        try await client.fetchRetiredIntents(envId: envId)
     }
 
     public var selectedDesignGate: DesignGateRecord? {
@@ -5732,7 +5846,8 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
                 overlay: overlay(agent.overlay),
                 foldedCount: Int(min(agent.childCount, UInt64(Int.max))),
                 hasBlockingDescendant: agent.state == .needsYou,
-                threadId: agent.threadId
+                threadId: agent.threadId,
+                planNodeId: agent.planNodeId
             )
         }
     }
@@ -6550,6 +6665,22 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
             try hosts.setRouteOrder(envId: envId, order: order.map(mobileRouteMode))
         }
         return modes.map(mapHostModes)
+    }
+
+    public func fetchRetiredIntents(envId: String) async throws -> [PendingOutboxItem] {
+        guard let hosts else {
+            let message = String(localized: "No paired hosts are available on this device.")
+            recordMessage(message)
+            throw AkortBridgeError.bridgeFailure(message: message)
+        }
+        do {
+            let entries = try hosts.retiredIntents(envId: envId)
+            clearError()
+            return entries.map(mapOutbox)
+        } catch {
+            record(error)
+            throw error
+        }
     }
 
     public func discardRetiredIntents(envId: String, clientRequestIds: [String]) async -> UInt64 {

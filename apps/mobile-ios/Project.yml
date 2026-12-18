@@ -28,16 +28,47 @@ targets:
       - path: Akort
         excludes:
           - "**/*.md"
-    resources:
+          - "**/*.xcstrings"
       - path: Akort/Localizable.xcstrings
+        buildPhase: resources
+      - path: Akort/Chat.xcstrings
+        buildPhase: resources
+      - path: Akort/Inbox.xcstrings
+        buildPhase: resources
+    dependencies:
+      - target: AkortMobileFFI
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.akort.mobile
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        OTHER_LDFLAGS: "$(inherited) -lc++"
+        OTHER_LDFLAGS: "$(inherited) -lc++ -lakort_mobile_ffi"
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift"
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift"
+        OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFIFFI.modulemap"
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: true
+          "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios-sim/debug $(SRCROOT)/../../target/aarch64-apple-ios-sim/release"
+          "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios/debug $(SRCROOT)/../../target/aarch64-apple-ios/release"
+        Release:
+          "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios-sim/release"
+          "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios/release"
+
+  AkortMobileFFI:
+    type: library.static
+    platform: iOS
+    sources:
+      - path: ../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFI.swift
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift"
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift"
+        OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFIFFI.modulemap"
 
   AkortUITests:
-    type: bundle.ui-testing
+    type: bundle.unit-test
     platform: iOS
     sources:
       - path: AkortUITests
@@ -46,7 +77,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.akort.mobile.uitests
-        TEST_TARGET_NAME: Akort
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Akort.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Akort"
+        BUNDLE_LOADER: "$(TEST_HOST)"
 
 schemes:
   Akort:

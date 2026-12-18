@@ -197,7 +197,9 @@ fun SettingsScreen(
                     onRequestEnableTunnel = { tunnelTargetHost = it },
                     onDisableTunnel = actions.onDisableDirectPublic,
                     onSetRouteOrder = actions.onSetRouteOrder,
-                    onRequestForget = { forgetTarget = it.envId to (linkedMachine?.name ?: it.envId) }
+                    onRequestForget = { forgetTarget = it.envId to (linkedMachine?.name ?: it.envId) },
+                    onFetchRetiredIntents = actions.onFetchRetiredIntents,
+                    onDiscardRetiredIntents = actions.onDiscardRetiredIntents
                 )
             }
         }
