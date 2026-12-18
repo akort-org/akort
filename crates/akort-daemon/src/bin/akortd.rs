@@ -22,6 +22,15 @@ use base64::Engine;
 const POOL_SHUTDOWN: Duration = Duration::from_secs(5);
 const SERVER_DRAIN: Duration = Duration::from_secs(5);
 const BRIDGE_BINARY: &str = "akort-mcp-bridge";
+const MCP_HMAC_KEY_FILE: &str = "mcp.hmac.key";
+#[cfg(unix)]
+const SHIM_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(unix)]
+const BOOT_SHIM_REAP_BUDGET: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const OPERATOR_STOP_SHIM_BUDGET: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const SHIM_SWEEP_CONCURRENCY: usize = 8;
 
 #[cfg(feature = "dev-insecure-plaintext")]
 const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--listen-tls 0.0.0.0:50443] [--seed-atlas] \
@@ -64,6 +73,7 @@ struct Args {
     allow_uncontained_local_workers: bool,
     workspaces: Vec<(String, PathBuf)>,
     mcp_bridge: Option<McpBridge>,
+    shim_binary: Option<PathBuf>,
     adapter_bins: Vec<(String, PathBuf)>,
     route_endpoints: BTreeMap<String, AccountEndpoint>,
     forge_tokens: BTreeMap<String, SecretRef>,
@@ -155,6 +165,543 @@ fn normalize_bridge(bridge: McpBridge) -> Result<McpBridge, String> {
     })
 }
 
+/// Loads or creates the persisted owner-only 32-byte MCP HMAC key in `state_dir`, refusing symlinks.
+fn load_or_create_mcp_hmac_key(
+    state_dir: &std::path::Path,
+) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    use rand::TryRngCore;
+    use std::io::Read;
+
+    let path = state_dir.join(MCP_HMAC_KEY_FILE);
+    #[cfg(unix)]
+    {
+        use rustix::fs::{FileType, Mode, OFlags};
+        use rustix::io::Errno;
+        use rustix::process::{Uid, geteuid};
+
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "MCP HMAC key {} must not be a symlink",
+                path.display()
+            ));
+        }
+        match rustix::fs::open(
+            &path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let stat = rustix::fs::fstat(&fd)
+                    .map_err(|err| format!("stat {}: {err}", path.display()))?;
+                if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                    return Err(format!(
+                        "MCP HMAC key {} must be a regular file",
+                        path.display()
+                    ));
+                }
+                if Uid::from_raw(stat.st_uid) != geteuid() {
+                    return Err(format!(
+                        "MCP HMAC key {} must be owned by the current user",
+                        path.display()
+                    ));
+                }
+                if stat.st_mode & 0o077 != 0 {
+                    return Err(format!(
+                        "MCP HMAC key {} must be mode 0600 (not group- or world-accessible)",
+                        path.display()
+                    ));
+                }
+                let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(33));
+                std::fs::File::from(fd)
+                    .take(33)
+                    .read_to_end(&mut buf)
+                    .map_err(|err| format!("read {}: {err}", path.display()))?;
+                let raw: [u8; 32] = buf.as_slice().try_into().map_err(|_| {
+                    format!(
+                        "MCP HMAC key {} must be 32 bytes (got {})",
+                        path.display(),
+                        buf.len()
+                    )
+                })?;
+                return Ok(zeroize::Zeroizing::new(raw));
+            }
+            Err(Errno::NOENT) => {}
+            Err(Errno::LOOP | Errno::MLINK) => {
+                return Err(format!(
+                    "MCP HMAC key {} must not be a symlink",
+                    path.display()
+                ));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "open {}: {}",
+                    path.display(),
+                    std::io::Error::from(err)
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(format!(
+                        "MCP HMAC key {} must be a regular file, not a symlink",
+                        path.display()
+                    ));
+                }
+                let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(33));
+                std::fs::File::open(&path)
+                    .map_err(|err| format!("open {}: {err}", path.display()))?
+                    .take(33)
+                    .read_to_end(&mut buf)
+                    .map_err(|err| format!("read {}: {err}", path.display()))?;
+                let raw: [u8; 32] = buf.as_slice().try_into().map_err(|_| {
+                    format!(
+                        "MCP HMAC key {} must be 32 bytes (got {})",
+                        path.display(),
+                        buf.len()
+                    )
+                })?;
+                return Ok(zeroize::Zeroizing::new(raw));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("stat {}: {err}", path.display())),
+        }
+    }
+
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng
+        .try_fill_bytes(key.as_mut())
+        .map_err(|err| format!("os csprng failed: {err}"))?;
+    akort_daemon::ipc::write_private_file(state_dir, MCP_HMAC_KEY_FILE, key.as_slice())
+        .map_err(|err| format!("persist {}: {err}", path.display()))?;
+    Ok(key)
+}
+
+/// Resolves `AKORT_SHIM_BIN` (invalid is an error) or falls back to a sibling `akort-shim` next to `exe`.
+#[cfg(unix)]
+fn resolve_shim_binary(
+    explicit: Option<&std::path::Path>,
+    exe: &std::path::Path,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(program) = explicit {
+        let invalid =
+            |why: &str| format!("{}: {} {why}", akort_shim::ENV_SHIM_BIN, program.display());
+        if program.as_os_str().is_empty() {
+            return Err(format!(
+                "{}: must be the path of an existing, executable {}",
+                akort_shim::ENV_SHIM_BIN,
+                akort_shim::BINARY_NAME
+            ));
+        }
+        let bare = program.components().count() == 1 && !program.is_absolute();
+        let found = if bare {
+            std::env::var_os("PATH")
+                .and_then(|paths| {
+                    std::env::split_paths(&paths)
+                        .map(|dir| dir.join(program))
+                        .find(|candidate| is_executable_file(candidate))
+                })
+                .ok_or_else(|| {
+                    invalid(&format!(
+                        "was not found as an executable {} on PATH",
+                        akort_shim::BINARY_NAME
+                    ))
+                })?
+        } else {
+            program.to_path_buf()
+        };
+        let canonical = std::fs::canonicalize(&found).map_err(|err| {
+            invalid(&format!(
+                "is not a valid {}: {err}",
+                akort_shim::BINARY_NAME
+            ))
+        })?;
+        if !is_executable_file(&canonical) {
+            return Err(invalid(&format!(
+                "must be an existing, executable {}",
+                akort_shim::BINARY_NAME
+            )));
+        }
+        return Ok(Some(canonical));
+    }
+    let Some(sibling) = exe.parent().map(|dir| dir.join(akort_shim::BINARY_NAME)) else {
+        return Ok(None);
+    };
+    let Ok(canonical) = std::fs::canonicalize(&sibling) else {
+        return Ok(None);
+    };
+    Ok(is_executable_file(&canonical).then_some(canonical))
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum ShimCallError {
+    Stale,
+    Timeout,
+    Other(String),
+}
+
+#[cfg(unix)]
+fn is_stale_shim_io(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+    )
+}
+
+#[cfg(unix)]
+fn is_shim_socket_file(path: &std::path::Path) -> Option<bool> {
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Some(!meta.file_type().is_symlink() && meta.file_type().is_socket()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(false),
+    }
+}
+
+#[cfg(unix)]
+async fn shim_inspect_bounded(
+    socket: &std::path::Path,
+    timeout: Duration,
+) -> Result<akort_shim::StatusInfo, ShimCallError> {
+    match tokio::time::timeout(timeout, akort_shim::client::ShimClient::inspect(socket)).await {
+        Ok(Ok(status)) => Ok(status),
+        Ok(Err(akort_shim::ShimError::Io(err))) if is_stale_shim_io(err.kind()) => {
+            Err(ShimCallError::Stale)
+        }
+        Ok(Err(err)) => Err(ShimCallError::Other(err.to_string())),
+        Err(_) => Err(ShimCallError::Timeout),
+    }
+}
+
+#[cfg(unix)]
+async fn shim_admin_shutdown_bounded(
+    socket: &std::path::Path,
+    timeout: Duration,
+) -> Result<(), ShimCallError> {
+    use std::io::ErrorKind;
+    match tokio::time::timeout(
+        timeout,
+        akort_shim::client::ShimClient::admin_shutdown(socket),
+    )
+    .await
+    {
+        // A shim may exit immediately on AdminShutdown before flushing a complete reply frame.
+        Ok(Ok(())) | Ok(Err(akort_shim::ShimError::UnexpectedEof)) => Ok(()),
+        Ok(Err(akort_shim::ShimError::Io(err)))
+            if matches!(
+                err.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+            ) =>
+        {
+            Ok(())
+        }
+        Ok(Err(akort_shim::ShimError::Io(err))) if is_stale_shim_io(err.kind()) => {
+            Err(ShimCallError::Stale)
+        }
+        Ok(Err(err)) => Err(ShimCallError::Other(err.to_string())),
+        Err(_) => Err(ShimCallError::Timeout),
+    }
+}
+
+#[cfg(unix)]
+fn preserved_shim_ids(
+    handles: &[akort_daemon::harness::session_store::SessionHandle],
+) -> std::collections::BTreeSet<akort_shim::ShimId> {
+    use akort_daemon::harness::session_store::HandleState;
+    handles
+        .iter()
+        .filter(|handle| {
+            matches!(
+                handle.state,
+                HandleState::Warm
+                    | HandleState::Hibernating
+                    | HandleState::Resuming
+                    | HandleState::RecoveryHold
+            )
+        })
+        .filter_map(|handle| handle.control_channel_uri.as_deref())
+        .filter_map(|uri| akort_shim::parse_shim_uri(uri).ok())
+        .collect()
+}
+
+#[cfg(unix)]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ShimReapSummary {
+    preserved: usize,
+    skipped_inherit: usize,
+    reaped: usize,
+    unlinked_stale: usize,
+    failed: usize,
+    timed_out: bool,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+enum ReapOutcome {
+    SkippedInherit,
+    Reaped,
+    UnlinkedStale,
+    Failed,
+}
+
+#[cfg(unix)]
+async fn reap_orphan_shims_with(
+    state_dir: &std::path::Path,
+    preserved: &std::collections::BTreeSet<akort_shim::ShimId>,
+    total_budget: Duration,
+    rpc_timeout: Duration,
+) -> ShimReapSummary {
+    let shims_dir = state_dir.join(akort_shim::SHIMS_DIR);
+    let sockets = match akort_shim::client::ShimClient::list(&shims_dir) {
+        Ok(sockets) => sockets,
+        Err(error) => {
+            tracing::warn!(%error, dir = %shims_dir.display(), "cannot list shim sockets during boot reap");
+            return ShimReapSummary::default();
+        }
+    };
+    let deadline = tokio::time::Instant::now() + total_budget;
+    let mut summary = ShimReapSummary::default();
+    let sem = Arc::new(tokio::sync::Semaphore::new(SHIM_SWEEP_CONCURRENCY));
+    let mut tasks = tokio::task::JoinSet::new();
+    for socket in sockets {
+        let shim_id = socket
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| akort_shim::ShimId::parse(stem).ok());
+        if shim_id.as_ref().is_some_and(|id| preserved.contains(id)) {
+            summary.preserved += 1;
+            continue;
+        }
+        match is_shim_socket_file(&socket) {
+            None => continue,
+            Some(false) => {
+                tracing::warn!(socket = %socket.display(), "skipping non-socket entry in shims dir");
+                continue;
+            }
+            Some(true) => {}
+        }
+        let permit = match tokio::time::timeout_at(deadline, sem.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => break,
+            Err(_) => {
+                summary.timed_out = true;
+                break;
+            }
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            summary.timed_out = true;
+            break;
+        }
+        let inspect_timeout = remaining.min(rpc_timeout);
+        tasks.spawn(async move {
+            let _permit = permit;
+            match shim_inspect_bounded(&socket, inspect_timeout).await {
+                Ok(status) if status.mode == akort_shim::StdioMode::Inherit => {
+                    ReapOutcome::SkippedInherit
+                }
+                Ok(_) => {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return ReapOutcome::Failed;
+                    }
+                    match shim_admin_shutdown_bounded(&socket, remaining.min(rpc_timeout)).await {
+                        Ok(()) => ReapOutcome::Reaped,
+                        Err(ShimCallError::Stale) => {
+                            let _ = std::fs::remove_file(&socket);
+                            ReapOutcome::UnlinkedStale
+                        }
+                        Err(error) => {
+                            tracing::warn!(socket = %socket.display(), ?error, "orphan Pipe shim shutdown failed");
+                            ReapOutcome::Failed
+                        }
+                    }
+                }
+                Err(ShimCallError::Stale) => {
+                    let _ = std::fs::remove_file(&socket);
+                    ReapOutcome::UnlinkedStale
+                }
+                Err(error) => {
+                    tracing::warn!(socket = %socket.display(), ?error, "shim inspect failed during boot reap");
+                    ReapOutcome::Failed
+                }
+            }
+        });
+    }
+    let drain = async {
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(ReapOutcome::SkippedInherit) => summary.skipped_inherit += 1,
+                Ok(ReapOutcome::Reaped) => summary.reaped += 1,
+                Ok(ReapOutcome::UnlinkedStale) => summary.unlinked_stale += 1,
+                Ok(ReapOutcome::Failed) | Err(_) => summary.failed += 1,
+            }
+        }
+    };
+    if tokio::time::timeout_at(deadline, drain).await.is_err() {
+        tasks.abort_all();
+        summary.timed_out = true;
+    }
+    if summary.timed_out {
+        tracing::warn!(
+            preserved = summary.preserved,
+            skipped_inherit = summary.skipped_inherit,
+            reaped = summary.reaped,
+            unlinked_stale = summary.unlinked_stale,
+            failed = summary.failed,
+            budget_secs = total_budget.as_secs(),
+            "boot orphan shim reap exceeded its time budget"
+        );
+    }
+    summary
+}
+
+#[cfg(unix)]
+async fn reap_orphan_shims_on_boot(
+    daemon: &AkortDaemon,
+    state_dir: &std::path::Path,
+) -> Result<ShimReapSummary, String> {
+    let handles = daemon
+        .query_ledger(|sql| {
+            akort_daemon::harness::session_store::list(sql, None)
+                .map_err(|error| akort_daemon::error::DaemonError::Invalid(error.to_string()))
+        })
+        .await
+        .map_err(|status| {
+            format!(
+                "orphan shim reap failed to read session handles: {}",
+                status.message()
+            )
+        })?;
+    let preserved = preserved_shim_ids(&handles);
+    Ok(reap_orphan_shims_with(
+        state_dir,
+        &preserved,
+        BOOT_SHIM_REAP_BUDGET,
+        SHIM_RPC_TIMEOUT,
+    )
+    .await)
+}
+
+#[cfg(unix)]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ShimSweepSummary {
+    swept: usize,
+    unlinked_stale: usize,
+    failed: usize,
+    timed_out: bool,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+enum SweepOutcome {
+    Swept,
+    UnlinkedStale,
+    Failed,
+}
+
+#[cfg(unix)]
+async fn sweep_shims_on_operator_stop_with(
+    state_dir: &std::path::Path,
+    total_budget: Duration,
+    rpc_timeout: Duration,
+) -> ShimSweepSummary {
+    let shims_dir = state_dir.join(akort_shim::SHIMS_DIR);
+    let sockets = match akort_shim::client::ShimClient::list(&shims_dir) {
+        Ok(sockets) => sockets,
+        Err(error) => {
+            tracing::warn!(%error, dir = %shims_dir.display(), "cannot list shim sockets during operator stop");
+            return ShimSweepSummary::default();
+        }
+    };
+    if sockets.is_empty() {
+        return ShimSweepSummary::default();
+    }
+    let deadline = tokio::time::Instant::now() + total_budget;
+    let sem = Arc::new(tokio::sync::Semaphore::new(SHIM_SWEEP_CONCURRENCY));
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut summary = ShimSweepSummary::default();
+    for socket in sockets {
+        match is_shim_socket_file(&socket) {
+            None => continue,
+            Some(false) => {
+                tracing::warn!(socket = %socket.display(), "skipping non-socket entry during operator stop");
+                continue;
+            }
+            Some(true) => {}
+        }
+        let permit = match tokio::time::timeout_at(deadline, sem.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => break,
+            Err(_) => {
+                summary.timed_out = true;
+                break;
+            }
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            summary.timed_out = true;
+            break;
+        }
+        let call_timeout = remaining.min(rpc_timeout);
+        tasks.spawn(async move {
+            let _permit = permit;
+            match shim_admin_shutdown_bounded(&socket, call_timeout).await {
+                Ok(()) => SweepOutcome::Swept,
+                Err(ShimCallError::Stale) => {
+                    let _ = std::fs::remove_file(&socket);
+                    SweepOutcome::UnlinkedStale
+                }
+                Err(error) => {
+                    tracing::warn!(socket = %socket.display(), ?error, "operator-stop shim shutdown failed");
+                    SweepOutcome::Failed
+                }
+            }
+        });
+    }
+    let drain = async {
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(SweepOutcome::Swept) => summary.swept += 1,
+                Ok(SweepOutcome::UnlinkedStale) => summary.unlinked_stale += 1,
+                Ok(SweepOutcome::Failed) | Err(_) => summary.failed += 1,
+            }
+        }
+    };
+    if tokio::time::timeout_at(deadline, drain).await.is_err() {
+        tasks.abort_all();
+        summary.timed_out = true;
+        tracing::warn!(
+            swept = summary.swept,
+            unlinked_stale = summary.unlinked_stale,
+            failed = summary.failed,
+            "operator-stop shim sweep exhausted its budget"
+        );
+    } else if summary.swept + summary.unlinked_stale + summary.failed > 0 {
+        tracing::info!(
+            swept = summary.swept,
+            unlinked_stale = summary.unlinked_stale,
+            failed = summary.failed,
+            "operator-stop shim sweep finished"
+        );
+    }
+    summary
+}
+
+#[cfg(unix)]
+async fn sweep_shims_on_operator_stop(
+    state_dir: &std::path::Path,
+    total_budget: Duration,
+) -> ShimSweepSummary {
+    sweep_shims_on_operator_stop_with(state_dir, total_budget, SHIM_RPC_TIMEOUT).await
+}
+
 /// Mode 2 serves paired clients' commits, so it opens only after boot reconciliation succeeded.
 async fn boot_then_mode2<T>(
     daemon: &Arc<AkortDaemon>,
@@ -202,6 +749,7 @@ async fn drain_boot_failure(
     agent_sockets: &akort_daemon::harness::agent_sockets::AgentSockets,
     mcp_gateway: &akort_daemon::mcp::McpGateway,
     mcp_drain_consumer: akort_daemon::harness::McpDrainConsumer,
+    turn_ledger: &akort_daemon::harness::settle::TurnLedger,
     mesh_sweep: tokio::task::JoinHandle<()>,
 ) {
     let now = tokio::time::Instant::now();
@@ -218,6 +766,7 @@ async fn drain_boot_failure(
         .shutdown(tokio::time::Instant::now() + POOL_SHUTDOWN)
         .await;
     mcp_drain_consumer.stop().await;
+    turn_ledger.flush_durably().await;
     daemon.shutdown();
     let _ = mesh_sweep.await;
 }
@@ -573,6 +1122,7 @@ fn adapter_configs(args: &Args) -> Result<AdapterConfigs, String> {
     configs.claude.containment = containment.clone();
     configs.claude.egress_proxy = true;
     configs.claude.bridge_path = bridge_path.clone();
+    configs.claude.shim_binary = args.shim_binary.clone();
     configs.acp.state_dir = Some(state_dir.clone());
     configs.acp.mcp_bridge = args.mcp_bridge.clone();
     configs.codex.state_dir = state_dir.join("codex");
@@ -581,12 +1131,14 @@ fn adapter_configs(args: &Args) -> Result<AdapterConfigs, String> {
     configs.codex.containment = containment.clone();
     configs.codex.egress_proxy = true;
     configs.codex.bridge_path = bridge_path.clone();
+    configs.codex.shim_binary = args.shim_binary.clone();
     configs.opencode.state_dir = state_dir.join("opencode");
     configs.opencode.daemon_state_dir = Some(state_dir.clone());
     configs.opencode.mcp_bridge = args.mcp_bridge.clone();
     configs.opencode.containment = containment;
     configs.opencode.egress_proxy = true;
     configs.opencode.bridge_path = bridge_path;
+    configs.opencode.shim_binary = args.shim_binary.clone();
     configs.local_v1.state_dir = Some(state_dir.clone());
     for (adapter, binary) in &args.adapter_bins {
         let slot = match adapter.as_str() {
@@ -686,6 +1238,10 @@ fn parse(
         })
         .transpose()?
         .filter(|command| !command.is_empty());
+    #[cfg(unix)]
+    let shim_binary = env(akort_shim::ENV_SHIM_BIN).map(PathBuf::from);
+    #[cfg(not(unix))]
+    let shim_binary = None;
     let mut bridge_args = Vec::new();
     let mut adapter_bins = Vec::new();
     let mut route_endpoints = BTreeMap::new();
@@ -854,6 +1410,7 @@ fn parse(
         allow_uncontained_local_workers,
         workspaces,
         mcp_bridge,
+        shim_binary,
         adapter_bins,
         route_endpoints,
         forge_tokens,
@@ -921,6 +1478,10 @@ async fn main() -> ExitCode {
                 args.mcp_bridge = sibling_bridge(&install_path);
             }
             args.mcp_bridge = args.mcp_bridge.take().map(normalize_bridge).transpose()?;
+            #[cfg(unix)]
+            {
+                args.shim_binary = resolve_shim_binary(args.shim_binary.as_deref(), &install_path)?;
+            }
             Ok(args)
         })
         .and_then(|args| adapter_configs(&args).map(|configs| (args, configs)))
@@ -934,6 +1495,14 @@ async fn main() -> ExitCode {
     if adapter_configs.claude.mcp_bridge.is_none() {
         tracing::warn!(
             "no --mcp-bridge / {MCP_BRIDGE_ENV} and no {BRIDGE_BINARY} next to akortd: claude sessions refuse to launch"
+        );
+    }
+    #[cfg(unix)]
+    if adapter_configs.claude.shim_binary.is_none() {
+        tracing::warn!(
+            "no {} and no {} next to akortd: falling back to legacy direct mode without daemon-restart worker continuity",
+            akort_shim::ENV_SHIM_BIN,
+            akort_shim::BINARY_NAME
         );
     }
     match run(args, adapter_configs, install_path).await {
@@ -1177,17 +1746,31 @@ impl UpdateRuntime {
         requested
     }
 
-    /// Lets in-flight turns finish (`WaitActiveTurns` only), then checkpoints every live per-session runtime.
+    #[cfg(unix)]
+    fn should_sweep_shims_on_stop(&self, restart: Option<&std::path::Path>) -> bool {
+        self.operator_shutdown
+            .load(std::sync::atomic::Ordering::Acquire)
+            && restart.is_none()
+            && !self.activating()
+    }
+
+    /// Lets in-flight per-session turns finish (`WaitActiveTurns` only), skipping reconnectable hosted turns.
     async fn hibernate_for_update(
         &self,
         mode: akort_daemon::v1::UpdateDrainMode,
         candidates: &akort_daemon::daemon::UpdateResumeCandidates,
         deadline: tokio::time::Instant,
     ) {
+        let per_session_agents: std::collections::BTreeSet<String> = candidates
+            .per_session
+            .iter()
+            .map(|key| key.agent_id.clone())
+            .collect();
         if mode != akort_daemon::v1::UpdateDrainMode::HibernateNow
+            && !per_session_agents.is_empty()
             && !self
                 .daemon
-                .wait_turns_settled(&candidates.agent_ids(), deadline)
+                .wait_turns_settled(&per_session_agents, deadline)
                 .await
         {
             tracing::warn!("active turns outlived the update drain grace; hibernating anyway");
@@ -1471,8 +2054,8 @@ async fn run(
             )));
         }
     };
-    let mcp_authority = match akort_daemon::mcp::McpTokenAuthority::new() {
-        Ok(authority) => std::sync::Arc::new(authority),
+    let mcp_authority = match load_or_create_mcp_hmac_key(&args.state_dir) {
+        Ok(key) => std::sync::Arc::new(akort_daemon::mcp::McpTokenAuthority::from_key(*key)),
         Err(error) => {
             daemon.shutdown();
             return Err(StartupError::Failed(format!(
@@ -1620,6 +2203,8 @@ async fn run(
             .reconcile_on_boot()
             .await
             .map_err(|error| format!("hibernation boot reconciliation failed: {error}"))?;
+        #[cfg(unix)]
+        let shim_reap = reap_orphan_shims_on_boot(&daemon, &args.state_dir).await?;
         akort_daemon::maintenance::boot_pass(&daemon, &verify_config)
             .await
             .map_err(|error| format!("maintenance boot pass failed: {error}"))?;
@@ -1644,6 +2229,20 @@ async fn run(
                     .map_err(|error| format!("--mesh-lanes: {error}"))?,
             );
         }
+        #[cfg(unix)]
+        tracing::info!(
+            adopted,
+            settled = settled.len(),
+            recovered_moves,
+            shims_preserved = shim_reap.preserved,
+            shims_skipped_inherit = shim_reap.skipped_inherit,
+            shims_reaped = shim_reap.reaped,
+            shims_unlinked_stale = shim_reap.unlinked_stale,
+            shims_failed = shim_reap.failed,
+            shims_timed_out = shim_reap.timed_out,
+            "boot reconciliation"
+        );
+        #[cfg(not(unix))]
         tracing::info!(
             adopted,
             settled = settled.len(),
@@ -1671,6 +2270,7 @@ async fn run(
                 &agent_sockets,
                 &mcp_gateway,
                 mcp_drain_consumer,
+                &turn_ledger,
                 mesh_sweep,
             )
             .await;
@@ -1881,6 +2481,7 @@ async fn run(
             _ = &mut activation_dispatcher => dispatcher_done = true,
         }
     }
+    turn_ledger.flush_durably().await;
     daemon.shutdown();
     let _ = tokio::join!(
         verify_worker,
@@ -1898,8 +2499,13 @@ async fn run(
     }
     signal_task.abort();
     let _ = signal_task.await;
+    let restart = update_runtime.take_restart();
+    #[cfg(unix)]
+    if update_runtime.should_sweep_shims_on_stop(restart.as_deref()) {
+        sweep_shims_on_operator_stop(&args.state_dir, OPERATOR_STOP_SHIM_BUDGET).await;
+    }
     match failure.take() {
-        None => Ok(update_runtime.take_restart()),
+        None => Ok(restart),
         Some(error) => Err(StartupError::Failed(format!("akortd: {error}"))),
     }
 }
@@ -2437,12 +3043,14 @@ mod tests {
         );
         assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
 
+        let turn_ledger = akort_daemon::harness::settle::TurnLedger::new(daemon.clone());
         drain_boot_failure(
             &daemon,
             &hibernator,
             &agent_sockets,
             &gateway,
             drain_consumer,
+            &turn_ledger,
             mesh_sweep,
         )
         .await;
@@ -3601,5 +4209,619 @@ mod tests {
         }
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_hmac_key_persists_0600_reloads_and_refuses_symlinks_and_bad_modes() {
+        let dir = temp_state_dir("mcp-hmac");
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir).with_atlas_seed()).unwrap();
+        let key1 = load_or_create_mcp_hmac_key(&dir).expect("create key");
+        let key_path = dir.join(MCP_HMAC_KEY_FILE);
+        assert!(key_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&key_path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "MCP HMAC key must be mode 0600");
+        }
+        let key2 = load_or_create_mcp_hmac_key(&dir).expect("reload key");
+        assert_eq!(*key1, *key2, "key persists across restarts");
+
+        let auth1 = akort_daemon::mcp::McpTokenAuthority::from_key(*key1);
+        let auth2 = akort_daemon::mcp::McpTokenAuthority::from_key(*key2);
+        let ephemeral = akort_daemon::mcp::McpTokenAuthority::new().expect("ephemeral");
+        let mission_id =
+            daemon.read(|state| state.internal.agents["agent-w001"].mission_id.clone());
+        let minted = auth1
+            .mint_agent_token(
+                &daemon,
+                akort_daemon::mcp::auth::MintTokenSpec {
+                    agent_id: "agent-w001".into(),
+                    role_key: "implementer".into(),
+                    mission_id,
+                    owner_epoch: 1,
+                    pin_generation: 1,
+                },
+            )
+            .await
+            .expect("mint token");
+        auth2
+            .verify_agent_token(&daemon, minted.bearer())
+            .await
+            .expect("reloaded authority verifies token minted before restart");
+        assert!(
+            ephemeral
+                .verify_agent_token(&daemon, minted.bearer())
+                .await
+                .is_err(),
+            "different key rejects token"
+        );
+
+        std::fs::write(&key_path, [0x11u8; 16]).unwrap();
+        assert!(
+            load_or_create_mcp_hmac_key(&dir).is_err(),
+            "short key fails closed"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&key_path, [0x22u8; 32]).unwrap();
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                load_or_create_mcp_hmac_key(&dir).is_err(),
+                "group/world readable key fails closed"
+            );
+
+            let real_target = dir.join("other-key");
+            std::fs::write(&real_target, [0x33u8; 32]).unwrap();
+            std::fs::set_permissions(&real_target, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::remove_file(&key_path).unwrap();
+            std::os::unix::fs::symlink(&real_target, &key_path).unwrap();
+            assert!(
+                load_or_create_mcp_hmac_key(&dir).is_err(),
+                "symlink key fails closed"
+            );
+
+            let dangling = dir.join("does-not-exist");
+            std::fs::remove_file(&key_path).unwrap();
+            std::os::unix::fs::symlink(&dangling, &key_path).unwrap();
+            assert!(
+                load_or_create_mcp_hmac_key(&dir).is_err(),
+                "dangling symlink fails closed"
+            );
+            assert!(!dangling.exists(), "dangling symlink target is not created");
+        }
+
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shim_binary_resolution_handles_env_invalid_sibling_and_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_state_dir("shim-resolve");
+        let bin_dir = dir.join("bin");
+        let empty_dir = dir.join("empty");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        let shim = bin_dir.join(akort_shim::BINARY_NAME);
+        let non_exec = dir.join("not-exec");
+        let link = dir.join("shim-link");
+        std::fs::write(&shim, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&non_exec, b"not executable").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&shim, &link).unwrap();
+        let canonical = std::fs::canonicalize(&shim).unwrap();
+
+        let exe_with_sibling = bin_dir.join("akortd");
+        let exe_without_sibling = empty_dir.join("akortd");
+
+        assert_eq!(
+            resolve_shim_binary(Some(&shim), &exe_without_sibling).unwrap(),
+            Some(canonical.clone())
+        );
+        assert_eq!(
+            resolve_shim_binary(Some(&link), &exe_without_sibling).unwrap(),
+            Some(canonical.clone())
+        );
+
+        for invalid in [
+            dir.join("missing-shim"),
+            non_exec.clone(),
+            empty_dir.clone(),
+            PathBuf::new(),
+        ] {
+            assert!(
+                resolve_shim_binary(Some(&invalid), &exe_with_sibling).is_err(),
+                "invalid explicit AKORT_SHIM_BIN must fail: {}",
+                invalid.display()
+            );
+        }
+
+        assert_eq!(
+            resolve_shim_binary(None, &exe_with_sibling).unwrap(),
+            Some(canonical.clone()),
+            "sibling akort-shim is discovered when env is unset"
+        );
+        assert_eq!(
+            resolve_shim_binary(None, &exe_without_sibling).unwrap(),
+            None,
+            "missing sibling falls back to legacy direct mode"
+        );
+
+        let non_exec_sibling = empty_dir.join(akort_shim::BINARY_NAME);
+        std::fs::write(&non_exec_sibling, b"plain").unwrap();
+        std::fs::set_permissions(&non_exec_sibling, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert_eq!(
+            resolve_shim_binary(None, &exe_without_sibling).unwrap(),
+            None,
+            "non-executable sibling is ignored"
+        );
+
+        let parsed = parse(
+            args(&["--state-dir", S_DIR]),
+            env(&[(akort_shim::ENV_SHIM_BIN, shim.to_str().unwrap())]),
+        )
+        .unwrap();
+        let resolved =
+            resolve_shim_binary(parsed.shim_binary.as_deref(), &exe_without_sibling).unwrap();
+        let configs = adapter_configs(&Args {
+            shim_binary: resolved.clone(),
+            ..parsed
+        })
+        .unwrap();
+        assert_eq!(configs.claude.shim_binary, resolved);
+        assert_eq!(configs.codex.shim_binary, resolved);
+        assert_eq!(configs.opencode.shim_binary, resolved);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn mock_handle(
+        agent_id: &str,
+        state: akort_daemon::harness::session_store::HandleState,
+        uri: Option<String>,
+    ) -> akort_daemon::harness::session_store::SessionHandle {
+        akort_daemon::harness::session_store::SessionHandle {
+            key: akort_daemon::harness::pool::SessionKey {
+                agent_id: agent_id.to_owned(),
+                harness_key: "claude".to_owned(),
+                provider_key: "anthropic".to_owned(),
+                account_key: "acct".to_owned(),
+            },
+            external_session_id: None,
+            state,
+            process_gen: 1,
+            session_gen: 1,
+            resume_attempt_id: None,
+            launch_marker: akort_daemon::harness::session_store::LaunchMarker::Running,
+            control_channel_uri: uri,
+            process_group_token: None,
+            session_bind_token: Some("tok".to_owned()),
+            last_delivered_ordinal: 0,
+            last_activity_ms: 0,
+            checkpoint_ref: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn mock_status(mode: akort_shim::StdioMode) -> akort_shim::ShimFrame {
+        akort_shim::ShimFrame::Status {
+            version: akort_shim::PROTOCOL_VERSION,
+            mode,
+            shim_pid: std::process::id(),
+            child_pid: Some(std::process::id()),
+            child_alive: true,
+            attached: false,
+            bind_token: "tok".to_owned(),
+            label: "mock".to_owned(),
+            exited: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn boot_orphan_reaper_preserves_non_terminal_skips_inherit_unlinks_stale_and_reaps_pipe()
+    {
+        use akort_daemon::harness::session_store::HandleState;
+        use akort_shim::proto::{read_client_frame, write_shim_frame};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let root = PathBuf::from(format!("/tmp/akr-{}", &id[24..]));
+        let shims_dir = root.join(akort_shim::SHIMS_DIR);
+        std::fs::create_dir_all(&shims_dir).unwrap();
+
+        let non_terminal_states = [
+            ("warm", HandleState::Warm),
+            ("hibernating", HandleState::Hibernating),
+            ("resuming", HandleState::Resuming),
+            ("hold", HandleState::RecoveryHold),
+        ];
+        let mut handles = Vec::new();
+        let preserved_hits = Arc::new(AtomicUsize::new(0));
+        let mut bg_tasks = Vec::new();
+        for (label, state) in non_terminal_states {
+            let sid = akort_shim::ShimId::new();
+            let sock = akort_shim::socket_path(&root, &sid).unwrap();
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let hits = preserved_hits.clone();
+            bg_tasks.push(tokio::spawn(async move {
+                if listener.accept().await.is_ok() {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+            handles.push(mock_handle(label, state, Some(akort_shim::shim_uri(&sid))));
+        }
+
+        let hibernated_id = akort_shim::ShimId::new();
+        let closed_id = akort_shim::ShimId::new();
+        handles.push(mock_handle(
+            "hibernated",
+            HandleState::Hibernated,
+            Some(akort_shim::shim_uri(&hibernated_id)),
+        ));
+        handles.push(mock_handle(
+            "closed",
+            HandleState::Closed,
+            Some(akort_shim::shim_uri(&closed_id)),
+        ));
+        let preserved = preserved_shim_ids(&handles);
+        assert_eq!(preserved.len(), 4);
+        assert!(!preserved.contains(&hibernated_id));
+        assert!(!preserved.contains(&closed_id));
+
+        let inherit_id = akort_shim::ShimId::new();
+        let inherit_sock = akort_shim::socket_path(&root, &inherit_id).unwrap();
+        let inherit_listener = tokio::net::UnixListener::bind(&inherit_sock).unwrap();
+        let inherit_shutdowns = Arc::new(AtomicUsize::new(0));
+        let inherit_shutdowns_task = inherit_shutdowns.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = inherit_listener.accept().await else {
+                    break;
+                };
+                match read_client_frame(&mut stream).await {
+                    Ok(Some(akort_shim::ClientFrame::Inspect)) => {
+                        let _ = write_shim_frame(
+                            &mut stream,
+                            &mock_status(akort_shim::StdioMode::Inherit),
+                        )
+                        .await;
+                    }
+                    Ok(Some(akort_shim::ClientFrame::AdminShutdown)) => {
+                        inherit_shutdowns_task.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+        }));
+
+        let pipe_sock = akort_shim::socket_path(&root, &hibernated_id).unwrap();
+        let pipe_listener = tokio::net::UnixListener::bind(&pipe_sock).unwrap();
+        let pipe_shutdowns = Arc::new(AtomicUsize::new(0));
+        let pipe_shutdowns_task = pipe_shutdowns.clone();
+        let pipe_task = tokio::spawn(async move {
+            let (mut s1, _) = pipe_listener.accept().await.unwrap();
+            assert_eq!(
+                read_client_frame(&mut s1).await.unwrap(),
+                Some(akort_shim::ClientFrame::Inspect)
+            );
+            write_shim_frame(&mut s1, &mock_status(akort_shim::StdioMode::Pipe))
+                .await
+                .unwrap();
+            let (mut s2, _) = pipe_listener.accept().await.unwrap();
+            assert_eq!(
+                read_client_frame(&mut s2).await.unwrap(),
+                Some(akort_shim::ClientFrame::AdminShutdown)
+            );
+            pipe_shutdowns_task.fetch_add(1, Ordering::SeqCst);
+            write_shim_frame(
+                &mut s2,
+                &akort_shim::ShimFrame::Exited {
+                    seq: 1,
+                    exit: akort_shim::ExitStatusInfo {
+                        code: Some(0),
+                        signal: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let eof_sock = akort_shim::socket_path(&root, &closed_id).unwrap();
+        let eof_listener = tokio::net::UnixListener::bind(&eof_sock).unwrap();
+        let eof_task = tokio::spawn(async move {
+            let (mut s1, _) = eof_listener.accept().await.unwrap();
+            assert_eq!(
+                read_client_frame(&mut s1).await.unwrap(),
+                Some(akort_shim::ClientFrame::Inspect)
+            );
+            write_shim_frame(&mut s1, &mock_status(akort_shim::StdioMode::Pipe))
+                .await
+                .unwrap();
+            let (mut s2, _) = eof_listener.accept().await.unwrap();
+            assert_eq!(
+                read_client_frame(&mut s2).await.unwrap(),
+                Some(akort_shim::ClientFrame::AdminShutdown)
+            );
+            // Mid-frame EOF (2 bytes of a 4-byte length prefix) must be treated as shutdown success.
+            let _ = s2.write_all(&[0x04, 0x00]).await;
+            drop(s2);
+        });
+
+        let stale_id = akort_shim::ShimId::new();
+        let stale_sock = akort_shim::socket_path(&root, &stale_id).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&stale_sock).unwrap());
+        assert!(stale_sock.exists());
+
+        let wedged_id = akort_shim::ShimId::new();
+        let wedged_sock = akort_shim::socket_path(&root, &wedged_id).unwrap();
+        let wedged_listener = tokio::net::UnixListener::bind(&wedged_sock).unwrap();
+        bg_tasks.push(tokio::spawn(async move {
+            let Ok((_held, _)) = wedged_listener.accept().await else {
+                return;
+            };
+            std::future::pending::<()>().await;
+        }));
+
+        let started = tokio::time::Instant::now();
+        let summary = reap_orphan_shims_with(
+            &root,
+            &preserved,
+            Duration::from_secs(2),
+            Duration::from_millis(150),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded timeout prevents wedged shim from hanging boot"
+        );
+        assert_eq!(
+            summary,
+            ShimReapSummary {
+                preserved: 4,
+                skipped_inherit: 1,
+                reaped: 2,
+                unlinked_stale: 1,
+                failed: 1,
+                timed_out: false,
+            }
+        );
+        assert_eq!(preserved_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(inherit_shutdowns.load(Ordering::SeqCst), 0);
+        assert_eq!(pipe_shutdowns.load(Ordering::SeqCst), 1);
+        assert!(!stale_sock.exists(), "stale socket was unlinked");
+
+        pipe_task.await.unwrap();
+        eof_task.await.unwrap();
+        for task in bg_tasks {
+            task.abort();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn boot_orphan_reaper_enforces_total_time_budget_across_many_wedged_shims() {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let root = PathBuf::from(format!("/tmp/akb-{}", &id[24..]));
+        let shims_dir = root.join(akort_shim::SHIMS_DIR);
+        std::fs::create_dir_all(&shims_dir).unwrap();
+
+        let mut bg_tasks = Vec::new();
+        for _ in 0..(SHIM_SWEEP_CONCURRENCY + 2) {
+            let sid = akort_shim::ShimId::new();
+            let sock = akort_shim::socket_path(&root, &sid).unwrap();
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            bg_tasks.push(tokio::spawn(async move {
+                let Ok((_held, _)) = listener.accept().await else {
+                    return;
+                };
+                std::future::pending::<()>().await;
+            }));
+        }
+
+        let started = tokio::time::Instant::now();
+        let summary = reap_orphan_shims_with(
+            &root,
+            &std::collections::BTreeSet::new(),
+            Duration::from_millis(120),
+            Duration::from_millis(500),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "total budget bounds N wedged sockets instead of waiting N/concurrency * rpc_timeout"
+        );
+        assert!(summary.timed_out);
+
+        for task in bg_tasks {
+            task.abort();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hibernate_for_update_waits_only_on_per_session_and_skips_hosted_turns() {
+        let dir = temp_state_dir("hibernate-skip-hosted");
+        let install = std::env::temp_dir().join("install").join("akortd");
+        let (runtime, _) = update_runtime(&dir, &install);
+
+        runtime
+            .daemon
+            .host(|tx| {
+                for (id, state) in [
+                    ("agent-hosted", akort_daemon::v1::AgentState::Running),
+                    ("agent-direct", akort_daemon::v1::AgentState::Running),
+                ] {
+                    tx.put(akort_daemon::v1::Agent {
+                        r#ref: Some(tx.make_ref("agents", id, 1)),
+                        state: Some(state as i32),
+                        ..Default::default()
+                    });
+                }
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let hosted_key = akort_daemon::harness::pool::SessionKey {
+            agent_id: "agent-hosted".into(),
+            harness_key: "claude".into(),
+            provider_key: "anthropic".into(),
+            account_key: "acct".into(),
+        };
+        let direct_key = akort_daemon::harness::pool::SessionKey {
+            agent_id: "agent-direct".into(),
+            harness_key: "claude".into(),
+            provider_key: "anthropic".into(),
+            account_key: "acct".into(),
+        };
+
+        let hosted_only = akort_daemon::daemon::UpdateResumeCandidates {
+            per_session: Vec::new(),
+            hosted: vec![hosted_key.clone()],
+        };
+        let started = tokio::time::Instant::now();
+        runtime
+            .hibernate_for_update(
+                akort_daemon::v1::UpdateDrainMode::WaitActiveTurns,
+                &hosted_only,
+                started + Duration::from_secs(10),
+            )
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "shim-hosted running turn must not block update restart"
+        );
+
+        let mixed = akort_daemon::daemon::UpdateResumeCandidates {
+            per_session: vec![direct_key],
+            hosted: vec![hosted_key],
+        };
+        let wait_started = tokio::time::Instant::now();
+        runtime
+            .hibernate_for_update(
+                akort_daemon::v1::UpdateDrainMode::WaitActiveTurns,
+                &mixed,
+                wait_started + Duration::from_millis(80),
+            )
+            .await;
+        assert!(
+            wait_started.elapsed() >= Duration::from_millis(70),
+            "per_session running turn still waits for the drain grace"
+        );
+
+        runtime.daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn operator_stop_sweep_gates_on_update_state_and_sweeps_within_budget() {
+        use akort_daemon::updater::activate::ActivationRuntimeHooks;
+        use akort_shim::proto::{read_client_frame, write_shim_frame};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let dir = temp_state_dir("op-stop-gate");
+        let install = std::env::temp_dir().join("install").join("akortd");
+        let (runtime, operator_shutdown) = update_runtime(&dir, &install);
+
+        assert!(!runtime.should_sweep_shims_on_stop(None));
+        operator_shutdown.store(true, Ordering::Release);
+        assert!(runtime.should_sweep_shims_on_stop(None));
+        assert!(!runtime.should_sweep_shims_on_stop(Some(&install)));
+        runtime.close_admission().await.unwrap();
+        assert!(
+            !runtime.should_sweep_shims_on_stop(None),
+            "pending update activation suppresses operator-stop shim sweep"
+        );
+        runtime.daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let root = PathBuf::from(format!("/tmp/aks-{}", &id[24..]));
+        let shims_dir = root.join(akort_shim::SHIMS_DIR);
+        std::fs::create_dir_all(&shims_dir).unwrap();
+
+        let swept_count = Arc::new(AtomicUsize::new(0));
+        let mut servers = Vec::new();
+        for mid_eof in [false, true] {
+            let sid = akort_shim::ShimId::new();
+            let sock = akort_shim::socket_path(&root, &sid).unwrap();
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let count = swept_count.clone();
+            servers.push(tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(
+                    read_client_frame(&mut stream).await.unwrap(),
+                    Some(akort_shim::ClientFrame::AdminShutdown)
+                );
+                count.fetch_add(1, Ordering::SeqCst);
+                if mid_eof {
+                    let _ = stream.write_all(&[0x01]).await;
+                } else {
+                    write_shim_frame(
+                        &mut stream,
+                        &akort_shim::ShimFrame::Exited {
+                            seq: 1,
+                            exit: akort_shim::ExitStatusInfo {
+                                code: Some(0),
+                                signal: None,
+                            },
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            }));
+        }
+
+        let stale_sock = akort_shim::socket_path(&root, &akort_shim::ShimId::new()).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&stale_sock).unwrap());
+
+        let wedged_sock = akort_shim::socket_path(&root, &akort_shim::ShimId::new()).unwrap();
+        let wedged_listener = tokio::net::UnixListener::bind(&wedged_sock).unwrap();
+        let wedged_task = tokio::spawn(async move {
+            let Ok((_held, _)) = wedged_listener.accept().await else {
+                return;
+            };
+            std::future::pending::<()>().await;
+        });
+
+        let started = tokio::time::Instant::now();
+        let summary = sweep_shims_on_operator_stop_with(
+            &root,
+            Duration::from_millis(200),
+            Duration::from_millis(120),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(summary.swept, 2);
+        assert_eq!(summary.unlinked_stale, 1);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(swept_count.load(Ordering::SeqCst), 2);
+        assert!(!stale_sock.exists());
+
+        for task in servers {
+            task.await.unwrap();
+        }
+        wedged_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

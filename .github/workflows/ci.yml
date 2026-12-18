@@ -56,7 +56,7 @@ jobs:
         run: cargo test --workspace --no-fail-fast
 
   rust-macos:
-    name: Rust macOS (daemon, bridge, client, desktop)
+    name: Rust macOS (daemon, shim, bridge, client, desktop)
     runs-on: macos-14
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,12 +72,12 @@ jobs:
         with:
           key: ci-macos-14
       - name: Clippy
-        run: cargo clippy -p akort-daemon -p akort-mcp-bridge -p akort-client -p akort-desktop --all-targets -- -D warnings
+        run: cargo clippy -p akort-daemon -p akort-shim -p akort-mcp-bridge -p akort-client -p akort-desktop --all-targets -- -D warnings
       - name: Tests
-        run: cargo test -p akort-daemon -p akort-mcp-bridge -p akort-client -p akort-desktop --no-fail-fast
+        run: cargo test -p akort-daemon -p akort-shim -p akort-mcp-bridge -p akort-client -p akort-desktop --no-fail-fast
 
   rust-windows:
-    name: Rust Windows (daemon, bridge, client, desktop)
+    name: Rust Windows (daemon, shim, bridge, client, desktop)
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,10 +95,10 @@ jobs:
           key: ci-windows-2025
       - name: Clippy
         shell: bash
-        run: cargo clippy -p akort-daemon -p akort-mcp-bridge -p akort-client -p akort-desktop --all-targets -- -D warnings
+        run: cargo clippy -p akort-daemon -p akort-shim -p akort-mcp-bridge -p akort-client -p akort-desktop --all-targets -- -D warnings
       - name: Tests
         shell: bash
-        run: cargo test -p akort-daemon -p akort-mcp-bridge -p akort-client -p akort-desktop --no-fail-fast
+        run: cargo test -p akort-daemon -p akort-shim -p akort-mcp-bridge -p akort-client -p akort-desktop --no-fail-fast
 
   coordination-server:
     name: Coordination server (actix-web)
