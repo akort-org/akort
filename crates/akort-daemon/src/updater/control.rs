@@ -1452,9 +1452,19 @@ fn clear_error_overlay(state_dir: &Path) {
     guard.handoff_publish_error = None;
 }
 
-fn clear_runtime_stage_state(state_dir: &Path) {
-    clear_error_overlay(state_dir);
-    runtime_for(state_dir).inner.lock().completed_background = None;
+/// Keeps the publish error of a handoff that is still pending, so its retry stays visible.
+fn clear_runtime_stage_state(state_dir: &Path, pending_handoff_id: Option<&str>) {
+    let rt = runtime_for(state_dir);
+    let mut guard = rt.inner.lock();
+    guard.last_error_overlay = None;
+    guard.completed_background = None;
+    if guard
+        .handoff_publish_error
+        .as_ref()
+        .is_none_or(|(_, id, _)| Some(id.as_str()) != pending_handoff_id)
+    {
+        guard.handoff_publish_error = None;
+    }
 }
 
 /// Recorded while holding the handoff lock, so a reconciliation that repairs the handoff always clears it.
@@ -1468,8 +1478,13 @@ fn record_handoff_publish_error(
         Some((committed_rev, update_id.to_owned(), message));
 }
 
-/// Publishes a committed desktop handoff unless it was already consumed, recording any failure under the lock.
-fn publish_desktop_handoff(state_dir: &Path, committed_rev: u64, record: &DesktopHandoffRecord) {
+/// Publishes a committed desktop handoff unless it was already consumed or superseded, recording any failure under the lock.
+fn publish_desktop_handoff(
+    state_dir: &Path,
+    db_path: &Path,
+    committed_rev: u64,
+    record: &DesktopHandoffRecord,
+) {
     let lock = match acquire_desktop_handoff_lock(state_dir) {
         Ok(lock) => lock,
         Err(err) => {
@@ -1482,8 +1497,14 @@ fn publish_desktop_handoff(state_dir: &Path, committed_rev: u64, record: &Deskto
             return;
         }
     };
-    let published = read_consumed_handoff_ids_locked(state_dir).and_then(|consumed| {
-        if consumed.contains(&record.update_id) {
+    // Re-checked under the lock so a slower publish can never overwrite a superseding handoff.
+    let published = read_committed_state_from_path(db_path).and_then(|committed| {
+        let still_pending = committed
+            .pending_desktop_handoff
+            .is_some_and(|h| h.update_id == record.update_id);
+        if !still_pending
+            || read_consumed_handoff_ids_locked(state_dir)?.contains(&record.update_id)
+        {
             return Ok(());
         }
         atomic_write_secure_file(
@@ -2030,16 +2051,9 @@ fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommitArm {
                 if committed.revision < committed_rev {
                     return;
                 }
-                let still_pending = committed
-                    .pending_desktop_handoff
-                    .as_ref()
-                    .is_some_and(|h| h.update_id == record.update_id);
-                if !still_pending {
-                    return;
-                }
                 let publish_dir = state_dir.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    publish_desktop_handoff(&publish_dir, committed_rev, &record);
+                    publish_desktop_handoff(&publish_dir, &db_path, committed_rev, &record);
                 })
                 .await;
             }
@@ -2078,6 +2092,10 @@ fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommitArm {
                 let _ = tokio::task::spawn_blocking(move || -> Result<(), DaemonError> {
                     let _lock = acquire_desktop_handoff_lock(&cleanup_dir)?;
                     let updates_dir = cleanup_dir.join(UPDATES_DIR_NAME);
+                    // Cancelling everything owes no file a parse, so a corrupt one cannot survive.
+                    if target_version.is_none() && committed_handoff_id.is_none() {
+                        return remove_handoff_file_locked(&updates_dir, DESKTOP_HANDOFF_FILE);
+                    }
                     let Some(rec) = read_handoff_marker_locked::<DesktopHandoffRecord>(
                         &updates_dir,
                         DESKTOP_HANDOFF_FILE,
@@ -3249,15 +3267,6 @@ pub(crate) fn cancel_update(
 
             let mut versions_to_clean = Vec::new();
             match cancelled_version.as_deref() {
-                Some(ver) if keeps_activation => {
-                    versions_to_clean.push(ver.to_owned());
-                    if state.available.as_ref().is_some_and(|c| c.version == ver) {
-                        state.available = None;
-                    }
-                    if state.staged.as_ref().is_some_and(|c| c.version == ver) {
-                        state.staged = None;
-                    }
-                }
                 None => {
                     if let Some(v) = active_version {
                         versions_to_clean.push(v);
@@ -3298,18 +3307,28 @@ pub(crate) fn cancel_update(
             versions_to_clean.sort();
             versions_to_clean.dedup();
 
-            if !keeps_activation {
+            // A surviving desktop handoff, like a surviving activation, keeps its update's phase, id and target.
+            let keeps_desktop_handoff = state.pending_desktop_handoff.is_some();
+            if !keeps_activation && !keeps_desktop_handoff {
                 state.phase = v1::UpdatePhase::Idle as i32;
                 state.progress = None;
                 state.active_update_id = None;
                 state.pending_target = None;
                 state.last_error = None;
+            }
+            if !keeps_activation {
                 state.cancel_epoch += 1;
             }
             state.revision += 1;
             settle_dropped_desktop_receipt(tx, &mut state);
             write_persisted_state(tx.sql, &state)?;
-            clear_runtime_stage_state(&state_dir);
+            clear_runtime_stage_state(
+                &state_dir,
+                state
+                    .pending_desktop_handoff
+                    .as_ref()
+                    .map(|h| h.update_id.as_str()),
+            );
 
             post_commit.arm(PostCommitJob::CleanupCancel {
                 committed_rev: state.revision,

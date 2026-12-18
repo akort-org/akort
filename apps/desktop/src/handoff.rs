@@ -300,13 +300,27 @@ pub fn apply_desktop_handoff(
         let raw = claim.read();
         (claim, raw)
     };
-    let swapped = raw.and_then(|raw| {
-        let record = DesktopHandoffRecord::parse(&raw)
-            .map_err(|e| format!("corrupt desktop handoff record: {e}"))?;
-        verify_record(ctx, &record, update_id, staged)?;
-        install_verified(ctx, &updates, &record)?;
-        Ok(record)
-    });
+    let record = match raw.and_then(|raw| {
+        DesktopHandoffRecord::parse(&raw)
+            .map_err(|e| format!("corrupt desktop handoff record: {e}"))
+    }) {
+        Ok(record) => record,
+        Err(error) => return Err(fail_claim(&updates, claim, update_id, &error)),
+    };
+    if record.update_id != update_id {
+        // A stale publish for another update; `akortd` republishes the committed one on its next reconciliation.
+        return Err(abort_claim(
+            &updates,
+            claim,
+            format!(
+                "desktop handoff {} does not match the applying update {update_id}",
+                record.update_id
+            ),
+        ));
+    }
+    let swapped = verify_record(ctx, &record, staged)
+        .and_then(|()| install_verified(ctx, &updates, &record))
+        .map(|()| record);
     match swapped {
         Ok(record) => {
             if let Err(err) = complete_claim(&updates, claim, &record.update_id) {
@@ -325,6 +339,15 @@ fn complete_claim(updates: &Path, claim: ClaimGuard, update_id: &str) -> Result<
     let _lock = acquire_handoff_lock(updates)?;
     record_consumed_locked(updates, update_id)?;
     claim.release_locked(updates)
+}
+
+fn abort_claim(updates: &Path, claim: ClaimGuard, error: String) -> HandoffError {
+    match acquire_handoff_lock(updates).and_then(|_lock| claim.release_locked(updates)) {
+        Ok(()) => HandoffError::Transient(error),
+        Err(release_err) => HandoffError::Transient(format!(
+            "{error} (and the stale claim could not be released: {release_err})"
+        )),
+    }
 }
 
 fn fail_claim(updates: &Path, claim: ClaimGuard, update_id: &str, error: &str) -> HandoffError {
@@ -348,17 +371,10 @@ fn fail_claim(updates: &Path, claim: ClaimGuard, update_id: &str, error: &str) -
 fn verify_record(
     ctx: &ApplyContext<'_>,
     record: &DesktopHandoffRecord,
-    update_id: &str,
     staged: &StagedCandidate,
 ) -> Result<(), String> {
     if record.schema_version != HANDOFF_SCHEMA_VERSION || record.daemon_disruption {
         return Err("invalid desktop handoff record schema or disruption flag".into());
-    }
-    if record.update_id != update_id {
-        return Err(format!(
-            "desktop handoff {} does not match the applying update {update_id}",
-            record.update_id
-        ));
     }
     let claimed = StagedCandidate {
         version: record.version.clone(),
@@ -720,6 +736,10 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "tar.gz extraction shells out to gzip, which Windows lacks by default"
+    )]
     fn tar_gz_artifact_is_extracted_and_swapped() {
         let archive = gzip(&tar(&[TarEntry {
             name: &format!("akort/{}", extract::DESKTOP_BINARY_NAME),
@@ -781,8 +801,7 @@ pub(crate) mod tests {
     #[test]
     fn record_mismatches_fail_closed() {
         type Mutate = fn(&mut DesktopHandoffRecord);
-        let cases: [(&str, Mutate); 9] = [
-            ("update id", |r| r.update_id = "upd-other".into()),
+        let cases: [(&str, Mutate); 8] = [
             ("schema", |r| r.schema_version = 2),
             ("disruption", |r| r.daemon_disruption = true),
             ("source sha", |r| r.source_sha = "evil".into()),
@@ -812,6 +831,31 @@ pub(crate) mod tests {
             assert!(matches!(f.apply(), Err(HandoffError::Failed(_))), "{label}");
             f.assert_failed_closed();
         }
+    }
+
+    #[test]
+    fn a_stale_handoff_for_another_update_aborts_without_failing() {
+        let f = Fixture::new("apply-stale", NEW_BINARY);
+        let mut stale = f.record.clone();
+        stale.update_id = "upd-other".into();
+        f.publish(&stale);
+        assert!(matches!(f.apply(), Err(HandoffError::Transient(e)) if e.contains("upd-other")));
+        assert_eq!(
+            f.failure(),
+            None,
+            "the applying update is never marked failed"
+        );
+        assert_eq!(f.consumed(), None);
+        assert_eq!(std::fs::read(&f.install).unwrap(), OLD_BINARY);
+        assert!(
+            !f.names()
+                .iter()
+                .any(|n| n.starts_with(CLAIM_PREFIX) || n == HANDOFF_FILE),
+            "the stale record is dropped for akortd to republish"
+        );
+
+        f.publish(&f.record);
+        assert!(matches!(f.apply(), Ok(ApplyOutcome::Swapped { .. })));
     }
 
     #[test]

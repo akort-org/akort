@@ -249,6 +249,12 @@ fn tar_padding(size: u64) -> u64 {
     (512 - size % 512) % 512
 }
 
+/// A member's data plus its block padding; a crafted size near `u64::MAX` fails closed.
+fn tar_padded(size: u64) -> Result<u64, String> {
+    size.checked_add(tar_padding(size))
+        .ok_or_else(|| "a tar member size overflows".into())
+}
+
 fn skip_tar_bytes(tar: &mut impl Read, count: u64) -> Result<(), String> {
     let skipped = std::io::copy(&mut tar.take(count), &mut std::io::sink()).map_err(io)?;
     if skipped != count {
@@ -380,7 +386,7 @@ fn copy_tar_member(
                 continue;
             }
             b'g' | b'K' => {
-                skip_tar_bytes(&mut tar, size + tar_padding(size))?;
+                skip_tar_bytes(&mut tar, tar_padded(size)?)?;
                 continue;
             }
             _ => {}
@@ -390,7 +396,7 @@ fn copy_tar_member(
             None => ustar_name(&block)?,
         };
         if safe_member_basename(&name)? != member {
-            skip_tar_bytes(&mut tar, size + tar_padding(size))?;
+            skip_tar_bytes(&mut tar, tar_padded(size)?)?;
             continue;
         }
         if typeflag != b'0' && typeflag != 0 {
@@ -740,6 +746,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "tar.gz extraction shells out to gzip, which Windows lacks by default"
+    )]
     fn tar_gz_selects_the_single_desktop_member() {
         let dir = TempDir::new("extract-tar");
         let nested = format!("akort-1.2.3/bin/{DESKTOP_BINARY_NAME}");
@@ -764,6 +774,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "tar.gz extraction shells out to gzip, which Windows lacks by default"
+    )]
     fn tar_gz_rejects_symlinks_traversal_duplicates_and_missing() {
         let dir = TempDir::new("extract-tar-bad");
         let cases: Vec<Vec<TarEntry<'_>>> = vec![
@@ -815,6 +829,28 @@ mod tests {
         }]);
         corrupt[0] ^= 1;
         assert!(extract(&dir, &gzip(&corrupt)).is_err(), "bad checksum");
+    }
+
+    #[test]
+    fn a_tar_size_near_u64_max_fails_closed() {
+        let dir = TempDir::new("extract-tar-huge");
+        for (name, typeflag) in [("global", b'g'), ("other", b'0')] {
+            let mut archive = tar(&[TarEntry {
+                name,
+                typeflag,
+                data: b"",
+            }]);
+            let header = &mut archive[..512];
+            header[124] = 0x80;
+            header[125..128].fill(0);
+            header[128..136].fill(0xff);
+            header[148..156].copy_from_slice(b"        ");
+            let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+            header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            let mut out = std::fs::File::create(dir.path().join(name)).unwrap();
+            let err = copy_tar_member(&archive[..], &mut out, DESKTOP_BINARY_NAME).unwrap_err();
+            assert!(err.contains("overflows"), "{name}: {err}");
+        }
     }
 
     #[test]

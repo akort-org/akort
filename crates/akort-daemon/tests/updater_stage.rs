@@ -2994,3 +2994,111 @@ async fn update_status_alone_reconciles_stale_handoff_state() {
     assert!(!handoff_path.exists());
     fx.daemon.shutdown();
 }
+
+#[tokio::test]
+async fn cancelling_another_version_keeps_the_pending_desktop_handoff() {
+    let fx = staged_desktop_fixture("cancel-other-version", 77).await;
+    let (signing_key, _) = test_keypair(77);
+    let newer = b"desktop-bundle-newer".to_vec();
+    *fx._server.state.manifest_bytes.lock() = build_signed_manifest(
+        &signing_key,
+        "1.8.0",
+        14,
+        &format!("{}/akort-release.tar.gz", fx._server.base_url),
+        &sha256_hex(&newer),
+        newer.len() as u64,
+    );
+    let check = fx
+        .daemon
+        .submit(
+            &fx.owner,
+            v1::CheckForUpdateRequest {
+                meta: cmd_meta(&fx.owner, fx.daemon.environment_id()),
+                manifest_url: Some(format!("{}/release-manifest.json", fx._server.base_url)),
+            },
+        )
+        .await
+        .expect("check newer");
+    assert_eq!(check.phase, Some(v1::ReceiptPhase::Completed as i32));
+    let (cid, update_id) = fx.apply(v1::UpdateApplyTarget::DesktopOnly).await;
+    let status = fx.status().await;
+    assert_eq!(
+        status.available.as_ref().map(|c| c.version.as_str()),
+        Some("1.8.0")
+    );
+    assert_eq!(
+        status.staged.as_ref().map(|c| c.version.as_str()),
+        Some(DESKTOP_VERSION)
+    );
+
+    let cancel = fx
+        .daemon
+        .submit(
+            &fx.owner,
+            v1::CancelUpdateRequest {
+                meta: cmd_meta(&fx.owner, fx.daemon.environment_id()),
+                version: Some("1.8.0".into()),
+            },
+        )
+        .await
+        .expect("cancel other version");
+    assert_eq!(cancel.phase, Some(v1::ReceiptPhase::Completed as i32));
+    wait_for_post_commit(fx.state_dir()).await;
+
+    let status = fx.status().await;
+    assert!(
+        status.available.is_none(),
+        "the cancelled version is cleared"
+    );
+    assert_eq!(status.phase, Some(v1::UpdatePhase::Applying as i32));
+    assert_eq!(status.active_update_id.as_deref(), Some(update_id.as_str()));
+    assert_eq!(
+        status.pending_target,
+        Some(v1::UpdateApplyTarget::DesktopOnly as i32)
+    );
+    assert_eq!(
+        fx.receipt_phase(&cid).await,
+        Some(v1::ReceiptPhase::Accepted as i32)
+    );
+
+    let completed = claim_desktop_handoff(fx.state_dir())
+        .await
+        .expect("claim")
+        .expect("the surviving handoff stays claimable")
+        .complete()
+        .await
+        .expect("complete");
+    assert_eq!(completed.update_id, update_id);
+    assert_eq!(completed.version, DESKTOP_VERSION);
+    let status = fx.status().await;
+    assert_eq!(status.phase, Some(v1::UpdatePhase::Idle as i32));
+    let receipt = fx.receipt(&cid).await;
+    assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Completed as i32));
+    assert_eq!(receipt.result.expect("update ref").id, update_id);
+    fx.daemon.shutdown();
+}
+
+#[tokio::test]
+async fn cancelling_everything_removes_a_corrupt_desktop_handoff() {
+    let fx = staged_desktop_fixture("cancel-corrupt", 78).await;
+    let handoff_path = fx.updates().join(DESKTOP_HANDOFF_FILE);
+    std::fs::write(&handoff_path, b"{not json").expect("plant corrupt handoff");
+    let cancel = fx
+        .daemon
+        .submit(
+            &fx.owner,
+            v1::CancelUpdateRequest {
+                meta: cmd_meta(&fx.owner, fx.daemon.environment_id()),
+                version: None,
+            },
+        )
+        .await
+        .expect("cancel");
+    assert_eq!(cancel.phase, Some(v1::ReceiptPhase::Completed as i32));
+    wait_for_post_commit(fx.state_dir()).await;
+    assert!(
+        !handoff_path.exists(),
+        "a corrupt handoff never survives a cancel"
+    );
+    fx.daemon.shutdown();
+}

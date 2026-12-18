@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use akort_client::{BackendMode, v1};
 
@@ -23,7 +23,7 @@ pub const DAEMON_BIN_ENV: &str = "AKORTD_BIN";
 const START_POLL: Duration = Duration::from_millis(100);
 const UPDATE_POLL: Duration = Duration::from_millis(500);
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
-/// After a clean exit (Windows self-update `reexec`) the successor gets this long to come up before a respawn.
+/// After a clean exit (Windows self-update `reexec`) or a released update lock, the successor gets this long to come up before a respawn.
 const REEXEC_GRACE: Duration = Duration::from_secs(5);
 const STARTUP_DEADLINE: Duration = Duration::from_secs(90);
 const UPDATE_WAIT_DEADLINE: Duration = Duration::from_secs(15 * 60);
@@ -178,6 +178,7 @@ pub trait SupervisorOps {
     fn spawn_daemon(&self, program: &Path, args: &[OsString]) -> std::io::Result<Self::Child>;
     fn child_status(&self, child: &mut Self::Child) -> ChildStatus;
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send;
+    fn now(&self) -> Instant;
     fn observe(&self, _state: SupervisorState) {}
 }
 
@@ -198,6 +199,12 @@ impl Backoff {
         self.next = (self.next * 2).min(BACKOFF_MAX);
         now
     }
+}
+
+#[derive(Debug, Default)]
+struct ReexecGrace {
+    update_held: bool,
+    until: Option<Instant>,
 }
 
 pub struct Supervisor<O: SupervisorOps> {
@@ -259,11 +266,21 @@ impl<O: SupervisorOps> Supervisor<O> {
     async fn converge(&mut self, deadlines: Option<(Duration, Duration)>) -> Result<(), String> {
         self.set(SupervisorState::Probing);
         let (mut started, mut waited_update) = (Duration::ZERO, Duration::ZERO);
-        let mut reexec_grace = Duration::ZERO;
+        let mut grace = ReexecGrace::default();
+        let mut last = self.ops.now();
         loop {
             if self.ops.probe_health().await.is_ok() {
                 self.attached();
                 return Ok(());
+            }
+            // Wall-clock time, so slow health probes count against the deadlines too.
+            let now = self.ops.now();
+            let elapsed = now.saturating_duration_since(last);
+            last = now;
+            if self.state == SupervisorState::WaitingForUpdate {
+                waited_update += elapsed;
+            } else {
+                started += elapsed;
             }
             if let Some((start_limit, update_limit)) = deadlines {
                 if started >= start_limit {
@@ -277,19 +294,15 @@ impl<O: SupervisorOps> Supervisor<O> {
                     ));
                 }
             }
-            let pause = self.next_pause(&mut reexec_grace);
+            let pause = self.next_pause(&mut grace, now);
             self.ops.sleep(pause).await;
-            if self.state == SupervisorState::WaitingForUpdate {
-                waited_update += pause;
-            } else {
-                started += pause;
-            }
         }
     }
 
-    fn next_pause(&mut self, reexec_grace: &mut Duration) -> Duration {
+    fn next_pause(&mut self, grace: &mut ReexecGrace, now: Instant) -> Duration {
         match self.ops.probe_update_lock() {
             Ok(UpdateLockProbe::ActiveUpdateHeld) => {
+                grace.update_held = true;
                 self.set(SupervisorState::WaitingForUpdate);
                 return UPDATE_POLL;
             }
@@ -298,7 +311,14 @@ impl<O: SupervisorOps> Supervisor<O> {
                 self.set(SupervisorState::WaitingForUpdate);
                 return UPDATE_POLL;
             }
-            Ok(UpdateLockProbe::Clear | UpdateLockProbe::InterruptedUpdate) => {}
+            // A released lock means the updated daemon is re-executing, even one we only attached to.
+            Ok(UpdateLockProbe::Clear) => {
+                if std::mem::take(&mut grace.update_held) {
+                    grace.until = Some(now + REEXEC_GRACE);
+                }
+            }
+            // Boot recovery needs `akortd` launched promptly.
+            Ok(UpdateLockProbe::InterruptedUpdate) => grace.update_held = false,
         }
         let status = self.child.as_mut().map(|c| self.ops.child_status(c));
         match status {
@@ -308,7 +328,7 @@ impl<O: SupervisorOps> Supervisor<O> {
             }
             Some(ChildStatus::Exited { success: true }) => {
                 self.child = None;
-                *reexec_grace = REEXEC_GRACE;
+                grace.until = Some(now + REEXEC_GRACE);
                 self.set(SupervisorState::Starting);
                 START_POLL
             }
@@ -317,8 +337,7 @@ impl<O: SupervisorOps> Supervisor<O> {
                 self.set(SupervisorState::Backoff);
                 self.backoff.take()
             }
-            None if !reexec_grace.is_zero() => {
-                *reexec_grace = reexec_grace.saturating_sub(START_POLL);
+            None if grace.until.is_some_and(|until| now < until) => {
                 self.set(SupervisorState::Starting);
                 START_POLL
             }
@@ -497,6 +516,10 @@ impl SupervisorOps for SystemSupervisorOps {
     async fn sleep(&self, duration: Duration) {
         tokio::time::sleep(duration).await;
     }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// Supervises local IPC backends only; remote and Shadow modes return `None` without touching any daemon.
@@ -546,12 +569,15 @@ mod tests {
         states: Vec<SupervisorState>,
         statuses: Vec<v1::UpdateStatus>,
         status_calls: usize,
+        clock: Duration,
+        probe_cost: Duration,
     }
 
     type Script = Box<dyn FnMut(&mut World) + Send>;
 
     #[derive(Clone)]
     struct Fake {
+        epoch: Instant,
         world: Arc<Mutex<World>>,
         on_sleep: Arc<Mutex<Script>>,
         on_spawn: Arc<Mutex<Script>>,
@@ -563,6 +589,7 @@ mod tests {
             on_sleep: impl FnMut(&mut World) + Send + 'static,
         ) -> Self {
             Self {
+                epoch: Instant::now(),
                 world: Arc::default(),
                 on_sleep: Arc::new(Mutex::new(Box::new(on_sleep))),
                 on_spawn: Arc::new(Mutex::new(Box::new(on_spawn))),
@@ -599,7 +626,10 @@ mod tests {
         }
 
         async fn probe_health(&self) -> Result<(), String> {
-            if self.world().healthy {
+            let mut world = self.world();
+            let cost = world.probe_cost;
+            world.clock += cost;
+            if world.healthy {
                 Ok(())
             } else {
                 Err("down".into())
@@ -637,7 +667,12 @@ mod tests {
                 .copied()
                 .unwrap_or(SupervisorState::Probing);
             world.sleeps.push((state, duration));
+            world.clock += duration;
             (self.on_sleep.lock().unwrap())(&mut world);
+        }
+
+        fn now(&self) -> Instant {
+            self.epoch + self.world().clock
         }
 
         fn observe(&self, state: SupervisorState) {
@@ -831,6 +866,58 @@ mod tests {
             1,
             "a running child is not respawned"
         );
+    }
+
+    #[test]
+    fn slow_health_probes_count_against_the_startup_deadline() {
+        let fake = Fake::new(|_| {}, |_| {});
+        fake.world().probe_cost = PROBE_TIMEOUT;
+        let err = block_on(fake.supervisor(false).ensure_ready()).unwrap_err();
+        assert!(err.contains("did not become ready"), "{err}");
+        let world = fake.world();
+        let per_round = PROBE_TIMEOUT + START_POLL;
+        assert!(world.clock >= STARTUP_DEADLINE, "{:?}", world.clock);
+        assert!(
+            world.clock <= STARTUP_DEADLINE + per_round,
+            "gave up {:?} past the deadline",
+            world.clock - STARTUP_DEADLINE
+        );
+    }
+
+    #[test]
+    fn a_released_update_lock_gives_an_attached_daemon_a_reexec_grace() {
+        let fake = Fake::new(
+            |_| panic!("must not race the re-exec'd successor"),
+            |w| {
+                if w.sleeps.len() == 3 {
+                    w.lock = Some(UpdateLockProbe::Clear);
+                }
+                if w.sleeps.len() == 3 + 20 {
+                    w.healthy = true;
+                }
+            },
+        );
+        fake.world().lock = Some(UpdateLockProbe::ActiveUpdateHeld);
+        let mut sup = fake.supervisor(false);
+        block_on(sup.ensure_ready()).unwrap();
+        assert!(fake.world().spawns.is_empty());
+        assert_eq!(sup.state, SupervisorState::Attached);
+
+        // A successor that never comes up is replaced once the grace runs out.
+        let fake = Fake::new(
+            |w| w.healthy = true,
+            |w| {
+                if w.sleeps.len() == 3 {
+                    w.lock = Some(UpdateLockProbe::Clear);
+                }
+            },
+        );
+        fake.world().lock = Some(UpdateLockProbe::ActiveUpdateHeld);
+        block_on(fake.supervisor(false).keep_alive());
+        let world = fake.world();
+        assert_eq!(world.spawns.len(), 1);
+        let after_release: Duration = world.sleeps[3..].iter().map(|(_, d)| *d).sum();
+        assert!(after_release >= REEXEC_GRACE, "{after_release:?}");
     }
 
     #[test]
