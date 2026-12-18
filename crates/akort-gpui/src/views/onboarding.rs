@@ -1,6 +1,6 @@
 //! First-run welcome onboarding surface.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use akort_client::{AkortStore, Command, StoreSnapshot, v1};
@@ -28,15 +28,20 @@ enum ProjectMode {
     ImportExisting,
 }
 
+#[derive(Default)]
+struct EnvProjectsCache {
+    fetched: bool,
+    projects: Vec<v1::Project>,
+    created_project_id: Option<String>,
+    created_project_name: Option<String>,
+    create_feedback: Option<(bool, String)>,
+}
+
 struct OnboardingUiState {
     enabled_stages: [bool; 6],
     project_mode: ProjectMode,
     workspace_kind: &'static str,
-    created_project_id: Option<String>,
-    created_project_name: Option<String>,
-    create_feedback: Option<(bool, String)>,
-    cached_projects: Vec<v1::Project>,
-    projects_refresh_key: Option<(String, u64)>,
+    env_projects: HashMap<String, EnvProjectsCache>,
 }
 
 impl Default for OnboardingUiState {
@@ -45,11 +50,7 @@ impl Default for OnboardingUiState {
             enabled_stages: [true; 6],
             project_mode: ProjectMode::CreateProject,
             workspace_kind: "workspace",
-            created_project_id: None,
-            created_project_name: None,
-            create_feedback: None,
-            cached_projects: Vec::new(),
-            projects_refresh_key: None,
+            env_projects: HashMap::new(),
         }
     }
 }
@@ -74,12 +75,38 @@ pub fn reset_onboarding_state_for_tests() {
     reset_onboarding_ui_state();
 }
 
+pub fn cached_projects_for_env(env_id: &str) -> Vec<v1::Project> {
+    ui_state()
+        .lock()
+        .env_projects
+        .get(env_id)
+        .map(|cache| cache.projects.clone())
+        .unwrap_or_default()
+}
+
 pub fn cached_projects_snapshot() -> Vec<v1::Project> {
-    ui_state().lock().cached_projects.clone()
+    let st = ui_state().lock();
+    let mut merged = Vec::new();
+    for cache in st.env_projects.values() {
+        merged.extend(cache.projects.iter().cloned());
+    }
+    merged
+}
+
+pub fn last_created_project_id_for_env(env_id: &str) -> Option<String> {
+    ui_state()
+        .lock()
+        .env_projects
+        .get(env_id)
+        .and_then(|cache| cache.created_project_id.clone())
 }
 
 pub fn last_created_project_id() -> Option<String> {
-    ui_state().lock().created_project_id.clone()
+    ui_state()
+        .lock()
+        .env_projects
+        .values()
+        .find_map(|cache| cache.created_project_id.clone())
 }
 
 pub fn should_offer_create_project(snapshot: &StoreSnapshot, projects: &[v1::Project]) -> bool {
@@ -142,40 +169,34 @@ pub fn build_create_project_command(
     Command::create_project(Some(meta), workspace_ref).map_err(|error| error.to_string())
 }
 
-fn upsert_cached_project(project: v1::Project) {
+fn upsert_cached_project(env_id: &str, project: v1::Project) {
     let mut st = ui_state().lock();
+    let cache = st.env_projects.entry(env_id.to_owned()).or_default();
     let project_id = project.r#ref.as_ref().map(|r| r.id.clone());
-    if let Some(existing) = st
-        .cached_projects
+    if let Some(existing) = cache
+        .projects
         .iter_mut()
         .find(|p| p.r#ref.as_ref().map(|r| &r.id) == project_id.as_ref() && project_id.is_some())
     {
         *existing = project;
     } else {
-        st.cached_projects.push(project);
+        cache.projects.push(project);
     }
 }
 
-fn merge_projects_page(rows: Vec<v1::Project>) {
+fn merge_projects_page(env_id: &str, rows: Vec<v1::Project>) {
     let mut st = ui_state().lock();
-    let created_id = st.created_project_id.clone();
-    let mut merged = rows;
-    if let Some(created_id) = created_id
-        && !merged
-            .iter()
-            .any(|p| p.r#ref.as_ref().is_some_and(|r| r.id == created_id))
-        && let Some(existing) = st
-            .cached_projects
-            .iter()
-            .find(|p| p.r#ref.as_ref().is_some_and(|r| r.id == created_id))
-            .cloned()
-    {
-        merged.push(existing);
-    }
-    st.cached_projects = merged;
+    let cache = st.env_projects.entry(env_id.to_owned()).or_default();
+    cache.projects = rows;
+    cache.fetched = true;
+}
+
+pub fn merge_projects_page_for_tests(env_id: &str, rows: Vec<v1::Project>) {
+    merge_projects_page(env_id, rows);
 }
 
 fn spawn_projects_refresh(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
+    let env_id = session.snapshot.environment_id.clone();
     let rpc = session
         .store
         .client()
@@ -184,7 +205,7 @@ fn spawn_projects_refresh(session: &mut DesktopSession, cx: &mut Context<Desktop
     cx.spawn(async move |this, cx| {
         if let Ok(Ok(response)) = handle.await {
             this.update(cx, |_session, cx| {
-                merge_projects_page(response.rows);
+                merge_projects_page(&env_id, response.rows);
                 cx.notify();
             })
             .ok();
@@ -198,9 +219,10 @@ fn record_create_project_error(
     message: String,
     cx: &mut Context<DesktopSession>,
 ) {
+    let env_id = session.snapshot.environment_id.clone();
     {
         let mut st = ui_state().lock();
-        st.create_feedback = Some((false, message.clone()));
+        st.env_projects.entry(env_id).or_default().create_feedback = Some((false, message.clone()));
     }
     session.status_notice = None;
     session.last_error = Some(message.clone());
@@ -216,40 +238,42 @@ pub fn apply_create_project_receipt(
 ) -> Result<String, String> {
     match classify_receipt("create project", receipt) {
         ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+            let env_id = session.snapshot.environment_id.clone();
             let id = workspace_id.trim().to_owned();
             let kind = match workspace_kind.trim() {
                 "" => "workspace",
                 RESERVED_WORKSPACE_KIND => "workspace",
                 other => other,
             };
-            let project_ref = receipt
-                .result
-                .clone()
-                .filter(|r| !r.id.is_empty())
-                .unwrap_or_else(|| v1::Ref {
-                    kind: "projects".to_owned(),
-                    id: format!("project-{id}"),
-                    revision: 1,
-                    environment_id: session.snapshot.environment_id.clone(),
-                });
-            let project_id = project_ref.id.clone();
-            let project = v1::Project {
-                r#ref: Some(project_ref),
-                name: id.clone(),
-                workspace_ref: Some(v1::Ref {
-                    kind: kind.to_owned(),
-                    id: id.clone(),
-                    revision: 0,
-                    environment_id: session.snapshot.environment_id.clone(),
-                }),
-                created_at: None,
-            };
-            upsert_cached_project(project);
+            let real_ref = receipt.result.clone().filter(|r| !r.id.is_empty());
+            let project_id = real_ref.as_ref().map(|r| r.id.clone()).unwrap_or_default();
+            if let Some(project_ref) = real_ref {
+                let project = v1::Project {
+                    r#ref: Some(project_ref),
+                    name: id.clone(),
+                    workspace_ref: Some(v1::Ref {
+                        kind: kind.to_owned(),
+                        id: id.clone(),
+                        revision: 0,
+                        environment_id: env_id.clone(),
+                    }),
+                    created_at: None,
+                };
+                upsert_cached_project(&env_id, project);
+            }
             {
                 let mut st = ui_state().lock();
-                st.created_project_id = Some(project_id.clone());
-                st.created_project_name = Some(id);
-                st.create_feedback = Some((true, format!("Project created · {project_id}")));
+                let cache = st.env_projects.entry(env_id).or_default();
+                cache.created_project_id = (!project_id.is_empty()).then(|| project_id.clone());
+                cache.created_project_name = Some(id);
+                cache.create_feedback = Some((
+                    true,
+                    if project_id.is_empty() {
+                        "Project created".to_owned()
+                    } else {
+                        format!("Project created · {project_id}")
+                    },
+                ));
             }
             session.last_error = None;
             session.status_notice = None;
@@ -472,7 +496,7 @@ pub fn render_onboarding(
         OnboardingStep::Connect => render_step_connect(bump, cx),
         OnboardingStep::Project => render_step_project(session, layout, cx),
         OnboardingStep::Stages => render_step_stages(bump, cx),
-        OnboardingStep::Launch => render_step_launch(bump, cx),
+        OnboardingStep::Launch => render_step_launch(session, bump, cx),
     };
 
     let mut body = div().flex().flex_row().flex_1().min_h_0().w_full();
@@ -644,33 +668,25 @@ fn render_step_project(
             .into_any_element();
     }
 
-    let (created_project_id, created_project_name, create_feedback) = {
-        let st = ui_state().lock();
+    let env_id = session.snapshot.environment_id.clone();
+    let (created_project_id, created_project_name, create_feedback, need_initial_fetch) = {
+        let mut st = ui_state().lock();
+        let cache = st.env_projects.entry(env_id.clone()).or_default();
+        let need_fetch = !cache.fetched;
+        if need_fetch {
+            cache.fetched = true;
+        }
         (
-            st.created_project_id.clone(),
-            st.created_project_name.clone(),
-            st.create_feedback.clone(),
+            cache.created_project_id.clone(),
+            cache.created_project_name.clone(),
+            cache.create_feedback.clone(),
+            need_fetch,
         )
     };
-    let cached_projects = cached_projects_snapshot();
+    let cached_projects = cached_projects_for_env(&env_id);
     let fresh = should_offer_create_project(&session.snapshot, &cached_projects);
-    let refresh_key = (
-        session.snapshot.environment_id.clone(),
-        session.snapshot.revision,
-    );
-    if !fresh {
-        let needs_refresh = {
-            let mut st = ui_state().lock();
-            if st.projects_refresh_key.as_ref() != Some(&refresh_key) {
-                st.projects_refresh_key = Some(refresh_key);
-                true
-            } else {
-                false
-            }
-        };
-        if needs_refresh {
-            spawn_projects_refresh_ref(session, cx);
-        }
+    if need_initial_fetch {
+        spawn_projects_refresh_ref(session, cx);
     }
 
     let input = onboarding_input(cx);
@@ -870,11 +886,44 @@ fn render_step_project(
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .child(components::section_label(format!(
-                    "PROJECTS ({})",
-                    cached_projects.len()
-                )))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(components::section_label(format!(
+                            "PROJECTS ({})",
+                            cached_projects.len()
+                        )))
+                        .child(
+                            components::secondary_button(
+                                "onboard-refresh-projects",
+                                "Refresh projects",
+                            )
+                            .on_click(cx.listener(
+                                |session, _: &ClickEvent, _, cx| {
+                                    spawn_projects_refresh_ref(session, cx);
+                                },
+                            )),
+                        ),
+                )
                 .child(rows),
+        );
+    } else {
+        page = page.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(components::section_label("PROJECTS (0)"))
+                .child(
+                    components::secondary_button("onboard-refresh-projects", "Refresh projects")
+                        .on_click(cx.listener(|session, _: &ClickEvent, _, cx| {
+                            spawn_projects_refresh_ref(session, cx);
+                        })),
+                ),
         );
     }
 
@@ -909,6 +958,7 @@ fn render_step_project(
 }
 
 fn spawn_projects_refresh_ref(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let env_id = session.snapshot.environment_id.clone();
     let rpc = session
         .store
         .client()
@@ -917,7 +967,7 @@ fn spawn_projects_refresh_ref(session: &DesktopSession, cx: &mut Context<Desktop
     cx.spawn(async move |this, cx| {
         if let Ok(Ok(response)) = handle.await {
             this.update(cx, |_session, cx| {
-                merge_projects_page(response.rows);
+                merge_projects_page(&env_id, response.rows);
                 cx.notify();
             })
             .ok();
@@ -966,13 +1016,23 @@ fn render_step_stages(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement
         .into_any_element()
 }
 
-fn render_step_launch(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
+fn render_step_launch(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let env_id = session.snapshot.environment_id.clone();
     let (created_project_id, created_project_name) = {
         let st = ui_state().lock();
-        (
-            st.created_project_id.clone(),
-            st.created_project_name.clone(),
-        )
+        st.env_projects
+            .get(&env_id)
+            .map(|cache| {
+                (
+                    cache.created_project_id.clone(),
+                    cache.created_project_name.clone(),
+                )
+            })
+            .unwrap_or((None, None))
     };
     let mut page = div()
         .flex()

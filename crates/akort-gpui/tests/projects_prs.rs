@@ -11,27 +11,38 @@ use akort_client::{
     StoreSnapshot, connect, v1,
 };
 use akort_gpui::layout::{LayoutRects, compute_layout};
+use akort_gpui::perf::Camera;
 use akort_gpui::session::{
     DesktopSession, ManagementView, OnboardingStep, PanelTab, PlanSubView, bootstrap_store,
 };
 use akort_gpui::theme::{self, AgentState};
 use akort_gpui::views::docs::{
-    DocsServiceStatus, build_docs_view_model, render_docs, render_docs_with_meta,
+    DocsServiceStatus, build_docs_view_model, docs_initialize_disabled_reason, render_docs,
+    render_docs_with_meta, stale_reaudit_targets,
 };
 use akort_gpui::views::import_wizard::{
     ImportSourceKind, available_import_actions, build_import_source_ref,
     import_item_disposition_label, import_status_presentation, render_import_wizard,
+    resolve_selected_manifest_id, step_pill_active,
 };
 use akort_gpui::views::onboarding::{
     RESERVED_WORKSPACE_KIND, apply_create_project_receipt, build_create_project_command,
-    cached_projects_snapshot, fresh_state_onboarding_step, last_created_project_id,
-    open_create_project_flow, render_onboarding, reset_onboarding_ui_state,
-    should_offer_create_project, submit_create_project,
+    cached_projects_for_env, cached_projects_snapshot, fresh_state_onboarding_step,
+    last_created_project_id, merge_projects_page_for_tests, open_create_project_flow,
+    render_onboarding, reset_onboarding_ui_state, should_offer_create_project,
+    submit_create_project,
 };
 use akort_gpui::views::plan::{
-    PlanBadgeKind, compute_plan_summary, dag_card_border_color, node_wave4_badges, render_plan,
+    PLAN_SUMMARY_STRIP_H, PlanBadgeKind, compute_plan_summary, dag_card_border_color,
+    node_wave4_badges, plan_canvas_viewport, render_plan,
 };
-use akort_gpui::views::prs::{project_pr_review_narrative, render_prs};
+use akort_gpui::views::prs::{
+    cached_lane_attestation_for_env, can_generate_guide, claim_lane_inspection_fetch,
+    claim_pr_guide_fetch, fallback_narrative_copy, pr_selector_items, project_pr_review_narrative,
+    record_lane_inspection_cache_for_tests, release_lane_inspection_fetch, release_pr_guide_fetch,
+    render_prs, reset_prs_fetch_caches_for_tests, should_fetch_lane_inspection,
+    should_fetch_pr_guide,
+};
 use akort_gpui::{RootView, v1 as gv1};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled,
@@ -187,9 +198,7 @@ fn pump_until_idle(
     let mut stable = 0u32;
     for _ in 0..80 {
         cx.run_until_parked();
-        rt.block_on(async {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        });
+        rt.block_on(tokio::task::yield_now());
         cx.run_until_parked();
         let rev = store.snapshot().revision;
         if rev == last_rev {
@@ -788,10 +797,10 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
         let result = submit_create_project(s, &fresh_path, "workspace", cx);
         assert!(result.is_ok());
     });
-    rt.block_on(async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    });
-    cx.run_until_parked();
+    for _ in 0..32 {
+        rt.block_on(tokio::task::yield_now());
+        cx.run_until_parked();
+    }
     session.read_with(cx, |s, _| {
         assert!(
             s.last_error
@@ -801,10 +810,15 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
             s.last_error
         );
         assert_eq!(last_created_project_id(), None);
-        assert!(should_offer_create_project(
-            &s.snapshot,
-            &cached_projects_snapshot()
-        ));
+        assert!(
+            cached_projects_snapshot().iter().all(|p| p
+                .r#ref
+                .as_ref()
+                .is_none_or(|r| !r.id.starts_with("project-project-"))),
+            "failed create_project must not synthesize a project ref: {:?}",
+            cached_projects_snapshot()
+        );
+        assert!(should_offer_create_project(&s.snapshot, &[]));
     });
 
     // Simulate the successful daemon receipt path and prove the created project is recorded.
@@ -1403,7 +1417,378 @@ fn import_wizard_preview_stage_commit_remove_reverse_state(cx: &mut TestAppConte
     vcx.run_until_parked();
 }
 
-// Silence unused imports for types used only in some test builds.
+#[test]
+fn should_fetch_pr_guide_and_lane_inspection_do_not_loop_across_revisions() {
+    reset_prs_fetch_caches_for_tests();
+    assert!(should_fetch_pr_guide(
+        "env-1", "pr-1", "abc1234", false, false
+    ));
+    assert!(claim_pr_guide_fetch("env-1", "pr-1", "abc1234", false));
+    assert!(!claim_pr_guide_fetch("env-1", "pr-1", "abc1234", false));
+    assert!(
+        !should_fetch_pr_guide("env-1", "pr-1", "abc1234", false, false),
+        "repeated render checks at the same head/staleness must not loop"
+    );
+    assert!(should_fetch_pr_guide(
+        "env-1", "pr-1", "abc1234", false, true
+    ));
+    assert!(should_fetch_pr_guide(
+        "env-1", "pr-1", "deadbeef", false, false
+    ));
+    assert!(!should_fetch_pr_guide(
+        "env-1", "pr-1", "deadbeef", true, false
+    ));
+    assert!(!should_fetch_pr_guide("env-1", "", "deadbeef", false, true));
+    release_pr_guide_fetch("env-1", "pr-1", "abc1234", false);
+    assert!(should_fetch_pr_guide(
+        "env-1", "pr-1", "abc1234", false, false
+    ));
+
+    assert!(should_fetch_lane_inspection(
+        "env-a", "lane-1", "head1", 3, 2
+    ));
+    assert!(claim_lane_inspection_fetch(
+        "env-a", "lane-1", "head1", 3, 2
+    ));
+    assert!(!should_fetch_lane_inspection(
+        "env-a", "lane-1", "head1", 3, 2
+    ));
+    assert!(!claim_lane_inspection_fetch(
+        "env-a", "lane-1", "head1", 3, 2
+    ));
+    assert!(should_fetch_lane_inspection(
+        "env-b", "lane-1", "head1", 3, 2
+    ));
+    assert!(should_fetch_lane_inspection(
+        "env-a", "lane-1", "head2", 3, 2
+    ));
+    assert!(should_fetch_lane_inspection(
+        "env-a", "lane-1", "head1", 4, 2
+    ));
+    assert!(should_fetch_lane_inspection(
+        "env-a", "lane-1", "head1", 3, 3
+    ));
+    release_lane_inspection_fetch("env-a", "lane-1", "head1", 3, 2);
+    assert!(should_fetch_lane_inspection(
+        "env-a", "lane-1", "head1", 3, 2
+    ));
+    reset_prs_fetch_caches_for_tests();
+}
+
+#[test]
+fn lane_inspection_cache_is_env_scoped_and_none_clears_some() {
+    reset_prs_fetch_caches_for_tests();
+    let attestation = v1::LaneAttestation {
+        head_sha: "head-1".to_owned(),
+        tests_passed: 5,
+        tests_failed: 0,
+        ..Default::default()
+    };
+    record_lane_inspection_cache_for_tests("env-a", "lane-1", Some(attestation));
+    assert!(cached_lane_attestation_for_env("env-a", "lane-1").is_some());
+    assert!(cached_lane_attestation_for_env("env-b", "lane-1").is_none());
+    record_lane_inspection_cache_for_tests("env-a", "lane-1", None);
+    assert!(
+        cached_lane_attestation_for_env("env-a", "lane-1").is_none(),
+        "newer None attestation must clear a cached Some"
+    );
+    reset_prs_fetch_caches_for_tests();
+}
+
+#[test]
+fn witness_head_match_requires_exact_or_at_least_seven_char_prefix() {
+    let pr = v1::PullRequest {
+        head_sha: "abc1234567890".to_owned(),
+        ..Default::default()
+    };
+    let witnesses = ["", "a", "abc1234", "abc1234567890"];
+    let entries: BTreeMap<String, v1::GuideEntry> = witnesses
+        .iter()
+        .enumerate()
+        .map(|(idx, sha)| {
+            (
+                format!("g{idx}"),
+                guide_entry(
+                    &format!("g{idx}"),
+                    "pr-f834",
+                    idx as u64,
+                    Some(witness(1, 0, sha)),
+                ),
+            )
+        })
+        .collect();
+    let snapshot = StoreSnapshot {
+        pr_guides: Arc::new(entries),
+        ..Default::default()
+    };
+    let view = project_pr_review_narrative(&snapshot, Some(&pr), "pr-f834", None);
+    let by_sha = |sha: &str| {
+        view.witnesses
+            .iter()
+            .find(|w| w.green_at_sha == sha)
+            .unwrap_or_else(|| panic!("witness for {sha:?}"))
+            .matches_pr_head
+    };
+    assert!(!by_sha(""), "empty green sha must not match");
+    assert!(!by_sha("a"), "1-char prefix must not match");
+    assert!(by_sha("abc1234"), "7-char prefix matches head");
+    assert!(by_sha("abc1234567890"), "exact head matches");
+}
+
+#[test]
+fn non_shadow_prs_do_not_use_atlas_or_head_248_fallbacks() {
+    let empty = StoreSnapshot::default();
+    assert!(
+        pr_selector_items(&empty, false).is_empty(),
+        "non-shadow empty snapshot shows no Atlas demo PR chips"
+    );
+    let shadow_items = pr_selector_items(&empty, true);
+    assert_eq!(shadow_items.len(), 3);
+    assert_eq!(shadow_items[0].0, PR_248);
+
+    assert_eq!(can_generate_guide(None, false), None);
+    assert_eq!(
+        can_generate_guide(None, true),
+        Some((PR_248.to_owned(), HEAD_248.to_owned()))
+    );
+    let real_pr = v1::PullRequest {
+        r#ref: Some(v1::Ref {
+            kind: "prs".to_owned(),
+            id: "pr-real".to_owned(),
+            revision: 1,
+            environment_id: ENV_LOCAL.to_owned(),
+        }),
+        head_sha: "realhead".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(
+        can_generate_guide(Some(&real_pr), false),
+        Some(("pr-real".to_owned(), "realhead".to_owned()))
+    );
+
+    let non_shadow_copy = fallback_narrative_copy(false);
+    assert!(!non_shadow_copy.contains("CourierMap"));
+    assert!(!non_shadow_copy.contains("GPS"));
+    assert!(!non_shadow_copy.contains("Route replay"));
+    assert!(non_shadow_copy.contains("No review guide generated yet"));
+    let shadow_copy = fallback_narrative_copy(true);
+    assert!(shadow_copy.contains("CourierMap"));
+    assert!(shadow_copy.contains("GPS"));
+}
+
+#[test]
+fn plan_canvas_viewport_offsets_summary_strip_and_keeps_zoom_anchor() {
+    let layout = layout();
+    let (vp_w, vp_h, origin) = plan_canvas_viewport(&layout);
+    assert_eq!(vp_w, layout.panel_body.w.max(1.0));
+    let expected_vp_h = (layout.panel_body.h - PLAN_SUMMARY_STRIP_H - 44.0).max(1.0);
+    assert!((vp_h - expected_vp_h).abs() < 0.01);
+    assert!((origin.0 - layout.panel_body.x).abs() < 0.01);
+    assert!((origin.1 - (layout.panel_body.y + PLAN_SUMMARY_STRIP_H)).abs() < 0.01);
+
+    let mut camera = Camera::default();
+    let cursor_screen = (layout.panel_body.x + 120.0, layout.panel_body.y + 140.0);
+    let local_cursor = (cursor_screen.0 - origin.0, cursor_screen.1 - origin.1);
+    let world_before = camera.screen_to_world(local_cursor);
+    camera.zoom_at(local_cursor, camera.zoom * 1.25);
+    let world_after = camera.screen_to_world(local_cursor);
+    assert!((world_before.0 - world_after.0).abs() < 0.01);
+    assert!((world_before.1 - world_after.1).abs() < 0.01);
+}
+
+#[gpui::test]
+fn onboarding_projects_cache_is_env_scoped_and_receipt_without_ref_is_not_synthetic(
+    cx: &mut TestAppContext,
+) {
+    reset_onboarding_ui_state();
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime"),
+    );
+    let connected = rt
+        .block_on(connect(BackendMode::Shadow))
+        .expect("shadow backend connects");
+    let shadow = connected.shadow.clone();
+    let store = AkortStore::with_storage(
+        connected.client.clone(),
+        scope(),
+        Arc::new(MemoryDeviceStorage::new()),
+    );
+    let session = cx.new(|cx| {
+        DesktopSession::new(rt.clone(), store, shadow, "Fresh", String::new(), false, cx)
+    });
+
+    let real_project = v1::Project {
+        r#ref: Some(v1::Ref {
+            kind: "projects".to_owned(),
+            id: "project-real-1".to_owned(),
+            revision: 1,
+            environment_id: ENV_LOCAL.to_owned(),
+        }),
+        name: "real-repo".to_owned(),
+        ..Default::default()
+    };
+    let env_a = "env-onboarding-f836-a";
+    let env_b = "env-onboarding-f836-b";
+    merge_projects_page_for_tests(env_a, vec![real_project.clone()]);
+    assert_eq!(cached_projects_for_env(env_a).len(), 1);
+    assert!(cached_projects_for_env(env_b).is_empty());
+    session.read_with(cx, |s, _| {
+        assert!(!should_offer_create_project(
+            &s.snapshot,
+            &cached_projects_for_env(env_a)
+        ));
+    });
+
+    let receipt_without_ref = v1::Receipt {
+        client_request_id: "req-no-ref".to_owned(),
+        target: None,
+        phase: Some(v1::ReceiptPhase::Completed as i32),
+        revision: 1,
+        committed_at: None,
+        result: None,
+        issue: None,
+    };
+    session.update(cx, |s, cx| {
+        let id =
+            apply_create_project_receipt(s, "no-ref-repo", "workspace", &receipt_without_ref, cx)
+                .expect("receipt succeeds");
+        assert!(id.is_empty(), "no synthetic project-* ref is fabricated");
+    });
+    let after_receipt = cached_projects_for_env(ENV_LOCAL);
+    assert!(
+        after_receipt.iter().all(|p| p
+            .r#ref
+            .as_ref()
+            .is_none_or(|r| !r.id.starts_with("project-no-ref"))),
+        "phantom synthetic project must not stay pinned: {after_receipt:?}"
+    );
+    merge_projects_page_for_tests(env_a, vec![real_project]);
+    let refreshed = cached_projects_for_env(env_a);
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(
+        refreshed[0].r#ref.as_ref().map(|r| r.id.as_str()),
+        Some("project-real-1")
+    );
+    reset_onboarding_ui_state();
+}
+
+#[test]
+fn import_wizard_manifest_fallback_and_step_pills_follow_status() {
+    let m1 = manifest_with_status(v1::ImportStatus::Previewed);
+    let mut m2 = manifest_with_status(v1::ImportStatus::Staged);
+    m2.r#ref.as_mut().expect("ref").id = "import-2".to_owned();
+    let manifests = [&m1, &m2];
+    assert_eq!(
+        resolve_selected_manifest_id(Some("gone"), &manifests).as_deref(),
+        Some("import-1")
+    );
+    assert_eq!(
+        resolve_selected_manifest_id(Some("import-2"), &manifests).as_deref(),
+        Some("import-2")
+    );
+    assert_eq!(resolve_selected_manifest_id(None, &[]), None);
+
+    let previewed = available_import_actions(&m1, &[]);
+    assert_eq!(previewed.stage_step_index, 0);
+    let preview_step = previewed.stage_step_index + 1;
+    assert!(step_pill_active(preview_step, 0));
+    assert!(!step_pill_active(preview_step, 1));
+    assert!(!step_pill_active(preview_step, 2));
+
+    let staged = available_import_actions(&m2, &[]);
+    assert_eq!(staged.stage_step_index, 1);
+    let stage_step = staged.stage_step_index + 1;
+    assert!(!step_pill_active(stage_step, 0));
+    assert!(step_pill_active(stage_step, 1));
+    assert!(!step_pill_active(stage_step, 2));
+
+    let committed =
+        available_import_actions(&manifest_with_status(v1::ImportStatus::Committed), &[]);
+    assert_eq!(committed.stage_step_index, 2);
+    let commit_step = committed.stage_step_index + 1;
+    assert!(step_pill_active(commit_step, 2));
+    assert!(!step_pill_active(commit_step, 1));
+
+    for status in [v1::ImportStatus::Cancelled, v1::ImportStatus::Removed] {
+        let actions = available_import_actions(&manifest_with_status(status), &[]);
+        assert_eq!(actions.stage_step_index, 0);
+        assert!(step_pill_active(0, 0));
+    }
+}
+
+#[test]
+fn docs_initialize_is_disabled_honestly_and_reaudit_targets_only_stale_rows_with_head() {
+    let unsupported = DocsServiceStatus::Unsupported {
+        reason: "DocsService is not wired into akort-client yet".to_owned(),
+    };
+    let empty = DocsServiceStatus::Empty;
+    let ready = DocsServiceStatus::Ready;
+    for status in [&unsupported, &empty, &ready] {
+        let reason = docs_initialize_disabled_reason(status);
+        assert!(
+            !reason.is_empty(),
+            "status {status:?} must explain why disabled"
+        );
+    }
+    assert!(docs_initialize_disabled_reason(&empty).contains("not wired"));
+    assert!(docs_initialize_disabled_reason(&ready).contains("not wired"));
+
+    let model = akort_gpui::views::docs::DocsViewModel {
+        service_status: DocsServiceStatus::Unsupported {
+            reason: "DocsService is not wired into akort-client yet".to_owned(),
+        },
+        subsystems: Vec::new(),
+        stale_subsystem_count: 0,
+        pr_guides: vec![
+            akort_gpui::views::docs::PrGuideSummaryRow {
+                pr_id: "pr-stale".to_owned(),
+                pr_label: "#10 feat/stale".to_owned(),
+                head_sha: "deadbeef".to_owned(),
+                entry_count: 1,
+                stale: true,
+                has_witness: false,
+            },
+            akort_gpui::views::docs::PrGuideSummaryRow {
+                pr_id: "pr-fresh".to_owned(),
+                pr_label: "#11 feat/fresh".to_owned(),
+                head_sha: "cafebabe".to_owned(),
+                entry_count: 1,
+                stale: false,
+                has_witness: false,
+            },
+            akort_gpui::views::docs::PrGuideSummaryRow {
+                pr_id: "pr-stale-no-head".to_owned(),
+                pr_label: "#12 feat/no-head".to_owned(),
+                head_sha: String::new(),
+                entry_count: 1,
+                stale: true,
+                has_witness: false,
+            },
+        ],
+        stale_pr_guide_count: 2,
+    };
+    assert_eq!(
+        stale_reaudit_targets(&model),
+        vec![("pr-stale".to_owned(), "deadbeef".to_owned())]
+    );
+
+    let fresh_only = akort_gpui::views::docs::DocsViewModel {
+        pr_guides: vec![akort_gpui::views::docs::PrGuideSummaryRow {
+            pr_id: "pr-fresh".to_owned(),
+            pr_label: "#11 feat/fresh".to_owned(),
+            head_sha: "cafebabe".to_owned(),
+            entry_count: 1,
+            stale: false,
+            has_witness: false,
+        }],
+        ..model
+    };
+    assert!(stale_reaudit_targets(&fresh_only).is_empty());
+}
+
 #[allow(dead_code)]
 fn _type_anchors() {
     let _ = (

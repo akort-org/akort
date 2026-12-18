@@ -163,6 +163,27 @@ fn build_docs_view_model_from_snapshot(
     }
 }
 
+pub fn docs_initialize_disabled_reason(status: &DocsServiceStatus) -> String {
+    match status {
+        DocsServiceStatus::Unsupported { reason } => reason.clone(),
+        DocsServiceStatus::Empty => {
+            "DocsService Upsert is not wired in akort-client yet".to_owned()
+        }
+        DocsServiceStatus::Ready => {
+            "DocsService RebuildIndex is not wired in akort-client yet".to_owned()
+        }
+    }
+}
+
+pub fn stale_reaudit_targets(model: &DocsViewModel) -> Vec<(String, String)> {
+    model
+        .pr_guides
+        .iter()
+        .filter(|row| row.stale && !row.head_sha.is_empty())
+        .map(|row| (row.pr_id.clone(), row.head_sha.clone()))
+        .collect()
+}
+
 pub fn render_docs(
     session: &DesktopSession,
     layout: &LayoutRects,
@@ -196,26 +217,12 @@ pub fn render_docs_with_meta(
             cx.notify();
         }));
 
-    let initialize_control: AnyElement = match &model.service_status {
-        DocsServiceStatus::Unsupported { reason } => {
-            components::disabled_cta("docs-initialize-disabled", "Initialize", reason.clone())
-                .into_any_element()
-        }
-        DocsServiceStatus::Empty => components::primary_button("docs-initialize", "Initialize")
-            .on_click(cx.listener(|session, _: &gpui::ClickEvent, _, cx| {
-                session.status_notice =
-                    Some("Initialize project docs requested for .akort/docs/".to_owned());
-                cx.notify();
-            }))
-            .into_any_element(),
-        DocsServiceStatus::Ready => components::secondary_button("docs-initialize", "Initialize")
-            .on_click(cx.listener(|session, _: &gpui::ClickEvent, _, cx| {
-                session.status_notice =
-                    Some("Initialize project docs requested for .akort/docs/".to_owned());
-                cx.notify();
-            }))
-            .into_any_element(),
-    };
+    let initialize_control: AnyElement = components::disabled_cta(
+        "docs-initialize-disabled",
+        "Initialize",
+        docs_initialize_disabled_reason(&model.service_status),
+    )
+    .into_any_element();
 
     let pr_ids: Vec<String> = model
         .pr_guides
@@ -249,28 +256,24 @@ pub fn render_docs_with_meta(
         )
         .into_any_element()
     } else {
-        let stale_targets: Vec<(String, String)> = model
-            .pr_guides
-            .iter()
-            .filter(|row| row.stale)
-            .map(|row| (row.pr_id.clone(), row.head_sha.clone()))
-            .collect();
-        let targets = if stale_targets.is_empty() {
-            model
-                .pr_guides
-                .iter()
-                .map(|row| (row.pr_id.clone(), row.head_sha.clone()))
-                .collect()
-        } else {
-            stale_targets
-        };
-        components::secondary_button("docs-reaudit", "Re-audit")
-            .on_click(cx.listener(move |session, _: &gpui::ClickEvent, _, cx| {
-                for (pr_id, head_sha) in &targets {
-                    session.generate_pr_guide(pr_id, head_sha, cx);
-                }
-            }))
+        let stale_targets = stale_reaudit_targets(&model);
+        if stale_targets.is_empty() {
+            components::disabled_cta(
+                "docs-reaudit-disabled",
+                "Re-audit",
+                "All PR review guides are up to date — use per-row Re-audit to regenerate an individual PR",
+            )
             .into_any_element()
+        } else {
+            let targets = stale_targets;
+            components::secondary_button("docs-reaudit", "Re-audit")
+                .on_click(cx.listener(move |session, _: &gpui::ClickEvent, _, cx| {
+                    for (pr_id, head_sha) in &targets {
+                        session.generate_pr_guide(pr_id, head_sha, cx);
+                    }
+                }))
+                .into_any_element()
+        }
     };
 
     let toolbar = div()
@@ -564,6 +567,27 @@ pub fn render_docs_with_meta(
                     .child("Witness"),
             );
         }
+        let row_reaudit_control: AnyElement = if row.head_sha.is_empty() {
+            components::disabled_cta(
+                SharedString::from(format!("docs-pr-reaudit-{}", row.pr_id)),
+                "Re-audit",
+                "Missing PR head commit SHA",
+            )
+            .h(px(24.0))
+            .px(px(8.0))
+            .into_any_element()
+        } else {
+            components::secondary_button(
+                SharedString::from(format!("docs-pr-reaudit-{}", row.pr_id)),
+                "Re-audit",
+            )
+            .h(px(24.0))
+            .px(px(8.0))
+            .on_click(cx.listener(move |session, _: &gpui::ClickEvent, _, cx| {
+                session.generate_pr_guide(&reaudit_pr, &reaudit_head, cx);
+            }))
+            .into_any_element()
+        };
         guide_rows = guide_rows.child(
             div()
                 .id(SharedString::from(format!("docs-pr-guide-{}", row.pr_id)))
@@ -628,19 +652,7 @@ pub fn render_docs_with_meta(
                                 },
                             )),
                         )
-                        .child(
-                            components::secondary_button(
-                                SharedString::from(format!("docs-pr-reaudit-{}", row.pr_id)),
-                                "Re-audit",
-                            )
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(
-                                move |session, _: &gpui::ClickEvent, _, cx| {
-                                    session.generate_pr_guide(&reaudit_pr, &reaudit_head, cx);
-                                },
-                            )),
-                        ),
+                        .child(row_reaudit_control),
                 ),
         );
     }

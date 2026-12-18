@@ -96,6 +96,32 @@ pub fn available_import_actions(
     actions
 }
 
+pub fn step_pill_active(active_step_index: usize, pill_index: usize) -> bool {
+    match pill_index {
+        0 => active_step_index == 0 || active_step_index == 1,
+        1 => active_step_index == 2,
+        2 => active_step_index == 3,
+        _ => false,
+    }
+}
+
+pub fn resolve_selected_manifest_id(
+    preferred: Option<&str>,
+    manifests: &[&v1::ImportManifest],
+) -> Option<String> {
+    if let Some(id) = preferred
+        && manifests
+            .iter()
+            .any(|m| m.r#ref.as_ref().is_some_and(|r| r.id == id))
+    {
+        return Some(id.to_owned());
+    }
+    manifests
+        .first()
+        .and_then(|m| m.r#ref.as_ref())
+        .map(|r| r.id.clone())
+}
+
 pub fn build_import_source_ref(
     kind: ImportSourceKind,
     path: &str,
@@ -262,12 +288,26 @@ pub fn render_import_wizard(
             st.selected_manifest_id.clone(),
         )
     };
-    let selected_id = selected_id.or_else(|| {
-        manifests
-            .first()
-            .and_then(|m| m.r#ref.as_ref())
-            .map(|r| r.id.clone())
-    });
+    let selected_id = resolve_selected_manifest_id(selected_id.as_deref(), &manifests);
+    let selected_manifest = selected_id
+        .as_deref()
+        .and_then(|id| session.import_manifest(id));
+    let active_step_index = selected_manifest
+        .map(|manifest| {
+            let manifest_id = manifest
+                .r#ref
+                .as_ref()
+                .map(|r| r.id.as_str())
+                .unwrap_or_default();
+            let items = session.import_items(manifest_id);
+            available_import_actions(manifest, &items).stage_step_index + 1
+        })
+        .unwrap_or(0);
+    let selected_status = selected_manifest
+        .and_then(|manifest| manifest.status)
+        .and_then(|raw| v1::ImportStatus::try_from(raw).ok());
+    let cancel_active = selected_status == Some(v1::ImportStatus::Cancelled);
+    let remove_active = selected_status == Some(v1::ImportStatus::Removed);
 
     let toolbar = div()
         .flex()
@@ -305,27 +345,43 @@ pub fn render_import_wizard(
             )),
         );
 
+    let step_chips = ["1. Preview", "2. Stage", "3. Commit"]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, label)| (label, step_pill_active(active_step_index, idx)));
     let steps = div()
         .flex()
         .flex_row()
         .items_center()
         .flex_wrap()
         .gap(px(6.0))
-        .children(
-            ["1. Preview", "2. Stage", "3. Commit"]
-                .into_iter()
-                .map(|label| components::pill_chip(label, false)),
-        )
+        .children(step_chips.map(|(label, active)| components::pill_chip(label, active)))
         .child(badge_chip(
             "Reverse: Cancel",
-            theme::STATUS_WARN,
-            AgentState::NeedsYou.color(),
+            if cancel_active {
+                theme::STATUS_WARN
+            } else {
+                theme::RAISED
+            },
+            if cancel_active {
+                AgentState::NeedsYou.color()
+            } else {
+                theme::MUTED
+            },
             bump,
         ))
         .child(badge_chip(
             "Reverse: Remove",
-            theme::STATUS_RED,
-            AgentState::Failed.color(),
+            if remove_active {
+                theme::STATUS_RED
+            } else {
+                theme::RAISED
+            },
+            if remove_active {
+                AgentState::Failed.color()
+            } else {
+                theme::MUTED
+            },
             bump,
         ));
 
@@ -494,9 +550,6 @@ pub fn render_import_wizard(
         manifest_rows = manifest_rows.child(row);
     }
 
-    let selected_manifest = selected_id
-        .as_deref()
-        .and_then(|id| session.import_manifest(id));
     let detail: AnyElement = match selected_manifest {
         None => div()
             .p(px(12.0))

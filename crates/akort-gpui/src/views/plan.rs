@@ -115,8 +115,17 @@ fn plan_node_done(snapshot: &StoreSnapshot, node: &v1::PlanNode) -> bool {
             == Some(AgentState::Done)
 }
 
+pub const PLAN_SUMMARY_STRIP_H: f32 = 30.0;
+
 pub fn compute_plan_summary(snapshot: &StoreSnapshot) -> PlanSummaryStrip {
     let dag = layout_plan_dag_from_snapshot(&snapshot.plan_nodes, &snapshot.plan_edges);
+    compute_plan_summary_with_dag(snapshot, &dag)
+}
+
+fn compute_plan_summary_with_dag(
+    snapshot: &StoreSnapshot,
+    dag: &PlanDagLayout,
+) -> PlanSummaryStrip {
     let phase_count = dag
         .nodes
         .iter()
@@ -135,14 +144,18 @@ pub fn compute_plan_summary(snapshot: &StoreSnapshot) -> PlanSummaryStrip {
         ((completed_nodes as f64 * 100.0) / total_nodes as f64).round() as u8
     };
 
+    let mut buckets: Vec<Vec<&v1::PlanNode>> = vec![Vec::new(); phase_count];
+    for placed in &dag.nodes {
+        if let (Some(slot), Some(node)) = (
+            buckets.get_mut(placed.layer),
+            snapshot.plan_nodes.get(&placed.id),
+        ) {
+            slot.push(node);
+        }
+    }
+
     let mut phase_groups = Vec::with_capacity(phase_count);
-    for layer in 0..phase_count {
-        let layer_nodes: Vec<&v1::PlanNode> = dag
-            .nodes
-            .iter()
-            .filter(|placed| placed.layer == layer)
-            .filter_map(|placed| snapshot.plan_nodes.get(&placed.id))
-            .collect();
+    for (layer, layer_nodes) in buckets.into_iter().enumerate() {
         let node_count = layer_nodes.len();
         let done_count = layer_nodes
             .iter()
@@ -722,16 +735,28 @@ fn plan_state_icon(id: impl Into<ElementId>, state: AgentState, size_px: f32) ->
     }
 }
 
-/// Fills `layout.panel` (36px toolbar + active Plan sub-view body).
+pub fn plan_canvas_viewport(layout: &LayoutRects) -> (f32, f32, (f32, f32)) {
+    let vp_w = layout.panel_body.w.max(1.0);
+    let vp_h = (layout.panel_body.h - PLAN_SUMMARY_STRIP_H - PLAN_FOOTER_H).max(1.0);
+    let canvas_origin = (
+        layout.panel_body.x,
+        layout.panel_body.y + PLAN_SUMMARY_STRIP_H,
+    );
+    (vp_w, vp_h, canvas_origin)
+}
+
 pub fn render_plan(
     session: &DesktopSession,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
+    let dag =
+        layout_plan_dag_from_snapshot(&session.snapshot.plan_nodes, &session.snapshot.plan_edges);
+    let summary = compute_plan_summary_with_dag(&session.snapshot, &dag);
     let body = match session.plan_sub_view {
-        PlanSubView::Canvas => render_canvas(session, layout, bump, cx),
-        PlanSubView::List => render_list(session, bump, cx),
+        PlanSubView::Canvas => render_canvas(session, layout, &dag, &summary, bump, cx),
+        PlanSubView::List => render_list(session, &dag, &summary, bump, cx),
         PlanSubView::Findings => render_findings_view(session, bump, cx),
         PlanSubView::LandLane => render_land_lane_view(session, bump, cx),
         PlanSubView::Ownership => render_ownership_view(session, bump, cx),
@@ -743,13 +768,12 @@ pub fn render_plan(
         .bg(theme::BG)
         .font_family(theme::FONT_SANS)
         .child(render_toolbar(session, bump, cx))
-        .child(render_plan_summary_strip(session, bump))
+        .child(render_plan_summary_strip(&summary, bump))
         .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(body))
         .into_any_element()
 }
 
-fn render_plan_summary_strip(session: &DesktopSession, bump: f32) -> AnyElement {
-    let summary = compute_plan_summary(&session.snapshot);
+fn render_plan_summary_strip(summary: &PlanSummaryStrip, bump: f32) -> AnyElement {
     let progress_frac = f32::from(summary.progress_percent) / 100.0;
     let progress_bar = div()
         .w(px(72.0))
@@ -795,7 +819,7 @@ fn render_plan_summary_strip(session: &DesktopSession, bump: f32) -> AnyElement 
         .items_center()
         .justify_between()
         .flex_none()
-        .h(px(30.0))
+        .h(px(PLAN_SUMMARY_STRIP_H))
         .px(px(10.0))
         .gap(px(8.0))
         .bg(theme::PANEL)
@@ -981,14 +1005,13 @@ fn toolbar_badge(label: impl Into<gpui::SharedString>, fill: Token, text: Token,
 fn render_canvas(
     session: &DesktopSession,
     layout: &LayoutRects,
+    dag: &PlanDagLayout,
+    summary: &PlanSummaryStrip,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     ensure_plan_window_closed_observer(cx);
-    let dag =
-        layout_plan_dag_from_snapshot(&session.snapshot.plan_nodes, &session.snapshot.plan_edges);
-    let vp_w = layout.panel_body.w.max(1.0);
-    let vp_h = (layout.panel_body.h - PLAN_FOOTER_H).max(1.0);
+    let (vp_w, vp_h, canvas_origin) = plan_canvas_viewport(layout);
     let surface = plan_surface_for_layout(layout);
     let open_windows: Vec<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
 
@@ -1145,7 +1168,6 @@ fn render_canvas(
     .size_full();
 
     let world = dag.world;
-    let canvas_origin = (layout.panel_body.x, layout.panel_body.y);
     let center = (vp_w * 0.5, vp_h * 0.5);
     let lod = lod_for_zoom(camera.zoom);
     let capture_focus = canvas_focus.clone();
@@ -1350,14 +1372,20 @@ fn render_canvas(
         )
         .child(edge_layer);
 
-    let summary = compute_plan_summary(&session.snapshot);
+    let bucket_count = summary.phase_groups.len();
+    let mut by_phase: Vec<Vec<&PlacedPlanNode>> = vec![Vec::new(); bucket_count];
+    for placed in &dag.nodes {
+        if let Some(slot) = by_phase.get_mut(placed.layer) {
+            slot.push(placed);
+        }
+    }
     for group in &summary.phase_groups {
-        let Some(top) = dag
-            .nodes
-            .iter()
-            .filter(|placed| placed.layer == group.layer)
-            .min_by(|a, b| a.rect.y.total_cmp(&b.rect.y))
-        else {
+        let Some(Some(top)) = by_phase.get(group.layer).map(|nodes| {
+            nodes
+                .iter()
+                .copied()
+                .min_by(|a, b| a.rect.y.total_cmp(&b.rect.y))
+        }) else {
             continue;
         };
         let (sx, sy) = camera.world_to_screen((top.rect.x, top.rect.y));
@@ -1929,20 +1957,23 @@ fn render_dag_card(
 
 fn render_list(
     session: &DesktopSession,
+    dag: &PlanDagLayout,
+    summary: &PlanSummaryStrip,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let dag =
-        layout_plan_dag_from_snapshot(&session.snapshot.plan_nodes, &session.snapshot.plan_edges);
-    let summary = compute_plan_summary(&session.snapshot);
+    let mut buckets: Vec<Vec<&v1::PlanNode>> = vec![Vec::new(); summary.phase_groups.len()];
+    for placed in &dag.nodes {
+        if let (Some(slot), Some(node)) = (
+            buckets.get_mut(placed.layer),
+            session.snapshot.plan_nodes.get(&placed.id),
+        ) {
+            slot.push(node);
+        }
+    }
     let mut rows = div().flex().flex_col().gap(px(6.0));
     for group in &summary.phase_groups {
-        let phase_nodes: Vec<&v1::PlanNode> = dag
-            .nodes
-            .iter()
-            .filter(|placed| placed.layer == group.layer)
-            .filter_map(|placed| session.snapshot.plan_nodes.get(&placed.id))
-            .collect();
+        let phase_nodes = buckets.get(group.layer).cloned().unwrap_or_default();
         if phase_nodes.is_empty() {
             continue;
         }

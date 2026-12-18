@@ -184,24 +184,147 @@ const MAP_DIFF_LINES: [DiffLine; 10] = [
     },
 ];
 
-fn fetched_lane_gates() -> &'static Mutex<HashMap<String, u64>> {
-    static STATE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+type PrGuideCache = HashMap<(String, String), (String, bool)>;
+type LaneInspectionCache = HashMap<(String, String), (String, u64, u64)>;
+type LaneGateCache = HashMap<(String, String), (String, u64)>;
+type LaneAttestationCache = HashMap<(String, String), Option<v1::LaneAttestation>>;
+
+fn fetched_lane_gates() -> &'static Mutex<LaneGateCache> {
+    static STATE: OnceLock<Mutex<LaneGateCache>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn fetched_pr_guides() -> &'static Mutex<HashMap<String, u64>> {
-    static STATE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+fn fetched_pr_guides() -> &'static Mutex<PrGuideCache> {
+    static STATE: OnceLock<Mutex<PrGuideCache>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn lane_inspections() -> &'static Mutex<HashMap<String, (u64, v1::LaneAttestation)>> {
-    static STATE: OnceLock<Mutex<HashMap<String, (u64, v1::LaneAttestation)>>> = OnceLock::new();
+fn lane_inspections() -> &'static Mutex<LaneAttestationCache> {
+    static STATE: OnceLock<Mutex<LaneAttestationCache>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn fetched_lane_inspections() -> &'static Mutex<HashMap<String, u64>> {
-    static STATE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+fn fetched_lane_inspections() -> &'static Mutex<LaneInspectionCache> {
+    static STATE: OnceLock<Mutex<LaneInspectionCache>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn should_fetch_pr_guide(
+    env_id: &str,
+    pr_id: &str,
+    head_sha: &str,
+    has_guide: bool,
+    is_stale: bool,
+) -> bool {
+    if pr_id.is_empty() || (has_guide && !is_stale) {
+        return false;
+    }
+    let key = (env_id.to_owned(), pr_id.to_owned());
+    fetched_pr_guides()
+        .lock()
+        .get(&key)
+        .is_none_or(|cached| cached != &(head_sha.to_owned(), is_stale))
+}
+
+pub fn claim_pr_guide_fetch(env_id: &str, pr_id: &str, head_sha: &str, is_stale: bool) -> bool {
+    if pr_id.is_empty() {
+        return false;
+    }
+    let key = (env_id.to_owned(), pr_id.to_owned());
+    let value = (head_sha.to_owned(), is_stale);
+    let mut cache = fetched_pr_guides().lock();
+    if cache.get(&key) == Some(&value) {
+        return false;
+    }
+    cache.insert(key, value);
+    true
+}
+
+pub fn release_pr_guide_fetch(env_id: &str, pr_id: &str, head_sha: &str, is_stale: bool) {
+    let key = (env_id.to_owned(), pr_id.to_owned());
+    let value = (head_sha.to_owned(), is_stale);
+    let mut cache = fetched_pr_guides().lock();
+    if cache.get(&key) == Some(&value) {
+        cache.remove(&key);
+    }
+}
+
+pub fn should_fetch_lane_inspection(
+    env_id: &str,
+    lane_id: &str,
+    head_sha: &str,
+    node_revision: u64,
+    evidence_revision: u64,
+) -> bool {
+    if lane_id.is_empty() {
+        return false;
+    }
+    let key = (env_id.to_owned(), lane_id.to_owned());
+    let value = (head_sha.to_owned(), node_revision, evidence_revision);
+    fetched_lane_inspections()
+        .lock()
+        .get(&key)
+        .is_none_or(|cached| cached != &value)
+}
+
+pub fn claim_lane_inspection_fetch(
+    env_id: &str,
+    lane_id: &str,
+    head_sha: &str,
+    node_revision: u64,
+    evidence_revision: u64,
+) -> bool {
+    if lane_id.is_empty() {
+        return false;
+    }
+    let key = (env_id.to_owned(), lane_id.to_owned());
+    let value = (head_sha.to_owned(), node_revision, evidence_revision);
+    let mut fetched = fetched_lane_inspections().lock();
+    if fetched.get(&key) == Some(&value) {
+        return false;
+    }
+    fetched.insert(key, value);
+    true
+}
+
+pub fn release_lane_inspection_fetch(
+    env_id: &str,
+    lane_id: &str,
+    head_sha: &str,
+    node_revision: u64,
+    evidence_revision: u64,
+) {
+    let key = (env_id.to_owned(), lane_id.to_owned());
+    let value = (head_sha.to_owned(), node_revision, evidence_revision);
+    let mut fetched = fetched_lane_inspections().lock();
+    if fetched.get(&key) == Some(&value) {
+        fetched.remove(&key);
+    }
+}
+
+pub fn cached_lane_attestation_for_env(env_id: &str, lane_id: &str) -> Option<v1::LaneAttestation> {
+    lane_inspections()
+        .lock()
+        .get(&(env_id.to_owned(), lane_id.to_owned()))
+        .cloned()
+        .flatten()
+}
+
+pub fn record_lane_inspection_cache_for_tests(
+    env_id: &str,
+    lane_id: &str,
+    attestation: Option<v1::LaneAttestation>,
+) {
+    lane_inspections()
+        .lock()
+        .insert((env_id.to_owned(), lane_id.to_owned()), attestation);
+}
+
+pub fn reset_prs_fetch_caches_for_tests() {
+    fetched_pr_guides().lock().clear();
+    fetched_lane_inspections().lock().clear();
+    fetched_lane_gates().lock().clear();
+    lane_inspections().lock().clear();
 }
 
 fn ensure_pr_guide_fetched(
@@ -209,20 +332,19 @@ fn ensure_pr_guide_fetched(
     pr_id: &str,
     cx: &mut Context<DesktopSession>,
 ) {
-    if pr_id.is_empty() {
-        return;
-    }
+    let env_id = session.snapshot.environment_id.clone();
+    let pr_head = session
+        .snapshot
+        .prs
+        .get(pr_id)
+        .map(|pr| pr.head_sha.clone())
+        .unwrap_or_default();
     let has_guide = !session.snapshot.pr_guide(pr_id).is_empty();
-    if has_guide && !session.is_pr_guide_stale(pr_id) {
-        return;
-    }
-    let rev = session.snapshot.revision;
+    let is_stale = session.is_pr_guide_stale(pr_id);
+    if !should_fetch_pr_guide(&env_id, pr_id, &pr_head, has_guide, is_stale)
+        || !claim_pr_guide_fetch(&env_id, pr_id, &pr_head, is_stale)
     {
-        let mut cache = fetched_pr_guides().lock();
-        if cache.get(pr_id).copied() == Some(rev) {
-            return;
-        }
-        cache.insert(pr_id.to_owned(), rev);
+        return;
     }
     let rpc = session.store.review_guide(pr_id);
     let handle = session.rt.spawn(rpc);
@@ -232,10 +354,7 @@ fn ensure_pr_guide_fetched(
             let _ = this.update(cx, |_, cx| cx.notify());
         }
         _ => {
-            let mut cache = fetched_pr_guides().lock();
-            if cache.get(&pr_key).copied() == Some(rev) {
-                cache.remove(&pr_key);
-            }
+            release_pr_guide_fetch(&env_id, &pr_key, &pr_head, is_stale);
         }
     })
     .detach();
@@ -244,53 +363,52 @@ fn ensure_pr_guide_fetched(
 fn ensure_lane_inspection_fetched(
     session: &DesktopSession,
     lane_id: &str,
+    head_sha: &str,
     cx: &mut Context<DesktopSession>,
 ) {
     if lane_id.is_empty() {
         return;
     }
-    let rev = session.snapshot.revision;
+    let env_id = session.snapshot.environment_id.clone();
+    let (node_revision, evidence_revision) = session
+        .snapshot
+        .plan_nodes
+        .get(lane_id)
+        .map(|node| (node.revision, node.evidence_revision))
+        .unwrap_or((0, 0));
+    if !should_fetch_lane_inspection(&env_id, lane_id, head_sha, node_revision, evidence_revision)
+        || !claim_lane_inspection_fetch(
+            &env_id,
+            lane_id,
+            head_sha,
+            node_revision,
+            evidence_revision,
+        )
     {
-        let inspections = lane_inspections().lock();
-        if inspections
-            .get(lane_id)
-            .is_some_and(|(cached_rev, _)| *cached_rev == rev)
-        {
-            return;
-        }
-        let mut fetched = fetched_lane_inspections().lock();
-        if fetched.get(lane_id).copied() == Some(rev) {
-            return;
-        }
-        fetched.insert(lane_id.to_owned(), rev);
+        return;
     }
     let rpc = session.store.lane_inspection(lane_id);
     let handle = session.rt.spawn(rpc);
     let lane_key = lane_id.to_owned();
+    let head_key = head_sha.to_owned();
     cx.spawn(async move |this, cx| match handle.await {
         Ok(Ok(inspection)) => {
-            if let Some(attestation) = inspection.attestation {
-                lane_inspections()
-                    .lock()
-                    .insert(lane_key.clone(), (rev, attestation));
-            }
+            lane_inspections()
+                .lock()
+                .insert((env_id.clone(), lane_key.clone()), inspection.attestation);
             let _ = this.update(cx, |_, cx| cx.notify());
         }
         _ => {
-            let mut fetched = fetched_lane_inspections().lock();
-            if fetched.get(&lane_key).copied() == Some(rev) {
-                fetched.remove(&lane_key);
-            }
+            release_lane_inspection_fetch(
+                &env_id,
+                &lane_key,
+                &head_key,
+                node_revision,
+                evidence_revision,
+            );
         }
     })
     .detach();
-}
-
-fn cached_lane_attestation(lane_id: &str) -> Option<v1::LaneAttestation> {
-    lane_inspections()
-        .lock()
-        .get(lane_id)
-        .map(|(_, attestation)| attestation.clone())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,10 +449,14 @@ pub struct PrReviewNarrativeView {
 }
 
 fn witness_matches_pr_head(green_at_sha: &str, pr_head_sha: &str) -> bool {
-    !pr_head_sha.is_empty()
-        && (green_at_sha == pr_head_sha
-            || green_at_sha.starts_with(pr_head_sha)
-            || pr_head_sha.starts_with(green_at_sha))
+    let green = green_at_sha.trim();
+    let head = pr_head_sha.trim();
+    if green.is_empty() || head.is_empty() {
+        return false;
+    }
+    green == head
+        || (green.len() >= 7 && head.starts_with(green))
+        || (head.len() >= 7 && green.starts_with(head))
 }
 
 fn project_witness(
@@ -440,18 +562,27 @@ pub fn project_pr_review_narrative(
 fn ensure_lane_gate_fetched(
     session: &DesktopSession,
     lane_id: &str,
+    head_sha: &str,
     cx: &mut Context<DesktopSession>,
 ) {
     if lane_id.is_empty() || session.snapshot.lane_gates.contains_key(lane_id) {
         return;
     }
-    let rev = session.snapshot.revision;
+    let env_id = session.snapshot.environment_id.clone();
+    let node_revision = session
+        .snapshot
+        .plan_nodes
+        .get(lane_id)
+        .map(|node| node.revision)
+        .unwrap_or(0);
+    let key = (env_id.clone(), lane_id.to_owned());
+    let value = (head_sha.to_owned(), node_revision);
     {
         let mut cache = fetched_lane_gates().lock();
-        if cache.get(lane_id).copied() == Some(rev) {
+        if cache.get(&key) == Some(&value) {
             return;
         }
-        cache.insert(lane_id.to_owned(), rev);
+        cache.insert(key, value.clone());
     }
     let rpc = session.store.lane_gate(lane_id);
     let handle = session.rt.spawn(rpc);
@@ -462,12 +593,64 @@ fn ensure_lane_gate_fetched(
         }
         _ => {
             let mut cache = fetched_lane_gates().lock();
-            if cache.get(&lane_key).copied() == Some(rev) {
-                cache.remove(&lane_key);
+            let key = (env_id, lane_key);
+            if cache.get(&key) == Some(&value) {
+                cache.remove(&key);
             }
         }
     })
     .detach();
+}
+
+pub fn fallback_narrative_copy(is_shadow: bool) -> &'static str {
+    if is_shadow {
+        "Guards out-of-order GPS batches with last_seq in CourierMap::apply_batch, preserves the fallback marker across reconnects, adds stream backoff in stream.rs, and wires PositionEvent into ios/CourierMap.swift with 8 route replay fixtures."
+    } else {
+        "No review guide generated yet for this PR. Click Generate guide to summarize changes and project witness evidence."
+    }
+}
+
+pub fn pr_selector_items(
+    snapshot: &akort_client::StoreSnapshot,
+    is_shadow: bool,
+) -> Vec<(String, String)> {
+    let live_prs: Vec<(String, String)> = snapshot
+        .prs
+        .iter()
+        .map(|(id, pr)| {
+            let label = if pr.number > 0 {
+                format!("#{} {}", pr.number, pr.branch)
+            } else {
+                id.clone()
+            };
+            (id.clone(), label)
+        })
+        .collect();
+    if live_prs.is_empty() && is_shadow {
+        vec![
+            (PR_248.to_owned(), "atlas-app #248".to_owned()),
+            (PR_193.to_owned(), "#193 Map tiles".to_owned()),
+            (PR_251.to_owned(), "#251 Offline banner".to_owned()),
+        ]
+    } else {
+        live_prs
+    }
+}
+
+pub fn can_generate_guide(
+    pr: Option<&v1::PullRequest>,
+    is_shadow: bool,
+) -> Option<(String, String)> {
+    let pr_id = pr
+        .and_then(|p| p.r#ref.as_ref())
+        .map(|r| r.id.clone())
+        .filter(|id| !id.is_empty());
+    let head_sha = pr.map(|p| p.head_sha.clone()).filter(|sha| !sha.is_empty());
+    match (pr_id, head_sha) {
+        (Some(id), Some(head)) => Some((id, head)),
+        (_, _) if is_shadow => Some((PR_248.to_owned(), HEAD_248.to_owned())),
+        _ => None,
+    }
 }
 
 /// Fills `layout.panel` (36px toolbar + PR header, sub-tab body, Change Drawer and action strip).
@@ -497,9 +680,10 @@ pub fn render_prs_for_target(
         ensure_pr_guide_fetched(session, &selected_pr_id, cx);
     }
     let lane_id = selected.and_then(|pr| resolve_pr_lane_id(&session.snapshot, pr));
+    let selected_head = selected.map(|pr| pr.head_sha.clone()).unwrap_or_default();
     if let Some(ref bound_lane) = lane_id {
-        ensure_lane_gate_fetched(session, bound_lane, cx);
-        ensure_lane_inspection_fetched(session, bound_lane, cx);
+        ensure_lane_gate_fetched(session, bound_lane, &selected_head, cx);
+        ensure_lane_inspection_fetched(session, bound_lane, &selected_head, cx);
     }
     let drawer_open = view.pr_diff_open || view.pr_sub_tab == PrSubTab::Changes;
 
@@ -569,45 +753,40 @@ fn render_toolbar(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let linked_count = session
+    let is_shadow = session.is_shadow();
+    let raw_linked_count = session
         .snapshot
         .prs
         .values()
         .filter(|pr| !pr.lane_id.is_empty())
-        .count()
-        .max(3);
-    let repo_count = session
+        .count();
+    let linked_count = if is_shadow {
+        raw_linked_count.max(3)
+    } else {
+        raw_linked_count
+    };
+    let raw_repo_count = session
         .snapshot
         .prs
         .values()
         .map(|pr| pr.repo_id.as_str())
         .collect::<BTreeSet<_>>()
-        .len()
-        .max(2);
-
-    let live_prs: Vec<(String, String)> = session
-        .snapshot
-        .prs
-        .iter()
-        .map(|(id, pr)| {
-            let label = if pr.number > 0 {
-                format!("#{} {}", pr.number, pr.branch)
-            } else {
-                id.clone()
-            };
-            (id.clone(), label)
-        })
-        .collect();
-    let selector_items: Vec<(String, String)> = if live_prs.is_empty() {
-        vec![
-            (PR_248.to_owned(), "atlas-app #248".to_owned()),
-            (PR_193.to_owned(), "#193 Map tiles".to_owned()),
-            (PR_251.to_owned(), "#251 Offline banner".to_owned()),
-        ]
+        .len();
+    let repo_count = if is_shadow {
+        raw_repo_count.max(2)
     } else {
-        live_prs
+        raw_repo_count
     };
+
+    let selector_items = pr_selector_items(&session.snapshot, is_shadow);
     let mut selectors = div().flex().flex_row().items_center().gap(px(4.0));
+    if selector_items.is_empty() {
+        selectors = selectors.child(components::text(
+            theme::size::CHROME_SMALL + bump,
+            theme::MUTED,
+            "No linked PRs",
+        ));
+    }
     for (idx, (id, label)) in selector_items.into_iter().enumerate() {
         let active = view.selected_pr_id == id;
         let pr_id = id;
@@ -730,15 +909,21 @@ fn render_pr_header(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    let is_shadow = session.is_shadow();
     let pr_id = pr
         .and_then(|p| p.r#ref.as_ref())
         .map_or(view.selected_pr_id.as_str(), |r| r.id.as_str());
-    let title = pr_title(pr_id, pr);
-    let branch_line = pr.map_or_else(
-        || "feat/live-map → main".to_owned(),
-        |p| format!("{} → {}", p.branch, p.base),
-    );
-    let head_sha = pr.map_or(HEAD_248, |p| p.head_sha.as_str());
+    let title = pr_title(pr_id, pr, is_shadow);
+    let branch_line = match (pr, is_shadow) {
+        (Some(p), _) => format!("{} → {}", p.branch, p.base),
+        (None, true) => "feat/live-map → main".to_owned(),
+        (None, false) => "head pending".to_owned(),
+    };
+    let head_sha = match (pr, is_shadow) {
+        (Some(p), _) => p.head_sha.as_str(),
+        (None, true) => HEAD_248,
+        (None, false) => "pending",
+    };
     let untriaged = pr_untriaged_count(session, lane_id);
 
     let sub_tabs = [
@@ -785,13 +970,19 @@ fn render_pr_header(
         .child(components::mono(
             theme::size::MONO_COUNTER + bump,
             theme::MUTED,
-            format!("head {head_sha}"),
+            if head_sha.is_empty() {
+                "head pending".to_owned()
+            } else {
+                format!("head {head_sha}")
+            },
         ))
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::TERTIARY,
-            "4 files · +84 −12",
-        ));
+        .when(pr.is_some() || is_shadow, |row| {
+            row.child(components::mono(
+                theme::size::MONO_COUNTER + bump,
+                theme::TERTIARY,
+                "4 files · +84 −12",
+            ))
+        });
     if let Some(lane) = lane_label {
         meta_row = meta_row.child(components::mono(
             theme::size::MONO_COUNTER + bump,
@@ -830,7 +1021,11 @@ fn render_pr_header(
                         .font_family(theme::FONT_MONO)
                         .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
                         .text_color(AgentState::Running.color())
-                        .child("Route replay · 2/3 · Pass"),
+                        .child(if is_shadow {
+                            "Route replay · 2/3 · Pass"
+                        } else {
+                            "Witness gate"
+                        }),
                 ),
         )
         .child(meta_row)
@@ -848,10 +1043,20 @@ fn render_ai_review_guide(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let head = pr.map_or(HEAD_248, |p| p.head_sha.as_str());
-    let branch = pr.map_or("feat/live-map", |p| p.branch.as_str());
+    let is_shadow = session.is_shadow();
+    let head = match (pr, is_shadow) {
+        (Some(p), _) => p.head_sha.as_str(),
+        (None, true) => HEAD_248,
+        (None, false) => "",
+    };
+    let branch = match (pr, is_shadow) {
+        (Some(p), _) => p.branch.as_str(),
+        (None, true) => "feat/live-map",
+        (None, false) => "no branch",
+    };
     let untriaged = pr_untriaged_count(session, lane_id);
-    let attestation = lane_id.and_then(cached_lane_attestation);
+    let attestation = lane_id
+        .and_then(|id| cached_lane_attestation_for_env(&session.snapshot.environment_id, id));
     let narrative = project_pr_review_narrative(&session.snapshot, pr, pr_id, attestation.as_ref());
 
     let mut section_rows = div().flex().flex_col().gap(px(8.0));
@@ -1127,29 +1332,51 @@ fn render_ai_review_guide(
         .child("Stale");
 
     let refresh_pr_id = pr_id.to_owned();
-    let generate_pr_id = pr_id.to_owned();
-    let generate_head = head.to_owned();
-    let guide_actions = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(
-            components::secondary_button("pr-guide-refresh", "Refresh guide")
-                .h(px(24.0))
-                .px(px(8.0))
-                .on_click(cx.listener(move |session, _, _, cx| {
-                    session.refresh_pr_guide(&refresh_pr_id, cx);
-                })),
+    let refresh_control: AnyElement = if pr_id.is_empty() {
+        components::disabled_cta(
+            "pr-guide-refresh-disabled",
+            "Refresh guide",
+            "Missing PR reference",
         )
-        .child(
+        .h(px(24.0))
+        .px(px(8.0))
+        .into_any_element()
+    } else {
+        components::secondary_button("pr-guide-refresh", "Refresh guide")
+            .h(px(24.0))
+            .px(px(8.0))
+            .on_click(cx.listener(move |session, _, _, cx| {
+                session.refresh_pr_guide(&refresh_pr_id, cx);
+            }))
+            .into_any_element()
+    };
+    let generate_target = can_generate_guide(pr, is_shadow);
+    let generate_control: AnyElement = match generate_target {
+        Some((generate_pr_id, generate_head)) => {
             components::secondary_button("pr-guide-generate", "Generate guide")
                 .h(px(24.0))
                 .px(px(8.0))
                 .on_click(cx.listener(move |session, _, _, cx| {
                     session.generate_pr_guide(&generate_pr_id, &generate_head, cx);
-                })),
-        );
+                }))
+                .into_any_element()
+        }
+        None => components::disabled_cta(
+            "pr-guide-generate-disabled",
+            "Generate guide",
+            "Missing PR head commit SHA",
+        )
+        .h(px(24.0))
+        .px(px(8.0))
+        .into_any_element(),
+    };
+    let guide_actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(refresh_control)
+        .child(generate_control);
 
     let mut narrative_body = div().flex().flex_col().gap(px(8.0));
     if !narrative.sections.is_empty() {
@@ -1158,7 +1385,7 @@ fn render_ai_review_guide(
         narrative_body = narrative_body.child(components::text(
             theme::size::CHROME + bump,
             theme::BODY,
-            "Guards out-of-order GPS batches with last_seq in CourierMap::apply_batch, preserves the fallback marker across reconnects, adds stream backoff in stream.rs, and wires PositionEvent into ios/CourierMap.swift with 8 route replay fixtures.",
+            fallback_narrative_copy(is_shadow),
         ));
     }
 
@@ -1240,11 +1467,20 @@ fn render_ai_review_guide(
                             .child(components::text(
                                 theme::size::CHROME_SMALL + bump,
                                 theme::MUTED,
-                                format!(
-                                    "{} red-before-green witness{} attached; route replay passed 2/3 reviews; {untriaged} review follow-ups require triage before landing.",
-                                    narrative.witnesses.len(),
-                                    if narrative.witnesses.len() == 1 { "" } else { "es" }
-                                ),
+                                if is_shadow {
+                                    format!(
+                                        "{} red-before-green witness{} attached; route replay passed 2/3 reviews; {untriaged} review follow-ups require triage before landing.",
+                                        narrative.witnesses.len(),
+                                        if narrative.witnesses.len() == 1 { "" } else { "es" }
+                                    )
+                                } else {
+                                    format!(
+                                        "{} red-before-green witness{} attached; {untriaged} review follow-up{} require triage before landing.",
+                                        narrative.witnesses.len(),
+                                        if narrative.witnesses.len() == 1 { "" } else { "es" },
+                                        if untriaged == 1 { "" } else { "s" }
+                                    )
+                                },
                             )),
                     ),
             )
@@ -1271,9 +1507,16 @@ fn render_ai_review_guide(
                     .child(components::text(
                         theme::size::CHROME_SMALL + bump,
                         theme::MUTED,
-                        format!(
-                            "Route replay passed 2/3 reviews; {untriaged} review follow-ups require triage before landing."
-                        ),
+                        if is_shadow {
+                            format!(
+                                "Route replay passed 2/3 reviews; {untriaged} review follow-ups require triage before landing."
+                            )
+                        } else {
+                            format!(
+                                "No red-before-green witness attached; {untriaged} review follow-up{} require triage before landing.",
+                                if untriaged == 1 { "" } else { "s" }
+                            )
+                        },
                     )),
             )
         });
@@ -1444,7 +1687,7 @@ fn render_ai_review_guide(
         );
     }
 
-    div()
+    let mut scroll = div()
         .id("pr-overview-scroll")
         .flex()
         .flex_col()
@@ -1452,17 +1695,53 @@ fn render_ai_review_guide(
         .p(px(16.0))
         .gap(px(12.0))
         .overflow_y_scroll()
-        .child(narrative_card)
-        .child(failed_ci_card)
-        .child(
+        .child(narrative_card);
+    if is_shadow {
+        scroll = scroll.child(failed_ci_card).child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
                 .child(components::section_label("UNRESOLVED THREADS (2)"))
                 .child(thread_cards),
-        )
-        .into_any_element()
+        );
+    } else if let Some(p) = pr {
+        scroll = scroll.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .child(components::section_label("REVIEW THREADS"))
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::MUTED,
+                    format!(
+                        "{} unresolved review thread{} on this PR.",
+                        p.unresolved_count,
+                        if p.unresolved_count == 1 { "" } else { "s" }
+                    ),
+                ))
+                .child(
+                    components::secondary_button("pr-overview-view-threads", "View threads")
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .on_click(cx.listener({
+                            let threads_target = target.clone();
+                            move |session, _, _, cx| {
+                                threads_target.update(session, cx, |v| {
+                                    v.pr_sub_tab = PrSubTab::Threads;
+                                });
+                            }
+                        })),
+                ),
+        );
+    }
+    scroll.into_any_element()
 }
 
 fn render_checks(
@@ -1869,13 +2148,18 @@ fn render_pr_follow_ups(
 }
 
 fn render_change_drawer(
-    _session: &DesktopSession,
+    session: &DesktopSession,
     pr: Option<&v1::PullRequest>,
     target: &PrInteractionTarget,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let head = pr.map_or(HEAD_248, |p| p.head_sha.as_str()).to_owned();
+    let is_shadow = session.is_shadow();
+    let head = match (pr, is_shadow) {
+        (Some(p), _) => p.head_sha.clone(),
+        (None, true) => HEAD_248.to_owned(),
+        (None, false) => "head pending".to_owned(),
+    };
 
     let mut diff_rows = div().flex().flex_col().w_full();
     for line in &MAP_DIFF_LINES {
@@ -2268,18 +2552,23 @@ fn selected_pr<'a>(
         .snapshot
         .prs
         .get(selected_pr_id)
-        .or_else(|| session.snapshot.prs.get(PR_248))
+        .or_else(|| {
+            session
+                .is_shadow()
+                .then(|| session.snapshot.prs.get(PR_248))
+                .flatten()
+        })
         .or_else(|| session.snapshot.prs.values().next())
 }
 
-fn pr_title(pr_id: &str, pr: Option<&v1::PullRequest>) -> String {
-    match pr_id {
-        PR_248 => "#248 Live courier tracking".to_owned(),
-        PR_193 => "#193 Map tiles".to_owned(),
-        PR_251 => "#251 Offline banner".to_owned(),
+fn pr_title(pr_id: &str, pr: Option<&v1::PullRequest>, is_shadow: bool) -> String {
+    match (pr_id, is_shadow) {
+        (PR_248, true) => "#248 Live courier tracking".to_owned(),
+        (PR_193, true) => "#193 Map tiles".to_owned(),
+        (PR_251, true) => "#251 Offline banner".to_owned(),
         _ => match pr {
             Some(p) => format!("#{} {}", p.number, p.branch),
-            None => "#248 Live courier tracking".to_owned(),
+            None => "No PR selected".to_owned(),
         },
     }
 }
@@ -2555,8 +2844,15 @@ mod tests {
         assert!(view.sections[0].has_witness);
         assert_eq!(view.witnesses.len(), 1);
         assert!(view.witnesses[0].verified);
-        assert!(view.witnesses[0].matches_pr_head);
+        assert!(!view.witnesses[0].matches_pr_head);
         assert_eq!(view.witnesses[0].tests_passed, None);
+
+        let short_pr = v1::PullRequest {
+            head_sha: "bb".to_owned(),
+            ..Default::default()
+        };
+        let short_view = project_pr_review_narrative(&snapshot, Some(&short_pr), "pr-1", None);
+        assert!(!short_view.witnesses[0].matches_pr_head);
     }
 
     #[test]
