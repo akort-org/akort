@@ -1,23 +1,30 @@
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use akort_client::shadow::atlas::{
-    AGENT_COORDINATOR, AGENT_MAP_VIEW, ENV_LOCAL, MISSION_LIVE, THREAD_COORDINATOR,
+    AGENT_COORDINATOR, AGENT_MAP_VIEW, ENV_LOCAL, MISSION_LIVE, PROJECT_ATLAS, THREAD_COORDINATOR,
 };
-use akort_client::{AkortStore, BackendMode, ClientError, DeviceScope, connect};
-use akort_gpui::session::{DesktopSession, bootstrap_store};
+use akort_client::{
+    AkortClient, AkortStore, ArtifactStream, BackendMode, ClientError, DeviceScope, Inbound, Rpc,
+    connect,
+};
+use akort_gpui::session::{AgentPresentation, AgentTarget, DesktopSession, bootstrap_store};
 use akort_gpui::v1 as wire_v1;
 use akort_gpui::views::agent_chat::{
-    self, decode, links, media, overlays, rich_text, sanitize, stage_clipboard_item,
-    stage_dropped_paths, stage_pasted_image, staged_attachments,
+    self, StagedComposerAttachment, decode, links, media, overlays, prune_unmounted_composers,
+    rich_text, sanitize, stage_clipboard_item, stage_dropped_paths, stage_pasted_image,
+    staged_attachments,
 };
 use akort_gpui::views::coordinator::resolve_composer_target;
 use gpui::{
     AppContext as _, ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat,
     TestAppContext,
 };
+use parking_lot::Mutex;
+use tokio_stream::wrappers::ReceiverStream;
 
 const PNG_1X1: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
@@ -710,13 +717,21 @@ fn lightbox_zoom_and_pan_stay_clamped_and_nan_safe() {
     assert_eq!(lightbox.zoom, overlays::LIGHTBOX_MAX_ZOOM);
 
     lightbox.reset();
+    assert_eq!(lightbox.pan_bounds(), (0.0, 0.0));
     lightbox.pan_by(10_000.0, -10_000.0);
-    assert_eq!((lightbox.pan_x, lightbox.pan_y), (240.0, -180.0));
+    assert_eq!((lightbox.pan_x, lightbox.pan_y), (0.0, 0.0));
+
+    lightbox.set_zoom(2.0);
+    let (max_x, max_y) = lightbox.pan_bounds();
+    assert!(max_x > 0.0 && max_y > 0.0);
+    lightbox.pan_by(10_000.0, -10_000.0);
+    assert_eq!((lightbox.pan_x, lightbox.pan_y), (max_x, -max_y));
     lightbox.pan_by(f32::NAN, 0.0);
-    assert_eq!(lightbox.pan_x, 240.0);
-    assert!(lightbox.pan_x.abs() <= 240.0 && lightbox.pan_y.abs() <= 180.0);
+    assert_eq!(lightbox.pan_x, max_x);
+    assert!(lightbox.pan_x.abs() <= max_x && lightbox.pan_y.abs() <= max_y);
 
     lightbox.reset();
+    lightbox.set_zoom(2.0);
     lightbox.drag_to(50.0, 50.0);
     assert_eq!((lightbox.pan_x, lightbox.pan_y), (0.0, 0.0));
     lightbox.begin_drag(100.0, 100.0);
@@ -725,11 +740,11 @@ fn lightbox_zoom_and_pan_stay_clamped_and_nan_safe() {
     lightbox.drag_to(f32::NAN, 0.0);
     assert_eq!(lightbox.pan_x, 10.0);
     lightbox.drag_to(99_999.0, -99_999.0);
-    assert_eq!((lightbox.pan_x, lightbox.pan_y), (240.0, -180.0));
+    assert_eq!((lightbox.pan_x, lightbox.pan_y), (max_x, -max_y));
     lightbox.end_drag();
     assert!(!lightbox.dragging);
     lightbox.drag_to(0.0, 0.0);
-    assert_eq!(lightbox.pan_x, 240.0);
+    assert_eq!(lightbox.pan_x, max_x);
 }
 
 #[test]
@@ -1415,4 +1430,1243 @@ fn overlays_are_isolated_per_window_and_clipped_host_handles_scrim_and_close_cli
         0,
         "clicks on the overlay must not bleed through to the sibling panel underneath"
     );
+}
+
+#[test]
+fn lightbox_pan_bounds_track_viewport_not_raw_image_pixels_f894() {
+    let mut small = overlays::LightboxState::new(item("small", 400, 300));
+    let mut huge = overlays::LightboxState::new(item("huge", 4000, 3000));
+
+    small.pan_by(10_000.0, -10_000.0);
+    huge.pan_by(10_000.0, -10_000.0);
+    assert_eq!(
+        (small.pan_x, small.pan_y),
+        (0.0, 0.0),
+        "at 100% fit zoom the whole image fits inside the stage so pan must clamp to zero"
+    );
+    assert_eq!(
+        (huge.pan_x, huge.pan_y),
+        (0.0, 0.0),
+        "large image at 100% fit zoom must not allow panning off-screen by raw image pixels"
+    );
+
+    small.set_zoom(2.0);
+    huge.set_zoom(2.0);
+    small.pan_by(10_000.0, -10_000.0);
+    huge.pan_by(10_000.0, -10_000.0);
+    assert!(
+        (small.pan_x - huge.pan_x).abs() < 0.01 && (small.pan_y - huge.pan_y).abs() < 0.01,
+        "same aspect ratio at same zoom must share viewport-derived pan bounds: small=({}, {}) vs huge=({}, {})",
+        small.pan_x,
+        small.pan_y,
+        huge.pan_x,
+        huge.pan_y
+    );
+    assert!(small.pan_x > 0.0 && small.pan_y < 0.0);
+
+    let prev_bounds = small.pan_bounds();
+    small.set_viewport_size(2048.0, 1536.0);
+    let larger_bounds = small.pan_bounds();
+    assert!(
+        larger_bounds.0 > prev_bounds.0 && larger_bounds.1 > prev_bounds.1,
+        "proportionally larger viewport scales display dimensions and pan bounds: prev={prev_bounds:?} larger={larger_bounds:?}"
+    );
+    small.pan_by(10_000.0, 10_000.0);
+    small.set_viewport_size(640.0, 480.0);
+    let smaller_bounds = small.pan_bounds();
+    assert!(
+        small.pan_x.abs() <= smaller_bounds.0 + 1e-4
+            && small.pan_y.abs() <= smaller_bounds.1 + 1e-4,
+        "shrinking viewport must re-clamp pan to the smaller viewport bounds"
+    );
+}
+
+#[gpui::test]
+fn media_overlay_restores_prior_focus_on_close_f894(cx: &mut TestAppContext) {
+    use gpui::{
+        Context, FocusHandle, InteractiveElement as _, IntoElement, Keystroke, Modifiers,
+        ParentElement as _, Render, Styled as _, VisualContext as _, Window, div, point, px, size,
+    };
+
+    struct FocusHost {
+        session: gpui::Entity<DesktopSession>,
+        composer_focus: FocusHandle,
+    }
+
+    impl Render for FocusHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let win_id = Some(window.window_handle().window_id());
+            let overlay = self.session.update(cx, |_, cx| {
+                overlays::render_active_media_overlay_for_window(win_id, 0.0, cx)
+            });
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .id("focus-host-composer")
+                        .track_focus(&self.composer_focus)
+                        .size_full(),
+                )
+                .children(overlay)
+        }
+    }
+
+    let session = shadow_session(cx);
+    let session_for_host = session.clone();
+    let (host, vcx) = cx.add_window_view(move |_window, cx| {
+        cx.observe(&session_for_host, |_, _, cx| cx.notify())
+            .detach();
+        FocusHost {
+            session: session_for_host,
+            composer_focus: cx.focus_handle(),
+        }
+    });
+    let mut vcx = vcx.clone();
+    vcx.simulate_resize(size(px(1200.0), px(800.0)));
+    vcx.run_until_parked();
+
+    let win_id = Some(vcx.window_handle().window_id());
+    let composer_focus = host.read_with(&vcx, |h, _| h.composer_focus.clone());
+
+    vcx.update(|window, cx| {
+        window.focus(&composer_focus, cx);
+        assert!(composer_focus.is_focused(window));
+        overlays::open_lightbox_for_window(win_id, item("focus-shot", 800, 600), cx);
+        session.update(cx, |_, cx| cx.notify());
+    });
+    vcx.refresh().expect("refresh after open");
+    vcx.run_until_parked();
+
+    vcx.update(|window, _| {
+        assert!(
+            !composer_focus.is_focused(window),
+            "lightbox must take focus while open"
+        );
+    });
+
+    // Close via scrim click -> focus must return to composer.
+    vcx.simulate_click(point(px(5.0), px(5.0)), Modifiers::default());
+    vcx.run_until_parked();
+    vcx.refresh().expect("refresh after scrim close");
+    vcx.update(|window, cx| {
+        assert!(!overlays::is_media_overlay_open_for_window(win_id, cx));
+        assert!(
+            composer_focus.is_focused(window),
+            "closing lightbox via scrim must restore prior focus"
+        );
+    });
+
+    // Re-open swipe diff and close via Escape -> focus must return to composer.
+    vcx.update(|window, cx| {
+        assert!(composer_focus.is_focused(window));
+        overlays::open_swipe_diff_for_window(
+            win_id,
+            item("before", 400, 300),
+            item("after", 400, 300),
+            cx,
+        );
+        session.update(cx, |_, cx| cx.notify());
+    });
+    vcx.refresh().expect("refresh after swipe open");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.refresh().expect("refresh after escape close");
+    vcx.update(|window, cx| {
+        assert!(!overlays::is_media_overlay_open_for_window(win_id, cx));
+        assert!(
+            composer_focus.is_focused(window),
+            "closing swipe diff via Escape must restore prior focus"
+        );
+    });
+    let _ = Keystroke::parse("escape");
+}
+
+#[gpui::test]
+fn workspace_link_root_does_not_blindly_pick_first_plan_worktree_f894(cx: &mut TestAppContext) {
+    let session = shadow_session(cx);
+    session.update(cx, |s, _| {
+        let snap = Arc::make_mut(&mut s.snapshot);
+        Arc::make_mut(&mut snap.plan_nodes).insert(
+            "000-unrelated-lane".to_owned(),
+            wire_v1::PlanNode {
+                id: "000-unrelated-lane".to_owned(),
+                owner: "agent-other-lane".to_owned(),
+                worktree_ref: Some(wire_v1::Ref {
+                    kind: "worktree".to_owned(),
+                    id: "/tmp/unrelated-first-plan-worktree".to_owned(),
+                    revision: 1,
+                    environment_id: ENV_LOCAL.to_owned(),
+                }),
+                ..Default::default()
+            },
+        );
+        s.inline_agent = None;
+        s.selected_agent_id = None;
+    });
+
+    let root = cx.read(|cx| links::workspace_root_for_session(session.read(cx), cx));
+    assert_ne!(
+        root,
+        Some(PathBuf::from("/tmp/unrelated-first-plan-worktree")),
+        "workspace_root_for_session must not blindly pick the first plan node's worktree"
+    );
+}
+
+enum UploadOutcome {
+    Ok,
+    Error(ClientError),
+    Gated(Arc<tokio::sync::Notify>),
+}
+
+enum SendOutcome {
+    Accepted,
+    Rejected,
+    Error(ClientError),
+}
+
+enum FetchOutcome {
+    Bytes(Vec<u8>),
+    Error(ClientError),
+}
+
+struct MediaInterceptState {
+    uploads: Mutex<Vec<wire_v1::UploadArtifactRequest>>,
+    upload_outcomes: Mutex<VecDeque<UploadOutcome>>,
+    next_artifact_seq: AtomicU64,
+    sends: Mutex<Vec<wire_v1::SendWithAttachmentsRequest>>,
+    send_outcomes: Mutex<VecDeque<SendOutcome>>,
+    staged_bodies: Mutex<HashMap<String, Vec<u8>>>,
+    fetches: Mutex<Vec<wire_v1::FetchArtifactRequest>>,
+    fetch_outcomes: Mutex<HashMap<String, VecDeque<FetchOutcome>>>,
+    projects: Mutex<Option<Vec<wire_v1::Project>>>,
+}
+
+struct MediaInterceptClient {
+    inner: Arc<dyn AkortClient>,
+    state: Arc<MediaInterceptState>,
+}
+
+impl MediaInterceptClient {
+    fn new(inner: Arc<dyn AkortClient>) -> Self {
+        Self {
+            inner,
+            state: Arc::new(MediaInterceptState {
+                uploads: Mutex::new(Vec::new()),
+                upload_outcomes: Mutex::new(VecDeque::new()),
+                next_artifact_seq: AtomicU64::new(1),
+                sends: Mutex::new(Vec::new()),
+                send_outcomes: Mutex::new(VecDeque::new()),
+                staged_bodies: Mutex::new(HashMap::new()),
+                fetches: Mutex::new(Vec::new()),
+                fetch_outcomes: Mutex::new(HashMap::new()),
+                projects: Mutex::new(None),
+            }),
+        }
+    }
+
+    fn queue_upload(&self, outcome: UploadOutcome) {
+        self.state.upload_outcomes.lock().push_back(outcome);
+    }
+
+    fn queue_send(&self, outcome: SendOutcome) {
+        self.state.send_outcomes.lock().push_back(outcome);
+    }
+
+    fn queue_fetch(&self, artifact_id: &str, outcome: FetchOutcome) {
+        self.state
+            .fetch_outcomes
+            .lock()
+            .entry(artifact_id.to_owned())
+            .or_default()
+            .push_back(outcome);
+    }
+
+    fn set_projects(&self, rows: Vec<wire_v1::Project>) {
+        *self.state.projects.lock() = Some(rows);
+    }
+
+    fn uploads(&self) -> Vec<wire_v1::UploadArtifactRequest> {
+        self.state.uploads.lock().clone()
+    }
+
+    fn sends(&self) -> Vec<wire_v1::SendWithAttachmentsRequest> {
+        self.state.sends.lock().clone()
+    }
+
+    fn fetches(&self) -> Vec<wire_v1::FetchArtifactRequest> {
+        self.state.fetches.lock().clone()
+    }
+
+    fn staged_body_for(&self, batch_id: &str) -> Option<String> {
+        self.state
+            .staged_bodies
+            .lock()
+            .get(batch_id)
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+macro_rules! delegate_media_client {
+    ($( $method:ident ( $req:ident ) -> $resp:ident ; )*) => {
+        impl AkortClient for MediaInterceptClient {
+            $(
+                fn $method(&self, request: wire_v1::$req) -> Rpc<wire_v1::$resp> {
+                    self.inner.$method(request)
+                }
+            )*
+
+            fn sync_events(&self, outbound: ReceiverStream<wire_v1::ClientFrame>) -> Rpc<Inbound> {
+                self.inner.sync_events(outbound)
+            }
+
+            fn list_projects(
+                &self,
+                request: wire_v1::ListProjectsRequest,
+            ) -> Rpc<wire_v1::ListProjectsResponse> {
+                if let Some(rows) = self.state.projects.lock().clone() {
+                    return Box::pin(async move {
+                        Ok(wire_v1::ListProjectsResponse {
+                            rows,
+                            ..Default::default()
+                        })
+                    });
+                }
+                self.inner.list_projects(request)
+            }
+
+            fn stage_batch(&self, request: wire_v1::StageBatchRequest) -> Rpc<wire_v1::Receipt> {
+                self.state
+                    .staged_bodies
+                    .lock()
+                    .entry(request.batch_id.clone())
+                    .or_default()
+                    .extend_from_slice(&request.chunk);
+                self.inner.stage_batch(request)
+            }
+
+            fn upload_artifact(
+                &self,
+                request: wire_v1::UploadArtifactRequest,
+            ) -> Rpc<wire_v1::UploadArtifactResponse> {
+                self.state.uploads.lock().push(request.clone());
+                let outcome = self
+                    .state
+                    .upload_outcomes
+                    .lock()
+                    .pop_front()
+                    .unwrap_or(UploadOutcome::Ok);
+                let seq = self.state.next_artifact_seq.fetch_add(1, Ordering::SeqCst);
+                let size_bytes = request.data.len() as u64;
+                Box::pin(async move {
+                    match outcome {
+                        UploadOutcome::Ok => Ok(wire_v1::UploadArtifactResponse {
+                            artifact_ref: Some(wire_v1::Ref {
+                                kind: "artifacts".to_owned(),
+                                id: format!("art-uploaded-{seq}"),
+                                revision: 1,
+                                environment_id: ENV_LOCAL.to_owned(),
+                            }),
+                            sha256: format!("{seq:064x}"),
+                            size_bytes,
+                        }),
+                        UploadOutcome::Error(err) => Err(err),
+                        UploadOutcome::Gated(notify) => {
+                            notify.notified().await;
+                            Ok(wire_v1::UploadArtifactResponse {
+                                artifact_ref: Some(wire_v1::Ref {
+                                    kind: "artifacts".to_owned(),
+                                    id: format!("art-gated-{seq}"),
+                                    revision: 1,
+                                    environment_id: ENV_LOCAL.to_owned(),
+                                }),
+                                sha256: format!("{seq:064x}"),
+                                size_bytes,
+                            })
+                        }
+                    }
+                })
+            }
+
+            fn send_with_attachments(
+                &self,
+                request: wire_v1::SendWithAttachmentsRequest,
+            ) -> Rpc<wire_v1::Receipt> {
+                self.state.sends.lock().push(request);
+                let outcome = self
+                    .state
+                    .send_outcomes
+                    .lock()
+                    .pop_front()
+                    .unwrap_or(SendOutcome::Accepted);
+                Box::pin(async move {
+                    match outcome {
+                        SendOutcome::Accepted => Ok(wire_v1::Receipt {
+                            phase: Some(wire_v1::ReceiptPhase::Accepted as i32),
+                            result: Some(wire_v1::Ref {
+                                kind: "transcript".to_owned(),
+                                id: "transcript-sent-1".to_owned(),
+                                revision: 1,
+                                environment_id: ENV_LOCAL.to_owned(),
+                            }),
+                            ..Default::default()
+                        }),
+                        SendOutcome::Rejected => Ok(wire_v1::Receipt {
+                            phase: Some(wire_v1::ReceiptPhase::Rejected as i32),
+                            issue: Some(wire_v1::Issue {
+                                code: Some(wire_v1::IssueCode::GateBlocked as i32),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        SendOutcome::Error(err) => Err(err),
+                    }
+                })
+            }
+
+            fn fetch_artifact(
+                &self,
+                request: wire_v1::FetchArtifactRequest,
+            ) -> Rpc<ArtifactStream> {
+                self.state.fetches.lock().push(request.clone());
+                let outcome = self
+                    .state
+                    .fetch_outcomes
+                    .lock()
+                    .get_mut(&request.artifact_id)
+                    .and_then(VecDeque::pop_front);
+                let sha = request.expected_sha256.clone();
+                Box::pin(async move {
+                    match outcome {
+                        Some(FetchOutcome::Bytes(bytes)) => {
+                            let total = bytes.len() as u64;
+                            Ok(Box::pin(tokio_stream::iter(vec![Ok(
+                                wire_v1::ArtifactChunk {
+                                    offset: 0,
+                                    data: bytes,
+                                    final_chunk: true,
+                                    total_bytes: total,
+                                    sha256: sha,
+                                },
+                            )])) as ArtifactStream)
+                        }
+                        Some(FetchOutcome::Error(err)) => Err(err),
+                        None => Err(ClientError::Transport(
+                            "no scripted fetch outcome".to_owned(),
+                        )),
+                    }
+                })
+            }
+
+            fn shutdown(&self) {
+                self.inner.shutdown();
+            }
+        }
+    };
+}
+
+delegate_media_client! {
+    list_imports(ListImportsRequest) -> ListImportsResponse;
+    list_import_items(ListImportItemsRequest) -> ListImportItemsResponse;
+    list_missions(ListMissionsRequest) -> ListMissionsResponse;
+    list_waves(ListWavesRequest) -> ListWavesResponse;
+    list_transcript(ListTranscriptRequest) -> ListTranscriptResponse;
+    list_markers(ListMarkersRequest) -> ListMarkersResponse;
+    list_queue(ListQueueRequest) -> ListQueueResponse;
+    list_stages(ListStagesRequest) -> ListStagesResponse;
+    list_checks(ListChecksRequest) -> ListChecksResponse;
+    list_todos(ListTodosRequest) -> ListTodosResponse;
+    list_requests(ListRequestsRequest) -> ListRequestsResponse;
+    list_blockers(ListBlockersRequest) -> ListBlockersResponse;
+    list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse;
+    list_chunks(ListChunksRequest) -> ListChunksResponse;
+    list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
+    get_receipt(ReceiptQuery) -> ReceiptLookup;
+    create_project(CreateProjectRequest) -> Receipt;
+    preview_import(PreviewImportRequest) -> Receipt;
+    stage_import(StageImportRequest) -> Receipt;
+    commit_import(CommitImportRequest) -> Receipt;
+    cancel_import(CancelImportRequest) -> Receipt;
+    remove_import(RemoveImportRequest) -> Receipt;
+    create_mission(CreateMissionRequest) -> Receipt;
+    archive_mission(ArchiveMissionRequest) -> Receipt;
+    send(SendRequest) -> Receipt;
+    queue(QueueRequest) -> Receipt;
+    edit_queue(EditQueueRequest) -> Receipt;
+    steer(SteerRequest) -> Receipt;
+    answer_request(AnswerRequestRequest) -> Receipt;
+    update_stage(UpdateStageRequest) -> Receipt;
+    update_todo(UpdateTodoRequest) -> Receipt;
+    ask_parent(AskParentRequest) -> Receipt;
+    escalate(EscalateRequest) -> Receipt;
+    set_permissions(SetPermissionsRequest) -> Receipt;
+    create_thread_read_grant(CreateThreadReadGrantRequest) -> Receipt;
+    revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt;
+    list_subtree(ListSubtreeRequest) -> ListSubtreeResponse;
+    list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;
+    list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse;
+    list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse;
+    list_watchers(ListWatchersRequest) -> ListWatchersResponse;
+    list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse;
+    list_processes(ListProcessesRequest) -> ListProcessesResponse;
+    list_logs(ListLogsRequest) -> ListLogsResponse;
+    spawn(SpawnRequest) -> Receipt;
+    stop_agent(StopAgentRequest) -> Receipt;
+    stop_subtree(StopSubtreeRequest) -> Receipt;
+    stop_all(StopAllRequest) -> Receipt;
+    resume_agent(ResumeAgentRequest) -> Receipt;
+    restart_agent(RestartAgentRequest) -> Receipt;
+    pause_tree(PauseTreeRequest) -> Receipt;
+    resume_tree(ResumeTreeRequest) -> Receipt;
+    set_watcher(SetWatcherRequest) -> Receipt;
+    kill_process(KillProcessRequest) -> Receipt;
+    open_wave(OpenWaveRequest) -> Receipt;
+    seal_wave(SealWaveRequest) -> Receipt;
+    notify_watcher_parent(NotifyWatcherParentRequest) -> Receipt;
+    list_recovery_batches(ListRecoveryBatchesRequest) -> ListRecoveryBatchesResponse;
+    list_recovery_leads(ListRecoveryLeadsRequest) -> ListRecoveryLeadsResponse;
+    resume_all(ResumeAllRequest) -> ResumeAllResponse;
+    list_recovery_outcomes(ListRecoveryOutcomesRequest) -> ResumeAllResponse;
+    list_nodes(ListNodesRequest) -> ListNodesResponse;
+    list_edges(ListEdgesRequest) -> ListEdgesResponse;
+    list_delta(ListDeltaRequest) -> ListDeltaResponse;
+    list_findings(ListFindingsRequest) -> ListFindingsResponse;
+    list_milestones(ListMilestonesRequest) -> ListMilestonesResponse;
+    list_milestone_range(ListMilestoneRangeRequest) -> ListMilestoneRangeResponse;
+    list_file_locks(ListFileLocksRequest) -> ListFileLocksResponse;
+    list_contracts(ListContractsRequest) -> ListContractsResponse;
+    list_landing_stages(ListLandingStagesRequest) -> ListLandingStagesResponse;
+    get_lane_gate(Target) -> LaneGate;
+    lane_inspect(Target) -> LaneInspection;
+    get_scope(Target) -> LeadScope;
+    check_scope_criteria(Target) -> ScopeCriteriaReport;
+    edit_node(EditNodeRequest) -> Receipt;
+    review_delta(ReviewDeltaRequest) -> Receipt;
+    run_ready(RunReadyRequest) -> Receipt;
+    grant_files(GrantFilesRequest) -> Receipt;
+    release_files(ReleaseFilesRequest) -> Receipt;
+    publish_contract(PublishContractRequest) -> Receipt;
+    plan_verify_lane(PlanVerifyLaneRequest) -> Receipt;
+    review_submit(ReviewSubmitRequest) -> Receipt;
+    triage_finding(TriageFindingRequest) -> Receipt;
+    update_finding(UpdateFindingRequest) -> Receipt;
+    mark_done(MarkDoneRequest) -> Receipt;
+    land_lane(LandLaneRequest) -> Receipt;
+    retry_landing(RetryLandingRequest) -> Receipt;
+    compact_plan(CompactPlanRequest) -> Receipt;
+    update_scope(UpdateScopeRequest) -> Receipt;
+    adopt_agent(AdoptAgentRequest) -> Receipt;
+    attach_design(AttachDesignRequest) -> Receipt;
+    get_design_gate(Target) -> DesignGate;
+    approve_design(ApproveDesignRequest) -> Receipt;
+    revise_design(ReviseDesignRequest) -> Receipt;
+    waive_design_gate(WaiveDesignGateRequest) -> Receipt;
+    list_prs(ListPrsRequest) -> ListPrsResponse;
+    list_pr_checks(ListPrChecksRequest) -> ListPrChecksResponse;
+    list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse;
+    list_threads(ListThreadsRequest) -> ListThreadsResponse;
+    list_changes(ListChangesRequest) -> ListChangesResponse;
+    list_hunks(ListHunksRequest) -> ListHunksResponse;
+    link_pr(LinkPrRequest) -> Receipt;
+    unlink_pr(UnlinkPrRequest) -> Receipt;
+    watch_pr(WatchPrRequest) -> Receipt;
+    generate_guide(GenerateGuideRequest) -> Receipt;
+    reply(ReplyRequest) -> Receipt;
+    resolve_thread(ResolveThreadRequest) -> Receipt;
+    approve_pr(ApprovePrRequest) -> Receipt;
+    withdraw_merge(WithdrawMergeRequest) -> Receipt;
+    list_harnesses(ListHarnessesRequest) -> ListHarnessesResponse;
+    list_models(ListModelsRequest) -> ListModelsResponse;
+    list_pools(ListPoolsRequest) -> ListPoolsResponse;
+    list_accounts(ListAccountsRequest) -> ListAccountsResponse;
+    list_pins(ListPinsRequest) -> ListPinsResponse;
+    list_quotas(ListQuotasRequest) -> ListQuotasResponse;
+    list_usage(ListUsageRequest) -> ListUsageResponse;
+    get_mission_roi_summary(Target) -> MissionRoiSummary;
+    list_capabilities(ListCapabilitiesRequest) -> ListCapabilitiesResponse;
+    list_policies(ListPoliciesRequest) -> ListPoliciesResponse;
+    list_fallback_entries(ListFallbackEntriesRequest) -> ListFallbackEntriesResponse;
+    list_route_history(ListRouteHistoryRequest) -> ListRouteHistoryResponse;
+    list_roles(ListRolesRequest) -> ListRolesResponse;
+    list_mcp_servers(ListMcpServersRequest) -> ListMcpServersResponse;
+    register_harness(RegisterHarnessRequest) -> Receipt;
+    discover_models(DiscoverModelsRequest) -> Receipt;
+    connect_account(ConnectAccountRequest) -> Receipt;
+    set_fallback_policy(SetFallbackPolicyRequest) -> Receipt;
+    failback(FailbackRequest) -> Receipt;
+    update_role(UpdateRoleRequest) -> Receipt;
+    set_mcp_server(SetMcpServerRequest) -> Receipt;
+    set_account_status(SetAccountStatusRequest) -> Receipt;
+    set_agent_route(SetAgentRouteRequest) -> Receipt;
+    get_model_approval_policy(GetModelApprovalPolicyRequest) -> ModelApprovalPolicy;
+    set_model_approval_policy(SetModelApprovalPolicyRequest) -> Receipt;
+    approve_model(ApproveModelRequest) -> Receipt;
+    deny_model(DenyModelRequest) -> Receipt;
+    list_account_sources(ListAccountSourcesRequest) -> ListAccountSourcesResponse;
+    add_account_source(AddAccountSourceRequest) -> Receipt;
+    update_account_source(UpdateAccountSourceRequest) -> Receipt;
+    remove_account_source(RemoveAccountSourceRequest) -> Receipt;
+    reorder_account_sources(ReorderAccountSourcesRequest) -> Receipt;
+    list_environments(ListEnvironmentsRequest) -> ListEnvironmentsResponse;
+    list_routes(ListRoutesRequest) -> ListRoutesResponse;
+    list_devices(ListDevicesRequest) -> ListDevicesResponse;
+    list_leases(ListLeasesRequest) -> ListLeasesResponse;
+    list_waiters(ListWaitersRequest) -> ListWaitersResponse;
+    list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse;
+    list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse;
+    begin_pairing(BeginPairingRequest) -> Receipt;
+    pair_device(PairDeviceRequest) -> Receipt;
+    revoke_device(RevokeDeviceRequest) -> Receipt;
+    link_environment(LinkEnvironmentRequest) -> Receipt;
+    unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
+    dispatch_branch(DispatchBranchRequest) -> Receipt;
+    handoff_mission(HandoffMissionRequest) -> Receipt;
+    prepare_transfer(PrepareTransferRequest) -> Receipt;
+    deliver_peer_message(DeliverPeerMessageRequest) -> Receipt;
+    acquire_lease(AcquireLeaseRequest) -> Receipt;
+    release_lease(ReleaseLeaseRequest) -> Receipt;
+    cancel_wait(CancelWaitRequest) -> Receipt;
+    force_release(ForceReleaseRequest) -> Receipt;
+    declare_resource(DeclareResourceRequest) -> Receipt;
+    search(SearchRequest) -> SearchResponse;
+    list_tab_bindings(ListTabBindingsRequest) -> ListTabBindingsResponse;
+    bind_tab(BindTabRequest) -> Receipt;
+    unbind_tab(UnbindTabRequest) -> Receipt;
+    invoke_browser_tool(BrowserToolRequest) -> BrowserToolResponse;
+    mint_bridge_token(MintBridgeTokenRequest) -> MintBridgeTokenResponse;
+    revoke_bridge_token(RevokeBridgeTokenRequest) -> Receipt;
+    get_update_status(GetUpdateStatusRequest) -> UpdateStatus;
+    check_for_update(CheckForUpdateRequest) -> Receipt;
+    stage_update(StageUpdateRequest) -> Receipt;
+    apply_update(ApplyUpdateRequest) -> Receipt;
+    cancel_update(CancelUpdateRequest) -> Receipt;
+    set_update_policy(SetUpdatePolicyRequest) -> Receipt;
+}
+
+fn intercepted_session(
+    cx: &mut TestAppContext,
+) -> (
+    Arc<tokio::runtime::Runtime>,
+    gpui::Entity<DesktopSession>,
+    Arc<MediaInterceptClient>,
+    AkortStore,
+) {
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime"),
+    );
+    let (store, intercept, shadow, mission_id) = rt.block_on(async {
+        let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
+        let intercept = Arc::new(MediaInterceptClient::new(connected.client.clone()));
+        let scope = DeviceScope {
+            environment_id: ENV_LOCAL.to_owned(),
+            principal_id: "owner-test".to_owned(),
+            device_id: "desktop-local".to_owned(),
+        };
+        let store = AkortStore::new(intercept.clone(), scope);
+        let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+        (store, intercept, connected.shadow, mission_id)
+    });
+    let session = cx.new(|cx| {
+        DesktopSession::new(
+            rt.clone(),
+            store.clone(),
+            shadow,
+            "shadow-intercept",
+            mission_id,
+            false,
+            cx,
+        )
+    });
+    (rt, session, intercept, store)
+}
+
+fn drain_async(rt: &tokio::runtime::Runtime, cx: &mut TestAppContext) {
+    for _ in 0..8 {
+        rt.block_on(async {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+        });
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn composer_upload_and_send_with_attachments_dispatches_real_rpcs_and_clears_chips(
+    cx: &mut TestAppContext,
+) {
+    let (rt, session, intercept, store) = intercepted_session(cx);
+    let target = AgentTarget {
+        mission_id: MISSION_LIVE.to_owned(),
+        agent_id: AGENT_COORDINATOR.to_owned(),
+        thread_id: THREAD_COORDINATOR.to_owned(),
+    };
+
+    cx.update(|cx| {
+        let png = Image::from_bytes(ImageFormat::Png, PNG_4X3.to_vec());
+        let svg = Image::from_bytes(ImageFormat::Svg, SAFE_SVG.to_vec());
+        let staged_png = stage_pasted_image(&target.thread_id, &png, cx).expect("stage png");
+        let staged_svg = stage_pasted_image(&target.thread_id, &svg, cx).expect("stage svg");
+        assert_eq!(staged_png.bytes(), PNG_4X3);
+        assert_eq!(staged_svg.bytes(), SAFE_SVG);
+        assert!(staged_png.is_pending());
+        assert!(staged_svg.is_pending());
+    });
+
+    session.update(cx, |s, cx| {
+        s.set_thread_draft(&target.thread_id, "  review these two  ".to_owned(), cx);
+        StagedComposerAttachment::start_uploads_for_target(s, &target, cx);
+    });
+    drain_async(&rt, cx);
+
+    let uploads = intercept.uploads();
+    assert_eq!(uploads.len(), 2, "must call UploadArtifact for each chip");
+    assert_eq!(uploads[0].media_type, "image/png");
+    assert_eq!(uploads[0].data, PNG_4X3);
+    assert_eq!(uploads[0].thread_id.as_deref(), Some(THREAD_COORDINATOR));
+    assert_eq!(uploads[0].mission_id.as_deref(), Some(MISSION_LIVE));
+    assert_eq!(uploads[1].media_type, "image/svg+xml");
+    assert_eq!(uploads[1].data, SAFE_SVG);
+
+    let uploaded_refs: Vec<wire_v1::Ref> = cx.read(|cx| {
+        let list = staged_attachments(&target.thread_id, cx);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(StagedComposerAttachment::is_uploaded));
+        assert!(
+            list.iter().all(|a| a.bytes().is_empty()),
+            "raw bytes should be released after upload succeeds"
+        );
+        list.iter()
+            .map(|a| a.artifact_ref().expect("artifact ref").clone())
+            .collect()
+    });
+
+    session.update(cx, |s, cx| {
+        StagedComposerAttachment::submit_for_target(
+            s,
+            &target,
+            "  review these two  ",
+            AgentPresentation::Inline,
+            cx,
+        );
+    });
+    drain_async(&rt, cx);
+
+    let sends = intercept.sends();
+    assert_eq!(sends.len(), 1, "must dispatch real SendWithAttachments");
+    assert_eq!(sends[0].attachment_refs, uploaded_refs);
+    let batch_id = sends[0]
+        .send
+        .as_ref()
+        .and_then(|s| s.message_ref.as_ref())
+        .map(|r| r.id.as_str())
+        .expect("staged message_ref");
+    let body = intercept
+        .staged_body_for(batch_id)
+        .expect("staged message body");
+    assert_eq!(
+        body, "review these two",
+        "text must be trimmed with no fake prefix"
+    );
+    assert!(!body.contains("Attached:"));
+
+    cx.read(|cx| {
+        assert!(
+            staged_attachments(&target.thread_id, cx).is_empty(),
+            "staged chips clear once SendWithAttachments succeeds"
+        );
+        assert!(
+            session.read(cx).thread_draft(&target.thread_id).is_empty(),
+            "draft clears once SendWithAttachments succeeds"
+        );
+    });
+    store.close();
+}
+
+#[gpui::test]
+fn composer_upload_and_send_failures_preserve_staged_chips_and_surface_errors(
+    cx: &mut TestAppContext,
+) {
+    let (rt, session, intercept, store) = intercepted_session(cx);
+    let target = AgentTarget {
+        mission_id: MISSION_LIVE.to_owned(),
+        agent_id: AGENT_COORDINATOR.to_owned(),
+        thread_id: THREAD_COORDINATOR.to_owned(),
+    };
+
+    intercept.queue_upload(UploadOutcome::Error(ClientError::Transport(
+        "storage full".to_owned(),
+    )));
+
+    let staged_id = cx.update(|cx| {
+        let png = Image::from_bytes(ImageFormat::Png, PNG_4X3.to_vec());
+        stage_pasted_image(&target.thread_id, &png, cx)
+            .expect("stage png")
+            .id
+    });
+
+    session.update(cx, |s, cx| {
+        s.set_thread_draft(&target.thread_id, "keep this draft".to_owned(), cx);
+        StagedComposerAttachment::start_uploads_for_target(s, &target, cx);
+    });
+    drain_async(&rt, cx);
+
+    cx.read(|cx| {
+        let list = staged_attachments(&target.thread_id, cx);
+        assert_eq!(list.len(), 1, "failed upload must preserve staged chip");
+        assert!(list[0].is_failed());
+        assert!(
+            list[0]
+                .upload_error()
+                .is_some_and(|e| e.contains("storage full"))
+        );
+        assert!(
+            session
+                .read(cx)
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("storage full"))
+        );
+    });
+
+    // Submitting while a chip is failed must NOT send or wipe chips.
+    session.update(cx, |s, cx| {
+        StagedComposerAttachment::submit_for_target(
+            s,
+            &target,
+            "keep this draft",
+            AgentPresentation::Inline,
+            cx,
+        );
+    });
+    drain_async(&rt, cx);
+    assert!(intercept.sends().is_empty());
+    assert_eq!(
+        cx.read(|cx| staged_attachments(&target.thread_id, cx).len()),
+        1
+    );
+
+    // Retry succeeds -> chip transitions to Uploaded.
+    intercept.queue_upload(UploadOutcome::Ok);
+    session.update(cx, |s, cx| {
+        StagedComposerAttachment::retry_failed_upload(s, &target, &staged_id, cx);
+    });
+    drain_async(&rt, cx);
+    cx.read(|cx| {
+        let list = staged_attachments(&target.thread_id, cx);
+        assert_eq!(list.len(), 1);
+        assert!(list[0].is_uploaded());
+    });
+
+    // Send rejection preserves staged chip + draft and surfaces error.
+    intercept.queue_send(SendOutcome::Rejected);
+    session.update(cx, |s, cx| {
+        StagedComposerAttachment::submit_for_target(
+            s,
+            &target,
+            "keep this draft",
+            AgentPresentation::Inline,
+            cx,
+        );
+    });
+    drain_async(&rt, cx);
+    assert_eq!(intercept.sends().len(), 1);
+    cx.read(|cx| {
+        assert_eq!(
+            staged_attachments(&target.thread_id, cx).len(),
+            1,
+            "rejected SendWithAttachments must preserve staged chips"
+        );
+        assert_eq!(
+            session.read(cx).thread_draft(&target.thread_id),
+            "keep this draft"
+        );
+        assert!(
+            session
+                .read(cx)
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("send with attachments"))
+        );
+    });
+
+    cx.update(|cx| agent_chat::clear_staged_attachments(&target.thread_id, cx));
+    store.close();
+}
+
+#[gpui::test]
+fn composer_thread_switch_cancels_stale_uploads_and_ignores_late_results(cx: &mut TestAppContext) {
+    let (rt, session, intercept, store) = intercepted_session(cx);
+    let target = AgentTarget {
+        mission_id: MISSION_LIVE.to_owned(),
+        agent_id: AGENT_COORDINATOR.to_owned(),
+        thread_id: "thread-stale-a".to_owned(),
+    };
+    let gate = Arc::new(tokio::sync::Notify::new());
+    intercept.queue_upload(UploadOutcome::Gated(gate.clone()));
+
+    cx.update(|cx| {
+        let png = Image::from_bytes(ImageFormat::Png, PNG_4X3.to_vec());
+        stage_pasted_image(&target.thread_id, &png, cx).expect("stage png");
+    });
+    session.update(cx, |s, cx| {
+        StagedComposerAttachment::start_uploads_for_target(s, &target, cx);
+    });
+    rt.block_on(tokio::task::yield_now());
+    assert!(cx.read(|cx| staged_attachments(&target.thread_id, cx)[0].is_uploading()));
+    assert_eq!(intercept.uploads().len(), 1);
+
+    // Switch away to thread-b: cancels active upload and resets chip from Uploading -> Pending.
+    cx.update(|cx| {
+        prune_unmounted_composers(AgentPresentation::Inline, Some("thread-stale-b"), cx);
+    });
+    gate.notify_one();
+    drain_async(&rt, cx);
+
+    cx.read(|cx| {
+        let list = staged_attachments(&target.thread_id, cx);
+        assert_eq!(list.len(), 1);
+        assert!(
+            list[0].is_pending(),
+            "stale upload must be cancelled and ignored, not stay uploading or mark uploaded"
+        );
+        assert!(session.read(cx).last_error.is_none());
+    });
+
+    cx.update(|cx| agent_chat::clear_staged_attachments(&target.thread_id, cx));
+    store.close();
+}
+
+#[gpui::test]
+fn blank_enter_with_staged_chips_never_silently_clears_chips_f894(cx: &mut TestAppContext) {
+    let (rt, session, intercept, store) = intercepted_session(cx);
+    let target = AgentTarget {
+        mission_id: MISSION_LIVE.to_owned(),
+        agent_id: AGENT_COORDINATOR.to_owned(),
+        thread_id: THREAD_COORDINATOR.to_owned(),
+    };
+
+    // 1. Blank Enter while upload is in-flight must preserve chip and not send.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    intercept.queue_upload(UploadOutcome::Gated(gate.clone()));
+    cx.update(|cx| {
+        let png = Image::from_bytes(ImageFormat::Png, PNG_4X3.to_vec());
+        stage_pasted_image(&target.thread_id, &png, cx).expect("stage png");
+    });
+    session.update(cx, |s, cx| {
+        StagedComposerAttachment::start_uploads_for_target(s, &target, cx);
+    });
+    rt.block_on(tokio::task::yield_now());
+    session.update(cx, |s, cx| {
+        StagedComposerAttachment::submit_for_target(
+            s,
+            &target,
+            "   ",
+            AgentPresentation::Inline,
+            cx,
+        );
+    });
+    assert_eq!(
+        cx.read(|cx| staged_attachments(&target.thread_id, cx).len()),
+        1
+    );
+    assert!(intercept.sends().is_empty());
+
+    // Let upload finish.
+    gate.notify_one();
+    drain_async(&rt, cx);
+    assert!(cx.read(|cx| staged_attachments(&target.thread_id, cx)[0].is_uploaded()));
+
+    // 2. Steer with staged chips must NOT silently clear chips.
+    session.update(cx, |s, cx| {
+        StagedComposerAttachment::steer_for_target(s, &target, "steer text", cx);
+    });
+    assert_eq!(
+        cx.read(|cx| staged_attachments(&target.thread_id, cx).len()),
+        1,
+        "Steer must not silently clear staged chips"
+    );
+
+    // 3. Blank Enter when SendWithAttachments fails must preserve chips and surface error.
+    intercept.queue_send(SendOutcome::Error(ClientError::Transport(
+        "daemon offline".to_owned(),
+    )));
+    session.update(cx, |s, cx| {
+        StagedComposerAttachment::submit_for_target(
+            s,
+            &target,
+            "  ",
+            AgentPresentation::Inline,
+            cx,
+        );
+    });
+    drain_async(&rt, cx);
+    assert_eq!(
+        cx.read(|cx| staged_attachments(&target.thread_id, cx).len()),
+        1,
+        "failed blank-Enter submit must preserve staged chips"
+    );
+
+    // 4. Blank Enter when daemon accepts attachment-only SendWithAttachments dispatches real RPC and clears on receipt.
+    intercept.queue_send(SendOutcome::Accepted);
+    session.update(cx, |s, cx| {
+        StagedComposerAttachment::submit_for_target(
+            s,
+            &target,
+            "   ",
+            AgentPresentation::Inline,
+            cx,
+        );
+    });
+    drain_async(&rt, cx);
+    let sends = intercept.sends();
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[1].attachment_refs.len(), 1);
+    let batch_id = sends[1]
+        .send
+        .as_ref()
+        .and_then(|s| s.message_ref.as_ref())
+        .map(|r| r.id.as_str())
+        .expect("staged message_ref");
+    assert_eq!(intercept.staged_body_for(batch_id).as_deref(), Some(""));
+    assert!(
+        cx.read(|cx| staged_attachments(&target.thread_id, cx).is_empty()),
+        "chips clear only after attachment-only SendWithAttachments succeeds"
+    );
+    store.close();
+}
+
+#[gpui::test]
+fn real_daemon_transcript_item_attachments_fetch_decode_and_render_in_media(
+    cx: &mut TestAppContext,
+) {
+    let (rt, session, intercept, store) = intercepted_session(cx);
+    let target = AgentTarget {
+        mission_id: MISSION_LIVE.to_owned(),
+        agent_id: AGENT_COORDINATOR.to_owned(),
+        thread_id: THREAD_COORDINATOR.to_owned(),
+    };
+    let sha_png = "1".repeat(64);
+    let sha_svg = "2".repeat(64);
+    let sha_html = "3".repeat(64);
+    let sha_fail = "4".repeat(64);
+
+    intercept.queue_fetch("art-real-png", FetchOutcome::Bytes(PNG_4X3.to_vec()));
+    intercept.queue_fetch("art-real-svg", FetchOutcome::Bytes(SAFE_SVG.to_vec()));
+    intercept.queue_fetch(
+        "art-real-html",
+        FetchOutcome::Bytes(b"<p>Live report</p><script>bad()</script>".to_vec()),
+    );
+    intercept.queue_fetch(
+        "art-real-fail",
+        FetchOutcome::Error(ClientError::Transport("artifact missing".to_owned())),
+    );
+
+    let mk_att = |id: &str, art_id: &str, media_type: &str, size: usize, sha: &str, name: &str| {
+        wire_v1::Attachment {
+            id: id.to_owned(),
+            media_type: media_type.to_owned(),
+            byte_size: size as u64,
+            sha256: sha.to_owned(),
+            name: name.to_owned(),
+            artifact: Some(wire_v1::Ref {
+                kind: "artifacts".to_owned(),
+                id: art_id.to_owned(),
+                revision: 1,
+                environment_id: ENV_LOCAL.to_owned(),
+            }),
+            ..Default::default()
+        }
+    };
+
+    let item = wire_v1::TranscriptItem {
+        r#ref: Some(wire_v1::Ref {
+            kind: "transcript".to_owned(),
+            id: "tr-real-att-1".to_owned(),
+            revision: 1,
+            environment_id: ENV_LOCAL.to_owned(),
+        }),
+        thread_id: THREAD_COORDINATOR.to_owned(),
+        turn_id: "turn-real-1".to_owned(),
+        ordinal: 99,
+        attachments: vec![
+            mk_att(
+                "att-png",
+                "art-real-png",
+                "image/png",
+                PNG_4X3.len(),
+                &sha_png,
+                "shot.png",
+            ),
+            mk_att(
+                "att-svg",
+                "art-real-svg",
+                "image/svg+xml",
+                SAFE_SVG.len(),
+                &sha_svg,
+                "diagram.svg",
+            ),
+            mk_att(
+                "att-html",
+                "art-real-html",
+                "text/html",
+                40,
+                &sha_html,
+                "report.html",
+            ),
+            mk_att(
+                "att-fail",
+                "art-real-fail",
+                "image/png",
+                128,
+                &sha_fail,
+                "broken.png",
+            ),
+        ],
+        ..Default::default()
+    };
+
+    session.update(cx, |s, cx| {
+        let snap = Arc::make_mut(&mut s.snapshot);
+        Arc::make_mut(&mut snap.transcript).insert("tr-real-att-1".to_owned(), item.clone());
+        let listed = media::thread_attachments(s, THREAD_COORDINATOR);
+        assert_eq!(listed.len(), 4);
+        assert!(
+            media::render_item_attachments(s, &target, &item, "tr-real-att-1", 0.0, cx).is_some()
+        );
+    });
+    drain_async(&rt, cx);
+
+    let fetches = intercept.fetches();
+    assert_eq!(fetches.len(), 4);
+    assert_eq!(fetches[0].artifact_id, "art-real-png");
+    assert_eq!(fetches[0].expected_sha256, sha_png);
+    let fetch_target = fetches[0].target.as_ref().expect("target");
+    assert_eq!(fetch_target.mission_id.as_deref(), Some(MISSION_LIVE));
+    assert_eq!(fetch_target.thread_id.as_deref(), Some(THREAD_COORDINATOR));
+    assert_eq!(fetch_target.entity_id.as_deref(), Some(AGENT_COORDINATOR));
+
+    session.update(cx, |s, cx| {
+        let png_state =
+            media::ensure_attachment_loaded(s, &target, &item, &item.attachments[0], cx);
+        let media::MediaLoadState::Ready(png_preview) = png_state else {
+            panic!("expected Ready PNG attachment");
+        };
+        assert_eq!((png_preview.width, png_preview.height), (4, 3));
+        assert_eq!(png_preview.byte_size, PNG_4X3.len());
+        assert!(png_preview.image.is_some());
+
+        let svg_state =
+            media::ensure_attachment_loaded(s, &target, &item, &item.attachments[1], cx);
+        let media::MediaLoadState::Ready(svg_preview) = svg_state else {
+            panic!("expected Ready sanitized SVG attachment");
+        };
+        assert_eq!((svg_preview.width, svg_preview.height), (32, 24));
+        assert!(svg_preview.image.is_some());
+
+        let html_state =
+            media::ensure_attachment_loaded(s, &target, &item, &item.attachments[2], cx);
+        let media::MediaLoadState::InertHtml { preview, .. } = html_state else {
+            panic!("expected InertHtml attachment");
+        };
+        assert!(preview.plain_preview.contains("Live report"));
+        assert!(!preview.violations.is_empty());
+
+        let fail_state =
+            media::ensure_attachment_loaded(s, &target, &item, &item.attachments[3], cx);
+        assert!(matches!(
+            fail_state,
+            media::MediaLoadState::Failed { ref reason, .. } if reason.contains("artifact missing")
+        ));
+
+        // Rendering with two ready images + inert html + failed card produces a clean element tree.
+        assert!(
+            media::render_item_attachments(s, &target, &item, "tr-real-att-1", 0.0, cx).is_some()
+        );
+    });
+    store.close();
+}
+
+#[gpui::test]
+fn workspace_link_root_resolves_active_mission_project_root_via_list_projects_f894(
+    cx: &mut TestAppContext,
+) {
+    let (rt, session, intercept, store) = intercepted_session(cx);
+    intercept.set_projects(vec![wire_v1::Project {
+        r#ref: Some(wire_v1::Ref {
+            kind: "projects".to_owned(),
+            id: PROJECT_ATLAS.to_owned(),
+            revision: 1,
+            environment_id: ENV_LOCAL.to_owned(),
+        }),
+        name: "Active Repo".to_owned(),
+        workspace_ref: Some(wire_v1::Ref {
+            kind: "local_repo".to_owned(),
+            id: "/tmp/active-project-root".to_owned(),
+            revision: 1,
+            environment_id: ENV_LOCAL.to_owned(),
+        }),
+        ..Default::default()
+    }]);
+
+    session.update(cx, |s, cx| {
+        let snap = Arc::make_mut(&mut s.snapshot);
+        Arc::make_mut(&mut snap.plan_nodes).insert(
+            "000-unrelated-lane".to_owned(),
+            wire_v1::PlanNode {
+                id: "000-unrelated-lane".to_owned(),
+                owner: "agent-other-lane".to_owned(),
+                worktree_ref: Some(wire_v1::Ref {
+                    kind: "worktree".to_owned(),
+                    id: "/tmp/unrelated-first-plan-worktree".to_owned(),
+                    revision: 1,
+                    environment_id: ENV_LOCAL.to_owned(),
+                }),
+                ..Default::default()
+            },
+        );
+        links::ensure_project_roots_loaded(s, cx);
+    });
+    drain_async(&rt, cx);
+
+    let resolved = cx.read(|cx| links::workspace_root_for_session(session.read(cx), cx));
+    assert_eq!(
+        resolved,
+        Some(PathBuf::from("/tmp/active-project-root")),
+        "relative links must resolve against the active mission's project root"
+    );
+
+    // When active project has no absolute root, active agent's own plan node worktree is used (not another lane's).
+    cx.update(|cx| {
+        links::cache_project_roots(ENV_LOCAL, &[], cx);
+    });
+    session.update(cx, |s, _| {
+        let snap = Arc::make_mut(&mut s.snapshot);
+        Arc::make_mut(&mut snap.plan_nodes).insert(
+            "lane-active-agent".to_owned(),
+            wire_v1::PlanNode {
+                id: "lane-active-agent".to_owned(),
+                owner: AGENT_MAP_VIEW.to_owned(),
+                worktree_ref: Some(wire_v1::Ref {
+                    kind: "worktree".to_owned(),
+                    id: "/tmp/active-agent-worktree".to_owned(),
+                    revision: 1,
+                    environment_id: ENV_LOCAL.to_owned(),
+                }),
+                ..Default::default()
+            },
+        );
+        s.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
+    });
+    let agent_root = cx.read(|cx| links::workspace_root_for_session(session.read(cx), cx));
+    assert_eq!(
+        agent_root,
+        Some(PathBuf::from("/tmp/active-agent-worktree")),
+        "when project root is absent, active agent's own worktree is preferred over unrelated first plan node"
+    );
+    store.close();
 }

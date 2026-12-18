@@ -233,12 +233,10 @@ impl MediaArtifactCache {
     fn insert_inner(&mut self, key: String, state: MediaLoadState, mark_pending: bool) {
         self.in_flight.remove(&key);
         let frame_gen = self.frame_gen;
-        let old = self.entries.remove(&key);
-        if let Some(old) = &old {
+        if let Some(old) = self.entries.remove(&key) {
             self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(old.decoded_bytes);
         }
-        let mut entry = old.unwrap_or_else(|| CacheEntry::new(state.clone()));
-        entry.state = state;
+        let mut entry = CacheEntry::new(state);
         entry.last_used_gen = frame_gen;
         self.total_decoded_bytes = self.total_decoded_bytes.saturating_add(entry.decoded_bytes);
         self.entries.insert(key.clone(), entry);
@@ -246,6 +244,16 @@ impl MediaArtifactCache {
         self.evict();
         if mark_pending {
             self.advance_pending = true;
+        }
+    }
+
+    pub fn invalidate(&mut self, key: &str) {
+        self.in_flight.remove(key);
+        if let Some(pos) = self.lru.iter().position(|k| k == key) {
+            self.lru.remove(pos);
+        }
+        if let Some(old) = self.entries.remove(key) {
+            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(old.decoded_bytes);
         }
     }
 
@@ -298,13 +306,32 @@ fn validate_sha256_hex(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn attachment_cache_key(attachment: &v1::Attachment) -> String {
+fn attachment_cache_key(session: &DesktopSession, attachment: &v1::Attachment) -> String {
+    let env_id = attachment
+        .artifact
+        .as_ref()
+        .map(|r| r.environment_id.as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or(session.store.scope().environment_id.as_str());
+    let artifact_id = attachment
+        .artifact
+        .as_ref()
+        .map(|r| r.id.trim())
+        .filter(|id| !id.is_empty())
+        .unwrap_or(attachment.id.as_str());
     format!(
-        "attachment:{}:{}:{}",
+        "attachment:{env_id}:{}:{artifact_id}:{}:{}",
         attachment.id,
         normalize_media_type(&attachment.media_type),
         attachment.sha256
     )
+}
+
+pub fn thread_attachments<'a>(
+    session: &'a DesktopSession,
+    thread_id: &str,
+) -> Vec<(&'a v1::TranscriptItem, &'a v1::Attachment)> {
+    session.transcript_attachments_for_thread(thread_id)
 }
 
 fn fail_immediately(
@@ -415,7 +442,7 @@ pub fn ensure_attachment_loaded(
     attachment: &v1::Attachment,
     cx: &mut Context<DesktopSession>,
 ) -> MediaLoadState {
-    let key = attachment_cache_key(attachment);
+    let key = attachment_cache_key(session, attachment);
     {
         let cache = cx.default_global::<MediaArtifactCache>();
         if let Some(state) = cache.get(&key) {
@@ -505,7 +532,7 @@ pub fn ensure_attachment_loaded(
     let executor = cx.background_executor().clone();
     let attachment_id = attachment.id.clone();
     let media_type_clone = media_type.clone();
-    let byte_size = declared.min(MAX_IMAGE_BYTES);
+    let declared_size = declared.min(MAX_IMAGE_BYTES);
     let key_for_task = key.clone();
     let name_for_task = name.clone();
 
@@ -513,6 +540,11 @@ pub fn ensure_attachment_loaded(
     cx.spawn(async move |this, cx| {
         let final_state = match fetch_handle.await {
             Ok(Ok(bytes)) => {
+                let actual_byte_size = if bytes.is_empty() {
+                    declared_size
+                } else {
+                    bytes.len().min(MAX_IMAGE_BYTES)
+                };
                 if let Some(fmt) = format {
                     match decode::decode_image_off_thread(fmt, bytes, svg_renderer, &executor).await
                     {
@@ -522,7 +554,7 @@ pub fn ensure_attachment_loaded(
                             media_type: media_type_clone.clone(),
                             width,
                             height,
-                            byte_size,
+                            byte_size: actual_byte_size,
                             image: Some(image),
                         }),
                         Err(error) => MediaLoadState::from_decode_error(&name_for_task, error),
@@ -633,6 +665,66 @@ fn security_card(
         .into_any_element()
 }
 
+fn failed_attachment_card(
+    id: String,
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    cache_key: String,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let retry_id = SharedString::from(format!("{id}-retry"));
+    div()
+        .id(SharedString::from(id))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::DANGER.alpha(0.45))
+        .child(
+            div()
+                .flex_none()
+                .child(components::icon("triangle", 14.0, theme::DANGER)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    components::text(theme::size::CHROME_SMALL + bump, theme::DANGER, title)
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate(),
+                )
+                .child(
+                    components::metadata(theme::size::TRAY_LABEL + bump, detail)
+                        .min_w_0()
+                        .truncate(),
+                ),
+        )
+        .child(
+            components::secondary_button(retry_id, "Retry")
+                .h(px(22.0))
+                .px(px(8.0))
+                .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.default_global::<MediaArtifactCache>()
+                        .invalidate(&cache_key);
+                    cx.notify();
+                })),
+        )
+        .into_any_element()
+}
+
 fn render_image_ready_card(
     session_entity: &gpui::Entity<DesktopSession>,
     item_key: &str,
@@ -662,8 +754,8 @@ fn render_image_ready_card(
             .flex()
             .justify_center()
             .cursor_pointer()
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                overlays::open_lightbox_for_window(window_id, lightbox_item.clone(), cx);
+            .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                overlays::open_lightbox_in_window(window_id, lightbox_item.clone(), window, cx);
             }))
             .child(
                 img(ImageSource::from(image))
@@ -756,8 +848,13 @@ fn render_image_ready_card(
                             theme::BODY,
                             "Inspect",
                         ))
-                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            overlays::open_lightbox_for_window(window_id, inspect_item.clone(), cx);
+                        .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                            overlays::open_lightbox_in_window(
+                                window_id,
+                                inspect_item.clone(),
+                                window,
+                                cx,
+                            );
                         })),
                 ),
         )
@@ -1052,12 +1149,13 @@ pub fn render_item_attachments_for_window(
                 MediaLoadState::Failed {
                     name: failed_name,
                     reason,
-                } => cards.push(security_card(
+                } => cards.push(failed_attachment_card(
                     format!("attachment-failed-{item_key}-{}", attachment.id),
-                    "triangle",
                     format!("Unavailable · {failed_name}"),
                     reason,
+                    attachment_cache_key(session, attachment),
                     bump,
+                    cx,
                 )),
                 MediaLoadState::InertHtml {
                     name: html_name,
@@ -1107,12 +1205,13 @@ pub fn render_item_attachments_for_window(
                 MediaLoadState::Failed {
                     name: failed_name,
                     reason,
-                } => cards.push(security_card(
+                } => cards.push(failed_attachment_card(
                     format!("attachment-failed-{item_key}-{}", attachment.id),
-                    "triangle",
                     format!("Unavailable · {failed_name}"),
                     reason,
+                    attachment_cache_key(session, attachment),
                     bump,
+                    cx,
                 )),
                 MediaLoadState::Ready(preview) => cards.push(render_image_ready_card(
                     &session_entity,
@@ -1156,8 +1255,14 @@ pub fn render_item_attachments_for_window(
             .cursor_pointer()
             .child(components::icon("arrow-left-right", 12.0, theme::ACCENT))
             .child("Compare Before/After")
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                overlays::open_swipe_diff_for_window(window_id, before.clone(), after.clone(), cx);
+            .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                overlays::open_swipe_diff_in_window(
+                    window_id,
+                    before.clone(),
+                    after.clone(),
+                    window,
+                    cx,
+                );
             }));
         cards.push(compare_button.into_any_element());
     }

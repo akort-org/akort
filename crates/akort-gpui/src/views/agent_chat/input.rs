@@ -1,8 +1,9 @@
 //! Editable per-window, per-agent multi-line composer for inline and detached agent chat surfaces.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
@@ -15,20 +16,34 @@ use crate::components;
 use crate::layout::LayoutRects;
 use crate::session::{
     AgentPresentation, AgentTarget, DesktopSession, HandoffContextMode, HandoffTiming,
-    StagedHandoff, resolve_agent_route_view,
+    ReceiptOutcome, StagedHandoff, classify_receipt, resolve_agent_route_view,
 };
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme;
+use crate::v1;
 use crate::views::shortcuts::{self, is_primary_mod};
 
 use super::decode::{
     self, DecodeError, MAX_IMAGE_BYTES, SupportedImageFormat, max_bytes_for_format,
 };
-use super::{StopButtonSpec, stop_spec_for_session};
+use super::{StopButtonSpec, links, stop_spec_for_session};
 
 pub const MAX_STAGED_ATTACHMENTS: usize = 8;
+const MAX_UPLOAD_FILENAME_BYTES: usize = 512;
 
 static NEXT_STAGED_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentUploadState {
+    Pending,
+    Uploading,
+    Uploaded {
+        artifact_ref: v1::Ref,
+        sha256: String,
+        size_bytes: u64,
+    },
+    Failed(String),
+}
 
 #[derive(Debug, Clone)]
 pub struct StagedComposerAttachment {
@@ -38,14 +53,593 @@ pub struct StagedComposerAttachment {
     pub width: u32,
     pub height: u32,
     pub byte_size: usize,
+    bytes: Arc<Vec<u8>>,
+    upload_state: AttachmentUploadState,
+}
+
+impl StagedComposerAttachment {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn is_pending(&self) -> bool {
+        matches!(self.upload_state, AttachmentUploadState::Pending)
+    }
+
+    pub fn is_uploading(&self) -> bool {
+        matches!(self.upload_state, AttachmentUploadState::Uploading)
+    }
+
+    pub fn is_uploaded(&self) -> bool {
+        matches!(self.upload_state, AttachmentUploadState::Uploaded { .. })
+    }
+
+    pub fn is_failed(&self) -> bool {
+        matches!(self.upload_state, AttachmentUploadState::Failed(_))
+    }
+
+    pub fn artifact_ref(&self) -> Option<&v1::Ref> {
+        match &self.upload_state {
+            AttachmentUploadState::Uploaded { artifact_ref, .. } => Some(artifact_ref),
+            _ => None,
+        }
+    }
+
+    pub fn upload_error(&self) -> Option<&str> {
+        match &self.upload_state {
+            AttachmentUploadState::Failed(err) => Some(err.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn upload_status_label(&self) -> &'static str {
+        match self.upload_state {
+            AttachmentUploadState::Pending => "Pending",
+            AttachmentUploadState::Uploading => "Uploading…",
+            AttachmentUploadState::Uploaded { .. } => "Ready",
+            AttachmentUploadState::Failed(_) => "Retry",
+        }
+    }
+
+    pub fn start_uploads_for_target(
+        session: &DesktopSession,
+        target: &AgentTarget,
+        cx: &mut Context<DesktopSession>,
+    ) {
+        let thread_id = target.thread_id.clone();
+        let mission_id = resolve_upload_mission_id(session, target);
+        struct PendingUploadWork {
+            id: String,
+            format: SupportedImageFormat,
+            filename: String,
+            bytes: Vec<u8>,
+        }
+        let (generation, pending) = {
+            let state = cx.default_global::<ComposerAttachmentsState>();
+            let generation = *state
+                .upload_generations
+                .entry(thread_id.clone())
+                .or_insert(1);
+            let Some(entries) = state.by_thread.get_mut(&thread_id) else {
+                return;
+            };
+            let mut work = Vec::new();
+            for entry in entries.iter_mut() {
+                if matches!(entry.upload_state, AttachmentUploadState::Pending) {
+                    entry.upload_state = AttachmentUploadState::Uploading;
+                    let filename = sanitize_upload_filename(&entry.name, entry.format);
+                    work.push(PendingUploadWork {
+                        id: entry.id.clone(),
+                        format: entry.format,
+                        filename,
+                        bytes: (*entry.bytes).clone(),
+                    });
+                }
+            }
+            (generation, work)
+        };
+        if pending.is_empty() {
+            return;
+        }
+        cx.notify();
+
+        for item in pending {
+            let rpc = session.upload_artifact(
+                item.format.media_type(),
+                &item.filename,
+                item.bytes,
+                Some(thread_id.clone()),
+                mission_id.clone(),
+            );
+            let handle = session.rt.spawn(rpc);
+            cx.default_global::<ComposerAttachmentsState>()
+                .active_uploads
+                .entry(thread_id.clone())
+                .or_default()
+                .insert(item.id.clone(), handle.abort_handle());
+
+            let tid = thread_id.clone();
+            let aid = item.id;
+            cx.spawn(async move |this, cx| {
+                let outcome = handle.await;
+                let _ = this.update(cx, |session, cx| {
+                    let applied = apply_upload_outcome(&tid, &aid, generation, outcome, cx);
+                    match applied {
+                        UploadApplyResult::Uploaded(_) => cx.notify(),
+                        UploadApplyResult::Failed(reason) => {
+                            let message = format!("upload attachment: {reason}");
+                            session.status_notice = None;
+                            session.last_error = Some(message);
+                            session.push_error_toast(
+                                "Attachment upload failed",
+                                Some(reason.into()),
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                        UploadApplyResult::Stale => {}
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn retry_failed_upload(
+        session: &DesktopSession,
+        target: &AgentTarget,
+        attachment_id: &str,
+        cx: &mut Context<DesktopSession>,
+    ) {
+        let reset = {
+            let state = cx.default_global::<ComposerAttachmentsState>();
+            state
+                .by_thread
+                .get_mut(&target.thread_id)
+                .and_then(|entries| entries.iter_mut().find(|e| e.id == attachment_id))
+                .is_some_and(|entry| {
+                    if matches!(entry.upload_state, AttachmentUploadState::Failed(_)) {
+                        entry.upload_state = AttachmentUploadState::Pending;
+                        true
+                    } else {
+                        false
+                    }
+                })
+        };
+        if reset {
+            Self::start_uploads_for_target(session, target, cx);
+        }
+    }
+
+    pub fn submit_for_target(
+        session: &mut DesktopSession,
+        target: &AgentTarget,
+        text: &str,
+        presentation: AgentPresentation,
+        cx: &mut Context<DesktopSession>,
+    ) {
+        let trimmed = text.trim().to_owned();
+        let thread_id = target.thread_id.clone();
+        let staged = staged_attachments(&thread_id, cx);
+
+        if staged.is_empty() {
+            if trimmed.is_empty() {
+                return;
+            }
+            if presentation == AgentPresentation::Inline && session.inline_steer_armed {
+                session.inline_steer_armed = false;
+            }
+            session.send_or_queue_for_target(target, trimmed, cx);
+            return;
+        }
+
+        if cx
+            .try_global::<ComposerAttachmentsState>()
+            .is_some_and(|state| state.submitting_threads.contains(&thread_id))
+        {
+            return;
+        }
+        if staged.iter().any(Self::is_uploading) {
+            session.push_info_toast("Waiting for attachments to finish uploading…", None, cx);
+            return;
+        }
+        if let Some(failed) = staged.iter().find(|entry| entry.is_failed()) {
+            let detail = failed
+                .upload_error()
+                .unwrap_or("Retry or remove failed attachments before sending");
+            session.status_notice = None;
+            session.last_error = Some(format!("upload attachment: {detail}"));
+            session.push_error_toast(
+                "Attachment upload failed",
+                Some(detail.to_owned().into()),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        let current_draft = session.thread_draft(&thread_id);
+        let expected_draft = if current_draft.trim() == trimmed {
+            current_draft
+        } else {
+            text.to_owned()
+        };
+        let mission_id = resolve_upload_mission_id(session, target);
+        let staged_ids: Vec<String> = staged.iter().map(|entry| entry.id.clone()).collect();
+
+        enum SubmitPlanItem {
+            Uploaded(v1::Ref),
+            NeedsUpload {
+                id: String,
+                format: SupportedImageFormat,
+                filename: String,
+                bytes: Vec<u8>,
+            },
+        }
+
+        let (generation, plan_items): (u64, Vec<SubmitPlanItem>) = {
+            let state = cx.default_global::<ComposerAttachmentsState>();
+            state.submitting_threads.insert(thread_id.clone());
+            let generation = *state
+                .upload_generations
+                .entry(thread_id.clone())
+                .or_insert(1);
+            let mut items = Vec::with_capacity(staged_ids.len());
+            if let Some(entries) = state.by_thread.get_mut(&thread_id) {
+                for entry in entries.iter_mut() {
+                    if !staged_ids.contains(&entry.id) {
+                        continue;
+                    }
+                    match &entry.upload_state {
+                        AttachmentUploadState::Uploaded { artifact_ref, .. } => {
+                            items.push(SubmitPlanItem::Uploaded(artifact_ref.clone()));
+                        }
+                        AttachmentUploadState::Pending => {
+                            entry.upload_state = AttachmentUploadState::Uploading;
+                            items.push(SubmitPlanItem::NeedsUpload {
+                                id: entry.id.clone(),
+                                format: entry.format,
+                                filename: sanitize_upload_filename(&entry.name, entry.format),
+                                bytes: (*entry.bytes).clone(),
+                            });
+                        }
+                        AttachmentUploadState::Uploading | AttachmentUploadState::Failed(_) => {}
+                    }
+                }
+            }
+            (generation, items)
+        };
+        cx.notify();
+
+        let rt = session.rt.clone();
+        let store = session.store.clone();
+        let tid = thread_id.clone();
+        cx.spawn(async move |this, cx| {
+            let mut attachment_refs: Vec<v1::Ref> = Vec::with_capacity(plan_items.len());
+            for item in plan_items {
+                match item {
+                    SubmitPlanItem::Uploaded(reference) => attachment_refs.push(reference),
+                    SubmitPlanItem::NeedsUpload {
+                        id,
+                        format,
+                        filename,
+                        bytes,
+                    } => {
+                        let rpc = store.upload_artifact(
+                            format.media_type(),
+                            &filename,
+                            bytes,
+                            Some(tid.clone()),
+                            mission_id.clone(),
+                        );
+                        let handle = rt.spawn(rpc);
+                        let abort_handle = handle.abort_handle();
+                        let registered = this
+                            .update(cx, |_, cx| {
+                                let state = cx.default_global::<ComposerAttachmentsState>();
+                                if state.upload_generations.get(&tid).copied() != Some(generation) {
+                                    abort_handle.abort();
+                                    return false;
+                                }
+                                state
+                                    .active_uploads
+                                    .entry(tid.clone())
+                                    .or_default()
+                                    .insert(id.clone(), abort_handle);
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !registered {
+                            return;
+                        }
+                        let outcome = handle.await;
+                        let uploaded_ref = this
+                            .update(cx, |session, cx| {
+                                match apply_upload_outcome(&tid, &id, generation, outcome, cx) {
+                                    UploadApplyResult::Uploaded(reference) => {
+                                        cx.notify();
+                                        Ok(Some(reference))
+                                    }
+                                    UploadApplyResult::Failed(reason) => {
+                                        cx.default_global::<ComposerAttachmentsState>()
+                                            .submitting_threads
+                                            .remove(&tid);
+                                        session.status_notice = None;
+                                        session.last_error =
+                                            Some(format!("upload attachment: {reason}"));
+                                        session.push_error_toast(
+                                            "Attachment upload failed",
+                                            Some(reason.into()),
+                                            cx,
+                                        );
+                                        cx.notify();
+                                        Err(())
+                                    }
+                                    UploadApplyResult::Stale => {
+                                        cx.default_global::<ComposerAttachmentsState>()
+                                            .submitting_threads
+                                            .remove(&tid);
+                                        Ok(None)
+                                    }
+                                }
+                            })
+                            .unwrap_or(Err(()));
+                        match uploaded_ref {
+                            Ok(Some(reference)) => attachment_refs.push(reference),
+                            Ok(None) | Err(()) => return,
+                        }
+                    }
+                }
+            }
+
+            let still_valid = this
+                .update(cx, |_, cx| {
+                    let state = cx.default_global::<ComposerAttachmentsState>();
+                    let same_gen = state.upload_generations.get(&tid).copied() == Some(generation);
+                    let all_present = state.by_thread.get(&tid).is_some_and(|entries| {
+                        staged_ids
+                            .iter()
+                            .all(|id| entries.iter().any(|entry| entry.id == *id))
+                    });
+                    if !same_gen || !all_present {
+                        state.submitting_threads.remove(&tid);
+                        return false;
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !still_valid {
+                return;
+            }
+
+            let send_rpc = store.send_message_with_attachments(&tid, &trimmed, attachment_refs);
+            let send_outcome = rt.spawn(send_rpc).await;
+            let _ = this.update(cx, |session, cx| {
+                cx.default_global::<ComposerAttachmentsState>()
+                    .submitting_threads
+                    .remove(&tid);
+                match send_outcome {
+                    Ok(Ok(receipt)) => match classify_receipt("send with attachments", &receipt) {
+                        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                            session.last_error = None;
+                            if presentation == AgentPresentation::Inline
+                                && session.inline_steer_armed
+                            {
+                                session.inline_steer_armed = false;
+                            }
+                            let state = cx.default_global::<ComposerAttachmentsState>();
+                            if let Some(entries) = state.by_thread.get_mut(&tid) {
+                                entries.retain(|entry| !staged_ids.contains(&entry.id));
+                                if entries.is_empty() {
+                                    state.by_thread.remove(&tid);
+                                }
+                            }
+                            session.clear_thread_draft_if_unchanged(&tid, &expected_draft, cx);
+                        }
+                        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                            tracing::warn!(
+                                reason = %message,
+                                action = "send with attachments",
+                                "receipt rejected"
+                            );
+                            session.status_notice = None;
+                            session.last_error = Some(message.clone());
+                            session.push_error_toast(
+                                "Failed to send attachments",
+                                Some(message.into()),
+                                cx,
+                            );
+                        }
+                    },
+                    Ok(Err(error)) => {
+                        let message = format!("send with attachments: {error}");
+                        tracing::warn!(%error, action = "send with attachments", "mutation failed");
+                        session.status_notice = None;
+                        session.last_error = Some(message.clone());
+                        session.push_error_toast(
+                            "Failed to send attachments",
+                            Some(message.into()),
+                            cx,
+                        );
+                    }
+                    Err(join) => {
+                        let message = format!("send with attachments: {join}");
+                        session.status_notice = None;
+                        session.last_error = Some(message.clone());
+                        session.push_error_toast(
+                            "Failed to send attachments",
+                            Some(message.into()),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn steer_for_target(
+        session: &mut DesktopSession,
+        target: &AgentTarget,
+        text: &str,
+        cx: &mut Context<DesktopSession>,
+    ) {
+        if !staged_attachments(&target.thread_id, cx).is_empty() {
+            session.push_info_toast(
+                "Steer doesn't support attachments — use Send or remove staged attachments",
+                None,
+                cx,
+            );
+            return;
+        }
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        session.steer_thread(target, trimmed, cx);
+    }
+}
+
+enum UploadApplyResult {
+    Uploaded(v1::Ref),
+    Failed(String),
+    Stale,
+}
+
+fn apply_upload_outcome(
+    thread_id: &str,
+    attachment_id: &str,
+    expected_gen: u64,
+    outcome: Result<
+        Result<v1::UploadArtifactResponse, akort_client::ClientError>,
+        tokio::task::JoinError,
+    >,
+    cx: &mut App,
+) -> UploadApplyResult {
+    let state = cx.default_global::<ComposerAttachmentsState>();
+    if let Some(handles) = state.active_uploads.get_mut(thread_id) {
+        handles.remove(attachment_id);
+        if handles.is_empty() {
+            state.active_uploads.remove(thread_id);
+        }
+    }
+    if state.upload_generations.get(thread_id).copied() != Some(expected_gen) {
+        return UploadApplyResult::Stale;
+    }
+    let Some(entry) = state
+        .by_thread
+        .get_mut(thread_id)
+        .and_then(|entries| entries.iter_mut().find(|entry| entry.id == attachment_id))
+    else {
+        return UploadApplyResult::Stale;
+    };
+    match outcome {
+        Ok(Ok(response)) => match response.artifact_ref {
+            Some(artifact_ref)
+                if artifact_ref.kind == "artifacts" && !artifact_ref.id.trim().is_empty() =>
+            {
+                entry.upload_state = AttachmentUploadState::Uploaded {
+                    artifact_ref: artifact_ref.clone(),
+                    sha256: response.sha256,
+                    size_bytes: response.size_bytes,
+                };
+                entry.bytes = Arc::new(Vec::new());
+                UploadApplyResult::Uploaded(artifact_ref)
+            }
+            _ => {
+                let reason = "upload response missing valid artifact reference".to_owned();
+                entry.upload_state = AttachmentUploadState::Failed(reason.clone());
+                UploadApplyResult::Failed(reason)
+            }
+        },
+        Ok(Err(error)) => {
+            let reason = error.to_string();
+            entry.upload_state = AttachmentUploadState::Failed(reason.clone());
+            UploadApplyResult::Failed(reason)
+        }
+        Err(join) => {
+            if join.is_cancelled() {
+                entry.upload_state = AttachmentUploadState::Pending;
+                return UploadApplyResult::Stale;
+            }
+            let reason = join.to_string();
+            entry.upload_state = AttachmentUploadState::Failed(reason.clone());
+            UploadApplyResult::Failed(reason)
+        }
+    }
+}
+
+fn resolve_upload_mission_id(session: &DesktopSession, target: &AgentTarget) -> Option<String> {
+    if !target.mission_id.is_empty() {
+        return Some(target.mission_id.clone());
+    }
+    let by_agent = session.mission_id_for_agent(&target.agent_id);
+    if !by_agent.is_empty() {
+        return Some(by_agent);
+    }
+    (!session.active_mission_id.is_empty()).then(|| session.active_mission_id.clone())
+}
+
+fn sanitize_upload_filename(raw: &str, format: SupportedImageFormat) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .replace("..", "_");
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return format!("attachment.{}", format.to_gpui_format().extension());
+    }
+    if trimmed.len() <= MAX_UPLOAD_FILENAME_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = MAX_UPLOAD_FILENAME_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = trimmed[..end].trim();
+    if truncated.is_empty() {
+        format!("attachment.{}", format.to_gpui_format().extension())
+    } else {
+        truncated.to_owned()
+    }
 }
 
 #[derive(Default)]
 pub struct ComposerAttachmentsState {
     by_thread: HashMap<String, Vec<StagedComposerAttachment>>,
+    upload_generations: HashMap<String, u64>,
+    active_uploads: HashMap<String, HashMap<String, tokio::task::AbortHandle>>,
+    submitting_threads: HashSet<String>,
 }
 
 impl Global for ComposerAttachmentsState {}
+
+fn cancel_uploads_for_thread(thread_id: &str, cx: &mut App) {
+    let state = cx.default_global::<ComposerAttachmentsState>();
+    let generation = state
+        .upload_generations
+        .entry(thread_id.to_owned())
+        .or_insert(1);
+    *generation = generation.wrapping_add(1).max(1);
+    if let Some(handles) = state.active_uploads.remove(thread_id) {
+        for (_, handle) in handles {
+            handle.abort();
+        }
+    }
+    state.submitting_threads.remove(thread_id);
+    if let Some(entries) = state.by_thread.get_mut(thread_id) {
+        for entry in entries.iter_mut() {
+            if matches!(entry.upload_state, AttachmentUploadState::Uploading) {
+                entry.upload_state = AttachmentUploadState::Pending;
+            }
+        }
+    }
+}
 
 fn next_staged_id() -> String {
     format!(
@@ -75,6 +669,8 @@ fn push_staged_attachment(
         width: validated.width,
         height: validated.height,
         byte_size: validated.byte_size,
+        bytes: Arc::new(validated.sanitized_bytes),
+        upload_state: AttachmentUploadState::Pending,
     };
     entries.push(attachment.clone());
     Ok(attachment)
@@ -211,6 +807,14 @@ pub fn staged_attachments(thread_id: &str, cx: &App) -> Vec<StagedComposerAttach
 
 pub fn remove_staged_attachment(thread_id: &str, attachment_id: &str, cx: &mut App) {
     let state = cx.default_global::<ComposerAttachmentsState>();
+    if let Some(handles) = state.active_uploads.get_mut(thread_id) {
+        if let Some(handle) = handles.remove(attachment_id) {
+            handle.abort();
+        }
+        if handles.is_empty() {
+            state.active_uploads.remove(thread_id);
+        }
+    }
     if let Some(entries) = state.by_thread.get_mut(thread_id) {
         entries.retain(|entry| entry.id != attachment_id);
         if entries.is_empty() {
@@ -220,6 +824,7 @@ pub fn remove_staged_attachment(thread_id: &str, attachment_id: &str, cx: &mut A
 }
 
 pub fn clear_staged_attachments(thread_id: &str, cx: &mut App) {
+    cancel_uploads_for_thread(thread_id, cx);
     cx.default_global::<ComposerAttachmentsState>()
         .by_thread
         .remove(thread_id);
@@ -235,26 +840,81 @@ fn format_staged_byte_size(bytes: usize) -> String {
     }
 }
 
-const LOCAL_ONLY_TOOLTIP: &str =
-    "Local preview only — attachment upload is not yet supported in v1 protocol; not sent to agent";
-
-fn compose_submission(thread_id: &str, text: &str, cx: &mut App) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    clear_staged_attachments(thread_id, cx);
-    Some(trimmed.to_owned())
-}
-
 fn render_staged_chip(
-    thread_id: &str,
+    target: &AgentTarget,
     attachment: &StagedComposerAttachment,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let thread_for_remove = thread_id.to_owned();
+    let thread_for_remove = target.thread_id.clone();
     let id_for_remove = attachment.id.clone();
+    let (tooltip_text, border_color, badge_bg, badge_fg, icon_color) =
+        match &attachment.upload_state {
+            AttachmentUploadState::Pending => (
+                "Queued for upload to daemon".to_owned(),
+                theme::CARD_EDGE.alpha(1.0),
+                theme::PANEL.alpha(1.0),
+                theme::MUTED,
+                theme::MUTED,
+            ),
+            AttachmentUploadState::Uploading => (
+                "Uploading attachment to daemon…".to_owned(),
+                theme::ACCENT.alpha(0.5),
+                theme::STATUS_PURPLE.alpha(1.0),
+                theme::ACCENT,
+                theme::ACCENT,
+            ),
+            AttachmentUploadState::Uploaded { .. } => (
+                "Uploaded — will be attached when you send".to_owned(),
+                theme::CARD_EDGE.alpha(1.0),
+                theme::PANEL.alpha(1.0),
+                theme::ACCENT,
+                theme::ACCENT,
+            ),
+            AttachmentUploadState::Failed(error) => (
+                format!("Upload failed: {error} — click Retry"),
+                theme::DANGER.alpha(0.65),
+                theme::DANGER.alpha(0.18),
+                theme::DANGER,
+                theme::DANGER,
+            ),
+        };
+    let status_badge = {
+        let label = attachment.upload_status_label();
+        let base = div()
+            .id(SharedString::from(format!(
+                "staged-attachment-status-{}",
+                attachment.id
+            )))
+            .flex_none()
+            .h(px(16.0))
+            .px(px(5.0))
+            .flex()
+            .items_center()
+            .rounded(px(4.0))
+            .bg(badge_bg)
+            .child(components::text(
+                theme::size::TRAY_LABEL + bump - 1.0,
+                badge_fg,
+                label,
+            ));
+        if attachment.is_failed() {
+            let retry_target = target.clone();
+            let retry_id = attachment.id.clone();
+            base.cursor_pointer()
+                .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
+                    StagedComposerAttachment::retry_failed_upload(
+                        session,
+                        &retry_target,
+                        &retry_id,
+                        cx,
+                    );
+                }))
+                .into_any_element()
+        } else {
+            base.into_any_element()
+        }
+    };
     div()
         .id(SharedString::from(format!(
             "staged-attachment-{}",
@@ -265,7 +925,7 @@ fn render_staged_chip(
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .max_w(px(260.0))
+        .max_w(px(280.0))
         .min_w_0()
         .h(px(26.0))
         .pl(px(7.0))
@@ -273,9 +933,9 @@ fn render_staged_chip(
         .rounded(px(6.0))
         .bg(theme::RAISED)
         .border_1()
-        .border_color(theme::CARD_EDGE)
-        .tooltip(components::text_tooltip(LOCAL_ONLY_TOOLTIP))
-        .child(components::icon("paperclip", 12.0, theme::ACCENT))
+        .border_color(border_color)
+        .tooltip(components::text_tooltip(tooltip_text))
+        .child(components::icon("paperclip", 12.0, icon_color))
         .child(
             div()
                 .flex_1()
@@ -307,21 +967,7 @@ fn render_staged_chip(
                     .truncate(),
                 ),
         )
-        .child(
-            div()
-                .flex_none()
-                .h(px(16.0))
-                .px(px(5.0))
-                .flex()
-                .items_center()
-                .rounded(px(4.0))
-                .bg(theme::STATUS_WARN)
-                .child(components::text(
-                    theme::size::TRAY_LABEL + bump - 1.0,
-                    theme::BRAND,
-                    "Local only",
-                )),
-        )
+        .child(status_badge)
         .child(
             div()
                 .id(SharedString::from(format!(
@@ -346,7 +992,7 @@ fn render_staged_chip(
 }
 
 fn render_staged_strip(
-    thread_id: &str,
+    target: &AgentTarget,
     entries: &[StagedComposerAttachment],
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -360,7 +1006,7 @@ fn render_staged_strip(
         .w_full()
         .min_w_0();
     for entry in entries {
-        row = row.child(render_staged_chip(thread_id, entry, bump, cx));
+        row = row.child(render_staged_chip(target, entry, bump, cx));
     }
     row.into_any_element()
 }
@@ -428,17 +1074,37 @@ pub fn prune_unmounted_composers(
                 .collect()
         })
         .unwrap_or_default();
-    if stale_keys.is_empty() {
-        return;
+    if !stale_keys.is_empty() {
+        let state = cx.global_mut::<AgentChatInputState>();
+        for key in &stale_keys {
+            state.inputs.remove(key);
+            state.subscriptions.remove(&key.draft_key);
+            state.last_synced_drafts.remove(&key.draft_key);
+        }
+        if presentation == AgentPresentation::Inline && active_thread_id.is_none() {
+            text_input::prune_text_inputs("agent-composer:inline:", None, cx);
+        }
     }
-    let state = cx.global_mut::<AgentChatInputState>();
-    for key in &stale_keys {
-        state.inputs.remove(key);
-        state.subscriptions.remove(&key.draft_key);
-        state.last_synced_drafts.remove(&key.draft_key);
-    }
-    if presentation == AgentPresentation::Inline && active_thread_id.is_none() {
-        text_input::prune_text_inputs("agent-composer:inline:", None, cx);
+    let mounted_threads: HashSet<String> = cx
+        .try_global::<AgentChatInputState>()
+        .map(|state| state.inputs.keys().map(|k| k.thread_id.clone()).collect())
+        .unwrap_or_default();
+    let stale_upload_threads: Vec<String> = cx
+        .try_global::<ComposerAttachmentsState>()
+        .map(|state| {
+            state
+                .active_uploads
+                .keys()
+                .filter(|tid| {
+                    active_thread_id != Some(tid.as_str())
+                        && !mounted_threads.contains(tid.as_str())
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for tid in stale_upload_threads {
+        cancel_uploads_for_thread(&tid, cx);
     }
 }
 
@@ -584,10 +1250,19 @@ fn ensure_agent_composer_input(
             .unwrap_or_default();
         if !stale.is_empty() {
             let state = cx.global_mut::<AgentChatInputState>();
-            for k in stale {
-                state.inputs.remove(&k);
+            for k in &stale {
+                state.inputs.remove(k);
                 state.subscriptions.remove(&k.draft_key);
                 state.last_synced_drafts.remove(&k.draft_key);
+            }
+            let still_mounted: HashSet<String> = cx
+                .try_global::<AgentChatInputState>()
+                .map(|s| s.inputs.keys().map(|k| k.thread_id.clone()).collect())
+                .unwrap_or_default();
+            for k in stale {
+                if k.thread_id != composer_key.thread_id && !still_mounted.contains(&k.thread_id) {
+                    cancel_uploads_for_thread(&k.thread_id, cx);
+                }
             }
         }
     }
@@ -624,32 +1299,17 @@ fn ensure_agent_composer_input(
                 }
                 TextInputEvent::Submit => {
                     let current = entity.read(cx).text().to_owned();
-                    let thread_id = sub_target.thread_id.clone();
-                    if let Some(payload) = compose_submission(&thread_id, &current, cx) {
-                        if presentation == AgentPresentation::Inline && session.inline_steer_armed {
-                            session.inline_steer_armed = false;
-                        }
-                        session.send_or_queue_for_target(&sub_target, payload, cx);
-                    } else if !staged_attachments(&thread_id, cx).is_empty() {
-                        session.push_info_toast(
-                            "Attachment upload isn't supported yet — enter a message to send",
-                            None,
-                            cx,
-                        );
-                    }
+                    StagedComposerAttachment::submit_for_target(
+                        session,
+                        &sub_target,
+                        &current,
+                        presentation,
+                        cx,
+                    );
                 }
                 TextInputEvent::SecondarySubmit => {
                     let current = entity.read(cx).text().to_owned();
-                    let thread_id = sub_target.thread_id.clone();
-                    if let Some(payload) = compose_submission(&thread_id, &current, cx) {
-                        session.steer_thread(&sub_target, payload, cx);
-                    } else if !staged_attachments(&thread_id, cx).is_empty() {
-                        session.push_info_toast(
-                            "Attachment upload isn't supported yet — enter a message to send",
-                            None,
-                            cx,
-                        );
-                    }
+                    StagedComposerAttachment::steer_for_target(session, &sub_target, &current, cx);
                 }
                 TextInputEvent::TertiarySubmit
                 | TextInputEvent::Up
@@ -721,6 +1381,7 @@ pub(crate) fn render_composer(
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    links::ensure_project_roots_loaded(session, cx);
     let stop_spec = composer_stop_spec(session, &target.agent_id);
     let bump = layout.type_bump;
     let compact = layout.panel.h < 500.0;
@@ -747,10 +1408,17 @@ pub(crate) fn render_composer(
     let staged = staged_attachments(&target.thread_id, cx);
     let draft_is_blank = draft_text.trim().is_empty();
     let has_staged = !staged.is_empty();
-    let thread_id = target.thread_id.clone();
+    let any_uploading = staged.iter().any(StagedComposerAttachment::is_uploading);
+    let any_failed = staged.iter().any(StagedComposerAttachment::is_failed);
+    let is_submitting = cx
+        .try_global::<ComposerAttachmentsState>()
+        .is_some_and(|state| state.submitting_threads.contains(&target.thread_id));
+    let can_send =
+        (!draft_is_blank || has_staged) && !any_uploading && !any_failed && !is_submitting;
+    let can_steer = !draft_is_blank && !has_staged;
 
     // Paste capture for media/attachment clipboard entries; plain text falls through to TextInput.
-    let paste_thread_id = thread_id.clone();
+    let paste_target = target.clone();
 
     let route_view = resolve_agent_route_view(&session.snapshot, &target.agent_id);
     let route_agent_id = target.agent_id.clone();
@@ -759,24 +1427,22 @@ pub(crate) fn render_composer(
 
     let queue_target = target.clone();
     let queue_input = input_entity.clone();
-    let queue_thread_id = thread_id.clone();
     let steer_target = target.clone();
     let steer_input = input_entity.clone();
-    let steer_thread_id = thread_id.clone();
     let stop_target = target.clone();
 
     let btn_h = if compact { 26.0 } else { 28.0 };
-    let queue_primary = !steer_armed && !overlay_owns_focus && !draft_is_blank;
-    let steer_primary = steer_armed && !overlay_owns_focus && !draft_is_blank;
+    let queue_primary = !steer_armed && !overlay_owns_focus && can_send;
+    let steer_primary = steer_armed && !overlay_owns_focus && can_steer;
 
-    let queue_icon_color = if draft_is_blank {
+    let queue_icon_color = if !can_send {
         theme::DISABLED
     } else if queue_primary {
         theme::ON_PRIMARY
     } else {
         theme::BODY
     };
-    let steer_icon_color = if draft_is_blank {
+    let steer_icon_color = if !can_steer {
         theme::DISABLED
     } else if steer_primary {
         theme::ON_PRIMARY
@@ -787,6 +1453,19 @@ pub(crate) fn render_composer(
     };
 
     let queue_btn = {
+        let send_tooltip = if is_submitting {
+            "Sending message with attachments…"
+        } else if any_uploading {
+            "Uploading attachments…"
+        } else if any_failed {
+            "Retry or remove failed attachments before sending"
+        } else if draft_is_blank && has_staged {
+            "Send attachments (Enter)"
+        } else if draft_is_blank {
+            "Type a message to send or queue"
+        } else {
+            "Send or queue message (Enter)"
+        };
         let base = div()
             .id("agent-chat-queue")
             .flex_none()
@@ -804,22 +1483,18 @@ pub(crate) fn render_composer(
             .font_weight(FontWeight::MEDIUM)
             .child(components::icon("list-plus", 13.0, queue_icon_color))
             .child("Send")
-            .tooltip(components::text_tooltip(if draft_is_blank {
-                "Type a message to send or queue"
-            } else {
-                "Send or queue message (Enter)"
-            }))
+            .tooltip(components::text_tooltip(send_tooltip))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 let text = queue_input.read(cx).text().to_owned();
-                let Some(payload) = compose_submission(&queue_thread_id, &text, cx) else {
-                    return;
-                };
-                if presentation == AgentPresentation::Inline && s.inline_steer_armed {
-                    s.inline_steer_armed = false;
-                }
-                s.send_or_queue_for_target(&queue_target, payload, cx);
+                StagedComposerAttachment::submit_for_target(
+                    s,
+                    &queue_target,
+                    &text,
+                    presentation,
+                    cx,
+                );
             }));
-        if draft_is_blank {
+        if !can_send {
             base.bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::CARD_EDGE)
@@ -859,20 +1534,21 @@ pub(crate) fn render_composer(
             .child(components::icon("zap", 13.0, steer_icon_color))
             .child("Steer")
             .tooltip(components::tooltip_with_shortcut(
-                "Steer current turn now",
+                if has_staged {
+                    "Steer doesn't support attachments"
+                } else {
+                    "Steer current turn now"
+                },
                 steer_shortcut.clone(),
             ))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 let text = steer_input.read(cx).text().to_owned();
-                let Some(payload) = compose_submission(&steer_thread_id, &text, cx) else {
-                    return;
-                };
-                s.steer_thread(&steer_target, payload, cx);
+                StagedComposerAttachment::steer_for_target(s, &steer_target, &text, cx);
             }));
         if !compact {
             base = base.child(components::keycap(steer_shortcut));
         }
-        if draft_is_blank {
+        if !can_steer {
             base.bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::CARD_EDGE)
@@ -1086,10 +1762,10 @@ pub(crate) fn render_composer(
             if !has_image_entry {
                 return;
             }
-            match stage_clipboard_item(&paste_thread_id, &item, cx) {
+            match stage_clipboard_item(&paste_target.thread_id, &item, cx) {
                 Ok(0) => {}
                 Ok(_) => {
-                    s.push_info_toast("Attachment staged · local only", None, cx);
+                    StagedComposerAttachment::start_uploads_for_target(s, &paste_target, cx);
                     cx.stop_propagation();
                 }
                 Err(error) => {
@@ -1105,16 +1781,18 @@ pub(crate) fn render_composer(
                 .border_2()
         })
         .on_drop::<ExternalPaths>({
-            let drop_thread_id = thread_id.clone();
+            let drop_target = target.clone();
             let drop_session = cx.entity();
             move |paths: &ExternalPaths, _window, cx: &mut App| match stage_dropped_paths(
-                &drop_thread_id,
+                &drop_target.thread_id,
                 paths.paths(),
                 cx,
             ) {
                 Ok(0) => {}
                 Ok(_) => {
-                    drop_session.update(cx, |_, cx| cx.notify());
+                    drop_session.update(cx, |s, cx| {
+                        StagedComposerAttachment::start_uploads_for_target(s, &drop_target, cx);
+                    });
                 }
                 Err(error) => {
                     drop_session.update(cx, |s, cx| {
@@ -1127,7 +1805,7 @@ pub(crate) fn render_composer(
                 }
             }
         })
-        .children(has_staged.then(|| render_staged_strip(&thread_id, &staged, bump, cx)))
+        .children(has_staged.then(|| render_staged_strip(target, &staged, bump, cx)))
         .child(
             div()
                 .id("agent-chat-input")
