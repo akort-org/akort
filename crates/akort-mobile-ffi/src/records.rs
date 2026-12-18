@@ -1,9 +1,29 @@
 use std::collections::BTreeMap;
 
-use akort_client::{BackendMode, ClientError, ConnectionState, PairingFailure, StoreSnapshot, v1};
+use akort_client::{
+    BackendMode, ClientError, ConnectionState, MAX_ATTACHMENT_METADATA_BYTES,
+    MAX_ATTACHMENTS_PER_ITEM, MAX_TRANSCRIPT_ATTACHMENTS_BYTES, PairingFailure, StoreSnapshot, v1,
+};
 use serde::{Deserialize, Serialize};
 
+use crate::session::LocalProjection;
+
+use crate::wave4::{
+    MobileAccountSourceRow, MobileBrowserOriginDetail, MobileBrowserTabBinding,
+    MobileDelegationEfficiency, MobileDesignArtifact, MobileDesignGate, MobileHarnessRow,
+    MobileMissionRoiSummary, MobileModelApprovalDetail, MobileModelApprovalPolicy,
+    MobileNeedsYouKind, MobilePlanAdoption, MobileRouteExecutionMode, MobileThreadReadGrant,
+    MobileUpdateStatus, from_wire, project_needs_you, project_wave4,
+};
+
 pub const DEFAULT_MAX_ROWS: usize = 200;
+pub const MAX_MOBILE_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_MOBILE_ATTACHMENTS_PER_ITEM: usize = MAX_ATTACHMENTS_PER_ITEM;
+pub const MAX_MOBILE_ATTACHMENT_METADATA_BYTES: usize = MAX_ATTACHMENT_METADATA_BYTES;
+pub const MAX_MOBILE_TRANSCRIPT_ATTACHMENTS_BYTES: usize = MAX_TRANSCRIPT_ATTACHMENTS_BYTES;
+const _: () = assert!(MAX_MOBILE_ATTACHMENTS_PER_ITEM == 16);
+const _: () = assert!(MAX_MOBILE_ATTACHMENT_METADATA_BYTES == 1024);
+const _: () = assert!(MAX_MOBILE_TRANSCRIPT_ATTACHMENTS_BYTES == 16 * 1024);
 
 /// Unpaired backends only: paired hosts connect through `MobileHosts::connect_host`, which keeps their
 /// keys, pins and bearer on the Rust side of the FFI.
@@ -71,6 +91,9 @@ pub enum MobileError {
     PinMismatch { message: String },
     #[error("pairing failed: {failure:?}")]
     Pairing { failure: MobilePairingFailure },
+    /// The connected backend does not serve this feature.
+    #[error("unsupported: {message}")]
+    Unsupported { message: String },
 }
 
 impl From<ClientError> for MobileError {
@@ -78,9 +101,8 @@ impl From<ClientError> for MobileError {
         match error {
             ClientError::Transport(message) => Self::Transport { message },
             ClientError::Unauthorized(message) => Self::Unauthorized { message },
-            ClientError::IncompatibleProtocol(message) | ClientError::InvalidPageCut(message) => {
-                Self::Internal { message }
-            }
+            ClientError::IncompatibleProtocol(message) => Self::Unsupported { message },
+            ClientError::InvalidPageCut(message) => Self::Internal { message },
             ClientError::InvalidArgument(message) => Self::InvalidArgument { message },
             ClientError::NotFound(message) => Self::NotFound { message },
             ClientError::Conflict(message) => Self::Conflict { message },
@@ -189,6 +211,8 @@ pub struct MobileAgentRow {
     pub child_count: u64,
     pub wave_id: Option<String>,
     pub execution_environment_id: String,
+    /// The authoritative mission of the agent's tree; filter tree views by this, never by cache relabeling.
+    pub mission_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -211,6 +235,13 @@ pub struct MobileNeedsYouRequest {
     pub detail: String,
     pub options: Vec<MobileDecisionOption>,
     pub resolved: bool,
+    pub typed_kind: MobileNeedsYouKind,
+    pub mission_id: Option<String>,
+    pub mission_title: Option<String>,
+    pub agent_title: Option<String>,
+    pub agent_role: Option<String>,
+    pub model_approval: Option<MobileModelApprovalDetail>,
+    pub browser_origin: Option<MobileBrowserOriginDetail>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -255,6 +286,13 @@ pub struct MobileRecoveryLeadEntry {
     pub lead_id: String,
     pub unresolved: bool,
     pub last_outcome: Option<MobileRecoveryLeadOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileRecoveryLeadsPage {
+    pub leads: Vec<MobileRecoveryLeadEntry>,
+    pub next_page_token: String,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -365,6 +403,7 @@ pub struct MobileFallbackEntry {
     pub model_key: String,
     pub pool_key: String,
     pub effort_key: Option<String>,
+    pub execution_mode: MobileRouteExecutionMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -378,6 +417,7 @@ pub struct MobileFallbackPolicy {
     pub primary_model_key: String,
     pub primary_pool_key: String,
     pub primary_effort_key: Option<String>,
+    pub primary_execution_mode: MobileRouteExecutionMode,
     pub entries: Vec<MobileFallbackEntry>,
     pub on_macro_quota: bool,
     pub on_provider_outage_after_secs: Option<u64>,
@@ -483,7 +523,7 @@ pub struct MobileSearchResult {
     pub total_count_hint: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct MobileSnapshot {
     pub revision: u64,
     pub environment_id: String,
@@ -498,18 +538,31 @@ pub struct MobileSnapshot {
     pub fallback_policies: Vec<MobileFallbackPolicy>,
     pub environments: Vec<MobileEnvironmentRow>,
     pub outbox: Vec<MobileOutboxEntry>,
+    pub account_sources: Vec<MobileAccountSourceRow>,
+    pub model_approval_policies: Vec<MobileModelApprovalPolicy>,
+    pub design_gates: Vec<MobileDesignGate>,
+    pub design_artifacts: Vec<MobileDesignArtifact>,
+    pub plan_adoptions: Vec<MobilePlanAdoption>,
+    pub thread_read_grants: Vec<MobileThreadReadGrant>,
+    pub tab_bindings: Vec<MobileBrowserTabBinding>,
+    pub update_status: Option<MobileUpdateStatus>,
+    /// Live harnesses; capability columns stay `Unknown` until `refresh_harness_capabilities` fetches them.
+    pub harnesses: Vec<MobileHarnessRow>,
+    pub mission_roi_summaries: Vec<MobileMissionRoiSummary>,
+    pub delegation_efficiency: MobileDelegationEfficiency,
+    pub stale_collections: Vec<String>,
     pub truncated: bool,
 }
 
-fn ref_id(r: &Option<v1::Ref>) -> String {
+pub(crate) fn ref_id(r: &Option<v1::Ref>) -> String {
     r.as_ref().map(|r| r.id.clone()).unwrap_or_default()
 }
 
-fn ref_rev(r: &Option<v1::Ref>) -> u64 {
+pub(crate) fn ref_rev(r: &Option<v1::Ref>) -> u64 {
     r.as_ref().map_or(0, |r| r.revision)
 }
 
-fn ts_ms(ts: Option<prost_types::Timestamp>) -> Option<i64> {
+pub(crate) fn ts_ms(ts: Option<prost_types::Timestamp>) -> Option<i64> {
     ts.map(|t| {
         t.seconds
             .saturating_mul(1_000)
@@ -633,9 +686,7 @@ pub(crate) fn project_snapshot(
     is_offline: bool,
     max_rows: usize,
     outbox: Vec<MobileOutboxEntry>,
-    local_batches: &BTreeMap<String, MobileRecoveryBatch>,
-    local_outcomes: &BTreeMap<(String, String), MobileRecoveryLeadOutcome>,
-    local_dismissed: &std::collections::BTreeSet<String>,
+    local: &LocalProjection,
 ) -> MobileSnapshot {
     let limit = max_rows.max(1);
     let mut truncated = false;
@@ -711,6 +762,7 @@ pub(crate) fn project_snapshot(
             child_count: a.child_count,
             wave_id: a.wave_id.clone(),
             execution_environment_id: a.execution_environment_id.clone(),
+            mission_id: snap.agent_mission(id),
         });
     }
 
@@ -783,6 +835,7 @@ pub(crate) fn project_snapshot(
                 Vec::new(),
             ),
         };
+        let wave4 = project_needs_you(snap, req);
         let origin = req
             .origin
             .and_then(|o| v1::RequestOrigin::try_from(o).ok())
@@ -799,6 +852,13 @@ pub(crate) fn project_snapshot(
             detail,
             options,
             resolved: req.resolution.is_some(),
+            typed_kind: wave4.typed_kind,
+            mission_id: wave4.mission_id,
+            mission_title: wave4.mission_title,
+            agent_title: wave4.agent_title,
+            agent_role: wave4.agent_role,
+            model_approval: wave4.model_approval,
+            browser_origin: wave4.browser_origin,
         });
     }
 
@@ -819,12 +879,12 @@ pub(crate) fn project_snapshot(
             )
         })
         .collect();
-    for (id, local) in local_batches {
+    for (id, batch) in &local.batches {
         let replace = merged_batches
             .get(id)
-            .is_none_or(|cur| local.revision >= cur.revision);
+            .is_none_or(|cur| batch.revision >= cur.revision);
         if replace {
-            merged_batches.insert(id.clone(), local.clone());
+            merged_batches.insert(id.clone(), batch.clone());
         }
     }
     let recovery_banner = merged_batches
@@ -832,7 +892,7 @@ pub(crate) fn project_snapshot(
         .filter(|b| {
             b.unresolved_count > 0
                 && !snap.dismissed_recoveries.contains(&b.recovery_id)
-                && !local_dismissed.contains(&b.recovery_id)
+                && !local.dismissed.contains(&b.recovery_id)
         })
         .max_by(|a, b| {
             a.created_at_ms
@@ -846,7 +906,7 @@ pub(crate) fn project_snapshot(
         .iter()
         .map(|(k, v)| (k.clone(), project_recovery_outcome(v)))
         .collect();
-    for (k, v) in local_outcomes {
+    for (k, v) in &local.outcomes {
         merged_outcomes.insert(k.clone(), v.clone());
     }
     let mut recovery_outcomes = Vec::with_capacity(merged_outcomes.len().min(limit));
@@ -921,6 +981,7 @@ pub(crate) fn project_snapshot(
             primary_model_key: primary.model_key,
             primary_pool_key: primary.pool_key,
             primary_effort_key: primary.effort_key,
+            primary_execution_mode: from_wire::<v1::RouteExecutionMode, _>(primary.execution_mode),
             entries: Vec::new(),
             on_macro_quota: trigger.on_macro_quota,
             on_provider_outage_after_secs: trigger.on_provider_outage_after_secs,
@@ -947,6 +1008,8 @@ pub(crate) fn project_snapshot(
         });
     }
 
+    let wave4 = project_wave4(snap, limit, &local.harness_capabilities, &mut truncated);
+
     let outbox_bounded = if outbox.len() > limit {
         truncated = true;
         outbox.into_iter().take(limit).collect()
@@ -968,6 +1031,33 @@ pub(crate) fn project_snapshot(
         fallback_policies,
         environments,
         outbox: outbox_bounded,
+        account_sources: wave4.account_sources,
+        model_approval_policies: wave4.model_approval_policies,
+        design_gates: wave4.design_gates,
+        design_artifacts: wave4.design_artifacts,
+        plan_adoptions: wave4.plan_adoptions,
+        thread_read_grants: wave4.thread_read_grants,
+        tab_bindings: wave4.tab_bindings,
+        update_status: wave4.update_status,
+        harnesses: wave4.harnesses,
+        mission_roi_summaries: wave4.mission_roi_summaries,
+        delegation_efficiency: wave4.delegation_efficiency,
+        stale_collections: wave4.stale_collections,
         truncated,
     }
+}
+
+/// Projects a bare store snapshot with no local outbox or recovery state, for hosts and tests.
+pub fn project_store_snapshot(
+    snap: &StoreSnapshot,
+    is_offline: bool,
+    max_rows: usize,
+) -> MobileSnapshot {
+    project_snapshot(
+        snap,
+        is_offline,
+        max_rows,
+        Vec::new(),
+        &LocalProjection::default(),
+    )
 }

@@ -1,0 +1,20 @@
+[bindings.swift]
+cdylib_name = "akort_mobile_ffi"
+module_name = "AkortMobileFFI"
+
+[bindings.kotlin]
+cdylib_name = "akort_mobile_ffi"
+package_name = "dev.akort.ffi"
+
+[bindings.kotlin.rename]
+"MobileSession.close" = "closeSession"
+"MobileError.Transport.message" = "detail"
+"MobileError.Unauthorized.message" = "detail"
+"MobileError.InvalidArgument.message" = "detail"
+"MobileError.NotFound.message" = "detail"
+"MobileError.Conflict.message" = "detail"
+"MobileError.Storage.message" = "detail"
+"MobileError.Rejected.message" = "detail"
+"MobileError.Internal.message" = "detail"
+"MobileError.PinMismatch.message" = "detail"
+"MobileError.Unsupported.message" = "detail"

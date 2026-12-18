@@ -1,10 +1,11 @@
 use akort_client::{Command, v1};
 
+use crate::outbox::{ClaimKind, OutboxClaim};
 use crate::records::{
     MobileAccountDrainPolicy, MobileAccountLifecycleStatus, MobileError, MobileFallbackPolicy,
-    MobileReceipt, MobileReceiptPhase, MobileRecoveryLeadEntry, MobileRequestAnswer,
-    MobileResumeAllResult, MobileSearchResult, MobileSteerMethod, project_receipt,
-    project_recovery_lead, project_resume_all, project_search,
+    MobileReceipt, MobileReceiptPhase, MobileRecoveryLeadEntry, MobileRecoveryLeadsPage,
+    MobileRequestAnswer, MobileResumeAllResult, MobileSearchResult, MobileSteerMethod,
+    project_receipt, project_recovery_lead, project_resume_all, project_search,
 };
 use crate::session::MobileSession;
 
@@ -150,6 +151,30 @@ impl MobileSession {
         Ok(project_resume_all(&resp))
     }
 
+    /// Resumes with a caller-held UUIDv7 idempotency key, so a retry after a lost reply is deduplicated.
+    pub fn resume_all_with_key(
+        &self,
+        recovery_id: String,
+        lead_ids: Vec<String>,
+        idempotency_key: String,
+    ) -> Result<MobileResumeAllResult, MobileError> {
+        self.ensure_online("resume_all_with_key")?;
+        if idempotency_key.trim().is_empty() {
+            return Err(MobileError::InvalidArgument {
+                message: "idempotency_key must not be empty".to_owned(),
+            });
+        }
+        let resp = self
+            .runtime
+            .block_on(self.store.resume_all_with(v1::ResumeAllRequest {
+                recovery_id,
+                lead_ids,
+                idempotency_key,
+            }))
+            .map_err(MobileError::from)?;
+        Ok(project_resume_all(&resp))
+    }
+
     pub fn retry_unresolved(
         &self,
         recovery_id: String,
@@ -191,6 +216,34 @@ impl MobileSession {
             )
             .map_err(MobileError::from)?;
         Ok(resp.leads.iter().map(project_recovery_lead).collect())
+    }
+
+    pub fn list_recovery_leads_page(
+        &self,
+        recovery_id: String,
+        page_size: u32,
+        page_token: String,
+    ) -> Result<MobileRecoveryLeadsPage, MobileError> {
+        self.ensure_online("list_recovery_leads_page")?;
+        let resp = self
+            .runtime
+            .block_on(
+                self.store
+                    .list_recovery_leads(v1::ListRecoveryLeadsRequest {
+                        recovery_id,
+                        page: Some(v1::PageRequest {
+                            page_size,
+                            page_token,
+                        }),
+                    }),
+            )
+            .map_err(MobileError::from)?;
+        let page = resp.page_info.unwrap_or_default();
+        Ok(MobileRecoveryLeadsPage {
+            leads: resp.leads.iter().map(project_recovery_lead).collect(),
+            next_page_token: page.next_page_token,
+            has_more: page.has_more,
+        })
     }
 
     pub fn list_recovery_outcomes(
@@ -268,7 +321,9 @@ impl MobileSession {
                 model_key: policy.primary_model_key,
                 pool_key: policy.primary_pool_key,
                 effort_key: policy.primary_effort_key,
-                execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                execution_mode: Some(
+                    v1::RouteExecutionMode::from(policy.primary_execution_mode) as i32
+                ),
             }),
             chain: None,
             trigger: Some(v1::FallbackTrigger {
@@ -291,7 +346,7 @@ impl MobileSession {
                     model_key: e.model_key,
                     pool_key: e.pool_key,
                     effort_key: e.effort_key,
-                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                    execution_mode: Some(v1::RouteExecutionMode::from(e.execution_mode) as i32),
                 }),
                 trigger_override: None,
             })
@@ -335,11 +390,33 @@ impl MobileSession {
 
         let receipts = self.runtime.block_on(async move {
             let mut out = Vec::new();
-            let restored = store.restore_outbox().await.map_err(MobileError::from)?;
+            // Rows awaiting reconciliation stay claimed through restore; each settled intent retires its row as it commits.
+            let mut reconciling = Vec::new();
+            for id in storage.queued_with_intents(&scope)? {
+                reconciling.extend(OutboxClaim::take(
+                    &storage,
+                    &scope,
+                    &id,
+                    ClaimKind::Reconciling,
+                )?);
+            }
+            let restored = store.restore_outbox().await.map_err(MobileError::from);
+            drop(reconciling);
+            let restored = restored?;
             out.extend(restored.iter().map(project_receipt));
 
-            let entries = storage.list_offline_queue(&scope)?;
-            for entry in entries {
+            let ids: Vec<String> = storage
+                .list_offline_queue(&scope)?
+                .into_iter()
+                .map(|entry| entry.client_request_id)
+                .collect();
+            for id in ids {
+                // The claim pins the entry's latest body until the send settles; edit and cancel refuse it meanwhile.
+                let Some(claim) = OutboxClaim::take(&storage, &scope, &id, ClaimKind::Submitting)?
+                else {
+                    continue;
+                };
+                let entry = claim.entry().clone();
                 let lookup = store
                     .receipt(v1::ReceiptQuery {
                         environment_id: scope.environment_id.clone(),
@@ -349,7 +426,7 @@ impl MobileSession {
                     .await
                     .map_err(MobileError::from)?;
                 if let Some(v1::receipt_lookup::Lookup::Receipt(existing)) = lookup.lookup {
-                    storage.remove_offline_queue(&scope, &entry.client_request_id)?;
+                    claim.complete()?;
                     out.push(project_receipt(&existing));
                     continue;
                 }
@@ -383,7 +460,7 @@ impl MobileSession {
                     .submit(Command::Queue(request))
                     .await
                     .map_err(MobileError::from)?;
-                storage.remove_offline_queue(&scope, &entry.client_request_id)?;
+                claim.complete()?;
                 out.push(project_receipt(&receipt));
             }
             Ok::<Vec<MobileReceipt>, MobileError>(out)
