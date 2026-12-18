@@ -249,9 +249,11 @@ public struct InboxView: View {
                                     copyUnsentReply(for: item)
                                 },
                                 onSend: { answer in
-                                    store.submitNeedsYouAnswer(requestId: item.requestId, answer: answer)
-                                    if !store.needsYouItems.contains(where: { $0.requestId == item.requestId }) {
-                                        recordRecentDecision(item: item, outcome: answer)
+                                    Task {
+                                        await store.submitNeedsYouAnswerAsync(requestId: item.requestId, answer: answer)
+                                        if !store.needsYouItems.contains(where: { $0.requestId == item.requestId }) {
+                                            recordRecentDecision(item: item, outcome: answer)
+                                        }
                                     }
                                 }
                             )

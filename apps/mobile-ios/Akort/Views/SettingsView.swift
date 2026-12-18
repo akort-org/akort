@@ -4,6 +4,7 @@ public struct SettingsView: View {
     @Bindable public var store: AkortMobileStore
 
     @State private var isPairingSheetPresented: Bool = false
+    @State private var revokeHostTarget: PairedHostRecord?
 
     public init(store: AkortMobileStore) {
         self.store = store
@@ -120,12 +121,14 @@ public struct SettingsView: View {
                                 .foregroundStyle(AkortColor.accent)
                                 .frame(minHeight: AkortMetrics.minHitTarget)
                             }
-                            Button("settings.revoke_device") {
-                                Task { await store.forgetHost(envId: machine.id) }
+                            if let pairedHost = store.pairedHosts.first(where: { $0.envId == machine.id }) {
+                                Button("settings.revoke_device") {
+                                    revokeHostTarget = pairedHost
+                                }
+                                .font(AkortTypography.badge)
+                                .foregroundStyle(AkortColor.danger)
+                                .frame(minHeight: AkortMetrics.minHitTarget)
                             }
-                            .font(AkortTypography.badge)
-                            .foregroundStyle(AkortColor.danger)
-                            .frame(minHeight: AkortMetrics.minHitTarget)
                         }
                     }
                     .padding(14)
@@ -194,6 +197,30 @@ public struct SettingsView: View {
             PairingFlowSheet(store: store) {
                 isPairingSheetPresented = false
             }
+        }
+        .confirmationDialog(
+            String(localized: "settings.host.forget_confirm_title", table: "Inbox"),
+            isPresented: Binding(
+                get: { revokeHostTarget != nil },
+                set: { if !$0 { revokeHostTarget = nil } }
+            ),
+            presenting: revokeHostTarget
+        ) { host in
+            Button(String(localized: "settings.host.forget_confirm_action", table: "Inbox"), role: .destructive) {
+                let envId = host.envId
+                Task { await store.forgetHost(envId: envId) }
+                revokeHostTarget = nil
+            }
+            Button("common.cancel", role: .cancel) {
+                revokeHostTarget = nil
+            }
+        } message: { host in
+            Text(
+                InboxFormat.render(
+                    String(localized: "settings.host.forget_confirm_message", table: "Inbox"),
+                    ["host": host.envId]
+                )
+            )
         }
     }
 }

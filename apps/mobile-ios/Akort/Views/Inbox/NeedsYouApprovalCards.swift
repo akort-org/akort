@@ -910,24 +910,32 @@ internal struct PlanGrantsReverseSection: View {
                                 Spacer()
 
                                 if isRevoked {
-                                    Button {
-                                        Task {
-                                            await store.createThreadReadGrant(
-                                                threadId: grant.threadId,
-                                                granteeId: grant.granteeId,
-                                                granteeKind: grant.granteeKind
-                                            )
-                                        }
-                                    } label: {
-                                        Text(String(localized: "inbox.grants.regrant", table: "Inbox"))
-                                            .font(AkortTypography.badge)
-                                            .foregroundStyle(AkortColor.accent)
-                                            .padding(.horizontal, 10)
-                                            .frame(minHeight: AkortMetrics.minHitTarget)
-                                            .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    let hasActiveEquivalent = store.threadReadGrants.contains { candidate in
+                                        candidate.revokedAtMs == nil
+                                            && candidate.threadId == grant.threadId
+                                            && candidate.granteeId == grant.granteeId
+                                            && candidate.granteeKind == grant.granteeKind
                                     }
-                                    .disabled(store.isEnvironmentDisconnected)
-                                    .accessibilityIdentifier("inbox.grant.regrant.\(grant.id)")
+                                    if !hasActiveEquivalent {
+                                        Button {
+                                            Task {
+                                                await store.createThreadReadGrant(
+                                                    threadId: grant.threadId,
+                                                    granteeId: grant.granteeId,
+                                                    granteeKind: grant.granteeKind
+                                                )
+                                            }
+                                        } label: {
+                                            Text(String(localized: "inbox.grants.regrant", table: "Inbox"))
+                                                .font(AkortTypography.badge)
+                                                .foregroundStyle(AkortColor.accent)
+                                                .padding(.horizontal, 10)
+                                                .frame(minHeight: AkortMetrics.minHitTarget)
+                                                .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        }
+                                        .disabled(store.isEnvironmentDisconnected)
+                                        .accessibilityIdentifier("inbox.grant.regrant.\(grant.id)")
+                                    }
                                 } else {
                                     Button {
                                         Task { await store.revokeThreadReadGrant(grantId: grant.id) }

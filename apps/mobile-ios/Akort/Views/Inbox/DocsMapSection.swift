@@ -21,16 +21,16 @@ internal struct DocsMapSection: View {
         .overview, .domain, .invariant, .decision, .runbook, .external
     ]
 
-    private var activeProjectId: String {
+    private var activeProjectId: String? {
         if let selectedId = store.selectedMissionId,
            let mission = store.missions.first(where: { $0.id == selectedId }) {
-            return mission.project.lowercased()
+            return mission.project
         }
-        return store.missions.first?.project.lowercased() ?? "atlas"
+        return store.missions.first?.project
     }
 
     private var isDocsUnsupportedOrStale: Bool {
-        store.staleCollections.contains("docs")
+        store.staleCollections.contains("docs") || (store.docsIndex.isEmpty && store.lastBridgeError != nil)
     }
 
     private var isSearching: Bool {
@@ -357,23 +357,24 @@ internal struct DocsMapSection: View {
     }
 
     private func reloadDocs() async {
-        let projectId = activeProjectId
+        guard let projectId = activeProjectId else { return }
         await store.refreshDocs(projectId: projectId, kind: selectedKind)
         await store.refreshStaleDocs(projectId: projectId)
     }
 
     private func runSearch() async {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        guard !trimmed.isEmpty, let projectId = activeProjectId else {
             searchHits = []
             return
         }
-        searchHits = await store.searchDocs(projectId: activeProjectId, query: trimmed, kind: selectedKind)
+        searchHits = await store.searchDocs(projectId: projectId, query: trimmed, kind: selectedKind)
     }
 
     private func openDoc(docId: String) {
+        guard let projectId = activeProjectId else { return }
         readerTocOnly = false
         readerResult = nil
-        readerSelection = DocReaderSelection(id: "\(activeProjectId):\(docId)", docId: docId, projectId: activeProjectId)
+        readerSelection = DocReaderSelection(id: "\(projectId):\(docId)", docId: docId, projectId: projectId)
     }
 }

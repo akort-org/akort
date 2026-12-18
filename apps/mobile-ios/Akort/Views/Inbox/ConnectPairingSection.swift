@@ -74,9 +74,6 @@ internal struct ConnectPairingSection: View {
                             order.swapAt(index, target)
                             Task { await store.setRouteOrder(envId: host.envId, order: order) }
                         },
-                        onDiscardRetired: {
-                            Task { await store.discardRetiredIntents(envId: host.envId, clientRequestIds: []) }
-                        },
                         onRequestForget: {
                             forgetHostTarget = host
                         }
@@ -253,7 +250,6 @@ private struct PairedHostConnectCard: View {
     let onEnableTunnel: () -> Void
     let onDisableTunnel: () -> Void
     let onMoveRoute: (Int, Int) -> Void
-    let onDiscardRetired: () -> Void
     let onRequestForget: () -> Void
 
     var body: some View {
@@ -378,7 +374,7 @@ private struct PairedHostConnectCard: View {
             }
 
             if host.retiredIntentCount > 0 {
-                HStack {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(
                         InboxFormat.render(
                             String(localized: "inbox.outbox.retired_intents_summary", table: "Inbox"),
@@ -390,16 +386,13 @@ private struct PairedHostConnectCard: View {
                     )
                     .font(AkortTypography.metadata)
                     .foregroundStyle(AkortColor.reconnect)
-                    Spacer()
-                    Button(action: onDiscardRetired) {
-                        Text(String(localized: "inbox.outbox.discard_retired", table: "Inbox"))
-                            .font(AkortTypography.badge)
-                            .foregroundStyle(AkortColor.danger)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: AkortMetrics.minHitTarget)
-                            .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
+                    Text(String(localized: "inbox.outbox.retired_intents_note", table: "Inbox"))
+                        .font(AkortTypography.badge)
+                        .foregroundStyle(AkortColor.muted)
                 }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(AkortColor.warn, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             HStack(spacing: 8) {
@@ -490,6 +483,20 @@ internal struct PairingFlowSheet: View {
                 Text("settings.pair_manual_title")
                     .font(AkortTypography.navTitle)
                     .foregroundStyle(AkortColor.ink)
+
+                if let errorMessage = store.lastBridgeError, !errorMessage.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(AkortColor.stateFailed)
+                        Text(errorMessage)
+                            .font(AkortTypography.metadata)
+                            .foregroundStyle(AkortColor.ink)
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background(AkortColor.warn, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .accessibilityIdentifier("settings.pairing.error")
+                }
 
                 if let pending = store.pendingPairing {
                     VStack(alignment: .leading, spacing: 10) {

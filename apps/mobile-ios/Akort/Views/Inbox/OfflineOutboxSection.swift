@@ -4,6 +4,7 @@ internal struct OfflineOutboxSection: View {
     @Bindable var store: AkortMobileStore
 
     @State private var isReconciling = false
+    @State private var outboxActionFailed = false
     @State private var editingItem: PendingOutboxItem?
     @State private var editedBody: String = ""
     @State private var cancelTarget: PendingOutboxItem?
@@ -16,7 +17,7 @@ internal struct OfflineOutboxSection: View {
         if isReconciling {
             return String(localized: "inbox.outbox.state_reconciling", table: "Inbox")
         }
-        if store.lastBridgeError != nil, !store.pendingOutbox.isEmpty {
+        if outboxActionFailed, !store.pendingOutbox.isEmpty {
             return String(localized: "inbox.outbox.state_failed", table: "Inbox")
         }
         if store.isEnvironmentDisconnected {
@@ -32,7 +33,7 @@ internal struct OfflineOutboxSection: View {
         if isReconciling {
             return AkortColor.stateWaiting
         }
-        if store.lastBridgeError != nil, !store.pendingOutbox.isEmpty {
+        if outboxActionFailed, !store.pendingOutbox.isEmpty {
             return AkortColor.stateFailed
         }
         if store.isEnvironmentDisconnected || !store.pendingOutbox.isEmpty {
@@ -67,7 +68,10 @@ internal struct OfflineOutboxSection: View {
                     Button {
                         Task {
                             isReconciling = true
+                            outboxActionFailed = false
+                            store.lastBridgeError = nil
                             await store.flushOutbox()
+                            outboxActionFailed = store.lastBridgeError != nil
                             isReconciling = false
                         }
                     } label: {
@@ -148,7 +152,7 @@ internal struct OfflineOutboxSection: View {
             }
 
             ForEach(hostsWithRetiredIntents) { host in
-                HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(
                         InboxFormat.render(
                             String(localized: "inbox.outbox.retired_intents_summary", table: "Inbox"),
@@ -160,21 +164,14 @@ internal struct OfflineOutboxSection: View {
                     )
                     .font(AkortTypography.metadata)
                     .foregroundStyle(AkortColor.reconnect)
-                    Spacer()
-                    Button {
-                        Task { await store.discardRetiredIntents(envId: host.envId, clientRequestIds: []) }
-                    } label: {
-                        Text(String(localized: "inbox.outbox.discard_retired", table: "Inbox"))
-                            .font(AkortTypography.badge)
-                            .foregroundStyle(AkortColor.danger)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: AkortMetrics.minHitTarget)
-                            .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                    .accessibilityIdentifier("inbox.outbox.discard_retired.\(host.envId)")
+                    Text(String(localized: "inbox.outbox.retired_intents_note", table: "Inbox"))
+                        .font(AkortTypography.badge)
+                        .foregroundStyle(AkortColor.muted)
                 }
                 .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(AkortColor.warn, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .accessibilityIdentifier("inbox.outbox.retired_intents.\(host.envId)")
             }
         }
         .padding(14)
@@ -219,7 +216,10 @@ internal struct OfflineOutboxSection: View {
                         let nextBody = editedBody.trimmingCharacters(in: .whitespacesAndNewlines)
                         let reqId = item.clientRequestId
                         Task {
+                            outboxActionFailed = false
+                            store.lastBridgeError = nil
                             await store.editOutboxEntry(clientRequestId: reqId, newBody: nextBody)
+                            outboxActionFailed = store.lastBridgeError != nil
                         }
                         editingItem = nil
                     }
@@ -245,7 +245,12 @@ internal struct OfflineOutboxSection: View {
         ) { item in
             Button(String(localized: "inbox.outbox.cancel_confirm_action", table: "Inbox"), role: .destructive) {
                 let reqId = item.clientRequestId
-                Task { await store.cancelOutboxEntry(clientRequestId: reqId) }
+                Task {
+                    outboxActionFailed = false
+                    store.lastBridgeError = nil
+                    await store.cancelOutboxEntry(clientRequestId: reqId)
+                    outboxActionFailed = store.lastBridgeError != nil
+                }
                 cancelTarget = nil
             }
             Button("common.cancel", role: .cancel) {

@@ -608,8 +608,9 @@ private struct FallbackPolicyEditorSection: View {
                 Button("common.save") {
                     onSave(policy)
                 }
+                .disabled(!hasUnsavedChanges)
                 .font(AkortTypography.sectionTitle)
-                .foregroundStyle(hasUnsavedChanges ? AkortColor.onPrimary : AkortColor.ink)
+                .foregroundStyle(hasUnsavedChanges ? AkortColor.onPrimary : AkortColor.muted)
                 .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
                 .background(
                     hasUnsavedChanges ? AkortColor.primary : AkortColor.tray,
