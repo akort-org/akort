@@ -292,21 +292,34 @@ impl AkortdProcess {
     }
 
     async fn sigterm_and_wait(&mut self) {
-        let mut child = self
-            .child
-            .take()
-            .unwrap_or_else(|| panic!("{} already exited", self.label));
-        let pid = raw_pid(child.id()).expect("valid akortd pid");
+        let pid = {
+            let child = self
+                .child
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} already exited", self.label));
+            raw_pid(child.id()).expect("valid akortd pid")
+        };
         kill_process(pid, Signal::TERM).expect("send SIGTERM to akortd");
         let label = self.label;
-        let status = timeout(
-            Duration::from_secs(15),
-            tokio::task::spawn_blocking(move || child.wait()),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("{label} did not exit cleanly within 15s of SIGTERM"))
-        .expect("join wait thread")
-        .expect("wait akortd");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            let maybe_status = self
+                .child
+                .as_mut()
+                .expect("akortd child present")
+                .try_wait()
+                .expect("poll akortd exit");
+            if let Some(status) = maybe_status {
+                self.child = None;
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{label} did not exit cleanly within 15s of SIGTERM\n{}",
+                self.dump_logs()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
         assert!(
             status.success(),
             "{label} must exit cleanly on SIGTERM, got {status:?}\n{}",
