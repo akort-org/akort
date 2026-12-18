@@ -1,32 +1,40 @@
+#![forbid(unsafe_code)]
 //! `akort-desktop`: parses flags, starts or attaches to the local `akortd`, builds one backend and store, then
 //! opens the GPUI main window (and optionally captures it).
 
 mod capture;
 mod cli;
 mod handoff;
+mod storage;
 mod supervisor;
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_client::{AkortStore, BackendMode, DeviceScope, v1};
-use akort_gpui::session::{DesktopSession, bootstrap_store};
+use akort_client::{
+    AkortStore, BackendMode, ClientError, ConnectedClient, DeviceScope, DeviceStorage,
+    MemoryDeviceStorage, v1,
+};
+use akort_gpui::session::{
+    DesktopSession, ManagementView, OnboardingStep, PanelTab, bootstrap_store,
+};
 use akort_gpui::{AkortAssets, RootView, theme};
 use gpui::{
     App, AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions,
     point, px, size,
 };
 
+use crate::storage::FileDeviceStorage;
+use crate::supervisor::{DEFAULT_DEVICE_ID, DEFAULT_OWNER_PRINCIPAL};
+
 const EXIT_USAGE: u8 = 2;
 const EXIT_BACKEND: u8 = 3;
 const EXIT_FONTS: u8 = 4;
 const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
-const DEFAULT_OWNER_PRINCIPAL: &str = "owner";
-const DEFAULT_DEVICE_ID: &str = "desktop-local";
 
 fn main() -> ExitCode {
     // Captured before any swap: Linux reports a replaced `/proc/self/exe` as "<path> (deleted)".
@@ -44,6 +52,10 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    if args.action == cli::Action::Help {
+        println!("{}", cli::USAGE);
+        return ExitCode::SUCCESS;
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -72,7 +84,16 @@ fn main() -> ExitCode {
     };
     let token_file =
         supervisor::resolve_token_file(&args.backend, args.token_file.as_deref(), &args.state_dir);
-    let backend = match rt.block_on(open_backend(args.backend.clone(), token_file, args.dev)) {
+    if let cli::Action::MintBridgeToken(opts) = &args.action {
+        return run_mint_bridge_token(&rt, &args.backend, token_file, opts);
+    }
+    let backend = match rt.block_on(open_backend(
+        args.backend.clone(),
+        token_file,
+        &args.state_dir,
+        args.dev,
+        args.screenshot.is_some(),
+    )) {
         Ok(backend) => backend,
         Err(message) => {
             eprintln!("backend unavailable: {message}");
@@ -92,6 +113,40 @@ fn main() -> ExitCode {
             rx
         });
     run_app(args, rt, backend, relaunch)
+}
+
+fn run_mint_bridge_token(
+    rt: &tokio::runtime::Runtime,
+    mode: &BackendMode,
+    token_file: Option<PathBuf>,
+    opts: &cli::MintBridgeTokenOptions,
+) -> ExitCode {
+    let result = rt.block_on(async {
+        let (connected, scope) = connect_scoped(mode.clone(), token_file).await?;
+        let store = AkortStore::new(connected.client, scope);
+        supervisor::mint_bridge_token(
+            &store,
+            cli::is_local_ipc(mode),
+            &opts.profile_id,
+            opts.ttl_secs,
+            opts.output.as_deref(),
+        )
+        .await
+    });
+    match result {
+        Ok(minted) => {
+            println!("token_id={}", minted.token_id);
+            println!("token_path={}", minted.token_path.display());
+            if let Some(expires) = minted.expires_at_secs {
+                println!("expires_at_unix={expires}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("backend unavailable: {message}");
+            ExitCode::from(EXIT_BACKEND)
+        }
+    }
 }
 
 struct Backend {
@@ -140,13 +195,22 @@ fn host_label(endpoint: &str) -> String {
     }
 }
 
-/// Connects the chosen backend and bootstraps the store; an unreachable endpoint never falls back to Shadow.
-async fn open_backend(
+/// Uses isolated in-memory storage for ephemeral Shadow peers and atomic file-backed storage for real daemons.
+fn build_device_storage(
+    mode: &BackendMode,
+    state_dir: &Path,
+) -> Result<Arc<dyn DeviceStorage>, String> {
+    if matches!(mode, BackendMode::Shadow) {
+        return Ok(Arc::new(MemoryDeviceStorage::new()));
+    }
+    let storage = FileDeviceStorage::in_state_dir(state_dir)?;
+    Ok(Arc::new(storage))
+}
+
+async fn connect_scoped(
     mode: BackendMode,
     token_file: Option<PathBuf>,
-    dev: bool,
-) -> Result<Backend, String> {
-    let label = backend_label(&mode, dev);
+) -> Result<(ConnectedClient, DeviceScope), String> {
     let connected = mode
         .connect_with_token_file(
             token_file.as_deref(),
@@ -169,17 +233,59 @@ async fn open_backend(
         principal_id: DEFAULT_OWNER_PRINCIPAL.to_owned(),
         device_id: DEFAULT_DEVICE_ID.to_owned(),
     };
-    let store = AkortStore::new(connected.client.clone(), scope);
+    Ok((connected, scope))
+}
+
+/// Connects the chosen backend, wires durable device storage, restores persisted outbox intents, and bootstraps `bridge.token`.
+async fn open_backend(
+    mode: BackendMode,
+    token_file: Option<PathBuf>,
+    state_dir: &Path,
+    dev: bool,
+    is_capture: bool,
+) -> Result<Backend, String> {
+    let label = backend_label(&mode, dev);
+    let storage = build_device_storage(&mode, state_dir)?;
+    let (connected, scope) = connect_scoped(mode.clone(), token_file).await?;
+    let store = AkortStore::with_storage(connected.client.clone(), scope, storage);
     let mission_id = tokio::time::timeout(CONNECT_DEADLINE, bootstrap_store(&store))
         .await
         .map_err(|_| "timed out loading the initial snapshot".to_owned())?
         .map_err(|e| e.to_string())?;
+    match tokio::time::timeout(CONNECT_DEADLINE, store.restore_outbox()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error @ ClientError::DeviceStorage(_))) => return Err(error.to_string()),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "some persisted outbox intents remain unresolved");
+        }
+        Err(_) => {
+            tracing::warn!("timed out reconciling persisted outbox intents");
+        }
+    }
+    if !is_capture
+        && let Err(error) =
+            supervisor::bootstrap_bridge_token_if_missing(&mode, state_dir, &store).await
+    {
+        tracing::warn!(%error, "could not bootstrap browser bridge.token");
+    }
     Ok(Backend {
         store,
         shadow: connected.shadow,
         label,
         mission_id,
     })
+}
+
+fn apply_startup_mode(session: &mut DesktopSession, mode: cli::UiMode) {
+    session.sidebar_collapsed = false;
+    session.tree_outline_mode = false;
+    session.active_tab = PanelTab::Tree;
+    session.active_management = match mode {
+        cli::UiMode::Guided if session.active_mission_id.is_empty() => {
+            Some(ManagementView::Onboarding(OnboardingStep::Connect))
+        }
+        cli::UiMode::Guided | cli::UiMode::Dense => None,
+    };
 }
 
 fn run_app(
@@ -210,10 +316,12 @@ fn run_app(
                 mission_id,
             } = backend;
             let dev_mode = args.dev;
+            let ui_mode = args.mode;
             let view = args.view.clone();
             let session = cx.new(|cx| {
                 let mut session =
                     DesktopSession::new(rt, store, shadow, label, mission_id, dev_mode, cx);
+                apply_startup_mode(&mut session, ui_mode);
                 if let Some(view) = view.as_deref() {
                     session
                         .apply_initial_view(view)
@@ -281,7 +389,48 @@ fn relaunch_after_swap(swapped: tokio::sync::oneshot::Receiver<PathBuf>, cx: &mu
 
 #[cfg(test)]
 mod tests {
+    use akort_client::{LocalBatch, PendingIntent};
+
     use super::*;
+    use crate::handoff::tests::TempDir;
+
+    #[test]
+    fn build_device_storage_uses_file_storage_for_real_backends_and_memory_for_shadow() {
+        let dir = TempDir::new("main-storage-select");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let scope = DeviceScope {
+            environment_id: "env-1".to_owned(),
+            principal_id: DEFAULT_OWNER_PRINCIPAL.to_owned(),
+            device_id: DEFAULT_DEVICE_ID.to_owned(),
+        };
+
+        let shadow_storage = build_device_storage(&BackendMode::Shadow, dir.path()).unwrap();
+        let mut batch = LocalBatch::new(scope.clone());
+        batch.put_intents.push(PendingIntent {
+            client_request_id: "shadow-req".to_owned(),
+            method: "queue".to_owned(),
+            payload: vec![1, 2],
+        });
+        rt.block_on(shadow_storage.commit(batch.clone())).unwrap();
+        assert!(
+            !dir.path().join(storage::DEVICE_STORAGE_FILE).exists(),
+            "Shadow storage must remain isolated in memory"
+        );
+
+        let local_mode = BackendMode::local_ipc(dir.path()).unwrap();
+        let real_storage = build_device_storage(&local_mode, dir.path()).unwrap();
+        rt.block_on(real_storage.commit(batch)).unwrap();
+        assert!(
+            dir.path().join(storage::DEVICE_STORAGE_FILE).is_file(),
+            "real backend must persist desktop-device.json"
+        );
+        let reloaded = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
+        let loaded = rt.block_on(reloaded.load(scope)).unwrap();
+        assert!(loaded.intents.contains_key("shadow-req"));
+    }
 
     #[test]
     fn backend_label_hides_internal_jargon_unless_dev_mode() {
