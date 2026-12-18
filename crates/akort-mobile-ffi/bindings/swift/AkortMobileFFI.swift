@@ -677,9 +677,6 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 
-/**
- * Paired hosts of one device: its keys, the pairing flow and the mode controls.
- */
 public protocol MobileHostsProtocol: AnyObject, Sendable {
     
     /**
@@ -765,9 +762,6 @@ public protocol MobileHostsProtocol: AnyObject, Sendable {
     func setRouteOrder(envId: String, order: [MobileRouteMode]) throws  -> MobileHostModes
     
 }
-/**
- * Paired hosts of one device: its keys, the pairing flow and the mode controls.
- */
 open class MobileHosts: MobileHostsProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -820,17 +814,17 @@ open class MobileHosts: MobileHostsProtocol, @unchecked Sendable {
 
     
     /**
-     * Opens (creating on first use) this device's keys and hosts under `storage_dir`; without a
-     * directory both live in memory only. `device_label` is what the owner sees when revoking.
+     * Opens host metadata under `storage_dir` while storing tokens and keys in `secret_store`.
      */
-public static func `open`(storageDir: String?, deviceId: String, principalId: String, deviceLabel: String)throws  -> MobileHosts  {
+public static func `open`(storageDir: String?, deviceId: String, principalId: String, deviceLabel: String, secretStore: SecureSecretStore)throws  -> MobileHosts  {
     return try  FfiConverterTypeMobileHosts_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
     uniffi_akort_mobile_ffi_fn_constructor_mobilehosts_open(
         FfiConverterOptionString.lower(storageDir),
         FfiConverterString.lower(deviceId),
         FfiConverterString.lower(principalId),
-        FfiConverterString.lower(deviceLabel),uniffiCallStatus
+        FfiConverterString.lower(deviceLabel),
+        FfiConverterCallbackInterfaceSecureSecretStore_lower(secretStore),uniffiCallStatus
     )
 })
 }
@@ -1110,17 +1104,37 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     
     func flushOutbox() throws  -> [MobileReceipt]
     
+    func listDevicesPage(pageSize: UInt32, pageToken: String) throws  -> MobileDevicesPage
+    
+    func listMarkersPage(threadId: String, pageToken: String?) throws  -> MobileMarkersPage
+    
+    func listMissionsPage(projectId: String?, pageSize: UInt32, pageToken: String) throws  -> MobileMissionsPage
+    
     func listRecoveryLeads(recoveryId: String, pageSize: UInt32, pageToken: String) throws  -> [MobileRecoveryLeadEntry]
     
     func listRecoveryLeadsPage(recoveryId: String, pageSize: UInt32, pageToken: String) throws  -> MobileRecoveryLeadsPage
     
     func listRecoveryOutcomes(recoveryId: String, idempotencyKey: String, pageSize: UInt32, pageToken: String) throws  -> MobileResumeAllResult
     
+    func listRequestsPage(missionId: String?, pageSize: UInt32, pageToken: String) throws  -> MobileRequestsPage
+    
+    /**
+     * Cursor-paged transcript read forwarding `page_size` and `page_token` plus optional bounds.
+     */
+    func listTranscriptPage(threadId: String, pageSize: UInt32, pageToken: String, afterOrdinal: UInt64?, tail: UInt32?, maxTokens: UInt32?, maxItems: UInt32?) throws  -> MobileTranscriptPage
+    
     func outboxPendingCount()  -> UInt64
     
     func pauseTree(missionId: String) throws  -> MobileReceipt
     
     func queueMessage(threadId: String, text: String) throws  -> MobileReceipt
+    
+    /**
+     * Queues a message with explicit `expected_revision` and `owner_epoch` fences persisted in the outbox.
+     */
+    func queueMessageFenced(threadId: String, text: String, expectedRevision: UInt64, ownerEpoch: UInt64) throws  -> MobileReceipt
+    
+    func registerPushToken(platform: MobilePushPlatform, token: String, privacy: MobilePushPrivacy) throws  -> MobileReceipt
     
     func resumeAll(recoveryId: String, leadIds: [String]) throws  -> MobileResumeAllResult
     
@@ -1132,6 +1146,8 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     func resumeTree(missionId: String) throws  -> MobileReceipt
     
     func retryUnresolved(recoveryId: String) throws  -> [MobileResumeAllResult]
+    
+    func revokeDevice(deviceId: String) throws  -> MobileReceipt
     
     func search(query: String, pageSize: UInt32, pageToken: String) throws  -> MobileSearchResult
     
@@ -1145,13 +1161,23 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     
     func stopAgent(agentId: String, turnId: String) throws  -> MobileReceipt
     
+    func unregisterPushToken(platform: MobilePushPlatform?) throws  -> MobileReceipt
+    
+    func docsForFiles(projectId: String, paths: [String]) throws  -> MobileDocsForFilesResult
+    
     func listDocs(projectId: String, kind: MobileDocKind?, pageSize: UInt32, pageToken: String) throws  -> MobileDocsIndexPage
     
     func listStaleDocs(projectId: String, pageSize: UInt32, pageToken: String) throws  -> MobileDocsIndexPage
     
+    func markDocVerified(projectId: String, docId: String, commit: String) throws  -> MobileReceipt
+    
     func readDoc(projectId: String, docId: String, tocOnly: Bool, section: String?) throws  -> MobileDocReadResult
     
+    func rebuildDocsIndex(projectId: String) throws  -> MobileReceipt
+    
     func searchDocs(projectId: String, query: String, kind: MobileDocKind?, pageSize: UInt32, pageToken: String) throws  -> MobileDocsSearchPage
+    
+    func upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: UInt64) throws  -> MobileReceipt
     
     func close() 
     
@@ -1161,9 +1187,16 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     
     func isOffline()  -> Bool
     
+    func isSuspended()  -> Bool
+    
     func openMissionTree(missionId: String, rootAgentId: String) 
     
     func openThreadQueue(threadId: String) 
+    
+    /**
+     * Re-establishes the sync stream on foregrounding and triggers an automatic outbox flush once live.
+     */
+    func resume() throws 
     
     func setDraft(threadId: String, text: String) 
     
@@ -1177,6 +1210,11 @@ public protocol MobileSessionProtocol: AnyObject, Sendable {
     func snapshot()  -> MobileSnapshot
     
     func subscribe(observer: MobileObserver) throws  -> UInt64
+    
+    /**
+     * Pauses the background sync stream when the mobile app enters the background; keeps session and observers alive.
+     */
+    func suspend() throws 
     
     func unsubscribe(subscriptionId: UInt64) 
     
@@ -1382,6 +1420,40 @@ open func flushOutbox()throws  -> [MobileReceipt]  {
 })
 }
     
+open func listDevicesPage(pageSize: UInt32, pageToken: String)throws  -> MobileDevicesPage  {
+    return try  FfiConverterTypeMobileDevicesPage_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_list_devices_page(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt32.lower(pageSize),
+        FfiConverterString.lower(pageToken),uniffiCallStatus
+    )
+})
+}
+    
+open func listMarkersPage(threadId: String, pageToken: String?)throws  -> MobileMarkersPage  {
+    return try  FfiConverterTypeMobileMarkersPage_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_list_markers_page(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(threadId),
+        FfiConverterOptionString.lower(pageToken),uniffiCallStatus
+    )
+})
+}
+    
+open func listMissionsPage(projectId: String?, pageSize: UInt32, pageToken: String)throws  -> MobileMissionsPage  {
+    return try  FfiConverterTypeMobileMissionsPage_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_list_missions_page(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(projectId),
+        FfiConverterUInt32.lower(pageSize),
+        FfiConverterString.lower(pageToken),uniffiCallStatus
+    )
+})
+}
+    
 open func listRecoveryLeads(recoveryId: String, pageSize: UInt32, pageToken: String)throws  -> [MobileRecoveryLeadEntry]  {
     return try  FfiConverterSequenceTypeMobileRecoveryLeadEntry.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
@@ -1419,6 +1491,37 @@ open func listRecoveryOutcomes(recoveryId: String, idempotencyKey: String, pageS
 })
 }
     
+open func listRequestsPage(missionId: String?, pageSize: UInt32, pageToken: String)throws  -> MobileRequestsPage  {
+    return try  FfiConverterTypeMobileRequestsPage_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_list_requests_page(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(missionId),
+        FfiConverterUInt32.lower(pageSize),
+        FfiConverterString.lower(pageToken),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Cursor-paged transcript read forwarding `page_size` and `page_token` plus optional bounds.
+     */
+open func listTranscriptPage(threadId: String, pageSize: UInt32, pageToken: String, afterOrdinal: UInt64?, tail: UInt32?, maxTokens: UInt32?, maxItems: UInt32?)throws  -> MobileTranscriptPage  {
+    return try  FfiConverterTypeMobileTranscriptPage_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_list_transcript_page(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(threadId),
+        FfiConverterUInt32.lower(pageSize),
+        FfiConverterString.lower(pageToken),
+        FfiConverterOptionUInt64.lower(afterOrdinal),
+        FfiConverterOptionUInt32.lower(tail),
+        FfiConverterOptionUInt32.lower(maxTokens),
+        FfiConverterOptionUInt32.lower(maxItems),uniffiCallStatus
+    )
+})
+}
+    
 open func outboxPendingCount() -> UInt64  {
     return try!  FfiConverterUInt64.lift(try! rustCall() {
         uniffiCallStatus in
@@ -1445,6 +1548,34 @@ open func queueMessage(threadId: String, text: String)throws  -> MobileReceipt  
             self.uniffiCloneHandle(),
         FfiConverterString.lower(threadId),
         FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Queues a message with explicit `expected_revision` and `owner_epoch` fences persisted in the outbox.
+     */
+open func queueMessageFenced(threadId: String, text: String, expectedRevision: UInt64, ownerEpoch: UInt64)throws  -> MobileReceipt  {
+    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_queue_message_fenced(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(threadId),
+        FfiConverterString.lower(text),
+        FfiConverterUInt64.lower(expectedRevision),
+        FfiConverterUInt64.lower(ownerEpoch),uniffiCallStatus
+    )
+})
+}
+    
+open func registerPushToken(platform: MobilePushPlatform, token: String, privacy: MobilePushPrivacy)throws  -> MobileReceipt  {
+    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_register_push_token(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeMobilePushPlatform_lower(platform),
+        FfiConverterString.lower(token),
+        FfiConverterTypeMobilePushPrivacy_lower(privacy),uniffiCallStatus
     )
 })
 }
@@ -1491,6 +1622,16 @@ open func retryUnresolved(recoveryId: String)throws  -> [MobileResumeAllResult] 
     uniffi_akort_mobile_ffi_fn_method_mobilesession_retry_unresolved(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(recoveryId),uniffiCallStatus
+    )
+})
+}
+    
+open func revokeDevice(deviceId: String)throws  -> MobileReceipt  {
+    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_revoke_device(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(deviceId),uniffiCallStatus
     )
 })
 }
@@ -1566,6 +1707,27 @@ open func stopAgent(agentId: String, turnId: String)throws  -> MobileReceipt  {
 })
 }
     
+open func unregisterPushToken(platform: MobilePushPlatform?)throws  -> MobileReceipt  {
+    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_unregister_push_token(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionTypeMobilePushPlatform.lower(platform),uniffiCallStatus
+    )
+})
+}
+    
+open func docsForFiles(projectId: String, paths: [String])throws  -> MobileDocsForFilesResult  {
+    return try  FfiConverterTypeMobileDocsForFilesResult_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_docs_for_files(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(projectId),
+        FfiConverterSequenceString.lower(paths),uniffiCallStatus
+    )
+})
+}
+    
 open func listDocs(projectId: String, kind: MobileDocKind?, pageSize: UInt32, pageToken: String)throws  -> MobileDocsIndexPage  {
     return try  FfiConverterTypeMobileDocsIndexPage_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
@@ -1591,6 +1753,18 @@ open func listStaleDocs(projectId: String, pageSize: UInt32, pageToken: String)t
 })
 }
     
+open func markDocVerified(projectId: String, docId: String, commit: String)throws  -> MobileReceipt  {
+    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_mark_doc_verified(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(projectId),
+        FfiConverterString.lower(docId),
+        FfiConverterString.lower(commit),uniffiCallStatus
+    )
+})
+}
+    
 open func readDoc(projectId: String, docId: String, tocOnly: Bool, section: String?)throws  -> MobileDocReadResult  {
     return try  FfiConverterTypeMobileDocReadResult_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
@@ -1600,6 +1774,16 @@ open func readDoc(projectId: String, docId: String, tocOnly: Bool, section: Stri
         FfiConverterString.lower(docId),
         FfiConverterBool.lower(tocOnly),
         FfiConverterOptionString.lower(section),uniffiCallStatus
+    )
+})
+}
+    
+open func rebuildDocsIndex(projectId: String)throws  -> MobileReceipt  {
+    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_rebuild_docs_index(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(projectId),uniffiCallStatus
     )
 })
 }
@@ -1614,6 +1798,19 @@ open func searchDocs(projectId: String, query: String, kind: MobileDocKind?, pag
         FfiConverterOptionTypeMobileDocKind.lower(kind),
         FfiConverterUInt32.lower(pageSize),
         FfiConverterString.lower(pageToken),uniffiCallStatus
+    )
+})
+}
+    
+open func upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: UInt64)throws  -> MobileReceipt  {
+    return try  FfiConverterTypeMobileReceipt_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_upsert_doc(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(projectId),
+        FfiConverterString.lower(relPath),
+        FfiConverterString.lower(markdown),
+        FfiConverterUInt64.lower(expectedRevision),uniffiCallStatus
     )
 })
 }
@@ -1653,6 +1850,15 @@ open func isOffline() -> Bool  {
 })
 }
     
+open func isSuspended() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_is_suspended(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
 open func openMissionTree(missionId: String, rootAgentId: String)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_akort_mobile_ffi_fn_method_mobilesession_open_mission_tree(
@@ -1668,6 +1874,17 @@ open func openThreadQueue(threadId: String)  {try! rustCall() {
     uniffi_akort_mobile_ffi_fn_method_mobilesession_open_thread_queue(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(threadId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Re-establishes the sync stream on foregrounding and triggers an automatic outbox flush once live.
+     */
+open func resume()throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_resume(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
@@ -1721,6 +1938,17 @@ open func subscribe(observer: MobileObserver)throws  -> UInt64  {
         FfiConverterCallbackInterfaceMobileObserver_lower(observer),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Pauses the background sync stream when the mobile app enters the background; keeps session and observers alive.
+     */
+open func suspend()throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_method_mobilesession_suspend(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
 }
     
 open func unsubscribe(subscriptionId: UInt64)  {try! rustCall() {
@@ -3427,6 +3655,64 @@ public func FfiConverterTypeMobileDesignGate_lift(_ buf: RustBuffer) throws -> M
 }
 
 
+public struct MobileDevicesPage: Equatable, Hashable {
+    public var rows: [MobilePairedDevice]
+    public var nextPageToken: String
+    public var hasMore: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(rows: [MobilePairedDevice], nextPageToken: String, hasMore: Bool) {
+        self.rows = rows
+        self.nextPageToken = nextPageToken
+        self.hasMore = hasMore
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileDevicesPage: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileDevicesPage: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileDevicesPage {
+        return
+            try MobileDevicesPage(
+                rows: FfiConverterSequenceTypeMobilePairedDevice.read(from: &buf), 
+                nextPageToken: FfiConverterString.read(from: &buf), 
+                hasMore: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileDevicesPage, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeMobilePairedDevice.write(value.rows, into: &buf)
+        FfiConverterString.write(value.nextPageToken, into: &buf)
+        FfiConverterBool.write(value.hasMore, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileDevicesPage_lift(_ buf: RustBuffer) throws -> MobileDevicesPage {
+    return try FfiConverterTypeMobileDevicesPage.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileDevicesPage_lower(_ value: MobileDevicesPage) -> RustBuffer {
+    return FfiConverterTypeMobileDevicesPage.lower(value)
+}
+
+
 public struct MobileDocMeta: Equatable, Hashable {
     public var id: String
     public var kind: MobileDocKind
@@ -3704,6 +3990,60 @@ public func FfiConverterTypeMobileDocTocEntry_lift(_ buf: RustBuffer) throws -> 
 #endif
 @Sendable public func FfiConverterTypeMobileDocTocEntry_lower(_ value: MobileDocTocEntry) -> RustBuffer {
     return FfiConverterTypeMobileDocTocEntry.lower(value)
+}
+
+
+public struct MobileDocsForFilesResult: Equatable, Hashable {
+    public var rows: [MobileDocMeta]
+    public var truncated: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(rows: [MobileDocMeta], truncated: Bool) {
+        self.rows = rows
+        self.truncated = truncated
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileDocsForFilesResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileDocsForFilesResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileDocsForFilesResult {
+        return
+            try MobileDocsForFilesResult(
+                rows: FfiConverterSequenceTypeMobileDocMeta.read(from: &buf), 
+                truncated: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileDocsForFilesResult, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeMobileDocMeta.write(value.rows, into: &buf)
+        FfiConverterBool.write(value.truncated, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileDocsForFilesResult_lift(_ buf: RustBuffer) throws -> MobileDocsForFilesResult {
+    return try FfiConverterTypeMobileDocsForFilesResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileDocsForFilesResult_lower(_ value: MobileDocsForFilesResult) -> RustBuffer {
+    return FfiConverterTypeMobileDocsForFilesResult.lower(value)
 }
 
 
@@ -4615,6 +4955,138 @@ public func FfiConverterTypeMobileLaneInspection_lift(_ buf: RustBuffer) throws 
 }
 
 
+public struct MobileMarker: Equatable, Hashable {
+    public var id: String
+    public var revision: UInt64
+    public var threadId: String
+    public var turnId: String
+    public var ordinal: UInt64
+    public var label: String
+    public var occurredAtMs: Int64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, revision: UInt64, threadId: String, turnId: String, ordinal: UInt64, label: String, occurredAtMs: Int64?) {
+        self.id = id
+        self.revision = revision
+        self.threadId = threadId
+        self.turnId = turnId
+        self.ordinal = ordinal
+        self.label = label
+        self.occurredAtMs = occurredAtMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileMarker: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileMarker: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileMarker {
+        return
+            try MobileMarker(
+                id: FfiConverterString.read(from: &buf), 
+                revision: FfiConverterUInt64.read(from: &buf), 
+                threadId: FfiConverterString.read(from: &buf), 
+                turnId: FfiConverterString.read(from: &buf), 
+                ordinal: FfiConverterUInt64.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                occurredAtMs: FfiConverterOptionInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileMarker, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterUInt64.write(value.revision, into: &buf)
+        FfiConverterString.write(value.threadId, into: &buf)
+        FfiConverterString.write(value.turnId, into: &buf)
+        FfiConverterUInt64.write(value.ordinal, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterOptionInt64.write(value.occurredAtMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileMarker_lift(_ buf: RustBuffer) throws -> MobileMarker {
+    return try FfiConverterTypeMobileMarker.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileMarker_lower(_ value: MobileMarker) -> RustBuffer {
+    return FfiConverterTypeMobileMarker.lower(value)
+}
+
+
+public struct MobileMarkersPage: Equatable, Hashable {
+    public var rows: [MobileMarker]
+    public var complete: Bool
+    public var nextPageToken: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(rows: [MobileMarker], complete: Bool, nextPageToken: String?) {
+        self.rows = rows
+        self.complete = complete
+        self.nextPageToken = nextPageToken
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileMarkersPage: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileMarkersPage: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileMarkersPage {
+        return
+            try MobileMarkersPage(
+                rows: FfiConverterSequenceTypeMobileMarker.read(from: &buf), 
+                complete: FfiConverterBool.read(from: &buf), 
+                nextPageToken: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileMarkersPage, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeMobileMarker.write(value.rows, into: &buf)
+        FfiConverterBool.write(value.complete, into: &buf)
+        FfiConverterOptionString.write(value.nextPageToken, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileMarkersPage_lift(_ buf: RustBuffer) throws -> MobileMarkersPage {
+    return try FfiConverterTypeMobileMarkersPage.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileMarkersPage_lower(_ value: MobileMarkersPage) -> RustBuffer {
+    return FfiConverterTypeMobileMarkersPage.lower(value)
+}
+
+
 public struct MobileMission: Equatable, Hashable {
     public var id: String
     public var revision: UInt64
@@ -4832,6 +5304,64 @@ public func FfiConverterTypeMobileMissionRoiSummary_lift(_ buf: RustBuffer) thro
 #endif
 @Sendable public func FfiConverterTypeMobileMissionRoiSummary_lower(_ value: MobileMissionRoiSummary) -> RustBuffer {
     return FfiConverterTypeMobileMissionRoiSummary.lower(value)
+}
+
+
+public struct MobileMissionsPage: Equatable, Hashable {
+    public var rows: [MobileMission]
+    public var nextPageToken: String
+    public var hasMore: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(rows: [MobileMission], nextPageToken: String, hasMore: Bool) {
+        self.rows = rows
+        self.nextPageToken = nextPageToken
+        self.hasMore = hasMore
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileMissionsPage: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileMissionsPage: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileMissionsPage {
+        return
+            try MobileMissionsPage(
+                rows: FfiConverterSequenceTypeMobileMission.read(from: &buf), 
+                nextPageToken: FfiConverterString.read(from: &buf), 
+                hasMore: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileMissionsPage, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeMobileMission.write(value.rows, into: &buf)
+        FfiConverterString.write(value.nextPageToken, into: &buf)
+        FfiConverterBool.write(value.hasMore, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileMissionsPage_lift(_ buf: RustBuffer) throws -> MobileMissionsPage {
+    return try FfiConverterTypeMobileMissionsPage.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileMissionsPage_lower(_ value: MobileMissionsPage) -> RustBuffer {
+    return FfiConverterTypeMobileMissionsPage.lower(value)
 }
 
 
@@ -5218,6 +5748,84 @@ public func FfiConverterTypeMobileOutboxEntry_lift(_ buf: RustBuffer) throws -> 
 #endif
 @Sendable public func FfiConverterTypeMobileOutboxEntry_lower(_ value: MobileOutboxEntry) -> RustBuffer {
     return FfiConverterTypeMobileOutboxEntry.lower(value)
+}
+
+
+public struct MobilePairedDevice: Equatable, Hashable {
+    public var id: String
+    public var revision: UInt64
+    public var label: String
+    public var principalId: String
+    public var platformKey: String
+    public var pairedAtMs: Int64?
+    public var lastSeenMs: Int64?
+    public var revoked: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, revision: UInt64, label: String, principalId: String, platformKey: String, pairedAtMs: Int64?, lastSeenMs: Int64?, revoked: Bool) {
+        self.id = id
+        self.revision = revision
+        self.label = label
+        self.principalId = principalId
+        self.platformKey = platformKey
+        self.pairedAtMs = pairedAtMs
+        self.lastSeenMs = lastSeenMs
+        self.revoked = revoked
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobilePairedDevice: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobilePairedDevice: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobilePairedDevice {
+        return
+            try MobilePairedDevice(
+                id: FfiConverterString.read(from: &buf), 
+                revision: FfiConverterUInt64.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                principalId: FfiConverterString.read(from: &buf), 
+                platformKey: FfiConverterString.read(from: &buf), 
+                pairedAtMs: FfiConverterOptionInt64.read(from: &buf), 
+                lastSeenMs: FfiConverterOptionInt64.read(from: &buf), 
+                revoked: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobilePairedDevice, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterUInt64.write(value.revision, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterString.write(value.principalId, into: &buf)
+        FfiConverterString.write(value.platformKey, into: &buf)
+        FfiConverterOptionInt64.write(value.pairedAtMs, into: &buf)
+        FfiConverterOptionInt64.write(value.lastSeenMs, into: &buf)
+        FfiConverterBool.write(value.revoked, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobilePairedDevice_lift(_ buf: RustBuffer) throws -> MobilePairedDevice {
+    return try FfiConverterTypeMobilePairedDevice.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobilePairedDevice_lower(_ value: MobilePairedDevice) -> RustBuffer {
+    return FfiConverterTypeMobilePairedDevice.lower(value)
 }
 
 
@@ -5917,6 +6525,64 @@ public func FfiConverterTypeMobileRef_lift(_ buf: RustBuffer) throws -> MobileRe
 #endif
 @Sendable public func FfiConverterTypeMobileRef_lower(_ value: MobileRef) -> RustBuffer {
     return FfiConverterTypeMobileRef.lower(value)
+}
+
+
+public struct MobileRequestsPage: Equatable, Hashable {
+    public var rows: [MobileNeedsYouRequest]
+    public var nextPageToken: String
+    public var hasMore: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(rows: [MobileNeedsYouRequest], nextPageToken: String, hasMore: Bool) {
+        self.rows = rows
+        self.nextPageToken = nextPageToken
+        self.hasMore = hasMore
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileRequestsPage: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileRequestsPage: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileRequestsPage {
+        return
+            try MobileRequestsPage(
+                rows: FfiConverterSequenceTypeMobileNeedsYouRequest.read(from: &buf), 
+                nextPageToken: FfiConverterString.read(from: &buf), 
+                hasMore: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileRequestsPage, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeMobileNeedsYouRequest.write(value.rows, into: &buf)
+        FfiConverterString.write(value.nextPageToken, into: &buf)
+        FfiConverterBool.write(value.hasMore, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileRequestsPage_lift(_ buf: RustBuffer) throws -> MobileRequestsPage {
+    return try FfiConverterTypeMobileRequestsPage.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileRequestsPage_lower(_ value: MobileRequestsPage) -> RustBuffer {
+    return FfiConverterTypeMobileRequestsPage.lower(value)
 }
 
 
@@ -8047,6 +8713,116 @@ public func FfiConverterTypeMobileContextPolicy_lift(_ buf: RustBuffer) throws -
 
 
 
+public enum MobileDeepLinkTarget: Equatable, Hashable {
+    
+    case mission(environmentId: String?, missionId: String
+    )
+    case thread(environmentId: String?, threadId: String, missionId: String?
+    )
+    case needsYou(environmentId: String?, requestId: String?
+    )
+    case pr(environmentId: String?, prId: String
+    )
+    case doc(environmentId: String?, projectId: String, docId: String, section: String?
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MobileDeepLinkTarget: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileDeepLinkTarget: FfiConverterRustBuffer {
+    typealias SwiftType = MobileDeepLinkTarget
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileDeepLinkTarget {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .mission(environmentId: try FfiConverterOptionString.read(from: &buf), missionId: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .thread(environmentId: try FfiConverterOptionString.read(from: &buf), threadId: try FfiConverterString.read(from: &buf), missionId: try FfiConverterOptionString.read(from: &buf)
+        )
+        
+        case 3: return .needsYou(environmentId: try FfiConverterOptionString.read(from: &buf), requestId: try FfiConverterOptionString.read(from: &buf)
+        )
+        
+        case 4: return .pr(environmentId: try FfiConverterOptionString.read(from: &buf), prId: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 5: return .doc(environmentId: try FfiConverterOptionString.read(from: &buf), projectId: try FfiConverterString.read(from: &buf), docId: try FfiConverterString.read(from: &buf), section: try FfiConverterOptionString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MobileDeepLinkTarget, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .mission(environmentId,missionId):
+            writeInt(&buf, Int32(1))
+            FfiConverterOptionString.write(environmentId, into: &buf)
+            FfiConverterString.write(missionId, into: &buf)
+            
+        
+        case let .thread(environmentId,threadId,missionId):
+            writeInt(&buf, Int32(2))
+            FfiConverterOptionString.write(environmentId, into: &buf)
+            FfiConverterString.write(threadId, into: &buf)
+            FfiConverterOptionString.write(missionId, into: &buf)
+            
+        
+        case let .needsYou(environmentId,requestId):
+            writeInt(&buf, Int32(3))
+            FfiConverterOptionString.write(environmentId, into: &buf)
+            FfiConverterOptionString.write(requestId, into: &buf)
+            
+        
+        case let .pr(environmentId,prId):
+            writeInt(&buf, Int32(4))
+            FfiConverterOptionString.write(environmentId, into: &buf)
+            FfiConverterString.write(prId, into: &buf)
+            
+        
+        case let .doc(environmentId,projectId,docId,section):
+            writeInt(&buf, Int32(5))
+            FfiConverterOptionString.write(environmentId, into: &buf)
+            FfiConverterString.write(projectId, into: &buf)
+            FfiConverterString.write(docId, into: &buf)
+            FfiConverterOptionString.write(section, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileDeepLinkTarget_lift(_ buf: RustBuffer) throws -> MobileDeepLinkTarget {
+    return try FfiConverterTypeMobileDeepLinkTarget.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileDeepLinkTarget_lower(_ value: MobileDeepLinkTarget) -> RustBuffer {
+    return FfiConverterTypeMobileDeepLinkTarget.lower(value)
+}
+
+
+
+
 public enum MobileDesignArtifactSource: Equatable, Hashable {
     
     case path(path: String
@@ -9139,6 +9915,144 @@ public func FfiConverterTypeMobilePairingFailure_lift(_ buf: RustBuffer) throws 
 #endif
 @Sendable public func FfiConverterTypeMobilePairingFailure_lower(_ value: MobilePairingFailure) -> RustBuffer {
     return FfiConverterTypeMobilePairingFailure.lower(value)
+}
+
+
+
+
+public enum MobilePushPlatform: Equatable, Hashable {
+    
+    case ios
+    case android
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MobilePushPlatform: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobilePushPlatform: FfiConverterRustBuffer {
+    typealias SwiftType = MobilePushPlatform
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobilePushPlatform {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .ios
+        
+        case 2: return .android
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MobilePushPlatform, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .ios:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .android:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobilePushPlatform_lift(_ buf: RustBuffer) throws -> MobilePushPlatform {
+    return try FfiConverterTypeMobilePushPlatform.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobilePushPlatform_lower(_ value: MobilePushPlatform) -> RustBuffer {
+    return FfiConverterTypeMobilePushPlatform.lower(value)
+}
+
+
+
+
+public enum MobilePushPrivacy: Equatable, Hashable {
+    
+    /**
+     * Generic wakeups only; zero metadata leaves the daemon.
+     */
+    case generic
+    /**
+     * Typed wakeups (`NeedsYou`, `Done`, etc.); zero message content or secrets.
+     */
+    case typed
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MobilePushPrivacy: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobilePushPrivacy: FfiConverterRustBuffer {
+    typealias SwiftType = MobilePushPrivacy
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobilePushPrivacy {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .generic
+        
+        case 2: return .typed
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MobilePushPrivacy, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .generic:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .typed:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobilePushPrivacy_lift(_ buf: RustBuffer) throws -> MobilePushPrivacy {
+    return try FfiConverterTypeMobilePushPrivacy.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobilePushPrivacy_lower(_ value: MobilePushPrivacy) -> RustBuffer {
+    return FfiConverterTypeMobilePushPrivacy.lower(value)
 }
 
 
@@ -10335,6 +11249,208 @@ public func FfiConverterCallbackInterfaceMobileObserver_lift(_ handle: UInt64) t
     return FfiConverterCallbackInterfaceMobileObserver.lower(v)
 }
 
+
+
+
+/**
+ * Platform-backed secret storage (iOS Keychain / Android Keystore) for device tokens and enrollment keys.
+ */
+public protocol SecureSecretStore: AnyObject, Sendable {
+    
+    func getSecret(key: String) throws  -> String?
+    
+    func setSecret(key: String, value: String) throws 
+    
+    func deleteSecret(key: String) throws 
+    
+}
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceSecureSecretStore {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceSecureSecretStore = UniffiVTableCallbackInterfaceSecureSecretStore(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterCallbackInterfaceSecureSecretStore.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface SecureSecretStore: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterCallbackInterfaceSecureSecretStore.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface SecureSecretStore: handle missing in uniffiClone")
+            }
+        },
+        getSecret: { (
+            uniffiHandle: UInt64,
+            key: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let key = key
+
+            let makeCall: @Sendable () throws -> String? = {
+                () throws -> String? in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceSecureSecretStore.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.getSecret(
+                     key: try FfiConverterString.lift(key)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterOptionString.lower($0) }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeMobileError_lower
+            )
+        },
+        setSecret: { (
+            uniffiHandle: UInt64,
+            key: RustBuffer,
+            value: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let key = key
+            nonisolated(unsafe) let value = value
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceSecureSecretStore.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.setSecret(
+                     key: try FfiConverterString.lift(key),
+                     value: try FfiConverterString.lift(value)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeMobileError_lower
+            )
+        },
+        deleteSecret: { (
+            uniffiHandle: UInt64,
+            key: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let key = key
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceSecureSecretStore.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.deleteSecret(
+                     key: try FfiConverterString.lift(key)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeMobileError_lower
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceSecureSecretStore> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceSecureSecretStore>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitSecureSecretStore() {
+    uniffi_akort_mobile_ffi_fn_init_callback_vtable_securesecretstore(UniffiCallbackInterfaceSecureSecretStore.vtablePtr)
+}
+
+// FfiConverter protocol for callback interfaces
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterCallbackInterfaceSecureSecretStore {
+    fileprivate static let handleMap = UniffiHandleMap<SecureSecretStore>()
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+extension FfiConverterCallbackInterfaceSecureSecretStore : FfiConverter {
+    typealias SwiftType = SecureSecretStore
+    typealias FfiType = UInt64
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lift(_ handle: UInt64) throws -> SwiftType {
+        try handleMap.get(handle: handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lower(_ v: SwiftType) -> UInt64 {
+        return handleMap.insert(obj: v)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func write(_ v: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(v))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterCallbackInterfaceSecureSecretStore_lift(_ handle: UInt64) throws -> SecureSecretStore {
+    return try FfiConverterCallbackInterfaceSecureSecretStore.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterCallbackInterfaceSecureSecretStore_lower(_ v: SecureSecretStore) -> UInt64 {
+    return FfiConverterCallbackInterfaceSecureSecretStore.lower(v)
+}
+
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
@@ -11010,6 +12126,30 @@ fileprivate struct FfiConverterOptionTypeMobileDocKind: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeMobilePushPlatform: FfiConverterRustBuffer {
+    typealias SwiftType = MobilePushPlatform?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobilePushPlatform.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobilePushPlatform.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeMobileUpdateApplyTarget: FfiConverterRustBuffer {
     typealias SwiftType = MobileUpdateApplyTarget?
 
@@ -11483,6 +12623,31 @@ fileprivate struct FfiConverterSequenceTypeMobileHost: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMobileMarker: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileMarker]
+
+    public static func write(_ value: [MobileMarker], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileMarker.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileMarker] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileMarker]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileMarker.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeMobileMission: FfiConverterRustBuffer {
     typealias SwiftType = [MobileMission]
 
@@ -11600,6 +12765,31 @@ fileprivate struct FfiConverterSequenceTypeMobileOutboxEntry: FfiConverterRustBu
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeMobileOutboxEntry.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobilePairedDevice: FfiConverterRustBuffer {
+    typealias SwiftType = [MobilePairedDevice]
+
+    public static func write(_ value: [MobilePairedDevice], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobilePairedDevice.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobilePairedDevice] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobilePairedDevice]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobilePairedDevice.read(from: &buf))
         }
         return seq
     }
@@ -11905,6 +13095,17 @@ fileprivate struct FfiConverterSequenceTypeMobileRouteMode: FfiConverterRustBuff
     }
 }
 /**
+ * Strictly parses an `akort://` mobile deep link, failing closed on hostile or malformed input.
+ */
+public func parseDeepLink(url: String)throws  -> MobileDeepLinkTarget  {
+    return try  FfiConverterTypeMobileDeepLinkTarget_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_akort_mobile_ffi_fn_func_parse_deep_link(
+        FfiConverterString.lower(url),uniffiCallStatus
+    )
+})
+}
+/**
  * The capability column keys, in the order of every `MobileHarnessRow.capabilities`.
  */
 public func mobileCapabilityKeys() -> [String]  {
@@ -11929,6 +13130,9 @@ private let initializationResult: InitializationResult = {
     let scaffolding_contract_version = ffi_akort_mobile_ffi_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_func_parse_deep_link() != 64835) {
+        return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_func_mobile_capability_keys() != 20805) {
         return InitializationResult.apiChecksumMismatch
@@ -11990,6 +13194,15 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_flush_outbox() != 32612) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_devices_page() != 21510) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_markers_page() != 21887) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_missions_page() != 15049) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_recovery_leads() != 37905) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -11999,6 +13212,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_recovery_outcomes() != 18522) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_requests_page() != 14494) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_transcript_page() != 50543) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_outbox_pending_count() != 22674) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -12006,6 +13225,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message() != 17900) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_queue_message_fenced() != 40493) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_register_push_token() != 63044) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_resume_all() != 56674) {
@@ -12018,6 +13243,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_retry_unresolved() != 44998) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_revoke_device() != 34843) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_search() != 19412) {
@@ -12038,16 +13266,31 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_stop_agent() != 26488) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_unregister_push_token() != 49394) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_docs_for_files() != 12761) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_docs() != 43998) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_list_stale_docs() != 18715) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_mark_doc_verified() != 64197) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_read_doc() != 2494) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_rebuild_docs_index() != 10992) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_search_docs() != 40103) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_upsert_doc() != 50176) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_close() != 36599) {
@@ -12062,10 +13305,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_is_offline() != 18614) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_is_suspended() != 18722) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_open_mission_tree() != 51771) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_open_thread_queue() != 4964) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_resume() != 42521) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_set_draft() != 41798) {
@@ -12081,6 +13330,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_subscribe() != 14195) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_suspend() != 12344) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_unsubscribe() != 4911) {
@@ -12218,10 +13470,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_akort_mobile_ffi_checksum_method_mobilesession_waive_design_gate() != 12774) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_akort_mobile_ffi_checksum_constructor_mobilehosts_open() != 9557) {
+    if (uniffi_akort_mobile_ffi_checksum_constructor_mobilehosts_open() != 54771) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_constructor_mobilesession_connect() != 19159) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_securesecretstore_get_secret() != 29471) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_securesecretstore_set_secret() != 31911) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_akort_mobile_ffi_checksum_method_securesecretstore_delete_secret() != 48056) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_akort_mobile_ffi_checksum_method_mobileobserver_on_snapshot() != 6767) {
@@ -12229,6 +13490,7 @@ private let initializationResult: InitializationResult = {
     }
 
     uniffiCallbackInitMobileObserver()
+    uniffiCallbackInitSecureSecretStore()
     return InitializationResult.ok
 }()
 
