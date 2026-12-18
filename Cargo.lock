@@ -208,6 +208,7 @@ dependencies = [
  "akort-client",
  "akort-mesh",
  "akort-proto",
+ "akort-shim",
  "akort-test-alloc",
  "axum",
  "base64 0.22.1",
@@ -378,6 +379,19 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "uuid",
+]
+
+[[package]]
+name = "akort-shim"
+version = "1.0.0"
+dependencies = [
+ "hex",
+ "nix 0.29.0",
+ "rand 0.9.5",
+ "rustix",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
