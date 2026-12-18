@@ -367,6 +367,35 @@ mod tests {
     }
 
     #[test]
+    fn render_png_draws_common_non_ascii_text_as_readable_distinct_glyphs() {
+        let render = |text: &str| {
+            render_png(
+                &board(json!([{"type": "text", "id": "t", "text": text, "font_size": 20, "fill": "#000000"}])),
+                None,
+            )
+            .expect("render")
+        };
+        for text in [
+            "Café — €12",
+            "Türkçe: ğüşöçıİ",
+            "naïve résumé",
+            "“quote” · • …",
+            "→ ✓ × ± °",
+            "Привет",
+            "Ωπ",
+        ] {
+            let png = render(text);
+            assert_eq!(png, render(text), "{text:?} is deterministic");
+            let tofu: String = std::iter::repeat_n('\u{FFFD}', text.chars().count()).collect();
+            assert_ne!(png, render(&tofu), "{text:?} must not render as tofu");
+        }
+        let blank = render("");
+        for whitespace in [" ", "\u{00A0}", "\u{2003}"] {
+            assert_eq!(render(whitespace), blank, "{whitespace:?} is invisible");
+        }
+    }
+
+    #[test]
     fn render_png_rejects_overdraw_past_the_paint_budget() {
         let side = 2048;
         let layers = |n: usize| -> Value {
