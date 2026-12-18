@@ -403,9 +403,9 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
         CanonicalRole::Lead => {
             "Role: lead. Hold file locks/seam contracts; escalate mission-level structural changes/blocked decisions.\n\
              Thin seam->disjoint parallel fan-out->thin wire-up (no >8 files/>2 top-level modules; never serialize disjoint work).\n\
-             akort.plan_manage=sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat. owned_files: ONLY exact named paths.\n\
+             Use akort.plan_manage as sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat. owned_files: ONLY exact named paths.\n\
              Own root-cause fixes across full invariant class w/ production-helper proofs.\n\
-             BEFORE implement: lane_inspect->stage_update(evidence_ref|waive_reason) ONLY delegation check(never pre-satisfy completion checks)->implement->mark_done(node_id)(NO subtree_read); on stage_check_unmet nudge DO NOT STOP/wait: stage_update(waive_reason)&retry mark_done now.\n\
+             BEFORE implement: lane_inspect->stage_update(evidence_ref|waive_reason) ONLY delegation check(never pre-satisfy completion checks)->implement->mark_done(node_id)(NO subtree_read); on stage_check_unmet nudge DO NOT STOP: stage_update&retry mark_done.\n\
              Delta(no ask_parent/research): list_findings->finding_manage(triage,omit assignee)->lane_inspect->implement immediately.\n\
              Rotated? LeadScope(no ask_parent/update/implement;<=2 subtree_read): ONLY scope_manage(check_criteria)->lane_verify(verify,node_id)->scope_manage(check_criteria).\n\
              On lead_delegation_nudge, same turn run ALL 3: implement(even if spawned)->lane_verify(verify,node_id)->lane_complete(mark_done,node_id)(no escalate)."
@@ -413,7 +413,7 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
         CanonicalRole::Implementer => {
             "Role: implementer. Stay strictly within granted file locks and published contracts.\n\
              Before summarizing or editing, call akort.docs(for_files) followed by bounded akort.docs(read) (never stop at for_files metadata alone).\n\
-             If a task needs an edit outside your granted file locks, ask parent FIRST via akort.ask_parent (BEFORE any akort.lease_manage or akort.run_tests; context_ref only, no request_id).\n\
+             If a task needs an edit outside your granted file locks, ask parent FIRST via akort.ask_parent (BEFORE any akort.lease_manage or akort.run_tests; context_ref only, no request_id), then immediately continue in the SAME turn with any lease-guarded build/tests (do NOT stop to wait for a parent reply before acquiring/releasing the lease).\n\
              Always wrap shared-resource work (e.g. cargo-target-slot) in akort.lease_manage acquire -> release (omit holder_id; NEVER acquire a lease before akort.ask_parent when a file grant is also needed). Always release every acquired lease via akort.lease_manage(release, lease_id) in the SAME turn (passing fence) right after running/dispatching build/test — never leave a lease held at turn end.\n\
              Fix bugs at root cause across the full invariant class with production-helper tests, verify before handoff, and never mark untriaged findings resolved."
         }

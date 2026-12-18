@@ -147,15 +147,34 @@ pub(crate) fn rail(
     if let Ok(payload) = outcome
         && payload.pointer("/result/kind").and_then(Value::as_str)
             == Some(crate::mission::control::STAGE_CHECK_UNMET)
-        && let Some((check_id, name, rev)) = open_stage_check(state, view.agent_id)
+        && let Some((check_id, name, rev, expected_kind)) = open_stage_check(state, view.agent_id)
     {
-        return view.step(
-            format!(
-                "ACTION REQUIRED (lane NOT done; stage_check_unmet nudge): do NOT stop or wait—call akort.stage_update(check_id,expected_revision,waive_reason) now to clear '{name}', then immediately retry akort.lane_complete(mark_done)."
-            ),
-            Some(McpTool::StageUpdate),
-            Some(json!({ "check_id": check_id, "expected_revision": rev })),
-        );
+        let node_id = payload
+            .pointer("/result/id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        let (hint, args) = if expected_kind == "plan_nodes"
+            && let Some(node_id) = node_id
+        {
+            (
+                format!(
+                    "ACTION REQUIRED (lane NOT done; stage_check_unmet nudge): call akort.stage_update with recommended_args right now to satisfy '{name}', then immediately retry akort.lane_complete(mark_done) in this same turn."
+                ),
+                json!({
+                    "check_id": check_id,
+                    "expected_revision": rev,
+                    "evidence_ref": { "kind": "plan_nodes", "id": node_id },
+                }),
+            )
+        } else {
+            (
+                format!(
+                    "ACTION REQUIRED (lane NOT done; stage_check_unmet nudge): do NOT stop—call akort.stage_update(evidence_ref|waive_reason) now to clear '{name}', then immediately retry akort.lane_complete(mark_done)."
+                ),
+                json!({ "check_id": check_id, "expected_revision": rev }),
+            )
+        };
+        return view.step(hint, Some(McpTool::StageUpdate), Some(args));
     }
     let step = state_step(state, view);
     match outcome {
@@ -377,7 +396,7 @@ fn state_step(state: &DaemonState, view: &RailView<'_>) -> NextStep {
         }
     }
 
-    if let Some((check_id, name, _rev)) = open_stage_check(state, view.agent_id) {
+    if let Some((check_id, name, _rev, _kind)) = open_stage_check(state, view.agent_id) {
         return view.step(
             format!("stage check '{name}' is unsatisfied; attach evidence or waive it"),
             Some(McpTool::StageUpdate),
@@ -518,7 +537,7 @@ fn approved_at(lane: &v1::PlanNode, head_sha: &str) -> bool {
         && lane.reviewed_sha.as_deref() == Some(head_sha)
 }
 
-fn open_stage_check(state: &DaemonState, agent_id: &str) -> Option<(String, String, u64)> {
+fn open_stage_check(state: &DaemonState, agent_id: &str) -> Option<(String, String, u64, String)> {
     let stage_ids: Vec<String> = state
         .tables
         .stages
@@ -547,6 +566,7 @@ fn open_stage_check(state: &DaemonState, agent_id: &str) -> Option<(String, Stri
                 ref_id(&check.r#ref),
                 check.name.clone(),
                 crate::mission::revision(&check.r#ref),
+                check.expected_kind.clone(),
             )
         })
 }
@@ -1712,6 +1732,33 @@ mod tests {
         assert_eq!(
             step.recommended_args,
             Some(json!({ "check_id": "check-ns-n", "expected_revision": 4 }))
+        );
+
+        daemon
+            .host(|tx| {
+                let mut check = tx.get::<v1::StageCheck>("check-ns-n").cloned().unwrap();
+                check.expected_kind = "plan_nodes".into();
+                tx.put(check);
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let step_plan = daemon.read(|state| {
+            rail(
+                state,
+                &view,
+                Some(McpTool::LaneComplete),
+                Ok(&nudge_payload),
+            )
+        });
+        assert_eq!(
+            step_plan.recommended_args,
+            Some(json!({
+                "check_id": "check-ns-n",
+                "expected_revision": 4,
+                "evidence_ref": { "kind": "plan_nodes", "id": "lane-ns-nudge" }
+            }))
         );
         daemon.shutdown();
     }
