@@ -12,8 +12,8 @@ use akort_gpui::views::prs::{
     compute_pr_diffstat, default_hunk_quote_range, ensure_hunk_body_fetched,
     fallback_narrative_copy, format_pr_code_quote, format_pr_diffstat, format_thread_quote,
     parse_hunk_diff_lines, pr_header_status_badge, pr_selector_items, render_prs,
-    reply_to_pr_thread, reset_prs_fetch_caches_for_tests, resolve_drawer_quote_chip,
-    resolve_pr_thread, set_drawer_selection_for_tests, summarize_pr_checks, summarize_pr_threads,
+    reply_to_pr_thread, resolve_drawer_quote_chip, resolve_pr_thread,
+    set_drawer_selection_for_tests, summarize_pr_checks, summarize_pr_threads,
 };
 use gpui::{
     AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
@@ -550,13 +550,13 @@ fn build_intercept_session(
 fn drive_until(
     rt: &tokio::runtime::Runtime,
     vcx: &mut gpui::VisualTestContext,
-    pred: impl Fn() -> bool,
+    pred: impl Fn(&gpui::App) -> bool,
 ) {
     for _ in 0..200 {
         vcx.run_until_parked();
         rt.block_on(tokio::task::yield_now());
         vcx.run_until_parked();
-        if pred() {
+        if vcx.update(|_, cx| pred(cx)) {
             return;
         }
     }
@@ -740,7 +740,6 @@ fn prs_helpers_never_synthesize_atlas_entries_even_when_shadow_flag_true() {
 
 #[gpui::test]
 fn empty_store_renders_all_pr_subtabs_and_drawer_cleanly_with_zero_rpcs(cx: &mut TestAppContext) {
-    reset_prs_fetch_caches_for_tests();
     let (rt, _store, intercept, session) = build_intercept_session(cx);
     let (_window, vcx) = cx.add_window_view({
         let session = session.clone();
@@ -798,14 +797,12 @@ fn empty_store_renders_all_pr_subtabs_and_drawer_cleanly_with_zero_rpcs(cx: &mut
         pr_header_status_badge(None, &[], None),
         ("No PR selected".to_owned(), PrBadgeTone::Neutral)
     );
-    reset_prs_fetch_caches_for_tests();
 }
 
 #[gpui::test]
 fn live_non_atlas_pr_loads_collections_hunk_artifact_and_quotes_without_rpc_spam(
     cx: &mut TestAppContext,
 ) {
-    reset_prs_fetch_caches_for_tests();
     let (rt, store, intercept, session) = build_intercept_session(cx);
     let (pr, hunk, expected_digest) = {
         let mut st = intercept.state.lock();
@@ -830,7 +827,7 @@ fn live_non_atlas_pr_loads_collections_hunk_artifact_and_quotes_without_rpc_spam
     let mut vcx = vcx.clone();
     vcx.simulate_resize(size(px(1440.0), px(900.0)));
 
-    drive_until(&rt, &mut vcx, || {
+    drive_until(&rt, &mut vcx, |_| {
         let snap = store.snapshot();
         !snap.pr_checks(TEST_PR_ID).is_empty()
             && !snap.pr_threads(TEST_PR_ID).is_empty()
@@ -846,7 +843,7 @@ fn live_non_atlas_pr_loads_collections_hunk_artifact_and_quotes_without_rpc_spam
         cx.notify();
     });
 
-    drive_until(&rt, &mut vcx, || {
+    drive_until(&rt, &mut vcx, |_| {
         !store.snapshot().pr_hunks(TEST_FILE_TAX_ID).is_empty()
     });
 
@@ -858,9 +855,9 @@ fn live_non_atlas_pr_loads_collections_hunk_artifact_and_quotes_without_rpc_spam
         cx.notify();
     });
 
-    drive_until(&rt, &mut vcx, || {
+    drive_until(&rt, &mut vcx, |cx| {
         matches!(
-            cached_hunk_body_state(TEST_ENV, &hunk),
+            cached_hunk_body_state(cx, TEST_ENV, &hunk),
             Some(HunkBodyState::Ready(_))
         )
     });
@@ -917,7 +914,7 @@ fn live_non_atlas_pr_loads_collections_hunk_artifact_and_quotes_without_rpc_spam
         );
     }
 
-    session.read_with(&vcx, |s, _| {
+    session.update(&mut vcx, |s, cx| {
         let checks = s.pr_checks(TEST_PR_ID);
         let threads = s.pr_threads(TEST_PR_ID);
         let changes = s.pr_changes(TEST_PR_ID);
@@ -944,7 +941,7 @@ fn live_non_atlas_pr_loads_collections_hunk_artifact_and_quotes_without_rpc_spam
         assert_eq!(diffstat.deletions, 4);
         assert_eq!(format_pr_diffstat(&diffstat), "2 files · +30 −4");
 
-        let body = match cached_hunk_body_state(TEST_ENV, hunks[0]) {
+        let body = match cached_hunk_body_state(cx, TEST_ENV, hunks[0]) {
             Some(HunkBodyState::Ready(body)) => body,
             other => panic!("expected Ready hunk body, got {other:?}"),
         };
@@ -958,6 +955,7 @@ fn live_non_atlas_pr_loads_collections_hunk_artifact_and_quotes_without_rpc_spam
         assert_eq!(default_hunk_quote_range(hunks[0], &parsed), (41, 42));
 
         let drawer_quote = resolve_drawer_quote_chip(
+            cx,
             TEST_ENV,
             TEST_PR_ID,
             changes[0],
@@ -972,6 +970,7 @@ fn live_non_atlas_pr_loads_collections_hunk_artifact_and_quotes_without_rpc_spam
         );
 
         set_drawer_selection_for_tests(
+            cx,
             TEST_ENV,
             TEST_PR_ID,
             Some(TEST_FILE_TAX_ID.to_owned()),
@@ -979,6 +978,7 @@ fn live_non_atlas_pr_loads_collections_hunk_artifact_and_quotes_without_rpc_spam
             Some((42, 43)),
         );
         let custom_quote = resolve_drawer_quote_chip(
+            cx,
             TEST_ENV,
             TEST_PR_ID,
             changes[0],
@@ -992,13 +992,10 @@ fn live_non_atlas_pr_loads_collections_hunk_artifact_and_quotes_without_rpc_spam
             format!("[quote crates/billing/src/tax.rs:42-43 @ {TEST_HEAD_SHA}]")
         );
     });
-
-    reset_prs_fetch_caches_for_tests();
 }
 
 #[gpui::test]
 fn hunk_body_fetch_handles_chunk_fallback_and_missing_body_cleanly(cx: &mut TestAppContext) {
-    reset_prs_fetch_caches_for_tests();
     let (rt, _store, intercept, session) = build_intercept_session(cx);
     session.update(cx, |s, _| {
         let mut snap = (*s.snapshot).clone();
@@ -1044,24 +1041,24 @@ fn hunk_body_fetch_handles_chunk_fallback_and_missing_body_cleanly(cx: &mut Test
         cx.run_until_parked();
         rt.block_on(tokio::task::yield_now());
         cx.run_until_parked();
-        if matches!(
-            cached_hunk_body_state(TEST_ENV, &chunk_hunk),
-            Some(HunkBodyState::Ready(_))
-        ) {
+        if cx.read(|cx| {
+            matches!(
+                cached_hunk_body_state(cx, TEST_ENV, &chunk_hunk),
+                Some(HunkBodyState::Ready(_))
+            )
+        }) {
             break;
         }
     }
     assert_eq!(
-        cached_hunk_body_state(TEST_ENV, &chunk_hunk),
+        cx.read(|cx| cached_hunk_body_state(cx, TEST_ENV, &chunk_hunk)),
         Some(HunkBodyState::Ready(chunk_patch.to_owned()))
     );
     assert_eq!(intercept.state.lock().chunks_calls, 1);
-    reset_prs_fetch_caches_for_tests();
 }
 
 #[gpui::test]
 fn real_thread_reply_resolve_and_file_line_quote_injection(cx: &mut TestAppContext) {
-    reset_prs_fetch_caches_for_tests();
     let (rt, _store, intercept, session) = build_intercept_session(cx);
     let (pr, _hunk, _digest) = {
         let mut st = intercept.state.lock();
@@ -1171,6 +1168,4 @@ fn real_thread_reply_resolve_and_file_line_quote_injection(cx: &mut TestAppConte
         assert!(s.composer_draft.contains("crates/billing/src/tax.rs:41-44"));
         assert!(!s.composer_draft.contains("src/delivery/map.rs"));
     });
-
-    reset_prs_fetch_caches_for_tests();
 }
