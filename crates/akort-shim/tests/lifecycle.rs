@@ -325,6 +325,7 @@ async fn stdin_tags_dedupe_across_reconnect() {
 
         let mut acked_stdin = false;
         let mut got_alpha = false;
+        let mut alpha_seq = 0;
         while !(acked_stdin && got_alpha) {
             match c1.next().await.unwrap().expect("frame") {
                 ShimFrame::StdinAck { tag, duplicate } => {
@@ -334,6 +335,7 @@ async fn stdin_tags_dedupe_across_reconnect() {
                 }
                 ShimFrame::Out { seq, bytes, .. } => {
                     assert_eq!(bytes, b"echo:alpha\n");
+                    alpha_seq = seq;
                     c1.send(&ClientFrame::Ack { seq }).await.unwrap();
                     got_alpha = true;
                 }
@@ -352,13 +354,22 @@ async fn stdin_tags_dedupe_across_reconnect() {
         })
         .await
         .unwrap();
-        assert_eq!(
-            c2.next().await.unwrap(),
-            Some(ShimFrame::StdinAck {
-                tag: "turn-1".to_string(),
-                duplicate: true,
-            })
-        );
+        let dup_ack = timeout(Duration::from_secs(5), async {
+            loop {
+                match c2.next().await.unwrap().expect("frame") {
+                    ShimFrame::Out { seq, bytes, .. } => {
+                        assert_eq!(seq, alpha_seq);
+                        assert_eq!(bytes, b"echo:alpha\n");
+                        c2.send(&ClientFrame::Ack { seq }).await.unwrap();
+                    }
+                    ShimFrame::StdinAck { tag, duplicate } => break (tag, duplicate),
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for duplicate StdinAck");
+        assert_eq!(dup_ack, ("turn-1".to_string(), true));
 
         c2.send(&ClientFrame::Stdin {
             tag: "turn-2".to_string(),

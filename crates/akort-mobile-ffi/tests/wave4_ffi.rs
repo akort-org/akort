@@ -1718,10 +1718,54 @@ fn docs_service_rpcs_wire_through_akort_store_without_atlas_fallback() {
         Err(MobileError::InvalidArgument { .. })
     ));
 
-    // When a backend does not implement DocsService, errors surface straight from AkortStore (no Atlas fallback).
-    let (unsupported, _) = fake_session(Arc::new(FakeState::default()));
+    // ShadowBackend implements DocsService directly (no Atlas fallback) and surfaces real store errors.
+    let shadow_direct = shadow_session();
+    let shadow_empty = shadow_direct
+        .list_docs(project.clone(), None, 10, String::new())
+        .unwrap();
+    assert!(shadow_empty.rows.is_empty());
+    assert!(!shadow_empty.has_more);
     assert!(matches!(
-        unsupported.list_docs(project, None, 10, String::new()),
+        shadow_direct.read_doc(project.clone(), "missing-doc".to_owned(), false, None),
+        Err(MobileError::Internal { ref message }) if message.contains("ISSUE_CODE_NOT_FOUND")
+    ));
+    let shadow_controls = shadow_direct.shadow_controls().unwrap();
+    inject(
+        &shadow_controls,
+        ScenarioInput::SetProjectRoot {
+            project_id: project.clone(),
+            root_path: "/repo".to_owned(),
+        },
+    );
+    let shadow_doc = "---\nid: shadow-parity\nkind: overview\ntitle: Shadow Parity\nsummary: Direct ShadowBackend doc\nowns_paths: [crates/akort-mobile-ffi/src/docs.rs]\ntags: [shadow]\nlast_verified_commit:\n---\n# Shadow Parity\nServed by ShadowBackend.\n";
+    let shadow_upserted = shadow_direct
+        .upsert_doc(
+            project.clone(),
+            "shadow-parity.md".to_owned(),
+            shadow_doc.to_owned(),
+            0,
+        )
+        .unwrap();
+    assert!(is_completed(&shadow_upserted));
+    let shadow_listed = shadow_direct
+        .list_docs(project.clone(), None, 10, String::new())
+        .unwrap();
+    assert_eq!(shadow_listed.rows.len(), 1);
+    assert_eq!(shadow_listed.rows[0].id, "shadow-parity");
+    let shadow_read = shadow_direct
+        .read_doc(project.clone(), "shadow-parity".to_owned(), false, None)
+        .unwrap();
+    assert!(
+        matches!(shadow_read.content, MobileDocContent::Body { ref markdown } if markdown.contains("Served by ShadowBackend."))
+    );
+
+    let unsupported_state = Arc::new(FakeState::default());
+    *unsupported_state.docs_read_resp.lock() = Some(Err(ClientError::IncompatibleProtocol(
+        "docs_read unsupported".to_owned(),
+    )));
+    let (unsupported, _) = fake_session(unsupported_state);
+    assert!(matches!(
+        unsupported.read_doc(project, "reconnect-runbook".to_owned(), false, None),
         Err(MobileError::Unsupported { .. })
     ));
 }

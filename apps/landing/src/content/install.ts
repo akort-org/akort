@@ -24,7 +24,7 @@ export const INSTALL_COPY = {
     {
       id: "build",
       command:
-        "cargo build --release -p akort-daemon -p akort-mcp-bridge -p akort-desktop -p akort-browser-host",
+        "cargo build --release -p akort-daemon -p akort-shim -p akort-mcp-bridge -p akort-desktop -p akort-browser-host",
     },
     {
       id: "terminal-1",
