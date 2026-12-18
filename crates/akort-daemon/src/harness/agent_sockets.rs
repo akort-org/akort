@@ -431,7 +431,18 @@ impl RuntimeAdapter for WithAgentSockets {
         key: &'a SessionKey,
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<Reattached, ReattachRefused>> {
-        self.inner.reattach(key, binding)
+        Box::pin(async move {
+            // Rebind agent sockets before reattaching; map failures to Mismatch, never Absent.
+            if let Err(error) = self.sockets.ensure(&key.agent_id).await {
+                tracing::warn!(
+                    agent_id = %key.agent_id,
+                    %error,
+                    "failed to rebind agent sockets before reattach"
+                );
+                return Err(ReattachRefused::Mismatch);
+            }
+            self.inner.reattach(key, binding).await
+        })
     }
 
     fn terminate<'a>(
@@ -881,6 +892,155 @@ mod tests {
         );
 
         sockets.shutdown().await;
+        daemon.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reattach_rebinds_agent_sockets_after_restart() {
+        struct ReattachProbe {
+            mcp_socket: PathBuf,
+            egress_socket: PathBuf,
+            saw_sockets_bound: parking_lot::Mutex<Vec<bool>>,
+        }
+
+        impl RuntimeAdapter for ReattachProbe {
+            fn adapter_key(&self) -> &'static str {
+                "probe"
+            }
+
+            fn runtime_class(&self) -> RuntimeClass {
+                RuntimeClass::PerSessionSubprocess
+            }
+
+            fn reconnectable(&self) -> bool {
+                true
+            }
+
+            fn spawn<'a>(
+                &'a self,
+                _key: &'a SessionKey,
+                _spec: &'a LaunchSpec,
+                _binding: &'a SessionBinding,
+            ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+                Box::pin(async { Err(PoolError::Launch("unused".into())) })
+            }
+
+            fn resume<'a>(
+                &'a self,
+                _key: &'a SessionKey,
+                _spec: &'a LaunchSpec,
+                _external_session_id: &'a str,
+                _binding: &'a SessionBinding,
+            ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+                Box::pin(async { Err(PoolError::Launch("unused".into())) })
+            }
+
+            fn reattach<'a>(
+                &'a self,
+                _key: &'a SessionKey,
+                binding: &'a SessionBinding,
+            ) -> Io<'a, Result<Reattached, ReattachRefused>> {
+                let bound = self.mcp_socket.exists() && self.egress_socket.exists();
+                self.saw_sockets_bound.lock().push(bound);
+                let launch = SessionLaunch {
+                    pid: Some(42),
+                    start_identity: Some("start-1".into()),
+                    external_session_id: "ext-1".into(),
+                    control_channel_uri: binding.control_channel_uri.clone(),
+                    session_bind_token: binding.session_bind_token.clone(),
+                    process_group_token: None,
+                };
+                let session_gen = binding.session_gen;
+                Box::pin(async move {
+                    Ok(Reattached {
+                        launch,
+                        session_gen,
+                    })
+                })
+            }
+
+            fn terminate<'a>(
+                &'a self,
+                _launch: &'a SessionLaunch,
+            ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
+                Box::pin(async { Ok(TerminateOutcome::NotRunning) })
+            }
+        }
+
+        let id = uuid::Uuid::now_v7().to_string();
+        let dir = TempDir(PathBuf::from(format!("/tmp/akr-{}", &id[id.len() - 10..])));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let daemon = crate::daemon::AkortDaemon::open(
+            crate::daemon::DaemonConfig::new(dir.0.join("state")).with_clock(ts::clock()),
+        )
+        .unwrap();
+        let state_dir = daemon.state_dir().to_path_buf();
+        let gateway = McpGateway::new(
+            daemon.clone(),
+            McpTokenAuthority::new().unwrap(),
+            ExternalMcpPool::new(),
+        );
+        let agent_dir = state_dir.join("agent-sockets").join("a1");
+        let mcp_socket = agent_dir.join(crate::mcp::MCP_SOCKET_FILE);
+        let egress_socket = agent_dir.join(EGRESS_SOCKET_FILE);
+
+        // First daemon instance binds sockets, then shuts down (removing listeners).
+        let sockets1 = AgentSockets::new(
+            state_dir.clone(),
+            gateway.clone(),
+            Some(EgressPolicy::new()),
+        );
+        sockets1.ensure("a1").await.expect("initial ensure");
+        sockets1.shutdown().await;
+        assert!(!mcp_socket.exists() && !egress_socket.exists());
+
+        // Restarted daemon creates fresh AgentSockets and reattaches.
+        let sockets2 = AgentSockets::new(state_dir, gateway, Some(EgressPolicy::new()));
+        let probe = Arc::new(ReattachProbe {
+            mcp_socket: mcp_socket.clone(),
+            egress_socket: egress_socket.clone(),
+            saw_sockets_bound: parking_lot::Mutex::new(Vec::new()),
+        });
+        let adapter = WithAgentSockets::new(probe.clone(), sockets2.clone());
+        let key = ts::key("a1", "probe", "acct");
+        let binding = SessionBinding {
+            resume_attempt_id: "r1".into(),
+            session_gen: 1,
+            session_bind_token: "bind-1".into(),
+            control_channel_uri: Some("unix:///tmp/shim.sock".into()),
+        };
+
+        let reattached = adapter
+            .reattach(&key, &binding)
+            .await
+            .expect("reattach should succeed after rebinding sockets");
+        assert_eq!(reattached.session_gen, 1);
+        assert_eq!(
+            *probe.saw_sockets_bound.lock(),
+            vec![true],
+            "sockets must be rebound BEFORE inner.reattach runs"
+        );
+        let mut stream = tokio::net::UnixStream::connect(&mcp_socket)
+            .await
+            .expect("rebound mcp.sock accepts connections");
+        stream
+            .write_all(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+
+        // Once sockets are shut down, ensure fails and reattach maps it to Mismatch (never Absent).
+        sockets2.shutdown().await;
+        let refused = adapter.reattach(&key, &binding).await;
+        assert_eq!(refused, Err(ReattachRefused::Mismatch));
+        assert_eq!(
+            probe.saw_sockets_bound.lock().len(),
+            1,
+            "inner.reattach must not run when sockets.ensure fails"
+        );
         daemon.shutdown();
     }
 

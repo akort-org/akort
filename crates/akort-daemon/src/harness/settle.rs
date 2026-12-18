@@ -371,6 +371,12 @@ impl TurnLedger {
 
     /// Recorded before `deliver_turn`, with the pin generation the claim was authorized at.
     pub fn expect(&self, agent_id: &str, attempt: &TurnAttempt, pin_generation: u64) {
+        let existing_rows = self.inner.daemon.read(|state| {
+            super::transcript::max_persisted_row(
+                state.rows::<v1::TranscriptItem>(),
+                &attempt.intent_key,
+            )
+        });
         let mut ledger = self.inner.entries.lock();
         ledger.remove(&attempt.intent_key);
         ledger.entries.insert(
@@ -382,7 +388,10 @@ impl TurnLedger {
                 started: false,
                 pending: VecDeque::new(),
                 pending_cost: 0,
-                cursor: Cursor::default(),
+                cursor: Cursor {
+                    open: None,
+                    rows: existing_rows,
+                },
                 usage: Vec::new(),
                 watermark: None,
                 signal: None,
@@ -583,6 +592,32 @@ impl TurnLedger {
     /// One flush, one host tx: every ready attempt in its own savepoint.
     pub async fn tick(&self) -> TickReport {
         self.inner.tick().await
+    }
+
+    /// Drains ready buffered output and terminals across `TICK_BYTES` chunks until empty or a tick makes zero progress.
+    pub async fn flush_durably(&self) {
+        loop {
+            let before = {
+                let ledger = self.inner.entries.lock();
+                (ledger.total, ledger.entries.len())
+            };
+            let report = self.tick().await;
+            if report.transactions == 0 || report.failed {
+                break;
+            }
+            let after = {
+                let ledger = self.inner.entries.lock();
+                (ledger.total, ledger.entries.len())
+            };
+            let progressed = report.writes.segments > 0
+                || report.writes.tools > 0
+                || !report.terminals.is_empty()
+                || after.0 < before.0
+                || after.1 < before.1;
+            if !progressed {
+                break;
+            }
+        }
     }
 
     /// An attempt of `agent` whose hold could not be written; the agent stays Running in the DB and must not be claimed.
@@ -1402,6 +1437,10 @@ impl TurnObserver for SettlementBridge {
         self.ledger.settled(agent_id, attempt, outcome);
         Box::pin(async {})
     }
+
+    fn flush_durably<'a>(&'a self) -> Io<'a, ()> {
+        Box::pin(self.ledger.flush_durably())
+    }
 }
 
 /// Forwards every turn event to each observer in order.
@@ -1545,6 +1584,14 @@ impl TurnObserver for FanOut {
                 observer
                     .on_turn_settled(agent_id, attempt, outcome.clone())
                     .await;
+            }
+        })
+    }
+
+    fn flush_durably<'a>(&'a self) -> Io<'a, ()> {
+        Box::pin(async move {
+            for observer in &self.0 {
+                observer.flush_durably().await;
             }
         })
     }
@@ -2045,5 +2092,209 @@ mod tests {
             assert_eq!(rig.guardrails().await, 0);
             assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn reattached_attempt_seeds_transcript_cursor_past_existing_rows() {
+        use crate::harness::session_store::test_support::{self as ts, TempDir};
+
+        let dir = TempDir::new("settle-reattach-cursor");
+        let daemon = crate::daemon::AkortDaemon::open(
+            crate::daemon::DaemonConfig::new(dir.0.join("state")).with_clock(ts::clock()),
+        )
+        .expect("open daemon");
+        daemon
+            .host(|tx| {
+                tx.put(v1::Agent {
+                    r#ref: Some(tx.make_ref("agents", "a1", 1)),
+                    thread_id: "thread-a1".into(),
+                    title: "worker".into(),
+                    state: Some(v1::AgentState::Running as i32),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let attempt = TurnAttempt {
+            intent_key: "intent-reattach".into(),
+            turn_id: "turn-1".into(),
+            turn_generation: 1,
+        };
+        let ledger1 = TurnLedger::manual(daemon.clone());
+        ledger1.expect("a1", &attempt, 1);
+        ledger1.started(&attempt.intent_key).await;
+        ledger1
+            .push_output("a1", &attempt, Output::Text("before-restart ".into()))
+            .await;
+        ledger1.push_output("a1", &attempt, tool()).await;
+        ledger1.flush_durably().await;
+
+        let before_ids: Vec<String> = daemon.read(|state| {
+            let mut ids: Vec<String> = state.rows::<v1::TranscriptItem>().keys().cloned().collect();
+            ids.sort();
+            ids
+        });
+        assert_eq!(
+            before_ids,
+            vec![
+                "transcript-intent-reattach-1",
+                "transcript-intent-reattach-2"
+            ]
+        );
+
+        // Simulate daemon restart: fresh in-memory TurnLedger re-registers the open attempt.
+        let ledger2 = TurnLedger::manual(daemon.clone());
+        ledger2.expect("a1", &attempt, 1);
+        ledger2.started(&attempt.intent_key).await;
+        ledger2
+            .push_output("a1", &attempt, Output::Text("after-restart".into()))
+            .await;
+        ledger2.push_output("a1", &attempt, tool()).await;
+        ledger2.flush_durably().await;
+
+        let rows: BTreeMap<String, v1::TranscriptItem> =
+            daemon.read(|state| state.rows::<v1::TranscriptItem>().clone());
+        assert_eq!(
+            rows.len(),
+            4,
+            "post-restart output must append, never overwrite"
+        );
+        assert_eq!(
+            rows["transcript-intent-reattach-1"].body,
+            Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                author_id: "a1".into(),
+                text: "before-restart ".into(),
+                continuation_ref: None,
+                author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
+                author_label: Some("worker".into()),
+            }))
+        );
+        assert!(matches!(
+            rows["transcript-intent-reattach-2"].body,
+            Some(v1::transcript_item::Body::Tool(_))
+        ));
+        assert_eq!(
+            rows["transcript-intent-reattach-3"].body,
+            Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                author_id: "a1".into(),
+                text: "after-restart".into(),
+                continuation_ref: None,
+                author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
+                author_label: Some("worker".into()),
+            }))
+        );
+        assert!(matches!(
+            rows["transcript-intent-reattach-4"].body,
+            Some(v1::transcript_item::Body::Tool(_))
+        ));
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn fanout_flush_durably_forwards_to_inner_observers() {
+        use crate::harness::session_store::test_support::{self as ts, TempDir};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingObserver(Arc<AtomicUsize>);
+
+        impl TurnObserver for CountingObserver {
+            fn on_usage<'a>(&'a self, _agent_id: &'a str, _sample: UsageSample) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+
+            fn on_file_edit<'a>(
+                &'a self,
+                _agent_id: &'a str,
+                _path: &'a str,
+                _changed_loc: u64,
+            ) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+
+            fn on_command<'a>(&'a self, _agent_id: &'a str, _sample: CommandSample) -> Io<'a, ()> {
+                Box::pin(async {})
+            }
+
+            fn flush_durably<'a>(&'a self) -> Io<'a, ()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {})
+            }
+        }
+
+        let dir = TempDir::new("settle-fanout-flush");
+        let daemon = crate::daemon::AkortDaemon::open(
+            crate::daemon::DaemonConfig::new(dir.0.join("state")).with_clock(ts::clock()),
+        )
+        .expect("open daemon");
+        daemon
+            .host(|tx| {
+                tx.put(v1::Agent {
+                    r#ref: Some(tx.make_ref("agents", "a1", 1)),
+                    thread_id: "thread-a1".into(),
+                    title: "worker".into(),
+                    state: Some(v1::AgentState::Running as i32),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let ledger = Arc::new(TurnLedger::manual(daemon.clone()));
+        let attempt = TurnAttempt {
+            intent_key: "intent-flush".into(),
+            turn_id: "turn-1".into(),
+            turn_generation: 1,
+        };
+        let unstarted = TurnAttempt {
+            intent_key: "intent-unstarted".into(),
+            turn_id: "turn-2".into(),
+            turn_generation: 1,
+        };
+        ledger.expect("a1", &attempt, 1);
+        ledger.started(&attempt.intent_key).await;
+        // Larger than TICK_BYTES so flush_durably must loop across multiple chunks.
+        let big = "a".repeat(TICK_BYTES + 1024);
+        ledger
+            .push_output("a1", &attempt, Output::Text(big.clone()))
+            .await;
+        // Unstarted entry must NOT cause flush_durably to spin.
+        ledger.expect("a1", &unstarted, 1);
+        ledger
+            .push_output("a1", &unstarted, Output::Text("held".into()))
+            .await;
+
+        let count1 = Arc::new(AtomicUsize::new(0));
+        let count2 = Arc::new(AtomicUsize::new(0));
+        let fanout = FanOut(vec![
+            Arc::new(CountingObserver(count1.clone())),
+            Arc::new(SettlementBridge::new(ledger.clone())),
+            Arc::new(CountingObserver(count2.clone())),
+        ]);
+        fanout.flush_durably().await;
+
+        assert_eq!(count1.load(Ordering::SeqCst), 1);
+        assert_eq!(count2.load(Ordering::SeqCst), 1);
+        let persisted: String = daemon.read(|state| {
+            let mut items: Vec<&v1::TranscriptItem> = state
+                .rows::<v1::TranscriptItem>()
+                .values()
+                .filter(|item| item.turn_id == "turn-1")
+                .collect();
+            items.sort_by_key(|item| item.ordinal);
+            items
+                .into_iter()
+                .filter_map(|item| match &item.body {
+                    Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text.as_str()),
+                    _ => None,
+                })
+                .collect()
+        });
+        assert_eq!(persisted.len(), big.len());
+        daemon.shutdown();
     }
 }

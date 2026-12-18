@@ -216,6 +216,8 @@ pub struct WorkerSandboxSpec {
     pub scope_join: Option<ScopeJoin>,
     /// Argv run in front of bubblewrap that places itself in its own cgroup and gates the exec (S7 `__lane-shim`).
     pub launcher_prefix: Vec<OsString>,
+    /// Outermost supervisor argv (e.g. `akort-shim`) wrapped around scope-join, launcher_prefix, bwrap, or uncontained launches.
+    pub supervisor: Vec<OsString>,
 }
 
 /// What became of a launch's lease scope join; unset means the launch never attempted it.
@@ -299,6 +301,7 @@ impl WorkerSandboxSpec {
             inherited_fds: Vec::new(),
             scope_join: None,
             launcher_prefix: Vec::new(),
+            supervisor: Vec::new(),
         }
     }
 
@@ -379,6 +382,11 @@ impl WorkerSandboxSpec {
         prefix: impl IntoIterator<Item = impl Into<OsString>>,
     ) -> Self {
         self.launcher_prefix = prefix.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_supervisor(mut self, argv: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
+        self.supervisor = argv.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -1122,6 +1130,8 @@ struct ValidatedPaths {
     /// Agent-home writable dirs inside the state dir, bound after the worktree.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     rw_paths: Vec<PathBuf>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    agent_socket_dir: PathBuf,
     mcp_sock_path: Option<PathBuf>,
     egress_sock_path: Option<PathBuf>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1237,6 +1247,7 @@ fn validate_spec(
         ro_paths,
         allowed_rw_paths,
         rw_paths,
+        agent_socket_dir,
         mcp_sock_path,
         egress_sock_path,
         forwarder_bridge,
@@ -1583,14 +1594,23 @@ fn worker_mounts(paths: &ValidatedPaths) -> Result<Vec<Mount>, ContainmentError>
     mounts.extend(paths.forwarder_bridge.iter().cloned().map(Mount::RoBind));
     mounts.push(Mount::Bind(paths.worktree.clone()));
     mounts.extend(paths.rw_paths.iter().cloned().map(Mount::Bind));
-    let sockets: Vec<&PathBuf> = [&paths.mcp_sock_path, &paths.egress_sock_path]
+    let socket_grants: Vec<&PathBuf> = match (&paths.mcp_sock_path, &paths.egress_sock_path) {
+        // Both sockets granted: RO-bind their shared dir so a daemon restart rebinds new socket inodes cleanly.
+        (Some(mcp), Some(egress))
+            if mcp.parent() == Some(paths.agent_socket_dir.as_path())
+                && egress.parent() == Some(paths.agent_socket_dir.as_path()) =>
+        {
+            mounts.push(Mount::RoBind(paths.agent_socket_dir.clone()));
+            vec![&paths.agent_socket_dir]
+        }
+        (mcp, egress) => {
+            let sockets: Vec<&PathBuf> = [mcp, egress].into_iter().flatten().collect();
+            mounts.extend(sockets.iter().map(|socket| Mount::Bind((*socket).clone())));
+            sockets
+        }
+    };
+    let state_dir_grants: Vec<&PathBuf> = socket_grants
         .into_iter()
-        .flatten()
-        .collect();
-    mounts.extend(sockets.iter().map(|socket| Mount::Bind((*socket).clone())));
-    let state_dir_grants: Vec<&PathBuf> = sockets
-        .iter()
-        .copied()
         .chain(paths.rw_paths.iter())
         .collect();
     validate_mounts(&mounts, &paths.state_dir, &state_dir_grants)?;
@@ -1926,7 +1946,7 @@ fn spawn_bwrap_contained(
     let mut cmd = match &spec.scope_join {
         Some(join) => {
             mappings.push(map(scope_join_fd(join)?, SCOPE_JOIN_CHILD_FD));
-            let mut launcher = Command::new("/bin/sh");
+            let mut launcher = prefixed_command(&spec.supervisor, &[], OsStr::new("/bin/sh"));
             launcher
                 .arg("-c")
                 .arg(scope_join_launcher())
@@ -1935,7 +1955,11 @@ fn spawn_bwrap_contained(
                 .arg(&policy.bwrap_binary);
             launcher
         }
-        None => prefixed_command(&spec.launcher_prefix, policy.bwrap_binary.as_os_str()),
+        None => prefixed_command(
+            &spec.supervisor,
+            &spec.launcher_prefix,
+            policy.bwrap_binary.as_os_str(),
+        ),
     };
     cmd.env_clear()
         .args(&args)
@@ -1972,7 +1996,7 @@ fn spawn_uncontained(
     let inherited = inherited_fd(spec)?;
     #[cfg(not(unix))]
     let _ = inherited_fd(spec)?;
-    let mut cmd = prefixed_command(&spec.launcher_prefix, program);
+    let mut cmd = prefixed_command(&spec.supervisor, &spec.launcher_prefix, program);
     cmd.env_clear()
         .envs(env)
         .current_dir(&paths.worktree)
@@ -2040,15 +2064,16 @@ fn mark_inherited_fds_cloexec() {
     });
 }
 
-fn prefixed_command(prefix: &[OsString], program: &OsStr) -> Command {
-    match prefix.split_first() {
-        Some((launcher, rest)) => {
-            let mut cmd = Command::new(launcher);
-            cmd.args(rest).arg(program);
-            cmd
-        }
-        None => Command::new(program),
-    }
+fn prefixed_command(outer: &[OsString], inner: &[OsString], program: &OsStr) -> Command {
+    let mut argv = outer
+        .iter()
+        .chain(inner.iter())
+        .map(OsString::as_os_str)
+        .chain(std::iter::once(program));
+    let first = argv.next().expect("program is always present");
+    let mut cmd = Command::new(first);
+    cmd.args(argv);
+    cmd
 }
 
 /// [`spawn_contained`], then [`PendingLaunch::ready`].
@@ -2373,6 +2398,37 @@ mod tests {
         let egress_sock = fx.sock_dir.join("egress.sock");
         let _mcp = std::os::unix::net::UnixListener::bind(&mcp_sock).expect("bind mcp");
         let _egress = std::os::unix::net::UnixListener::bind(&egress_sock).expect("bind egress");
+        let spec = fx.spec(&fx.worktree).with_mcp_sock_path(&mcp_sock);
+        let mounts = plan(&ContainmentPolicy::new(), &spec).expect("valid spec");
+        let mut args = Vec::new();
+        append_mounts(&mut args, &mounts);
+
+        let sock_dir = std::fs::canonicalize(&fx.sock_dir).expect("canon sock dir");
+        let state_dir = std::fs::canonicalize(&fx.state_dir).expect("canon state dir");
+        let mcp = sock_dir.join("mcp.sock");
+        let egress = sock_dir.join("egress.sock");
+        assert!(args.windows(3).any(|w| w[0] == "--bind"
+            && w[1].as_os_str() == mcp.as_os_str()
+            && w[2].as_os_str() == mcp.as_os_str()));
+        for arg in &args {
+            let path = Path::new(arg);
+            assert!(path != sock_dir && path != state_dir && path != egress);
+            if path.starts_with(&state_dir) {
+                assert!(
+                    is_unix_socket(path),
+                    "non-socket state path mounted: {arg:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn socket_dir_bound_ro_when_both_sockets_granted() {
+        let fx = Fixture::new();
+        let mcp_sock = fx.sock_dir.join("mcp.sock");
+        let egress_sock = fx.sock_dir.join("egress.sock");
+        let _mcp = std::os::unix::net::UnixListener::bind(&mcp_sock).expect("bind mcp");
+        let _egress = std::os::unix::net::UnixListener::bind(&egress_sock).expect("bind egress");
         let spec = fx
             .spec(&fx.worktree)
             .with_mcp_sock_path(&mcp_sock)
@@ -2385,19 +2441,23 @@ mod tests {
 
         let sock_dir = std::fs::canonicalize(&fx.sock_dir).expect("canon sock dir");
         let state_dir = std::fs::canonicalize(&fx.state_dir).expect("canon state dir");
+        assert!(
+            args.windows(3).any(|w| w[0] == "--ro-bind"
+                && w[1].as_os_str() == sock_dir.as_os_str()
+                && w[2].as_os_str() == sock_dir.as_os_str()),
+            "expected --ro-bind for shared agent socket dir"
+        );
         for sock in [sock_dir.join("mcp.sock"), sock_dir.join("egress.sock")] {
-            assert!(args.windows(3).any(|w| w[0] == "--bind"
-                && w[1].as_os_str() == sock.as_os_str()
-                && w[2].as_os_str() == sock.as_os_str()));
+            assert!(
+                !args.iter().any(|arg| Path::new(arg) == sock),
+                "individual socket {sock:?} must not be mounted separately when dir is mounted"
+            );
         }
         for arg in &args {
             let path = Path::new(arg);
-            assert!(path != sock_dir && path != state_dir);
+            assert!(path != state_dir);
             if path.starts_with(&state_dir) {
-                assert!(
-                    is_unix_socket(path),
-                    "non-socket state path mounted: {arg:?}"
-                );
+                assert_eq!(path, sock_dir, "unexpected state path mounted: {arg:?}");
             }
         }
     }
@@ -3014,6 +3074,178 @@ mod tests {
         assert!(matches!(refused, Err(ContainmentError::JoinRefused { .. })));
         assert_eq!(join.outcome(), Some(JoinOutcome::Refused));
         assert!(!marker.exists(), "a refused launch must exec nothing");
+    }
+
+    #[tokio::test]
+    async fn supervisor_prefixes_bwrap_and_allows_scope_join() {
+        use std::os::unix::fs::PermissionsExt;
+        let policy = ContainmentPolicy::new();
+        if probe_containment_available(&policy).is_err() {
+            eprintln!("SKIPPED supervisor_prefixes_bwrap_and_allows_scope_join: bwrap unavailable");
+            return;
+        }
+        let fx = Fixture::new();
+        let sup_log = fx.root.join("sup.log");
+        let sup = fx.root.join("sup.sh");
+        std::fs::write(
+            &sup,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{}\"\nexec \"$@\"\n",
+                sup_log.display()
+            ),
+        )
+        .expect("write supervisor");
+        std::fs::set_permissions(&sup, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let marker_plain = fx.worktree.join("plain");
+        let spec_plain = fx.spec(&fx.worktree).with_supervisor([sup.as_os_str()]);
+        let script_plain = format!("touch {}", marker_plain.display());
+        let mut child = launch_contained(
+            &policy,
+            &spec_plain,
+            "/bin/sh",
+            &["-c", script_plain.as_str()],
+            SpawnIo::default(),
+        )
+        .expect("contained launch with supervisor");
+        assert_eq!(child.mode, ContainmentMode::Contained);
+        assert!(child.child.wait().await.expect("wait").success());
+        assert!(marker_plain.exists());
+
+        let (_procs_reader, procs) = std::io::pipe().expect("pipe");
+        let join = ScopeJoin::new(procs.into());
+        let marker_join = fx.worktree.join("joined");
+        let spec_join = fx
+            .spec(&fx.worktree)
+            .with_scope_join(Some(join.clone()))
+            .with_supervisor([sup.as_os_str()]);
+        let script_join = format!("touch {}", marker_join.display());
+        let mut child = launch_contained(
+            &policy,
+            &spec_join,
+            "/bin/sh",
+            &["-c", script_join.as_str()],
+            SpawnIo::default(),
+        )
+        .expect("contained launch with supervisor and scope join");
+        assert_eq!(child.mode, ContainmentMode::Contained);
+        assert_eq!(join.outcome(), Some(JoinOutcome::Joined));
+        assert!(child.child.wait().await.expect("wait").success());
+        assert!(marker_join.exists());
+
+        let logged = std::fs::read_to_string(&sup_log).expect("read sup log");
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(
+            lines,
+            vec![policy.bwrap_binary.to_string_lossy().as_ref(), "/bin/sh"],
+            "supervisor must wrap bwrap without scope_join and /bin/sh with scope_join"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervisor_prefixes_uncontained_launch() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new();
+        let sup_log = fx.root.join("sup-uncontained.log");
+        let sup = fx.root.join("sup.sh");
+        std::fs::write(
+            &sup,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" > \"{}\"\nexec \"$@\"\n",
+                sup_log.display()
+            ),
+        )
+        .expect("write supervisor");
+        std::fs::set_permissions(&sup, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let marker = fx.worktree.join("ran");
+        let policy = ContainmentPolicy::new()
+            .with_bwrap_binary("/nonexistent/bwrap")
+            .with_allow_uncontained_local_workers(true);
+        let spec = fx.spec(&fx.worktree).with_supervisor([sup.as_os_str()]);
+        let script = format!("touch {}", marker.display());
+        let mut child = launch_contained(
+            &policy,
+            &spec,
+            "/bin/sh",
+            &["-c", script.as_str()],
+            SpawnIo::default(),
+        )
+        .expect("uncontained launch with supervisor");
+        assert_eq!(child.mode, ContainmentMode::UncontainedOverride);
+        assert!(child.child.wait().await.expect("wait").success());
+        assert!(marker.exists());
+        assert_eq!(
+            std::fs::read_to_string(&sup_log).expect("sup log").trim(),
+            "/bin/sh"
+        );
+    }
+
+    #[tokio::test]
+    async fn contained_worker_resolves_a_rebound_mcp_socket() {
+        use std::os::unix::fs::MetadataExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let policy = ContainmentPolicy::new();
+        if probe_containment_available(&policy).is_err() {
+            eprintln!("SKIPPED contained_worker_resolves_a_rebound_mcp_socket: bwrap unavailable");
+            return;
+        }
+        let fx = Fixture::new();
+        let mcp_sock = fx.sock_dir.join("mcp.sock");
+        let egress_sock = fx.sock_dir.join("egress.sock");
+        let listener1 = std::os::unix::net::UnixListener::bind(&mcp_sock).expect("bind mcp 1");
+        let _egress = std::os::unix::net::UnixListener::bind(&egress_sock).expect("bind egress");
+        let ino1 = std::fs::symlink_metadata(&mcp_sock).expect("meta 1").ino();
+        let canon_mcp = std::fs::canonicalize(&fx.sock_dir)
+            .expect("canon sock dir")
+            .join("mcp.sock");
+        let spec = fx
+            .spec(&fx.worktree)
+            .with_mcp_sock_path(&mcp_sock)
+            .with_network_mode(NetworkMode::EgressProxy {
+                egress_sock_path: egress_sock.clone(),
+            });
+        let script = format!(
+            "ls -i '{}' | awk '{{print $1}}'; read _dummy; ls -i '{}' | awk '{{print $1}}'",
+            canon_mcp.display(),
+            canon_mcp.display()
+        );
+        let mut launched = launch_contained(
+            &policy,
+            &spec,
+            "/bin/sh",
+            &["-c", script.as_str()],
+            SpawnIo {
+                stdin: Stdio::piped(),
+                stdout: Stdio::piped(),
+                stderr: Stdio::piped(),
+            },
+        )
+        .expect("contained launch");
+        assert_eq!(launched.mode, ContainmentMode::Contained);
+        let mut stdin = launched.child.stdin.take().expect("stdin");
+        let mut stdout = BufReader::new(launched.child.stdout.take().expect("stdout"));
+
+        let mut line1 = String::new();
+        stdout.read_line(&mut line1).await.expect("first inode");
+        let seen1: u64 = line1.trim().parse().expect("parse first inode");
+        assert_eq!(seen1, ino1);
+
+        drop(listener1);
+        std::fs::rename(&mcp_sock, fx.root.join("old.sock")).expect("move old socket");
+        let _listener2 = std::os::unix::net::UnixListener::bind(&mcp_sock).expect("bind mcp 2");
+        let ino2 = std::fs::symlink_metadata(&mcp_sock).expect("meta 2").ino();
+
+        stdin.write_all(b"go\n").await.expect("signal worker");
+        stdin.flush().await.expect("flush");
+        let mut line2 = String::new();
+        stdout.read_line(&mut line2).await.expect("second inode");
+        let seen2: u64 = line2.trim().parse().expect("parse second inode");
+        assert_eq!(seen2, ino2);
+        assert_ne!(
+            seen1, seen2,
+            "rebound socket must resolve to the new inode inside bwrap"
+        );
+        assert!(launched.child.wait().await.expect("wait").success());
     }
 
     fn unused_join() -> ScopeJoin {
