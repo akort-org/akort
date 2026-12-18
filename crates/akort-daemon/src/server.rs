@@ -198,7 +198,7 @@ pub(crate) async fn read_docs_scoped<R: Send + 'static>(
     let project = daemon.read(|state| {
         crate::docs::project_for_target(state, Some(&target)).or_else(|| match &actor.kind {
             ActorKind::Agent { agent_id, .. } => crate::docs::project_for_agent(state, agent_id),
-            ActorKind::Owner | ActorKind::Device => None,
+            ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => None,
         })
     });
     target.project_id.clone_from(&project);
@@ -404,7 +404,7 @@ service! {
                     (None, Some(agent)) => crate::authz::cross_read::TranscriptTarget::Agent(agent),
                     _ => return Err(Status::invalid_argument("exactly one non-empty window.target.thread_id or window.target.entity_id is required")),
                 };
-                let page = crate::authz::cross_read::read_transcript_page(&self.daemon, &actor, target, bounds).await?;
+                let page = crate::authz::cross_read::read_transcript_page_for_window(&self.daemon, &actor, target, bounds, r.window.as_ref()).await?;
                 return Ok(Response::new(v1::ListTranscriptResponse { rows: page.rows, page: None, at: Some(page.at), next_after_ordinal: page.next_after_ordinal }));
             }
             let cut = self.daemon.cut();
@@ -700,8 +700,10 @@ service! {
             let allowed = self
                 .daemon
                 .read_visible(&actor, scope, move |s, viewer| {
-                    if authz::agent_mission(viewer.actor).is_none() {
-                        return true;
+                    match viewer.actor.kind {
+                        ActorKind::Bridge { .. } => return false,
+                        ActorKind::Owner | ActorKind::Device => return true,
+                        ActorKind::Agent { .. } => {}
                     }
                     s.get::<v1::MilestoneSummary>(&milestone_id)
                         .is_some_and(|ms| authz::agent_can_see_node(s, viewer, &ms.boundary_node_id))
@@ -948,18 +950,19 @@ service! {
         async fn mint_bridge_token(&self, request: Request<v1::MintBridgeTokenRequest>) -> Result<Response<v1::MintBridgeTokenResponse>, Status> {
             let actor = self.authenticate(&request).await?;
             self.gate(&request, &actor, Rpc::ExistingCommand)?;
-            self.daemon.mint_bridge_token(&actor, request.into_inner()).await.map(Response::new)
+            let ctx = conn_ctx(&request);
+            self.daemon.mint_bridge_token_from(&actor, &ctx, request.into_inner()).await.map(Response::new)
         }
         async fn list_tab_bindings(&self, request: Request<v1::ListTabBindingsRequest>) -> Result<Response<v1::ListTabBindingsResponse>, Status> {
             let actor = self.authenticate(&request).await?;
-            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            self.gate(&request, &actor, Rpc::BrowserRead)?;
             let r = request.into_inner();
             self.serves_environment(r.window.as_ref().and_then(|w| w.target.as_ref()))?;
             self.daemon.read_tab_bindings(&actor, r).await.map(Response::new)
         }
         async fn invoke_browser_tool(&self, request: Request<v1::BrowserToolRequest>) -> Result<Response<v1::BrowserToolResponse>, Status> {
             let actor = self.authenticate(&request).await?;
-            self.gate(&request, &actor, Rpc::ExistingCommand)?;
+            self.gate(&request, &actor, Rpc::BrowserCommand)?;
             let r = request.into_inner();
             self.serves_environment(r.target.as_ref())?;
             self.daemon.invoke_browser_tool(&actor, r).await.map(Response::new)
@@ -1251,7 +1254,10 @@ impl EventStreamService for AkortService {
         request: Request<tonic::Streaming<v1::ClientFrame>>,
     ) -> Result<Response<Self::SyncEventsStream>, Status> {
         let actor = self.authenticate(&request).await?;
-        if matches!(actor.kind, ActorKind::Agent { .. }) {
+        if matches!(
+            actor.kind,
+            ActorKind::Agent { .. } | ActorKind::Bridge { .. }
+        ) {
             return Err(Status::permission_denied(
                 "agents may not subscribe to raw SyncEvents",
             ));
@@ -1283,7 +1289,10 @@ impl AkortDaemon {
         actor: &Actor,
         request: v1::ResumeAllRequest,
     ) -> Result<v1::ResumeAllResponse, Status> {
-        if matches!(actor.kind, ActorKind::Agent { .. }) {
+        if matches!(
+            actor.kind,
+            ActorKind::Agent { .. } | ActorKind::Bridge { .. }
+        ) {
             return Err(Status::permission_denied(
                 "agent actors may not invoke ResumeAll",
             ));
@@ -1385,43 +1394,7 @@ pub async fn serve_with_shutdown(
 pub async fn bind_uds(
     socket_path: &std::path::Path,
 ) -> Result<tokio::net::UnixListener, crate::DaemonError> {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    match std::fs::symlink_metadata(socket_path) {
-        Ok(meta) => {
-            if meta.file_type().is_socket() {
-                match std::os::unix::net::UnixStream::connect(socket_path) {
-                    Ok(_) => {
-                        return Err(crate::DaemonError::Invalid(format!(
-                            "unix socket {} is already active",
-                            socket_path.display()
-                        )));
-                    }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                        ) =>
-                    {
-                        std::fs::remove_file(socket_path)?;
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            } else {
-                return Err(crate::DaemonError::Invalid(format!(
-                    "refusing to unlink non-socket path {}",
-                    socket_path.display()
-                )));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let listener = tokio::net::UnixListener::bind(socket_path)?;
-    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    crate::ipc::bind_local_uds(socket_path).await
 }
 
 #[cfg(unix)]
@@ -1441,6 +1414,69 @@ pub async fn serve_unix_listener_with_shutdown(
     }
     served?;
     Ok(())
+}
+
+#[cfg(windows)]
+pub async fn serve_named_pipe_with_shutdown(
+    listener: crate::ipc::NamedPipeListener,
+    daemon: Arc<AkortDaemon>,
+    shutdown: impl std::future::Future<Output = ()> + Send,
+) -> Result<(), crate::DaemonError> {
+    let scoped_worker = daemon.try_spawn_configured_outbox_worker();
+    let (incoming, fatal_rx) = listener.into_incoming_with_errors();
+    let served = serve_until_fatal(
+        crate::router(daemon).serve_with_incoming_shutdown(incoming, shutdown),
+        fatal_rx,
+    )
+    .await;
+    if let Some((stop_tx, handle)) = scoped_worker {
+        stop_tx.send_replace(true);
+        let _ = handle.await;
+    }
+    served
+}
+
+/// Resolves on a fatal accept error without waiting for graceful drain, which an open stream can hold forever.
+#[cfg(any(windows, test))]
+async fn serve_until_fatal<S>(
+    serve: S,
+    fatal_rx: tokio::sync::oneshot::Receiver<std::io::Error>,
+) -> Result<(), crate::DaemonError>
+where
+    S: std::future::Future<Output = Result<(), tonic::transport::Error>>,
+{
+    tokio::select! {
+        biased;
+        Ok(fatal) = fatal_rx => Err(crate::DaemonError::Io(fatal)),
+        served = serve => served.map_err(crate::DaemonError::from),
+    }
+}
+
+#[cfg(test)]
+mod fatal_tests {
+    #[tokio::test]
+    async fn a_fatal_accept_error_ends_serving_while_a_stream_holds_drain_open() {
+        let (fatal_tx, fatal_rx) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(super::serve_until_fatal(std::future::pending(), fatal_rx));
+        fatal_tx
+            .send(std::io::Error::other("pipe rollover failed"))
+            .expect("fatal sent");
+        match serving.await.expect("serve task") {
+            Err(crate::DaemonError::Io(error)) => {
+                assert_eq!(error.to_string(), "pipe rollover failed");
+            }
+            other => panic!("expected the fatal io error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_fatal_sender_leaves_serving_to_the_server() {
+        let (fatal_tx, fatal_rx) = tokio::sync::oneshot::channel::<std::io::Error>();
+        drop(fatal_tx);
+        super::serve_until_fatal(std::future::ready(Ok(())), fatal_rx)
+            .await
+            .expect("clean serve result");
+    }
 }
 
 #[cfg(unix)]
@@ -1957,6 +1993,109 @@ mod tests {
             .await
             .expect_err("authenticated under the replaced key");
         assert_eq!(stale.code(), tonic::Code::PermissionDenied);
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bounded_list_transcript_honours_the_requested_read_cut() {
+        let dir = std::env::temp_dir().join(format!(
+            "akort-transcript-cut-{}",
+            &uuid::Uuid::now_v7().simple().to_string()[..12]
+        ));
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&dir)
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .expect("open daemon");
+        let service = AkortService::new(daemon.clone());
+        let read = |at: Option<v1::Cursor>| {
+            let mut request = Request::new(v1::ListTranscriptRequest {
+                window: Some(v1::Window {
+                    target: Some(v1::Target {
+                        thread_id: Some(ids::THREAD_COORDINATOR.into()),
+                        ..Default::default()
+                    }),
+                    at,
+                    ..Default::default()
+                }),
+                bounds: Some(v1::TranscriptReadBounds {
+                    start: Some(v1::transcript_read_bounds::Start::Tail(5)),
+                    ..Default::default()
+                }),
+            });
+            request
+                .extensions_mut()
+                .insert(ConnCtx::from_peer_transport(PeerTransport::UnixSocket));
+            request.metadata_mut().insert(
+                CREDENTIAL_HEADER,
+                MetadataValue::try_from(daemon.owner_session_token()).expect("metadata"),
+            );
+            MissionService::list_transcript(&service, request)
+        };
+        let pinned = read(None)
+            .await
+            .expect("unpinned bounded read")
+            .into_inner()
+            .at
+            .expect("bounded read returns its cut");
+        read(Some(pinned.clone()))
+            .await
+            .expect("the cut a prior response returned is honoured");
+        for (label, at) in [
+            (
+                "stale epoch",
+                v1::Cursor {
+                    stream_epoch: format!("{}-old", pinned.stream_epoch),
+                    ..pinned.clone()
+                },
+            ),
+            (
+                "future cursor",
+                v1::Cursor {
+                    cursor: pinned.cursor + 1,
+                    ..pinned.clone()
+                },
+            ),
+        ] {
+            let refused = read(Some(at)).await.expect_err(label);
+            assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{label}");
+            assert_eq!(refused.message(), "SNAPSHOT_EXPIRED", "{label}");
+        }
+
+        // An out-of-band commit stands in for one SQLite holds before the writer publishes its head.
+        let committed = pinned.cursor + 1;
+        rusqlite::Connection::open(&daemon.store.path)
+            .expect("side connection")
+            .execute(
+                "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, body) VALUES (?1, ?2, ?3, ?4, 'test', 'test', x'')",
+                rusqlite::params![
+                    pinned.environment_id,
+                    pinned.stream_epoch,
+                    committed as i64,
+                    uuid::Uuid::now_v7().to_string()
+                ],
+            )
+            .expect("commit past the published head");
+        assert_eq!(daemon.cut().head, pinned.cursor, "in-memory head lags");
+        let lagging = read(Some(v1::Cursor {
+            cursor: committed,
+            ..pinned.clone()
+        }))
+        .await
+        .expect("a cursor committed in SQLite is honoured despite the lagging head")
+        .into_inner()
+        .at
+        .expect("cut");
+        assert_eq!(lagging.cursor, committed);
+        let refused = read(Some(v1::Cursor {
+            cursor: committed + 1,
+            ..pinned.clone()
+        }))
+        .await
+        .expect_err("still a future cursor against the pinned SQL cut");
+        assert_eq!(refused.message(), "SNAPSHOT_EXPIRED");
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

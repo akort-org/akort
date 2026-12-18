@@ -32,7 +32,8 @@ const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] 
 [--forge-token github=env:NAME|file:/abs]... \
 [--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
 [--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
-[--mesh-lanes [--mesh-work-root <dir>]] [--allow-insecure-plaintext-remote]";
+[--mesh-lanes [--mesh-work-root <dir>]] [--allow-insecure-plaintext-remote]\n\
+The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.";
 
 #[cfg(not(feature = "dev-insecure-plaintext"))]
 const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--listen-tls 0.0.0.0:50443] [--seed-atlas] \
@@ -43,7 +44,8 @@ const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] 
 [--forge-token github=env:NAME|file:/abs]... \
 [--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
 [--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
-[--mesh-lanes [--mesh-work-root <dir>]]";
+[--mesh-lanes [--mesh-work-root <dir>]]\n\
+The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.";
 
 /// Path-list (`:`-separated on unix) of `<id>=<dir>` entries, merged with `--workspace`.
 const WORKSPACES_ENV: &str = "AKORT_WORKSPACES";
@@ -183,6 +185,108 @@ async fn drain_boot_failure(
     let _ = mesh_sweep.await;
 }
 
+/// Removes the socket files it holds when dropped, so every exit after a bind cleans them up.
+#[derive(Default)]
+struct SocketFiles(Vec<PathBuf>);
+
+impl Drop for SocketFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Every listener akortd serves; bound before any pre-boot task starts, so a bind failure has nothing to drain.
+struct Listeners {
+    #[cfg(unix)]
+    uds: (PathBuf, tokio::net::UnixListener),
+    #[cfg(unix)]
+    mcp_uds: (PathBuf, tokio::net::UnixListener),
+    #[cfg(windows)]
+    pipe: akort_daemon::ipc::NamedPipeListener,
+    tcp: Option<(tokio::net::TcpListener, SocketAddr)>,
+    tls: Option<(tokio::net::TcpListener, SocketAddr)>,
+    sockets: SocketFiles,
+}
+
+async fn bind_listeners(
+    daemon: &AkortDaemon,
+    state_dir: &std::path::Path,
+    listen: Option<SocketAddr>,
+    listen_tls: Option<SocketAddr>,
+) -> Result<Listeners, String> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut sockets = SocketFiles::default();
+    #[cfg(unix)]
+    let uds = {
+        let path = state_dir.join(akort_daemon::daemon::UNIX_SOCKET_FILE);
+        let listener = akort_daemon::server::bind_uds(&path)
+            .await
+            .map_err(|error| format!("cannot bind unix socket {}: {error}", path.display()))?;
+        sockets.0.push(path.clone());
+        (path, listener)
+    };
+    #[cfg(unix)]
+    let mcp_uds = {
+        let path = state_dir.join(akort_daemon::mcp::MCP_SOCKET_FILE);
+        let listener = akort_daemon::mcp::bind_mcp_uds(&path)
+            .await
+            .map_err(|error| format!("cannot bind MCP unix socket {}: {error}", path.display()))?;
+        sockets.0.push(path.clone());
+        (path, listener)
+    };
+    #[cfg(windows)]
+    let pipe = {
+        let _ = state_dir;
+        akort_daemon::ipc::NamedPipeListener::bind_current_user()
+            .map_err(|error| format!("cannot bind the owner named pipe: {error}"))?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let _ = state_dir;
+    let tcp = match listen {
+        Some(addr) => {
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|error| format!("cannot listen on {addr}: {error}"))?;
+            let bound = listener
+                .local_addr()
+                .map_err(|error| format!("cannot read listener address: {error}"))?;
+            daemon
+                .check_plaintext_listener(bound)
+                .map_err(|error| error.to_string())?;
+            Some((listener, bound))
+        }
+        None => None,
+    };
+    let tls = match listen_tls {
+        Some(addr) => {
+            let bound = async {
+                let listener = tokio::net::TcpListener::bind(addr).await?;
+                let bound = listener.local_addr()?;
+                Ok::<_, std::io::Error>((listener, bound))
+            };
+            Some(
+                bound
+                    .await
+                    .map_err(|error| format!("cannot listen for TLS on {addr}: {error}"))?,
+            )
+        }
+        None => None,
+    };
+    Ok(Listeners {
+        #[cfg(unix)]
+        uds,
+        #[cfg(unix)]
+        mcp_uds,
+        #[cfg(windows)]
+        pipe,
+        tcp,
+        tls,
+        sockets,
+    })
+}
+
 /// A startup check that `dir` is a real (not symlinked) writable cgroup v2 directory this process may delegate leases into.
 #[cfg(target_os = "linux")]
 fn probe_cgroup_delegation(dir: &std::path::Path) -> Result<(), String> {
@@ -294,10 +398,19 @@ fn route_endpoint_entry(raw: &str) -> Result<(String, AccountEndpoint), String> 
     ))
 }
 
-/// Production adapter configs rooted at the daemon's (absolute) state dir; adapters missing required config refuse launches.
+/// Resolves a relative `--state-dir` once against the cwd, lexically, so symlinks and Win32-trimmed names stay visible to the verifier.
+fn absolute_state_dir(state_dir: PathBuf) -> Result<PathBuf, String> {
+    if state_dir.is_absolute() {
+        return Ok(state_dir);
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|error| format!("--state-dir {}: {error}", state_dir.display()))?;
+    Ok(cwd.join(state_dir))
+}
+
+/// Production adapter configs rooted at the daemon's absolute state dir; adapters missing required config refuse launches.
 fn adapter_configs(args: &Args) -> Result<AdapterConfigs, String> {
-    let state_dir = std::path::absolute(&args.state_dir)
-        .map_err(|error| format!("--state-dir {}: {error}", args.state_dir.display()))?;
+    let state_dir = &args.state_dir;
     let mut configs = AdapterConfigs::default();
     configs.claude.state_dir = Some(state_dir.clone());
     configs.claude.mcp_bridge = args.mcp_bridge.clone();
@@ -540,11 +653,6 @@ fn parse(
             "--coord-operator-pub, --coord-generic-wake and --coord-ca need --coord-url".into(),
         );
     }
-    #[cfg(not(unix))]
-    let listen = match listen {
-        Some(addr) => Some(addr),
-        None => Some("127.0.0.1:50051".parse().map_err(|e| format!("{e}"))?),
-    };
     let mcp_bridge = match (bridge_command, bridge_args.is_empty()) {
         (Some(command), _) => Some(McpBridge {
             command,
@@ -556,7 +664,9 @@ fn parse(
     Ok(Args {
         listen,
         listen_tls,
-        state_dir: state_dir.ok_or_else(|| format!("--state-dir is required\n{USAGE}"))?,
+        state_dir: absolute_state_dir(
+            state_dir.ok_or_else(|| format!("--state-dir is required\n{USAGE}"))?,
+        )?,
         seed_atlas,
         environment_id,
         environment_name,
@@ -612,13 +722,58 @@ async fn main() -> ExitCode {
             "no --mcp-bridge / {MCP_BRIDGE_ENV} and no {BRIDGE_BINARY} next to akortd: claude sessions refuse to launch"
         );
     }
+    match run(args, adapter_configs).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(StartupError::Usage(message)) => {
+            eprintln!("{message}");
+            ExitCode::from(2)
+        }
+        Err(StartupError::Failed(message)) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[derive(Debug)]
+enum StartupError {
+    Usage(String),
+    Failed(String),
+}
+
+/// First listener error; recording it stops every sibling listener so they drain before `run` returns it.
+struct ListenerFailure {
+    stop: Arc<tokio::sync::watch::Sender<bool>>,
+    first: std::sync::Mutex<Option<akort_daemon::error::DaemonError>>,
+}
+
+impl ListenerFailure {
+    async fn guard(
+        &self,
+        listener: impl Future<Output = Result<(), akort_daemon::error::DaemonError>>,
+    ) {
+        if let Err(error) = listener.await {
+            self.first
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert(error);
+            self.stop.send_replace(true);
+        }
+    }
+
+    fn take(&self) -> Option<akort_daemon::error::DaemonError> {
+        self.first
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+async fn run(args: Args, adapter_configs: AdapterConfigs) -> Result<(), StartupError> {
     let workspaces =
         match akort_daemon::harness::workspace::WorkspaceResolver::new(args.workspaces.clone()) {
             Ok(resolver) => std::sync::Arc::new(resolver.with_state_dir(&args.state_dir)),
-            Err(error) => {
-                eprintln!("akortd: {error}");
-                return ExitCode::from(2);
-            }
+            Err(error) => return Err(StartupError::Usage(format!("akortd: {error}"))),
         };
     let mut config = DaemonConfig::new(&args.state_dir)
         .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers)
@@ -629,8 +784,9 @@ async fn main() -> ExitCode {
     }
     if let Some(root) = args.mesh_work_root.clone() {
         if !args.mesh_lanes {
-            eprintln!("--mesh-work-root needs --mesh-lanes");
-            return ExitCode::from(2);
+            return Err(StartupError::Usage(
+                "--mesh-work-root needs --mesh-lanes".into(),
+            ));
         }
         config = config.with_mesh_work_root(root);
     }
@@ -655,41 +811,48 @@ async fn main() -> ExitCode {
     let daemon = match AkortDaemon::open(config) {
         Ok(daemon) => daemon,
         Err(error) => {
-            eprintln!("akortd: cannot open {}: {error}", args.state_dir.display());
-            return ExitCode::FAILURE;
+            return Err(StartupError::Failed(format!(
+                "akortd: cannot open {}: {error}",
+                args.state_dir.display()
+            )));
         }
     };
-    let _mesh_lanes = if args.mesh_lanes {
-        use akort_daemon::mesh::dispatch::{MeshLanesConfig, boot_mesh_lanes};
-        match boot_mesh_lanes(&daemon, MeshLanesConfig::production()).await {
-            Ok(lanes) => Some(lanes),
-            Err(error) => {
-                eprintln!("--mesh-lanes: {error}");
-                daemon.shutdown();
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        None
-    };
-
-    let mesh_sweep = akort_daemon::mesh::host_keys::start(&daemon);
     let coord_config = match args.coord.config() {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("akortd: cannot start Mode 2: {error}");
             daemon.shutdown();
-            return ExitCode::FAILURE;
+            return Err(StartupError::Failed(format!(
+                "akortd: cannot start Mode 2: {error}"
+            )));
         }
     };
     let mcp_authority = match akort_daemon::mcp::McpTokenAuthority::new() {
         Ok(authority) => std::sync::Arc::new(authority),
         Err(error) => {
-            eprintln!("akortd: cannot initialize MCP token authority: {error}");
             daemon.shutdown();
-            return ExitCode::FAILURE;
+            return Err(StartupError::Failed(format!(
+                "akortd: cannot initialize MCP token authority: {error}"
+            )));
         }
     };
+    let Listeners {
+        #[cfg(unix)]
+            uds: (socket_path, uds_listener),
+        #[cfg(unix)]
+            mcp_uds: (mcp_socket_path, mcp_uds_listener),
+        #[cfg(windows)]
+            pipe: pipe_listener,
+        tcp: tcp_listener,
+        tls: tls_listener,
+        sockets,
+    } = match bind_listeners(&daemon, &args.state_dir, args.listen, args.listen_tls).await {
+        Ok(listeners) => listeners,
+        Err(message) => {
+            daemon.shutdown();
+            return Err(StartupError::Failed(format!("akortd: {message}")));
+        }
+    };
+    let mesh_sweep = akort_daemon::mesh::host_keys::start(&daemon);
     let mcp_pool = akort_daemon::mcp::ExternalMcpPool::with_config(
         akort_daemon::mcp::ExternalPoolConfig::from_daemon(&daemon)
             .with_workspaces(workspaces.clone()),
@@ -802,106 +965,11 @@ async fn main() -> ExitCode {
     );
     let mcp_drain_consumer =
         akort_daemon::harness::spawn_mcp_drain_consumer(daemon.clone(), mcp_gateway.pool().clone());
-    #[cfg(unix)]
-    let (socket_path, uds_listener) = {
-        let path = args.state_dir.join(akort_daemon::daemon::UNIX_SOCKET_FILE);
-        match akort_daemon::server::bind_uds(&path).await {
-            Ok(listener) => (path, listener),
-            Err(error) => {
-                eprintln!(
-                    "akortd: cannot bind unix socket {}: {error}",
-                    path.display()
-                );
-                daemon.shutdown();
-                return ExitCode::FAILURE;
-            }
-        }
-    };
-    #[cfg(unix)]
-    let (mcp_socket_path, mcp_uds_listener) = {
-        let path = args.state_dir.join(akort_daemon::mcp::MCP_SOCKET_FILE);
-        match akort_daemon::mcp::bind_mcp_uds(&path).await {
-            Ok(listener) => (path, listener),
-            Err(error) => {
-                eprintln!(
-                    "akortd: cannot bind MCP unix socket {}: {error}",
-                    path.display()
-                );
-                let _ = std::fs::remove_file(&socket_path);
-                daemon.shutdown();
-                return ExitCode::FAILURE;
-            }
-        }
-    };
-    let tcp_listener = match args.listen {
-        Some(addr) => {
-            let listener = match tokio::net::TcpListener::bind(addr).await {
-                Ok(listener) => listener,
-                Err(error) => {
-                    eprintln!("akortd: cannot listen on {addr}: {error}");
-                    #[cfg(unix)]
-                    {
-                        let _ = std::fs::remove_file(&socket_path);
-                        let _ = std::fs::remove_file(&mcp_socket_path);
-                    }
-                    daemon.shutdown();
-                    return ExitCode::FAILURE;
-                }
-            };
-            let bound = match listener.local_addr() {
-                Ok(bound) => bound,
-                Err(error) => {
-                    eprintln!("akortd: cannot read listener address: {error}");
-                    #[cfg(unix)]
-                    {
-                        let _ = std::fs::remove_file(&socket_path);
-                        let _ = std::fs::remove_file(&mcp_socket_path);
-                    }
-                    daemon.shutdown();
-                    return ExitCode::FAILURE;
-                }
-            };
-            if let Err(error) = daemon.check_plaintext_listener(bound) {
-                eprintln!("akortd: {error}");
-                #[cfg(unix)]
-                {
-                    let _ = std::fs::remove_file(&socket_path);
-                    let _ = std::fs::remove_file(&mcp_socket_path);
-                }
-                daemon.shutdown();
-                return ExitCode::FAILURE;
-            }
-            Some((listener, bound))
-        }
-        None => None,
-    };
-    let tls_listener = match args.listen_tls {
-        Some(addr) => {
-            let bound = async {
-                let listener = tokio::net::TcpListener::bind(addr).await?;
-                let bound = listener.local_addr()?;
-                Ok::<_, std::io::Error>((listener, bound))
-            };
-            match bound.await {
-                Ok(bound) => Some(bound),
-                Err(error) => {
-                    eprintln!("akortd: cannot listen for TLS on {addr}: {error}");
-                    #[cfg(unix)]
-                    {
-                        let _ = std::fs::remove_file(&socket_path);
-                        let _ = std::fs::remove_file(&mcp_socket_path);
-                    }
-                    daemon.shutdown();
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
-        None => None,
-    };
     let tls_note = tls_listener
         .as_ref()
         .map(|(_, bound)| format!(" listen_tls={bound}"))
         .unwrap_or_default();
+    let mut mesh_lanes = None;
     let boot = async {
         let recovered_moves = akort_daemon::routing::accounts::recover_moves_async(&daemon)
             .await
@@ -930,6 +998,15 @@ async fn main() -> ExitCode {
                 .await
                 .map_err(|error| format!("forge token provisioning failed: {error}"))?;
         }
+        // The last gate: any earlier boot failure leaves no dispatcher running; Mode 2's failure stops it via shutdown.
+        if args.mesh_lanes {
+            use akort_daemon::mesh::dispatch::{MeshLanesConfig, boot_mesh_lanes};
+            mesh_lanes = Some(
+                boot_mesh_lanes(&daemon, MeshLanesConfig::production())
+                    .await
+                    .map_err(|error| format!("--mesh-lanes: {error}"))?,
+            );
+        }
         tracing::info!(
             adopted,
             settled = settled.len(),
@@ -945,16 +1022,12 @@ async fn main() -> ExitCode {
         akort_daemon::mesh::coord_tunnel::start,
     )
     .await;
+    let _mesh_lanes = mesh_lanes;
     // Held for the daemon's lifetime: dropping the handle turns Mode 2 off.
     let _mode2 = match started {
         Ok(mode2) => mode2,
         Err(message) => {
-            eprintln!("akortd: {message}");
-            #[cfg(unix)]
-            {
-                let _ = std::fs::remove_file(&socket_path);
-                let _ = std::fs::remove_file(&mcp_socket_path);
-            }
+            drop(sockets);
             drain_boot_failure(
                 &daemon,
                 &hibernator,
@@ -964,7 +1037,7 @@ async fn main() -> ExitCode {
                 mesh_sweep,
             )
             .await;
-            return ExitCode::FAILURE;
+            return Err(StartupError::Failed(format!("akortd: {message}")));
         }
     };
     let outbox_worker = akort_daemon::harness::runner::spawn_outbox_worker(
@@ -1001,43 +1074,35 @@ async fn main() -> ExitCode {
     if outbox_worker.is_none() {
         tracing::warn!("agent outbox worker already active; not starting the pool runner");
     }
+    let mut ready = format!(
+        "akortd ready environment={} epoch={}",
+        daemon.environment_id(),
+        daemon.stream_epoch()
+    );
     #[cfg(unix)]
-    match &tcp_listener {
-        Some((_, bound)) => println!(
-            "akortd ready environment={} epoch={} socket={} mcp_socket={} listen={bound}{tls_note}",
-            daemon.environment_id(),
-            daemon.stream_epoch(),
-            socket_path.display(),
-            mcp_socket_path.display()
-        ),
-        None => println!(
-            "akortd ready environment={} epoch={} socket={} mcp_socket={}{tls_note}",
-            daemon.environment_id(),
-            daemon.stream_epoch(),
-            socket_path.display(),
-            mcp_socket_path.display()
-        ),
+    ready.push_str(&format!(
+        " socket={} mcp_socket={}",
+        socket_path.display(),
+        mcp_socket_path.display()
+    ));
+    #[cfg(windows)]
+    ready.push_str(&format!(" pipe={}", pipe_listener.name()));
+    if let Some((_, bound)) = &tcp_listener {
+        ready.push_str(&format!(" listen={bound}"));
     }
-    #[cfg(not(unix))]
-    match &tcp_listener {
-        Some((_, bound)) => println!(
-            "akortd ready environment={} epoch={} listen={bound}{tls_note}",
-            daemon.environment_id(),
-            daemon.stream_epoch()
-        ),
-        None => println!(
-            "akortd ready environment={} epoch={}{tls_note}",
-            daemon.environment_id(),
-            daemon.stream_epoch()
-        ),
-    }
+    println!("{ready}{tls_note}");
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stop_tx = Arc::new(stop_tx);
+    let failure = ListenerFailure {
+        stop: stop_tx.clone(),
+        first: std::sync::Mutex::new(None),
+    };
     let hibernation_task = hibernator.clone().spawn_until(stop_rx.clone());
     let signal_task = tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
         tracing::info!("shutdown requested");
-        let _ = stop_tx.send(true);
+        stop_tx.send_replace(true);
     });
 
     let mut stop_seen = stop_rx.clone();
@@ -1078,15 +1143,35 @@ async fn main() -> ExitCode {
             mcp_gateway.clone(),
             stopped(stop_rx.clone()),
         );
-        tokio::try_join!(uds_fut, mcp_fut, tcp_fut, tls_fut).map(|((), (), (), ())| ())
+        tokio::join!(
+            failure.guard(uds_fut),
+            failure.guard(mcp_fut),
+            failure.guard(tcp_fut),
+            failure.guard(tls_fut)
+        );
     };
-    #[cfg(not(unix))]
-    let serve = async { tokio::try_join!(tcp_fut, tls_fut).map(|((), ())| ()) };
+    #[cfg(windows)]
+    let serve = async {
+        let pipe_fut = akort_daemon::server::serve_named_pipe_with_shutdown(
+            pipe_listener,
+            daemon.clone(),
+            stopped(stop_rx.clone()),
+        );
+        tokio::join!(
+            failure.guard(pipe_fut),
+            failure.guard(tcp_fut),
+            failure.guard(tls_fut)
+        );
+    };
+    #[cfg(not(any(unix, windows)))]
+    let serve = async {
+        tokio::join!(failure.guard(tcp_fut), failure.guard(tls_fut));
+    };
     tokio::pin!(serve);
 
     let finished = tokio::select! {
-        served = &mut serve => Some(served),
-        _ = stop_seen.wait_for(|v| *v) => None,
+        () = &mut serve => true,
+        _ = stop_seen.wait_for(|v| *v) => false,
     };
     let now = tokio::time::Instant::now();
     akort_daemon::harness::runner::shutdown_dispatch(
@@ -1100,25 +1185,15 @@ async fn main() -> ExitCode {
     let pool_down = mcp_gateway
         .pool()
         .shutdown(tokio::time::Instant::now() + POOL_SHUTDOWN);
-    let served = match finished {
-        Some(served) => {
-            pool_down.await;
-            served
+    if finished {
+        pool_down.await;
+    } else {
+        let (_, bounded) = tokio::join!(pool_down, tokio::time::timeout(SERVER_DRAIN, &mut serve));
+        if bounded.is_err() {
+            tracing::warn!("servers did not drain in time; shutting down anyway");
         }
-        None => {
-            let (_, bounded) =
-                tokio::join!(pool_down, tokio::time::timeout(SERVER_DRAIN, &mut serve));
-            bounded.unwrap_or_else(|_| {
-                tracing::warn!("servers did not drain in time; shutting down anyway");
-                Ok(())
-            })
-        }
-    };
-    #[cfg(unix)]
-    {
-        let _ = std::fs::remove_file(&socket_path);
-        let _ = std::fs::remove_file(&mcp_socket_path);
     }
+    drop(sockets);
 
     signal_task.abort();
     let _ = signal_task.await;
@@ -1133,12 +1208,9 @@ async fn main() -> ExitCode {
         pr_sync_task
     );
     let _ = mesh_sweep.await;
-    match served {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("akortd: {error}");
-            ExitCode::FAILURE
-        }
+    match failure.take() {
+        None => Ok(()),
+        Some(error) => Err(StartupError::Failed(format!("akortd: {error}"))),
     }
 }
 
@@ -1600,6 +1672,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn without_listen_the_local_api_is_ipc_only() {
+        let parsed = parse(args(&["--state-dir", "/s"]), no_env).unwrap();
+        assert_eq!(parsed.listen, None, "no implicit loopback TCP listener");
+        assert_eq!(parsed.listen_tls, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listener_failure_starts_nothing_and_leaves_no_socket_files() {
+        let dir = PathBuf::from("/tmp").join(format!(
+            "akortd-listen-{}",
+            &uuid::Uuid::now_v7().simple().to_string()[20..]
+        ));
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
+        let sockets = [
+            dir.join(akort_daemon::daemon::UNIX_SOCKET_FILE),
+            dir.join(akort_daemon::mcp::MCP_SOCKET_FILE),
+        ];
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = occupied.local_addr().unwrap();
+        for (label, listen, listen_tls) in [
+            (
+                "non-loopback plaintext",
+                Some("0.0.0.0:0".parse().unwrap()),
+                None,
+            ),
+            ("TCP bind", Some(taken), None),
+            ("TLS bind", None, Some(taken)),
+        ] {
+            let failed = bind_listeners(&daemon, &dir, listen, listen_tls).await;
+            assert!(failed.is_err(), "{label}");
+            for path in &sockets {
+                assert!(!path.exists(), "{label} left {}", path.display());
+            }
+        }
+        let listeners = bind_listeners(&daemon, &dir, Some("127.0.0.1:0".parse().unwrap()), None)
+            .await
+            .expect("a failed attempt holds nothing, so a retry binds");
+        assert!(sockets.iter().all(|path| path.exists()));
+        drop(listeners);
+        assert!(sockets.iter().all(|path| !path.exists()));
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_fails_on_a_listener_bind_and_leaves_nothing_running() {
+        let dir = PathBuf::from("/tmp").join(format!(
+            "akortd-run-listen-{}",
+            &uuid::Uuid::now_v7().simple().to_string()[20..]
+        ));
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = occupied.local_addr().unwrap().to_string();
+        let state_dir = dir.to_string_lossy().into_owned();
+        let parsed = parse(
+            args(&["--state-dir", &state_dir, "--listen", &taken]),
+            no_env,
+        )
+        .expect("parse");
+        let configs = adapter_configs(&parsed).expect("adapter configs");
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let alive_before = metrics.num_alive_tasks();
+        let failed = run(parsed, configs).await;
+        assert!(
+            matches!(&failed, Err(StartupError::Failed(message)) if message.contains("cannot listen")),
+            "{failed:?}"
+        );
+        assert_eq!(
+            metrics.num_alive_tasks(),
+            alive_before,
+            "a listener failure leaves no pre-boot task alive"
+        );
+        for file in [
+            akort_daemon::daemon::UNIX_SOCKET_FILE,
+            akort_daemon::mcp::MCP_SOCKET_FILE,
+        ] {
+            assert!(!dir.join(file).exists(), "run left {file}");
+        }
+        // Reopening proves the failed run released the state lock with no pre-boot task holding the daemon.
+        let reopened = AkortDaemon::open(DaemonConfig::new(&dir)).expect("state released");
+        reopened.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     struct CountingConnector(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
     impl akort_daemon::mesh::coord_tunnel::TunnelConnector for CountingConnector {
@@ -1756,6 +1914,7 @@ mod tests {
         assert!(route_endpoint_entry("acct=http://[::1]:8080").is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_explicit_bridge_path_is_canonical_and_serves_stdio_like_the_sibling_default() {
         let dir = std::env::temp_dir().join(format!("akortd-explicit-{}", std::process::id()));
@@ -1816,6 +1975,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_delegated_cgroup_subtree_is_probed_at_startup() {
         assert!(probe_cgroup_delegation(std::path::Path::new("/nonexistent/akort")).is_err());
@@ -1933,7 +2093,39 @@ mod tests {
         );
         let state_dir = configs.claude.state_dir.unwrap();
         assert!(state_dir.is_absolute() && state_dir.ends_with("rel/state"));
+        assert_eq!(
+            state_dir, parsed.state_dir,
+            "daemon and adapters share one path"
+        );
         assert!(!configs.claude.containment.allow_uncontained_local_workers);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_state_dir_is_joined_to_the_cwd_without_following_links() {
+        let cwd = std::env::current_dir().unwrap();
+        let root = std::env::temp_dir().join(format!("akortd-rel-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", root.join("link")).unwrap();
+        let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+        let relative = up.join(root.strip_prefix("/").unwrap()).join("link");
+        let parsed = parse(args(&["--state-dir", relative.to_str().unwrap()]), no_env).unwrap();
+        assert!(parsed.state_dir.is_absolute());
+        assert_eq!(
+            parsed.state_dir,
+            cwd.join(&relative),
+            "resolution stays lexical"
+        );
+        assert!(
+            parsed
+                .state_dir
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the symlink leaf is kept for the verifier to refuse"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::grpc::{
-    DEFAULT_DESKTOP_DEVICE_ID, DEFAULT_OWNER_ACTOR, GrpcAuth, UNIX_SOCKET_FILE, sibling_token_path,
-    unix_socket_path,
+    DEFAULT_DESKTOP_DEVICE_ID, DEFAULT_OWNER_ACTOR, GrpcAuth, UNIX_SOCKET_FILE, named_pipe_name,
+    sibling_token_path, unix_socket_path, windows_pipe_name_for_sid,
 };
 use crate::mesh::{
     CoordPeer, MeshError, MeshPins, connect_coord, connect_coord_with_tls, connect_grpc_tls,
@@ -22,6 +22,10 @@ pub enum BackendMode {
     },
     Unix {
         path: PathBuf,
+    },
+    /// A local Windows named pipe, normalized to `\\.\pipe\<name>`; remote pipes are refused at parse.
+    NamedPipe {
+        name: String,
     },
     /// S1 direct: pinned TLS 1.3 to `authority` (`host:port`). `pins` and the paired `device` (which proves
     /// every subscribe) come from pairing; either `None` fails closed.
@@ -65,7 +69,41 @@ impl BackendMode {
         }
     }
 
-    /// Parses `--backend shadow|unix:///path|grpc://loopback:port|grpcs://host:port|coord+wss://relay/v1/tunnel`; pins come from pairing.
+    /// Builds a local Windows named pipe backend from a full `\\.\pipe\<name>` path; validated at connect.
+    pub fn local_named_pipe(name: impl Into<String>) -> Self {
+        Self::NamedPipe { name: name.into() }
+    }
+
+    /// The per-user daemon pipe `\\.\pipe\akortd-<SID>` for a string SID such as `S-1-5-21-…`.
+    pub fn local_named_pipe_for_sid(sid: &str) -> Result<Self, ClientError> {
+        Ok(Self::NamedPipe {
+            name: windows_pipe_name_for_sid(sid)?,
+        })
+    }
+
+    /// The platform's local daemon IPC: the UDS in `state_dir` on Unix, the per-user SID pipe on Windows.
+    pub fn local_ipc(state_dir: &Path) -> Result<Self, ClientError> {
+        #[cfg(unix)]
+        {
+            Ok(Self::local_unix(state_dir))
+        }
+        #[cfg(windows)]
+        {
+            let _ = state_dir;
+            Ok(Self::NamedPipe {
+                name: crate::grpc::default_named_pipe_name()?,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = state_dir;
+            Err(ClientError::InvalidArgument(
+                "local IPC unsupported on this platform".into(),
+            ))
+        }
+    }
+
+    /// Parses `--backend shadow|unix:///path|npipe://name|grpc://loopback:port|grpcs://host:port|coord+wss://relay/v1/tunnel`; pins come from pairing.
     pub fn parse(flag: &str) -> Result<Self, ClientError> {
         let flag = flag.trim();
         if flag == "shadow" {
@@ -73,6 +111,9 @@ impl BackendMode {
         }
         if let Some(path) = unix_socket_path(flag)? {
             return Ok(Self::Unix { path });
+        }
+        if let Some(name) = named_pipe_name(flag)? {
+            return Ok(Self::NamedPipe { name });
         }
         if flag.starts_with("grpc://") {
             require_loopback(flag)?;
@@ -102,7 +143,7 @@ impl BackendMode {
             });
         }
         Err(ClientError::InvalidArgument(format!(
-            "expected `shadow`, `unix:///path/to/akortd.sock`, `grpc://loopback:port`, `grpcs://host:port` or `coord+wss://relay/v1/tunnel`, got `{flag}`"
+            "expected `shadow`, `unix:///path/to/akortd.sock`, `npipe://akortd-<SID>`, `grpc://loopback:port`, `grpcs://host:port` or `coord+wss://relay/v1/tunnel`, got `{flag}`"
         )))
     }
 
@@ -122,7 +163,13 @@ impl BackendMode {
                 }
                 _ => None,
             },
-            (Self::Grpc { .. } | Self::GrpcTls { .. } | Self::Coord { .. }, None) => None,
+            (
+                Self::Grpc { .. }
+                | Self::GrpcTls { .. }
+                | Self::Coord { .. }
+                | Self::NamedPipe { .. },
+                None,
+            ) => None,
         };
         connect_with_auth(self, auth).await
     }
@@ -233,6 +280,17 @@ pub async fn connect_with_auth(
                 mesh: None,
             })
         }
+        BackendMode::NamedPipe { name } => {
+            let pipe = named_pipe_name(&name)?.ok_or_else(|| {
+                ClientError::InvalidArgument(format!("not a local named pipe: {name}"))
+            })?;
+            Ok(ConnectedClient {
+                client: Arc::new(GrpcTransport::connect_with_auth(&pipe, auth).await?),
+                shadow: None,
+                host_pins: None,
+                mesh: None,
+            })
+        }
     }
 }
 
@@ -301,6 +359,104 @@ mod tests {
         }
         assert!(BackendMode::parse("coord+ws://relay.example/v1/tunnel").is_err());
         assert!(BackendMode::parse("grpcs://").is_err());
+    }
+
+    #[test]
+    fn backend_mode_parses_local_named_pipes() {
+        let expected = BackendMode::local_named_pipe(r"\\.\pipe\akortd-S-1-5-21-7");
+        for flag in [
+            "npipe://akortd-S-1-5-21-7",
+            "pipe://akortd-S-1-5-21-7",
+            r"\\.\pipe\akortd-S-1-5-21-7",
+            " npipe:////./pipe/akortd-S-1-5-21-7 ",
+        ] {
+            assert_eq!(BackendMode::parse(flag).unwrap(), expected, "{flag}");
+        }
+        for bad in [
+            r"\\server\pipe\akortd",
+            "npipe:////server/pipe/akortd",
+            "npipe://",
+            r"\\.\pipe\",
+            "npipe://../akortd",
+            r"\\.\pipe\a\..\b",
+        ] {
+            assert!(
+                matches!(
+                    BackendMode::parse(bad),
+                    Err(ClientError::InvalidArgument(_))
+                ),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            BackendMode::parse("tcp://127.0.0.1:1"),
+            Err(ClientError::InvalidArgument(m)) if m.contains("npipe://")
+        ));
+    }
+
+    #[test]
+    fn local_named_pipe_for_sid_is_sid_scoped_and_validated() {
+        assert_eq!(
+            BackendMode::local_named_pipe_for_sid("S-1-5-21-7").unwrap(),
+            BackendMode::local_named_pipe(r"\\.\pipe\akortd-S-1-5-21-7")
+        );
+        assert!(matches!(
+            BackendMode::local_named_pipe_for_sid(r"S-1-5\..\x"),
+            Err(ClientError::InvalidArgument(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_ipc_is_the_state_dir_socket_on_unix() {
+        let dir = Path::new("/var/lib/akort");
+        assert_eq!(
+            BackendMode::local_ipc(dir).unwrap(),
+            BackendMode::local_unix(dir)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_ipc_is_the_current_user_sid_pipe_on_windows() {
+        let BackendMode::NamedPipe { name } =
+            BackendMode::local_ipc(Path::new("C:/akort")).unwrap()
+        else {
+            panic!("expected a named pipe");
+        };
+        assert!(name.starts_with(r"\\.\pipe\akortd-S-1-"), "{name}");
+        assert_eq!(
+            named_pipe_name(&name).unwrap().as_deref(),
+            Some(name.as_str())
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn named_pipe_backend_fails_closed_off_windows() {
+        for mode in [
+            BackendMode::local_named_pipe(r"\\.\pipe\akortd-S-1-5-18"),
+            BackendMode::parse("npipe://akortd-S-1-5-18").unwrap(),
+        ] {
+            assert!(matches!(
+                connect_with_auth(mode.clone(), None).await.err(),
+                Some(ClientError::InvalidArgument(m)) if m.contains("only supported on Windows")
+            ));
+            assert!(matches!(
+                mode.connect_with_token_file(None, DEFAULT_OWNER_ACTOR, DEFAULT_DESKTOP_DEVICE_ID)
+                    .await
+                    .err(),
+                Some(ClientError::InvalidArgument(_))
+            ));
+        }
+        for unvalidated in ["akortd", r"\\server\pipe\akortd"] {
+            assert!(matches!(
+                connect_with_auth(BackendMode::local_named_pipe(unvalidated), None)
+                    .await
+                    .err(),
+                Some(ClientError::InvalidArgument(_))
+            ));
+        }
     }
 
     #[tokio::test]

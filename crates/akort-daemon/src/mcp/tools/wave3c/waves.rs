@@ -214,6 +214,7 @@ pub(in crate::mcp::tools) async fn dispatch_subtree_read(
     let default_self = match &actor.kind {
         ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
         ActorKind::Owner | ActorKind::Device => None,
+        ActorKind::Bridge { .. } => None,
     };
     match action {
         "subtree" => {

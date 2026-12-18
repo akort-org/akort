@@ -161,6 +161,7 @@ pub(in crate::mcp::tools) async fn dispatch_scope_manage(
     let self_agent = match &actor.kind {
         ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
         ActorKind::Owner | ActorKind::Device => None,
+        ActorKind::Bridge { .. } => None,
     };
     let mission_id = opt_str(args, "mission_id")?;
     let ledger_agent = opt_str(args, "agent_id")?.filter(|id| !id.is_empty());
@@ -595,6 +596,9 @@ pub(in crate::mcp::tools) mod tests {
             let access = match actor.kind {
                 ActorKind::Agent { .. } => Access::Subtree,
                 ActorKind::Owner | ActorKind::Device => Access::Full,
+                ActorKind::Bridge { .. } => {
+                    unreachable!("bridge actors cannot use MCP scope tests")
+                }
             };
             let args = json!({
                 "action": "update",

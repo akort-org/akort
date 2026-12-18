@@ -17,6 +17,10 @@ pub enum Rpc {
     ExistingRead,
     /// Every pre-mesh command RPC not named below.
     ExistingCommand,
+    /// Browser-binding reads (`ListTabBindings`, `InvokeBrowserTool`); the only reads a bridge credential reaches.
+    BrowserRead,
+    /// `BindTab` / `UnbindTab`; the only commands a bridge credential reaches.
+    BrowserCommand,
     AnswerRequest,
     DeliverPeerMessage,
     AcquireLease,
@@ -55,6 +59,7 @@ impl Rpc {
             "DeliverPeerMessageRequest" => Rpc::DeliverPeerMessage,
             "AcquireLeaseRequest" => Rpc::AcquireLease,
             "ReleaseLeaseRequest" => Rpc::ReleaseLease,
+            "BindTabRequest" | "UnbindTabRequest" => Rpc::BrowserCommand,
             _ => Rpc::ExistingCommand,
         }
     }
@@ -64,6 +69,8 @@ impl Rpc {
             self,
             Rpc::ExistingRead
                 | Rpc::ExistingCommand
+                | Rpc::BrowserRead
+                | Rpc::BrowserCommand
                 | Rpc::AnswerRequest
                 | Rpc::DeliverPeerMessage
                 | Rpc::AcquireLease
@@ -167,6 +174,7 @@ impl Verdict {
 enum Caller<'a> {
     Owner,
     Agent,
+    Bridge,
     Peer,
     PairedDevice(&'a DeviceGrant),
     LegacyDevice,
@@ -192,6 +200,8 @@ fn classify<'a>(actor: &Actor, ctx: &'a ConnCtx, grant: Option<&'a DeviceGrant>)
     }
     match &actor.kind {
         ActorKind::Agent { .. } => Caller::Agent,
+        ActorKind::Bridge { .. } if ctx.transport == Transport::Uds => Caller::Bridge,
+        ActorKind::Bridge { .. } => Caller::Refused,
         ActorKind::Owner if ctx.is_owner_channel() => Caller::Owner,
         ActorKind::Owner => Caller::Refused,
         ActorKind::Device => match grant.filter(|grant| grant.device_id == actor.device) {
@@ -227,6 +237,9 @@ pub fn pre_auth(rpc: Rpc, ctx: &ConnCtx) -> Verdict {
 
 /// `server.rs` calls this before every handler; `grant` is the caller's `device_keys` row, if any.
 pub fn check(rpc: Rpc, actor: &Actor, ctx: &ConnCtx, grant: Option<&DeviceGrant>) -> Verdict {
+    if matches!(actor.kind, ActorKind::Bridge { .. }) && rpc.is_pre_auth() {
+        return Verdict::Deny;
+    }
     if rpc.is_pre_auth() {
         return pre_auth(rpc, ctx);
     }
@@ -235,6 +248,10 @@ pub fn check(rpc: Rpc, actor: &Actor, ctx: &ConnCtx, grant: Option<&DeviceGrant>
         Caller::Agent | Caller::LegacyDevice => match rpc {
             Rpc::DeliverPeerMessage => Verdict::Deny,
             rpc if rpc.is_existing() => Verdict::Delegate,
+            _ => Verdict::Deny,
+        },
+        Caller::Bridge => match rpc {
+            Rpc::BrowserRead | Rpc::BrowserCommand => Verdict::Delegate,
             _ => Verdict::Deny,
         },
         Caller::Owner => owner(rpc),
@@ -263,8 +280,8 @@ fn owner(rpc: Rpc) -> Verdict {
 
 fn paired_device(rpc: Rpc, grant: &DeviceGrant) -> Verdict {
     let (scopes, verdict): (&[Scope], Verdict) = match rpc {
-        Rpc::ExistingRead => (&[Scope::Read], Verdict::Delegate),
-        Rpc::ExistingCommand | Rpc::AcquireLease | Rpc::ReleaseLease => {
+        Rpc::ExistingRead | Rpc::BrowserRead => (&[Scope::Read], Verdict::Delegate),
+        Rpc::ExistingCommand | Rpc::BrowserCommand | Rpc::AcquireLease | Rpc::ReleaseLease => {
             (&[Scope::Write], Verdict::Delegate)
         }
         Rpc::AnswerRequest => (&[Scope::Answer], Verdict::Delegate),
@@ -571,6 +588,132 @@ mod tests {
 
     fn peer_actor() -> Actor {
         Actor::device("peer:env-b", "peer:env-b")
+    }
+
+    fn bridge_actor() -> Actor {
+        Actor {
+            principal: "owner".into(),
+            device: crate::authz::bridge_device_id("tok"),
+            kind: ActorKind::Bridge {
+                token_id: "tok".into(),
+                profile_id: "default".into(),
+            },
+        }
+    }
+
+    const NON_BROWSER: &[Rpc] = &[
+        Rpc::ExistingRead,
+        Rpc::ExistingCommand,
+        Rpc::AnswerRequest,
+        Rpc::DeliverPeerMessage,
+        Rpc::AcquireLease,
+        Rpc::ReleaseLease,
+        Rpc::SyncEvents,
+        Rpc::CreatePairingOffer,
+        Rpc::SetCredentialShare,
+        Rpc::TransferCredentialOwner,
+        Rpc::ForceFenceDispatch,
+        Rpc::ForwardSignedCommand,
+        Rpc::ForwardSignedRead,
+        Rpc::IssueReadChallenge,
+        Rpc::NegotiateBundleRefs,
+        Rpc::StreamGitBundle,
+        Rpc::StartRemoteLane,
+        Rpc::RenewDispatchLease,
+        Rpc::ReturnLaneBundle,
+        Rpc::CancelDispatch,
+        Rpc::RunRemoteCommand,
+        Rpc::StreamRemoteCommandLogs,
+        Rpc::PushCredentialLease,
+        Rpc::RevokeTokenLease,
+        Rpc::RequestAccessToken,
+        Rpc::ActivateCredentialOwner,
+        Rpc::ListCredentialGrants,
+    ];
+
+    #[test]
+    fn bridge_reaches_only_browser_rpcs_over_uds() {
+        let bridge = bridge_actor();
+        let uds = ctx(Transport::Uds);
+        for rpc in [Rpc::BrowserRead, Rpc::BrowserCommand] {
+            assert_eq!(
+                check(rpc, &bridge, &uds, None),
+                Verdict::Delegate,
+                "{rpc:?}"
+            );
+            for transport in [
+                Transport::Loopback,
+                Transport::Tls,
+                Transport::Plaintext,
+                Transport::CoordNoise,
+                Transport::MeshNoise,
+            ] {
+                assert_eq!(
+                    check(rpc, &bridge, &ctx(transport), None),
+                    Verdict::Deny,
+                    "{rpc:?} over {transport:?}"
+                );
+            }
+            assert_eq!(
+                check(rpc, &bridge, &peer_ctx(Transport::Uds), None),
+                Verdict::Deny
+            );
+        }
+        for &rpc in NON_BROWSER {
+            assert_eq!(check(rpc, &bridge, &uds, None), Verdict::Deny, "{rpc:?}");
+        }
+    }
+
+    #[test]
+    fn bridge_is_denied_pre_auth_rpcs_that_stay_open_to_pairing() {
+        let bridge = bridge_actor();
+        let pre_auth_rpcs = [Rpc::PairStart, Rpc::PairFinish, Rpc::GetHostPins];
+        for rpc in pre_auth_rpcs {
+            assert!(rpc.is_pre_auth(), "{rpc:?}");
+            for transport in [Transport::Uds, Transport::Loopback, Transport::Tls] {
+                let conn = ctx(transport);
+                assert_eq!(check(rpc, &bridge, &conn, None), Verdict::Deny, "{rpc:?}");
+                assert_eq!(pre_auth(rpc, &conn), Verdict::PreAuth, "{rpc:?}");
+                assert_eq!(check(rpc, &agent(), &conn, None), Verdict::PreAuth);
+            }
+        }
+    }
+
+    #[test]
+    fn browser_rpcs_keep_existing_callers_unchanged() {
+        assert_eq!(Rpc::command("BindTabRequest"), Rpc::BrowserCommand);
+        assert_eq!(Rpc::command("UnbindTabRequest"), Rpc::BrowserCommand);
+        assert_eq!(Rpc::command("MintBridgeTokenRequest"), Rpc::ExistingCommand);
+        assert_eq!(
+            Rpc::command("RevokeBridgeTokenRequest"),
+            Rpc::ExistingCommand
+        );
+        let owner = Actor::owner();
+        let agent = agent();
+        let legacy = Actor::device("owner", "laptop");
+        let uds = ctx(Transport::Uds);
+        let tls = ctx(Transport::Tls);
+        let read_only = grant(&[Scope::Read]);
+        let write_only = grant(&[Scope::Write]);
+        let phone = Actor::device("owner", "phone");
+        for (existing, browser) in [
+            (Rpc::ExistingRead, Rpc::BrowserRead),
+            (Rpc::ExistingCommand, Rpc::BrowserCommand),
+        ] {
+            for (actor, conn, grant) in [
+                (&owner, &uds, None),
+                (&agent, &uds, None),
+                (&legacy, &uds, None),
+                (&phone, &tls, Some(&read_only)),
+                (&phone, &tls, Some(&write_only)),
+            ] {
+                assert_eq!(
+                    check(browser, actor, conn, grant),
+                    check(existing, actor, conn, grant),
+                    "{browser:?} for {actor:?}"
+                );
+            }
+        }
     }
 
     type Row<'a> = (

@@ -1125,6 +1125,7 @@ pub(super) async fn dispatch_lease_manage(
             let default_holder = match &actor.kind {
                 ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
                 ActorKind::Owner | ActorKind::Device => None,
+                ActorKind::Bridge { .. } => None,
             };
             let holder_id = opt_str(args, "holder_id")?
                 .or(default_holder)
