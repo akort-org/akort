@@ -89,6 +89,8 @@ rustPlatform.buildRustPackage {
     "akort-desktop"
     "-p"
     "akort-browser-host"
+    "-p"
+    "akort-shim"
     "--bin"
     "akortd"
     "--bin"
@@ -97,6 +99,8 @@ rustPlatform.buildRustPackage {
     "akort-desktop"
     "--bin"
     "akort-browser-host"
+    "--bin"
+    "akort-shim"
   ];
 
   doCheck = false;
