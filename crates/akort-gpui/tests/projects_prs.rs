@@ -2325,15 +2325,13 @@ fn non_shadow_prs_do_not_use_atlas_or_head_248_fallbacks() {
         pr_selector_items(&empty, false).is_empty(),
         "non-shadow empty snapshot shows no Atlas demo PR chips"
     );
-    let shadow_items = pr_selector_items(&empty, true);
-    assert_eq!(shadow_items.len(), 3);
-    assert_eq!(shadow_items[0].0, PR_248);
+    assert!(
+        pr_selector_items(&empty, true).is_empty(),
+        "empty snapshot shows no synthetic Atlas demo PR chips even in shadow mode"
+    );
 
     assert_eq!(can_generate_guide(None, false), None);
-    assert_eq!(
-        can_generate_guide(None, true),
-        Some((PR_248.to_owned(), HEAD_248.to_owned()))
-    );
+    assert_eq!(can_generate_guide(None, true), None);
     let real_pr = v1::PullRequest {
         r#ref: Some(v1::Ref {
             kind: "prs".to_owned(),
@@ -2349,14 +2347,13 @@ fn non_shadow_prs_do_not_use_atlas_or_head_248_fallbacks() {
         Some(("pr-real".to_owned(), "realhead".to_owned()))
     );
 
-    let non_shadow_copy = fallback_narrative_copy(false);
-    assert!(!non_shadow_copy.contains("CourierMap"));
-    assert!(!non_shadow_copy.contains("GPS"));
-    assert!(!non_shadow_copy.contains("Route replay"));
-    assert!(non_shadow_copy.contains("No review guide generated yet"));
-    let shadow_copy = fallback_narrative_copy(true);
-    assert!(shadow_copy.contains("CourierMap"));
-    assert!(shadow_copy.contains("GPS"));
+    for is_shadow in [false, true] {
+        let copy = fallback_narrative_copy(is_shadow);
+        assert!(!copy.contains("CourierMap"));
+        assert!(!copy.contains("GPS"));
+        assert!(!copy.contains("Route replay"));
+        assert!(copy.contains("No review guide generated yet"));
+    }
 }
 
 #[test]

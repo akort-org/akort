@@ -1,19 +1,21 @@
 //! PRs: linked pull requests, AI review guide, checks, follow-ups triage and Change Drawer.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
-use akort_client::shadow::atlas::{CHECK_REPLAY_KEEPS_MARKER, HEAD_248, PR_193, PR_248, PR_251};
+use akort_client::Command;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use parking_lot::Mutex;
+use tokio_stream::StreamExt as _;
 
 use crate::components;
 use crate::layout::{self, LayoutRects};
-use crate::session::{DesktopSession, PrSubTab, ToastKind};
+use crate::session::{DesktopSession, PrSubTab, ReceiptOutcome, ToastKind, classify_receipt};
+use crate::text_input::{self, TextInput, TextInputConfig};
 use crate::theme::{self, AgentState, Token};
 use crate::v1;
 use crate::views::popout::PopoutLocalState;
@@ -96,98 +98,228 @@ impl PrInteractionTarget {
     }
 }
 
-struct DiffLine {
-    line_no: &'static str,
-    prefix: &'static str,
-    code: &'static str,
-    selected: bool,
-    kind: DiffKind,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DiffKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffKind {
     Context,
     Added,
     Removed,
 }
 
-const MAP_DIFF_LINES: [DiffLine; 10] = [
-    DiffLine {
-        line_no: "84",
-        prefix: " ",
-        code: "impl CourierMap {",
-        selected: false,
-        kind: DiffKind::Context,
-    },
-    DiffLine {
-        line_no: "85",
-        prefix: " ",
-        code: "    pub fn apply_batch(&mut self, batch: PositionBatch) {",
-        selected: false,
-        kind: DiffKind::Context,
-    },
-    DiffLine {
-        line_no: "86",
-        prefix: "-",
-        code: "        self.marker = batch.latest().map(Marker::from);",
-        selected: false,
-        kind: DiffKind::Removed,
-    },
-    DiffLine {
-        line_no: "87",
-        prefix: "+",
-        code: "        if let Some(pos) = batch.ordered_latest(self.last_seq) {",
-        selected: true,
-        kind: DiffKind::Added,
-    },
-    DiffLine {
-        line_no: "88",
-        prefix: "+",
-        code: "            self.last_seq = pos.seq;",
-        selected: true,
-        kind: DiffKind::Added,
-    },
-    DiffLine {
-        line_no: "89",
-        prefix: "+",
-        code: "            self.marker = Some(Marker::from(pos));",
-        selected: true,
-        kind: DiffKind::Added,
-    },
-    DiffLine {
-        line_no: "90",
-        prefix: "+",
-        code: "        } else if self.marker.is_none() {",
-        selected: false,
-        kind: DiffKind::Added,
-    },
-    DiffLine {
-        line_no: "91",
-        prefix: "+",
-        code: "            self.marker = self.fallback_marker.clone();",
-        selected: false,
-        kind: DiffKind::Added,
-    },
-    DiffLine {
-        line_no: "92",
-        prefix: "+",
-        code: "        }",
-        selected: false,
-        kind: DiffKind::Added,
-    },
-    DiffLine {
-        line_no: "93",
-        prefix: " ",
-        code: "    }",
-        selected: false,
-        kind: DiffKind::Context,
-    },
-];
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDiffLine {
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub prefix: char,
+    pub code: String,
+    pub kind: DiffKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrCollectionKind {
+    Checks,
+    Threads,
+    Changes,
+    Hunks,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HunkBodyState {
+    Loading,
+    Ready(String),
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrDiffstat {
+    pub file_count: usize,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrChecksSummary {
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub running: usize,
+    pub pending: usize,
+    pub skipped: usize,
+    pub cancelled: usize,
+    pub failed_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrThreadsSummary {
+    pub total: usize,
+    pub open: usize,
+    pub resolved: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrBadgeTone {
+    Positive,
+    Failed,
+    Running,
+    Neutral,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CollectionRefreshEntry {
+    in_flight: bool,
+    dirty: bool,
+    in_flight_fingerprint: Option<String>,
+    completed_fingerprint: Option<String>,
+    failed_fingerprint: Option<String>,
+    has_loaded: bool,
+}
+
+const MAX_COLLECTION_REFRESH_ENTRIES: usize = 256;
+const MAX_CACHED_HUNK_BODIES: usize = 64;
+const MAX_HUNK_BODY_BYTES: usize = 256 * 1024;
+const MAX_TOTAL_HUNK_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ARTIFACT_LOOKUP_PAGES: usize = 16;
+const MAX_CHUNK_PAGES: usize = 16;
+
+type CollectionKey = (String, PrCollectionKind, String);
+type HunkBodyKey = (String, String, String, String, u64);
+
+#[derive(Default)]
+struct CollectionRefreshCache {
+    entries: HashMap<CollectionKey, CollectionRefreshEntry>,
+    order: VecDeque<CollectionKey>,
+}
+
+impl CollectionRefreshCache {
+    fn touch(&mut self, key: &CollectionKey) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        while self.entries.len() > MAX_COLLECTION_REFRESH_ENTRIES {
+            let Some(pos) = self
+                .order
+                .iter()
+                .position(|k| self.entries.get(k).is_none_or(|e| !e.in_flight))
+            else {
+                break;
+            };
+            if let Some(evicted) = self.order.remove(pos) {
+                self.entries.remove(&evicted);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
+#[derive(Default)]
+struct HunkBodyCache {
+    entries: HashMap<HunkBodyKey, HunkBodyState>,
+    order: VecDeque<HunkBodyKey>,
+    in_flight: HashSet<HunkBodyKey>,
+    total_bytes: usize,
+}
+
+impl HunkBodyCache {
+    fn entry_bytes(state: &HunkBodyState) -> usize {
+        match state {
+            HunkBodyState::Ready(body) => body.len(),
+            HunkBodyState::Unavailable(reason) => reason.len(),
+            HunkBodyState::Loading => 0,
+        }
+    }
+
+    fn insert(&mut self, key: HunkBodyKey, state: HunkBodyState) {
+        let added = Self::entry_bytes(&state);
+        if let Some(prev) = self.entries.insert(key.clone(), state) {
+            self.total_bytes = self.total_bytes.saturating_sub(Self::entry_bytes(&prev));
+        }
+        self.total_bytes = self.total_bytes.saturating_add(added);
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+        while self.entries.len() > MAX_CACHED_HUNK_BODIES
+            || self.total_bytes > MAX_TOTAL_HUNK_CACHE_BYTES
+        {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(prev) = self.entries.remove(&evicted) {
+                self.total_bytes = self.total_bytes.saturating_sub(Self::entry_bytes(&prev));
+            }
+        }
+    }
+
+    fn clear_unavailable_for_env(&mut self, env_id: &str) {
+        let mut removed = Vec::new();
+        for (k, state) in &self.entries {
+            if k.0 == env_id && matches!(state, HunkBodyState::Unavailable(_)) {
+                removed.push(k.clone());
+            }
+        }
+        for key in removed {
+            if let Some(prev) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(Self::entry_bytes(&prev));
+            }
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.in_flight.clear();
+        self.total_bytes = 0;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct PrDrawerSelection {
+    file_id: Option<String>,
+    hunk_id: Option<String>,
+    line_range: Option<(u32, u32)>,
+}
+
+#[derive(Default)]
+struct PrUiLocalState {
+    drawer: HashMap<(String, String), PrDrawerSelection>,
+    replying_thread: HashMap<(String, String), String>,
+    pending_thread_ops: HashSet<(String, String)>,
+}
+
+impl PrUiLocalState {
+    fn clear(&mut self) {
+        self.drawer.clear();
+        self.replying_thread.clear();
+        self.pending_thread_ops.clear();
+    }
+}
 
 type PrGuideCache = HashMap<(String, String), (String, bool)>;
 type LaneInspectionCache = HashMap<(String, String), (String, u64, u64)>;
 type LaneGateCache = HashMap<(String, String), (String, u64)>;
 type LaneAttestationCache = HashMap<(String, String), Option<v1::LaneAttestation>>;
+
+fn pr_collection_refreshes() -> &'static Mutex<CollectionRefreshCache> {
+    static STATE: OnceLock<Mutex<CollectionRefreshCache>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(CollectionRefreshCache::default()))
+}
+
+fn hunk_body_cache() -> &'static Mutex<HunkBodyCache> {
+    static STATE: OnceLock<Mutex<HunkBodyCache>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(HunkBodyCache::default()))
+}
+
+fn pr_ui_local_state() -> &'static Mutex<PrUiLocalState> {
+    static STATE: OnceLock<Mutex<PrUiLocalState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(PrUiLocalState::default()))
+}
 
 fn fetched_lane_gates() -> &'static Mutex<LaneGateCache> {
     static STATE: OnceLock<Mutex<LaneGateCache>> = OnceLock::new();
@@ -207,6 +339,135 @@ fn lane_inspections() -> &'static Mutex<LaneAttestationCache> {
 fn fetched_lane_inspections() -> &'static Mutex<LaneInspectionCache> {
     static STATE: OnceLock<Mutex<LaneInspectionCache>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn claim_pr_collection_refresh(
+    env_id: &str,
+    kind: PrCollectionKind,
+    scope_id: &str,
+    fingerprint: &str,
+) -> bool {
+    if scope_id.is_empty() {
+        return false;
+    }
+    let key = (env_id.to_owned(), kind, scope_id.to_owned());
+    let mut cache = pr_collection_refreshes().lock();
+    let entry = cache.entries.entry(key.clone()).or_default();
+    if entry.in_flight {
+        if entry.in_flight_fingerprint.as_deref() != Some(fingerprint) {
+            entry.dirty = true;
+        }
+        return false;
+    }
+    if !entry.dirty
+        && (entry.completed_fingerprint.as_deref() == Some(fingerprint)
+            || entry.failed_fingerprint.as_deref() == Some(fingerprint))
+    {
+        return false;
+    }
+    entry.in_flight = true;
+    entry.dirty = false;
+    entry.in_flight_fingerprint = Some(fingerprint.to_owned());
+    cache.touch(&key);
+    true
+}
+
+pub fn mark_pr_collection_dirty(env_id: &str, kind: PrCollectionKind, scope_id: &str) {
+    if scope_id.is_empty() {
+        return;
+    }
+    let key = (env_id.to_owned(), kind, scope_id.to_owned());
+    let mut cache = pr_collection_refreshes().lock();
+    let entry = cache.entries.entry(key.clone()).or_default();
+    entry.dirty = true;
+    entry.failed_fingerprint = None;
+    cache.touch(&key);
+}
+
+pub fn complete_pr_collection_refresh(
+    env_id: &str,
+    kind: PrCollectionKind,
+    scope_id: &str,
+    fingerprint: &str,
+    succeeded: bool,
+) -> bool {
+    let key = (env_id.to_owned(), kind, scope_id.to_owned());
+    let mut cache = pr_collection_refreshes().lock();
+    let Some(entry) = cache.entries.get_mut(&key) else {
+        return false;
+    };
+    entry.in_flight = false;
+    entry.in_flight_fingerprint = None;
+    if succeeded {
+        entry.has_loaded = true;
+        entry.completed_fingerprint = Some(fingerprint.to_owned());
+        entry.failed_fingerprint = None;
+    } else {
+        entry.failed_fingerprint = Some(fingerprint.to_owned());
+    }
+    entry.dirty
+}
+
+pub fn is_pr_collection_loading(env_id: &str, kind: PrCollectionKind, scope_id: &str) -> bool {
+    if scope_id.is_empty() {
+        return false;
+    }
+    let key = (env_id.to_owned(), kind, scope_id.to_owned());
+    pr_collection_refreshes()
+        .lock()
+        .entries
+        .get(&key)
+        .is_some_and(|e| e.in_flight && !e.has_loaded)
+}
+
+fn hunk_body_key(env_id: &str, hunk: &v1::Hunk) -> Option<HunkBodyKey> {
+    let body_ref = hunk.body_ref.as_ref()?;
+    let ref_id = body_ref.id.trim();
+    if ref_id.is_empty() {
+        return None;
+    }
+    let hunk_id = hunk
+        .r#ref
+        .as_ref()
+        .map(|r| r.id.clone())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| format!("{}:{}", hunk.file_id, hunk.ordinal));
+    Some((
+        env_id.to_owned(),
+        hunk_id,
+        body_ref.kind.clone(),
+        ref_id.to_owned(),
+        body_ref.revision,
+    ))
+}
+
+pub fn cached_hunk_body_state(env_id: &str, hunk: &v1::Hunk) -> Option<HunkBodyState> {
+    let key = hunk_body_key(env_id, hunk)?;
+    let cache = hunk_body_cache().lock();
+    if let Some(state) = cache.entries.get(&key) {
+        return Some(state.clone());
+    }
+    cache
+        .in_flight
+        .contains(&key)
+        .then_some(HunkBodyState::Loading)
+}
+
+pub fn set_drawer_selection_for_tests(
+    env_id: &str,
+    pr_id: &str,
+    file_id: Option<String>,
+    hunk_id: Option<String>,
+    line_range: Option<(u32, u32)>,
+) {
+    pr_ui_local_state().lock().drawer.insert(
+        (env_id.to_owned(), pr_id.to_owned()),
+        PrDrawerSelection {
+            file_id,
+            hunk_id,
+            line_range,
+        },
+    );
 }
 
 pub fn should_fetch_pr_guide(
@@ -325,6 +586,834 @@ pub fn reset_prs_fetch_caches_for_tests() {
     fetched_lane_inspections().lock().clear();
     fetched_lane_gates().lock().clear();
     lane_inspections().lock().clear();
+    pr_collection_refreshes().lock().clear();
+    hunk_body_cache().lock().clear();
+    pr_ui_local_state().lock().clear();
+}
+
+fn pr_checks_fingerprint(pr: &v1::PullRequest) -> String {
+    let pr_rev = pr.r#ref.as_ref().map_or(0, |r| r.revision);
+    let checks_rev = pr.checks_ref.as_ref().map_or(0, |r| r.revision);
+    format!("{}:{pr_rev}:{checks_rev}", pr.head_sha)
+}
+
+fn pr_threads_fingerprint(pr: &v1::PullRequest) -> String {
+    let pr_rev = pr.r#ref.as_ref().map_or(0, |r| r.revision);
+    format!("{}:{pr_rev}:{}", pr.head_sha, pr.unresolved_count)
+}
+
+fn pr_changes_fingerprint(pr: &v1::PullRequest) -> String {
+    let pr_rev = pr.r#ref.as_ref().map_or(0, |r| r.revision);
+    format!("{}:{pr_rev}", pr.head_sha)
+}
+
+fn file_hunks_fingerprint(file: &v1::ChangedFile) -> String {
+    let file_rev = file.r#ref.as_ref().map_or(0, |r| r.revision);
+    format!("{file_rev}:{}", file.hunk_count)
+}
+
+fn spawn_pr_collection_refresh(
+    session: &DesktopSession,
+    kind: PrCollectionKind,
+    scope_id: &str,
+    fingerprint: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    let env_id = session.snapshot.environment_id.clone();
+    if !claim_pr_collection_refresh(&env_id, kind, scope_id, fingerprint) {
+        return;
+    }
+    let scope_key = scope_id.to_owned();
+    let fp = fingerprint.to_owned();
+    let store = session.store.clone();
+    let handle = session.rt.spawn(async move {
+        match kind {
+            PrCollectionKind::Checks => store.pr_checks(&scope_key).await.map(|_| ()),
+            PrCollectionKind::Threads => store.pr_threads(&scope_key).await.map(|_| ()),
+            PrCollectionKind::Changes => store.pr_changes(&scope_key).await.map(|_| ()),
+            PrCollectionKind::Hunks => store.pr_hunks(&scope_key).await.map(|_| ()),
+        }
+    });
+    let scope_after = scope_id.to_owned();
+    cx.spawn(async move |this, cx| {
+        let succeeded = matches!(handle.await, Ok(Ok(())));
+        let rerun = complete_pr_collection_refresh(&env_id, kind, &scope_after, &fp, succeeded);
+        let _ = this.update(cx, |session, cx| {
+            if rerun {
+                let next_fp = match kind {
+                    PrCollectionKind::Checks => session
+                        .snapshot
+                        .prs
+                        .get(&scope_after)
+                        .map(pr_checks_fingerprint)
+                        .unwrap_or_else(|| fp.clone()),
+                    PrCollectionKind::Threads => session
+                        .snapshot
+                        .prs
+                        .get(&scope_after)
+                        .map(pr_threads_fingerprint)
+                        .unwrap_or_else(|| fp.clone()),
+                    PrCollectionKind::Changes => session
+                        .snapshot
+                        .prs
+                        .get(&scope_after)
+                        .map(pr_changes_fingerprint)
+                        .unwrap_or_else(|| fp.clone()),
+                    PrCollectionKind::Hunks => session
+                        .snapshot
+                        .pr_changes
+                        .get(&scope_after)
+                        .map(file_hunks_fingerprint)
+                        .unwrap_or_else(|| fp.clone()),
+                };
+                spawn_pr_collection_refresh(session, kind, &scope_after, &next_fp, cx);
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn request_manual_pr_collection_refresh(
+    session: &DesktopSession,
+    kind: PrCollectionKind,
+    scope_id: &str,
+    fingerprint: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    if scope_id.is_empty() {
+        return;
+    }
+    mark_pr_collection_dirty(&session.snapshot.environment_id, kind, scope_id);
+    spawn_pr_collection_refresh(session, kind, scope_id, fingerprint, cx);
+}
+
+fn canonical_sha256_hex(digest: &str) -> Option<&str> {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest).trim();
+    (hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(hex)
+}
+
+async fn lookup_artifact_sha256(
+    client: &std::sync::Arc<dyn akort_client::AkortClient>,
+    target: &v1::Target,
+    artifact_id: &str,
+) -> Option<String> {
+    let mut page_token = String::new();
+    for _ in 0..MAX_ARTIFACT_LOOKUP_PAGES {
+        let req = v1::ListArtifactsRequest {
+            window: Some(v1::Window {
+                target: Some(target.clone()),
+                page: Some(v1::PageRequest {
+                    page_size: 200,
+                    page_token: page_token.clone(),
+                }),
+                ..Default::default()
+            }),
+        };
+        let Ok(resp) = client.list_artifacts(req).await else {
+            return None;
+        };
+        if let Some(artifact) = resp
+            .rows
+            .iter()
+            .find(|a| a.r#ref.as_ref().is_some_and(|r| r.id == artifact_id))
+        {
+            return canonical_sha256_hex(&artifact.digest).map(str::to_owned);
+        }
+        let next = resp
+            .page
+            .as_ref()
+            .filter(|p| p.has_more && !p.next_page_token.is_empty());
+        let Some(next) = next else {
+            break;
+        };
+        if next.next_page_token == page_token {
+            break;
+        }
+        page_token = next.next_page_token.clone();
+    }
+    None
+}
+
+async fn collect_hunk_artifact_stream(
+    mut stream: akort_client::ArtifactStream,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    while let Some(item) = stream.next().await {
+        let chunk = item.map_err(|err| err.to_string())?;
+        let total = usize::try_from(chunk.total_bytes).unwrap_or(usize::MAX);
+        if total > max_bytes {
+            return Err(format!("Hunk diff exceeds {max_bytes}-byte display cap"));
+        }
+        let next_len = buf.len().saturating_add(chunk.data.len());
+        if next_len > max_bytes {
+            return Err(format!("Hunk diff exceeds {max_bytes}-byte display cap"));
+        }
+        buf.extend_from_slice(&chunk.data);
+        if chunk.final_chunk {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
+async fn collect_hunk_chunks(
+    client: &std::sync::Arc<dyn akort_client::AkortClient>,
+    target: &v1::Target,
+    body_ref: &v1::Ref,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut chunks = Vec::new();
+    let mut page_token = String::new();
+    for _ in 0..MAX_CHUNK_PAGES {
+        let req = v1::ListChunksRequest {
+            window: Some(v1::Window {
+                target: Some(target.clone()),
+                page: Some(v1::PageRequest {
+                    page_size: 64,
+                    page_token: page_token.clone(),
+                }),
+                ..Default::default()
+            }),
+            source: Some(body_ref.clone()),
+        };
+        let resp = client.list_chunks(req).await.map_err(|e| e.to_string())?;
+        chunks.extend(resp.rows);
+        let next = resp
+            .page
+            .as_ref()
+            .filter(|p| p.has_more && !p.next_page_token.is_empty());
+        let Some(next) = next else {
+            break;
+        };
+        if next.next_page_token == page_token {
+            break;
+        }
+        page_token = next.next_page_token.clone();
+    }
+    chunks.sort_by_key(|c| c.ordinal);
+    let mut bytes = Vec::new();
+    for chunk in chunks {
+        let next_len = bytes.len().saturating_add(chunk.data.len());
+        if next_len > max_bytes {
+            return Err(format!("Hunk diff exceeds {max_bytes}-byte display cap"));
+        }
+        bytes.extend_from_slice(&chunk.data);
+    }
+    Ok(bytes)
+}
+
+pub fn ensure_hunk_body_fetched(
+    session: &DesktopSession,
+    hunk: &v1::Hunk,
+    cx: &mut Context<DesktopSession>,
+) -> HunkBodyState {
+    let Some(body_ref) = hunk.body_ref.as_ref() else {
+        return HunkBodyState::Unavailable("No patch body attached to this hunk.".to_owned());
+    };
+    let env_id = session.snapshot.environment_id.clone();
+    let Some(key) = hunk_body_key(&env_id, hunk) else {
+        return HunkBodyState::Unavailable("No patch body attached to this hunk.".to_owned());
+    };
+    {
+        let mut cache = hunk_body_cache().lock();
+        if let Some(state) = cache.entries.get(&key) {
+            return state.clone();
+        }
+        if cache.in_flight.contains(&key) {
+            return HunkBodyState::Loading;
+        }
+        cache.in_flight.insert(key.clone());
+    }
+    let body_ref = body_ref.clone();
+    let target = v1::Target {
+        environment_id: if body_ref.environment_id.is_empty() {
+            env_id
+        } else {
+            body_ref.environment_id.clone()
+        },
+        entity_id: Some(body_ref.id.clone()),
+        ..Default::default()
+    };
+    let client = session.store.client();
+    let lookup_client = client.clone();
+    let lookup_target = target.clone();
+    let lookup_id = body_ref.id.clone();
+    let lookup_handle = session.rt.spawn(async move {
+        lookup_artifact_sha256(&lookup_client, &lookup_target, &lookup_id).await
+    });
+    let rt = session.rt.clone();
+    cx.spawn(async move |this, cx| {
+        let state = match lookup_handle.await {
+            Ok(Some(expected_sha)) => {
+                let rpc = this
+                    .read_with(cx, |session, _| {
+                        session.fetch_artifact(target.clone(), &body_ref.id, &expected_sha)
+                    })
+                    .ok();
+                match rpc {
+                    Some(rpc) => match rt
+                        .spawn(async move {
+                            let stream = rpc.await.map_err(|err| {
+                                format!("Could not load hunk diff artifact: {err}")
+                            })?;
+                            collect_hunk_artifact_stream(stream, MAX_HUNK_BODY_BYTES).await
+                        })
+                        .await
+                    {
+                        Ok(Ok(bytes)) if !bytes.is_empty() => {
+                            HunkBodyState::Ready(String::from_utf8_lossy(&bytes).into_owned())
+                        }
+                        Ok(Ok(_)) => {
+                            HunkBodyState::Unavailable("Hunk patch body is empty.".to_owned())
+                        }
+                        Ok(Err(reason)) => HunkBodyState::Unavailable(reason),
+                        Err(err) => {
+                            HunkBodyState::Unavailable(format!("Hunk fetch task failed: {err}"))
+                        }
+                    },
+                    None => {
+                        HunkBodyState::Unavailable("Session closed during hunk fetch.".to_owned())
+                    }
+                }
+            }
+            Ok(None) => match rt
+                .spawn(async move {
+                    collect_hunk_chunks(&client, &target, &body_ref, MAX_HUNK_BODY_BYTES).await
+                })
+                .await
+            {
+                Ok(Ok(bytes)) if !bytes.is_empty() => {
+                    HunkBodyState::Ready(String::from_utf8_lossy(&bytes).into_owned())
+                }
+                Ok(Ok(_)) => HunkBodyState::Unavailable("Hunk patch body is empty.".to_owned()),
+                _ => HunkBodyState::Unavailable(
+                    "Patch body not available from backend for this hunk.".to_owned(),
+                ),
+            },
+            Err(err) => HunkBodyState::Unavailable(format!("Hunk lookup task failed: {err}")),
+        };
+        {
+            let mut cache = hunk_body_cache().lock();
+            cache.in_flight.remove(&key);
+            cache.insert(key, state);
+        }
+        let _ = this.update(cx, |_, cx| cx.notify());
+    })
+    .detach();
+    HunkBodyState::Loading
+}
+
+pub fn build_resolve_thread_command(
+    store: &akort_client::AkortStore,
+    thread: &v1::ReviewThread,
+    resolved: bool,
+) -> Result<Command, String> {
+    let thread_id = thread
+        .r#ref
+        .as_ref()
+        .map(|r| r.id.as_str())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "Missing review thread reference".to_owned())?;
+    let expected_revision = thread.r#ref.as_ref().map_or(0, |r| r.revision);
+    let target = v1::Target {
+        environment_id: store.scope().environment_id.clone(),
+        entity_id: Some(thread_id.to_owned()),
+        ..Default::default()
+    };
+    let meta = Some(v1::CommandMeta {
+        client_request_id: String::new(),
+        target: Some(target),
+        expected_revision,
+        device_id: store.scope().device_id.clone(),
+    });
+    Ok(Command::ResolveThread(v1::ResolveThreadRequest {
+        meta,
+        thread_id: thread_id.to_owned(),
+        resolved,
+    }))
+}
+
+pub fn resolve_pr_thread(
+    session: &mut DesktopSession,
+    thread: &v1::ReviewThread,
+    resolved: bool,
+    cx: &mut Context<DesktopSession>,
+) {
+    let cmd = match build_resolve_thread_command(&session.store, thread, resolved) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            session.push_error_toast(err, None, cx);
+            return;
+        }
+    };
+    let thread_id = thread
+        .r#ref
+        .as_ref()
+        .map(|r| r.id.clone())
+        .unwrap_or_default();
+    let pr_id = thread.pr_id.clone();
+    let env_id = session.snapshot.environment_id.clone();
+    let op_key = (env_id.clone(), thread_id);
+    if !pr_ui_local_state()
+        .lock()
+        .pending_thread_ops
+        .insert(op_key.clone())
+    {
+        return;
+    }
+    let rpc = session.store.submit(cmd);
+    let handle = session.rt.spawn(rpc);
+    let success_msg = if resolved {
+        "Review thread resolved"
+    } else {
+        "Review thread reopened"
+    };
+    cx.spawn(async move |this, cx| {
+        let outcome = handle.await;
+        pr_ui_local_state()
+            .lock()
+            .pending_thread_ops
+            .remove(&op_key);
+        let _ = this.update(cx, |session, cx| {
+            match outcome {
+                Ok(Ok(receipt)) => match classify_receipt("resolve review thread", &receipt) {
+                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                        session.last_error = None;
+                        if !pr_id.is_empty() {
+                            let fp = session
+                                .snapshot
+                                .prs
+                                .get(&pr_id)
+                                .map(pr_threads_fingerprint)
+                                .unwrap_or_default();
+                            request_manual_pr_collection_refresh(
+                                session,
+                                PrCollectionKind::Threads,
+                                &pr_id,
+                                &fp,
+                                cx,
+                            );
+                        }
+                        session.push_info_toast(success_msg, None, cx);
+                    }
+                    ReceiptOutcome::Rejected(msg) | ReceiptOutcome::Failed(msg) => {
+                        session.last_error = Some(msg.clone());
+                        session.push_error_toast(msg, None, cx);
+                    }
+                },
+                Ok(Err(err)) => {
+                    let msg = format!("resolve review thread: {err}");
+                    session.last_error = Some(msg.clone());
+                    session.push_error_toast(msg, None, cx);
+                }
+                Err(join) => {
+                    let msg = format!("resolve review thread: {join}");
+                    session.last_error = Some(msg.clone());
+                    session.push_error_toast(msg, None, cx);
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+pub fn reply_to_pr_thread(
+    session: &mut DesktopSession,
+    thread: &v1::ReviewThread,
+    head_sha: &str,
+    body: String,
+    cx: &mut Context<DesktopSession>,
+) {
+    let trimmed = body.trim().to_owned();
+    if trimmed.is_empty() {
+        session.push_error_toast("Reply body cannot be empty", None, cx);
+        return;
+    }
+    let head = head_sha.trim().to_owned();
+    if head.is_empty() {
+        session.push_error_toast("Cannot reply: missing PR head commit SHA", None, cx);
+        return;
+    }
+    let Some(thread_id) = thread
+        .r#ref
+        .as_ref()
+        .map(|r| r.id.clone())
+        .filter(|id| !id.is_empty())
+    else {
+        session.push_error_toast("Missing review thread reference", None, cx);
+        return;
+    };
+    let expected_revision = thread.r#ref.as_ref().map_or(0, |r| r.revision);
+    let pr_id = thread.pr_id.clone();
+    let env_id = session.snapshot.environment_id.clone();
+    let op_key = (env_id.clone(), thread_id.clone());
+    if !pr_ui_local_state()
+        .lock()
+        .pending_thread_ops
+        .insert(op_key.clone())
+    {
+        return;
+    }
+    let store = session.store.clone();
+    let target = v1::Target {
+        environment_id: store.scope().environment_id.clone(),
+        entity_id: Some(thread_id.clone()),
+        ..Default::default()
+    };
+    let device_id = store.scope().device_id.clone();
+    let thread_for_rpc = thread_id.clone();
+    let handle = session.rt.spawn(async move {
+        let message_ref = store
+            .stage_for(
+                v1::StagePurpose::MessageBody,
+                target.clone(),
+                trimmed.into_bytes(),
+            )
+            .await?;
+        let request = v1::ReplyRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: String::new(),
+                target: Some(target),
+                expected_revision,
+                device_id,
+            }),
+            thread_id: thread_for_rpc,
+            head_sha: head,
+            message_ref: Some(message_ref),
+        };
+        store.submit(Command::Reply(request)).await
+    });
+    let input_key = format!("pr-thread-reply-{thread_id}");
+    let pr_for_state = pr_id.clone();
+    cx.spawn(async move |this, cx| {
+        let outcome = handle.await;
+        pr_ui_local_state()
+            .lock()
+            .pending_thread_ops
+            .remove(&op_key);
+        let _ = this.update(cx, |session, cx| {
+            match outcome {
+                Ok(Ok(receipt)) => match classify_receipt("reply to review thread", &receipt) {
+                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                        session.last_error = None;
+                        let input = text_input::input_for(
+                            &input_key,
+                            TextInputConfig::single_line("Write a reply…"),
+                            cx,
+                        );
+                        input.update(cx, |ti, cx| ti.sync_external("", cx));
+                        {
+                            let mut ui = pr_ui_local_state().lock();
+                            let reply_key = (env_id.clone(), pr_for_state.clone());
+                            if ui.replying_thread.get(&reply_key).map(String::as_str)
+                                == Some(thread_id.as_str())
+                            {
+                                ui.replying_thread.remove(&reply_key);
+                            }
+                        }
+                        if !pr_id.is_empty() {
+                            let fp = session
+                                .snapshot
+                                .prs
+                                .get(&pr_id)
+                                .map(pr_threads_fingerprint)
+                                .unwrap_or_default();
+                            request_manual_pr_collection_refresh(
+                                session,
+                                PrCollectionKind::Threads,
+                                &pr_id,
+                                &fp,
+                                cx,
+                            );
+                        }
+                        session.push_info_toast("Reply posted", None, cx);
+                    }
+                    ReceiptOutcome::Rejected(msg) | ReceiptOutcome::Failed(msg) => {
+                        session.last_error = Some(msg.clone());
+                        session.push_error_toast(msg, None, cx);
+                    }
+                },
+                Ok(Err(err)) => {
+                    let msg = format!("reply to review thread: {err}");
+                    session.last_error = Some(msg.clone());
+                    session.push_error_toast(msg, None, cx);
+                }
+                Err(join) => {
+                    let msg = format!("reply to review thread: {join}");
+                    session.last_error = Some(msg.clone());
+                    session.push_error_toast(msg, None, cx);
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+pub fn compute_pr_diffstat(changes: &[&v1::ChangedFile]) -> PrDiffstat {
+    let mut additions = 0u64;
+    let mut deletions = 0u64;
+    for file in changes {
+        additions = additions.saturating_add(file.additions);
+        deletions = deletions.saturating_add(file.deletions);
+    }
+    PrDiffstat {
+        file_count: changes.len(),
+        additions,
+        deletions,
+    }
+}
+
+pub fn format_pr_diffstat(stat: &PrDiffstat) -> String {
+    let unit = if stat.file_count == 1 {
+        "file"
+    } else {
+        "files"
+    };
+    format!(
+        "{} {unit} · +{} −{}",
+        stat.file_count, stat.additions, stat.deletions
+    )
+}
+
+pub fn summarize_pr_checks(checks: &[&v1::PrCheck]) -> PrChecksSummary {
+    let mut summary = PrChecksSummary {
+        total: checks.len(),
+        ..Default::default()
+    };
+    for check in checks {
+        match check.status.and_then(|s| v1::CheckStatus::try_from(s).ok()) {
+            Some(v1::CheckStatus::Success) => summary.passed += 1,
+            Some(v1::CheckStatus::Failure) => {
+                summary.failed += 1;
+                if !check.name.is_empty() {
+                    summary.failed_names.push(check.name.clone());
+                }
+            }
+            Some(v1::CheckStatus::Running) => summary.running += 1,
+            Some(v1::CheckStatus::Pending) | None => summary.pending += 1,
+            Some(v1::CheckStatus::Skipped) => summary.skipped += 1,
+            Some(v1::CheckStatus::Cancelled) => summary.cancelled += 1,
+        }
+    }
+    summary
+}
+
+pub fn summarize_pr_threads(threads: &[&v1::ReviewThread]) -> PrThreadsSummary {
+    let resolved = threads.iter().filter(|t| t.resolved).count();
+    let total = threads.len();
+    PrThreadsSummary {
+        total,
+        open: total.saturating_sub(resolved),
+        resolved,
+    }
+}
+
+pub fn pr_header_status_badge(
+    pr: Option<&v1::PullRequest>,
+    checks: &[&v1::PrCheck],
+    lane_gate: Option<&v1::LaneGate>,
+) -> (String, PrBadgeTone) {
+    if pr.is_none() {
+        return ("No PR selected".to_owned(), PrBadgeTone::Neutral);
+    }
+    let summary = summarize_pr_checks(checks);
+    if summary.failed > 0 {
+        return (
+            format!(
+                "{} check{} failing",
+                summary.failed,
+                if summary.failed == 1 { "" } else { "s" }
+            ),
+            PrBadgeTone::Failed,
+        );
+    }
+    if summary.running > 0 || summary.pending > 0 {
+        return (
+            format!("{}/{} checks · Running", summary.passed, summary.total),
+            PrBadgeTone::Running,
+        );
+    }
+    if summary.total > 0 {
+        return (
+            format!("{}/{} checks · Pass", summary.passed, summary.total),
+            PrBadgeTone::Positive,
+        );
+    }
+    if let Some(gate) = lane_gate {
+        if gate.eligible && gate.blocker_count == 0 {
+            return ("Lane gate · Ready".to_owned(), PrBadgeTone::Positive);
+        }
+        if gate.blocker_count > 0 {
+            return (
+                format!(
+                    "Lane gate · {} blocker{}",
+                    gate.blocker_count,
+                    if gate.blocker_count == 1 { "" } else { "s" }
+                ),
+                PrBadgeTone::Failed,
+            );
+        }
+    }
+    ("No checks yet".to_owned(), PrBadgeTone::Neutral)
+}
+
+fn parse_unified_hunk_header_starts(line: &str) -> Option<(u32, u32)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let end = rest.find(" @@")?;
+    let range_spec = &rest[..end];
+    let mut parts = range_spec.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let old_start = old_part.split(',').next()?.parse::<u32>().ok()?;
+    let new_start = new_part.split(',').next()?.parse::<u32>().ok()?;
+    Some((old_start, new_start))
+}
+
+pub fn parse_hunk_diff_lines(hunk: &v1::Hunk, body: &str) -> Vec<ParsedDiffLine> {
+    let mut old_line = hunk.old_start.max(1);
+    let mut new_line = hunk.new_start.max(1);
+    let mut out = Vec::new();
+    for raw in body.lines() {
+        if raw.starts_with("@@ ") {
+            if let Some((parsed_old, parsed_new)) = parse_unified_hunk_header_starts(raw) {
+                old_line = parsed_old.max(1);
+                new_line = parsed_new.max(1);
+            }
+            continue;
+        }
+        if raw.starts_with("+++") || raw.starts_with("---") {
+            continue;
+        }
+        if let Some(code) = raw.strip_prefix('+') {
+            out.push(ParsedDiffLine {
+                old_line: None,
+                new_line: Some(new_line),
+                prefix: '+',
+                code: code.to_owned(),
+                kind: DiffKind::Added,
+            });
+            new_line = new_line.saturating_add(1);
+        } else if let Some(code) = raw.strip_prefix('-') {
+            out.push(ParsedDiffLine {
+                old_line: Some(old_line),
+                new_line: None,
+                prefix: '-',
+                code: code.to_owned(),
+                kind: DiffKind::Removed,
+            });
+            old_line = old_line.saturating_add(1);
+        } else if let Some(code) = raw.strip_prefix(' ') {
+            out.push(ParsedDiffLine {
+                old_line: Some(old_line),
+                new_line: Some(new_line),
+                prefix: ' ',
+                code: code.to_owned(),
+                kind: DiffKind::Context,
+            });
+            old_line = old_line.saturating_add(1);
+            new_line = new_line.saturating_add(1);
+        } else if raw.starts_with('\\') {
+            out.push(ParsedDiffLine {
+                old_line: None,
+                new_line: None,
+                prefix: ' ',
+                code: raw.to_owned(),
+                kind: DiffKind::Context,
+            });
+        } else {
+            out.push(ParsedDiffLine {
+                old_line: Some(old_line),
+                new_line: Some(new_line),
+                prefix: ' ',
+                code: raw.to_owned(),
+                kind: DiffKind::Context,
+            });
+            old_line = old_line.saturating_add(1);
+            new_line = new_line.saturating_add(1);
+        }
+    }
+    out
+}
+
+pub fn default_hunk_quote_range(hunk: &v1::Hunk, lines: &[ParsedDiffLine]) -> (u32, u32) {
+    let mut added_span: Option<(u32, u32)> = None;
+    for line in lines {
+        if line.kind == DiffKind::Added
+            && let Some(ln) = line.new_line
+        {
+            match added_span {
+                None => added_span = Some((ln, ln)),
+                Some((start, end)) if ln == end.saturating_add(1) => {
+                    added_span = Some((start, ln));
+                }
+                Some(_) => break,
+            }
+        } else if added_span.is_some() {
+            break;
+        }
+    }
+    if let Some(span) = added_span {
+        return span;
+    }
+    if let Some(line) = lines.iter().find_map(|l| l.new_line.or(l.old_line)) {
+        return (line, line);
+    }
+    if hunk.new_start > 0 {
+        let end = hunk
+            .new_start
+            .saturating_add(hunk.new_lines.saturating_sub(1));
+        return (hunk.new_start, end);
+    }
+    if hunk.old_start > 0 {
+        let end = hunk
+            .old_start
+            .saturating_add(hunk.old_lines.saturating_sub(1));
+        return (hunk.old_start, end);
+    }
+    (0, 0)
+}
+
+pub fn format_pr_code_quote(
+    path: &str,
+    start_line: u32,
+    end_line: u32,
+    head_sha: &str,
+) -> Option<String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let loc = if start_line == 0 {
+        path.to_owned()
+    } else if end_line > start_line {
+        format!("{path}:{start_line}-{end_line}")
+    } else {
+        format!("{path}:{start_line}")
+    };
+    let head = head_sha.trim();
+    if head.is_empty() {
+        Some(format!("[quote {loc}]"))
+    } else {
+        Some(format!("[quote {loc} @ {head}]"))
+    }
+}
+
+pub fn format_thread_quote(thread: &v1::ReviewThread, pr_head: &str) -> Option<String> {
+    let quote = thread.quote.as_ref()?;
+    let sha = if quote.sha.trim().is_empty() {
+        pr_head
+    } else {
+        quote.sha.as_str()
+    };
+    format_pr_code_quote(&quote.path, quote.start_line, quote.end_line, sha)
 }
 
 fn ensure_pr_guide_fetched(
@@ -602,19 +1691,15 @@ fn ensure_lane_gate_fetched(
     .detach();
 }
 
-pub fn fallback_narrative_copy(is_shadow: bool) -> &'static str {
-    if is_shadow {
-        "Guards out-of-order GPS batches with last_seq in CourierMap::apply_batch, preserves the fallback marker across reconnects, adds stream backoff in stream.rs, and wires PositionEvent into ios/CourierMap.swift with 8 route replay fixtures."
-    } else {
-        "No review guide generated yet for this PR. Click Generate guide to summarize changes and project witness evidence."
-    }
+pub fn fallback_narrative_copy(_is_shadow: bool) -> &'static str {
+    "No review guide generated yet for this PR. Click Generate guide to summarize changes and project witness evidence."
 }
 
 pub fn pr_selector_items(
     snapshot: &akort_client::StoreSnapshot,
-    is_shadow: bool,
+    _is_shadow: bool,
 ) -> Vec<(String, String)> {
-    let live_prs: Vec<(String, String)> = snapshot
+    snapshot
         .prs
         .iter()
         .map(|(id, pr)| {
@@ -625,21 +1710,12 @@ pub fn pr_selector_items(
             };
             (id.clone(), label)
         })
-        .collect();
-    if live_prs.is_empty() && is_shadow {
-        vec![
-            (PR_248.to_owned(), "atlas-app #248".to_owned()),
-            (PR_193.to_owned(), "#193 Map tiles".to_owned()),
-            (PR_251.to_owned(), "#251 Offline banner".to_owned()),
-        ]
-    } else {
-        live_prs
-    }
+        .collect()
 }
 
 pub fn can_generate_guide(
     pr: Option<&v1::PullRequest>,
-    is_shadow: bool,
+    _is_shadow: bool,
 ) -> Option<(String, String)> {
     let pr_id = pr
         .and_then(|p| p.r#ref.as_ref())
@@ -648,7 +1724,6 @@ pub fn can_generate_guide(
     let head_sha = pr.map(|p| p.head_sha.clone()).filter(|sha| !sha.is_empty());
     match (pr_id, head_sha) {
         (Some(id), Some(head)) => Some((id, head)),
-        (_, _) if is_shadow => Some((PR_248.to_owned(), HEAD_248.to_owned())),
         _ => None,
     }
 }
@@ -671,13 +1746,43 @@ pub fn render_prs_for_target(
 ) -> AnyElement {
     let bump = layout.type_bump;
     let view = target.view(session, cx);
-    let selected = selected_pr(session, &view.selected_pr_id);
-    let selected_pr_id = selected
-        .and_then(|p| p.r#ref.as_ref())
-        .map(|r| r.id.clone())
-        .unwrap_or_else(|| view.selected_pr_id.clone());
-    if !selected_pr_id.is_empty() {
+    let selected_entry = selected_pr(session, &view.selected_pr_id);
+    let selected = selected_entry.map(|(_, pr)| pr);
+    let selected_pr_id = selected_entry
+        .map(|(key, pr)| {
+            pr.r#ref
+                .as_ref()
+                .map(|r| r.id.as_str())
+                .filter(|id| !id.is_empty())
+                .unwrap_or(key)
+                .to_owned()
+        })
+        .unwrap_or_default();
+    if let Some(pr) = selected
+        && !selected_pr_id.is_empty()
+    {
         ensure_pr_guide_fetched(session, &selected_pr_id, cx);
+        spawn_pr_collection_refresh(
+            session,
+            PrCollectionKind::Checks,
+            &selected_pr_id,
+            &pr_checks_fingerprint(pr),
+            cx,
+        );
+        spawn_pr_collection_refresh(
+            session,
+            PrCollectionKind::Threads,
+            &selected_pr_id,
+            &pr_threads_fingerprint(pr),
+            cx,
+        );
+        spawn_pr_collection_refresh(
+            session,
+            PrCollectionKind::Changes,
+            &selected_pr_id,
+            &pr_changes_fingerprint(pr),
+            cx,
+        );
     }
     let lane_id = selected.and_then(|pr| resolve_pr_lane_id(&session.snapshot, pr));
     let selected_head = selected.map(|pr| pr.head_sha.clone()).unwrap_or_default();
@@ -685,6 +1790,21 @@ pub fn render_prs_for_target(
         ensure_lane_gate_fetched(session, bound_lane, &selected_head, cx);
         ensure_lane_inspection_fetched(session, bound_lane, &selected_head, cx);
     }
+    let checks = if selected_pr_id.is_empty() {
+        Vec::new()
+    } else {
+        session.pr_checks(&selected_pr_id)
+    };
+    let threads = if selected_pr_id.is_empty() {
+        Vec::new()
+    } else {
+        session.pr_threads(&selected_pr_id)
+    };
+    let changes = if selected_pr_id.is_empty() {
+        Vec::new()
+    } else {
+        session.pr_changes(&selected_pr_id)
+    };
     let drawer_open = view.pr_diff_open || view.pr_sub_tab == PrSubTab::Changes;
 
     let body = match view.pr_sub_tab {
@@ -693,13 +1813,39 @@ pub fn render_prs_for_target(
             selected,
             &selected_pr_id,
             lane_id.as_deref(),
+            &checks,
+            &threads,
             target,
             bump,
             cx,
         ),
-        PrSubTab::Checks => render_checks(session, selected, lane_id.as_deref(), bump, cx),
-        PrSubTab::Threads => render_threads(selected, bump),
-        PrSubTab::Changes => render_changes_list(session, target, bump, cx),
+        PrSubTab::Checks => render_checks(
+            session,
+            selected,
+            &selected_pr_id,
+            lane_id.as_deref(),
+            &checks,
+            bump,
+            cx,
+        ),
+        PrSubTab::Threads => render_threads(
+            session,
+            selected,
+            &selected_pr_id,
+            &threads,
+            target,
+            bump,
+            cx,
+        ),
+        PrSubTab::Changes => render_changes_list(
+            session,
+            selected,
+            &selected_pr_id,
+            &changes,
+            target,
+            bump,
+            cx,
+        ),
         PrSubTab::Guide => render_pr_follow_ups(session, lane_id.as_deref(), bump, cx),
     };
 
@@ -713,7 +1859,11 @@ pub fn render_prs_for_target(
         .child(render_pr_header(
             session,
             selected,
+            &selected_pr_id,
             lane_id.as_deref(),
+            &checks,
+            &threads,
+            &changes,
             &view,
             target,
             bump,
@@ -722,7 +1872,15 @@ pub fn render_prs_for_target(
         .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(body));
 
     if drawer_open {
-        content = content.child(render_change_drawer(session, selected, target, bump, cx));
+        content = content.child(render_change_drawer(
+            session,
+            selected,
+            &selected_pr_id,
+            &changes,
+            target,
+            bump,
+            cx,
+        ));
     }
 
     div()
@@ -731,13 +1889,21 @@ pub fn render_prs_for_target(
         .size_full()
         .bg(theme::BG)
         .font_family(theme::FONT_SANS)
-        .child(render_toolbar(session, selected, &view, target, bump, cx))
+        .child(render_toolbar(
+            session,
+            selected,
+            &selected_pr_id,
+            &view,
+            target,
+            bump,
+            cx,
+        ))
         .child(content)
         .child(render_action_strip(
             session,
             selected,
             lane_id.as_deref(),
-            &view.selected_pr_id,
+            &selected_pr_id,
             drawer_open,
             bump,
             cx,
@@ -748,37 +1914,28 @@ pub fn render_prs_for_target(
 fn render_toolbar(
     session: &DesktopSession,
     selected: Option<&v1::PullRequest>,
-    view: &PrViewState,
+    selected_pr_id: &str,
+    _view: &PrViewState,
     target: &PrInteractionTarget,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let is_shadow = session.is_shadow();
-    let raw_linked_count = session
+    let linked_count = session
         .snapshot
         .prs
         .values()
         .filter(|pr| !pr.lane_id.is_empty())
         .count();
-    let linked_count = if is_shadow {
-        raw_linked_count.max(3)
-    } else {
-        raw_linked_count
-    };
-    let raw_repo_count = session
+    let repo_count = session
         .snapshot
         .prs
         .values()
         .map(|pr| pr.repo_id.as_str())
+        .filter(|repo| !repo.is_empty())
         .collect::<BTreeSet<_>>()
         .len();
-    let repo_count = if is_shadow {
-        raw_repo_count.max(2)
-    } else {
-        raw_repo_count
-    };
 
-    let selector_items = pr_selector_items(&session.snapshot, is_shadow);
+    let selector_items = pr_selector_items(&session.snapshot, false);
     let mut selectors = div().flex().flex_row().items_center().gap(px(4.0));
     if selector_items.is_empty() {
         selectors = selectors.child(components::text(
@@ -788,7 +1945,7 @@ fn render_toolbar(
         ));
     }
     for (idx, (id, label)) in selector_items.into_iter().enumerate() {
-        let active = view.selected_pr_id == id;
+        let active = selected_pr_id == id;
         let pr_id = id;
         let select_target = target.clone();
         selectors = selectors.child(
@@ -804,10 +1961,7 @@ fn render_toolbar(
         );
     }
 
-    let watch_pr_id = selected
-        .and_then(|p| p.r#ref.as_ref())
-        .map(|r| r.id.clone())
-        .unwrap_or_else(|| view.selected_pr_id.clone());
+    let watch_pr_id = selected_pr_id.to_owned();
     let watched = selected.is_some_and(|p| p.watched);
 
     let watch_pill = div()
@@ -903,34 +2057,41 @@ fn render_toolbar(
 fn render_pr_header(
     session: &DesktopSession,
     pr: Option<&v1::PullRequest>,
+    pr_id: &str,
     lane_id: Option<&str>,
+    checks: &[&v1::PrCheck],
+    threads: &[&v1::ReviewThread],
+    changes: &[&v1::ChangedFile],
     view: &PrViewState,
     target: &PrInteractionTarget,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let is_shadow = session.is_shadow();
-    let pr_id = pr
-        .and_then(|p| p.r#ref.as_ref())
-        .map_or(view.selected_pr_id.as_str(), |r| r.id.as_str());
-    let title = pr_title(pr_id, pr, is_shadow);
-    let branch_line = match (pr, is_shadow) {
-        (Some(p), _) => format!("{} → {}", p.branch, p.base),
-        (None, true) => "feat/live-map → main".to_owned(),
-        (None, false) => "head pending".to_owned(),
+    let title = pr_title(pr_id, pr);
+    let branch_line = match pr {
+        Some(p) if !p.branch.is_empty() && !p.base.is_empty() => {
+            format!("{} → {}", p.branch, p.base)
+        }
+        Some(p) if !p.branch.is_empty() => p.branch.clone(),
+        _ => "No branch".to_owned(),
     };
-    let head_sha = match (pr, is_shadow) {
-        (Some(p), _) => p.head_sha.as_str(),
-        (None, true) => HEAD_248,
-        (None, false) => "pending",
-    };
+    let head_sha = pr.map(|p| p.head_sha.as_str()).unwrap_or("");
     let untriaged = pr_untriaged_count(session, lane_id);
+    let diffstat = compute_pr_diffstat(changes);
+    let lane_gate = lane_id.and_then(|id| session.snapshot.lane_gates.get(id));
+    let (badge_text, badge_tone) = pr_header_status_badge(pr, checks, lane_gate);
+    let (badge_bg, badge_fg) = match badge_tone {
+        PrBadgeTone::Positive => (theme::STATUS_POSITIVE, AgentState::Running.color()),
+        PrBadgeTone::Failed => (theme::STATUS_RED, AgentState::Failed.color()),
+        PrBadgeTone::Running => (theme::STATUS_BLUE, AgentState::Waiting.color()),
+        PrBadgeTone::Neutral => (theme::RAISED, theme::MUTED),
+    };
 
     let sub_tabs = [
         (PrSubTab::Overview, "AI review guide".to_owned()),
-        (PrSubTab::Checks, "Checks 8".to_owned()),
-        (PrSubTab::Threads, "Threads 2".to_owned()),
-        (PrSubTab::Changes, "Changes 4".to_owned()),
+        (PrSubTab::Checks, format!("Checks {}", checks.len())),
+        (PrSubTab::Threads, format!("Threads {}", threads.len())),
+        (PrSubTab::Changes, format!("Changes {}", changes.len())),
         (PrSubTab::Guide, format!("Follow-ups {untriaged}")),
     ];
 
@@ -976,11 +2137,11 @@ fn render_pr_header(
                 format!("head {head_sha}")
             },
         ))
-        .when(pr.is_some() || is_shadow, |row| {
+        .when(pr.is_some(), |row| {
             row.child(components::mono(
                 theme::size::MONO_COUNTER + bump,
                 theme::TERTIARY,
-                "4 files · +84 −12",
+                format_pr_diffstat(&diffstat),
             ))
         });
     if let Some(lane) = lane_label {
@@ -1017,15 +2178,11 @@ fn render_pr_header(
                         .px(px(8.0))
                         .py(px(2.0))
                         .rounded(px(5.0))
-                        .bg(theme::STATUS_POSITIVE)
+                        .bg(badge_bg)
                         .font_family(theme::FONT_MONO)
                         .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                        .text_color(AgentState::Running.color())
-                        .child(if is_shadow {
-                            "Route replay · 2/3 · Pass"
-                        } else {
-                            "Witness gate"
-                        }),
+                        .text_color(badge_fg)
+                        .child(badge_text),
                 ),
         )
         .child(meta_row)
@@ -1039,21 +2196,17 @@ fn render_ai_review_guide(
     pr: Option<&v1::PullRequest>,
     pr_id: &str,
     lane_id: Option<&str>,
+    checks: &[&v1::PrCheck],
+    threads: &[&v1::ReviewThread],
     target: &PrInteractionTarget,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let is_shadow = session.is_shadow();
-    let head = match (pr, is_shadow) {
-        (Some(p), _) => p.head_sha.as_str(),
-        (None, true) => HEAD_248,
-        (None, false) => "",
-    };
-    let branch = match (pr, is_shadow) {
-        (Some(p), _) => p.branch.as_str(),
-        (None, true) => "feat/live-map",
-        (None, false) => "no branch",
-    };
+    let head = pr.map(|p| p.head_sha.as_str()).unwrap_or("");
+    let branch = pr
+        .map(|p| p.branch.as_str())
+        .filter(|b| !b.is_empty())
+        .unwrap_or("no branch");
     let untriaged = pr_untriaged_count(session, lane_id);
     let attestation = lane_id
         .and_then(|id| cached_lane_attestation_for_env(&session.snapshot.environment_id, id));
@@ -1350,7 +2503,7 @@ fn render_ai_review_guide(
             }))
             .into_any_element()
     };
-    let generate_target = can_generate_guide(pr, is_shadow);
+    let generate_target = can_generate_guide(pr, false);
     let generate_control: AnyElement = match generate_target {
         Some((generate_pr_id, generate_head)) => {
             components::secondary_button("pr-guide-generate", "Generate guide")
@@ -1385,10 +2538,11 @@ fn render_ai_review_guide(
         narrative_body = narrative_body.child(components::text(
             theme::size::CHROME + bump,
             theme::BODY,
-            fallback_narrative_copy(is_shadow),
+            fallback_narrative_copy(false),
         ));
     }
 
+    let head_display = if head.is_empty() { "pending" } else { head };
     let narrative_card = div()
         .flex()
         .flex_col()
@@ -1423,7 +2577,7 @@ fn render_ai_review_guide(
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
                             theme::TERTIARY,
-                            format!("{branch} · head {head}"),
+                            format!("{branch} · head {head_display}"),
                         ))
                         .child(guide_actions),
                 ),
@@ -1467,20 +2621,12 @@ fn render_ai_review_guide(
                             .child(components::text(
                                 theme::size::CHROME_SMALL + bump,
                                 theme::MUTED,
-                                if is_shadow {
-                                    format!(
-                                        "{} red-before-green witness{} attached; route replay passed 2/3 reviews; {untriaged} review follow-ups require triage before landing.",
-                                        narrative.witnesses.len(),
-                                        if narrative.witnesses.len() == 1 { "" } else { "es" }
-                                    )
-                                } else {
-                                    format!(
-                                        "{} red-before-green witness{} attached; {untriaged} review follow-up{} require triage before landing.",
-                                        narrative.witnesses.len(),
-                                        if narrative.witnesses.len() == 1 { "" } else { "es" },
-                                        if untriaged == 1 { "" } else { "s" }
-                                    )
-                                },
+                                format!(
+                                    "{} red-before-green witness{} attached; {untriaged} review follow-up{} require triage before landing.",
+                                    narrative.witnesses.len(),
+                                    if narrative.witnesses.len() == 1 { "" } else { "es" },
+                                    if untriaged == 1 { "" } else { "s" }
+                                ),
                             )),
                     ),
             )
@@ -1507,112 +2653,109 @@ fn render_ai_review_guide(
                     .child(components::text(
                         theme::size::CHROME_SMALL + bump,
                         theme::MUTED,
-                        if is_shadow {
-                            format!(
-                                "Route replay passed 2/3 reviews; {untriaged} review follow-ups require triage before landing."
-                            )
-                        } else {
-                            format!(
-                                "No red-before-green witness attached; {untriaged} review follow-up{} require triage before landing.",
-                                if untriaged == 1 { "" } else { "s" }
-                            )
-                        },
+                        format!(
+                            "No red-before-green witness attached; {untriaged} review follow-up{} require triage before landing.",
+                            if untriaged == 1 { "" } else { "s" }
+                        ),
                     )),
             )
         });
 
-    let failed_ci_card = div()
+    let checks_summary = summarize_pr_checks(checks);
+    let mut scroll = div()
+        .id("pr-overview-scroll")
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        .p(px(12.0))
-        .rounded(px(8.0))
-        .bg(theme::STATUS_RED)
-        .border_1()
-        .border_color(AgentState::Failed.color())
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(theme::BG)
-                                .font_family(theme::FONT_MONO)
-                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(AgentState::Failed.color())
-                                .child(components::icon(
-                                    AgentState::Failed.icon_name(),
-                                    12.0,
-                                    AgentState::Failed.color(),
-                                ))
-                                .child("Failed CI"),
-                        )
-                        .child(
-                            components::mono(
-                                theme::size::MONO_LOG + bump,
-                                theme::INK,
-                                CHECK_REPLAY_KEEPS_MARKER,
+        .size_full()
+        .p(px(16.0))
+        .gap(px(12.0))
+        .overflow_y_scroll()
+        .child(narrative_card);
+
+    if checks_summary.failed > 0 {
+        let failed_summary = checks_summary.failed_names.join(", ");
+        let failed_ci_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .rounded(px(8.0))
+            .bg(theme::STATUS_RED)
+            .border_1()
+            .border_color(AgentState::Failed.color())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme::BG)
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(AgentState::Failed.color())
+                                    .child(components::icon(
+                                        AgentState::Failed.icon_name(),
+                                        12.0,
+                                        AgentState::Failed.color(),
+                                    ))
+                                    .child("Failed CI"),
                             )
-                            .font_weight(FontWeight::SEMIBOLD),
+                            .child(
+                                components::mono(
+                                    theme::size::MONO_LOG + bump,
+                                    theme::INK,
+                                    if failed_summary.is_empty() {
+                                        format!("{} failing check(s)", checks_summary.failed)
+                                    } else {
+                                        failed_summary
+                                    },
+                                )
+                                .font_weight(FontWeight::SEMIBOLD),
+                            ),
+                    )
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        AgentState::Failed.color(),
+                        format!("{}/{} passed", checks_summary.passed, checks_summary.total),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::BODY,
+                        format!(
+                            "{} failing check{} block landing until resolved.",
+                            checks_summary.failed,
+                            if checks_summary.failed == 1 { "" } else { "s" }
                         ),
-                )
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    AgentState::Failed.color(),
-                    "7/8 passed · tests/replay.rs:184",
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .p(px(10.0))
-                .rounded(px(6.0))
-                .bg(theme::BG)
-                .border_1()
-                .border_color(theme::LINE)
-                .child(components::mono(
-                    theme::size::MONO_LOG + bump,
-                    AgentState::Running.color(),
-                    "Expected: Some(Marker { lat: 37.7749, lng: -122.4194, fallback: true })",
-                ))
-                .child(components::mono(
-                    theme::size::MONO_LOG + bump,
-                    AgentState::Failed.color(),
-                    "Received: None (marker cleared when out-of-order seq 41 < last_seq 42)",
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::BODY,
-                    "Blocks Merge queue and Land Lane until replay_keeps_marker passes.",
-                ))
-                .child(
-                    components::secondary_button("pr-overview-view-checks", "View checks (8)")
+                    ))
+                    .child(
+                        components::secondary_button(
+                            "pr-overview-view-checks",
+                            format!("View checks ({})", checks_summary.total),
+                        )
                         .h(px(24.0))
                         .px(px(8.0))
                         .on_click(cx.listener({
@@ -1623,86 +2766,71 @@ fn render_ai_review_guide(
                                 });
                             }
                         })),
-                ),
-        );
-
-    let threads_preview = [
-        (
-            "src/delivery/map.rs:87-89",
-            "Open · 2 comments",
-            "Confirm ordered_latest preserves the previous marker when an older GPS batch arrives after reconnect.",
-        ),
-        (
-            "tests/replay.rs:184",
-            "Open · 1 comment",
-            "replay_keeps_marker asserts non-empty marker after out-of-order replay batch.",
-        ),
-    ];
-
-    let mut thread_cards = div().flex().flex_col().gap(px(6.0));
-    for (idx, (loc, meta, summary)) in threads_preview.into_iter().enumerate() {
-        thread_cards = thread_cards.child(
-            div()
-                .id(("pr-overview-thread", idx))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .p(px(10.0))
-                .rounded(px(8.0))
-                .bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::CARD_EDGE)
-                .hover(|s| s.border_color(theme::HOVER_EDGE))
-                .cursor_pointer()
-                .on_click(cx.listener({
-                    let threads_target = target.clone();
-                    move |session, _, _, cx| {
-                        threads_target.update(session, cx, |v| {
-                            v.pr_sub_tab = PrSubTab::Threads;
-                        });
-                    }
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(components::mono(
-                            theme::size::MONO_LOG + bump,
-                            theme::ACCENT,
-                            loc,
-                        ))
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            theme::TERTIARY,
-                            meta,
-                        )),
-                )
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::BODY,
-                    summary,
-                )),
-        );
+                    ),
+            );
+        scroll = scroll.child(failed_ci_card);
     }
 
-    let mut scroll = div()
-        .id("pr-overview-scroll")
-        .flex()
-        .flex_col()
-        .size_full()
-        .p(px(16.0))
-        .gap(px(12.0))
-        .overflow_y_scroll()
-        .child(narrative_card);
-    if is_shadow {
-        scroll = scroll.child(failed_ci_card).child(
+    let open_threads: Vec<&v1::ReviewThread> =
+        threads.iter().copied().filter(|t| !t.resolved).collect();
+    if !open_threads.is_empty() {
+        let mut thread_cards = div().flex().flex_col().gap(px(6.0));
+        for (idx, thread) in open_threads.iter().enumerate() {
+            let loc = thread
+                .quote
+                .as_ref()
+                .and_then(quote_location)
+                .or_else(|| thread.r#ref.as_ref().map(|r| r.id.clone()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Review thread".to_owned());
+            let meta = format!(
+                "Open · {} comment{}",
+                thread.comment_count,
+                if thread.comment_count == 1 { "" } else { "s" }
+            );
+            thread_cards = thread_cards.child(
+                div()
+                    .id(("pr-overview-thread", idx))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme::PANEL)
+                    .border_1()
+                    .border_color(theme::CARD_EDGE)
+                    .hover(|s| s.border_color(theme::HOVER_EDGE))
+                    .cursor_pointer()
+                    .on_click(cx.listener({
+                        let threads_target = target.clone();
+                        move |session, _, _, cx| {
+                            threads_target.update(session, cx, |v| {
+                                v.pr_sub_tab = PrSubTab::Threads;
+                            });
+                        }
+                    }))
+                    .child(components::mono(
+                        theme::size::MONO_LOG + bump,
+                        theme::ACCENT,
+                        loc,
+                    ))
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::TERTIARY,
+                        meta,
+                    )),
+            );
+        }
+        scroll = scroll.child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(components::section_label("UNRESOLVED THREADS (2)"))
+                .child(components::section_label(format!(
+                    "UNRESOLVED THREADS ({})",
+                    open_threads.len()
+                )))
                 .child(thread_cards),
         );
     } else if let Some(p) = pr {
@@ -1744,267 +2872,822 @@ fn render_ai_review_guide(
     scroll.into_any_element()
 }
 
+fn check_status_presentation(status: Option<i32>) -> (&'static str, &'static str, Token, Token) {
+    match status.and_then(|raw| v1::CheckStatus::try_from(raw).ok()) {
+        Some(v1::CheckStatus::Success) => {
+            ("check", "Passed", theme::PANEL, AgentState::Running.color())
+        }
+        Some(v1::CheckStatus::Failure) => {
+            ("x", "Failed", theme::STATUS_RED, AgentState::Failed.color())
+        }
+        Some(v1::CheckStatus::Running) => (
+            "loader",
+            "Running",
+            theme::STATUS_BLUE,
+            AgentState::Waiting.color(),
+        ),
+        Some(v1::CheckStatus::Pending) | None => ("loader", "Pending", theme::PANEL, theme::MUTED),
+        Some(v1::CheckStatus::Skipped) => ("ban", "Skipped", theme::PANEL, theme::TERTIARY),
+        Some(v1::CheckStatus::Cancelled) => ("ban", "Cancelled", theme::PANEL, theme::TERTIARY),
+    }
+}
+
 fn render_checks(
     session: &DesktopSession,
-    _pr: Option<&v1::PullRequest>,
+    pr: Option<&v1::PullRequest>,
+    pr_id: &str,
     lane_id: Option<&str>,
+    checks: &[&v1::PrCheck],
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    let env_id = &session.snapshot.environment_id;
+    let loading = is_pr_collection_loading(env_id, PrCollectionKind::Checks, pr_id);
+    let summary = summarize_pr_checks(checks);
     let owner_agent = resolve_pr_owner_agent(&session.snapshot, lane_id);
     let owner_label = owner_agent
         .as_deref()
         .and_then(|id| session.agent(id))
         .map(|a| a.title.clone());
-    let checks = [
-        ("build", true, "14s"),
-        ("clippy", true, "19s"),
-        ("fmt", true, "3s"),
-        ("unit", true, "22s"),
-        ("integration", true, "41s"),
-        (CHECK_REPLAY_KEEPS_MARKER, false, "tests/replay.rs:184"),
-        ("android", true, "1m 12s"),
-        ("ios", true, "1m 28s"),
-    ];
+
+    let refresh_btn: AnyElement = if pr_id.is_empty() {
+        components::disabled_cta(
+            "pr-checks-refresh-disabled",
+            "Refresh checks",
+            "No PR selected",
+        )
+        .h(px(24.0))
+        .px(px(8.0))
+        .into_any_element()
+    } else {
+        let refresh_pr = pr_id.to_owned();
+        let fp = pr.map(pr_checks_fingerprint).unwrap_or_default();
+        components::secondary_button("pr-checks-refresh", "Refresh checks")
+            .h(px(24.0))
+            .px(px(8.0))
+            .on_click(cx.listener(move |session, _, _, cx| {
+                request_manual_pr_collection_refresh(
+                    session,
+                    PrCollectionKind::Checks,
+                    &refresh_pr,
+                    &fp,
+                    cx,
+                );
+            }))
+            .into_any_element()
+    };
+
+    let heading_label = if summary.total == 0 {
+        "CHECKS".to_owned()
+    } else {
+        format!("CHECKS · {} of {} passed", summary.passed, summary.total)
+    };
+    let summary_detail = if summary.failed > 0 {
+        (
+            format!(
+                "{} failed · {}",
+                summary.failed,
+                summary.failed_names.join(", ")
+            ),
+            AgentState::Failed.color(),
+        )
+    } else if summary.running > 0 || summary.pending > 0 {
+        (
+            format!("{} running · {} pending", summary.running, summary.pending),
+            AgentState::Waiting.color(),
+        )
+    } else if summary.total > 0 {
+        ("All checks passed".to_owned(), AgentState::Running.color())
+    } else if loading {
+        ("Loading checks…".to_owned(), theme::MUTED)
+    } else {
+        ("0 checks reported".to_owned(), theme::MUTED)
+    };
 
     let mut rows = div().flex().flex_col().gap(px(6.0));
-    for (name, passed, detail) in checks {
-        let target_agent = owner_agent.clone();
-        let target_label = owner_label.clone();
+    if checks.is_empty() {
+        let empty_msg = if pr.is_none() {
+            "Select a PR to view CI checks."
+        } else if loading {
+            "Loading PR checks…"
+        } else {
+            "No checks reported yet for this PR."
+        };
         rows = rows.child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(12.0))
-                .py(px(8.0))
+                .p(px(14.0))
                 .rounded(px(8.0))
-                .bg(if passed {
-                    theme::PANEL
-                } else {
-                    theme::STATUS_RED
-                })
+                .bg(theme::PANEL)
                 .border_1()
-                .border_color(if passed {
-                    theme::CARD_EDGE
-                } else {
-                    AgentState::Failed.color()
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(components::icon(
-                            if passed { "check" } else { "x" },
-                            13.0,
-                            if passed {
-                                AgentState::Running.color()
-                            } else {
-                                AgentState::Failed.color()
-                            },
-                        ))
-                        .child(components::mono(
-                            theme::size::MONO_LOG + bump,
-                            theme::INK,
-                            name,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            if passed {
-                                theme::TERTIARY
-                            } else {
-                                AgentState::Failed.color()
-                            },
-                            detail,
-                        ))
-                        .when(!passed, |row| {
-                            if let (Some(agent_id), Some(label)) = (target_agent, target_label) {
-                                row.child(
-                                    components::secondary_button(
-                                        "pr-check-send-map",
-                                        format!("Send to {label}"),
-                                    )
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .on_click(cx.listener(
-                                        move |session, _, _, cx| {
-                                            open_pr_owner_or_toast(
-                                                session,
-                                                Some(agent_id.as_str()),
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                            } else {
-                                row.child(
-                                    components::disabled_cta(
-                                        "pr-check-send-disabled",
-                                        "Send to owner",
-                                        "No live owner assigned to this lane",
-                                    )
-                                    .h(px(24.0))
-                                    .px(px(8.0)),
-                                )
-                            }
-                        }),
-                ),
+                .border_color(theme::CARD_EDGE)
+                .child(components::text(
+                    theme::size::CHROME + bump,
+                    theme::MUTED,
+                    empty_msg,
+                )),
         );
+    } else {
+        for (idx, check) in checks.iter().enumerate() {
+            let (icon_name, status_text, bg, accent) = check_status_presentation(check.status);
+            let is_failed = check.status == Some(v1::CheckStatus::Failure as i32);
+            let target_agent = owner_agent.clone();
+            let target_label = owner_label.clone();
+            let name = if check.name.is_empty() {
+                check
+                    .r#ref
+                    .as_ref()
+                    .map(|r| r.id.clone())
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| "unnamed check".to_owned())
+            } else {
+                check.name.clone()
+            };
+            let detail = if check.head_sha.is_empty() {
+                status_text.to_owned()
+            } else {
+                let short_sha: String = check.head_sha.chars().take(7).collect();
+                format!("{status_text} · {short_sha}")
+            };
+
+            rows = rows.child(
+                div()
+                    .id(("pr-check-row", idx))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(if is_failed {
+                        AgentState::Failed.color()
+                    } else {
+                        theme::CARD_EDGE
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(components::icon(icon_name, 13.0, accent))
+                            .child(components::mono(
+                                theme::size::MONO_LOG + bump,
+                                theme::INK,
+                                name,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(components::mono(
+                                theme::size::MONO_COUNTER + bump,
+                                if is_failed {
+                                    AgentState::Failed.color()
+                                } else {
+                                    theme::TERTIARY
+                                },
+                                detail,
+                            ))
+                            .when(is_failed, |row| {
+                                if let (Some(agent_id), Some(label)) = (target_agent, target_label)
+                                {
+                                    row.child(
+                                        components::secondary_button(
+                                            ("pr-check-send", idx),
+                                            format!("Send to {label}"),
+                                        )
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .on_click(
+                                            cx.listener(move |session, _, _, cx| {
+                                                open_pr_owner_or_toast(
+                                                    session,
+                                                    Some(agent_id.as_str()),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                } else {
+                                    row.child(
+                                        components::disabled_cta(
+                                            ("pr-check-send-disabled", idx),
+                                            "Send to owner",
+                                            "No live owner assigned to this lane",
+                                        )
+                                        .h(px(24.0))
+                                        .px(px(8.0)),
+                                    )
+                                }
+                            }),
+                    ),
+            );
+        }
     }
 
     div()
+        .id("pr-checks-scroll")
         .flex()
         .flex_col()
         .size_full()
         .p(px(16.0))
         .gap(px(10.0))
+        .overflow_y_scroll()
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(components::section_label("CHECKS · 7 of 8 passed"))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    AgentState::Failed.color(),
-                    "1 failed · replay_keeps_marker",
-                )),
+                .gap(px(8.0))
+                .child(components::section_label(heading_label))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            summary_detail.1,
+                            summary_detail.0,
+                        ))
+                        .child(refresh_btn),
+                ),
         )
         .child(rows)
         .into_any_element()
 }
 
-fn render_threads(_pr: Option<&v1::PullRequest>, bump: f32) -> AnyElement {
-    let threads = [
-        (
-            "src/delivery/map.rs:87-89",
-            "Open · 2 comments",
-            "Confirm ordered_latest preserves the previous marker when an older GPS batch arrives after reconnect.",
-        ),
-        (
-            "tests/replay.rs:184",
-            "Open · 1 comment",
-            "replay_keeps_marker asserts non-empty marker after out-of-order replay batch.",
-        ),
-    ];
+fn ensure_thread_reply_input(
+    thread_id: &str,
+    cx: &mut Context<DesktopSession>,
+) -> Entity<TextInput> {
+    let key = format!("pr-thread-reply-{thread_id}");
+    text_input::input_for(&key, TextInputConfig::single_line("Write a reply…"), cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_threads(
+    session: &DesktopSession,
+    pr: Option<&v1::PullRequest>,
+    pr_id: &str,
+    threads: &[&v1::ReviewThread],
+    target: &PrInteractionTarget,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let env_id = session.snapshot.environment_id.clone();
+    let loading = is_pr_collection_loading(&env_id, PrCollectionKind::Threads, pr_id);
+    let summary = summarize_pr_threads(threads);
+    let pr_head = pr.map(|p| p.head_sha.clone()).unwrap_or_default();
+    let active_reply_thread = pr_ui_local_state()
+        .lock()
+        .replying_thread
+        .get(&(env_id.clone(), pr_id.to_owned()))
+        .cloned();
+
+    let refresh_btn: AnyElement = if pr_id.is_empty() {
+        components::disabled_cta(
+            "pr-threads-refresh-disabled",
+            "Refresh threads",
+            "No PR selected",
+        )
+        .h(px(24.0))
+        .px(px(8.0))
+        .into_any_element()
+    } else {
+        let refresh_pr = pr_id.to_owned();
+        let fp = pr.map(pr_threads_fingerprint).unwrap_or_default();
+        components::secondary_button("pr-threads-refresh", "Refresh threads")
+            .h(px(24.0))
+            .px(px(8.0))
+            .on_click(cx.listener(move |session, _, _, cx| {
+                request_manual_pr_collection_refresh(
+                    session,
+                    PrCollectionKind::Threads,
+                    &refresh_pr,
+                    &fp,
+                    cx,
+                );
+            }))
+            .into_any_element()
+    };
 
     let mut list = div().flex().flex_col().gap(px(8.0));
-    for (loc, meta, summary) in threads {
+    if threads.is_empty() {
+        let empty_msg = if pr.is_none() {
+            "Select a PR to view review threads."
+        } else if loading {
+            "Loading review threads…"
+        } else {
+            "No review threads on this PR."
+        };
         list = list.child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .p(px(12.0))
+                .p(px(14.0))
                 .rounded(px(8.0))
                 .bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::CARD_EDGE)
+                .child(components::text(
+                    theme::size::CHROME + bump,
+                    theme::MUTED,
+                    empty_msg,
+                )),
+        );
+    } else {
+        for (idx, thread) in threads.iter().enumerate() {
+            let thread_id = thread
+                .r#ref
+                .as_ref()
+                .map(|r| r.id.clone())
+                .unwrap_or_default();
+            let loc = thread
+                .quote
+                .as_ref()
+                .and_then(quote_location)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if thread_id.is_empty() {
+                        "Review thread".to_owned()
+                    } else {
+                        thread_id.clone()
+                    }
+                });
+            let status_label = if thread.resolved { "Resolved" } else { "Open" };
+            let status_bg = if thread.resolved {
+                theme::STATUS_POSITIVE
+            } else {
+                theme::STATUS_WARN
+            };
+            let status_fg = if thread.resolved {
+                AgentState::Running.color()
+            } else {
+                AgentState::NeedsYou.color()
+            };
+            let meta = format!(
+                "{} comment{}",
+                thread.comment_count,
+                if thread.comment_count == 1 { "" } else { "s" }
+            );
+            let quote_chip = format_thread_quote(thread, &pr_head);
+            let is_replying =
+                !thread_id.is_empty() && active_reply_thread.as_deref() == Some(thread_id.as_str());
+            let is_pending = pr_ui_local_state()
+                .lock()
+                .pending_thread_ops
+                .contains(&(env_id.clone(), thread_id.clone()));
+
+            let thread_for_resolve = (*thread).clone();
+            let next_resolved = !thread.resolved;
+            let resolve_label = if thread.resolved { "Reopen" } else { "Resolve" };
+            let resolve_btn: AnyElement = if thread_id.is_empty() || is_pending {
+                components::disabled_cta(
+                    ("pr-thread-resolve-disabled", idx),
+                    resolve_label,
+                    if is_pending {
+                        "Thread update in progress"
+                    } else {
+                        "Missing review thread reference"
+                    },
+                )
+                .h(px(24.0))
+                .px(px(8.0))
+                .into_any_element()
+            } else {
+                components::secondary_button(("pr-thread-resolve", idx), resolve_label)
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .on_click(cx.listener(move |session, _, _, cx| {
+                        resolve_pr_thread(session, &thread_for_resolve, next_resolved, cx);
+                    }))
+                    .into_any_element()
+            };
+
+            let reply_toggle_btn: AnyElement = if thread_id.is_empty() || pr_head.is_empty() {
+                components::disabled_cta(
+                    ("pr-thread-reply-disabled", idx),
+                    "Reply",
+                    if pr_head.is_empty() {
+                        "Missing PR head commit SHA"
+                    } else {
+                        "Missing review thread reference"
+                    },
+                )
+                .h(px(24.0))
+                .px(px(8.0))
+                .into_any_element()
+            } else {
+                let env_toggle = env_id.clone();
+                let pr_toggle = pr_id.to_owned();
+                let tid_toggle = thread_id.clone();
+                components::secondary_button(
+                    ("pr-thread-reply-toggle", idx),
+                    if is_replying { "Close reply" } else { "Reply" },
+                )
+                .h(px(24.0))
+                .px(px(8.0))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    let mut ui = pr_ui_local_state().lock();
+                    let key = (env_toggle.clone(), pr_toggle.clone());
+                    if ui.replying_thread.get(&key).map(String::as_str) == Some(tid_toggle.as_str())
+                    {
+                        ui.replying_thread.remove(&key);
+                    } else {
+                        ui.replying_thread.insert(key, tid_toggle.clone());
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+            };
+
+            let mut actions_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(reply_toggle_btn)
+                .child(resolve_btn);
+            if let Some(chip) = quote_chip {
+                let quote_target = target.clone();
+                actions_row = actions_row.child(
+                    components::secondary_button(("pr-thread-quote", idx), "Quote anchor")
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .on_click(cx.listener(move |session, _, _, cx| {
+                            let mission_id = quote_target.mission_id(session, cx);
+                            session.append_quote_for_mission(&mission_id, &chip, cx);
+                        })),
+                );
+            }
+
+            let mut card = div()
+                .id(("pr-thread-card", idx))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(if thread.resolved {
+                    theme::CARD_EDGE
+                } else {
+                    theme::HOVER_EDGE
+                })
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(components::mono(
-                            theme::size::MONO_LOG + bump,
-                            theme::ACCENT,
-                            loc,
-                        ))
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(components::mono(
+                                    theme::size::MONO_LOG + bump,
+                                    theme::ACCENT,
+                                    loc,
+                                ))
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(status_bg)
+                                        .font_family(theme::FONT_MONO)
+                                        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                        .text_color(status_fg)
+                                        .child(status_label),
+                                ),
+                        )
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
                             theme::TERTIARY,
                             meta,
                         )),
                 )
-                .child(components::text(
-                    theme::size::CHROME + bump,
-                    theme::BODY,
-                    summary,
-                )),
-        );
+                .child(actions_row);
+
+            if is_replying {
+                let reply_input = ensure_thread_reply_input(&thread_id, cx);
+                let reply_input_for_send = reply_input.clone();
+                let thread_for_reply = (*thread).clone();
+                let head_for_reply = pr_head.clone();
+                let env_cancel = env_id.clone();
+                let pr_cancel = pr_id.to_owned();
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .pt(px(6.0))
+                        .border_t_1()
+                        .border_color(theme::HAIRLINE)
+                        .child(
+                            div()
+                                .flex_1()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(theme::BG)
+                                .border_1()
+                                .border_color(theme::INPUT_EDGE)
+                                .child(reply_input),
+                        )
+                        .child(
+                            components::primary_button(("pr-thread-reply-send", idx), "Send reply")
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .on_click(cx.listener(move |session, _, _, cx| {
+                                    let body = reply_input_for_send.read(cx).text().to_owned();
+                                    reply_to_pr_thread(
+                                        session,
+                                        &thread_for_reply,
+                                        &head_for_reply,
+                                        body,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            components::secondary_button(("pr-thread-reply-cancel", idx), "Cancel")
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    pr_ui_local_state()
+                                        .lock()
+                                        .replying_thread
+                                        .remove(&(env_cancel.clone(), pr_cancel.clone()));
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+
+            list = list.child(card);
+        }
     }
 
     div()
+        .id("pr-threads-scroll")
         .flex()
         .flex_col()
         .size_full()
         .p(px(16.0))
         .gap(px(10.0))
-        .child(components::section_label("REVIEW THREADS (2)"))
-        .child(list)
-        .into_any_element()
-}
-
-fn render_changes_list(
-    _session: &DesktopSession,
-    target: &PrInteractionTarget,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let files = [
-        ("src/delivery/map.rs", "+14 −3"),
-        ("tests/replay.rs", "+41 −0"),
-        ("src/location/stream.rs", "+21 −7"),
-        ("ios/CourierMap.swift", "+8 −2"),
-    ];
-
-    let mut list = div().flex().flex_col().gap(px(6.0));
-    for (idx, (path, stat)) in files.into_iter().enumerate() {
-        list = list.child(
+        .overflow_y_scroll()
+        .child(
             div()
-                .id(("pr-change-file", idx))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .px(px(12.0))
-                .py(px(8.0))
+                .gap(px(8.0))
+                .child(components::section_label(format!(
+                    "REVIEW THREADS ({})",
+                    summary.total
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::TERTIARY,
+                            format!("{} open · {} resolved", summary.open, summary.resolved),
+                        ))
+                        .child(refresh_btn),
+                ),
+        )
+        .child(list)
+        .into_any_element()
+}
+
+fn file_change_kind_label(kind: Option<i32>) -> (&'static str, Token) {
+    match kind.and_then(|raw| v1::FileChangeKind::try_from(raw).ok()) {
+        Some(v1::FileChangeKind::Added) => ("Added", AgentState::Running.color()),
+        Some(v1::FileChangeKind::Deleted) => ("Deleted", AgentState::Failed.color()),
+        Some(v1::FileChangeKind::Renamed) => ("Renamed", AgentState::Waiting.color()),
+        Some(v1::FileChangeKind::Modified) | None => ("Modified", theme::ACCENT),
+    }
+}
+
+fn changed_file_id(file: &v1::ChangedFile) -> String {
+    file.r#ref
+        .as_ref()
+        .map(|r| r.id.clone())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| file.path.clone())
+}
+
+fn hunk_id_of(hunk: &v1::Hunk) -> String {
+    hunk.r#ref
+        .as_ref()
+        .map(|r| r.id.clone())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| format!("{}:h:{}", hunk.file_id, hunk.ordinal))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_changes_list(
+    session: &DesktopSession,
+    pr: Option<&v1::PullRequest>,
+    pr_id: &str,
+    changes: &[&v1::ChangedFile],
+    target: &PrInteractionTarget,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let env_id = session.snapshot.environment_id.clone();
+    let loading = is_pr_collection_loading(&env_id, PrCollectionKind::Changes, pr_id);
+    let diffstat = compute_pr_diffstat(changes);
+
+    let refresh_btn: AnyElement = if pr_id.is_empty() {
+        components::disabled_cta(
+            "pr-changes-refresh-disabled",
+            "Refresh changes",
+            "No PR selected",
+        )
+        .h(px(24.0))
+        .px(px(8.0))
+        .into_any_element()
+    } else {
+        let refresh_pr = pr_id.to_owned();
+        let fp = pr.map(pr_changes_fingerprint).unwrap_or_default();
+        components::secondary_button("pr-changes-refresh", "Refresh changes")
+            .h(px(24.0))
+            .px(px(8.0))
+            .on_click(cx.listener(move |session, _, _, cx| {
+                hunk_body_cache()
+                    .lock()
+                    .clear_unavailable_for_env(&session.snapshot.environment_id);
+                request_manual_pr_collection_refresh(
+                    session,
+                    PrCollectionKind::Changes,
+                    &refresh_pr,
+                    &fp,
+                    cx,
+                );
+            }))
+            .into_any_element()
+    };
+
+    let mut list = div().flex().flex_col().gap(px(6.0));
+    if changes.is_empty() {
+        let empty_msg = if pr.is_none() {
+            "Select a PR to view changed files."
+        } else if loading {
+            "Loading changed files…"
+        } else {
+            "No changed files projected yet for this PR."
+        };
+        list = list.child(
+            div()
+                .p(px(14.0))
                 .rounded(px(8.0))
                 .bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::CARD_EDGE)
-                .hover(|s| s.border_color(theme::HOVER_EDGE))
-                .cursor_pointer()
-                .on_click(cx.listener({
-                    let diff_target = target.clone();
-                    move |session, _, _, cx| {
-                        diff_target.update(session, cx, |v| {
-                            v.pr_diff_open = true;
-                        });
-                    }
-                }))
-                .child(components::mono(
-                    theme::size::MONO_LOG + bump,
-                    theme::INK,
-                    path,
-                ))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    stat,
+                .child(components::text(
+                    theme::size::CHROME + bump,
+                    theme::MUTED,
+                    empty_msg,
                 )),
         );
+    } else {
+        for (idx, file) in changes.iter().enumerate() {
+            let file_id = changed_file_id(file);
+            let (kind_label, kind_color) = file_change_kind_label(file.change);
+            let display_path = match file.old_path.as_deref().filter(|p| !p.is_empty()) {
+                Some(old) if old != file.path => format!("{old} → {}", file.path),
+                _ => file.path.clone(),
+            };
+            let stat = format!("+{} −{}", file.additions, file.deletions);
+            let env_click = env_id.clone();
+            let pr_click = pr_id.to_owned();
+            let fid_click = file_id.clone();
+            let hunk_fp = file_hunks_fingerprint(file);
+            list = list.child(
+                div()
+                    .id(("pr-change-file", idx))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme::PANEL)
+                    .border_1()
+                    .border_color(theme::CARD_EDGE)
+                    .hover(|s| s.border_color(theme::HOVER_EDGE))
+                    .cursor_pointer()
+                    .on_click(cx.listener({
+                        let diff_target = target.clone();
+                        move |session, _, _, cx| {
+                            {
+                                let mut ui = pr_ui_local_state().lock();
+                                ui.drawer.insert(
+                                    (env_click.clone(), pr_click.clone()),
+                                    PrDrawerSelection {
+                                        file_id: Some(fid_click.clone()),
+                                        hunk_id: None,
+                                        line_range: None,
+                                    },
+                                );
+                            }
+                            spawn_pr_collection_refresh(
+                                session,
+                                PrCollectionKind::Hunks,
+                                &fid_click,
+                                &hunk_fp,
+                                cx,
+                            );
+                            diff_target.update(session, cx, |v| {
+                                v.pr_diff_open = true;
+                            });
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme::RAISED)
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                    .text_color(kind_color)
+                                    .child(kind_label),
+                            )
+                            .child(components::mono(
+                                theme::size::MONO_LOG + bump,
+                                theme::INK,
+                                display_path,
+                            )),
+                    )
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::TERTIARY,
+                        stat,
+                    )),
+            );
+        }
     }
 
     div()
+        .id("pr-changes-scroll")
         .flex()
         .flex_col()
         .size_full()
         .p(px(16.0))
         .gap(px(10.0))
-        .child(components::section_label("CHANGED FILES (4)"))
+        .overflow_y_scroll()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(components::section_label(format!(
+                    "CHANGED FILES ({})",
+                    changes.len()
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::TERTIARY,
+                            format_pr_diffstat(&diffstat),
+                        ))
+                        .child(refresh_btn),
+                ),
+        )
         .child(list)
         .into_any_element()
 }
@@ -2147,82 +3830,378 @@ fn render_pr_follow_ups(
         .into_any_element()
 }
 
+fn resolve_active_changed_file<'a>(
+    env_id: &str,
+    pr_id: &str,
+    changes: &[&'a v1::ChangedFile],
+) -> Option<&'a v1::ChangedFile> {
+    let selected_id = pr_ui_local_state()
+        .lock()
+        .drawer
+        .get(&(env_id.to_owned(), pr_id.to_owned()))
+        .and_then(|s| s.file_id.clone());
+    selected_id
+        .as_deref()
+        .and_then(|fid| changes.iter().copied().find(|f| changed_file_id(f) == fid))
+        .or_else(|| changes.first().copied())
+}
+
+fn resolve_active_hunk<'a>(
+    env_id: &str,
+    pr_id: &str,
+    hunks: &[&'a v1::Hunk],
+) -> Option<&'a v1::Hunk> {
+    let selected_id = pr_ui_local_state()
+        .lock()
+        .drawer
+        .get(&(env_id.to_owned(), pr_id.to_owned()))
+        .and_then(|s| s.hunk_id.clone());
+    selected_id
+        .as_deref()
+        .and_then(|hid| hunks.iter().copied().find(|h| hunk_id_of(h) == hid))
+        .or_else(|| hunks.first().copied())
+}
+
+fn format_hunk_range_header(hunk: &v1::Hunk) -> String {
+    format!(
+        "@@ -{},{} +{},{} @@",
+        hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+    )
+}
+
+pub fn resolve_drawer_quote_chip(
+    env_id: &str,
+    pr_id: &str,
+    file: &v1::ChangedFile,
+    hunk: Option<&v1::Hunk>,
+    parsed_lines: &[ParsedDiffLine],
+    head_sha: &str,
+) -> Option<(u32, u32, String)> {
+    let custom_range = pr_ui_local_state()
+        .lock()
+        .drawer
+        .get(&(env_id.to_owned(), pr_id.to_owned()))
+        .and_then(|s| s.line_range);
+    let (start, end) = custom_range.unwrap_or_else(|| {
+        hunk.map(|h| default_hunk_quote_range(h, parsed_lines))
+            .unwrap_or((0, 0))
+    });
+    let chip = format_pr_code_quote(&file.path, start, end, head_sha)?;
+    Some((start, end, chip))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_change_drawer(
     session: &DesktopSession,
     pr: Option<&v1::PullRequest>,
+    pr_id: &str,
+    changes: &[&v1::ChangedFile],
     target: &PrInteractionTarget,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let is_shadow = session.is_shadow();
-    let head = match (pr, is_shadow) {
-        (Some(p), _) => p.head_sha.clone(),
-        (None, true) => HEAD_248.to_owned(),
-        (None, false) => "head pending".to_owned(),
+    let env_id = session.snapshot.environment_id.clone();
+    let head = pr.map(|p| p.head_sha.clone()).unwrap_or_default();
+    let active_file = resolve_active_changed_file(&env_id, pr_id, changes);
+    let active_file_id = active_file.map(changed_file_id).unwrap_or_default();
+    if let Some(file) = active_file
+        && !active_file_id.is_empty()
+    {
+        spawn_pr_collection_refresh(
+            session,
+            PrCollectionKind::Hunks,
+            &active_file_id,
+            &file_hunks_fingerprint(file),
+            cx,
+        );
+    }
+    let hunks = if active_file_id.is_empty() {
+        Vec::new()
+    } else {
+        session.pr_hunks(&active_file_id)
     };
+    let hunks_loading = is_pr_collection_loading(&env_id, PrCollectionKind::Hunks, &active_file_id);
+    let active_hunk = resolve_active_hunk(&env_id, pr_id, &hunks);
+    let active_hunk_id = active_hunk.map(hunk_id_of).unwrap_or_default();
+    let hunk_body_state = active_hunk.map(|hunk| ensure_hunk_body_fetched(session, hunk, cx));
+    let parsed_lines = match (active_hunk, &hunk_body_state) {
+        (Some(hunk), Some(HunkBodyState::Ready(body))) => parse_hunk_diff_lines(hunk, body),
+        _ => Vec::new(),
+    };
+    let quote_resolution = active_file.and_then(|file| {
+        resolve_drawer_quote_chip(&env_id, pr_id, file, active_hunk, &parsed_lines, &head)
+    });
+    let selected_range = quote_resolution.as_ref().map(|(s, e, _)| (*s, *e));
 
     let mut diff_rows = div().flex().flex_col().w_full();
-    for line in &MAP_DIFF_LINES {
-        let row_bg: Token = if line.selected {
-            theme::STATUS_BLUE
+    if active_file.is_none() {
+        let msg = if pr.is_none() {
+            "Select a PR to inspect diffs."
+        } else if is_pr_collection_loading(&env_id, PrCollectionKind::Changes, pr_id) {
+            "Loading changed files…"
         } else {
-            match line.kind {
-                DiffKind::Added => theme::STATUS_POSITIVE,
-                DiffKind::Removed => theme::STATUS_RED,
-                DiffKind::Context => theme::TRAY,
+            "No changed files projected for this PR."
+        };
+        diff_rows = diff_rows.child(div().px(px(12.0)).py(px(10.0)).child(components::text(
+            theme::size::CHROME_SMALL + bump,
+            theme::MUTED,
+            msg,
+        )));
+    } else if active_hunk.is_none() {
+        let msg = if hunks_loading {
+            "Loading hunks…"
+        } else {
+            "No diff hunks projected for this file."
+        };
+        diff_rows = diff_rows.child(div().px(px(12.0)).py(px(10.0)).child(components::text(
+            theme::size::CHROME_SMALL + bump,
+            theme::MUTED,
+            msg,
+        )));
+    } else {
+        match &hunk_body_state {
+            Some(HunkBodyState::Loading) | None => {
+                diff_rows =
+                    diff_rows.child(div().px(px(12.0)).py(px(10.0)).child(components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::MUTED,
+                        "Loading hunk diff…",
+                    )));
             }
-        };
-        let code_color = match line.kind {
-            DiffKind::Added => theme::INK,
-            DiffKind::Removed => AgentState::Failed.color(),
-            DiffKind::Context => theme::BODY,
-        };
+            Some(HunkBodyState::Unavailable(reason)) => {
+                diff_rows =
+                    diff_rows.child(div().px(px(12.0)).py(px(10.0)).child(components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::MUTED,
+                        reason.clone(),
+                    )));
+            }
+            Some(HunkBodyState::Ready(_)) if parsed_lines.is_empty() => {
+                diff_rows =
+                    diff_rows.child(div().px(px(12.0)).py(px(10.0)).child(components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::MUTED,
+                        "Hunk diff has no renderable lines.",
+                    )));
+            }
+            Some(HunkBodyState::Ready(_)) => {
+                for (idx, line) in parsed_lines.iter().enumerate() {
+                    let line_number = line.new_line.or(line.old_line);
+                    let is_selected = line_number.is_some_and(|n| {
+                        selected_range.is_some_and(|(s, e)| s > 0 && n >= s && n <= e)
+                    });
+                    let row_bg: Token = if is_selected {
+                        theme::STATUS_BLUE
+                    } else {
+                        match line.kind {
+                            DiffKind::Added => theme::STATUS_POSITIVE,
+                            DiffKind::Removed => theme::STATUS_RED,
+                            DiffKind::Context => theme::TRAY,
+                        }
+                    };
+                    let code_color = match line.kind {
+                        DiffKind::Added => theme::INK,
+                        DiffKind::Removed => AgentState::Failed.color(),
+                        DiffKind::Context => theme::BODY,
+                    };
+                    let line_no_text = line_number.map(|n| n.to_string()).unwrap_or_default();
+                    let env_line = env_id.clone();
+                    let pr_line = pr_id.to_owned();
+                    let fid_line = active_file_id.clone();
+                    let hid_line = active_hunk_id.clone();
 
-        diff_rows =
-            diff_rows.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .w_full()
-                    .min_h(px(theme::size::MONO_LOG_LINE))
-                    .bg(row_bg)
-                    .child(div().w(px(3.0)).h(px(theme::size::MONO_LOG_LINE)).bg(
-                        if line.selected {
-                            AgentState::Waiting.color()
-                        } else {
-                            row_bg
-                        },
-                    ))
-                    .child(
+                    diff_rows = diff_rows.child(
                         div()
-                            .w(px(34.0))
-                            .px(px(6.0))
-                            .font_family(theme::FONT_MONO)
-                            .text_size(theme::type_px(theme::size::MONO_LOG, bump))
-                            .text_color(theme::TERTIARY)
-                            .child(line.line_no),
-                    )
-                    .child(
-                        div()
-                            .w(px(14.0))
-                            .font_family(theme::FONT_MONO)
-                            .text_size(theme::type_px(theme::size::MONO_LOG, bump))
-                            .text_color(code_color)
-                            .child(line.prefix),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_family(theme::FONT_MONO)
-                            .text_size(theme::type_px(theme::size::MONO_LOG, bump))
-                            .text_color(code_color)
-                            .child(line.code),
-                    ),
-            );
+                            .id(("pr-diff-line", idx))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .w_full()
+                            .min_h(px(theme::size::MONO_LOG_LINE))
+                            .bg(row_bg)
+                            .when_some(line_number, |row, clicked_line| {
+                                row.cursor_pointer().on_click(cx.listener(
+                                    move |_, event: &gpui::ClickEvent, _, cx| {
+                                        let mut ui = pr_ui_local_state().lock();
+                                        let entry = ui
+                                            .drawer
+                                            .entry((env_line.clone(), pr_line.clone()))
+                                            .or_default();
+                                        entry.file_id = Some(fid_line.clone());
+                                        entry.hunk_id = Some(hid_line.clone());
+                                        if event.modifiers().shift
+                                            && let Some((prev_start, prev_end)) = entry.line_range
+                                        {
+                                            let lo = prev_start.min(clicked_line);
+                                            let hi = prev_end.max(clicked_line);
+                                            entry.line_range = Some((lo, hi));
+                                        } else {
+                                            entry.line_range = Some((clicked_line, clicked_line));
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            })
+                            .child(div().w(px(3.0)).h(px(theme::size::MONO_LOG_LINE)).bg(
+                                if is_selected {
+                                    AgentState::Waiting.color()
+                                } else {
+                                    row_bg
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .w(px(42.0))
+                                    .px(px(6.0))
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(theme::type_px(theme::size::MONO_LOG, bump))
+                                    .text_color(theme::TERTIARY)
+                                    .child(line_no_text),
+                            )
+                            .child(
+                                div()
+                                    .w(px(14.0))
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(theme::type_px(theme::size::MONO_LOG, bump))
+                                    .text_color(code_color)
+                                    .child(line.prefix.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(theme::type_px(theme::size::MONO_LOG, bump))
+                                    .text_color(code_color)
+                                    .child(line.code.clone()),
+                            ),
+                    );
+                }
+            }
+        }
     }
 
-    let quote_head = head.clone();
+    let header_path = active_file
+        .map(|f| f.path.clone())
+        .unwrap_or_else(|| "No file selected".to_owned());
+    let header_hunk = active_hunk
+        .map(format_hunk_range_header)
+        .unwrap_or_else(|| "No hunk".to_owned());
+
+    let mut switcher_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(12.0))
+        .py(px(6.0))
+        .border_b_1()
+        .border_color(theme::HAIRLINE);
+    for (idx, file) in changes.iter().take(8).enumerate() {
+        let fid = changed_file_id(file);
+        let active = fid == active_file_id;
+        let label = file
+            .path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&file.path)
+            .to_owned();
+        let env_f = env_id.clone();
+        let pr_f = pr_id.to_owned();
+        let hunk_fp = file_hunks_fingerprint(file);
+        switcher_row = switcher_row.child(
+            components::pill_chip(label, active)
+                .id(("pr-drawer-file-pill", idx))
+                .cursor_pointer()
+                .on_click(cx.listener(move |session, _, _, cx| {
+                    pr_ui_local_state().lock().drawer.insert(
+                        (env_f.clone(), pr_f.clone()),
+                        PrDrawerSelection {
+                            file_id: Some(fid.clone()),
+                            hunk_id: None,
+                            line_range: None,
+                        },
+                    );
+                    spawn_pr_collection_refresh(
+                        session,
+                        PrCollectionKind::Hunks,
+                        &fid,
+                        &hunk_fp,
+                        cx,
+                    );
+                    cx.notify();
+                })),
+        );
+    }
+
+    let mut hunk_pills = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .px(px(12.0))
+        .py(px(4.0))
+        .border_b_1()
+        .border_color(theme::HAIRLINE);
+    for (idx, hunk) in hunks.iter().enumerate() {
+        let hid = hunk_id_of(hunk);
+        let active = hid == active_hunk_id;
+        let env_h = env_id.clone();
+        let pr_h = pr_id.to_owned();
+        let fid_h = active_file_id.clone();
+        hunk_pills = hunk_pills.child(
+            components::pill_chip(format_hunk_range_header(hunk), active)
+                .id(("pr-drawer-hunk-pill", idx))
+                .cursor_pointer()
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    pr_ui_local_state().lock().drawer.insert(
+                        (env_h.clone(), pr_h.clone()),
+                        PrDrawerSelection {
+                            file_id: Some(fid_h.clone()),
+                            hunk_id: Some(hid.clone()),
+                            line_range: None,
+                        },
+                    );
+                    cx.notify();
+                })),
+        );
+    }
+
+    let footer_label = match (active_file, &quote_resolution) {
+        (Some(file), Some((start, end, _))) if *start > 0 => {
+            let count = end.saturating_sub(*start).saturating_add(1);
+            let span = if end > start {
+                format!("{}:{start}-{end}", file.path)
+            } else {
+                format!("{}:{start}", file.path)
+            };
+            format!(
+                "{span} · {count} line{} selected",
+                if count == 1 { "" } else { "s" }
+            )
+        }
+        (Some(file), Some(_)) => format!("{} · file quote", file.path),
+        _ => "No changed file available to quote".to_owned(),
+    };
+
+    let quote_button: AnyElement = match quote_resolution {
+        Some((_, _, chip)) => components::primary_button("pr-quote-selection", "Quote selection")
+            .on_click(cx.listener({
+                let quote_target = target.clone();
+                move |session, _, _, cx| {
+                    let target_thread_id = quote_target.mission_id(session, cx);
+                    session.append_quote_for_mission(&target_thread_id, &chip, cx);
+                }
+            }))
+            .into_any_element(),
+        None => components::disabled_cta(
+            "pr-quote-selection-disabled",
+            "Quote selection",
+            "No live changed file selected",
+        )
+        .into_any_element(),
+    };
+
     div()
         .absolute()
         .left(px(16.0))
@@ -2230,6 +4209,7 @@ fn render_change_drawer(
         .bottom(px(12.0))
         .flex()
         .flex_col()
+        .max_h(px(380.0))
         .rounded(px(12.0))
         .bg(theme::TRAY)
         .border_1()
@@ -2253,17 +4233,13 @@ fn render_change_drawer(
                         .items_center()
                         .gap(px(10.0))
                         .child(
-                            components::mono(
-                                theme::size::MONO_LOG + bump,
-                                theme::INK,
-                                "src/delivery/map.rs",
-                            )
-                            .font_weight(FontWeight::MEDIUM),
+                            components::mono(theme::size::MONO_LOG + bump, theme::INK, header_path)
+                                .font_weight(FontWeight::MEDIUM),
                         )
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
                             theme::ACCENT,
-                            "@@ -84,10 +84,16 @@ impl CourierMap",
+                            header_hunk,
                         )),
                 )
                 .child(
@@ -2283,7 +4259,18 @@ fn render_change_drawer(
                         })),
                 ),
         )
-        .child(div().py(px(6.0)).child(diff_rows))
+        .when(changes.len() > 1, |drawer| drawer.child(switcher_row))
+        .when(hunks.len() > 1, |drawer| drawer.child(hunk_pills))
+        .child(
+            div()
+                .id("pr-drawer-diff-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .max_h(px(220.0))
+                .overflow_y_scroll()
+                .py(px(6.0))
+                .child(diff_rows),
+        )
         .child(
             div()
                 .flex()
@@ -2297,21 +4284,9 @@ fn render_change_drawer(
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
                     AgentState::Waiting.color(),
-                    "src/delivery/map.rs:87-89 · 3 lines selected",
+                    footer_label,
                 ))
-                .child(
-                    components::primary_button("pr-quote-selection", "Quote selection").on_click(
-                        cx.listener({
-                            let quote_target = target.clone();
-                            move |session, _, _, cx| {
-                                let target_thread_id = quote_target.mission_id(session, cx);
-                                let chip =
-                                    format!("[quote src/delivery/map.rs:87-89 @ {quote_head}]");
-                                session.append_quote_for_mission(&target_thread_id, &chip, cx);
-                            }
-                        }),
-                    ),
-                ),
+                .child(quote_button),
         )
         .into_any_element()
 }
@@ -2414,13 +4389,13 @@ fn render_action_strip(
     let send_btn = if let (Some(owner_id), Some(label)) = (owner_agent, owner_label) {
         let send_label = format!("Send to {label}");
         if send_primary {
-            components::primary_button("pr-send-map-view", send_label)
+            components::primary_button("pr-send-owner", send_label)
                 .on_click(cx.listener(move |session, _, _, cx| {
                     open_pr_owner_or_toast(session, Some(owner_id.as_str()), cx);
                 }))
                 .into_any_element()
         } else {
-            components::secondary_button("pr-send-map-view", send_label)
+            components::secondary_button("pr-send-owner", send_label)
                 .on_click(cx.listener(move |session, _, _, cx| {
                     open_pr_owner_or_toast(session, Some(owner_id.as_str()), cx);
                 }))
@@ -2547,29 +4522,26 @@ fn is_pr_approved_at_head(pr: &v1::PullRequest) -> bool {
 fn selected_pr<'a>(
     session: &'a DesktopSession,
     selected_pr_id: &str,
-) -> Option<&'a v1::PullRequest> {
+) -> Option<(&'a str, &'a v1::PullRequest)> {
+    if !selected_pr_id.is_empty()
+        && let Some((key, pr)) = session.snapshot.prs.get_key_value(selected_pr_id)
+    {
+        return Some((key.as_str(), pr));
+    }
     session
         .snapshot
         .prs
-        .get(selected_pr_id)
-        .or_else(|| {
-            session
-                .is_shadow()
-                .then(|| session.snapshot.prs.get(PR_248))
-                .flatten()
-        })
-        .or_else(|| session.snapshot.prs.values().next())
+        .iter()
+        .next()
+        .map(|(k, pr)| (k.as_str(), pr))
 }
 
-fn pr_title(pr_id: &str, pr: Option<&v1::PullRequest>, is_shadow: bool) -> String {
-    match (pr_id, is_shadow) {
-        (PR_248, true) => "#248 Live courier tracking".to_owned(),
-        (PR_193, true) => "#193 Map tiles".to_owned(),
-        (PR_251, true) => "#251 Offline banner".to_owned(),
-        _ => match pr {
-            Some(p) => format!("#{} {}", p.number, p.branch),
-            None => "No PR selected".to_owned(),
-        },
+fn pr_title(pr_id: &str, pr: Option<&v1::PullRequest>) -> String {
+    match pr {
+        Some(p) if p.number > 0 => format!("#{} {}", p.number, p.branch),
+        Some(p) if !p.branch.is_empty() => p.branch.clone(),
+        Some(_) if !pr_id.is_empty() => pr_id.to_owned(),
+        _ => "No PR selected".to_owned(),
     }
 }
 
@@ -2654,7 +4626,13 @@ mod tests {
     #[test]
     fn prs_icons_exist_in_assets() {
         let assets = crate::AkortAssets;
-        for name in ["check", "x", "ban", AgentState::Failed.icon_name()] {
+        for name in [
+            "check",
+            "x",
+            "ban",
+            "loader",
+            AgentState::Failed.icon_name(),
+        ] {
             let path = components::icon_path(name);
             assert!(
                 assets.load(&path).unwrap().is_some(),
@@ -2905,11 +4883,11 @@ mod tests {
         use std::collections::BTreeMap;
         use std::sync::Arc;
 
-        use akort_client::shadow::atlas::AGENT_MAP_VIEW;
+        const LEGACY_FIXTURE_AGENT: &str = "agent-map-view";
 
         let mut agents = BTreeMap::new();
         agents.insert(
-            AGENT_MAP_VIEW.to_owned(),
+            LEGACY_FIXTURE_AGENT.to_owned(),
             v1::Agent {
                 title: "Map view".to_owned(),
                 ..Default::default()
@@ -2918,7 +4896,7 @@ mod tests {
         agents.insert(
             "agent-live".to_owned(),
             v1::Agent {
-                title: "Courier worker".to_owned(),
+                title: "Worker".to_owned(),
                 ..Default::default()
             },
         );
@@ -2962,6 +4940,112 @@ mod tests {
         assert_eq!(
             resolve_pr_owner_agent(&snap, Some("node-live-owner")).as_deref(),
             Some("agent-live")
+        );
+    }
+
+    #[test]
+    fn collection_refresh_is_single_flight_and_coalesces_dirty_updates() {
+        reset_prs_fetch_caches_for_tests();
+        assert!(claim_pr_collection_refresh(
+            "env-1",
+            PrCollectionKind::Checks,
+            "pr-10",
+            "sha1:1:0"
+        ));
+        assert!(is_pr_collection_loading(
+            "env-1",
+            PrCollectionKind::Checks,
+            "pr-10"
+        ));
+        assert!(
+            !claim_pr_collection_refresh("env-1", PrCollectionKind::Checks, "pr-10", "sha1:1:0"),
+            "second concurrent claim for same fingerprint must be deduplicated"
+        );
+        assert!(
+            !claim_pr_collection_refresh("env-1", PrCollectionKind::Checks, "pr-10", "sha2:2:0"),
+            "fingerprint change while in flight sets dirty without spawning a second concurrent RPC"
+        );
+        assert!(
+            complete_pr_collection_refresh(
+                "env-1",
+                PrCollectionKind::Checks,
+                "pr-10",
+                "sha1:1:0",
+                true
+            ),
+            "completion reports dirty flag so caller runs one coalesced follow-up"
+        );
+        assert!(claim_pr_collection_refresh(
+            "env-1",
+            PrCollectionKind::Checks,
+            "pr-10",
+            "sha2:2:0"
+        ));
+        assert!(!complete_pr_collection_refresh(
+            "env-1",
+            PrCollectionKind::Checks,
+            "pr-10",
+            "sha2:2:0",
+            true
+        ));
+        assert!(
+            !claim_pr_collection_refresh("env-1", PrCollectionKind::Checks, "pr-10", "sha2:2:0"),
+            "unchanged fingerprint must not re-fetch on snapshot ticks"
+        );
+        mark_pr_collection_dirty("env-1", PrCollectionKind::Checks, "pr-10");
+        assert!(claim_pr_collection_refresh(
+            "env-1",
+            PrCollectionKind::Checks,
+            "pr-10",
+            "sha2:2:0"
+        ));
+        reset_prs_fetch_caches_for_tests();
+    }
+
+    #[test]
+    fn diffstat_checks_threads_and_hunk_diff_parsing_derive_from_live_rows() {
+        let f1 = v1::ChangedFile {
+            path: "crates/billing/src/ledger.rs".to_owned(),
+            additions: 19,
+            deletions: 4,
+            ..Default::default()
+        };
+        let f2 = v1::ChangedFile {
+            path: "crates/billing/tests/ledger.rs".to_owned(),
+            additions: 31,
+            deletions: 2,
+            ..Default::default()
+        };
+        let stat = compute_pr_diffstat(&[&f1, &f2]);
+        assert_eq!(stat.file_count, 2);
+        assert_eq!(stat.additions, 50);
+        assert_eq!(stat.deletions, 6);
+        assert_eq!(format_pr_diffstat(&stat), "2 files · +50 −6");
+
+        let hunk = v1::Hunk {
+            file_id: "file-ledger".to_owned(),
+            ordinal: 0,
+            old_start: 40,
+            old_lines: 3,
+            new_start: 40,
+            new_lines: 5,
+            ..Default::default()
+        };
+        let patch = "@@ -40,3 +40,5 @@ fn post_entry\n let a = 1;\n-let b = old();\n+let b = checked();\n+let c = b + a;\n return c;\n";
+        let lines = parse_hunk_diff_lines(&hunk, patch);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0].kind, DiffKind::Context);
+        assert_eq!(lines[0].new_line, Some(40));
+        assert_eq!(lines[1].kind, DiffKind::Removed);
+        assert_eq!(lines[1].old_line, Some(41));
+        assert_eq!(lines[2].kind, DiffKind::Added);
+        assert_eq!(lines[2].new_line, Some(41));
+        assert_eq!(lines[3].kind, DiffKind::Added);
+        assert_eq!(lines[3].new_line, Some(42));
+        assert_eq!(default_hunk_quote_range(&hunk, &lines), (41, 42));
+        assert_eq!(
+            format_pr_code_quote("crates/billing/src/ledger.rs", 41, 42, "deadbeef").as_deref(),
+            Some("[quote crates/billing/src/ledger.rs:41-42 @ deadbeef]")
         );
     }
 }
