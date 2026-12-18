@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Write;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Weak};
@@ -19,9 +18,75 @@ use tokio::runtime::Runtime;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::outbox::MobileDeviceStorage;
+use crate::outbox::{MobileDeviceStorage, write_atomic_private};
 use crate::records::{MobileError, MobileOutboxEntry, MobilePairingFailure};
 use crate::session::{MobileSession, build_runtime};
+
+/// Platform-backed secret storage (iOS Keychain / Android Keystore) for device tokens and enrollment keys.
+#[uniffi::export(callback_interface)]
+pub trait SecureSecretStore: Send + Sync {
+    fn get_secret(&self, key: String) -> Result<Option<String>, MobileError>;
+    fn set_secret(&self, key: String, value: String) -> Result<(), MobileError>;
+    fn delete_secret(&self, key: String) -> Result<(), MobileError>;
+}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for MobileError {
+    fn from(error: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Storage {
+            message: format!("secret store: {}", error.reason),
+        }
+    }
+}
+
+/// Process-local secret store for Rust unit and integration tests; zeroizes values on overwrite, delete, and drop.
+#[derive(Default)]
+pub struct InMemorySecretStore {
+    secrets: Mutex<BTreeMap<String, Zeroizing<String>>>,
+}
+
+impl InMemorySecretStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.secrets.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.secrets.lock().is_empty()
+    }
+}
+
+impl SecureSecretStore for InMemorySecretStore {
+    fn get_secret(&self, key: String) -> Result<Option<String>, MobileError> {
+        Ok(self.secrets.lock().get(&key).map(|v| (**v).clone()))
+    }
+
+    fn set_secret(&self, key: String, value: String) -> Result<(), MobileError> {
+        self.secrets.lock().insert(key, Zeroizing::new(value));
+        Ok(())
+    }
+
+    fn delete_secret(&self, key: String) -> Result<(), MobileError> {
+        self.secrets.lock().remove(&key);
+        Ok(())
+    }
+}
+
+impl SecureSecretStore for Arc<InMemorySecretStore> {
+    fn get_secret(&self, key: String) -> Result<Option<String>, MobileError> {
+        (**self).get_secret(key)
+    }
+
+    fn set_secret(&self, key: String, value: String) -> Result<(), MobileError> {
+        (**self).set_secret(key, value)
+    }
+
+    fn delete_secret(&self, key: String) -> Result<(), MobileError> {
+        (**self).delete_secret(key)
+    }
+}
 
 /// How long a finished pairing waits for the user's confirmation before it is discarded.
 const PENDING_TTL_MS: i64 = 5 * 60 * 1_000;
@@ -157,8 +222,8 @@ struct StoredCoord {
     origin_noise_pub: Vec<u8>,
 }
 
-/// One enrollment's device key bytes; zeroized on drop and only ever written to the private hosts file.
-#[derive(Clone, Default, Serialize, Deserialize)]
+/// One enrollment's device key bytes; zeroized on drop and persisted only via `SecureSecretStore`.
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 struct KeyBytes(Vec<u8>);
 
@@ -168,7 +233,44 @@ impl Drop for KeyBytes {
     }
 }
 
+/// Non-secret host metadata written to JSON; bearer tokens and private enrollment keys never appear here.
 #[derive(Clone, Serialize, Deserialize)]
+struct StoredHostMeta {
+    env_id: String,
+    address: String,
+    device_id: String,
+    origin_ed25519_pub: Vec<u8>,
+    spki_sha256: Vec<u8>,
+    rotation_record: Vec<u8>,
+    rotation_signature: Vec<u8>,
+    scopes: Vec<String>,
+    paired_at_ms: i64,
+    needs_reconfirm: bool,
+    #[serde(default)]
+    rotation_seq: u64,
+    #[serde(default)]
+    current_not_after_ms: u64,
+    #[serde(default)]
+    coord: Option<StoredCoord>,
+    modes: StoredModes,
+    #[serde(default)]
+    device_ed25519_pub: Vec<u8>,
+    #[serde(default)]
+    retired_device_ids: Vec<String>,
+}
+
+/// Read-only disk view supporting one-time migration of legacy JSON files that stored plaintext secrets.
+#[derive(Deserialize)]
+struct StoredHostDisk {
+    #[serde(flatten)]
+    meta: StoredHostMeta,
+    #[serde(default)]
+    bearer: Option<String>,
+    #[serde(default)]
+    enrollment_keys: KeyBytes,
+}
+
+#[derive(Clone)]
 struct StoredHost {
     env_id: String,
     address: String,
@@ -178,28 +280,74 @@ struct StoredHost {
     rotation_record: Vec<u8>,
     rotation_signature: Vec<u8>,
     scopes: Vec<String>,
-    bearer: Option<String>,
+    bearer: Option<Zeroizing<String>>,
     paired_at_ms: i64,
     needs_reconfirm: bool,
-    /// Newest verified rotation record's order, so a refresh only ever moves it forward.
-    #[serde(default)]
     rotation_seq: u64,
-    #[serde(default)]
     current_not_after_ms: u64,
-    #[serde(default)]
     coord: Option<StoredCoord>,
     modes: StoredModes,
-    /// The keys `device_id` was enrolled with: every pairing mints a fresh identity, because the host
-    /// keeps a revoked enrollment's id and key forever and refuses to reuse either.
-    #[serde(default)]
     enrollment_keys: KeyBytes,
-    /// Enrollments that re-confirmation replaced; the outbox is keyed by `device_id`, so their queued
-    /// intents stay in these scopes until the user reviews them.
-    #[serde(default)]
+    device_ed25519_pub: Vec<u8>,
     retired_device_ids: Vec<String>,
 }
 
 impl StoredHost {
+    fn to_meta(&self) -> StoredHostMeta {
+        let device_ed25519_pub = if self.device_ed25519_pub.len() == 32 {
+            self.device_ed25519_pub.clone()
+        } else {
+            self.keys()
+                .map(|keys| keys.ed25519_public().to_vec())
+                .unwrap_or_default()
+        };
+        StoredHostMeta {
+            env_id: self.env_id.clone(),
+            address: self.address.clone(),
+            device_id: self.device_id.clone(),
+            origin_ed25519_pub: self.origin_ed25519_pub.clone(),
+            spki_sha256: self.spki_sha256.clone(),
+            rotation_record: self.rotation_record.clone(),
+            rotation_signature: self.rotation_signature.clone(),
+            scopes: self.scopes.clone(),
+            paired_at_ms: self.paired_at_ms,
+            needs_reconfirm: self.needs_reconfirm,
+            rotation_seq: self.rotation_seq,
+            current_not_after_ms: self.current_not_after_ms,
+            coord: self.coord.clone(),
+            modes: self.modes.clone(),
+            device_ed25519_pub,
+            retired_device_ids: self.retired_device_ids.clone(),
+        }
+    }
+
+    fn from_meta(
+        meta: StoredHostMeta,
+        bearer: Option<Zeroizing<String>>,
+        enrollment_keys: KeyBytes,
+    ) -> Self {
+        Self {
+            env_id: meta.env_id,
+            address: meta.address,
+            device_id: meta.device_id,
+            origin_ed25519_pub: meta.origin_ed25519_pub,
+            spki_sha256: meta.spki_sha256,
+            rotation_record: meta.rotation_record,
+            rotation_signature: meta.rotation_signature,
+            scopes: meta.scopes,
+            bearer,
+            paired_at_ms: meta.paired_at_ms,
+            needs_reconfirm: meta.needs_reconfirm,
+            rotation_seq: meta.rotation_seq,
+            current_not_after_ms: meta.current_not_after_ms,
+            coord: meta.coord,
+            modes: meta.modes,
+            enrollment_keys,
+            device_ed25519_pub: meta.device_ed25519_pub,
+            retired_device_ids: meta.retired_device_ids,
+        }
+    }
+
     fn hops(&self) -> Vec<MobileRouteHop> {
         self.modes
             .order
@@ -227,7 +375,6 @@ impl StoredHost {
             .map_err(|_| reconfirm_required())
     }
 
-    /// What a pinned TLS dial needs: a relay-only enrollment has no bearer, so Mode 1 and Mode 3 cannot work.
     fn has_tls_credentials(&self) -> bool {
         self.bearer
             .as_deref()
@@ -274,10 +421,13 @@ impl StoredHost {
             env_id: self.env_id.clone(),
             address: self.direct_address(),
             device_id: self.device_id.clone(),
-            device_fingerprint: self
-                .keys()
-                .map(|keys| fingerprint(&keys.ed25519_public()))
-                .unwrap_or_default(),
+            device_fingerprint: if self.device_ed25519_pub.len() == 32 {
+                fingerprint(&self.device_ed25519_pub)
+            } else {
+                self.keys()
+                    .map(|keys| fingerprint(&keys.ed25519_public()))
+                    .unwrap_or_default()
+            },
             origin_fingerprint: fingerprint(&self.origin_ed25519_pub),
             spki_fingerprint: spki_fingerprint(&self.spki_sha256),
             scopes: self.scopes.clone(),
@@ -443,7 +593,6 @@ impl HostDialer for TlsDialer {
     }
 }
 
-/// Paired hosts of one device: its keys, the pairing flow and the mode controls.
 #[derive(uniffi::Object)]
 pub struct MobileHosts {
     runtime: Runtime,
@@ -452,6 +601,7 @@ pub struct MobileHosts {
     principal_id: String,
     label: String,
     hosts_path: Option<PathBuf>,
+    secret_store: Arc<dyn SecureSecretStore>,
     /// Shared per hosts file; a handle without a directory keeps its own.
     store: Arc<Store>,
     dialer: Arc<dyn HostDialer>,
@@ -460,20 +610,21 @@ pub struct MobileHosts {
 
 #[uniffi::export]
 impl MobileHosts {
-    /// Opens (creating on first use) this device's keys and hosts under `storage_dir`; without a
-    /// directory both live in memory only. `device_label` is what the owner sees when revoking.
+    /// Opens host metadata under `storage_dir` while storing tokens and keys in `secret_store`.
     #[uniffi::constructor]
     pub fn open(
         storage_dir: Option<String>,
         device_id: String,
         principal_id: String,
         device_label: String,
+        secret_store: Box<dyn SecureSecretStore>,
     ) -> Result<Arc<Self>, MobileError> {
         Self::open_with(
             storage_dir,
             device_id,
             principal_id,
             device_label,
+            Arc::from(secret_store),
             Arc::new(TlsDialer),
         )
     }
@@ -589,7 +740,7 @@ impl MobileHosts {
             rotation_record: pins.rotation_record,
             rotation_signature: pins.rotation_signature,
             scopes: result.cert.map(|c| c.scopes).unwrap_or_default(),
-            bearer: result.bearer,
+            bearer: result.bearer.map(Zeroizing::new),
             paired_at_ms: now_ms(),
             needs_reconfirm: false,
             rotation_seq: rotation.0,
@@ -597,6 +748,7 @@ impl MobileHosts {
             coord,
             modes,
             enrollment_keys: KeyBytes(pending.keys.to_bytes().to_vec()),
+            device_ed25519_pub: pending.keys.ed25519_public().to_vec(),
             retired_device_ids: Vec::new(),
         };
         let env_id = host.env_id.clone();
@@ -886,6 +1038,7 @@ impl MobileHosts {
         device_id: String,
         principal_id: String,
         device_label: String,
+        secret_store: Arc<dyn SecureSecretStore>,
         dialer: Arc<dyn HostDialer>,
     ) -> Result<Arc<Self>, MobileError> {
         if device_id.trim().is_empty() || principal_id.trim().is_empty() {
@@ -909,7 +1062,9 @@ impl MobileHosts {
             ))
         });
         let hosts = match &hosts_path {
-            Some(path) => load_hosts(path)?,
+            Some(path) => {
+                load_hosts_with_secrets(path, &principal_id, &device_id, secret_store.as_ref())?
+            }
             None => BTreeMap::new(),
         };
         let store = match (&hosts_path, dir) {
@@ -932,6 +1087,7 @@ impl MobileHosts {
             principal_id,
             label: device_label,
             hosts_path,
+            secret_store,
             store,
             dialer,
             inner: Mutex::new(Inner {
@@ -980,14 +1136,20 @@ impl MobileHosts {
             })
         };
         let (mode, credential) = match route {
-            MobileRouteMode::Direct => (tls_to(&host.address)?, host.bearer.clone()),
+            MobileRouteMode::Direct => (
+                tls_to(&host.address)?,
+                host.bearer.as_deref().map(ToOwned::to_owned),
+            ),
             MobileRouteMode::DirectPublic => {
                 let public = host
                     .modes
                     .public
                     .as_ref()
                     .ok_or_else(|| invalid("Mode 3 is off"))?;
-                (tls_to(&public.endpoint)?, host.bearer.clone())
+                (
+                    tls_to(&public.endpoint)?,
+                    host.bearer.as_deref().map(ToOwned::to_owned),
+                )
             }
             MobileRouteMode::Coordination => {
                 let coord = host
@@ -1059,7 +1221,12 @@ impl MobileHosts {
     ) -> Result<(), MobileError> {
         let mut inner = self.inner.lock();
         if let Some(path) = &self.hosts_path {
-            inner.hosts = load_hosts(path)?;
+            inner.hosts = load_hosts_with_secrets(
+                path,
+                &self.principal_id,
+                &self.device_id,
+                self.secret_store.as_ref(),
+            )?;
         }
         let host = inner
             .hosts
@@ -1079,7 +1246,12 @@ impl MobileHosts {
         let _store = self.hosts_path.as_ref().map(|_| self.store.lock());
         let mut inner = self.inner.lock();
         if let Some(path) = &self.hosts_path
-            && let Ok(hosts) = load_hosts(path)
+            && let Ok(hosts) = load_hosts_with_secrets(
+                path,
+                &self.principal_id,
+                &self.device_id,
+                self.secret_store.as_ref(),
+            )
         {
             inner.hosts = hosts;
         }
@@ -1340,19 +1512,39 @@ impl MobileHosts {
                 return Err(stale_generation());
             }
             let mut inner = self.inner.lock();
-            let mut hosts = match &self.hosts_path {
-                Some(path) => load_hosts(path)?,
+            let previous = match &self.hosts_path {
+                Some(path) => load_hosts_with_secrets(
+                    path,
+                    &self.principal_id,
+                    &self.device_id,
+                    self.secret_store.as_ref(),
+                )?,
                 None => inner.hosts.clone(),
             };
+            let mut hosts = previous.clone();
             let out = change(&mut hosts)?;
-            if let Some(path) = &self.hosts_path {
-                let encoded = Zeroizing::new(serde_json::to_vec(&hosts).map_err(|e| {
-                    MobileError::Storage {
-                        message: format!("encode hosts: {e}"),
-                    }
-                })?);
-                write_private(path, &encoded)?;
+            let written_keys = sync_new_host_secrets(
+                &self.principal_id,
+                &self.device_id,
+                self.secret_store.as_ref(),
+                &previous,
+                &hosts,
+            )?;
+            if let Some(path) = &self.hosts_path
+                && let Err(error) = write_hosts_meta(path, &hosts)
+            {
+                for key in written_keys {
+                    let _ = self.secret_store.delete_secret(key);
+                }
+                return Err(error);
             }
+            cleanup_obsolete_host_secrets(
+                &self.principal_id,
+                &self.device_id,
+                self.secret_store.as_ref(),
+                &previous,
+                &hosts,
+            );
             inner.hosts = hosts;
             let closed = closing(&out, &mut registry);
             (out, closed)
@@ -1537,40 +1729,261 @@ fn storage_error(action: &str, path: &Path, error: &std::io::Error) -> MobileErr
     }
 }
 
-/// Writes `bytes` via a temp file that is private (0600 on unix) from its first byte.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), MobileError> {
-    let tmp = path.with_extension(format!("tmp-{}", Uuid::now_v7()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let written = options
-        .open(&tmp)
-        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()));
-    if let Err(error) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(storage_error("write", &tmp, &error));
-    }
-    fs::rename(&tmp, path).map_err(|error| {
-        let _ = fs::remove_file(&tmp);
-        storage_error("rename to", path, &error)
-    })
+fn secret_key(
+    principal_id: &str,
+    base_device_id: &str,
+    env_id: &str,
+    enrollment_device_id: &str,
+    slot: &str,
+) -> String {
+    format!(
+        "akort.v1.host.{}:{}.{}:{}.{}:{}.{}:{}.{}",
+        principal_id.len(),
+        principal_id,
+        base_device_id.len(),
+        base_device_id,
+        env_id.len(),
+        env_id,
+        enrollment_device_id.len(),
+        enrollment_device_id,
+        slot
+    )
 }
 
-fn load_hosts(path: &Path) -> Result<BTreeMap<String, StoredHost>, MobileError> {
-    match fs::read(path) {
-        Ok(raw) => {
-            let raw = Zeroizing::new(raw);
-            serde_json::from_slice(&raw).map_err(|e| MobileError::Storage {
-                message: format!("decode {}: {e}", path.display()),
-            })
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(error) => Err(storage_error("read", path, &error)),
+fn encode_hex(bytes: &[u8]) -> Zeroizing<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
+    Zeroizing::new(out)
+}
+
+fn decode_hex(raw: &str) -> Result<Vec<u8>, MobileError> {
+    let bytes = raw.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(MobileError::Storage {
+            message: "stored secret key has odd hex length".to_owned(),
+        });
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(MobileError::Storage {
+            message: "stored secret key contains non-hex characters".to_owned(),
+        }),
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for &[hi, lo] in bytes.as_chunks::<2>().0 {
+        out.push((nibble(hi)? << 4) | nibble(lo)?);
+    }
+    Ok(out)
+}
+
+/// Persists added or changed host secrets into `SecureSecretStore` before JSON write; rolls back on error.
+fn sync_new_host_secrets(
+    principal_id: &str,
+    base_device_id: &str,
+    secret_store: &dyn SecureSecretStore,
+    previous: &BTreeMap<String, StoredHost>,
+    next: &BTreeMap<String, StoredHost>,
+) -> Result<Vec<String>, MobileError> {
+    let mut written = Vec::new();
+    for (env_id, host) in next {
+        let prev = previous.get(env_id);
+        let keys_changed = prev.is_none_or(|p| {
+            p.device_id != host.device_id || p.enrollment_keys.0 != host.enrollment_keys.0
+        });
+        if keys_changed && !host.enrollment_keys.0.is_empty() {
+            let key = secret_key(
+                principal_id,
+                base_device_id,
+                env_id,
+                &host.device_id,
+                "enrollment_keys",
+            );
+            let encoded = encode_hex(&host.enrollment_keys.0);
+            if let Err(error) = secret_store.set_secret(key.clone(), (*encoded).clone()) {
+                for rollback in written {
+                    let _ = secret_store.delete_secret(rollback);
+                }
+                return Err(error);
+            }
+            written.push(key);
+        }
+        let bearer_changed = prev.is_none_or(|p| {
+            p.device_id != host.device_id || p.bearer.as_deref() != host.bearer.as_deref()
+        });
+        if bearer_changed && let Some(bearer) = host.bearer.as_deref() {
+            let key = secret_key(
+                principal_id,
+                base_device_id,
+                env_id,
+                &host.device_id,
+                "bearer",
+            );
+            if let Err(error) = secret_store.set_secret(key.clone(), bearer.to_owned()) {
+                for rollback in written {
+                    let _ = secret_store.delete_secret(rollback);
+                }
+                return Err(error);
+            }
+            written.push(key);
+        }
+    }
+    Ok(written)
+}
+
+/// Removes secrets for forgotten hosts, retired enrollments, or cleared bearer slots.
+fn cleanup_obsolete_host_secrets(
+    principal_id: &str,
+    base_device_id: &str,
+    secret_store: &dyn SecureSecretStore,
+    previous: &BTreeMap<String, StoredHost>,
+    next: &BTreeMap<String, StoredHost>,
+) {
+    for (env_id, prev) in previous {
+        match next.get(env_id) {
+            None => {
+                let _ = secret_store.delete_secret(secret_key(
+                    principal_id,
+                    base_device_id,
+                    env_id,
+                    &prev.device_id,
+                    "enrollment_keys",
+                ));
+                let _ = secret_store.delete_secret(secret_key(
+                    principal_id,
+                    base_device_id,
+                    env_id,
+                    &prev.device_id,
+                    "bearer",
+                ));
+            }
+            Some(curr) if curr.device_id != prev.device_id => {
+                let _ = secret_store.delete_secret(secret_key(
+                    principal_id,
+                    base_device_id,
+                    env_id,
+                    &prev.device_id,
+                    "enrollment_keys",
+                ));
+                let _ = secret_store.delete_secret(secret_key(
+                    principal_id,
+                    base_device_id,
+                    env_id,
+                    &prev.device_id,
+                    "bearer",
+                ));
+            }
+            Some(curr) => {
+                if prev.bearer.is_some() && curr.bearer.is_none() {
+                    let _ = secret_store.delete_secret(secret_key(
+                        principal_id,
+                        base_device_id,
+                        env_id,
+                        &curr.device_id,
+                        "bearer",
+                    ));
+                }
+                if !prev.enrollment_keys.0.is_empty() && curr.enrollment_keys.0.is_empty() {
+                    let _ = secret_store.delete_secret(secret_key(
+                        principal_id,
+                        base_device_id,
+                        env_id,
+                        &curr.device_id,
+                        "enrollment_keys",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn write_hosts_meta(path: &Path, hosts: &BTreeMap<String, StoredHost>) -> Result<(), MobileError> {
+    let meta_map: BTreeMap<&str, StoredHostMeta> = hosts
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.to_meta()))
+        .collect();
+    let encoded = serde_json::to_vec(&meta_map).map_err(|e| MobileError::Storage {
+        message: format!("encode hosts: {e}"),
+    })?;
+    write_atomic_private(path, &encoded)
+}
+
+fn load_hosts_with_secrets(
+    path: &Path,
+    principal_id: &str,
+    base_device_id: &str,
+    secret_store: &dyn SecureSecretStore,
+) -> Result<BTreeMap<String, StoredHost>, MobileError> {
+    let raw = match fs::read(path) {
+        Ok(raw) => Zeroizing::new(raw),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(storage_error("read", path, &error)),
+    };
+    let disk: BTreeMap<String, StoredHostDisk> =
+        serde_json::from_slice(&raw).map_err(|e| MobileError::Storage {
+            message: format!("decode {}: {e}", path.display()),
+        })?;
+    let mut hosts = BTreeMap::new();
+    let mut needs_scrub = false;
+    for (env_id, entry) in disk {
+        let keys_slot = secret_key(
+            principal_id,
+            base_device_id,
+            &env_id,
+            &entry.meta.device_id,
+            "enrollment_keys",
+        );
+        let bearer_slot = secret_key(
+            principal_id,
+            base_device_id,
+            &env_id,
+            &entry.meta.device_id,
+            "bearer",
+        );
+        if !entry.enrollment_keys.0.is_empty() || entry.bearer.is_some() {
+            needs_scrub = true;
+        }
+        let stored_keys = secret_store.get_secret(keys_slot.clone())?;
+        let enrollment_keys = match stored_keys {
+            Some(hex_keys) => {
+                let hex_keys = Zeroizing::new(hex_keys);
+                KeyBytes(decode_hex(&hex_keys)?)
+            }
+            None if !entry.enrollment_keys.0.is_empty() => {
+                let encoded = encode_hex(&entry.enrollment_keys.0);
+                secret_store.set_secret(keys_slot, (*encoded).clone())?;
+                entry.enrollment_keys
+            }
+            None => KeyBytes::default(),
+        };
+        let stored_bearer = secret_store.get_secret(bearer_slot.clone())?;
+        let bearer = match stored_bearer {
+            Some(token) => Some(Zeroizing::new(token)),
+            None => match entry.bearer {
+                Some(legacy_token) if !legacy_token.is_empty() => {
+                    secret_store.set_secret(bearer_slot, legacy_token.clone())?;
+                    Some(Zeroizing::new(legacy_token))
+                }
+                _ => None,
+            },
+        };
+        let mut host = StoredHost::from_meta(entry.meta, bearer, enrollment_keys);
+        if host.device_ed25519_pub.len() != 32
+            && let Ok(keys) = host.keys()
+        {
+            host.device_ed25519_pub = keys.ed25519_public().to_vec();
+        }
+        hosts.insert(env_id, host);
+    }
+    if needs_scrub {
+        write_hosts_meta(path, &hosts)?;
+    }
+    Ok(hosts)
 }
 
 #[cfg(test)]
@@ -1591,6 +2004,7 @@ mod tests {
 
     struct TestDialer {
         shadow: Mutex<(ShadowBackend, ShadowControls)>,
+        secrets: Arc<InMemorySecretStore>,
         pairs: AtomicUsize,
         connects: AtomicUsize,
         connect_error: Mutex<Option<MobileError>>,
@@ -1718,6 +2132,7 @@ mod tests {
             DEVICE.to_owned(),
             PRINCIPAL.to_owned(),
             "Pixel 9".to_owned(),
+            dialer.secrets.clone(),
             dialer.clone(),
         )
         .expect("open hosts")
@@ -1726,6 +2141,7 @@ mod tests {
     fn fixture() -> Fixture {
         let dialer = Arc::new(TestDialer {
             shadow: Mutex::new(ShadowBackend::atlas()),
+            secrets: Arc::new(InMemorySecretStore::new()),
             pairs: AtomicUsize::new(0),
             connects: AtomicUsize::new(0),
             connect_error: Mutex::new(None),
@@ -1775,7 +2191,8 @@ mod tests {
         let host = hosts.confirm_pairing(pending_id).expect("confirm");
         hosts
             .mutate(|all| {
-                all.get_mut(&host.env_id).expect("stored").bearer = Some("bearer".to_owned());
+                all.get_mut(&host.env_id).expect("stored").bearer =
+                    Some(Zeroizing::new("bearer".to_owned()));
                 Ok(())
             })
             .expect("grant the bearer");
@@ -2295,6 +2712,7 @@ mod tests {
             DEVICE.to_owned(),
             PRINCIPAL.to_owned(),
             "Pixel 9".to_owned(),
+            dialer.secrets.clone(),
             dialer,
         );
         assert!(
@@ -2367,12 +2785,13 @@ mod tests {
                 order: vec![MobileRouteMode::Coordination],
             },
             enrollment_keys: KeyBytes(DeviceKeys::generate().unwrap().to_bytes().to_vec()),
+            device_ed25519_pub: Vec::new(),
             retired_device_ids: Vec::new(),
         }
     }
 
     fn grant_tls_credentials(host: &mut StoredHost) {
-        host.bearer = Some("bearer".to_owned());
+        host.bearer = Some(Zeroizing::new("bearer".to_owned()));
         host.rotation_record = vec![1];
         host.rotation_signature = vec![1];
     }
@@ -3190,6 +3609,215 @@ mod tests {
                     }),
             )
             .unwrap()
+    }
+
+    struct FailingSecretStore {
+        fail_writes: bool,
+    }
+
+    impl SecureSecretStore for FailingSecretStore {
+        fn get_secret(&self, _key: String) -> Result<Option<String>, MobileError> {
+            Ok(None)
+        }
+
+        fn set_secret(&self, _key: String, _value: String) -> Result<(), MobileError> {
+            if self.fail_writes {
+                Err(MobileError::Storage {
+                    message: "keychain locked".to_owned(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+
+        fn delete_secret(&self, _key: String) -> Result<(), MobileError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn persisted_hosts_json_contains_zero_secrets_and_loads_from_secret_store() {
+        let dir = temp_dir();
+        let dialer = fixture().dialer;
+        let first = open(Some(&dir), &dialer);
+        let offer = fixture_offer(&dialer);
+        let pending = first
+            .begin_pairing_qr(qr_text(offer.qr.as_ref().unwrap()), ADDRESS.to_owned())
+            .unwrap();
+        let host = first.confirm_pairing(pending.pending_id).unwrap();
+        let secret_bearer = "sk-akort-super-secret-bearer-token-9f8e7d6c";
+        first
+            .mutate(|all| {
+                all.get_mut(&host.env_id).expect("stored").bearer =
+                    Some(Zeroizing::new(secret_bearer.to_owned()));
+                Ok(())
+            })
+            .unwrap();
+
+        let hosts_file = dir.join(format!(
+            "hosts__{}__{}.json",
+            file_key(PRINCIPAL),
+            file_key(DEVICE)
+        ));
+        let raw_json = fs::read_to_string(&hosts_file).unwrap();
+        assert!(
+            !raw_json.contains(secret_bearer),
+            "bearer token must never be written to JSON"
+        );
+        assert!(
+            !raw_json.contains("\"bearer\""),
+            "bearer field must not be serialized to JSON"
+        );
+        assert!(
+            !raw_json.contains("\"enrollment_keys\""),
+            "private enrollment keys must not be serialized to JSON"
+        );
+        assert_eq!(
+            dialer.secrets.len(),
+            2,
+            "enrollment_keys and bearer live in SecureSecretStore"
+        );
+
+        let second = open(Some(&dir), &dialer);
+        let dial = second.dial_spec(&host.env_id).unwrap();
+        assert_eq!(dial.credential.as_deref(), Some(secret_bearer));
+
+        // Opening with an empty secret store must fail closed (cannot dial without Keychain secrets).
+        let empty_secrets = Arc::new(InMemorySecretStore::new());
+        let without_secrets = MobileHosts::open_with(
+            Some(dir.to_string_lossy().into_owned()),
+            DEVICE.to_owned(),
+            PRINCIPAL.to_owned(),
+            "Pixel 9".to_owned(),
+            empty_secrets,
+            dialer.clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            without_secrets.dial_spec(&host.env_id),
+            Err(MobileError::PinMismatch { .. })
+        ));
+
+        // Re-confirming deletes old enrollment's secrets, and forgetting deletes the active ones.
+        let offer2 = fixture_offer(&dialer);
+        let pending2 = second
+            .begin_pairing_qr(qr_text(offer2.qr.as_ref().unwrap()), ADDRESS.to_owned())
+            .unwrap();
+        let _reconfirmed = confirm(&second, pending2.pending_id);
+        assert_eq!(
+            dialer.secrets.len(),
+            2,
+            "old enrollment secrets were removed on re-confirmation"
+        );
+        second.forget_host(host.env_id).unwrap();
+        assert!(
+            dialer.secrets.is_empty(),
+            "all secrets deleted on forget_host"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn secret_store_write_failure_fails_closed_without_persisting_host() {
+        let dir = temp_dir();
+        let dialer = fixture().dialer;
+        let failing = Arc::new(FailingSecretStore { fail_writes: true });
+        let hosts = MobileHosts::open_with(
+            Some(dir.to_string_lossy().into_owned()),
+            DEVICE.to_owned(),
+            PRINCIPAL.to_owned(),
+            "Pixel 9".to_owned(),
+            failing,
+            dialer.clone(),
+        )
+        .unwrap();
+        let offer = fixture_offer(&dialer);
+        let pending = hosts
+            .begin_pairing_qr(qr_text(offer.qr.as_ref().unwrap()), ADDRESS.to_owned())
+            .unwrap();
+        let err = hosts.confirm_pairing(pending.pending_id).unwrap_err();
+        assert!(matches!(err, MobileError::Storage { .. }));
+        assert!(hosts.hosts().is_empty());
+        let hosts_file = dir.join(format!(
+            "hosts__{}__{}.json",
+            file_key(PRINCIPAL),
+            file_key(DEVICE)
+        ));
+        assert!(
+            !hosts_file.exists(),
+            "JSON must not be written when SecureSecretStore fails"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_json_migrates_secrets_into_secret_store_and_scrubs_disk() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let dialer = fixture().dialer;
+        let keys = DeviceKeys::generate().unwrap();
+        let legacy_bearer = "legacy-plaintext-bearer-12345";
+        let hosts_file = dir.join(format!(
+            "hosts__{}__{}.json",
+            file_key(PRINCIPAL),
+            file_key(DEVICE)
+        ));
+        let legacy_json = serde_json::json!({
+            "env-legacy": {
+                "env_id": "env-legacy",
+                "address": ADDRESS,
+                "device_id": "device-legacy-1",
+                "origin_ed25519_pub": vec![7u8; 32],
+                "spki_sha256": vec![8u8; 32],
+                "rotation_record": vec![1u8, 2, 3],
+                "rotation_signature": vec![4u8, 5, 6],
+                "scopes": ["read", "write"],
+                "bearer": legacy_bearer,
+                "paired_at_ms": 1000,
+                "needs_reconfirm": false,
+                "modes": { "coordination_url": null, "public": null, "order": ["Direct"] },
+                "enrollment_keys": keys.to_bytes().to_vec(),
+                "retired_device_ids": []
+            }
+        });
+        fs::write(&hosts_file, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+
+        let hosts = open(Some(&dir), &dialer);
+        let dial = hosts.dial_spec("env-legacy").unwrap();
+        assert_eq!(dial.credential.as_deref(), Some(legacy_bearer));
+        assert_eq!(dialer.secrets.len(), 2);
+
+        let scrubbed = fs::read_to_string(&hosts_file).unwrap();
+        assert!(!scrubbed.contains(legacy_bearer));
+        assert!(!scrubbed.contains("\"bearer\""));
+        assert!(!scrubbed.contains("\"enrollment_keys\""));
+
+        // Re-write legacy plaintext while secrets are already present in SecureSecretStore (F913):
+        // load must still scrub the plaintext file.
+        fs::write(&hosts_file, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let hosts_reopened = open(Some(&dir), &dialer);
+        let dial_reopened = hosts_reopened.dial_spec("env-legacy").unwrap();
+        assert_eq!(dial_reopened.credential.as_deref(), Some(legacy_bearer));
+        let scrubbed_again = fs::read_to_string(&hosts_file).unwrap();
+        assert!(!scrubbed_again.contains(legacy_bearer));
+        assert!(!scrubbed_again.contains("\"bearer\""));
+        assert!(!scrubbed_again.contains("\"enrollment_keys\""));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unexpected_callback_error_converts_to_storage_error() {
+        let converted: MobileError = uniffi::UnexpectedUniFFICallbackError {
+            reason: "KeyStoreException: user not authenticated".into(),
+        }
+        .into();
+        match converted {
+            MobileError::Storage { message } => {
+                assert!(message.contains("secret store:"));
+                assert!(message.contains("KeyStoreException"));
+            }
+            other => panic!("expected MobileError::Storage, got {other:?}"),
+        }
     }
 
     impl Fixture {

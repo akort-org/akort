@@ -1,6 +1,6 @@
-use akort_client::shadow::atlas::PROJECT_ATLAS;
+use akort_client::v1;
 
-use crate::records::MobileError;
+use crate::records::{MobileError, MobileReceipt, project_receipt};
 use crate::session::MobileSession;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -11,6 +11,32 @@ pub enum MobileDocKind {
     Decision,
     Runbook,
     External,
+}
+
+impl From<MobileDocKind> for v1::DocKind {
+    fn from(value: MobileDocKind) -> Self {
+        match value {
+            MobileDocKind::Overview => Self::Overview,
+            MobileDocKind::Domain => Self::Domain,
+            MobileDocKind::Invariant => Self::Invariant,
+            MobileDocKind::Decision => Self::Decision,
+            MobileDocKind::Runbook => Self::Runbook,
+            MobileDocKind::External => Self::External,
+        }
+    }
+}
+
+impl From<v1::DocKind> for MobileDocKind {
+    fn from(value: v1::DocKind) -> Self {
+        match value {
+            v1::DocKind::Overview => Self::Overview,
+            v1::DocKind::Domain => Self::Domain,
+            v1::DocKind::Invariant => Self::Invariant,
+            v1::DocKind::Decision => Self::Decision,
+            v1::DocKind::Runbook => Self::Runbook,
+            v1::DocKind::External => Self::External,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -73,218 +99,61 @@ pub struct MobileDocsSearchPage {
     pub has_more: bool,
 }
 
-const DEFAULT_PAGE_SIZE: usize = 20;
-const MAX_PAGE_SIZE: usize = 100;
-const SNIPPET_CHARS: usize = 120;
-const VERIFIED_COMMIT: &str = "4f1c9a2e7b3d5068a1c2e3f4a5b6c7d8e9f0a1b2";
-
-struct AtlasDoc {
-    id: &'static str,
-    kind: MobileDocKind,
-    title: &'static str,
-    summary: &'static str,
-    owns: &'static [&'static str],
-    tags: &'static [&'static str],
-    stale_files: &'static [&'static str],
-    body: &'static str,
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDocsForFilesResult {
+    pub rows: Vec<MobileDocMeta>,
+    pub truncated: bool,
 }
 
-const ATLAS_DOCS: &[AtlasDoc] = &[
-    AtlasDoc {
-        id: "atlas-overview",
-        kind: MobileDocKind::Overview,
-        title: "Atlas overview",
-        summary: "What the Atlas courier app does and how its crates fit together.",
-        owns: &["README.md"],
-        tags: &["overview"],
-        stale_files: &[],
-        body: "# Atlas overview\n\nAtlas tracks couriers on a live map.\n\n## Layout\n\nThe location crate streams positions; the map view renders them.\n\n## Release\n\nMobile bundles ship from the mobile-bundle lane.\n",
-    },
-    AtlasDoc {
-        id: "atlas-location-stream",
-        kind: MobileDocKind::Domain,
-        title: "Location stream",
-        summary: "How position events flow from devices to the map.",
-        owns: &["src/location/**"],
-        tags: &["location", "stream"],
-        stale_files: &[],
-        body: "# Location stream\n\nPosition events arrive over one stream per courier.\n\n## Reconnect\n\nThe stream holds the last known point while it reconnects.\n\n## Ordering\n\nEvents are applied in sequence order; late events are dropped.\n",
-    },
-    AtlasDoc {
-        id: "atlas-offline-invariant",
-        kind: MobileDocKind::Invariant,
-        title: "Offline outbox invariant",
-        summary: "Queued messages are delivered once after reconnect.",
-        owns: &["src/outbox/**"],
-        tags: &["offline", "outbox"],
-        stale_files: &[],
-        body: "# Offline outbox invariant\n\nA queued message is delivered exactly once.\n\n## Replay\n\nReplay checks the receipt before sending again.\n",
-    },
-    AtlasDoc {
-        id: "atlas-route-replay-decision",
-        kind: MobileDocKind::Decision,
-        title: "Route replay decision",
-        summary: "Why route replay keeps the fallback marker.",
-        owns: &["src/route/replay.rs"],
-        tags: &["route", "decision"],
-        stale_files: &[],
-        body: "# Route replay decision\n\nReplay keeps the fallback marker so couriers never vanish.\n",
-    },
-    AtlasDoc {
-        id: "atlas-reconnect-runbook",
-        kind: MobileDocKind::Runbook,
-        title: "Reconnect runbook",
-        summary: "Steps when couriers stop updating after a network drop.",
-        owns: &["src/location/stream.rs"],
-        tags: &["runbook", "reconnect"],
-        stale_files: &["src/location/stream.rs"],
-        body: "# Reconnect runbook\n\nFollow these steps when the map freezes.\n\n## Check the stream\n\nConfirm the location stream reconnects within the probe window.\n\n### Logs\n\nLook for reconnect probes in the stream log.\n\n## Escalate\n\nPage the owner when reconnect fails twice.\n",
-    },
-];
-
-fn token_estimate(text: &str) -> u64 {
-    text.len().div_ceil(4) as u64
+fn require_project_id(project_id: &str) -> Result<(), MobileError> {
+    if project_id.trim().is_empty() {
+        return Err(MobileError::InvalidArgument {
+            message: "project_id must not be empty".to_owned(),
+        });
+    }
+    Ok(())
 }
 
-fn meta(doc: &AtlasDoc) -> MobileDocMeta {
+fn project_doc_kind(raw: Option<i32>) -> MobileDocKind {
+    raw.and_then(|value| v1::DocKind::try_from(value).ok())
+        .map_or(MobileDocKind::Overview, Into::into)
+}
+
+fn project_doc_meta(meta: &v1::DocMeta) -> MobileDocMeta {
     MobileDocMeta {
-        id: doc.id.to_owned(),
-        kind: doc.kind,
-        title: doc.title.to_owned(),
-        summary: doc.summary.to_owned(),
-        owns_paths: doc.owns.iter().map(|s| (*s).to_owned()).collect(),
-        tags: doc.tags.iter().map(|s| (*s).to_owned()).collect(),
-        last_verified_commit: VERIFIED_COMMIT.to_owned(),
-        stale: !doc.stale_files.is_empty(),
-        stale_files: doc.stale_files.iter().map(|s| (*s).to_owned()).collect(),
-        token_estimate: token_estimate(doc.body),
-        revision: 1,
-        rel_path: format!("docs/atlas/{}.md", doc.id),
+        id: meta.id.clone(),
+        kind: project_doc_kind(meta.kind),
+        title: meta.title.clone(),
+        summary: meta.summary.clone(),
+        owns_paths: meta.owns_paths.clone(),
+        tags: meta.tags.clone(),
+        last_verified_commit: meta.last_verified_commit.clone(),
+        stale: meta.stale,
+        stale_files: meta.stale_files.clone(),
+        token_estimate: meta.token_estimate,
+        revision: meta.revision,
+        rel_path: meta.rel_path.clone(),
     }
 }
 
-struct Section<'a> {
-    heading: &'a str,
-    level: u32,
-    slug: String,
-    text: &'a str,
-}
-
-fn slug(heading: &str) -> String {
-    let raw: String = heading
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    raw.split('-')
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
-}
-
-/// Splits a body at its headings; each section runs until the next heading of the same or a higher level.
-fn sections(body: &str) -> Vec<Section<'_>> {
-    let mut starts = Vec::new();
-    let mut offset = 0;
-    for line in body.split_inclusive('\n') {
-        let hashes = line.chars().take_while(|c| *c == '#').count();
-        if hashes > 0 && line[hashes..].starts_with(' ') {
-            starts.push((offset, hashes as u32, line[hashes..].trim()));
-        }
-        offset += line.len();
-    }
-    starts
-        .iter()
-        .enumerate()
-        .map(|(idx, &(start, level, heading))| {
-            let end = starts[idx + 1..]
-                .iter()
-                .find(|(_, next_level, _)| *next_level <= level)
-                .map_or(body.len(), |(next_start, _, _)| *next_start);
-            Section {
-                heading,
-                level,
-                slug: slug(heading),
-                text: &body[start..end],
-            }
-        })
-        .collect()
-}
-
-fn snippet(text: &str, needle_lower: &str) -> String {
-    let lower = text.to_lowercase();
-    let at = lower.find(needle_lower).unwrap_or(0);
-    let start = text
-        .char_indices()
-        .map(|(i, _)| i)
-        .take_while(|i| *i <= at.saturating_sub(SNIPPET_CHARS / 4))
-        .last()
-        .unwrap_or(0);
-    text[start..]
-        .chars()
-        .take(SNIPPET_CHARS)
-        .collect::<String>()
-        .replace('\n', " ")
-        .trim()
-        .to_owned()
-}
-
-fn page_window(page_size: u32, page_token: &str) -> Result<(usize, usize), MobileError> {
-    let size = match page_size as usize {
-        0 => DEFAULT_PAGE_SIZE,
-        n => n.min(MAX_PAGE_SIZE),
-    };
-    let start = match page_token {
-        "" => 0,
-        token => token.parse().map_err(|_| MobileError::InvalidArgument {
-            message: format!("invalid page_token `{token}`"),
-        })?,
-    };
-    Ok((start, size))
-}
-
-fn paginate<T>(rows: Vec<T>, start: usize, size: usize) -> (Vec<T>, String, bool) {
-    let end = start.saturating_add(size).min(rows.len());
-    let has_more = end < rows.len();
-    let page = rows.into_iter().skip(start).take(size).collect();
-    (
-        page,
-        if has_more {
-            end.to_string()
-        } else {
-            String::new()
-        },
-        has_more,
-    )
-}
-
-fn atlas_docs(project_id: &str) -> Result<&'static [AtlasDoc], MobileError> {
-    if project_id == PROJECT_ATLAS {
-        Ok(ATLAS_DOCS)
-    } else {
-        Err(MobileError::NotFound {
-            message: format!("project {project_id}"),
-        })
+fn project_doc_hit(hit: &v1::DocSectionHit) -> MobileDocSectionHit {
+    MobileDocSectionHit {
+        doc_id: hit.doc_id.clone(),
+        rel_path: hit.rel_path.clone(),
+        heading: hit.heading.clone(),
+        snippet: hit.snippet.clone(),
+        score: hit.score,
+        section_slug: hit.section_slug.clone(),
+        token_estimate: hit.token_estimate,
     }
 }
 
-fn index_page(
-    docs: impl Iterator<Item = &'static AtlasDoc>,
-    page_size: u32,
-    page_token: &str,
-) -> Result<MobileDocsIndexPage, MobileError> {
-    let (start, size) = page_window(page_size, page_token)?;
-    let (rows, next_page_token, has_more) = paginate(docs.map(meta).collect(), start, size);
-    Ok(MobileDocsIndexPage {
-        rows,
-        next_page_token,
-        has_more,
-    })
+fn project_toc_entry(entry: &v1::DocTocEntry) -> MobileDocTocEntry {
+    MobileDocTocEntry {
+        heading: entry.heading.clone(),
+        level: entry.level,
+        token_estimate: entry.token_estimate,
+    }
 }
 
 #[uniffi::export]
@@ -296,12 +165,25 @@ impl MobileSession {
         page_size: u32,
         page_token: String,
     ) -> Result<MobileDocsIndexPage, MobileError> {
-        let docs = self.docs_corpus("list_docs", &project_id)?;
-        index_page(
-            docs.iter().filter(|d| kind.is_none_or(|k| d.kind == k)),
-            page_size,
-            &page_token,
-        )
+        self.ensure_online("list_docs")?;
+        require_project_id(&project_id)?;
+        let resp = self
+            .runtime
+            .block_on(self.store.docs_index(
+                &project_id,
+                kind.map(Into::into),
+                v1::PageRequest {
+                    page_size,
+                    page_token,
+                },
+            ))
+            .map_err(MobileError::from)?;
+        let page = resp.page.unwrap_or_default();
+        Ok(MobileDocsIndexPage {
+            rows: resp.rows.iter().map(project_doc_meta).collect(),
+            next_page_token: page.next_page_token,
+            has_more: page.has_more,
+        })
     }
 
     pub fn search_docs(
@@ -312,44 +194,25 @@ impl MobileSession {
         page_size: u32,
         page_token: String,
     ) -> Result<MobileDocsSearchPage, MobileError> {
-        let docs = self.docs_corpus("search_docs", &project_id)?;
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
-            return Err(MobileError::InvalidArgument {
-                message: "query must not be empty".to_owned(),
-            });
-        }
-        let (start, size) = page_window(page_size, &page_token)?;
-        let mut hits: Vec<MobileDocSectionHit> = docs
-            .iter()
-            .filter(|d| kind.is_none_or(|k| d.kind == k))
-            .flat_map(|doc| {
-                sections(doc.body).into_iter().filter_map(|section| {
-                    let body_hits = section.text.to_lowercase().matches(&needle).count();
-                    let heading_hit = section.heading.to_lowercase().contains(&needle);
-                    (body_hits > 0).then(|| MobileDocSectionHit {
-                        doc_id: doc.id.to_owned(),
-                        rel_path: format!("docs/atlas/{}.md", doc.id),
-                        heading: section.heading.to_owned(),
-                        snippet: snippet(section.text, &needle),
-                        score: body_hits as f64 + if heading_hit { 2.0 } else { 0.0 },
-                        token_estimate: token_estimate(section.text),
-                        section_slug: section.slug,
-                    })
-                })
-            })
-            .collect();
-        hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.doc_id.cmp(&b.doc_id))
-                .then_with(|| a.section_slug.cmp(&b.section_slug))
-        });
-        let (rows, next_page_token, has_more) = paginate(hits, start, size);
+        self.ensure_online("search_docs")?;
+        require_project_id(&project_id)?;
+        let resp = self
+            .runtime
+            .block_on(self.store.docs_search(
+                &project_id,
+                &query,
+                kind.map(Into::into),
+                v1::PageRequest {
+                    page_size,
+                    page_token,
+                },
+            ))
+            .map_err(MobileError::from)?;
+        let page = resp.page.unwrap_or_default();
         Ok(MobileDocsSearchPage {
-            rows,
-            next_page_token,
-            has_more,
+            rows: resp.rows.iter().map(project_doc_hit).collect(),
+            next_page_token: page.next_page_token,
+            has_more: page.has_more,
         })
     }
 
@@ -360,42 +223,34 @@ impl MobileSession {
         toc_only: bool,
         section: Option<String>,
     ) -> Result<MobileDocReadResult, MobileError> {
-        let docs = self.docs_corpus("read_doc", &project_id)?;
-        let doc = docs
-            .iter()
-            .find(|d| d.id == doc_id)
-            .ok_or_else(|| MobileError::NotFound {
-                message: format!("doc {doc_id}"),
-            })?;
-        let all = sections(doc.body);
-        let content = match (toc_only, section) {
-            (true, _) => MobileDocContent::Toc {
-                entries: all
-                    .iter()
-                    .map(|s| MobileDocTocEntry {
-                        heading: s.heading.to_owned(),
-                        level: s.level,
-                        token_estimate: token_estimate(s.text),
-                    })
-                    .collect(),
-            },
-            (false, Some(wanted)) => {
-                let wanted_slug = slug(&wanted);
-                let found = all.iter().find(|s| s.slug == wanted_slug).ok_or_else(|| {
-                    MobileError::NotFound {
-                        message: format!("section {wanted} in {doc_id}"),
-                    }
-                })?;
-                MobileDocContent::Body {
-                    markdown: found.text.to_owned(),
-                }
+        self.ensure_online("read_doc")?;
+        require_project_id(&project_id)?;
+        let resp = self
+            .runtime
+            .block_on(
+                self.store
+                    .docs_read(&project_id, &doc_id, toc_only, section),
+            )
+            .map_err(MobileError::from)?;
+        let meta = resp.meta.as_ref().ok_or_else(|| MobileError::Internal {
+            message: format!("docs_read returned no metadata for `{doc_id}`"),
+        })?;
+        let content = match resp.content {
+            Some(v1::docs_read_response::Content::Body(markdown)) => {
+                MobileDocContent::Body { markdown }
             }
-            (false, None) => MobileDocContent::Body {
-                markdown: doc.body.to_owned(),
+            Some(v1::docs_read_response::Content::Toc(toc)) => MobileDocContent::Toc {
+                entries: toc.entries.iter().map(project_toc_entry).collect(),
+            },
+            None if toc_only => MobileDocContent::Toc {
+                entries: Vec::new(),
+            },
+            None => MobileDocContent::Body {
+                markdown: String::new(),
             },
         };
         Ok(MobileDocReadResult {
-            meta: meta(doc),
+            meta: project_doc_meta(meta),
             content,
         })
     }
@@ -406,27 +261,86 @@ impl MobileSession {
         page_size: u32,
         page_token: String,
     ) -> Result<MobileDocsIndexPage, MobileError> {
-        let docs = self.docs_corpus("list_stale_docs", &project_id)?;
-        index_page(
-            docs.iter().filter(|d| !d.stale_files.is_empty()),
-            page_size,
-            &page_token,
-        )
+        self.ensure_online("list_stale_docs")?;
+        require_project_id(&project_id)?;
+        let resp = self
+            .runtime
+            .block_on(self.store.docs_list_stale(
+                &project_id,
+                v1::PageRequest {
+                    page_size,
+                    page_token,
+                },
+            ))
+            .map_err(MobileError::from)?;
+        let page = resp.page.unwrap_or_default();
+        Ok(MobileDocsIndexPage {
+            rows: resp.rows.iter().map(project_doc_meta).collect(),
+            next_page_token: page.next_page_token,
+            has_more: page.has_more,
+        })
     }
-}
 
-impl MobileSession {
-    fn docs_corpus(
+    pub fn docs_for_files(
         &self,
-        action: &str,
-        project_id: &str,
-    ) -> Result<&'static [AtlasDoc], MobileError> {
-        self.ensure_online(action)?;
-        if self.shadow_controls().is_none() {
-            return Err(MobileError::Unsupported {
-                message: "DocsService RPCs are not yet exposed by akort-client".to_owned(),
-            });
-        }
-        atlas_docs(project_id)
+        project_id: String,
+        paths: Vec<String>,
+    ) -> Result<MobileDocsForFilesResult, MobileError> {
+        self.ensure_online("docs_for_files")?;
+        require_project_id(&project_id)?;
+        let resp = self
+            .runtime
+            .block_on(self.store.docs_for_files(&project_id, paths))
+            .map_err(MobileError::from)?;
+        Ok(MobileDocsForFilesResult {
+            rows: resp.rows.iter().map(project_doc_meta).collect(),
+            truncated: resp.truncated,
+        })
+    }
+
+    pub fn mark_doc_verified(
+        &self,
+        project_id: String,
+        doc_id: String,
+        commit: String,
+    ) -> Result<MobileReceipt, MobileError> {
+        self.ensure_online("mark_doc_verified")?;
+        require_project_id(&project_id)?;
+        let receipt = self
+            .runtime
+            .block_on(self.store.docs_mark_verified(&project_id, &doc_id, &commit))
+            .map_err(MobileError::from)?;
+        Ok(project_receipt(&receipt))
+    }
+
+    pub fn upsert_doc(
+        &self,
+        project_id: String,
+        rel_path: String,
+        markdown: String,
+        expected_revision: u64,
+    ) -> Result<MobileReceipt, MobileError> {
+        self.ensure_online("upsert_doc")?;
+        require_project_id(&project_id)?;
+        let receipt = self
+            .runtime
+            .block_on(self.store.docs_upsert(
+                &project_id,
+                &rel_path,
+                markdown.into_bytes(),
+                expected_revision,
+            ))
+            .map_err(MobileError::from)?;
+        Ok(project_receipt(&receipt))
+    }
+
+    pub fn rebuild_docs_index(&self, project_id: String) -> Result<MobileReceipt, MobileError> {
+        self.ensure_online("rebuild_docs_index")?;
+        require_project_id(&project_id)?;
+        let receipt = self
+            .runtime
+            .block_on(self.store.docs_rebuild_index(&project_id))
+            .map_err(MobileError::from)?;
+        Ok(project_receipt(&receipt))
     }
 }

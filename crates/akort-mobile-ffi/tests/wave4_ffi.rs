@@ -87,6 +87,7 @@ struct FakeState {
     update_status: Mutex<Option<v1::UpdateStatus>>,
     artifact: Mutex<Vec<Result<v1::ArtifactChunk, ClientError>>>,
     transcript: Mutex<Option<v1::ListTranscriptResponse>>,
+    transcript_requests: Mutex<Vec<v1::ListTranscriptRequest>>,
     answered: Mutex<Vec<v1::AnswerRequestRequest>>,
     adopted: Mutex<Vec<v1::AdoptAgentRequest>>,
     applied: Mutex<Vec<v1::ApplyUpdateRequest>>,
@@ -99,6 +100,21 @@ struct FakeState {
     delivered: Mutex<usize>,
     fail_ids: Mutex<std::collections::BTreeSet<String>>,
     artifact_open_error: Mutex<Option<ClientError>>,
+    docs_index_resp: Mutex<Option<v1::DocsIndexResponse>>,
+    docs_index_requests: Mutex<Vec<v1::DocsIndexRequest>>,
+    docs_search_resp: Mutex<Option<v1::DocsSearchResponse>>,
+    docs_search_requests: Mutex<Vec<v1::DocsSearchRequest>>,
+    docs_read_resp: Mutex<Option<Result<v1::DocsReadResponse, ClientError>>>,
+    docs_read_requests: Mutex<Vec<v1::DocsReadRequest>>,
+    docs_stale_resp: Mutex<Option<v1::DocsListStaleResponse>>,
+    docs_for_files_resp: Mutex<Option<v1::DocsForFilesResponse>>,
+    docs_for_files_requests: Mutex<Vec<v1::DocsForFilesRequest>>,
+    docs_mark_verified_requests: Mutex<Vec<v1::DocsMarkVerifiedRequest>>,
+    docs_upsert_requests: Mutex<Vec<v1::DocsUpsertRequest>>,
+    docs_rebuild_requests: Mutex<Vec<v1::DocsRebuildIndexRequest>>,
+    push_token_requests: Mutex<Vec<v1::RegisterPushTokenRequest>>,
+    sync_fail_next: Mutex<usize>,
+    queue_accept_any_fence: Mutex<bool>,
 }
 
 /// How the fake answers `Queue`: pass to Shadow, hold until released, or lose every send.
@@ -311,6 +327,12 @@ impl AkortClient for FakeClient {
     }
 
     fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
+        let mut fail_next = self.state.sync_fail_next.lock();
+        if *fail_next > 0 {
+            *fail_next -= 1;
+            return ready_rpc(Err(ClientError::Transport("injected link drop".into())));
+        }
+        drop(fail_next);
         self.inner.sync_events(outbound)
     }
 
@@ -322,6 +344,7 @@ impl AkortClient for FakeClient {
         &self,
         request: v1::ListTranscriptRequest,
     ) -> Rpc<v1::ListTranscriptResponse> {
+        self.state.transcript_requests.lock().push(request.clone());
         match self.state.transcript.lock().clone() {
             Some(response) => ready_rpc(Ok(response)),
             None => self.inner.list_transcript(request),
@@ -413,6 +436,14 @@ impl AkortClient for FakeClient {
 
     fn queue(&self, request: v1::QueueRequest) -> Rpc<v1::Receipt> {
         self.state.queued.lock().push(request.clone());
+        if *self.state.queue_accept_any_fence.lock() {
+            *self.state.delivered.lock() += 1;
+            return ready_rpc(Ok(completed(
+                request.meta.as_ref(),
+                "queue_item",
+                "q-fenced",
+            )));
+        }
         let id = request
             .meta
             .as_ref()
@@ -445,6 +476,72 @@ impl AkortClient for FakeClient {
                 })
             }
         }
+    }
+
+    fn docs_index(&self, request: v1::DocsIndexRequest) -> Rpc<v1::DocsIndexResponse> {
+        self.state.docs_index_requests.lock().push(request.clone());
+        match self.state.docs_index_resp.lock().clone() {
+            Some(resp) => ready_rpc(Ok(resp)),
+            None => self.inner.docs_index(request),
+        }
+    }
+
+    fn docs_for_files(&self, request: v1::DocsForFilesRequest) -> Rpc<v1::DocsForFilesResponse> {
+        self.state
+            .docs_for_files_requests
+            .lock()
+            .push(request.clone());
+        match self.state.docs_for_files_resp.lock().clone() {
+            Some(resp) => ready_rpc(Ok(resp)),
+            None => self.inner.docs_for_files(request),
+        }
+    }
+
+    fn docs_search(&self, request: v1::DocsSearchRequest) -> Rpc<v1::DocsSearchResponse> {
+        self.state.docs_search_requests.lock().push(request.clone());
+        match self.state.docs_search_resp.lock().clone() {
+            Some(resp) => ready_rpc(Ok(resp)),
+            None => self.inner.docs_search(request),
+        }
+    }
+
+    fn docs_read(&self, request: v1::DocsReadRequest) -> Rpc<v1::DocsReadResponse> {
+        self.state.docs_read_requests.lock().push(request.clone());
+        match self.state.docs_read_resp.lock().clone() {
+            Some(result) => ready_rpc(result),
+            None => self.inner.docs_read(request),
+        }
+    }
+
+    fn docs_list_stale(&self, request: v1::DocsListStaleRequest) -> Rpc<v1::DocsListStaleResponse> {
+        match self.state.docs_stale_resp.lock().clone() {
+            Some(resp) => ready_rpc(Ok(resp)),
+            None => self.inner.docs_list_stale(request),
+        }
+    }
+
+    fn docs_mark_verified(&self, request: v1::DocsMarkVerifiedRequest) -> Rpc<v1::Receipt> {
+        let receipt = completed(request.meta.as_ref(), "doc", &request.doc_id);
+        self.state.docs_mark_verified_requests.lock().push(request);
+        ready_rpc(Ok(receipt))
+    }
+
+    fn docs_upsert(&self, request: v1::DocsUpsertRequest) -> Rpc<v1::Receipt> {
+        let receipt = completed(request.meta.as_ref(), "doc", &request.rel_path);
+        self.state.docs_upsert_requests.lock().push(request);
+        ready_rpc(Ok(receipt))
+    }
+
+    fn docs_rebuild_index(&self, request: v1::DocsRebuildIndexRequest) -> Rpc<v1::Receipt> {
+        let receipt = completed(request.meta.as_ref(), "docs_index", "rebuilt");
+        self.state.docs_rebuild_requests.lock().push(request);
+        ready_rpc(Ok(receipt))
+    }
+
+    fn register_push_token(&self, request: v1::RegisterPushTokenRequest) -> Rpc<v1::Receipt> {
+        let receipt = completed(request.meta.as_ref(), "push_tokens", &request.device_id);
+        self.state.push_token_requests.lock().push(request);
+        ready_rpc(Ok(receipt))
     }
 
     fn fetch_artifact(&self, _request: v1::FetchArtifactRequest) -> Rpc<ArtifactStream> {
@@ -1442,150 +1539,191 @@ fn roi_summary_and_delegation_efficiency_come_from_the_client() {
 }
 
 #[test]
-fn docs_map_serves_the_atlas_corpus_on_shadow_and_is_unsupported_elsewhere() {
-    let session = shadow_session();
-    let project = PROJECT_ATLAS.to_owned();
-    let all = session
-        .list_docs(project.clone(), None, 0, String::new())
-        .unwrap();
-    assert_eq!(all.rows.len(), 5);
-    assert!(!all.has_more);
-    let kinds: Vec<_> = all.rows.iter().map(|d| d.kind).collect();
-    for kind in [
-        MobileDocKind::Overview,
-        MobileDocKind::Domain,
-        MobileDocKind::Invariant,
-        MobileDocKind::Runbook,
-    ] {
-        assert!(kinds.contains(&kind), "{kind:?}");
-    }
+fn docs_service_rpcs_wire_through_akort_store_without_atlas_fallback() {
+    let state = Arc::new(FakeState::default());
+    let sample_meta = v1::DocMeta {
+        id: "arch-overview".to_owned(),
+        kind: Some(v1::DocKind::Overview as i32),
+        title: "Architecture overview".to_owned(),
+        summary: "Core crate layout".to_owned(),
+        owns_paths: vec!["crates/akort-mobile-ffi/**".to_owned()],
+        tags: vec!["architecture".to_owned()],
+        last_verified_commit: "a".repeat(40),
+        stale: false,
+        stale_files: Vec::new(),
+        token_estimate: 120,
+        revision: 3,
+        rel_path: "overview.md".to_owned(),
+    };
+    let stale_meta = v1::DocMeta {
+        id: "reconnect-runbook".to_owned(),
+        kind: Some(v1::DocKind::Runbook as i32),
+        title: "Reconnect runbook".to_owned(),
+        summary: "Steps when sync drops".to_owned(),
+        owns_paths: vec!["src/sync.rs".to_owned()],
+        tags: vec!["runbook".to_owned()],
+        last_verified_commit: "b".repeat(40),
+        stale: true,
+        stale_files: vec!["src/sync.rs".to_owned()],
+        token_estimate: 80,
+        revision: 2,
+        rel_path: "runbook.md".to_owned(),
+    };
+    *state.docs_index_resp.lock() = Some(v1::DocsIndexResponse {
+        rows: vec![sample_meta.clone()],
+        page: Some(v1::PageInfo {
+            next_page_token: "cursor-2".to_owned(),
+            has_more: true,
+            total_count_hint: Some(2),
+        }),
+        at: None,
+    });
+    *state.docs_stale_resp.lock() = Some(v1::DocsListStaleResponse {
+        rows: vec![stale_meta.clone()],
+        page: Some(v1::PageInfo::default()),
+        at: None,
+    });
+    *state.docs_search_resp.lock() = Some(v1::DocsSearchResponse {
+        rows: vec![v1::DocSectionHit {
+            doc_id: "reconnect-runbook".to_owned(),
+            rel_path: "runbook.md".to_owned(),
+            heading: "Check stream".to_owned(),
+            snippet: "Confirm stream reconnects".to_owned(),
+            score: 4.5,
+            section_slug: "check-stream".to_owned(),
+            token_estimate: 30,
+        }],
+        page: Some(v1::PageInfo {
+            next_page_token: "search-2".to_owned(),
+            has_more: true,
+            total_count_hint: None,
+        }),
+        at: None,
+    });
+    *state.docs_for_files_resp.lock() = Some(v1::DocsForFilesResponse {
+        rows: vec![sample_meta.clone()],
+        truncated: true,
+    });
+    *state.docs_read_resp.lock() = Some(Ok(v1::DocsReadResponse {
+        meta: Some(stale_meta.clone()),
+        content: Some(v1::docs_read_response::Content::Toc(v1::DocToc {
+            entries: vec![v1::DocTocEntry {
+                heading: "Reconnect runbook".to_owned(),
+                level: 1,
+                token_estimate: 20,
+            }],
+        })),
+    }));
 
-    let first = session
-        .list_docs(project.clone(), None, 2, String::new())
-        .unwrap();
-    assert_eq!((first.rows.len(), first.has_more), (2, true));
-    let second = session
-        .list_docs(project.clone(), None, 2, first.next_page_token.clone())
-        .unwrap();
-    assert_ne!(first.rows[0].id, second.rows[0].id);
-    let runbooks = session
+    let (session, _) = fake_session(state.clone());
+    let project = PROJECT_ATLAS.to_owned();
+
+    let index = session
         .list_docs(
             project.clone(),
-            Some(MobileDocKind::Runbook),
+            Some(MobileDocKind::Overview),
             10,
-            String::new(),
+            "cursor-1".to_owned(),
         )
         .unwrap();
-    assert_eq!(runbooks.rows.len(), 1);
+    assert_eq!(index.rows.len(), 1);
+    assert_eq!(index.rows[0].id, "arch-overview");
+    assert_eq!(index.rows[0].kind, MobileDocKind::Overview);
+    assert_eq!(index.next_page_token, "cursor-2");
+    assert!(index.has_more);
+    let idx_req = state.docs_index_requests.lock().pop().unwrap();
+    assert_eq!(idx_req.kind, Some(v1::DocKind::Overview as i32));
+    assert_eq!(idx_req.window.unwrap().page.unwrap().page_token, "cursor-1");
 
     let stale = session
         .list_stale_docs(project.clone(), 10, String::new())
         .unwrap();
     assert_eq!(stale.rows.len(), 1);
     assert!(stale.rows[0].stale);
-    assert_eq!(stale.rows[0].stale_files, ["src/location/stream.rs"]);
+    assert_eq!(stale.rows[0].stale_files, ["src/sync.rs"]);
 
-    let hits = session
-        .search_docs(
-            project.clone(),
-            "Reconnect".to_owned(),
-            None,
-            10,
-            String::new(),
-        )
-        .unwrap();
-    assert!(hits.rows.len() >= 2);
-    assert!(hits.rows.windows(2).all(|w| w[0].score >= w[1].score));
-    assert!(
-        hits.rows
-            .iter()
-            .all(|h| h.snippet.to_lowercase().contains("reconnect"))
-    );
-    let scoped = session
+    let search = session
         .search_docs(
             project.clone(),
             "reconnect".to_owned(),
-            Some(MobileDocKind::Domain),
-            10,
-            String::new(),
+            Some(MobileDocKind::Runbook),
+            5,
+            "search-1".to_owned(),
         )
         .unwrap();
-    assert!(
-        scoped
-            .rows
-            .iter()
-            .all(|h| h.doc_id == "atlas-location-stream")
-    );
+    assert_eq!(search.rows.len(), 1);
+    assert_eq!(search.rows[0].doc_id, "reconnect-runbook");
+    assert_eq!(search.next_page_token, "search-2");
+    assert!(search.has_more);
+
+    let for_files = session
+        .docs_for_files(
+            project.clone(),
+            vec!["crates/akort-mobile-ffi/src/docs.rs".to_owned()],
+        )
+        .unwrap();
+    assert_eq!(for_files.rows.len(), 1);
+    assert!(for_files.truncated);
 
     let toc = session
-        .read_doc(
-            project.clone(),
-            "atlas-reconnect-runbook".to_owned(),
-            true,
-            None,
-        )
+        .read_doc(project.clone(), "reconnect-runbook".to_owned(), true, None)
         .unwrap();
-    let MobileDocContent::Toc { entries } = toc.content else {
-        panic!("toc");
-    };
-    assert_eq!(
-        entries
-            .iter()
-            .map(|e| (e.heading.as_str(), e.level))
-            .collect::<Vec<_>>(),
-        [
-            ("Reconnect runbook", 1),
-            ("Check the stream", 2),
-            ("Logs", 3),
-            ("Escalate", 2)
-        ]
-    );
+    assert!(matches!(toc.content, MobileDocContent::Toc { ref entries } if entries.len() == 1));
+
+    *state.docs_read_resp.lock() = Some(Ok(v1::DocsReadResponse {
+        meta: Some(stale_meta),
+        content: Some(v1::docs_read_response::Content::Body(
+            "## Check stream\nConfirm stream reconnects".to_owned(),
+        )),
+    }));
     let section = session
         .read_doc(
             project.clone(),
-            "atlas-reconnect-runbook".to_owned(),
+            "reconnect-runbook".to_owned(),
             false,
-            Some("check-the-stream".to_owned()),
+            Some("check-stream".to_owned()),
         )
         .unwrap();
-    let MobileDocContent::Body { markdown } = section.content else {
-        panic!("body");
-    };
-    assert!(markdown.starts_with("## Check the stream"));
-    assert!(markdown.contains("### Logs"));
-    assert!(!markdown.contains("Escalate"));
+    assert!(
+        matches!(section.content, MobileDocContent::Body { ref markdown } if markdown.contains("Check stream"))
+    );
+
+    let verified = session
+        .mark_doc_verified(
+            project.clone(),
+            "reconnect-runbook".to_owned(),
+            "deadbeef".to_owned(),
+        )
+        .unwrap();
+    assert!(is_completed(&verified));
+    assert_eq!(state.docs_mark_verified_requests.lock().len(), 1);
+
+    let upserted = session
+        .upsert_doc(
+            project.clone(),
+            "notes.md".to_owned(),
+            "# Notes\n".to_owned(),
+            3,
+        )
+        .unwrap();
+    assert!(is_completed(&upserted));
+    assert_eq!(state.docs_upsert_requests.lock()[0].expected_revision, 3);
+
+    let rebuilt = session.rebuild_docs_index(project.clone()).unwrap();
+    assert!(is_completed(&rebuilt));
+    assert_eq!(state.docs_rebuild_requests.lock().len(), 1);
 
     assert!(matches!(
-        session.read_doc(project.clone(), "nope".to_owned(), false, None),
-        Err(MobileError::NotFound { .. })
-    ));
-    assert!(matches!(
-        session.list_docs("proj-other".to_owned(), None, 10, String::new()),
-        Err(MobileError::NotFound { .. })
-    ));
-    assert!(matches!(
-        session.list_docs(project.clone(), None, 10, "x".to_owned()),
+        session.list_docs(String::new(), None, 10, String::new()),
         Err(MobileError::InvalidArgument { .. })
     ));
 
-    let (fake, _) = fake_session(Arc::new(FakeState::default()));
-    for result in [
-        fake.list_docs(project.clone(), None, 10, String::new())
-            .err(),
-        fake.list_stale_docs(project.clone(), 10, String::new())
-            .err(),
-        fake.read_doc(project.clone(), "atlas-overview".to_owned(), true, None)
-            .err(),
-        fake.search_docs(project, "map".to_owned(), None, 10, String::new())
-            .err(),
-    ] {
-        assert_eq!(
-            result,
-            Some(MobileError::Unsupported {
-                message: "DocsService RPCs are not yet exposed by akort-client".to_owned()
-            })
-        );
-    }
+    // When a backend does not implement DocsService, errors surface straight from AkortStore (no Atlas fallback).
+    let (unsupported, _) = fake_session(Arc::new(FakeState::default()));
+    assert!(matches!(
+        unsupported.list_docs(project, None, 10, String::new()),
+        Err(MobileError::Unsupported { .. })
+    ));
 }
 
 #[test]
@@ -1896,6 +2034,53 @@ fn offline_guard_rejects_every_wave4_remote_action() {
         (
             "list_stale_docs",
             session.list_stale_docs(s(), 1, String::new()).err(),
+        ),
+        (
+            "docs_for_files",
+            session.docs_for_files(s(), vec![s()]).err(),
+        ),
+        (
+            "mark_doc_verified",
+            session
+                .mark_doc_verified(s(), s(), "deadbeef".to_owned())
+                .err(),
+        ),
+        ("upsert_doc", session.upsert_doc(s(), s(), s(), 0).err()),
+        ("rebuild_docs_index", session.rebuild_docs_index(s()).err()),
+        ("revoke_device", session.revoke_device(s()).err()),
+        (
+            "register_push_token",
+            session
+                .register_push_token(MobilePushPlatform::Ios, s(), MobilePushPrivacy::Generic)
+                .err(),
+        ),
+        (
+            "unregister_push_token",
+            session
+                .unregister_push_token(Some(MobilePushPlatform::Ios))
+                .err(),
+        ),
+        (
+            "list_transcript_page",
+            session
+                .list_transcript_page(s(), 10, String::new(), None, None, None, None)
+                .err(),
+        ),
+        (
+            "list_missions_page",
+            session.list_missions_page(None, 10, String::new()).err(),
+        ),
+        (
+            "list_requests_page",
+            session.list_requests_page(None, 10, String::new()).err(),
+        ),
+        (
+            "list_devices_page",
+            session.list_devices_page(10, String::new()).err(),
+        ),
+        (
+            "list_markers_page",
+            session.list_markers_page(s(), None).err(),
         ),
         (
             "refresh_update_status",
@@ -2246,6 +2431,7 @@ fn discard_retired_intents_with_no_ids_keeps_the_warning_until_ids_are_passed() 
         "device-retired-current".to_owned(),
         "principal-retired".to_owned(),
         "Pixel 9".to_owned(),
+        Box::new(InMemorySecretStore::new()),
     )
     .unwrap();
     assert_eq!(hosts.host(env.to_owned()).unwrap().retired_intent_count, 1);
@@ -2650,4 +2836,238 @@ fn streamed_artifact_protocol_errors_map_by_kind_not_to_unsupported() {
         session.fetch_artifact("art-1".to_owned(), sha, None),
         Err(MobileError::Unsupported { .. })
     ));
+}
+
+#[test]
+fn revoke_device_and_list_devices_page_wire_through_akort_store() {
+    let session = shadow_session();
+    let before = session.list_devices_page(20, String::new()).unwrap();
+    assert!(
+        !before.rows.is_empty(),
+        "atlas fixture includes paired devices"
+    );
+    let target_id = before.rows[0].id.clone();
+
+    assert!(matches!(
+        session.revoke_device("   ".to_owned()),
+        Err(MobileError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        session.revoke_device("bad\nid".to_owned()),
+        Err(MobileError::InvalidArgument { .. })
+    ));
+
+    let receipt = session.revoke_device(target_id.clone()).unwrap();
+    assert!(is_completed(&receipt));
+
+    let after = session.list_devices_page(20, String::new()).unwrap();
+    let revoked = after
+        .rows
+        .iter()
+        .find(|d| d.id == target_id)
+        .expect("revoked device listed");
+    assert!(revoked.revoked);
+    session.close();
+}
+
+#[test]
+fn register_and_unregister_push_token_wire_through_akort_store() {
+    let state = Arc::new(FakeState::default());
+    let (session, _) = fake_session(state.clone());
+
+    for bad in ["", "   ", "bad token", "bad\ntoken", &"x".repeat(4097)] {
+        assert!(matches!(
+            session.register_push_token(
+                MobilePushPlatform::Ios,
+                bad.to_owned(),
+                MobilePushPrivacy::Generic,
+            ),
+            Err(MobileError::InvalidArgument { .. })
+        ));
+    }
+
+    let reg_ios = session
+        .register_push_token(
+            MobilePushPlatform::Ios,
+            "apns-token-abcdef".to_owned(),
+            MobilePushPrivacy::Generic,
+        )
+        .unwrap();
+    assert!(is_completed(&reg_ios));
+
+    let reg_android = session
+        .register_push_token(
+            MobilePushPlatform::Android,
+            "fcm-token-123456".to_owned(),
+            MobilePushPrivacy::Typed,
+        )
+        .unwrap();
+    assert!(is_completed(&reg_android));
+
+    let unreg = session
+        .unregister_push_token(Some(MobilePushPlatform::Android))
+        .unwrap();
+    assert!(is_completed(&unreg));
+
+    let recorded = state.push_token_requests.lock();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].device_id, session.scope().device_id);
+    assert_eq!(recorded[0].platform, "ios");
+    assert_eq!(recorded[0].token, "apns-token-abcdef");
+    assert_eq!(recorded[0].topic.as_deref(), Some("privacy:generic"));
+    assert!(!recorded[0].unregister);
+
+    assert_eq!(recorded[1].platform, "android");
+    assert_eq!(recorded[1].token, "fcm-token-123456");
+    assert_eq!(recorded[1].topic.as_deref(), Some("privacy:typed"));
+    assert!(!recorded[1].unregister);
+
+    assert_eq!(recorded[2].platform, "android");
+    assert!(recorded[2].token.is_empty());
+    assert!(recorded[2].unregister);
+    session.close();
+}
+
+#[test]
+fn cursor_paged_reads_forward_page_size_and_page_token() {
+    let state = Arc::new(FakeState::default());
+    *state.transcript.lock() = Some(v1::ListTranscriptResponse {
+        rows: vec![v1::TranscriptItem {
+            r#ref: wire_ref("transcript", "item-1", 1),
+            thread_id: THREAD_COORDINATOR.to_owned(),
+            turn_id: "turn-1".to_owned(),
+            ordinal: 1,
+            body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                text: "hello paged".to_owned(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }],
+        page: Some(v1::PageInfo {
+            next_page_token: "tok-2".to_owned(),
+            has_more: true,
+            total_count_hint: Some(5),
+        }),
+        at: None,
+        next_after_ordinal: Some(1),
+    });
+
+    let (session, _) = fake_session(state.clone());
+    let page = session
+        .list_transcript_page(
+            THREAD_COORDINATOR.to_owned(),
+            10,
+            "tok-1".to_owned(),
+            Some(0),
+            None,
+            Some(500),
+            Some(10),
+        )
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.next_page_token, "tok-2");
+    assert!(page.has_more);
+    assert!(page.truncated);
+    assert_eq!(page.next_after_ordinal, Some(1));
+
+    let req = state.transcript_requests.lock().pop().unwrap();
+    let req_page = req.window.unwrap().page.unwrap();
+    assert_eq!(req_page.page_size, 10);
+    assert_eq!(req_page.page_token, "tok-1");
+
+    let missions = session.list_missions_page(None, 1, String::new()).unwrap();
+    assert_eq!(missions.rows.len(), 1);
+    if missions.has_more {
+        let next = session
+            .list_missions_page(None, 1, missions.next_page_token.clone())
+            .unwrap();
+        assert!(!next.rows.is_empty());
+        assert_ne!(next.rows[0].id, missions.rows[0].id);
+    }
+
+    let requests = session.list_requests_page(None, 10, String::new()).unwrap();
+    assert!(!requests.rows.is_empty());
+
+    let markers = session
+        .list_markers_page(THREAD_COORDINATOR.to_owned(), None)
+        .unwrap();
+    assert!(markers.complete);
+    session.close();
+}
+
+#[test]
+fn suspend_resume_and_fenced_outbox_auto_flush() {
+    let state = Arc::new(FakeState::default());
+    *state.queue_accept_any_fence.lock() = true;
+    let (session, _) = fake_session(state.clone());
+
+    assert!(!session.is_suspended());
+    session.suspend().unwrap();
+    assert!(session.is_suspended());
+    assert!(session.is_offline());
+
+    let pending = session
+        .queue_message_fenced(
+            THREAD_COORDINATOR.to_owned(),
+            "queued while backgrounded".to_owned(),
+            42,
+            9,
+        )
+        .unwrap();
+    assert_eq!(pending.phase, MobileReceiptPhase::PendingOffline);
+    assert_eq!(session.outbox_pending_count(), 1);
+
+    // Resuming re-establishes sync and automatically flushes the fenced outbox entry.
+    session.resume().unwrap();
+    assert!(!session.is_suspended());
+    session
+        .wait_until(
+            |s| s.connection == MobileConnectionState::Live && s.outbox.is_empty(),
+            TIMEOUT,
+        )
+        .unwrap();
+    assert_eq!(session.outbox_pending_count(), 0);
+    assert_eq!(*state.delivered.lock(), 1);
+
+    let wire = state.queued.lock().pop().expect("wire queue request");
+    let meta = wire.meta.expect("meta");
+    assert_eq!(meta.expected_revision, 42);
+    assert_eq!(meta.target.expect("target").owner_epoch, 9);
+    session.close();
+}
+
+#[test]
+fn reconnect_after_transport_drop_auto_flushes_outbox() {
+    let state = Arc::new(FakeState::default());
+    let (session, _) = fake_session(state.clone());
+
+    // Inject a transient reconnect failure, queue an offline message, and trigger reconnect.
+    *state.sync_fail_next.lock() = 1;
+    session
+        .storage()
+        .enqueue_offline_queue(
+            session.scope(),
+            THREAD_COORDINATOR,
+            "queued during link drop",
+        )
+        .unwrap();
+    assert_eq!(session.outbox_pending_count(), 1);
+
+    session.store().reconnect_now();
+    if let Err(err) = session.wait_until(
+        |s| s.connection == MobileConnectionState::Live && s.outbox.is_empty(),
+        TIMEOUT,
+    ) {
+        panic!(
+            "wait_until failed ({err:?}): conn={:?} pending={} sync_fail_next={} delivered={} queued={}",
+            session.snapshot().connection,
+            session.outbox_pending_count(),
+            *state.sync_fail_next.lock(),
+            *state.delivered.lock(),
+            state.queued.lock().len(),
+        );
+    }
+    assert_eq!(session.outbox_pending_count(), 0);
+    assert_eq!(*state.delivered.lock(), 1);
+    session.close();
 }

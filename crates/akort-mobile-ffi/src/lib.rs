@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod actions;
 pub mod docs;
 pub mod hosts;
@@ -9,13 +11,17 @@ mod wave4_actions;
 
 uniffi::setup_scaffolding!();
 
+pub use actions::{
+    MobileDeepLinkTarget, MobileDevicesPage, MobileMarker, MobileMarkersPage, MobileMissionsPage,
+    MobilePairedDevice, MobilePushPlatform, MobilePushPrivacy, MobileRequestsPage, parse_deep_link,
+};
 pub use docs::{
     MobileDocContent, MobileDocKind, MobileDocMeta, MobileDocReadResult, MobileDocSectionHit,
-    MobileDocTocEntry, MobileDocsIndexPage, MobileDocsSearchPage,
+    MobileDocTocEntry, MobileDocsForFilesResult, MobileDocsIndexPage, MobileDocsSearchPage,
 };
 pub use hosts::{
-    MobileHost, MobileHostModes, MobileHostStatus, MobileHosts, MobilePendingPairing,
-    MobileRouteHop, MobileRouteKind, MobileRouteMode,
+    InMemorySecretStore, MobileHost, MobileHostModes, MobileHostStatus, MobileHosts,
+    MobilePendingPairing, MobileRouteHop, MobileRouteKind, MobileRouteMode, SecureSecretStore,
 };
 pub use outbox::MobileDeviceStorage;
 pub use records::{

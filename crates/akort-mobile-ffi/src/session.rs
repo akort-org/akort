@@ -57,6 +57,8 @@ pub struct MobileSession {
     host_pins: Option<v1::HostPins>,
     max_rows: usize,
     offline: Arc<AtomicBool>,
+    suspended: Arc<AtomicBool>,
+    flush_on_live: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     transport_down: AtomicBool,
     pub(crate) local: Arc<Mutex<LocalProjection>>,
@@ -139,9 +141,54 @@ impl MobileSession {
     pub fn is_offline(&self) -> bool {
         is_effectively_offline(
             self.offline.load(Ordering::SeqCst),
+            self.suspended.load(Ordering::SeqCst),
             self.shadow.is_some(),
             self.store.snapshot().connection,
         )
+    }
+
+    /// Pauses the background sync stream when the mobile app enters the background; keeps session and observers alive.
+    pub fn suspend(&self) -> Result<(), MobileError> {
+        self.ensure_open()?;
+        if self.suspended.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.store.close();
+        self.notify_local_change();
+        Ok(())
+    }
+
+    /// Re-establishes the sync stream on foregrounding and triggers an automatic outbox flush once live.
+    pub fn resume(&self) -> Result<(), MobileError> {
+        self.ensure_open()?;
+        let was_suspended = self.suspended.swap(false, Ordering::SeqCst);
+        self.flush_on_live.store(true, Ordering::SeqCst);
+        if was_suspended || self.store.snapshot().connection == ConnectionState::Closed {
+            let store = self.store.clone();
+            let suspended = self.suspended.clone();
+            let closed = self.closed.clone();
+            self.runtime.spawn(async move {
+                for _ in 0..20 {
+                    if closed.load(Ordering::SeqCst) || suspended.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    store.start();
+                    store.reconnect_now();
+                    if store.snapshot().connection != ConnectionState::Closed {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+        } else {
+            self.store.reconnect_now();
+        }
+        self.notify_local_change();
+        Ok(())
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::SeqCst)
     }
 
     pub fn open_mission_tree(&self, mission_id: String, root_agent_id: String) {
@@ -320,6 +367,9 @@ impl MobileSession {
         let store = AkortStore::with_storage(connected.client, scope.clone(), storage.clone());
         let (local_tx, mut local_rx) = watch::channel(0u64);
         let offline = Arc::new(AtomicBool::new(false));
+        let suspended = Arc::new(AtomicBool::new(false));
+        let flush_on_live = Arc::new(AtomicBool::new(false));
+        let auto_flush_in_flight = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
         let local = Arc::new(Mutex::new(LocalProjection::default()));
         let observers: Arc<Mutex<BTreeMap<u64, Arc<ObserverEntry>>>> =
@@ -338,12 +388,20 @@ impl MobileSession {
         let fwd_scope = scope.clone();
         let fwd_storage = storage.clone();
         let fwd_offline = offline.clone();
+        let fwd_suspended = suspended.clone();
+        let fwd_flush_on_live = flush_on_live.clone();
+        let fwd_auto_flush = auto_flush_in_flight.clone();
         let fwd_closed = closed.clone();
         let fwd_local = local.clone();
+        let fwd_local_tx = local_tx.clone();
         let fwd_observers = observers.clone();
         let fwd_gate = emit_gate.clone();
 
         let handle = runtime.spawn(async move {
+            let initial = fwd_store.snapshot();
+            let mut last_live_env_gen = (initial.connection == ConnectionState::Live)
+                .then(|| initial.interest("environment").map(|i| i.generation))
+                .flatten();
             loop {
                 tokio::select! {
                     res = store_rx.changed() => {
@@ -360,11 +418,61 @@ impl MobileSession {
                 if fwd_closed.load(Ordering::SeqCst) {
                     break;
                 }
+                let store_snap = fwd_store.snapshot();
+                let conn = store_snap.connection;
+                if matches!(conn, ConnectionState::Reconnecting { .. }) {
+                    fwd_flush_on_live.store(true, Ordering::SeqCst);
+                }
+                if conn == ConnectionState::Live
+                    && let Some(env_gen) = store_snap.interest("environment").map(|i| i.generation)
+                {
+                    match last_live_env_gen {
+                        None => last_live_env_gen = Some(env_gen),
+                        Some(prev) if env_gen > prev => {
+                            last_live_env_gen = Some(env_gen);
+                            fwd_flush_on_live.store(true, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                }
+                let explicit_offline = fwd_offline.load(Ordering::SeqCst);
+                let is_suspended = fwd_suspended.load(Ordering::SeqCst);
+                if conn == ConnectionState::Live
+                    && !explicit_offline
+                    && !is_suspended
+                    && fwd_flush_on_live.load(Ordering::SeqCst)
+                    && !fwd_auto_flush.swap(true, Ordering::SeqCst)
+                {
+                    fwd_flush_on_live.store(false, Ordering::SeqCst);
+                    if fwd_storage.offline_pending_count(&fwd_scope) > 0 {
+                        let af_store = fwd_store.clone();
+                        let af_scope = fwd_scope.clone();
+                        let af_storage = fwd_storage.clone();
+                        let af_flag = fwd_auto_flush.clone();
+                        let af_local = fwd_local.clone();
+                        let af_local_tx = fwd_local_tx.clone();
+                        tokio::spawn(async move {
+                            let _ =
+                                crate::actions::flush_outbox_async(af_store, af_scope, af_storage)
+                                    .await;
+                            af_flag.store(false, Ordering::SeqCst);
+                            let bump = {
+                                let mut guard = af_local.lock();
+                                guard.bump = guard.bump.wrapping_add(1);
+                                guard.bump
+                            };
+                            af_local_tx.send_replace(bump);
+                        });
+                    } else {
+                        fwd_auto_flush.store(false, Ordering::SeqCst);
+                    }
+                }
                 let snap = build_snapshot_from(
                     &fwd_store,
                     &fwd_scope,
                     &fwd_storage,
-                    fwd_offline.load(Ordering::SeqCst),
+                    explicit_offline,
+                    is_suspended,
                     is_shadow,
                     max_rows,
                     &fwd_local,
@@ -390,6 +498,8 @@ impl MobileSession {
             host_pins: connected.host_pins,
             max_rows: max_rows.max(1),
             offline,
+            suspended,
+            flush_on_live,
             closed,
             transport_down: AtomicBool::new(false),
             local,
@@ -477,6 +587,7 @@ impl MobileSession {
         let scope = self.scope.clone();
         let storage = self.storage.clone();
         let offline = self.offline.clone();
+        let suspended = self.suspended.clone();
         let is_shadow = self.shadow.is_some();
         let local = self.local.clone();
         let max_rows = self.max_rows;
@@ -491,6 +602,7 @@ impl MobileSession {
                         &scope,
                         &storage,
                         offline.load(Ordering::SeqCst),
+                        suspended.load(Ordering::SeqCst),
                         is_shadow,
                         max_rows,
                         &local,
@@ -555,6 +667,7 @@ impl MobileSession {
             &self.scope,
             &self.storage,
             self.offline.load(Ordering::SeqCst),
+            self.suspended.load(Ordering::SeqCst),
             self.shadow.is_some(),
             self.max_rows,
             &self.local,
@@ -576,23 +689,31 @@ pub(crate) fn thread_transcript_interest(thread_id: &str) -> String {
 
 fn is_effectively_offline(
     explicit_offline: bool,
+    suspended: bool,
     is_shadow: bool,
     connection: ConnectionState,
 ) -> bool {
-    explicit_offline || (!is_shadow && !matches!(connection, ConnectionState::Live))
+    explicit_offline || suspended || (!is_shadow && !matches!(connection, ConnectionState::Live))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_snapshot_from(
     store: &AkortStore,
     scope: &DeviceScope,
     storage: &MobileDeviceStorage,
     explicit_offline: bool,
+    suspended: bool,
     is_shadow: bool,
     max_rows: usize,
     local: &Mutex<LocalProjection>,
 ) -> MobileSnapshot {
     let store_snap = store.snapshot();
-    let is_offline = is_effectively_offline(explicit_offline, is_shadow, store_snap.connection);
+    let is_offline = is_effectively_offline(
+        explicit_offline,
+        suspended,
+        is_shadow,
+        store_snap.connection,
+    );
     let outbox = storage.list_offline_queue(scope).unwrap_or_default();
     let local_guard = local.lock();
     project_snapshot(&store_snap, is_offline, max_rows, outbox, &local_guard)
