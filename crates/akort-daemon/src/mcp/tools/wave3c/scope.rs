@@ -269,6 +269,47 @@ fn lane_inspection_json(
             }
         }
     }
+    let stage_ids: BTreeSet<String> = if node.owner.is_empty() {
+        BTreeSet::new()
+    } else {
+        state
+            .tables
+            .stages
+            .values()
+            .filter(|stage| {
+                stage
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.id == node.owner)
+            })
+            .map(|stage| ref_id(&stage.r#ref))
+            .collect()
+    };
+    let mut checks: Vec<&v1::StageCheck> = state
+        .tables
+        .stage_checks
+        .values()
+        .filter(|check| stage_ids.contains(&check.stage_id))
+        .collect();
+    checks.sort_by(|a, b| {
+        (&a.stage_id, a.ordinal, ref_id(&a.r#ref)).cmp(&(&b.stage_id, b.ordinal, ref_id(&b.r#ref)))
+    });
+    let stage_checks: Vec<Value> = checks
+        .into_iter()
+        .map(|c| {
+            json!({
+                "check_id": ref_id(&c.r#ref),
+                "stage_id": c.stage_id,
+                "name": c.name,
+                "ordinal": c.ordinal,
+                "expected_kind": c.expected_kind,
+                "required": c.required,
+                "satisfied": c.satisfied,
+                "waived": c.waiver.is_some(),
+                "expected_revision": mission::revision(&c.r#ref),
+            })
+        })
+        .collect();
     json!({
         "node_id": node_id,
         "revision": node.revision,
@@ -307,6 +348,7 @@ fn lane_inspection_json(
             "deferred": deferred,
             "resolved": resolved,
         },
+        "stage_checks": stage_checks,
         "pr": plan_engine::lane_pr(state, node_id).map(|pr| json!({
             "pr_id": ref_id(&pr.r#ref),
             "head_sha": pr.head_sha,
@@ -939,6 +981,111 @@ pub(in crate::mcp::tools) mod tests {
         assert_eq!(
             verification["failed_entries_total"],
             typed.failed_entries_total
+        );
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plan_lane_inspect_surfaces_sorted_owner_stage_checks() {
+        let (daemon, dir) = open_daemon("lane-inspect-stage-checks");
+        let owner_agent = daemon
+            .read(|state| {
+                state
+                    .get::<v1::PlanNode>(ids::NODE_LOCATION_STREAM)
+                    .map(|n| n.owner.clone())
+            })
+            .expect("seeded lane");
+        daemon
+            .host(move |tx| {
+                tx.put(v1::Stage {
+                    r#ref: Some(tx.make_ref("stages", "stage-a", 1)),
+                    owner: Some(tx.make_ref("agents", &owner_agent, 1)),
+                    ordinal: 0,
+                    name: "Delegate".into(),
+                    ..Default::default()
+                });
+                tx.put(v1::Stage {
+                    r#ref: Some(tx.make_ref("stages", "stage-other", 1)),
+                    owner: Some(tx.make_ref("agents", ids::AGENT_CLIENT, 1)),
+                    ordinal: 0,
+                    name: "Foreign".into(),
+                    ..Default::default()
+                });
+                tx.put(v1::StageCheck {
+                    r#ref: Some(tx.make_ref("stage_checks", "chk-second", 3)),
+                    stage_id: "stage-a".into(),
+                    ordinal: 2,
+                    name: "mark_done gate".into(),
+                    expected_kind: "verification".into(),
+                    required: true,
+                    satisfied: true,
+                    ..Default::default()
+                });
+                tx.put(v1::StageCheck {
+                    r#ref: Some(tx.make_ref("stage_checks", "chk-first", 2)),
+                    stage_id: "stage-a".into(),
+                    ordinal: 1,
+                    name: "pre-delegate".into(),
+                    expected_kind: "artifact".into(),
+                    required: true,
+                    satisfied: false,
+                    ..Default::default()
+                });
+                tx.put(v1::StageCheck {
+                    r#ref: Some(tx.make_ref("stage_checks", "chk-foreign", 1)),
+                    stage_id: "stage-other".into(),
+                    ordinal: 0,
+                    name: "other lead".into(),
+                    expected_kind: "artifact".into(),
+                    required: true,
+                    satisfied: false,
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed stage checks");
+
+        let payload = dispatch_mcp_tool(
+            &daemon,
+            &Actor::owner(),
+            McpTool::PlanManage,
+            Access::Full,
+            &json!({ "action": "lane_inspect", "node_id": ids::NODE_LOCATION_STREAM }),
+        )
+        .await
+        .expect("inspect");
+        let checks = payload["stage_checks"].as_array().expect("stage_checks");
+        assert_eq!(checks.len(), 2, "{payload}");
+        assert_eq!(
+            checks[0],
+            json!({
+                "check_id": "chk-first",
+                "stage_id": "stage-a",
+                "name": "pre-delegate",
+                "ordinal": 1,
+                "expected_kind": "artifact",
+                "required": true,
+                "satisfied": false,
+                "waived": false,
+                "expected_revision": 2,
+            })
+        );
+        assert_eq!(
+            checks[1],
+            json!({
+                "check_id": "chk-second",
+                "stage_id": "stage-a",
+                "name": "mark_done gate",
+                "ordinal": 2,
+                "expected_kind": "verification",
+                "required": true,
+                "satisfied": true,
+                "waived": false,
+                "expected_revision": 3,
+            })
         );
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(dir);

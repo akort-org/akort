@@ -364,6 +364,14 @@ fn state_step(state: &DaemonState, view: &RailView<'_>) -> NextStep {
         }
     }
 
+    if let Some((check_id, name)) = open_stage_check(state, view.agent_id) {
+        return view.step(
+            format!("stage check '{name}' is unsatisfied; attach evidence or waive it"),
+            Some(McpTool::StageUpdate),
+            Some(json!({ "check_id": check_id })),
+        );
+    }
+
     for lane in &lanes {
         let Some(meta) = state.internal.nodes.get(&lane.id) else {
             continue;
@@ -409,14 +417,6 @@ fn state_step(state: &DaemonState, view: &RailView<'_>) -> NextStep {
             }
             Some(_) => {}
         }
-    }
-
-    if let Some((check_id, name)) = open_stage_check(state, view.agent_id) {
-        return view.step(
-            format!("stage check '{name}' is unsatisfied; attach evidence or waive it"),
-            Some(McpTool::StageUpdate),
-            Some(json!({ "check_id": check_id })),
-        );
     }
 
     if view.can(BuiltInTool::PlanEdit) {
@@ -1559,5 +1559,64 @@ mod tests {
             "no pending plan obligations | kind=invariant docs: doc-inv"
         );
         assert_eq!(with_invariant_docs(base.clone(), &hints[..1]), base);
+    }
+
+    #[tokio::test]
+    async fn open_stage_check_outranks_unverified_owned_lane() {
+        let (_dir, daemon) = open();
+        seed(
+            &daemon,
+            v1::AgentState::Running,
+            vec![(lane("lane-ns-owned", LEAD), meta(false, true, None))],
+        )
+        .await;
+        daemon
+            .host(|tx| {
+                tx.put(v1::Stage {
+                    r#ref: Some(tx.make_ref("stages", "stage-ns-1", 1)),
+                    owner: Some(tx.make_ref("agents", LEAD, 1)),
+                    ordinal: 0,
+                    name: "Pre-delegate".into(),
+                    ..Default::default()
+                });
+                tx.put(v1::StageCheck {
+                    r#ref: Some(tx.make_ref("stage_checks", "check-ns-1", 1)),
+                    stage_id: "stage-ns-1".into(),
+                    ordinal: 0,
+                    name: "stage_gate".into(),
+                    expected_kind: "artifact".into(),
+                    required: true,
+                    satisfied: false,
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let lead = rail_for(&daemon, LEAD, CanonicalRole::Lead, None);
+        assert_eq!(lead.recommended_tool.as_deref(), Some("akort.stage_update"));
+        assert_eq!(
+            lead.recommended_args,
+            Some(json!({ "check_id": "check-ns-1" }))
+        );
+
+        daemon
+            .host(|tx| {
+                let mut check = tx.get::<v1::StageCheck>("check-ns-1").cloned().unwrap();
+                check.satisfied = true;
+                tx.put(check);
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let lead = rail_for(&daemon, LEAD, CanonicalRole::Lead, None);
+        assert!(
+            lead.hint.contains("lane-ns-owned") && lead.hint.contains("akort.run_tests"),
+            "{lead:?}"
+        );
+        daemon.shutdown();
     }
 }

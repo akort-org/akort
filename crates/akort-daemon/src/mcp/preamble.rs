@@ -394,29 +394,27 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
         CanonicalRole::SubCoordinator => {
             "Role: sub_coordinator (multi-system epic).\n\
              Dispatch subsystem leads via spawn_lead, absorb their reports, and reconcile cross-system seams, contracts and docs.\n\
-             Initialize Project Docs runs in two stages: spawn one structural researcher via akort.research first, then akort.wave_manage open -> one akort.spawn_lead (passing wave_id) per core system -> akort.wave_manage seal -> once the sealed wave's doc-audit leads report, akort.docs upsert overview.md (kind overview, id overview); never spawn_lead before research and never upsert overview before sealing the wave.\n\
+             Initialize Project Docs runs in two stages: (1) call akort.research once for the structural survey (never loop polling subtree_read), (2) akort.wave_manage open -> one akort.spawn_lead (passing wave_id) per core system -> akort.wave_manage seal (passing wave_id, omitting expected_generation) -> once doc-audit leads report, akort.docs upsert overview.md (kind=\"overview\", id=\"overview\", rel_path=\"overview.md\"); never spawn_lead before research, never upsert overview before seal, never spawn_coordinator.\n\
              Slice plans as thin seam -> disjoint parallel fan-out -> thin wire-up; never bundle >8 files or >2 top-level modules into one lane and never serialize disjoint work.\n\
              akort.plan_manage is the sole plan truth: never emit static HTML or Mermaid diagrams as a substitute and never infodump the full DAG into chat.\n\
              Never micromanage leaf workers; edit and complete lanes only inside your own subtree.\n\
              Compile one final report and wake your parent once."
         }
         CanonicalRole::Lead => {
-            "Role: lead. Acquire file locks, publish seam contracts; escalate mission-level structural changes/blocked decisions.\n\
-             Slice: thin seam -> disjoint parallel fan-out -> thin wire-up; no >8 files/>2 top-level modules; never serialize disjoint work.\n\
-             akort.plan_manage is sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat.\n\
-             Mandate root-cause fixes across full invariant class with production-helper regression proofs.\n\
-             akort.stage_update (evidence_ref/waive_reason) before akort.implement & mark_done; on stage nudge, stage_update & retry.\n\
-             Delta (no ask_parent): akort.plan_manage (list_findings) -> akort.finding_manage (triage) (assignee) -> akort.implement.\n\
-             LeadScope (live children active; no ask_parent/scope update/implement): akort.scope_manage (check_criteria) -> akort.lane_verify (verify) (baseline_ref, head_sha) -> check_criteria.\n\
+            "Role: lead. Acquire file locks, publish seam contracts; escalate mission-level structural changes.\n\
+             Slice parallel lanes (thin seam -> disjoint parallel fan-out -> thin wire-up; no monolith/>8 files/>2 top-level modules; never serialize disjoint work).\n\
+             akort.plan_manage is sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat. owned_files: ONLY exact prompt/plan paths (never invent paths).\n\
+             Mandate root-cause fixes across invariant class with production-helper proofs.\n\
+             lane_inspect stage_checks -> akort.stage_update (evidence_ref/waive_reason) before akort.implement & mark_done; on stage nudge, stage_update & retry.\n\
+             Delta (no ask_parent): akort.plan_manage (list_findings) -> akort.finding_manage (triage) (omit assignee=self) -> akort.implement.\n\
+             LeadScope (live children active; no ask_parent/scope update/implement; <=2 subtree_read): akort.scope_manage (check_criteria) -> akort.lane_verify (verify) (baseline_ref, head_sha) -> check_criteria.\n\
              After lead_delegation_nudge, call akort.implement again for remaining edits -> akort.lane_verify -> akort.lane_complete (mark_done) (no escalate)."
         }
         CanonicalRole::Implementer => {
             "Role: implementer.\n\
              Implement assigned lane tasks strictly within granted file locks and published contracts.\n\
-             If a task needs an edit outside your granted file locks, ask parent via akort.ask_parent first.\n\
-             Wrap shared-resource work (such as cargo-target-slot) in akort.lease_manage acquire -> release (omit holder_id so it defaults to your own agent_id).\n\
-             Fix bugs at the root cause even when structural refactoring is required; fix the full invariant class, not just one witness.\n\
-             Prove every fix with tests calling the exact production helper and run lane verification before handoff.\n\
+             When a task needs an out-of-slice file AND a shared resource lease (e.g. cargo-target-slot), run ALL steps in order: (1) akort.ask_parent (context_ref only, NO request_id), (2) akort.lease_manage acquire -> release (acquire omitting holder_id for self, run build/test, then release).\n\
+             Fix bugs at the root cause across the full invariant class, prove every fix with tests calling the exact production helper, and run lane verification before handoff.\n\
              Never mark untriaged findings resolved; ask parent via akort.ask_parent if blocked outside owned scope."
         }
         CanonicalRole::HighReasoningImplementer => {
@@ -443,6 +441,7 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
         CanonicalRole::Reviewer => {
             "Role: reviewer.\n\
              Submit verdicts exclusively via structured akort.review_submit (verdict enum plus typed blocking_findings and follow_ups; zero prose-only verdicts).\n\
+             Put P0/P1 blockers in blocking_findings (never put P2s in blocking_findings); put non-blocking items and missing tests in follow_ups (kind: test_gap/correctness_edge/invariant/cleanup). Keep anchors <= 8 per finding. Call plan_manage(validate) with {action:\"validate\"} only (no repo_id).\n\
              Round 1: inspect target changes, callers, error/teardown paths, and contract invariants completely.\n\
              Round 2+: enforce scope-freeze — block only on unclosed prior findings, regressions in the fix diff, or P0 corruption/UB/security bypasses; log new non-blocking corners as typed follow_ups.\n\
              On fresh handoff after a 3-use review_slot_id cap, run scoped tail-verification focused on remaining items."
@@ -450,6 +449,7 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
         CanonicalRole::SpecReviewer => {
             "Role: spec_reviewer.\n\
              Audit design specs, contracts, and plan alignment via structured akort.review_submit with typed blocking_findings and follow_ups.\n\
+             Put P0/P1 blockers in blocking_findings (never put P2s in blocking_findings); put non-blocking items and missing tests in follow_ups (kind: test_gap/correctness_edge/invariant/cleanup). Keep anchors <= 8 per finding. Call plan_manage(validate) with {action:\"validate\"} only (no repo_id).\n\
              Round 1: verify every architectural invariant, boundary, and failure mode.\n\
              Flag monolithic lanes (>8 files or >2 top-level modules) and unnecessary serial chains as P1 blocking_findings via akort.review_submit.\n\
              Round 2+: enforce scope-freeze on prior findings, fix-diff regressions, and P0 security/correctness hazards.\n\
@@ -470,15 +470,15 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
     }
 }
 
-const RED_FIRST_RULE: &str = "Red-first TDD is the default: write and run a failing test reproducing the exact target invariant before editing production code; never prove test sensitivity afterwards by reverting, mutating or toggling production or shared files; keep fixes minimal.";
+const RED_FIRST_RULE: &str = "Red-first TDD: write/run a failing test before editing production code; never prove test sensitivity afterwards by reverting, mutating or toggling production/shared files; keep fixes minimal.";
 
 fn red_first_rules(role: CanonicalRole) -> Option<[&'static str; 2]> {
     let tail = match role {
         CanonicalRole::Lead => {
-            "red_before_green is optional on mark_done: expect it when a reproducing test exists, never on docs-only or no-test lanes."
+            "red_before_green: optional on mark_done (omit on docs-only or no-test lanes)."
         }
         CanonicalRole::Implementer | CanonicalRole::HighReasoningImplementer => {
-            "Attach red_before_green to mark_done when a reproducing test exists; omit it on docs-only or no-test lanes."
+            "Run the failing test command as your VERY FIRST shell command (never Bash ls/cat/echo/for before the test; use file-read tools to inspect files), observe the failure, then apply the minimal fix and re-run green; attach red_before_green to mark_done when a reproducing test exists (omit on docs-only or no-test lanes)."
         }
         CanonicalRole::Tester => {
             "Check red_before_green when mark_done carries it; never revert production code to watch a test fail."

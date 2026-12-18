@@ -514,15 +514,15 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             &["action"],
             json!({
                 "agent_id": string(),
-                "thread_id": {},
-                "turn_id": {},
+                "thread_id": string(),
+                "turn_id": string(),
                 "message_ref": ref_schema(),
                 "checkpoint_ref": ref_schema(),
                 "scope_ref": ref_schema(),
                 "context_policy": choice(&["keep", "compact", "fresh"]),
                 "steer_method": choice(&["send_now", "safe_restart"]),
-                "promote_item_id": {},
-                "mission_id": {}
+                "promote_item_id": string(),
+                "mission_id": string()
             }),
         ),
         M::SubtreeRead => object(
@@ -532,11 +532,11 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "agent_id": string(),
                 "min_depth": integer(),
                 "max_depth": integer(),
-                "thread_id": {},
-                "after_ordinal": {},
-                "tail": {},
-                "max_tokens": {},
-                "max_items": {}
+                "thread_id": string(),
+                "after_ordinal": integer(),
+                "tail": integer(),
+                "max_tokens": integer(),
+                "max_items": integer()
             }),
         ),
         M::WatcherSet => object(
@@ -628,12 +628,12 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
 const fn description(tool: McpTool, access: Access) -> &'static str {
     use McpTool as M;
     match tool {
-        M::StageUpdate => "Stage (needs evidence_ref {kind,id} or waive_reason)",
+        M::StageUpdate => "Stage (evidence_ref|waive_reason)",
         M::TodoUpdate => "Todo",
-        M::AskParent => "Ask",
+        M::AskParent => "Ask (ask: context_ref, no request_id)",
         M::Escalate => "Esc",
         M::SpawnCoordinator => "Sub",
-        M::SpawnLead => "Lead (pass wave_id for open wave)",
+        M::SpawnLead => "Lead (wave_id if wave)",
         M::Implement => "Impl",
         M::Fanout => "Fanout",
         M::Research => "Res",
@@ -641,27 +641,25 @@ const fn description(tool: McpTool, access: Access) -> &'static str {
         M::RequestSpecReview => "Rev",
         M::RequestReview => "Rev",
         M::RunTests => "Test",
-        M::WaveManage => {
-            "Wave (seal needs wave_id & expected_generation after spawning wave_id members)"
-        }
+        M::WaveManage => "Wave (seal: wave_id, omit expected_generation)",
         M::AgentControl => "Agent",
-        M::SubtreeRead => "read_transcript max_tokens<=2000 max_items<=64",
+        M::SubtreeRead => "read_transcript(tail=int,max_tokens<=2000,max_items<=64)",
         M::WatcherSet => "Watch",
         M::WatcherNotify => "Notify",
-        M::PlanManage => "Plan",
+        M::PlanManage => "Plan (validate: no repo_id)",
         M::ScopeManage => "Scope",
         M::Docs => "Docs",
         M::FileGrant => "Lock",
         M::ContractManage => "Contract",
-        M::LeaseManage => "Lease",
+        M::LeaseManage => "Lease (acquire -> release; omit holder_id for self)",
         M::LaneVerify => match access {
             Access::ReadOnly => "Verify",
-            _ => "Verify (verify needs baseline_ref {kind,id} & head_sha)",
+            _ => "Verify (baseline_ref, head_sha)",
         },
-        M::ReviewSubmit => "Verdict",
+        M::ReviewSubmit => "Verdict (p0/p1->blocking; test gaps->follow_ups; anchors<=8)",
         M::FindingManage => match access {
             Access::UpdateOnly => "Find",
-            _ => "Find (triage fix_now needs assignee)",
+            _ => "Find (fix_now: omit assignee=self)",
         },
         M::LaneComplete => "Lane",
         M::PrManage => "PR",
