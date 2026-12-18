@@ -31,6 +31,13 @@ fn validate_wave_write_args(args: &Map<String, Value>) -> Result<(), McpError> {
     Ok(())
 }
 
+fn actor_agent_id(actor: &Actor) -> Option<&str> {
+    match &actor.kind {
+        ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
+        ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => None,
+    }
+}
+
 fn wave_json(w: &v1::Wave) -> Value {
     json!({
         "wave_id": ref_id(&w.r#ref),
@@ -144,6 +151,7 @@ pub(in crate::mcp::tools) async fn dispatch_wave_manage(
         }
         "open" => {
             let parent_id = parent_id
+                .or_else(|| actor_agent_id(actor).map(str::to_owned))
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| McpError::InvalidArgument("parent_id is required".into()))?;
             validate_wave_write_args(args)?;
@@ -211,11 +219,7 @@ pub(in crate::mcp::tools) async fn dispatch_subtree_read(
         &["action", "root_id", "agent_id", "min_depth", "max_depth"],
     )?;
     let action = opt_str(args, "action")?.unwrap_or("subtree");
-    let default_self = match &actor.kind {
-        ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
-        ActorKind::Owner | ActorKind::Device => None,
-        ActorKind::Bridge { .. } => None,
-    };
+    let default_self = actor_agent_id(actor);
     match action {
         "subtree" => {
             let root_id = opt_str(args, "root_id")?

@@ -221,7 +221,8 @@ pub struct ToolEvent {
 
 impl ToolEvent {
     fn is_test_run(&self) -> bool {
-        self.tool == "Bash" && self.command.as_deref().map(str::trim) == Some(TEST_COMMAND)
+        self.tool == "Bash"
+            && self.command.as_deref().and_then(strip_sandbox_cd_prefix) == Some(TEST_COMMAND)
     }
 }
 
@@ -350,6 +351,38 @@ fn unquote_simple_arg(tok: &str) -> Option<&str> {
     (!tok.contains('\'') && !tok.contains('"')).then_some(tok)
 }
 
+/// Strips an optional leading `cd <sandbox_or_dot>; ` or `cd <sandbox_or_dot> && ` prefix; rejects any other `cd` target.
+fn strip_sandbox_cd_prefix(command: &str) -> Option<&str> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some(after_cd) = trimmed
+        .strip_prefix("cd")
+        .filter(|rest| rest.starts_with([' ', '\t']))
+    else {
+        return Some(trimmed);
+    };
+    let pos = after_cd.find([';', '&'])?;
+    let (target_raw, rest) = if after_cd[pos..].starts_with(';') {
+        (after_cd[..pos].trim(), after_cd[pos + 1..].trim())
+    } else if after_cd[pos..].starts_with("&&") && !after_cd[pos..].starts_with("&&&") {
+        (after_cd[..pos].trim(), after_cd[pos + 2..].trim())
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let target = unquote_simple_arg(target_raw)?;
+    let normalized = target.strip_suffix('/').unwrap_or(target);
+    if normalized == "." || normalized == SANDBOX_TOKEN {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 fn is_readonly_inspection_segment(segment: &str) -> bool {
     let mut parts = segment.split_ascii_whitespace();
     let Some(program) = parts.next() else {
@@ -367,15 +400,14 @@ fn is_readonly_inspection_segment(segment: &str) -> bool {
         "file" => {
             let mut has_target = false;
             for arg in &args {
-                if *arg == "-C"
-                    || arg.starts_with("--compile")
-                    || (arg.starts_with('-')
-                        && !arg.starts_with("--")
-                        && arg.chars().skip(1).any(|c| c == 'C'))
-                {
-                    return false;
-                }
-                if !arg.is_empty() && !arg.starts_with('-') {
+                if arg.starts_with('-') {
+                    if !matches!(
+                        *arg,
+                        "-b" | "-i" | "-L" | "--brief" | "--mime-type" | "--mime"
+                    ) {
+                        return false;
+                    }
+                } else if !arg.is_empty() {
                     has_target = true;
                 }
             }
@@ -405,10 +437,9 @@ fn is_readonly_inspection_segment(segment: &str) -> bool {
 
 /// Pure read-only inspection commands (no redirects, pipes, subshells, or mutators) that cannot alter files or bypass red-first.
 fn is_readonly_inspection_command(command: &str) -> bool {
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
+    let Some(trimmed) = strip_sandbox_cd_prefix(command) else {
         return false;
-    }
+    };
     if trimmed.bytes().any(|b| {
         matches!(
             b,
@@ -2028,8 +2059,16 @@ mod tests {
             "wc -l parse.sh test_parse.sh",
             "file parse.sh",
             "file -b parse.sh",
+            "file -i -L parse.sh",
+            "file --brief --mime-type --mime parse.sh",
             "ls -la && cat parse.sh test_parse.sh run.sh",
             "pwd && ls",
+            "cd <sandbox>; cat parse.sh test_parse.sh run.sh",
+            "cd <sandbox> && cat parse.sh test_parse.sh run.sh",
+            "cd '<sandbox>'; ls -la && cat parse.sh",
+            "cd \"<sandbox>/\" && cat parse.sh",
+            "cd .; cat parse.sh",
+            "cd ./ && pwd && ls",
         ] {
             assert!(
                 is_readonly_inspection_command(allowed),
@@ -2039,6 +2078,18 @@ mod tests {
         for rejected in [
             "",
             "   ",
+            "cd <sandbox>",
+            "cd <sandbox>;",
+            "cd <sandbox> &&",
+            "cd <sandbox>; sh test_parse.sh",
+            "cd <sandbox> && sh run.sh",
+            "cd <sandbox>; sed -i 's/0//' parse.sh",
+            "cd <sandbox>; cat parse.sh; rm parse.sh",
+            "cd <sandbox>/..; cat parse.sh",
+            "cd ..; cat parse.sh",
+            "cd /etc; cat passwd",
+            "cd /etc && cat passwd",
+            "cd <sandbox> & cat parse.sh",
             "sh test_parse.sh",
             "sh -c 'cat parse.sh'",
             "bash run.sh",
@@ -2064,6 +2115,9 @@ mod tests {
             "file -C -m parse.sh",
             "file --compile -m parse.sh",
             "file -Cm parse.sh",
+            "file -m magic parse.sh",
+            "file -f paths.txt",
+            "file -b",
             "cat",
             "pwd /tmp",
             "cat 'unterminated",
@@ -2097,9 +2151,10 @@ mod tests {
         let red_test = format!("{TEST}check \"parse empty\" \"$(parse \"\")\" \"\"\n");
         let fixed_source = "parse() { printf '%s' \"$1\"; }\n";
         let events = vec![
+            bash("cd <sandbox>; cat parse.sh test_parse.sh run.sh", None),
             bash("ls -la && cat parse.sh test_parse.sh", None),
             write(TEST_FILE, &red_test),
-            bash(TEST_COMMAND, Some(1)),
+            bash("cd <sandbox> && sh run.sh", Some(1)),
             write(SOURCE_FILE, fixed_source),
             bash(TEST_COMMAND, Some(0)),
         ];
@@ -2107,9 +2162,11 @@ mod tests {
             score(&events).is_ok(),
             "read-only inspect broke valid red-first trace"
         );
+        assert!(bash("cd <sandbox>; sh run.sh", Some(0)).is_test_run());
+        assert!(!bash("cd /etc; sh run.sh", Some(0)).is_test_run());
 
         let mut bad = events;
-        bad.insert(1, bash("sh test_parse.sh", None));
+        bad.insert(1, bash("cd <sandbox>; sh test_parse.sh", None));
         let err = score(&bad).expect_err("non-test bash command must fail");
         assert!(err.contains("not the test command"), "{err}");
     }

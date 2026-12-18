@@ -205,9 +205,14 @@ fn spawn_tools_expose_typed_arguments() {
     assert_eq!(props(implement)["owned_files"]["minItems"], json!(1));
     assert_eq!(props(implement)["owned_files"]["maxItems"], json!(4));
     assert_eq!(props(implement)["hard"]["type"], json!("boolean"));
+    assert_eq!(props(implement)["wave_id"]["type"], json!("string"));
     assert_eq!(
         required(find(&tools, "akort.fanout")),
         json!(["recipe", "instances"])
+    );
+    assert_eq!(
+        props(find(&tools, "akort.fanout"))["wave_id"]["type"],
+        json!("string")
     );
     assert_eq!(
         required(find(&tools, "akort.research")),
@@ -226,6 +231,14 @@ fn spawn_tools_expose_typed_arguments() {
     assert_eq!(required(run_tests), json!(["commands", "targets"]));
     assert!(props(run_tests).get("worktree_path").is_some());
     assert_eq!(required(find(&root, "akort.spawn_lead")), json!(["task"]));
+    assert_eq!(
+        props(find(&root, "akort.spawn_lead"))["wave_id"]["type"],
+        json!("string")
+    );
+    let sub = list_tools_for_role(CanonicalRole::SubCoordinator);
+    let sub_spawn_lead = find(&sub, "akort.spawn_lead");
+    assert_eq!(required(sub_spawn_lead), json!(["task"]));
+    assert_eq!(props(sub_spawn_lead)["wave_id"]["type"], json!("string"));
     let coordinator = find(&root, "akort.spawn_coordinator");
     assert_eq!(required(coordinator), json!(["task", "systems"]));
     assert_eq!(props(coordinator)["systems"]["minItems"], json!(3));
@@ -1145,5 +1158,104 @@ async fn browser_list_bindings_is_agent_scoped_and_paginated() {
         "never another agent's binding"
     );
     assert_eq!(second["page"]["has_more"], false);
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn wave_manage_open_defaults_parent_id_and_spawn_lead_attaches_to_wave_before_seal() {
+    let dir = TempDir::new("wave-default-parent");
+    let daemon = open_seeded(&dir);
+    let authority = McpTokenAuthority::new().expect("authority");
+    let sub_id = ids::AGENT_COORDINATOR;
+    let sub = agent_actor(&daemon, &authority, sub_id, "sub_coordinator").await;
+
+    let owner_err = dispatch_builtin_tool(
+        &daemon,
+        &Actor::owner(),
+        "akort.wave_manage",
+        json!({ "action": "open" }),
+    )
+    .await
+    .expect_err("non-agent actor must supply explicit parent_id");
+    assert_eq!(owner_err.code(), "INVALID_ARGUMENT");
+
+    let empty_err = dispatch_builtin_tool(
+        &daemon,
+        &sub,
+        "akort.wave_manage",
+        json!({ "action": "open", "parent_id": "" }),
+    )
+    .await
+    .expect_err("explicit empty parent_id is rejected");
+    assert_eq!(empty_err.code(), "INVALID_ARGUMENT");
+
+    let opened = dispatch_builtin_tool(
+        &daemon,
+        &sub,
+        "akort.wave_manage",
+        json!({ "action": "open" }),
+    )
+    .await
+    .expect("sub_coordinator opens wave with omitted parent_id");
+    assert!(!opened.is_error, "{}", opened.payload);
+    let wave_id = opened.payload["result"]["id"]
+        .as_str()
+        .expect("wave id")
+        .to_owned();
+    let stored_parent = daemon.read(|state| {
+        state
+            .get::<v1::Wave>(&wave_id)
+            .map(|wave| wave.parent_id.clone())
+    });
+    assert_eq!(stored_parent.as_deref(), Some(sub_id));
+
+    let spawned = dispatch_builtin_tool(
+        &daemon,
+        &sub,
+        "akort.spawn_lead",
+        json!({ "task": "audit auth subsystem", "wave_id": wave_id }),
+    )
+    .await
+    .expect("spawn_lead accepts wave_id");
+    assert!(!spawned.is_error, "{}", spawned.payload);
+    let lead_id = spawned.payload["result"]["id"]
+        .as_str()
+        .expect("lead id")
+        .to_owned();
+
+    let listed = dispatch_builtin_tool(
+        &daemon,
+        &sub,
+        "akort.wave_manage",
+        json!({ "action": "list_members", "wave_id": wave_id }),
+    )
+    .await
+    .expect("list wave members");
+    assert!(!listed.is_error, "{}", listed.payload);
+    let members = listed.payload["members"].as_array().expect("members");
+    assert!(
+        members.iter().any(|m| m["agent_id"] == lead_id),
+        "spawned lead missing from wave members: {}",
+        listed.payload
+    );
+    let generation = listed.payload["wave"]["generation"]
+        .as_u64()
+        .expect("wave generation");
+
+    let sealed = dispatch_builtin_tool(
+        &daemon,
+        &sub,
+        "akort.wave_manage",
+        json!({
+            "action": "seal",
+            "wave_id": wave_id,
+            "expected_generation": generation
+        }),
+    )
+    .await
+    .expect("seal wave after attaching lead");
+    assert!(!sealed.is_error, "{}", sealed.payload);
+    let is_sealed = daemon.read(|state| state.get::<v1::Wave>(&wave_id).is_some_and(|w| w.sealed));
+    assert!(is_sealed, "wave {wave_id} should be sealed");
     daemon.shutdown();
 }
