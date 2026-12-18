@@ -2006,8 +2006,8 @@ const MAX_UPLOAD_MEDIA_TYPE_BYTES: usize = 256;
 const MAX_UPLOAD_FILENAME_BYTES: usize = 512;
 const MAX_UPLOAD_SCOPE_ID_BYTES: usize = 256;
 const MAX_ARTIFACT_ID_BYTES: usize = 256;
-const DEFAULT_BRIDGE_TTL_SECS: u64 = 24 * 60 * 60;
-const MAX_BRIDGE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+const DEFAULT_BRIDGE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+const MAX_BRIDGE_TTL_SECS: u64 = 365 * 24 * 60 * 60;
 const BINDING_REF_KIND: &str = "tab_binding";
 const BINDING_REVISION: u64 = 1;
 const UNBOUND_REVISION: u64 = 2;
@@ -3265,18 +3265,25 @@ impl Shared {
         &self,
         req: v1::MintBridgeTokenRequest,
     ) -> R<v1::MintBridgeTokenResponse> {
+        let profile = req.profile_id.as_str();
+        if profile.trim().is_empty() || profile.contains([':', '\0']) {
+            return Err(ClientError::InvalidArgument(
+                "profile_id must be non-empty without ':' or NUL".into(),
+            ));
+        }
+        if req
+            .ttl_secs
+            .is_some_and(|ttl| ttl == 0 || u64::from(ttl) > MAX_BRIDGE_TTL_SECS)
+        {
+            return Err(ClientError::InvalidArgument(format!(
+                "ttl_secs must be within 1..={MAX_BRIDGE_TTL_SECS}"
+            )));
+        }
         let receipt = self.command("mint_bridge_token", &req, req.meta.as_ref(), |w, _| {
-            let profile = req.profile_id.trim();
-            if profile.is_empty() || profile.contains([':', '\0']) || req.ttl_secs == Some(0) {
-                return Err(issue(v1::IssueCode::InvalidArgument));
-            }
             for token in w.plan_w4.bridge_tokens.values_mut() {
                 token.revoked = true;
             }
-            let ttl = req
-                .ttl_secs
-                .map_or(DEFAULT_BRIDGE_TTL_SECS, u64::from)
-                .min(MAX_BRIDGE_TTL_SECS);
+            let ttl = req.ttl_secs.map_or(DEFAULT_BRIDGE_TTL_SECS, u64::from);
             let token_id = w.next_id("btok");
             let expires_at_ms = w.now.timestamp_millis() + (ttl as i64) * 1000;
             w.plan_w4.bridge_tokens.insert(
@@ -3332,9 +3339,9 @@ impl Shared {
     }
 
     pub(crate) fn bind_tab(&self, req: v1::BindTabRequest) -> R<v1::Receipt> {
+        akort_proto::validate_bind_tab(&req)
+            .map_err(|e| ClientError::InvalidArgument(e.to_string()))?;
         self.command("bind_tab", &req, req.meta.as_ref(), |w, _| {
-            akort_proto::validate_bind_tab(&req)
-                .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
             let binding = req
                 .binding
                 .as_ref()

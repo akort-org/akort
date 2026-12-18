@@ -12117,3 +12117,143 @@ async fn r5_twenty_commands_full_parity() {
         ))
     );
 }
+
+#[derive(Debug, PartialEq)]
+struct F922ParityObs {
+    default_ttl_is_30d: bool,
+    bad_profile_err: Result<(), String>,
+    zero_ttl_err: Result<(), String>,
+    over_max_ttl_err: Result<(), String>,
+    invalid_bind_err: Result<(), String>,
+    wrong_device_pair: W4,
+    retry_valid_pair: W4,
+}
+
+async fn f922_parity_scenario(b: Backend) -> F922ParityObs {
+    let c = &b.client;
+    let default_mint = c
+        .mint_bridge_token(v1::MintBridgeTokenRequest {
+            meta: m(env(), 0),
+            profile_id: "f922-profile".into(),
+            ttl_secs: None,
+        })
+        .await
+        .expect("default mint");
+    let explicit_30d_mint = c
+        .mint_bridge_token(v1::MintBridgeTokenRequest {
+            meta: m(env(), 0),
+            profile_id: "f922-profile".into(),
+            ttl_secs: Some(30 * 24 * 60 * 60),
+        })
+        .await
+        .expect("explicit 30d mint");
+    let default_exp = default_mint
+        .expires_at
+        .as_ref()
+        .map(|t| t.seconds)
+        .unwrap_or(0);
+    let explicit_exp = explicit_30d_mint
+        .expires_at
+        .as_ref()
+        .map(|t| t.seconds)
+        .unwrap_or(0);
+    let default_ttl_is_30d = default_exp > 0 && (explicit_exp - default_exp).abs() <= 10;
+
+    let bad_profile_err = read(
+        c.mint_bridge_token(v1::MintBridgeTokenRequest {
+            meta: m(env(), 0),
+            profile_id: "bad:profile".into(),
+            ttl_secs: None,
+        })
+        .await
+        .map(|_| ()),
+    );
+    let zero_ttl_err = read(
+        c.mint_bridge_token(v1::MintBridgeTokenRequest {
+            meta: m(env(), 0),
+            profile_id: "f922-profile".into(),
+            ttl_secs: Some(0),
+        })
+        .await
+        .map(|_| ()),
+    );
+    let over_max_ttl_err = read(
+        c.mint_bridge_token(v1::MintBridgeTokenRequest {
+            meta: m(env(), 0),
+            profile_id: "f922-profile".into(),
+            ttl_secs: Some(365 * 24 * 60 * 60 + 1),
+        })
+        .await
+        .map(|_| ()),
+    );
+    let invalid_bind_err = read(
+        c.bind_tab(v1::BindTabRequest {
+            meta: m(env(), 0),
+            binding: None,
+        })
+        .await
+        .map(|_| ()),
+    );
+
+    let pair_identity = v1::DeviceIdentity {
+        device_id: "tablet-f922".into(),
+        label: "F922 Tablet".into(),
+        platform_key: "ios".into(),
+        public_key: "pk-f922-tablet".into(),
+        ..Default::default()
+    };
+    let begin_res = c
+        .begin_pairing(v1::BeginPairingRequest {
+            meta: m(env(), 0),
+            identity: Some(pair_identity.clone()),
+        })
+        .await
+        .expect("begin_pairing");
+    let code_ref = begin_res.result;
+
+    let mut wrong_identity = pair_identity.clone();
+    wrong_identity.device_id = "tablet-wrong".into();
+    let wrong_device_pair = w4(c
+        .pair_device(v1::PairDeviceRequest {
+            meta: m(env(), 0),
+            code_ref: code_ref.clone(),
+            identity: Some(wrong_identity),
+        })
+        .await);
+    let retry_valid_pair = w4(c
+        .pair_device(v1::PairDeviceRequest {
+            meta: m(env(), 0),
+            code_ref,
+            identity: Some(pair_identity),
+        })
+        .await);
+
+    b.close();
+    F922ParityObs {
+        default_ttl_is_30d,
+        bad_profile_err,
+        zero_ttl_err,
+        over_max_ttl_err,
+        invalid_bind_err,
+        wrong_device_pair,
+        retry_valid_pair,
+    }
+}
+
+#[tokio::test]
+async fn r5_f922_validation_ttl_and_pair_retry_parity() {
+    let seen = parity(f922_parity_scenario).await;
+    assert!(seen.default_ttl_is_30d);
+    assert_eq!(seen.bad_profile_err, Err("InvalidArgument".into()));
+    assert_eq!(seen.zero_ttl_err, Err("InvalidArgument".into()));
+    assert_eq!(seen.over_max_ttl_err, Err("InvalidArgument".into()));
+    assert_eq!(seen.invalid_bind_err, Err("InvalidArgument".into()));
+    assert_eq!(
+        seen.wrong_device_pair.as_ref().unwrap().issue,
+        Some(v1::IssueCode::PermissionDenied)
+    );
+    assert_eq!(
+        seen.retry_valid_pair.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+}

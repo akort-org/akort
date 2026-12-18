@@ -4096,7 +4096,7 @@ impl Shared {
             let pending = w
                 .plan_w4
                 .pairing_codes
-                .remove(&code.id)
+                .get(&code.id)
                 .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
             if pending.expires_at_ms < w.now.timestamp_millis()
                 || pending.device_id != identity.device_id
@@ -4106,6 +4106,7 @@ impl Shared {
             if identity.public_key.is_empty() {
                 return Err(issue(v1::IssueCode::InvalidArgument));
             }
+            w.plan_w4.pairing_codes.remove(&code.id);
             let rev = w
                 .devices
                 .get(&identity.device_id)
