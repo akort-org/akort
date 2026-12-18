@@ -469,6 +469,8 @@ struct RuntimeInner {
     peer_router: peer_router::PeerRouter,
     /// The running Mode 2 tunnel's dialer; weak, so it never outlives its `CoordTunnel`.
     coord_dialer: RwLock<Option<std::sync::Weak<coord_tunnel::RelayDialer>>>,
+    /// The running Mode 2 tunnel's push worker inbox; weak for the same reason.
+    coord_push: RwLock<Option<std::sync::Weak<coord_tunnel::CoordPushBridge>>>,
     #[cfg(any(test, feature = "mesh-test-hooks"))]
     failpoints: failpoint::Failpoints,
 }
@@ -498,6 +500,7 @@ impl MeshRuntime {
                 pairing: pairing::PairingTable::new(),
                 peer_router: peer_router::PeerRouter::new(),
                 coord_dialer: RwLock::new(None),
+                coord_push: RwLock::new(None),
                 #[cfg(any(test, feature = "mesh-test-hooks"))]
                 failpoints: failpoint::Failpoints::default(),
             }),
@@ -588,6 +591,27 @@ impl MeshRuntime {
         self.inner.coord_dialer.read().as_ref()?.upgrade()
     }
 
+    /// Set by a running Mode 2 tunnel, cleared when it stops.
+    pub fn set_coord_push(&self, push: Option<std::sync::Weak<coord_tunnel::CoordPushBridge>>) {
+        *self.inner.coord_push.write() = push;
+    }
+
+    pub fn coord_push(&self) -> Option<Arc<coord_tunnel::CoordPushBridge>> {
+        self.inner.coord_push.read().as_ref()?.upgrade()
+    }
+
+    /// Asks the running tunnel to reconcile its push registrations; false when none is running.
+    pub fn notify_push_tokens_changed(&self, force: bool) -> bool {
+        self.coord_push()
+            .is_some_and(|push| push.send(coord_tunnel::PushCommand::SyncRegistrations { force }))
+    }
+
+    /// Asks the running tunnel to send a wakeup; false when none is running.
+    pub fn trigger_push_wake(&self, kind: coord_tunnel::WakeKind) -> bool {
+        self.coord_push()
+            .is_some_and(|push| push.send(coord_tunnel::PushCommand::Wake(kind)))
+    }
+
     #[cfg(any(test, feature = "mesh-test-hooks"))]
     pub fn failpoints(&self) -> &failpoint::Failpoints {
         &self.inner.failpoints
@@ -633,6 +657,7 @@ impl MeshRuntime {
     /// Writer-only: called after commit and before the projection lock is released.
     pub(crate) fn apply_all(&self, effects: impl Iterator<Item = MeshEffect>) {
         for effect in effects {
+            let device_revoked = matches!(effect, MeshEffect::DeviceRevoked(_));
             let bumped = {
                 let mut registry = self.inner.registry.write();
                 match effect {
@@ -664,6 +689,9 @@ impl MeshRuntime {
             };
             if let Some(device_id) = bumped {
                 self.bump_authz_epoch(&device_id);
+            }
+            if device_revoked {
+                self.notify_push_tokens_changed(false);
             }
         }
     }
@@ -797,6 +825,12 @@ pub fn revoke_device_key(tx: &mut Tx, device_id: &str) -> Result<(), Rejection> 
     tx.sql()
         .execute(
             "UPDATE device_keys SET revoked = 1 WHERE device_id = ?1",
+            params![device_id],
+        )
+        .map_err(sql_issue)?;
+    tx.sql()
+        .execute(
+            "DELETE FROM push_tokens WHERE device_id = ?1",
             params![device_id],
         )
         .map_err(sql_issue)?;

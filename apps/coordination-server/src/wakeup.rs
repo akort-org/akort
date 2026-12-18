@@ -8,7 +8,7 @@ use futures_util::future::join_all;
 
 use crate::crypto;
 use crate::error::ApiError;
-use crate::push::WakeupPayload;
+use crate::push::{PushError, WakeupPayload};
 use crate::state::AppState;
 use crate::wire::{PrivacyMode, WakeKind, WakeupRequest, WakeupResponse};
 
@@ -159,14 +159,24 @@ pub async fn post(
     )
     .await;
     let mut delivered = 0;
-    for result in results {
+    for (target, result) in route.targets.iter().zip(results) {
         match result {
             Ok(()) => delivered += 1,
-            Err(err) => tracing::warn!(
-                environment_id = %payload.environment_id,
-                error_code = err.code(),
-                "push delivery failed"
-            ),
+            Err(err) => {
+                if err == PushError::InvalidToken {
+                    state.push.prune_invalid_token(
+                        &payload.environment_id,
+                        &target.push_token,
+                        state.now_ms(),
+                    );
+                }
+                tracing::warn!(
+                    environment_id = %payload.environment_id,
+                    platform = target.platform.as_str(),
+                    error_code = err.code(),
+                    "push delivery failed"
+                );
+            }
         }
     }
     state.metrics.record_wakeup(wake_kind);
@@ -498,5 +508,66 @@ mod tests {
             );
         }
         assert_eq!(nonces.check_and_insert("late", "n", 1), NonceCheck::Full);
+    }
+
+    /// Reports every token starting with `dead` as permanently invalid.
+    struct DeadTokenSink;
+
+    #[async_trait::async_trait]
+    impl crate::push::PushSink for DeadTokenSink {
+        async fn deliver(
+            &self,
+            target: &crate::push::PushTarget,
+            _payload: &WakeupPayload,
+        ) -> Result<(), PushError> {
+            if target.push_token.starts_with("dead") {
+                Err(PushError::InvalidToken)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn ready(&self) -> bool {
+            true
+        }
+    }
+
+    #[actix_web::test]
+    async fn invalid_tokens_are_pruned_and_the_rest_still_deliver() {
+        let clock = std::sync::Arc::new(crate::clock::ManualClock::new(TEST_START_MS));
+        let state = actix_web::web::Data::new(AppState::new(
+            Config::default(),
+            clock,
+            std::sync::Arc::new(DeadTokenSink),
+        ));
+        let key = signing_key(1);
+        for token in ["dead_1", "live_1"] {
+            let body = registration_json(&key, ENV, token, PrivacyMode::Typed, TEST_START_MS);
+            let req = serde_json::from_value(body).unwrap();
+            state.push.register(&req, TEST_START_MS).unwrap();
+        }
+        let app = test::init_service(build_app(state.clone())).await;
+
+        let (status, body) = send!(app, post_wakeup(&key, WakeKind::NeedsYou, NONCE));
+        assert_eq!(
+            (status, body),
+            (StatusCode::ACCEPTED, json!({"delivered": 1}))
+        );
+        let route = state.push.wake_route(ENV).unwrap();
+        let tokens: Vec<_> = route
+            .targets
+            .iter()
+            .map(|t| t.push_token.as_str())
+            .collect();
+        assert_eq!(tokens, ["live_1"]);
+
+        let (status, body) = send!(
+            app,
+            post_wakeup(&key, WakeKind::NeedsYou, "nonce_nonce_other")
+        );
+        assert_eq!(
+            (status, body),
+            (StatusCode::ACCEPTED, json!({"delivered": 1}))
+        );
     }
 }

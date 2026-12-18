@@ -17,7 +17,7 @@ async fn main() -> io::Result<()> {
         .init();
     let config = Config::from_env().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let bind = config.bind.clone();
-    let sink = push::sink_for(config.push_sink);
+    let sink = push::sink_for_config(&config);
     let state = web::Data::new(AppState::new(config, Arc::new(SystemClock), sink));
     tracing::info!(%bind, "coordination server listening");
     HttpServer::new(move || build_app(state.clone()))
