@@ -1168,6 +1168,8 @@ const SERVER_FRAME_DELTA_FIELD: u64 = 2;
 const DELTA_FRAME_EVENT_FIELD: u64 = 4;
 /// `Event.transcript_item` (proto/akort/v1/events.proto).
 const EVENT_TRANSCRIPT_ITEM_FIELD: u64 = 7;
+/// `BrowserToolResponse.attachments` (proto/akort/v1/browser.proto).
+const BROWSER_TOOL_RESPONSE_ATTACHMENTS_FIELD: u64 = 5;
 const MAX_PROTO_FIELD_NUMBER: u64 = (1 << 29) - 1;
 
 fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
@@ -1241,9 +1243,9 @@ struct RawAttachmentTally {
 }
 
 impl RawAttachmentTally {
-    fn scan_item(&mut self, item: &[u8]) -> Result<(), String> {
-        for_each_len_field(item, |field, attachment| {
-            if field != TRANSCRIPT_ITEM_ATTACHMENTS_FIELD {
+    fn scan_field(&mut self, msg: &[u8], target_field: u64) -> Result<(), String> {
+        for_each_len_field(msg, |field, attachment| {
+            if field != target_field {
                 return Ok(());
             }
             crate::sync::check_raw_attachment_len(attachment.len())?;
@@ -1253,6 +1255,15 @@ impl RawAttachmentTally {
             crate::sync::check_attachments_total(self.total_bytes)
         })
     }
+
+    fn scan_item(&mut self, item: &[u8]) -> Result<(), String> {
+        self.scan_field(item, TRANSCRIPT_ITEM_ATTACHMENTS_FIELD)
+    }
+}
+
+/// Raw caps for `BrowserToolResponse`: guards `attachments` (field 5) before decoding.
+fn guard_browser_tool_response(buf: &[u8]) -> Result<(), String> {
+    RawAttachmentTally::default().scan_field(buf, BROWSER_TOOL_RESPONSE_ATTACHMENTS_FIELD)
 }
 
 /// Raw caps for `ListTranscriptResponse`: each `rows` entry decodes to its own item.
@@ -1421,10 +1432,37 @@ async fn guarded_sync_events(
     .await
 }
 
-/// Picks the generated stub, or the guarded one for RPCs whose responses carry transcript attachments.
+/// `BrowserService` stub whose `invoke_browser_tool` guards raw attachment bytes before decoding.
+struct GuardedBrowserClient(Channel);
+
+impl GuardedBrowserClient {
+    async fn invoke_browser_tool(
+        &mut self,
+        mut request: tonic::Request<v1::BrowserToolRequest>,
+    ) -> Result<tonic::Response<v1::BrowserToolResponse>, tonic::Status> {
+        let mut grpc = ready_grpc(self.0.clone()).await?;
+        request.extensions_mut().insert(tonic::GrpcMethod::new(
+            "akort.v1.BrowserService",
+            "InvokeBrowserTool",
+        ));
+        grpc.unary(
+            request,
+            tonic::codegen::http::uri::PathAndQuery::from_static(
+                "/akort.v1.BrowserService/InvokeBrowserTool",
+            ),
+            TranscriptGuardCodec::new(guard_browser_tool_response),
+        )
+        .await
+    }
+}
+
+/// Picks the generated stub, or the guarded one for RPCs whose responses carry attachments.
 macro_rules! unary_stub {
     (list_transcript, $module:ident :: $client:ident, $channel:expr) => {
         GuardedTranscriptClient($channel)
+    };
+    (invoke_browser_tool, $module:ident :: $client:ident, $channel:expr) => {
+        GuardedBrowserClient($channel)
     };
     ($method:ident, $module:ident :: $client:ident, $channel:expr) => {
         v1::$module::$client::new($channel)
@@ -3332,6 +3370,90 @@ mod tests {
                 &expected,
             );
             assert_rejected(guard_server_frame(&delta_frame(&[item(&[raw])])), &expected);
+        }
+
+        #[derive(Clone)]
+        struct RawBrowserServer(Replay);
+
+        impl tonic::server::NamedService for RawBrowserServer {
+            const NAME: &'static str = "akort.v1.BrowserService";
+        }
+
+        impl Service<http::Request<tonic::body::Body>> for RawBrowserServer {
+            type Response = http::Response<tonic::body::Body>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Infallible>;
+
+            fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+                let replay = self.0.clone();
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(RawCodec);
+                    Ok(grpc.unary(replay, request).await)
+                })
+            }
+        }
+
+        async fn serve_browser(frames: Vec<Vec<u8>>) -> RawTestServer {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let (conn_tx, conn_rx) =
+                mpsc::channel::<Result<tokio::net::TcpStream, std::io::Error>>(8);
+            let accept = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    if conn_tx.send(Ok(stream)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let service = RawBrowserServer(Replay(Arc::new(frames)));
+            let server = tokio::spawn(async move {
+                let _ = tonic::transport::Server::builder()
+                    .add_service(service)
+                    .serve_with_incoming(ReceiverStream::new(conn_rx))
+                    .await;
+            });
+            let transport = GrpcTransport::connect_with_auth(&format!("http://{addr}"), None)
+                .await
+                .expect("connect");
+            RawTestServer {
+                transport,
+                tasks: [accept, server],
+            }
+        }
+
+        fn browser_response(attachments: &[Vec<u8>]) -> Vec<u8> {
+            attachments
+                .iter()
+                .flat_map(|raw| len_field(BROWSER_TOOL_RESPONSE_ATTACHMENTS_FIELD as u32, raw))
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn invoke_browser_tool_rejects_raw_attachment_bloat_before_decode() {
+            let bloated = browser_response(&[bloated_attachment("att-b0", 4_000)]);
+            let server = serve_browser(vec![bloated]).await;
+            let error = server
+                .transport
+                .invoke_browser_tool(Default::default())
+                .await
+                .expect_err("bloated browser attachment must fail closed");
+            assert_invalid_argument(&error, "maximum is 1024");
+
+            let canonical = browser_response(&[max_attachment("att-b1")]);
+            let server = serve_browser(vec![canonical]).await;
+            let response = server
+                .transport
+                .invoke_browser_tool(Default::default())
+                .await
+                .expect("canonical browser attachment passes");
+            assert_eq!(response.attachments.len(), 1);
+            assert!(validate_transcript_attachments(&response.attachments).is_ok());
         }
 
         #[tokio::test]

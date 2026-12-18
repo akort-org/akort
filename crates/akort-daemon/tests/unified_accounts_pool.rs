@@ -3,28 +3,28 @@
 
 mod common;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use akort_daemon::Io;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use akort_daemon::containment::ContainmentPolicy;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use akort_daemon::harness::adapters::claude::McpBridge;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use akort_daemon::harness::pool::{
     ClaudeCli, ClaudeConfig, LaunchSpec, Prepared, RuntimeAdapter, SessionBinding, SessionKey,
     TurnAttempt, TurnObserver, TurnOutcome, TurnRequest,
 };
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
 use akort_daemon::mesh::credentials::{CredentialConfig, CredentialError};
 use akort_daemon::mesh::refresh::{self, AccountLocks};
 use akort_daemon::mesh::{SecretVault, TokenGrant};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use akort_daemon::process::ProcfsHost;
 use akort_daemon::routing::accounts::{
     self, AccountError, AccountPool, AccountSource, Binding, MOVE_AGENT_ID, MOVE_REASON, MoveFence,
@@ -3250,7 +3250,7 @@ async fn f255_account_secret_minting_owner_move_filtering_and_session_keys() {
     ));
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const FAKE_FAILOVER_CLAUDE: &str = r#"#!/bin/sh
 set -u
 log=${FAKE_CLAUDE_LOG:?}
@@ -3293,14 +3293,14 @@ done
 exit 0
 "#;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 struct SettledObserver {
     turns: Mutex<Vec<String>>,
     notify: tokio::sync::Notify,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl SettledObserver {
     async fn wait(&self, turn_id: &str) {
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -3317,7 +3317,7 @@ impl SettledObserver {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl TurnObserver for SettledObserver {
     fn on_usage<'a>(&'a self, _: &'a str, _: UsageSample) -> Io<'a, ()> {
         Box::pin(async {})
@@ -3356,10 +3356,10 @@ impl TurnObserver for SettledObserver {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct ShortDir(PathBuf);
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl ShortDir {
     fn new(label: &str) -> Self {
         let id = uuid::Uuid::now_v7().simple().to_string();
@@ -3369,14 +3369,14 @@ impl ShortDir {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Drop for ShortDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn log_launches(log: &str) -> Vec<Vec<String>> {
     log.split("--- argv\n")
         .skip(1)
@@ -3392,7 +3392,7 @@ fn log_launches(log: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn f211_failover_launches_a_fresh_runner_without_reusing_old_session_ids() {
     let root = ShortDir::new("f211");

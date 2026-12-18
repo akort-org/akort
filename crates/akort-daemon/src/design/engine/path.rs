@@ -469,11 +469,10 @@ fn read_beneath(
 ) -> Result<Vec<u8>, ArtifactPathError> {
     use std::io::Read;
 
-    let (root_path, mut held_dirs) = open_root_chain(root)?;
+    let (mut current, mut held_dirs) = open_root_chain(root)?;
     let root_index = held_dirs.len() - 1;
     on_dir_open(0);
     let (name, parents) = segments.split_last().ok_or(ArtifactPathError::Empty)?;
-    let mut current = root_path.clone();
     for (index, segment) in parents.iter().enumerate() {
         current = verbatim_child(&current, segment.as_ref());
         held_dirs.push(open_pinned_dir(&current)?);
@@ -497,8 +496,10 @@ fn read_beneath(
             return Err(ArtifactPathError::Symlink);
         }
     }
-    let canon_root = std::fs::canonicalize(&root_path).map_err(|e| io(&e))?;
-    let canon_leaf = std::fs::canonicalize(&leaf_path).map_err(|e| io(&e))?;
+    use std::os::windows::io::AsHandle;
+    let canon_root =
+        crate::ipc::final_path_by_handle(held_dirs[root_index].as_handle()).map_err(|e| io(&e))?;
+    let canon_leaf = crate::ipc::final_path_by_handle(file.as_handle()).map_err(|e| io(&e))?;
     if !canon_leaf.starts_with(&canon_root) || canon_leaf == canon_root {
         return Err(ArtifactPathError::Symlink);
     }

@@ -2179,6 +2179,7 @@ async fn pr_sync_a_rekey_never_touches_another_checks_legacy_row() {
     assert_single(&daemon, PR_AB, "ci", CheckStatus::Success);
 }
 
+#[cfg(unix)]
 const PROVISIONED: &str = "ghp_F264PROVISIONEDsecret0123456789";
 /// Cargo sets this for every test process; `unsafe_code = "forbid"` rules out `set_var`.
 const ENV_TOKEN_VAR: &str = "CARGO_PKG_NAME";
@@ -2205,16 +2206,12 @@ fn real_dir(dir: &TestDir) -> std::path::PathBuf {
     std::fs::canonicalize(dir.path()).unwrap()
 }
 
+#[cfg(unix)]
 fn secret_file(dir: &TestDir, name: &str, contents: &[u8], mode: u32) -> String {
     let path = real_dir(dir).join(name);
     std::fs::write(&path, contents).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
     path.to_str().unwrap().to_owned()
 }
 
@@ -2226,6 +2223,7 @@ async fn provision(daemon: &AkortDaemon, secret: SecretRef) -> Result<(), String
     pr_sync::provision_forge_tokens(daemon, &github(secret)).await
 }
 
+#[cfg(unix)]
 async fn vault_text(vault: &MemoryVault, key: &str) -> Option<String> {
     vault
         .get(key)
@@ -2253,6 +2251,7 @@ async fn poll_tokens(daemon: &AkortDaemon, sync_vault: Arc<dyn SecretVault>) -> 
         .collect()
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn pr_sync_provisions_a_file_token_without_leaking_it() {
     let captured = Captured::default();
@@ -2346,6 +2345,7 @@ async fn pr_sync_provisions_an_env_token() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn pr_sync_a_rejected_token_never_clobbers_or_echoes() {
     let (dir, vault, daemon) = open_vaulted("pr-sync-f264-bad-token");
@@ -2386,26 +2386,14 @@ async fn pr_sync_a_rejected_token_never_clobbers_or_echoes() {
 #[tokio::test]
 async fn pr_sync_a_rejected_reference_never_echoes_the_secret() {
     let (dir, vault, daemon) = open_vaulted("pr-sync-f264-bad-ref");
-    let readable = secret_file(
-        &dir,
-        "ghp_readable_path",
-        b"ghp_world_readable_secret",
-        0o644,
-    );
-    let target = secret_file(&dir, "target", b"ghp_symlinked_secret", 0o600);
-    let link = real_dir(&dir).join("ghp_link_path");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&target, &link).unwrap();
-    #[cfg(not(unix))]
-    let _ = &target;
-    let link = link.to_str().unwrap().to_owned();
     let missing = real_dir(&dir)
         .join("ghp_missing_path")
         .to_str()
         .unwrap()
         .to_owned();
     let control = format!("{}/ghp_ctrl\u{7}path", real_dir(&dir).display());
-    let cases: Vec<(SecretRef, Vec<String>)> = vec![
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut cases: Vec<(SecretRef, Vec<String>)> = vec![
         (
             SecretRef::File("ghp_pasted_token".into()),
             vec!["ghp_pasted_token".into()],
@@ -2419,18 +2407,6 @@ async fn pr_sync_a_rejected_reference_never_echoes_the_secret() {
             vec!["ghp_UNSETsecretToken0123456789".into()],
         ),
         (
-            SecretRef::File(readable.clone()),
-            vec![
-                readable,
-                "ghp_readable_path".into(),
-                "ghp_world_readable_secret".into(),
-            ],
-        ),
-        (
-            SecretRef::File(link.clone()),
-            vec![link, "ghp_link_path".into(), "ghp_symlinked_secret".into()],
-        ),
-        (
             SecretRef::File(missing.clone()),
             vec![missing, "ghp_missing_path".into()],
         ),
@@ -2439,6 +2415,31 @@ async fn pr_sync_a_rejected_reference_never_echoes_the_secret() {
             vec![control, "ghp_ctrl".into()],
         ),
     ];
+    #[cfg(unix)]
+    {
+        let readable = secret_file(
+            &dir,
+            "ghp_readable_path",
+            b"ghp_world_readable_secret",
+            0o644,
+        );
+        let target = secret_file(&dir, "target", b"ghp_symlinked_secret", 0o600);
+        let link = real_dir(&dir).join("ghp_link_path");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link = link.to_str().unwrap().to_owned();
+        cases.push((
+            SecretRef::File(readable.clone()),
+            vec![
+                readable,
+                "ghp_readable_path".into(),
+                "ghp_world_readable_secret".into(),
+            ],
+        ));
+        cases.push((
+            SecretRef::File(link.clone()),
+            vec![link, "ghp_link_path".into(), "ghp_symlinked_secret".into()],
+        ));
+    }
     for (reference, needles) in cases {
         let error = provision(&daemon, reference.clone())
             .await
@@ -2460,11 +2461,14 @@ async fn pr_sync_a_rejected_reference_never_echoes_the_secret() {
 
 #[tokio::test]
 async fn pr_sync_an_unsupported_forge_provisions_nothing() {
-    let (dir, vault, daemon) = open_vaulted("pr-sync-f264-unsupported");
-    let good = secret_file(&dir, "good", PROVISIONED.as_bytes(), 0o600);
+    let (_dir, vault, daemon) = open_vaulted("pr-sync-f264-unsupported");
+    #[cfg(unix)]
+    let good = SecretRef::File(secret_file(&_dir, "good", PROVISIONED.as_bytes(), 0o600));
+    #[cfg(not(unix))]
+    let good = SecretRef::Env(ENV_TOKEN_VAR.to_owned());
     let tokens = BTreeMap::from([
-        ("github".to_owned(), SecretRef::File(good.clone())),
-        ("ghp_forgekeysecret".to_owned(), SecretRef::File(good)),
+        ("github".to_owned(), good.clone()),
+        ("ghp_forgekeysecret".to_owned(), good),
     ]);
     let error = pr_sync::provision_forge_tokens(&daemon, &tokens)
         .await

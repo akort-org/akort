@@ -815,7 +815,7 @@ pub use self::named_pipe::{NamedPipeIncoming, NamedPipeIo, NamedPipeListener};
 #[cfg(windows)]
 pub use self::win::current_user_sid;
 #[cfg(windows)]
-pub(crate) use self::win::move_replace;
+pub(crate) use self::win::{final_path_by_handle, move_replace};
 
 /// Minimal Win32 FFI wrappers; each `unsafe` is scoped to one call with its own SAFETY note.
 #[cfg(windows)]
@@ -1083,7 +1083,7 @@ mod win {
 
     /// The `\\?\` DOS path of the handle; `FILE_NAME_OPENED` skips normalization, which needs list access and fails on some UNC shares.
     #[allow(unsafe_code)]
-    pub(super) fn final_path_by_handle(handle: BorrowedHandle<'_>) -> io::Result<PathBuf> {
+    pub(crate) fn final_path_by_handle(handle: BorrowedHandle<'_>) -> io::Result<PathBuf> {
         let mut buf = vec![0u16; 512];
         loop {
             let capacity = u32::try_from(buf.len()).map_err(io::Error::other)?;
@@ -2371,8 +2371,10 @@ mod tests {
             "negative control: the ancestor must not be listable"
         );
         let pinned = open_verified_state_dir(&leaf).expect("walk a traverse-only ancestor");
-        let error = std::fs::rename(&leaf, anc.join("moved")).expect_err("pinned leaf moved");
+        let moved = root.0.join("moved");
+        let error = std::fs::rename(&leaf, &moved).expect_err("pinned leaf moved");
         assert_eq!(error.raw_os_error(), Some(32), "{error}");
         drop(pinned);
+        std::fs::rename(&leaf, &moved).expect("leaf renames after pin drops");
     }
 }

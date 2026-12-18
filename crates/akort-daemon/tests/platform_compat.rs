@@ -464,6 +464,101 @@ mod windows {
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
+    /// Reads the live DACL SDDL of a Windows named pipe directly via Win32 (`Get-Acl` does not support `\\.\pipe\`).
+    #[allow(unsafe_code)]
+    fn pipe_sddl_of(pipe: &str) -> String {
+        use std::ffi::{OsStr, OsString, c_void};
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::ptr::{null, null_mut};
+
+        use windows_sys::Win32::Foundation::{ERROR_SUCCESS, INVALID_HANDLE_VALUE, LocalFree};
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+            SE_KERNEL_OBJECT,
+        };
+        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+        };
+
+        struct LocalMem(*mut c_void);
+        impl Drop for LocalMem {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: pointer was allocated by GetSecurityInfo or ConvertSecurityDescriptorToStringSecurityDescriptorW.
+                    unsafe {
+                        LocalFree(self.0);
+                    }
+                }
+            }
+        }
+
+        let wide: Vec<u16> = OsStr::new(pipe).encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is NUL-terminated; opening with READ_CONTROL queries the live pipe DACL.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            )
+        };
+        assert!(
+            raw != INVALID_HANDLE_VALUE,
+            "CreateFileW({pipe}, READ_CONTROL): {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: `raw` is a valid, freshly opened kernel handle.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: `handle` is live and `sd` receives a LocalAlloc'd security descriptor on success.
+        let code = unsafe {
+            GetSecurityInfo(
+                handle.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(code, ERROR_SUCCESS, "GetSecurityInfo({pipe}): win32 {code}");
+        let _sd_guard = LocalMem(sd);
+
+        let mut sddl_ptr: *mut u16 = null_mut();
+        let mut sddl_len: u32 = 0;
+        // SAFETY: `sd` is valid; output string pointer is LocalAlloc'd and freed via LocalMem.
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut sddl_ptr,
+                &mut sddl_len,
+            )
+        };
+        assert_ne!(
+            ok,
+            0,
+            "ConvertSecurityDescriptorToStringSecurityDescriptorW({pipe}): {}",
+            std::io::Error::last_os_error()
+        );
+        let _sddl_guard = LocalMem(sddl_ptr.cast());
+        // SAFETY: Win32 wrote `sddl_len` UTF-16 code units (excluding NUL) at `sddl_ptr`.
+        let slice = unsafe { std::slice::from_raw_parts(sddl_ptr, sddl_len as usize) };
+        OsString::from_wide(slice)
+            .to_string_lossy()
+            .trim_end_matches('\0')
+            .to_owned()
+    }
+
     fn sddl_of(path: &str) -> String {
         let script = format!("(Get-Acl -LiteralPath '{}').Sddl", path.replace('\'', "''"));
         run(
@@ -496,7 +591,8 @@ mod windows {
                 matches!(parts[2], "GA" | "FA"),
                 "full access only: {ace} in {sddl}"
             );
-            assert_eq!(parts[5], sid, "foreign SID granted: {ace} in {sddl}");
+            let trustee_matches = parts[5] == sid || (sid.ends_with("-500") && parts[5] == "LA");
+            assert!(trustee_matches, "foreign SID granted: {ace} in {sddl}");
         }
     }
 
@@ -562,7 +658,7 @@ mod windows {
             "akortd holds no listening TCP socket"
         );
 
-        assert_owner_only_dacl(&sddl_of(&pipe), &sid);
+        assert_owner_only_dacl(&pipe_sddl_of(&pipe), &sid);
         assert!(
             ipc::NamedPipeListener::bind_current_user().is_err(),
             "first_pipe_instance refuses a second owner pipe while akortd serves"

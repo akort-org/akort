@@ -272,34 +272,85 @@ fn tree_digest(mut entries: Vec<(String, char)>) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Portable scan without fd anchoring: links are refused outright since there is no race-free way to follow-check them.
+/// Portable scan without fd anchoring: links and reparse points are refused outright on open.
 #[cfg(not(unix))]
 pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
     let path = contained_source(kind, raw, state_dir)?;
     #[cfg(test)]
     hooks::before_open();
-    let metadata = source_metadata(kind, &path)?;
+    #[cfg(windows)]
+    let (file, metadata, (dev, ino)) = open_source_windows(kind, &path)?;
+    #[cfg(not(windows))]
+    let (metadata, (dev, ino)) = (source_metadata(kind, &path)?, (0u64, 0u64));
     let (digest, turns) = match kind {
         SourceKind::Repo => (walk_portable(&path)?, Vec::new()),
         SourceKind::Session => {
+            #[cfg(not(windows))]
             let file = fs::File::open(&path).map_err(|_| invalid())?;
             read_session_file(file, metadata.len())?
         }
     };
     Ok(Scan {
         path: path.to_str().ok_or_else(invalid)?.to_owned(),
-        fingerprint: portable_fingerprint(&metadata, digest),
+        fingerprint: portable_fingerprint(&metadata, dev, ino, digest),
         turns,
     })
 }
 
 #[cfg(not(unix))]
 pub(super) fn unchanged(kind: SourceKind, path: &str, expected: &Fingerprint) -> bool {
-    source_metadata(kind, Path::new(path))
-        .is_ok_and(|meta| portable_fingerprint(&meta, expected.digest.clone()) == *expected)
+    #[cfg(windows)]
+    {
+        open_source_windows(kind, Path::new(path)).is_ok_and(|(_, meta, (dev, ino))| {
+            portable_fingerprint(&meta, dev, ino, expected.digest.clone()) == *expected
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        source_metadata(kind, Path::new(path)).is_ok_and(|meta| {
+            portable_fingerprint(&meta, 0, 0, expected.digest.clone()) == *expected
+        })
+    }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_source_windows(
+    kind: SourceKind,
+    path: &Path,
+) -> Result<(fs::File, fs::Metadata, (u64, u64)), Rejection> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let mut opts = fs::OpenOptions::new();
+    match kind {
+        SourceKind::Repo => {
+            opts.access_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        SourceKind::Session => {
+            opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+    }
+    let file = opts.open(path).map_err(|_| invalid())?;
+    let metadata = file.metadata().map_err(|_| invalid())?;
+    let matches = match kind {
+        SourceKind::Repo => metadata.is_dir(),
+        SourceKind::Session => metadata.is_file(),
+    };
+    if is_link(&metadata) || !matches {
+        return Err(invalid());
+    }
+    let info = winapi_util::file::information(&file).map_err(|_| invalid())?;
+    Ok((
+        file,
+        metadata,
+        (info.volume_serial_number(), info.file_index()),
+    ))
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn source_metadata(kind: SourceKind, path: &Path) -> Result<fs::Metadata, Rejection> {
     let metadata = fs::symlink_metadata(path).map_err(|_| invalid())?;
     let matches = match kind {
@@ -326,7 +377,12 @@ fn is_link(metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(not(unix))]
-fn portable_fingerprint(metadata: &fs::Metadata, digest: String) -> Fingerprint {
+fn portable_fingerprint(
+    metadata: &fs::Metadata,
+    dev: u64,
+    ino: u64,
+    digest: String,
+) -> Fingerprint {
     let mtime_ns = metadata
         .modified()
         .ok()
@@ -334,8 +390,8 @@ fn portable_fingerprint(metadata: &fs::Metadata, digest: String) -> Fingerprint 
         .and_then(|since| i64::try_from(since.as_nanos()).ok())
         .unwrap_or(0);
     Fingerprint {
-        dev: 0,
-        ino: 0,
+        dev,
+        ino,
         mtime_ns,
         size: metadata.len(),
         digest,
@@ -345,7 +401,7 @@ fn portable_fingerprint(metadata: &fs::Metadata, digest: String) -> Fingerprint 
 /// Same tree-shape digest as the fd walk, but any link or reparse point under the root is refused.
 #[cfg(not(unix))]
 fn walk_portable(root: &Path) -> Result<String, Rejection> {
-    let mut stack = vec![(root.to_path_buf(), PathBuf::new(), 0usize)];
+    let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
     let mut entries = Vec::new();
     while let Some((dir, prefix, depth)) = stack.pop() {
         for entry in fs::read_dir(&dir).map_err(|_| invalid())? {
@@ -354,7 +410,12 @@ fn walk_portable(root: &Path) -> Result<String, Rejection> {
             if entries.len() == MAX_ENTRIES {
                 return Err(issue(IssueCode::SliceTooLarge));
             }
-            let relative = prefix.join(&name);
+            let seg = name.to_string_lossy();
+            let relative = if prefix.is_empty() {
+                seg.into_owned()
+            } else {
+                format!("{prefix}/{seg}")
+            };
             let metadata = fs::symlink_metadata(entry.path()).map_err(|_| invalid())?;
             if is_link(&metadata) {
                 return Err(invalid());
@@ -371,7 +432,7 @@ fn walk_portable(root: &Path) -> Result<String, Rejection> {
             } else {
                 'f'
             };
-            entries.push((relative.to_string_lossy().into_owned(), tag));
+            entries.push((relative, tag));
         }
     }
     Ok(tree_digest(entries))

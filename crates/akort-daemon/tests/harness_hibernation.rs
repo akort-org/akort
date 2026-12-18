@@ -4920,6 +4920,7 @@ mod owner_live_release {
         let _ = stream_server.await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn h1_replacement_local_v1_not_running_never_proves_text_cancel_exit() {
         use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
@@ -5224,6 +5225,7 @@ mod owner_live_release {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn h2_rebuilding_hibernator_in_original_daemon_never_settles_live_acked_seed() {
         use akort_daemon::state::{
@@ -6001,6 +6003,7 @@ mod owner_live_release {
         server.abort();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn h1_owner_recovery_rejects_unbound_proof_for_mismatched_gen_or_bind_token() {
         use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
