@@ -21,6 +21,7 @@ use crate::records::{
     DEFAULT_MAX_ROWS, MobileBackendMode, MobileError, MobileRecoveryBatch,
     MobileRecoveryLeadOutcome, MobileResumeAllResult, MobileSnapshot, project_snapshot,
 };
+use crate::wave4::MobileCapabilitySupport;
 
 thread_local! {
     static IN_OBSERVER_CALLBACK: Cell<bool> = const { Cell::new(false) };
@@ -36,6 +37,7 @@ pub(crate) struct LocalProjection {
     pub(crate) batches: BTreeMap<String, MobileRecoveryBatch>,
     pub(crate) outcomes: BTreeMap<(String, String), MobileRecoveryLeadOutcome>,
     pub(crate) dismissed: BTreeSet<String>,
+    pub(crate) harness_capabilities: BTreeMap<String, Vec<MobileCapabilitySupport>>,
     pub(crate) bump: u64,
 }
 
@@ -147,7 +149,7 @@ impl MobileSession {
             return;
         }
         self.store.open_interest(InterestSpec {
-            interest_id: format!("tree-{mission_id}"),
+            interest_id: mission_tree_interest(&mission_id),
             collection: Collection::Agents,
             target: v1::Target {
                 environment_id: self.scope.environment_id.clone(),
@@ -165,7 +167,7 @@ impl MobileSession {
             return;
         }
         self.store.open_interest(InterestSpec {
-            interest_id: format!("queue-{thread_id}"),
+            interest_id: thread_queue_interest(&thread_id),
             collection: Collection::Queue,
             target: v1::Target {
                 environment_id: self.scope.environment_id.clone(),
@@ -175,6 +177,14 @@ impl MobileSession {
             filter: String::new(),
             page_size: u32::try_from(DEFAULT_MAX_ROWS).unwrap_or(200),
         });
+    }
+
+    pub fn close_mission_tree(&self, mission_id: String) {
+        self.close_interest(&mission_tree_interest(&mission_id));
+    }
+
+    pub fn close_thread_queue(&self, thread_id: String) {
+        self.close_interest(&thread_queue_interest(&thread_id));
     }
 
     pub fn set_draft(&self, thread_id: String, text: String) {
@@ -518,6 +528,12 @@ impl MobileSession {
         self.local_tx.send_replace(bump);
     }
 
+    pub(crate) fn close_interest(&self, interest_id: &str) {
+        if !self.closed.load(Ordering::SeqCst) {
+            self.store.close_interest(interest_id);
+        }
+    }
+
     pub(crate) fn ensure_open(&self) -> Result<(), MobileError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(MobileError::Closed);
@@ -546,6 +562,18 @@ impl MobileSession {
     }
 }
 
+pub(crate) fn mission_tree_interest(mission_id: &str) -> String {
+    format!("tree-{mission_id}")
+}
+
+pub(crate) fn thread_queue_interest(thread_id: &str) -> String {
+    format!("queue-{thread_id}")
+}
+
+pub(crate) fn thread_transcript_interest(thread_id: &str) -> String {
+    format!("transcript-{thread_id}")
+}
+
 fn is_effectively_offline(
     explicit_offline: bool,
     is_shadow: bool,
@@ -567,15 +595,7 @@ fn build_snapshot_from(
     let is_offline = is_effectively_offline(explicit_offline, is_shadow, store_snap.connection);
     let outbox = storage.list_offline_queue(scope).unwrap_or_default();
     let local_guard = local.lock();
-    project_snapshot(
-        &store_snap,
-        is_offline,
-        max_rows,
-        outbox,
-        &local_guard.batches,
-        &local_guard.outcomes,
-        &local_guard.dismissed,
-    )
+    project_snapshot(&store_snap, is_offline, max_rows, outbox, &local_guard)
 }
 
 fn deliver_one(

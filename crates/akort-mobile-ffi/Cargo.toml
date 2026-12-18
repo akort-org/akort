@@ -9,13 +9,19 @@ publish.workspace = true
 [lib]
 crate-type = ["lib", "cdylib", "staticlib"]
 
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
 [lints]
 workspace = true
 
 [dependencies]
 akort-client.workspace = true
-uniffi.workspace = true
+akort-mesh.workspace = true
+uniffi = { workspace = true, features = ["bindgen"] }
 tokio.workspace = true
+tokio-stream.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
@@ -27,4 +33,3 @@ zeroize.workspace = true
 
 [dev-dependencies]
 akort-client = { workspace = true, features = ["test-support"] }
-akort-mesh.workspace = true

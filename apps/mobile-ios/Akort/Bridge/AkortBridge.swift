@@ -204,6 +204,37 @@ public struct ThreadMessage: Equatable, Identifiable, Sendable {
     public let isError: Bool
     public let spawnSubtreeNodeId: String?
     public let spawnLabel: String?
+    public let ordinal: UInt64
+    public let attachments: [AttachmentRecord]
+    public let handoff: HandoffNoticeRecord?
+
+    public init(
+        id: String,
+        author: String,
+        roleBadge: String,
+        body: String,
+        timestamp: String,
+        isDecision: Bool,
+        isError: Bool,
+        spawnSubtreeNodeId: String? = nil,
+        spawnLabel: String? = nil,
+        ordinal: UInt64 = 0,
+        attachments: [AttachmentRecord] = [],
+        handoff: HandoffNoticeRecord? = nil
+    ) {
+        self.id = id
+        self.author = author
+        self.roleBadge = roleBadge
+        self.body = body
+        self.timestamp = timestamp
+        self.isDecision = isDecision
+        self.isError = isError
+        self.spawnSubtreeNodeId = spawnSubtreeNodeId
+        self.spawnLabel = spawnLabel
+        self.ordinal = ordinal
+        self.attachments = attachments
+        self.handoff = handoff
+    }
 }
 
 public struct PendingOutboxItem: Equatable, Identifiable, Sendable {
@@ -211,8 +242,26 @@ public struct PendingOutboxItem: Equatable, Identifiable, Sendable {
     public let threadId: String
     public let body: String
     public let createdAtLabel: String
+    public let environmentId: String
+    public let deviceId: String
 
     public var id: String { clientRequestId }
+
+    public init(
+        clientRequestId: String,
+        threadId: String,
+        body: String,
+        createdAtLabel: String,
+        environmentId: String = "env-studio",
+        deviceId: String = "ios-local"
+    ) {
+        self.clientRequestId = clientRequestId
+        self.threadId = threadId
+        self.body = body
+        self.createdAtLabel = createdAtLabel
+        self.environmentId = environmentId
+        self.deviceId = deviceId
+    }
 }
 
 public struct TreeNodeRow: Equatable, Identifiable, Sendable {
@@ -247,8 +296,43 @@ public struct NeedsYouItem: Equatable, Identifiable, Sendable {
     public let evidenceSummary: String
     public let options: [NeedsYouOption]
     public let desktopOutcome: String?
+    public let kind: NeedsYouKind
+    public let modelApproval: ModelApprovalDetailRecord?
+    public let browserOrigin: BrowserOriginDetailRecord?
 
     public var id: String { requestId }
+
+    public init(
+        requestId: String,
+        project: String,
+        mission: String,
+        agent: String,
+        machine: String,
+        ageLabel: String,
+        isBlocking: Bool,
+        title: String,
+        evidenceSummary: String,
+        options: [NeedsYouOption],
+        desktopOutcome: String? = nil,
+        kind: NeedsYouKind = .decision,
+        modelApproval: ModelApprovalDetailRecord? = nil,
+        browserOrigin: BrowserOriginDetailRecord? = nil
+    ) {
+        self.requestId = requestId
+        self.project = project
+        self.mission = mission
+        self.agent = agent
+        self.machine = machine
+        self.ageLabel = ageLabel
+        self.isBlocking = isBlocking
+        self.title = title
+        self.evidenceSummary = evidenceSummary
+        self.options = options
+        self.desktopOutcome = desktopOutcome
+        self.kind = kind
+        self.modelApproval = modelApproval
+        self.browserOrigin = browserOrigin
+    }
 }
 
 public struct SovereignMachine: Equatable, Identifiable, Sendable {
@@ -273,6 +357,8 @@ public struct HarnessCapabilityRow: Equatable, Identifiable, Sendable {
     public static let orderedColumns = [
         "Tools", "MCP", "Images", "Plan", "Resume", "Subagents", "Effort", "Cost"
     ]
+
+    public static let allOrderedColumns = orderedColumns + ["Low memory"]
 }
 
 public struct AccountRecord: Equatable, Identifiable, Sendable {
@@ -308,6 +394,8 @@ public struct FallbackEntry: Equatable, Identifiable, Codable, Sendable {
     public let poolLabel: String
     public let eligible: Bool
     public let skippedReason: String?
+    public let executionMode: RouteExecutionMode
+    public let environmentId: String
 
     public init(
         id: String,
@@ -317,7 +405,9 @@ public struct FallbackEntry: Equatable, Identifiable, Codable, Sendable {
         effort: String,
         poolLabel: String,
         eligible: Bool = true,
-        skippedReason: String? = nil
+        skippedReason: String? = nil,
+        executionMode: RouteExecutionMode = .localExecution,
+        environmentId: String = "env-local"
     ) {
         self.id = id
         self.harnessId = harnessId
@@ -327,6 +417,8 @@ public struct FallbackEntry: Equatable, Identifiable, Codable, Sendable {
         self.poolLabel = poolLabel
         self.eligible = eligible
         self.skippedReason = skippedReason
+        self.executionMode = executionMode
+        self.environmentId = environmentId
     }
 }
 
@@ -339,10 +431,1339 @@ public struct FallbackPolicy: Equatable, Codable, Sendable {
     public var onModelError: Bool
     public var onOfflineUseLocal: Bool
     public var failbackPolicy: FailbackPolicy
+    public let id: String
+    public let scopeKind: String
+    public let scopeValue: String
+    public let primaryEnvironmentId: String
+    public let primaryHarnessKey: String
+    public let primaryModelKey: String
+    public let primaryPoolKey: String
+    public let primaryEffortKey: String?
+    public let primaryExecutionMode: RouteExecutionMode
+
+    public init(
+        scopeLabel: String,
+        revision: UInt64,
+        entries: [FallbackEntry],
+        onMacroQuota: Bool,
+        onProviderOutageAfterSecs: UInt32?,
+        onModelError: Bool,
+        onOfflineUseLocal: Bool,
+        failbackPolicy: FailbackPolicy,
+        id: String = "policy-coordinator",
+        scopeKind: String = "role",
+        scopeValue: String = "coordinator",
+        primaryEnvironmentId: String = "env-local",
+        primaryHarnessKey: String = "claude",
+        primaryModelKey: String = "claude-opus",
+        primaryPoolKey: String = "team",
+        primaryEffortKey: String? = "high",
+        primaryExecutionMode: RouteExecutionMode = .localExecution
+    ) {
+        self.scopeLabel = scopeLabel
+        self.revision = revision
+        self.entries = entries
+        self.onMacroQuota = onMacroQuota
+        self.onProviderOutageAfterSecs = onProviderOutageAfterSecs
+        self.onModelError = onModelError
+        self.onOfflineUseLocal = onOfflineUseLocal
+        self.failbackPolicy = failbackPolicy
+        self.id = id
+        self.scopeKind = scopeKind
+        self.scopeValue = scopeValue
+        self.primaryEnvironmentId = primaryEnvironmentId
+        self.primaryHarnessKey = primaryHarnessKey
+        self.primaryModelKey = primaryModelKey
+        self.primaryPoolKey = primaryPoolKey
+        self.primaryEffortKey = primaryEffortKey
+        self.primaryExecutionMode = primaryExecutionMode
+    }
+
+    public func withRevision(_ next: UInt64) -> FallbackPolicy {
+        FallbackPolicy(
+            scopeLabel: scopeLabel,
+            revision: next,
+            entries: entries,
+            onMacroQuota: onMacroQuota,
+            onProviderOutageAfterSecs: onProviderOutageAfterSecs,
+            onModelError: onModelError,
+            onOfflineUseLocal: onOfflineUseLocal,
+            failbackPolicy: failbackPolicy,
+            id: id,
+            scopeKind: scopeKind,
+            scopeValue: scopeValue,
+            primaryEnvironmentId: primaryEnvironmentId,
+            primaryHarnessKey: primaryHarnessKey,
+            primaryModelKey: primaryModelKey,
+            primaryPoolKey: primaryPoolKey,
+            primaryEffortKey: primaryEffortKey,
+            primaryExecutionMode: primaryExecutionMode
+        )
+    }
+}
+
+public enum RouteExecutionMode: String, CaseIterable, Codable, Sendable {
+    case localExecution
+    case remoteInference
+}
+
+public enum ReceiptPhase: String, Codable, Sendable {
+    case accepted
+    case completed
+    case rejected
+    case failed
+    case pendingOffline
+
+    public var isSuccess: Bool {
+        switch self {
+        case .accepted, .completed, .pendingOffline: true
+        case .rejected, .failed: false
+        }
+    }
+}
+
+public struct ReceiptRecord: Equatable, Codable, Sendable {
+    public let clientRequestId: String
+    public let phase: ReceiptPhase
+    public let revision: UInt64
+    public let resultId: String?
+    public let issueCode: String?
+
+    public init(clientRequestId: String, phase: ReceiptPhase, revision: UInt64 = 0, resultId: String? = nil, issueCode: String? = nil) {
+        self.clientRequestId = clientRequestId
+        self.phase = phase
+        self.revision = revision
+        self.resultId = resultId
+        self.issueCode = issueCode
+    }
+
+    public var failureMessage: String {
+        String(localized: "The host did not accept this action (\(issueCode ?? phase.rawValue)).")
+    }
+}
+
+public let maxMobileArtifactBytes: UInt64 = 16 * 1024 * 1024
+public let MAX_MOBILE_ARTIFACT_BYTES: UInt64 = maxMobileArtifactBytes
+
+public enum AkortBridgeError: Error, LocalizedError, Equatable, Sendable {
+    case artifactTooLarge(message: String)
+    case invalidArgument(message: String)
+    case notFound(message: String)
+    case conflict(message: String)
+    case bridgeFailure(message: String)
+    case rejected(message: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .artifactTooLarge(let message),
+             .invalidArgument(let message),
+             .notFound(let message),
+             .conflict(let message),
+             .bridgeFailure(let message),
+             .rejected(let message):
+            message
+        }
+    }
+}
+
+public enum AccountSourceKind: String, Codable, Sendable {
+    case local = "LOCAL"
+    case cliProxy = "CLI_PROXY"
+    case custom = "CUSTOM"
+}
+
+public enum AccountRefreshOwner: String, Codable, Sendable {
+    case localHarness = "LOCAL_HARNESS"
+    case cliProxy = "CLI_PROXY"
+    case none = "NONE"
+}
+
+public struct QuotaWindowRecord: Equatable, Codable, Sendable, Identifiable {
+    public let id: String
+    public let accountKey: String
+    public let windowKey: String
+    public let usedFraction: Double
+    public let resetsAtMs: Int64?
+    public let measuredAtMs: Int64?
+
+    public init(
+        id: String,
+        accountKey: String,
+        windowKey: String,
+        usedFraction: Double,
+        resetsAtMs: Int64? = nil,
+        measuredAtMs: Int64? = nil
+    ) {
+        self.id = id
+        self.accountKey = accountKey
+        self.windowKey = windowKey
+        self.usedFraction = usedFraction
+        self.resetsAtMs = resetsAtMs
+        self.measuredAtMs = measuredAtMs
+    }
+}
+
+public struct AccountSourceRecord: Equatable, Codable, Sendable, Identifiable {
+    public let id: String
+    public let revision: UInt64
+    public let kind: AccountSourceKind
+    public let harnessKey: String
+    public let label: String
+    public let priority: UInt32
+    public let enabled: Bool
+    public let baseUrl: String?
+    public let secretRef: String?
+    public let upstreamIdentity: String
+    public let refreshOwner: AccountRefreshOwner
+    public let homePath: String?
+    public let generation: UInt64
+    public let accountId: String?
+    public let accountStatus: AccountLifecycleStatus?
+    public let inCooldown: Bool?
+    public let activePins: UInt64
+    public let window5h: QuotaWindowRecord?
+    public let window7d: QuotaWindowRecord?
+    public let quotas: [QuotaWindowRecord]
+
+    public init(
+        id: String,
+        revision: UInt64,
+        kind: AccountSourceKind,
+        harnessKey: String,
+        label: String,
+        priority: UInt32,
+        enabled: Bool,
+        baseUrl: String?,
+        secretRef: String?,
+        upstreamIdentity: String,
+        refreshOwner: AccountRefreshOwner,
+        homePath: String?,
+        generation: UInt64,
+        accountId: String?,
+        accountStatus: AccountLifecycleStatus?,
+        inCooldown: Bool?,
+        activePins: UInt64,
+        window5h: QuotaWindowRecord?,
+        window7d: QuotaWindowRecord?,
+        quotas: [QuotaWindowRecord]
+    ) {
+        self.id = id
+        self.revision = revision
+        self.kind = kind
+        self.harnessKey = harnessKey
+        self.label = label
+        self.priority = priority
+        self.enabled = enabled
+        self.baseUrl = baseUrl
+        self.secretRef = secretRef
+        self.upstreamIdentity = upstreamIdentity
+        self.refreshOwner = refreshOwner
+        self.homePath = homePath
+        self.generation = generation
+        self.accountId = accountId
+        self.accountStatus = accountStatus
+        self.inCooldown = inCooldown
+        self.activePins = activePins
+        self.window5h = window5h
+        self.window7d = window7d
+        self.quotas = quotas
+    }
+}
+
+public struct AccountSourceInput: Equatable, Codable, Sendable {
+    public let id: String?
+    public let revision: UInt64
+    public let kind: AccountSourceKind
+    public let harnessKey: String
+    public let label: String
+    public let priority: UInt32
+    public let enabled: Bool
+    public let baseUrl: String?
+    public let secretRef: String?
+    public let upstreamIdentity: String
+    public let refreshOwner: AccountRefreshOwner
+    public let homePath: String?
+    public let generation: UInt64
+
+    public init(
+        id: String? = nil,
+        revision: UInt64 = 0,
+        kind: AccountSourceKind,
+        harnessKey: String,
+        label: String,
+        priority: UInt32 = 0,
+        enabled: Bool = true,
+        baseUrl: String? = nil,
+        secretRef: String? = nil,
+        upstreamIdentity: String = "",
+        refreshOwner: AccountRefreshOwner,
+        homePath: String? = nil,
+        generation: UInt64 = 0
+    ) {
+        self.id = id
+        self.revision = revision
+        self.kind = kind
+        self.harnessKey = harnessKey
+        self.label = label
+        self.priority = priority
+        self.enabled = enabled
+        self.baseUrl = baseUrl
+        self.secretRef = secretRef
+        self.upstreamIdentity = upstreamIdentity
+        self.refreshOwner = refreshOwner
+        self.homePath = homePath
+        self.generation = generation
+    }
+
+    public init(record: AccountSourceRecord) {
+        self.init(
+            id: record.id,
+            revision: record.revision,
+            kind: record.kind,
+            harnessKey: record.harnessKey,
+            label: record.label,
+            priority: record.priority,
+            enabled: record.enabled,
+            baseUrl: record.baseUrl,
+            secretRef: record.secretRef,
+            upstreamIdentity: record.upstreamIdentity,
+            refreshOwner: record.refreshOwner,
+            homePath: record.homePath,
+            generation: record.generation
+        )
+    }
+}
+
+public enum NeedsYouKind: String, Codable, Sendable {
+    case modelApproval = "MODEL_APPROVAL"
+    case browserOrigin = "BROWSER_ORIGIN"
+    case decision = "DECISION"
+    case approval = "APPROVAL"
+    case escalation = "ESCALATION"
+    case grant = "GRANT"
+    case failedCi = "FAILED_CI"
+    case other = "OTHER"
+}
+
+public enum ApprovalDecision: String, Codable, Sendable {
+    case allowOnce = "ALLOW_ONCE"
+    case allowScope = "ALLOW_SCOPE"
+    case deny = "DENY"
+}
+
+public struct ModelApprovalBindingRecord: Equatable, Codable, Sendable {
+    public let routeSpec: String
+    public let selectedModel: String
+    public let reasoningEffort: String
+    public let accountId: String
+    public let accountGeneration: UInt64
+    public let policyRevision: UInt64
+    public let roleKey: String
+
+    public init(
+        routeSpec: String,
+        selectedModel: String,
+        reasoningEffort: String,
+        accountId: String,
+        accountGeneration: UInt64,
+        policyRevision: UInt64,
+        roleKey: String
+    ) {
+        self.routeSpec = routeSpec
+        self.selectedModel = selectedModel
+        self.reasoningEffort = reasoningEffort
+        self.accountId = accountId
+        self.accountGeneration = accountGeneration
+        self.policyRevision = policyRevision
+        self.roleKey = roleKey
+    }
+}
+
+public struct ModelApprovalDetailRecord: Equatable, Codable, Sendable {
+    public let roleKey: String
+    public let primaryModel: String
+    public let binding: ModelApprovalBindingRecord
+
+    public init(roleKey: String, primaryModel: String, binding: ModelApprovalBindingRecord) {
+        self.roleKey = roleKey
+        self.primaryModel = primaryModel
+        self.binding = binding
+    }
+}
+
+public struct ModelApprovalPolicyRecord: Equatable, Codable, Sendable {
+    public let roleKey: String
+    public let modelKey: String
+    public let requireOwnerApproval: Bool
+    public let minRemainingQuotaPct: UInt32?
+    public let policyRevision: UInt64
+
+    public init(
+        roleKey: String,
+        modelKey: String,
+        requireOwnerApproval: Bool,
+        minRemainingQuotaPct: UInt32? = nil,
+        policyRevision: UInt64 = 0
+    ) {
+        self.roleKey = roleKey
+        self.modelKey = modelKey
+        self.requireOwnerApproval = requireOwnerApproval
+        self.minRemainingQuotaPct = minRemainingQuotaPct
+        self.policyRevision = policyRevision
+    }
+}
+
+public enum BrowserTabAttachment: String, Codable, Sendable {
+    case akortTabGroup = "AKORT_TAB_GROUP"
+    case userAttached = "USER_ATTACHED"
+}
+
+public enum ExternalOriginApproval: String, Codable, Sendable {
+    case notRequired = "NOT_REQUIRED"
+    case pending = "PENDING"
+    case approved = "APPROVED"
+    case denied = "DENIED"
+}
+
+public struct BrowserTabBindingRecord: Equatable, Codable, Sendable, Identifiable {
+    public let id: String
+    public let revision: UInt64
+    public let actorId: String
+    public let missionId: String
+    public let profileId: String
+    public let tabId: String
+    public let frameId: String
+    public let documentId: String
+    public let origin: String
+    public let attachment: BrowserTabAttachment
+    public let externalOriginApproval: ExternalOriginApproval
+
+    public init(
+        id: String,
+        revision: UInt64,
+        actorId: String,
+        missionId: String,
+        profileId: String,
+        tabId: String,
+        frameId: String,
+        documentId: String,
+        origin: String,
+        attachment: BrowserTabAttachment,
+        externalOriginApproval: ExternalOriginApproval
+    ) {
+        self.id = id
+        self.revision = revision
+        self.actorId = actorId
+        self.missionId = missionId
+        self.profileId = profileId
+        self.tabId = tabId
+        self.frameId = frameId
+        self.documentId = documentId
+        self.origin = origin
+        self.attachment = attachment
+        self.externalOriginApproval = externalOriginApproval
+    }
+}
+
+public struct BrowserOriginDetailRecord: Equatable, Codable, Sendable {
+    public let binding: BrowserTabBindingRecord?
+    public let tool: String
+    public let targetOrigin: String
+    public let summary: String
+
+    public init(binding: BrowserTabBindingRecord?, tool: String, targetOrigin: String, summary: String) {
+        self.binding = binding
+        self.tool = tool
+        self.targetOrigin = targetOrigin
+        self.summary = summary
+    }
+}
+
+public struct AttachmentRecord: Equatable, Codable, Sendable, Identifiable {
+    public let id: String
+    public let mediaType: String
+    public let byteSize: UInt64
+    public let sha256: String
+    public let name: String
+    public let width: UInt32?
+    public let height: UInt32?
+    public let artifactId: String?
+
+    public init(
+        id: String,
+        mediaType: String,
+        byteSize: UInt64,
+        sha256: String,
+        name: String,
+        width: UInt32? = nil,
+        height: UInt32? = nil,
+        artifactId: String? = nil
+    ) {
+        self.id = id
+        self.mediaType = mediaType
+        self.byteSize = byteSize
+        self.sha256 = sha256
+        self.name = name
+        self.width = width
+        self.height = height
+        self.artifactId = artifactId
+    }
+}
+
+public struct ArtifactBytesResult: Equatable, Sendable {
+    public let artifactId: String
+    public let sha256: String
+    public let totalBytes: UInt64
+    public let bytes: Data
+
+    public init(artifactId: String, sha256: String, totalBytes: UInt64, bytes: Data) {
+        self.artifactId = artifactId
+        self.sha256 = sha256
+        self.totalBytes = totalBytes
+        self.bytes = bytes
+    }
+}
+
+public enum HandoffReason: String, Codable, Sendable {
+    case manual = "MANUAL"
+    case quota = "QUOTA"
+    case outage = "OUTAGE"
+    case failback = "FAILBACK"
+}
+
+public enum CacheImpact: String, Codable, Sendable {
+    case warm = "WARM"
+    case partial = "PARTIAL"
+    case cold = "COLD"
+}
+
+public enum ContextPolicy: String, Codable, Sendable {
+    case keep = "KEEP"
+    case compact = "COMPACT"
+    case fresh = "FRESH"
+}
+
+public enum ApplyTiming: String, Codable, Sendable {
+    case immediate = "IMMEDIATE"
+    case nextTurn = "NEXT_TURN"
+}
+
+public struct RouteTargetRecord: Equatable, Codable, Sendable {
+    public let environmentId: String
+    public let harnessKey: String
+    public let modelKey: String
+    public let poolKey: String
+    public let effortKey: String?
+    public let executionMode: RouteExecutionMode
+
+    public init(
+        environmentId: String,
+        harnessKey: String,
+        modelKey: String,
+        poolKey: String,
+        effortKey: String? = nil,
+        executionMode: RouteExecutionMode = .localExecution
+    ) {
+        self.environmentId = environmentId
+        self.harnessKey = harnessKey
+        self.modelKey = modelKey
+        self.poolKey = poolKey
+        self.effortKey = effortKey
+        self.executionMode = executionMode
+    }
+}
+
+public struct HandoffSummaryStatsRecord: Equatable, Codable, Sendable {
+    public let turnsCompacted: UInt64
+    public let tokensBefore: UInt64
+    public let tokensAfter: UInt64
+    public let filesTouched: UInt64
+
+    public init(turnsCompacted: UInt64, tokensBefore: UInt64, tokensAfter: UInt64, filesTouched: UInt64) {
+        self.turnsCompacted = turnsCompacted
+        self.tokensBefore = tokensBefore
+        self.tokensAfter = tokensAfter
+        self.filesTouched = filesTouched
+    }
+}
+
+public struct HandoffNoticeRecord: Equatable, Codable, Sendable {
+    public let fromRoute: RouteTargetRecord
+    public let toRoute: RouteTargetRecord
+    public let reason: HandoffReason
+    public let summaryStats: HandoffSummaryStatsRecord?
+    public let cacheImpact: CacheImpact?
+    public let fromAccountKey: String
+    public let toAccountKey: String
+    public let contextPolicy: ContextPolicy?
+    public let pinGeneration: UInt64
+    public let artifactId: String?
+
+    public init(
+        fromRoute: RouteTargetRecord,
+        toRoute: RouteTargetRecord,
+        reason: HandoffReason,
+        summaryStats: HandoffSummaryStatsRecord? = nil,
+        cacheImpact: CacheImpact? = nil,
+        fromAccountKey: String,
+        toAccountKey: String,
+        contextPolicy: ContextPolicy? = nil,
+        pinGeneration: UInt64,
+        artifactId: String? = nil
+    ) {
+        self.fromRoute = fromRoute
+        self.toRoute = toRoute
+        self.reason = reason
+        self.summaryStats = summaryStats
+        self.cacheImpact = cacheImpact
+        self.fromAccountKey = fromAccountKey
+        self.toAccountKey = toAccountKey
+        self.contextPolicy = contextPolicy
+        self.pinGeneration = pinGeneration
+        self.artifactId = artifactId
+    }
+}
+
+public struct EntityRefRecord: Equatable, Codable, Sendable {
+    public let kind: String
+    public let id: String
+    public let revision: UInt64
+
+    public init(kind: String, id: String, revision: UInt64) {
+        self.kind = kind
+        self.id = id
+        self.revision = revision
+    }
+}
+
+public enum DesignGateState: String, Codable, Sendable {
+    case pending = "PENDING"
+    case approved = "APPROVED"
+    case revise = "REVISE"
+    case waived = "WAIVED"
+}
+
+public enum DesignArtifactSource: Equatable, Codable, Sendable {
+    case path(String)
+    case externalRef(String)
+    case unknown
+}
+
+public struct DesignArtifactRecord: Equatable, Codable, Sendable, Identifiable {
+    public let id: String
+    public let revision: UInt64
+    public let planId: String
+    public let nodeId: String
+    public let source: DesignArtifactSource
+    public let contentDigest: String
+
+    public init(
+        id: String,
+        revision: UInt64,
+        planId: String,
+        nodeId: String,
+        source: DesignArtifactSource,
+        contentDigest: String
+    ) {
+        self.id = id
+        self.revision = revision
+        self.planId = planId
+        self.nodeId = nodeId
+        self.source = source
+        self.contentDigest = contentDigest
+    }
+}
+
+public struct DesignGateRecord: Equatable, Codable, Sendable, Identifiable {
+    public let nodeId: String
+    public let missionId: String?
+    public let state: DesignGateState
+    public let artifact: DesignArtifactRecord?
+    public let decidedBy: String?
+    public let reason: String?
+    public let decidedAtMs: Int64?
+    public let nodeStructuralRevision: UInt64?
+
+    public var id: String { nodeId }
+
+    public var canDecide: Bool { nodeStructuralRevision != nil }
+
+    public init(
+        nodeId: String,
+        missionId: String? = nil,
+        state: DesignGateState,
+        artifact: DesignArtifactRecord? = nil,
+        decidedBy: String? = nil,
+        reason: String? = nil,
+        decidedAtMs: Int64? = nil,
+        nodeStructuralRevision: UInt64?
+    ) {
+        self.nodeId = nodeId
+        self.missionId = missionId
+        self.state = state
+        self.artifact = artifact
+        self.decidedBy = decidedBy
+        self.reason = reason
+        self.decidedAtMs = decidedAtMs
+        self.nodeStructuralRevision = nodeStructuralRevision
+    }
+}
+
+public struct PlanAdoptionRecord: Equatable, Codable, Sendable {
+    public let agentId: String
+    public let nodeId: String
+    public let adoptedAtSha: String
+    public let dirtySnapshotId: String?
+    public let adoptedAtMs: Int64?
+
+    public init(
+        agentId: String,
+        nodeId: String,
+        adoptedAtSha: String,
+        dirtySnapshotId: String? = nil,
+        adoptedAtMs: Int64? = nil
+    ) {
+        self.agentId = agentId
+        self.nodeId = nodeId
+        self.adoptedAtSha = adoptedAtSha
+        self.dirtySnapshotId = dirtySnapshotId
+        self.adoptedAtMs = adoptedAtMs
+    }
+}
+
+public struct LaneInspectionRecord: Equatable, Codable, Sendable {
+    public let nodeId: String
+    public let missionId: String?
+    public let untriagedCount: UInt64
+    public let blockingOpenCount: UInt64
+    public let reviewRounds: UInt32
+    public let verdict: String?
+    public let reviewedSha: String?
+    public let adoption: PlanAdoptionRecord?
+    public let nodeStructuralRevision: UInt64?
+
+    public init(
+        nodeId: String,
+        missionId: String? = nil,
+        untriagedCount: UInt64,
+        blockingOpenCount: UInt64,
+        reviewRounds: UInt32,
+        verdict: String? = nil,
+        reviewedSha: String? = nil,
+        adoption: PlanAdoptionRecord? = nil,
+        nodeStructuralRevision: UInt64?
+    ) {
+        self.nodeId = nodeId
+        self.missionId = missionId
+        self.untriagedCount = untriagedCount
+        self.blockingOpenCount = blockingOpenCount
+        self.reviewRounds = reviewRounds
+        self.verdict = verdict
+        self.reviewedSha = reviewedSha
+        self.adoption = adoption
+        self.nodeStructuralRevision = nodeStructuralRevision
+    }
+}
+
+public enum ThreadReadGranteeKind: String, Codable, Sendable {
+    case principal = "PRINCIPAL"
+    case agent = "AGENT"
+}
+
+public struct ThreadReadGrantRecord: Equatable, Codable, Sendable, Identifiable {
+    public let id: String
+    public let revision: UInt64
+    public let threadId: String
+    public let missionId: String
+    public let granteeId: String
+    public let granteeKind: ThreadReadGranteeKind
+    public let grantedBy: String
+    public let createdAtMs: Int64?
+    public let revokedAtMs: Int64?
+    public let revokedBy: String?
+
+    public init(
+        id: String,
+        revision: UInt64,
+        threadId: String,
+        missionId: String,
+        granteeId: String,
+        granteeKind: ThreadReadGranteeKind,
+        grantedBy: String,
+        createdAtMs: Int64? = nil,
+        revokedAtMs: Int64? = nil,
+        revokedBy: String? = nil
+    ) {
+        self.id = id
+        self.revision = revision
+        self.threadId = threadId
+        self.missionId = missionId
+        self.granteeId = granteeId
+        self.granteeKind = granteeKind
+        self.grantedBy = grantedBy
+        self.createdAtMs = createdAtMs
+        self.revokedAtMs = revokedAtMs
+        self.revokedBy = revokedBy
+    }
+}
+
+public struct DelegationEfficiencyRecord: Equatable, Codable, Sendable {
+    public let actualTotalTokens: UInt64
+    public let actualInputTokens: UInt64
+    public let actualCachedTokens: UInt64
+    public let actualCostMicros: UInt64
+    public let hasCostData: Bool
+    public let pricedSampleCount: UInt64
+    public let totalSampleCount: UInt64
+    public let allSamplesPriced: Bool
+    public let usagePagesComplete: Bool
+    public let activeAgentCount: UInt64
+    public let estimatedSingleThreadTokens: UInt64
+    public let estimatedSingleThreadCostMicros: UInt64
+    public let inputTokenSavingsPct: UInt8
+    public let plannedLaneCount: UInt64
+    public let plannedReviewedCount: UInt64
+    public let plannedFirstPassCount: UInt64
+    public let plannedFirstPassPct: UInt8
+    public let plannedAvgRoundsTenths: UInt16
+    public let adhocLaneCount: UInt64
+    public let adhocReviewedCount: UInt64
+    public let adhocFirstPassCount: UInt64
+    public let adhocFirstPassPct: UInt8
+    public let adhocAvgRoundsTenths: UInt16
+    public let resolvedSpecDecisions: UInt64
+    public let openSpecDecisions: UInt64
+    public let precodeSpecCatches: UInt64
+    public let deltaReviewSaves: UInt64
+    public let fileLockCollisions: UInt64
+
+    public init(
+        actualTotalTokens: UInt64,
+        actualInputTokens: UInt64,
+        actualCachedTokens: UInt64,
+        actualCostMicros: UInt64,
+        hasCostData: Bool,
+        pricedSampleCount: UInt64,
+        totalSampleCount: UInt64,
+        allSamplesPriced: Bool,
+        usagePagesComplete: Bool,
+        activeAgentCount: UInt64,
+        estimatedSingleThreadTokens: UInt64,
+        estimatedSingleThreadCostMicros: UInt64,
+        inputTokenSavingsPct: UInt8,
+        plannedLaneCount: UInt64,
+        plannedReviewedCount: UInt64,
+        plannedFirstPassCount: UInt64,
+        plannedFirstPassPct: UInt8,
+        plannedAvgRoundsTenths: UInt16,
+        adhocLaneCount: UInt64,
+        adhocReviewedCount: UInt64,
+        adhocFirstPassCount: UInt64,
+        adhocFirstPassPct: UInt8,
+        adhocAvgRoundsTenths: UInt16,
+        resolvedSpecDecisions: UInt64,
+        openSpecDecisions: UInt64,
+        precodeSpecCatches: UInt64,
+        deltaReviewSaves: UInt64,
+        fileLockCollisions: UInt64
+    ) {
+        self.actualTotalTokens = actualTotalTokens
+        self.actualInputTokens = actualInputTokens
+        self.actualCachedTokens = actualCachedTokens
+        self.actualCostMicros = actualCostMicros
+        self.hasCostData = hasCostData
+        self.pricedSampleCount = pricedSampleCount
+        self.totalSampleCount = totalSampleCount
+        self.allSamplesPriced = allSamplesPriced
+        self.usagePagesComplete = usagePagesComplete
+        self.activeAgentCount = activeAgentCount
+        self.estimatedSingleThreadTokens = estimatedSingleThreadTokens
+        self.estimatedSingleThreadCostMicros = estimatedSingleThreadCostMicros
+        self.inputTokenSavingsPct = inputTokenSavingsPct
+        self.plannedLaneCount = plannedLaneCount
+        self.plannedReviewedCount = plannedReviewedCount
+        self.plannedFirstPassCount = plannedFirstPassCount
+        self.plannedFirstPassPct = plannedFirstPassPct
+        self.plannedAvgRoundsTenths = plannedAvgRoundsTenths
+        self.adhocLaneCount = adhocLaneCount
+        self.adhocReviewedCount = adhocReviewedCount
+        self.adhocFirstPassCount = adhocFirstPassCount
+        self.adhocFirstPassPct = adhocFirstPassPct
+        self.adhocAvgRoundsTenths = adhocAvgRoundsTenths
+        self.resolvedSpecDecisions = resolvedSpecDecisions
+        self.openSpecDecisions = openSpecDecisions
+        self.precodeSpecCatches = precodeSpecCatches
+        self.deltaReviewSaves = deltaReviewSaves
+        self.fileLockCollisions = fileLockCollisions
+    }
+}
+
+public struct MissionRoiSummaryRecord: Equatable, Codable, Sendable {
+    public let missionId: String
+    public let observedCostMicros: UInt64
+    public let coordinatorCostMicros: UInt64
+    public let routingSavingsMicros: Int64
+    public let contextCounterfactualLowMicros: Int64
+    public let contextCounterfactualMidMicros: Int64
+    public let contextCounterfactualHighMicros: Int64
+    public let compactionsObserved: UInt64
+    public let compactionsAvoided200k: UInt64
+    public let specCatches: UInt64
+    public let specSpendMicros: UInt64
+    public let repoMedianFixRoundMicros: UInt64?
+    public let repoFixRoundSampleCount: UInt64
+    public let pairedDeltaReviewSavingsPct: Double?
+    public let fileLockConflictsPrevented: UInt64
+    public let pairedCostMicros: UInt64
+
+    public init(
+        missionId: String,
+        observedCostMicros: UInt64,
+        coordinatorCostMicros: UInt64,
+        routingSavingsMicros: Int64,
+        contextCounterfactualLowMicros: Int64,
+        contextCounterfactualMidMicros: Int64,
+        contextCounterfactualHighMicros: Int64,
+        compactionsObserved: UInt64,
+        compactionsAvoided200k: UInt64,
+        specCatches: UInt64,
+        specSpendMicros: UInt64,
+        repoMedianFixRoundMicros: UInt64? = nil,
+        repoFixRoundSampleCount: UInt64,
+        pairedDeltaReviewSavingsPct: Double? = nil,
+        fileLockConflictsPrevented: UInt64,
+        pairedCostMicros: UInt64
+    ) {
+        self.missionId = missionId
+        self.observedCostMicros = observedCostMicros
+        self.coordinatorCostMicros = coordinatorCostMicros
+        self.routingSavingsMicros = routingSavingsMicros
+        self.contextCounterfactualLowMicros = contextCounterfactualLowMicros
+        self.contextCounterfactualMidMicros = contextCounterfactualMidMicros
+        self.contextCounterfactualHighMicros = contextCounterfactualHighMicros
+        self.compactionsObserved = compactionsObserved
+        self.compactionsAvoided200k = compactionsAvoided200k
+        self.specCatches = specCatches
+        self.specSpendMicros = specSpendMicros
+        self.repoMedianFixRoundMicros = repoMedianFixRoundMicros
+        self.repoFixRoundSampleCount = repoFixRoundSampleCount
+        self.pairedDeltaReviewSavingsPct = pairedDeltaReviewSavingsPct
+        self.fileLockConflictsPrevented = fileLockConflictsPrevented
+        self.pairedCostMicros = pairedCostMicros
+    }
+}
+
+public enum DocKind: String, Codable, Sendable {
+    case overview = "OVERVIEW"
+    case domain = "DOMAIN"
+    case invariant = "INVARIANT"
+    case decision = "DECISION"
+    case runbook = "RUNBOOK"
+    case external = "EXTERNAL"
+}
+
+public struct DocMetaRecord: Equatable, Codable, Sendable, Identifiable {
+    public let id: String
+    public let kind: DocKind
+    public let title: String
+    public let summary: String
+    public let ownsPaths: [String]
+    public let tags: [String]
+    public let lastVerifiedCommit: String
+    public let stale: Bool
+    public let staleFiles: [String]
+    public let tokenEstimate: UInt64
+    public let revision: UInt64
+    public let relPath: String
+
+    public init(
+        id: String,
+        kind: DocKind,
+        title: String,
+        summary: String,
+        ownsPaths: [String] = [],
+        tags: [String] = [],
+        lastVerifiedCommit: String = "",
+        stale: Bool = false,
+        staleFiles: [String] = [],
+        tokenEstimate: UInt64 = 0,
+        revision: UInt64 = 0,
+        relPath: String = ""
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.summary = summary
+        self.ownsPaths = ownsPaths
+        self.tags = tags
+        self.lastVerifiedCommit = lastVerifiedCommit
+        self.stale = stale
+        self.staleFiles = staleFiles
+        self.tokenEstimate = tokenEstimate
+        self.revision = revision
+        self.relPath = relPath
+    }
+}
+
+public struct DocSectionHitRecord: Equatable, Codable, Sendable {
+    public let docId: String
+    public let relPath: String
+    public let heading: String
+    public let snippet: String
+    public let score: Double
+    public let sectionSlug: String
+    public let tokenEstimate: UInt64
+
+    public init(
+        docId: String,
+        relPath: String,
+        heading: String,
+        snippet: String,
+        score: Double,
+        sectionSlug: String,
+        tokenEstimate: UInt64
+    ) {
+        self.docId = docId
+        self.relPath = relPath
+        self.heading = heading
+        self.snippet = snippet
+        self.score = score
+        self.sectionSlug = sectionSlug
+        self.tokenEstimate = tokenEstimate
+    }
+}
+
+public struct DocTocEntryRecord: Equatable, Codable, Sendable {
+    public let heading: String
+    public let level: UInt32
+    public let tokenEstimate: UInt64
+
+    public init(heading: String, level: UInt32, tokenEstimate: UInt64) {
+        self.heading = heading
+        self.level = level
+        self.tokenEstimate = tokenEstimate
+    }
+}
+
+public enum DocContent: Equatable, Codable, Sendable {
+    case body(String)
+    case toc([DocTocEntryRecord])
+}
+
+public struct DocReadResultRecord: Equatable, Codable, Sendable {
+    public let meta: DocMetaRecord
+    public let content: DocContent
+
+    public init(meta: DocMetaRecord, content: DocContent) {
+        self.meta = meta
+        self.content = content
+    }
+}
+
+public enum UpdatePhase: String, Codable, Sendable {
+    case idle = "IDLE"
+    case checking = "CHECKING"
+    case available = "AVAILABLE"
+    case staging = "STAGING"
+    case staged = "STAGED"
+    case draining = "DRAINING"
+    case applying = "APPLYING"
+    case rolledBack = "ROLLED_BACK"
+    case failed = "FAILED"
+}
+
+public enum UpdateApplyTarget: String, Codable, Sendable {
+    case desktopOnly = "DESKTOP_ONLY"
+    case daemon = "DAEMON"
+}
+
+public enum UpdateDrainMode: String, Codable, Sendable {
+    case waitActiveTurns = "WAIT_ACTIVE_TURNS"
+    case hibernateNow = "HIBERNATE_NOW"
+}
+
+public enum UpdateChannel: String, Codable, Sendable {
+    case stable = "STABLE"
+    case beta = "BETA"
+}
+
+public struct UpdatePolicyRecord: Equatable, Codable, Sendable {
+    public let autoCheck: Bool
+    public let autoStage: Bool
+    public let channel: UpdateChannel
+    public let drainGraceSecs: UInt32
+    public let manifestUrl: String?
+
+    public init(
+        autoCheck: Bool,
+        autoStage: Bool,
+        channel: UpdateChannel,
+        drainGraceSecs: UInt32,
+        manifestUrl: String? = nil
+    ) {
+        self.autoCheck = autoCheck
+        self.autoStage = autoStage
+        self.channel = channel
+        self.drainGraceSecs = drainGraceSecs
+        self.manifestUrl = manifestUrl
+    }
+}
+
+public struct UpdateCandidateRecord: Equatable, Codable, Sendable {
+    public let version: String
+    public let sourceSha: String
+    public let minSchemaVersion: UInt32
+    public let target: String
+    public let sha256: String
+    public let sizeBytes: UInt64
+    public let changelog: String
+    public let url: String
+
+    public init(
+        version: String,
+        sourceSha: String,
+        minSchemaVersion: UInt32,
+        target: String,
+        sha256: String,
+        sizeBytes: UInt64,
+        changelog: String,
+        url: String
+    ) {
+        self.version = version
+        self.sourceSha = sourceSha
+        self.minSchemaVersion = minSchemaVersion
+        self.target = target
+        self.sha256 = sha256
+        self.sizeBytes = sizeBytes
+        self.changelog = changelog
+        self.url = url
+    }
+}
+
+public struct UpdateProgressRecord: Equatable, Codable, Sendable {
+    public let downloadedBytes: UInt64
+    public let totalBytes: UInt64
+
+    public init(downloadedBytes: UInt64, totalBytes: UInt64) {
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+    }
+}
+
+public struct UpdateStatusRecord: Equatable, Codable, Sendable {
+    public let currentVersion: String
+    public let currentSourceSha: String
+    public let phase: UpdatePhase
+    public let policy: UpdatePolicyRecord?
+    public let available: UpdateCandidateRecord?
+    public let staged: UpdateCandidateRecord?
+    public let progress: UpdateProgressRecord?
+    public let lastError: String?
+    public let lastCheckedAtMs: Int64?
+    public let activeUpdateId: String?
+    public let pendingTarget: UpdateApplyTarget?
+
+    public init(
+        currentVersion: String,
+        currentSourceSha: String,
+        phase: UpdatePhase,
+        policy: UpdatePolicyRecord? = nil,
+        available: UpdateCandidateRecord? = nil,
+        staged: UpdateCandidateRecord? = nil,
+        progress: UpdateProgressRecord? = nil,
+        lastError: String? = nil,
+        lastCheckedAtMs: Int64? = nil,
+        activeUpdateId: String? = nil,
+        pendingTarget: UpdateApplyTarget? = nil
+    ) {
+        self.currentVersion = currentVersion
+        self.currentSourceSha = currentSourceSha
+        self.phase = phase
+        self.policy = policy
+        self.available = available
+        self.staged = staged
+        self.progress = progress
+        self.lastError = lastError
+        self.lastCheckedAtMs = lastCheckedAtMs
+        self.activeUpdateId = activeUpdateId
+        self.pendingTarget = pendingTarget
+    }
+}
+
+public enum RouteMode: String, Codable, Sendable {
+    case direct = "DIRECT"
+    case coordination = "COORDINATION"
+    case directPublic = "DIRECT_PUBLIC"
+}
+
+public enum RouteKind: String, Codable, Sendable {
+    case directTls = "DIRECT_TLS"
+    case meshNoise = "MESH_NOISE"
+    case coord = "COORD"
+}
+
+public enum HostStatus: String, Codable, Sendable {
+    case ready = "READY"
+    case reconfirmRequired = "RECONFIRM_REQUIRED"
+}
+
+public struct RouteHopRecord: Equatable, Codable, Sendable {
+    public let kind: RouteKind
+    public let endpoint: String
+
+    public init(kind: RouteKind, endpoint: String) {
+        self.kind = kind
+        self.endpoint = endpoint
+    }
+}
+
+public struct HostModesRecord: Equatable, Codable, Sendable {
+    public let directEndpoint: String?
+    public let coordinationUrl: String?
+    public let publicEndpoint: String?
+    public let publicAllowedCidrs: [String]
+    public let publicAllowsAnyAddress: Bool
+    public let order: [RouteMode]
+    public let hops: [RouteHopRecord]
+
+    public init(
+        directEndpoint: String? = nil,
+        coordinationUrl: String? = nil,
+        publicEndpoint: String? = nil,
+        publicAllowedCidrs: [String] = [],
+        publicAllowsAnyAddress: Bool = false,
+        order: [RouteMode] = [.direct],
+        hops: [RouteHopRecord] = []
+    ) {
+        self.directEndpoint = directEndpoint
+        self.coordinationUrl = coordinationUrl
+        self.publicEndpoint = publicEndpoint
+        self.publicAllowedCidrs = publicAllowedCidrs
+        self.publicAllowsAnyAddress = publicAllowsAnyAddress
+        self.order = order
+        self.hops = hops
+    }
+}
+
+public struct PairedHostRecord: Equatable, Codable, Sendable, Identifiable {
+    public let envId: String
+    public let address: String?
+    public let deviceId: String
+    public let deviceFingerprint: String
+    public let originFingerprint: String
+    public let spkiFingerprint: String?
+    public let scopes: [String]
+    public let pairedAtMs: Int64
+    public let status: HostStatus
+    public let modes: HostModesRecord
+    public let retiredIntentCount: UInt64
+
+    public var id: String { envId }
+
+    public init(
+        envId: String,
+        address: String? = nil,
+        deviceId: String,
+        deviceFingerprint: String,
+        originFingerprint: String,
+        spkiFingerprint: String? = nil,
+        scopes: [String] = [],
+        pairedAtMs: Int64,
+        status: HostStatus,
+        modes: HostModesRecord,
+        retiredIntentCount: UInt64 = 0
+    ) {
+        self.envId = envId
+        self.address = address
+        self.deviceId = deviceId
+        self.deviceFingerprint = deviceFingerprint
+        self.originFingerprint = originFingerprint
+        self.spkiFingerprint = spkiFingerprint
+        self.scopes = scopes
+        self.pairedAtMs = pairedAtMs
+        self.status = status
+        self.modes = modes
+        self.retiredIntentCount = retiredIntentCount
+    }
+
+    public func withModes(_ modes: HostModesRecord) -> PairedHostRecord {
+        PairedHostRecord(
+            envId: envId,
+            address: address,
+            deviceId: deviceId,
+            deviceFingerprint: deviceFingerprint,
+            originFingerprint: originFingerprint,
+            spkiFingerprint: spkiFingerprint,
+            scopes: scopes,
+            pairedAtMs: pairedAtMs,
+            status: status,
+            modes: modes,
+            retiredIntentCount: retiredIntentCount
+        )
+    }
+}
+
+public struct PendingPairingRecord: Equatable, Codable, Sendable, Identifiable {
+    public let pendingId: String
+    public let envId: String
+    public let address: String?
+    public let deviceId: String
+    public let deviceFingerprint: String
+    public let originFingerprint: String
+    public let spkiFingerprint: String?
+    public let grantedScopes: [String]
+    public let offerExpiresAtMs: Int64
+    public let confirmByMs: Int64
+    public let originKeyChanged: Bool
+    public let replacesExisting: Bool
+
+    public var id: String { pendingId }
+
+    public init(
+        pendingId: String,
+        envId: String,
+        address: String? = nil,
+        deviceId: String,
+        deviceFingerprint: String,
+        originFingerprint: String,
+        spkiFingerprint: String? = nil,
+        grantedScopes: [String] = [],
+        offerExpiresAtMs: Int64,
+        confirmByMs: Int64,
+        originKeyChanged: Bool = false,
+        replacesExisting: Bool = false
+    ) {
+        self.pendingId = pendingId
+        self.envId = envId
+        self.address = address
+        self.deviceId = deviceId
+        self.deviceFingerprint = deviceFingerprint
+        self.originFingerprint = originFingerprint
+        self.spkiFingerprint = spkiFingerprint
+        self.grantedScopes = grantedScopes
+        self.offerExpiresAtMs = offerExpiresAtMs
+        self.confirmByMs = confirmByMs
+        self.originKeyChanged = originKeyChanged
+        self.replacesExisting = replacesExisting
+    }
 }
 
 public protocol AkortMobileClient: Sendable {
     var mode: BackendMode { get }
+    var lastError: String? { get }
+    var staleCollections: Set<String> { get }
+    func setChangeHandler(_ handler: (@Sendable () -> Void)?)
+    func refreshSnapshot() async
+    func connectHost(envId: String) async -> Bool
+    func selectHost(envId: String) async -> Bool
+    func openMissionTree(missionId: String) async
+    func closeMissionTree(missionId: String) async
+    func openThread(threadId: String) async
+    func closeThread(threadId: String) async
+    func queueMessage(threadId: String, text: String) async throws -> ReceiptRecord
+    func answerRequest(requestId: String, answer: String, optionKey: String?) async throws -> ReceiptRecord
+    func fetchOutbox() async -> [PendingOutboxItem]
+    func refreshHarnessCapabilities(harnessKey: String) async -> HarnessCapabilityRow?
     func fetchMissions() async -> [MissionRow]
     func fetchThreadMessages(threadId: String) async -> [ThreadMessage]
     func fetchTreeNodes(missionId: String) async -> [TreeNodeRow]
@@ -356,7 +1777,76 @@ public protocol AkortMobileClient: Sendable {
     func resumeAll(recoveryId: String, leadIds: [String], idempotencyKey: String) async -> ResumeAllResponse
     func listRecoveryOutcomes(recoveryId: String, idempotencyKey: String, pageToken: String?) async -> ResumeAllResponse
     func setAccountStatus(_ request: SetAccountStatusRequest) async -> AccountRecord?
-    func setFallbackPolicy(_ policy: FallbackPolicy) async -> FallbackPolicy
+    func setFallbackPolicy(_ policy: FallbackPolicy) async throws -> FallbackPolicy
+
+    func refreshAccountSources() async -> [AccountSourceRecord]
+    func addAccountSource(_ input: AccountSourceInput) async -> AccountSourceRecord?
+    func updateAccountSource(_ input: AccountSourceInput) async -> AccountSourceRecord?
+    func setAccountSourceEnabled(sourceId: String, enabled: Bool) async -> AccountSourceRecord?
+    func removeAccountSource(sourceId: String) async -> Bool
+    func reorderAccountSources(harnessKey: String, sourceIds: [String]) async -> [AccountSourceRecord]
+
+    func fetchModelApprovalPolicies() async -> [ModelApprovalPolicyRecord]
+    func approveModel(requestId: String, binding: ModelApprovalBindingRecord) async -> Bool
+    func denyModel(requestId: String) async -> Bool
+    func fetchModelApprovalPolicy(roleKey: String, modelKey: String) async -> ModelApprovalPolicyRecord?
+    func saveModelApprovalPolicy(_ policy: ModelApprovalPolicyRecord) async -> ModelApprovalPolicyRecord?
+    func answerBrowserOriginApproval(requestId: String, decision: ApprovalDecision) async -> Bool
+    func refreshTabBindings() async -> [BrowserTabBindingRecord]
+
+    func fetchArtifact(artifactId: String, expectedSha256: String, maxBytes: UInt64) async throws -> ArtifactBytesResult
+    func latestHandoff(threadId: String) -> HandoffNoticeRecord?
+    func switchAgentRoute(agentId: String, target: RouteTargetRecord, applyTiming: ApplyTiming, contextPolicy: ContextPolicy) async -> Bool
+    func restartAgent(agentId: String, contextPolicy: ContextPolicy) async -> Bool
+    func failbackAgent(agentId: String, pinGeneration: UInt64) async -> Bool
+    func handoffMission(missionId: String, destinationEnvironmentId: String, checkpoint: EntityRefRecord?, handoffFence: UInt64) async -> Bool
+
+    func fetchDesignGates() async -> [DesignGateRecord]
+    func fetchDesignArtifacts() async -> [DesignArtifactRecord]
+    func refreshDesignGate(nodeId: String) async -> DesignGateRecord?
+    func approveDesign(nodeId: String, reviewedStructuralRevision: UInt64, artifactRevision: UInt64, contentDigest: String) async -> Bool
+    func reviseDesign(nodeId: String, reviewedStructuralRevision: UInt64, artifactRevision: UInt64, feedback: String) async -> Bool
+    func waiveDesignGate(nodeId: String, reviewedStructuralRevision: UInt64, reason: String) async -> Bool
+
+    func fetchPlanAdoptions() async -> [PlanAdoptionRecord]
+    func adoptAgent(nodeId: String, agentId: String) async -> Bool
+    func inspectLane(nodeId: String) async -> LaneInspectionRecord?
+    func refreshThreadReadGrants() async -> [ThreadReadGrantRecord]
+    func createThreadReadGrant(threadId: String, granteeId: String, granteeKind: ThreadReadGranteeKind) async -> Bool
+    func revokeThreadReadGrant(grantId: String) async -> Bool
+
+    func fetchDelegationEfficiency() async -> DelegationEfficiencyRecord?
+    func fetchMissionRoiSummaries() async -> [MissionRoiSummaryRecord]
+    func refreshMissionRoi(missionId: String) async -> MissionRoiSummaryRecord?
+
+    func refreshDocs(projectId: String, kind: DocKind?) async -> [DocMetaRecord]
+    func searchDocs(projectId: String, query: String, kind: DocKind?) async -> [DocSectionHitRecord]
+    func readDoc(projectId: String, docId: String, tocOnly: Bool, section: String?) async -> DocReadResultRecord?
+    func refreshStaleDocs(projectId: String) async -> [DocMetaRecord]
+
+    func refreshUpdateStatus() async -> UpdateStatusRecord?
+    func checkForUpdate(manifestUrl: String?) async -> Bool
+    func stageUpdate(version: String) async -> Bool
+    func applyUpdate(version: String, target: UpdateApplyTarget?, drainMode: UpdateDrainMode?, graceSecs: UInt32?) async -> Bool
+    func cancelUpdate(version: String?) async -> Bool
+    func saveUpdatePolicy(_ policy: UpdatePolicyRecord) async -> Bool
+
+    func cancelOutboxEntry(clientRequestId: String) async -> Bool
+    func editOutboxEntry(clientRequestId: String, newBody: String) async -> PendingOutboxItem?
+    func flushOutbox() async -> [PendingOutboxItem]
+
+    func listPairedHosts() async -> [PairedHostRecord]
+    func beginPairingQr(qrText: String, address: String) async -> PendingPairingRecord?
+    func beginPairingTyped(address: String, code: String) async -> PendingPairingRecord?
+    func confirmPairing(pendingId: String) async -> PairedHostRecord?
+    func rejectPairing(pendingId: String) async -> Bool
+    func forgetHost(envId: String) async -> Bool
+    func enableCoordination(envId: String, coordinationUrl: String) async -> HostModesRecord?
+    func disableCoordination(envId: String) async -> HostModesRecord?
+    func enableDirectPublic(envId: String, endpoint: String, allowedCidrs: [String], riskAcknowledged: Bool) async -> HostModesRecord?
+    func disableDirectPublic(envId: String) async -> HostModesRecord?
+    func setRouteOrder(envId: String, order: [RouteMode]) async -> HostModesRecord?
+    func discardRetiredIntents(envId: String, clientRequestIds: [String]) async -> UInt64
 }
 
 public actor ShadowAkortMobileClient: AkortMobileClient {
@@ -367,6 +1857,100 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
     private var outcomesByKey: [String: [RecoveryLeadOutcome]] = [:]
     private var accounts: [AccountRecord]
     private var fallbackPolicy: FallbackPolicy
+    private var accountSources: [AccountSourceRecord] = []
+    private var modelApprovalPolicies: [ModelApprovalPolicyRecord] = []
+    private var tabBindings: [BrowserTabBindingRecord] = []
+    private var designGates: [DesignGateRecord] = []
+    private var designArtifacts: [DesignArtifactRecord] = []
+    private var planAdoptions: [PlanAdoptionRecord] = []
+    private var threadReadGrants: [ThreadReadGrantRecord] = []
+    private var updateStatus: UpdateStatusRecord? = UpdateStatusRecord(
+        currentVersion: "0.9.0",
+        currentSourceSha: "4f1c9a2e",
+        phase: .idle,
+        policy: UpdatePolicyRecord(autoCheck: true, autoStage: false, channel: .stable, drainGraceSecs: 60, manifestUrl: nil)
+    )
+    private var docsCatalog: [DocMetaRecord] = [
+        DocMetaRecord(
+            id: "atlas-overview",
+            kind: .overview,
+            title: "Atlas overview",
+            summary: "What the Atlas courier app does and how its crates fit together.",
+            ownsPaths: ["README.md"],
+            tags: ["overview"],
+            lastVerifiedCommit: "4f1c9a2e",
+            staleFiles: [],
+            tokenEstimate: 420,
+            revision: 1,
+            relPath: "docs/atlas-overview.md"
+        ),
+        DocMetaRecord(
+            id: "atlas-refresh-invariant",
+            kind: .invariant,
+            title: "Map refresh cadence invariant",
+            summary: "Pins stay sticky to the owning account across provider probes.",
+            ownsPaths: ["apps/atlas/map"],
+            tags: ["invariant", "routing"],
+            lastVerifiedCommit: "3ab82c11",
+            stale: true,
+            staleFiles: ["apps/atlas/map/TileCache.swift"],
+            tokenEstimate: 610,
+            revision: 2,
+            relPath: "docs/invariants/refresh.md"
+        )
+    ]
+    private var pairedHosts: [PairedHostRecord] = [
+        PairedHostRecord(
+            envId: "env-studio",
+            address: "studio-mbp.local:7443",
+            deviceId: "ios-local",
+            deviceFingerprint: "devfp-ios-local",
+            originFingerprint: "origfp-studio",
+            spkiFingerprint: "spki-studio",
+            scopes: ["read", "act"],
+            pairedAtMs: 1_734_050_000_000,
+            status: .ready,
+            modes: HostModesRecord(directEndpoint: "studio-mbp.local:7443", order: [.direct], hops: [RouteHopRecord(kind: .directTls, endpoint: "studio-mbp.local:7443")]),
+            retiredIntentCount: 0
+        )
+    ]
+    private var pendingPairings: [String: PendingPairingRecord] = [:]
+    private var outbox: [PendingOutboxItem] = []
+    private var queuedMessagesByThread: [String: [ThreadMessage]] = [:]
+    private var answeredRequestIds: Set<String> = []
+    private var isOffline = false
+    private var currentEnvironmentId = "env-studio"
+    private var artifactFixtures: [String: ArtifactBytesResult] = [
+        "art-atlas-log-92": ArtifactBytesResult(
+            artifactId: "art-atlas-log-92",
+            sha256: "bc0df7a45b2da0e074e0597cafeebfbfa5bd32feeef3e80da256de7b67f3cd32",
+            totalBytes: 32,
+            bytes: Data("AKORT-ATLAS-LOG-92-TILE-DIFF-503".utf8)
+        )
+    ]
+    private var lastErrorValue: String? = nil
+    private var staleCollectionsValue: Set<String> = []
+
+    nonisolated public var lastError: String? {
+        nil
+    }
+
+    nonisolated public var staleCollections: Set<String> {
+        []
+    }
+
+    private static let sampleHandoffNotice = HandoffNoticeRecord(
+        fromRoute: RouteTargetRecord(environmentId: "env-studio", harnessKey: "codex", modelKey: "Codex GPT-5", poolKey: "North", effortKey: "high"),
+        toRoute: RouteTargetRecord(environmentId: "env-studio", harnessKey: "claude", modelKey: "Claude Opus", poolKey: "Team", effortKey: "high"),
+        reason: .quota,
+        summaryStats: HandoffSummaryStatsRecord(turnsCompacted: 2, tokensBefore: 18400, tokensAfter: 6100, filesTouched: 3),
+        cacheImpact: .cold,
+        fromAccountKey: "acct-codex-north",
+        toAccountKey: "acct-claude-team",
+        contextPolicy: .compact,
+        pinGeneration: 12,
+        artifactId: "art-handoff-summary"
+    )
 
     public init(mode: BackendMode = .shadow) {
         self.mode = mode
@@ -489,6 +2073,123 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
             onOfflineUseLocal: true,
             failbackPolicy: .newAgentsImmediately
         )
+        self.accountSources = [
+            AccountSourceRecord(
+                id: "src-claude-team",
+                revision: 4,
+                kind: .cliProxy,
+                harnessKey: "claude",
+                label: "Team",
+                priority: 0,
+                enabled: true,
+                baseUrl: nil,
+                secretRef: "keychain://akort/claude-team",
+                upstreamIdentity: "claude:team",
+                refreshOwner: .cliProxy,
+                homePath: nil,
+                generation: 12,
+                accountId: "acct-claude-team",
+                accountStatus: .active,
+                inCooldown: false,
+                activePins: 4,
+                window5h: QuotaWindowRecord(id: "q-claude-5h", accountKey: "acct-claude-team", windowKey: "5h", usedFraction: 0.22, resetsAtMs: 1_734_108_000_000, measuredAtMs: 1_734_100_000_000),
+                window7d: QuotaWindowRecord(id: "q-claude-7d", accountKey: "acct-claude-team", windowKey: "7d", usedFraction: 0.58, resetsAtMs: 1_734_500_000_000, measuredAtMs: 1_734_100_000_000),
+                quotas: []
+            ),
+            AccountSourceRecord(
+                id: "src-codex-north",
+                revision: 3,
+                kind: .custom,
+                harnessKey: "codex",
+                label: "North",
+                priority: 1,
+                enabled: true,
+                baseUrl: "https://north.internal/v1",
+                secretRef: nil,
+                upstreamIdentity: "codex:north",
+                refreshOwner: .localHarness,
+                homePath: "/home/akort/.codex",
+                generation: 8,
+                accountId: "acct-codex-north",
+                accountStatus: .active,
+                inCooldown: false,
+                activePins: 2,
+                window5h: QuotaWindowRecord(id: "q-codex-5h", accountKey: "acct-codex-north", windowKey: "5h", usedFraction: 0.36, resetsAtMs: 1_734_102_000_000, measuredAtMs: 1_734_100_000_000),
+                window7d: nil,
+                quotas: []
+            )
+        ]
+        self.modelApprovalPolicies = [
+            ModelApprovalPolicyRecord(
+                roleKey: "builder",
+                modelKey: "gpt-6.3-astra",
+                requireOwnerApproval: true,
+                minRemainingQuotaPct: 25,
+                policyRevision: 2
+            )
+        ]
+        self.tabBindings = [
+            BrowserTabBindingRecord(
+                id: "tab-bind-atlas-docs",
+                revision: 3,
+                actorId: "node-map",
+                missionId: "mission-atlas",
+                profileId: "profile-studio",
+                tabId: "tab-14",
+                frameId: "frame-0",
+                documentId: "doc-9",
+                origin: "https://docs.example.com",
+                attachment: .akortTabGroup,
+                externalOriginApproval: .pending
+            )
+        ]
+        self.designGates = [
+            DesignGateRecord(
+                nodeId: "node-map",
+                missionId: "mission-atlas",
+                state: .pending,
+                artifact: DesignArtifactRecord(
+                    id: "art-design-map",
+                    revision: 2,
+                    planId: "plan-atlas-1",
+                    nodeId: "node-map",
+                    source: .path("designs/map-view.png"),
+                    contentDigest: "sha256:7d8f9a0c"
+                ),
+                nodeStructuralRevision: 4
+            )
+        ]
+        self.designArtifacts = [
+            DesignArtifactRecord(
+                id: "art-design-map",
+                revision: 2,
+                planId: "plan-atlas-1",
+                nodeId: "node-map",
+                source: .path("designs/map-view.png"),
+                contentDigest: "sha256:7d8f9a0c"
+            )
+        ]
+        self.planAdoptions = [
+            PlanAdoptionRecord(
+                agentId: "node-map",
+                nodeId: "node-map",
+                adoptedAtSha: "3ab82c11",
+                dirtySnapshotId: nil,
+                adoptedAtMs: 1_734_090_000_000
+            )
+        ]
+        self.threadReadGrants = [
+            ThreadReadGrantRecord(
+                id: "grant-atlas-root",
+                revision: 1,
+                threadId: "thread-atlas-root",
+                missionId: "mission-atlas",
+                granteeId: "node-map",
+                granteeKind: .agent,
+                grantedBy: "principal-owner",
+                createdAtMs: 1_734_080_000_000
+            )
+        ]
     }
 
     public func fetchMissions() async -> [MissionRow] {
@@ -530,6 +2231,10 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
     }
 
     public func fetchThreadMessages(threadId: String) async -> [ThreadMessage] {
+        Self.fixtureThreadMessages() + (queuedMessagesByThread[threadId] ?? [])
+    }
+
+    private static func fixtureThreadMessages() -> [ThreadMessage] {
         [
             ThreadMessage(
                 id: "msg-1",
@@ -540,7 +2245,8 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
                 isDecision: true,
                 isError: false,
                 spawnSubtreeNodeId: "node-location",
-                spawnLabel: "Location stream · 2 children"
+                spawnLabel: "Location stream · 2 children",
+                ordinal: 1
             ),
             ThreadMessage(
                 id: "msg-2",
@@ -551,7 +2257,20 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
                 isDecision: false,
                 isError: true,
                 spawnSubtreeNodeId: nil,
-                spawnLabel: nil
+                spawnLabel: nil,
+                ordinal: 2,
+                attachments: [
+                    AttachmentRecord(
+                        id: "att-atlas-log-92",
+                        mediaType: "text/plain",
+                        byteSize: 32,
+                        sha256: "bc0df7a45b2da0e074e0597cafeebfbfa5bd32feeef3e80da256de7b67f3cd32",
+                        name: "tile-diff-503.log",
+                        width: nil,
+                        height: nil,
+                        artifactId: "art-atlas-log-92"
+                    )
+                ]
             ),
             ThreadMessage(
                 id: "msg-3",
@@ -562,7 +2281,9 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
                 isDecision: false,
                 isError: false,
                 spawnSubtreeNodeId: nil,
-                spawnLabel: nil
+                spawnLabel: nil,
+                ordinal: 3,
+                handoff: Self.sampleHandoffNotice
             )
         ]
     }
@@ -580,6 +2301,10 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
     }
 
     public func fetchNeedsYou() async -> [NeedsYouItem] {
+        Self.fixtureNeedsYou().filter { !answeredRequestIds.contains($0.requestId) }
+    }
+
+    private static func fixtureNeedsYou() -> [NeedsYouItem] {
         [
             NeedsYouItem(
                 requestId: "req-atlas-refresh",
@@ -628,9 +2353,149 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
                     NeedsYouOption(id: "opt-allow", label: "Allow once", isRecommended: true),
                     NeedsYouOption(id: "opt-deny", label: "Skip export", isRecommended: false)
                 ],
-                desktopOutcome: "Answered on desktop: Allow once"
+                desktopOutcome: "Answered on desktop: Allow once",
+                kind: .grant
+            ),
+            NeedsYouItem(
+                requestId: "req-atlas-scarce-model",
+                project: "Atlas",
+                mission: "Live courier tracking",
+                agent: "Coordinator",
+                machine: "studio-mbp",
+                ageLabel: "45s",
+                isBlocking: true,
+                title: "Approve scarce model gpt-6.3-astra for builder",
+                evidenceSummary: "Policy requires owner approval before assigning gpt-6.3-astra to builder.",
+                options: [
+                    NeedsYouOption(id: "opt-allow-once", label: "Allow once", isRecommended: true),
+                    NeedsYouOption(id: "opt-allow-scope", label: "Allow for this role", isRecommended: false),
+                    NeedsYouOption(id: "opt-deny-model", label: "Deny", isRecommended: false)
+                ],
+                desktopOutcome: nil,
+                kind: .modelApproval,
+                modelApproval: ModelApprovalDetailRecord(
+                    roleKey: "builder",
+                    primaryModel: "claude-opus-4",
+                    binding: ModelApprovalBindingRecord(
+                        routeSpec: "role:builder/primary",
+                        selectedModel: "gpt-6.3-astra",
+                        reasoningEffort: "high",
+                        accountId: "acct-codex-north",
+                        accountGeneration: 8,
+                        policyRevision: 2,
+                        roleKey: "builder"
+                    )
+                )
+            ),
+            NeedsYouItem(
+                requestId: "req-atlas-browser-origin",
+                project: "Atlas",
+                mission: "Live courier tracking",
+                agent: "Map view",
+                machine: "studio-mbp",
+                ageLabel: "1m",
+                isBlocking: true,
+                title: "Approve external origin https://docs.example.com",
+                evidenceSummary: "Browser tool wants to read a user-attached tab from an external origin.",
+                options: [
+                    NeedsYouOption(id: "opt-browser-allow-once", label: "Allow once", isRecommended: true),
+                    NeedsYouOption(id: "opt-browser-allow-scope", label: "Allow for this origin", isRecommended: false),
+                    NeedsYouOption(id: "opt-browser-deny", label: "Deny", isRecommended: false)
+                ],
+                desktopOutcome: nil,
+                kind: .browserOrigin,
+                browserOrigin: BrowserOriginDetailRecord(
+                    binding: BrowserTabBindingRecord(
+                        id: "tab-bind-atlas-docs",
+                        revision: 3,
+                        actorId: "node-map",
+                        missionId: "mission-atlas",
+                        profileId: "profile-studio",
+                        tabId: "tab-14",
+                        frameId: "frame-0",
+                        documentId: "doc-9",
+                        origin: "https://docs.example.com",
+                        attachment: .akortTabGroup,
+                        externalOriginApproval: .pending
+                    ),
+                    tool: "ReadPage",
+                    targetOrigin: "https://docs.example.com",
+                    summary: "Read docs page for tile diff reference."
+                )
             )
         ]
+    }
+
+    nonisolated public func setChangeHandler(_ handler: (@Sendable () -> Void)?) {}
+
+    public func refreshSnapshot() async {}
+
+    public func connectHost(envId: String) async -> Bool {
+        guard pairedHosts.contains(where: { $0.envId == envId }) else { return false }
+        currentEnvironmentId = envId
+        return true
+    }
+
+    public func selectHost(envId: String) async -> Bool {
+        if envId == currentEnvironmentId { return true }
+        return await connectHost(envId: envId)
+    }
+
+    public func openMissionTree(missionId: String) async {}
+
+    public func closeMissionTree(missionId: String) async {}
+
+    public func openThread(threadId: String) async {}
+
+    public func closeThread(threadId: String) async {}
+
+    public func setOffline(_ offline: Bool) {
+        isOffline = offline
+    }
+
+    public func recordLocalMessage(_ message: ThreadMessage, threadId: String) {
+        queuedMessagesByThread[threadId, default: []].append(message)
+    }
+
+    public func recordLocalOutbox(_ item: PendingOutboxItem) {
+        outbox.append(item)
+    }
+
+    public func recordLocalAnswer(requestId: String) {
+        answeredRequestIds.insert(requestId)
+    }
+
+    public func queueMessage(threadId: String, text: String) async throws -> ReceiptRecord {
+        let requestId = UUID().uuidString.lowercased()
+        if isOffline {
+            outbox.append(PendingOutboxItem(clientRequestId: requestId, threadId: threadId, body: text, createdAtLabel: "Pending on this device"))
+            return ReceiptRecord(clientRequestId: requestId, phase: .pendingOffline)
+        }
+        recordLocalMessage(
+            ThreadMessage(id: requestId, author: "You", roleBadge: "Queued", body: text, timestamp: "Now", isDecision: false, isError: false),
+            threadId: threadId
+        )
+        return ReceiptRecord(clientRequestId: requestId, phase: .accepted, resultId: requestId)
+    }
+
+    public func answerRequest(requestId: String, answer: String, optionKey: String?) async throws -> ReceiptRecord {
+        let clientRequestId = UUID().uuidString.lowercased()
+        guard let item = await fetchNeedsYou().first(where: { $0.requestId == requestId }) else {
+            return ReceiptRecord(clientRequestId: clientRequestId, phase: .rejected, issueCode: "not_found")
+        }
+        guard item.desktopOutcome == nil else {
+            return ReceiptRecord(clientRequestId: clientRequestId, phase: .rejected, issueCode: "already_resolved")
+        }
+        answeredRequestIds.insert(requestId)
+        return ReceiptRecord(clientRequestId: clientRequestId, phase: .completed, resultId: requestId)
+    }
+
+    public func fetchOutbox() async -> [PendingOutboxItem] {
+        outbox
+    }
+
+    public func refreshHarnessCapabilities(harnessKey: String) async -> HarnessCapabilityRow? {
+        await fetchCapabilities().first { $0.id == harnessKey }
     }
 
     public func fetchMachines() async -> [SovereignMachine] {
@@ -749,26 +2614,863 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
     }
 
     public func setFallbackPolicy(_ policy: FallbackPolicy) async -> FallbackPolicy {
-        let updated = FallbackPolicy(
-            scopeLabel: policy.scopeLabel,
-            revision: fallbackPolicy.revision + 1,
-            entries: policy.entries,
-            onMacroQuota: policy.onMacroQuota,
-            onProviderOutageAfterSecs: policy.onProviderOutageAfterSecs,
-            onModelError: policy.onModelError,
-            onOfflineUseLocal: policy.onOfflineUseLocal,
-            failbackPolicy: policy.failbackPolicy
-        )
+        let updated = policy.withRevision(fallbackPolicy.revision + 1)
         fallbackPolicy = updated
         return updated
+    }
+
+    public func refreshAccountSources() async -> [AccountSourceRecord] {
+        accountSources.sorted { $0.priority < $1.priority }
+    }
+
+    public func addAccountSource(_ input: AccountSourceInput) async -> AccountSourceRecord? {
+        let id = input.id.flatMap { $0.isEmpty ? nil : $0 } ?? "src-\(UUID().uuidString.lowercased())"
+        let record = AccountSourceRecord(
+            id: id,
+            revision: max(input.revision, 1),
+            kind: input.kind,
+            harnessKey: input.harnessKey,
+            label: input.label,
+            priority: input.priority,
+            enabled: input.enabled,
+            baseUrl: input.baseUrl,
+            secretRef: input.secretRef,
+            upstreamIdentity: input.upstreamIdentity,
+            refreshOwner: input.refreshOwner,
+            homePath: input.homePath,
+            generation: max(input.generation, 1),
+            accountId: nil,
+            accountStatus: nil,
+            inCooldown: nil,
+            activePins: 0,
+            window5h: nil,
+            window7d: nil,
+            quotas: []
+        )
+        accountSources.append(record)
+        return record
+    }
+
+    public func updateAccountSource(_ input: AccountSourceInput) async -> AccountSourceRecord? {
+        guard let id = input.id, let idx = accountSources.firstIndex(where: { $0.id == id }) else { return nil }
+        let current = accountSources[idx]
+        let updated = AccountSourceRecord(
+            id: current.id,
+            revision: current.revision + 1,
+            kind: input.kind,
+            harnessKey: input.harnessKey,
+            label: input.label,
+            priority: input.priority,
+            enabled: input.enabled,
+            baseUrl: input.baseUrl,
+            secretRef: input.secretRef,
+            upstreamIdentity: input.upstreamIdentity,
+            refreshOwner: input.refreshOwner,
+            homePath: input.homePath,
+            generation: current.generation + 1,
+            accountId: current.accountId,
+            accountStatus: current.accountStatus,
+            inCooldown: current.inCooldown,
+            activePins: current.activePins,
+            window5h: current.window5h,
+            window7d: current.window7d,
+            quotas: current.quotas
+        )
+        accountSources[idx] = updated
+        return updated
+    }
+
+    public func setAccountSourceEnabled(sourceId: String, enabled: Bool) async -> AccountSourceRecord? {
+        guard let idx = accountSources.firstIndex(where: { $0.id == sourceId }) else { return nil }
+        let current = accountSources[idx]
+        let updated = AccountSourceRecord(
+            id: current.id,
+            revision: current.revision + 1,
+            kind: current.kind,
+            harnessKey: current.harnessKey,
+            label: current.label,
+            priority: current.priority,
+            enabled: enabled,
+            baseUrl: current.baseUrl,
+            secretRef: current.secretRef,
+            upstreamIdentity: current.upstreamIdentity,
+            refreshOwner: current.refreshOwner,
+            homePath: current.homePath,
+            generation: current.generation,
+            accountId: current.accountId,
+            accountStatus: current.accountStatus,
+            inCooldown: current.inCooldown,
+            activePins: current.activePins,
+            window5h: current.window5h,
+            window7d: current.window7d,
+            quotas: current.quotas
+        )
+        accountSources[idx] = updated
+        return updated
+    }
+
+    public func removeAccountSource(sourceId: String) async -> Bool {
+        let before = accountSources.count
+        accountSources.removeAll { $0.id == sourceId }
+        return accountSources.count != before
+    }
+
+    public func reorderAccountSources(harnessKey: String, sourceIds: [String]) async -> [AccountSourceRecord] {
+        let ordered = sourceIds.reduce(into: [String: UInt32]()) { partial, id in
+            partial[id] = UInt32(partial.count)
+        }
+        var next = accountSources
+        for idx in next.indices where next[idx].harnessKey == harnessKey {
+            guard let priority = ordered[next[idx].id] else { continue }
+            let current = next[idx]
+            next[idx] = AccountSourceRecord(
+                id: current.id,
+                revision: current.revision + 1,
+                kind: current.kind,
+                harnessKey: current.harnessKey,
+                label: current.label,
+                priority: priority,
+                enabled: current.enabled,
+                baseUrl: current.baseUrl,
+                secretRef: current.secretRef,
+                upstreamIdentity: current.upstreamIdentity,
+                refreshOwner: current.refreshOwner,
+                homePath: current.homePath,
+                generation: current.generation,
+                accountId: current.accountId,
+                accountStatus: current.accountStatus,
+                inCooldown: current.inCooldown,
+                activePins: current.activePins,
+                window5h: current.window5h,
+                window7d: current.window7d,
+                quotas: current.quotas
+            )
+        }
+        accountSources = next
+        return accountSources.sorted { $0.priority < $1.priority }
+    }
+
+    public func fetchModelApprovalPolicies() async -> [ModelApprovalPolicyRecord] {
+        modelApprovalPolicies
+    }
+
+    public func approveModel(requestId: String, binding: ModelApprovalBindingRecord) async -> Bool {
+        guard ShadowAkortMobileClient.knownRequestIds.contains(requestId) else { return false }
+        return true
+    }
+
+    public func denyModel(requestId: String) async -> Bool {
+        guard ShadowAkortMobileClient.knownRequestIds.contains(requestId) else { return false }
+        return true
+    }
+
+    public func fetchModelApprovalPolicy(roleKey: String, modelKey: String) async -> ModelApprovalPolicyRecord? {
+        modelApprovalPolicies.first { $0.roleKey == roleKey && $0.modelKey == modelKey }
+    }
+
+    public func saveModelApprovalPolicy(_ policy: ModelApprovalPolicyRecord) async -> ModelApprovalPolicyRecord? {
+        let updated = ModelApprovalPolicyRecord(
+            roleKey: policy.roleKey,
+            modelKey: policy.modelKey,
+            requireOwnerApproval: policy.requireOwnerApproval,
+            minRemainingQuotaPct: policy.minRemainingQuotaPct,
+            policyRevision: max(policy.policyRevision, (modelApprovalPolicies.first { $0.roleKey == policy.roleKey && $0.modelKey == policy.modelKey }?.policyRevision ?? 0) + 1)
+        )
+        if let idx = modelApprovalPolicies.firstIndex(where: { $0.roleKey == policy.roleKey && $0.modelKey == policy.modelKey }) {
+            modelApprovalPolicies[idx] = updated
+        } else {
+            modelApprovalPolicies.append(updated)
+        }
+        return updated
+    }
+
+    public func answerBrowserOriginApproval(requestId: String, decision: ApprovalDecision) async -> Bool {
+        guard ShadowAkortMobileClient.knownRequestIds.contains(requestId) else { return false }
+        for idx in tabBindings.indices {
+            let current = tabBindings[idx]
+            let approval: ExternalOriginApproval
+            switch decision {
+            case .allowOnce, .allowScope:
+                approval = .approved
+            case .deny:
+                approval = .denied
+            }
+            tabBindings[idx] = BrowserTabBindingRecord(
+                id: current.id,
+                revision: current.revision + 1,
+                actorId: current.actorId,
+                missionId: current.missionId,
+                profileId: current.profileId,
+                tabId: current.tabId,
+                frameId: current.frameId,
+                documentId: current.documentId,
+                origin: current.origin,
+                attachment: current.attachment,
+                externalOriginApproval: approval
+            )
+        }
+        return true
+    }
+
+    public func refreshTabBindings() async -> [BrowserTabBindingRecord] {
+        tabBindings
+    }
+
+    public func fetchArtifact(artifactId: String, expectedSha256: String, maxBytes: UInt64) async throws -> ArtifactBytesResult {
+        guard maxBytes > 0, maxBytes <= maxMobileArtifactBytes else {
+            throw AkortBridgeError.invalidArgument(message: "maxBytes must be between 1 and \(maxMobileArtifactBytes)")
+        }
+        guard let artifact = artifactFixtures[artifactId] else {
+            throw AkortBridgeError.notFound(message: "artifact \(artifactId)")
+        }
+        guard artifact.totalBytes <= maxBytes else {
+            throw AkortBridgeError.artifactTooLarge(message: "artifact is \(artifact.totalBytes) bytes; cap is \(maxBytes)")
+        }
+        guard artifact.sha256.caseInsensitiveCompare(expectedSha256) == .orderedSame else {
+            throw AkortBridgeError.conflict(message: "artifact sha256 does not match the expected digest")
+        }
+        return artifact
+    }
+
+    nonisolated public func latestHandoff(threadId: String) -> HandoffNoticeRecord? {
+        if threadId == "thread-atlas-root" {
+            return Self.sampleHandoffNotice
+        }
+        return nil
+    }
+
+    public func switchAgentRoute(agentId: String, target: RouteTargetRecord, applyTiming: ApplyTiming, contextPolicy: ContextPolicy) async -> Bool {
+        !agentId.isEmpty && !target.harnessKey.isEmpty
+    }
+
+    public func restartAgent(agentId: String, contextPolicy: ContextPolicy) async -> Bool {
+        !agentId.isEmpty
+    }
+
+    public func failbackAgent(agentId: String, pinGeneration: UInt64) async -> Bool {
+        !agentId.isEmpty && pinGeneration > 0
+    }
+
+    public func handoffMission(missionId: String, destinationEnvironmentId: String, checkpoint: EntityRefRecord?, handoffFence: UInt64) async -> Bool {
+        !missionId.isEmpty && !destinationEnvironmentId.isEmpty && handoffFence > 0
+    }
+
+    public func fetchDesignGates() async -> [DesignGateRecord] {
+        designGates
+    }
+
+    public func fetchDesignArtifacts() async -> [DesignArtifactRecord] {
+        designArtifacts
+    }
+
+    public func refreshDesignGate(nodeId: String) async -> DesignGateRecord? {
+        if let idx = designGates.firstIndex(where: { $0.nodeId == nodeId }) {
+            let current = designGates[idx]
+            let updated = DesignGateRecord(
+                nodeId: current.nodeId,
+                missionId: current.missionId,
+                state: current.state,
+                artifact: current.artifact,
+                decidedBy: current.decidedBy,
+                reason: current.reason,
+                decidedAtMs: current.decidedAtMs,
+                nodeStructuralRevision: nodeId == "node-map" ? 4 : nil
+            )
+            designGates[idx] = updated
+            return updated
+        }
+        return nil
+    }
+
+    public func approveDesign(nodeId: String, reviewedStructuralRevision: UInt64, artifactRevision: UInt64, contentDigest: String) async -> Bool {
+        guard let gate = designGates.first(where: { $0.nodeId == nodeId }),
+              let structural = gate.nodeStructuralRevision,
+              structural == reviewedStructuralRevision,
+              let artifact = gate.artifact,
+              artifact.revision == artifactRevision,
+              artifact.contentDigest == contentDigest else {
+            return false
+        }
+        updateDesignGate(nodeId: nodeId, state: .approved, decidedBy: "Owner", reason: nil, decidedAtMs: 1_734_101_000_000)
+        return true
+    }
+
+    public func reviseDesign(nodeId: String, reviewedStructuralRevision: UInt64, artifactRevision: UInt64, feedback: String) async -> Bool {
+        guard let gate = designGates.first(where: { $0.nodeId == nodeId }),
+              let structural = gate.nodeStructuralRevision,
+              structural == reviewedStructuralRevision,
+              let artifact = gate.artifact,
+              artifact.revision == artifactRevision,
+              !feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        updateDesignGate(nodeId: nodeId, state: .revise, decidedBy: "Owner", reason: feedback, decidedAtMs: 1_734_101_000_000)
+        return true
+    }
+
+    public func waiveDesignGate(nodeId: String, reviewedStructuralRevision: UInt64, reason: String) async -> Bool {
+        guard let gate = designGates.first(where: { $0.nodeId == nodeId }),
+              let structural = gate.nodeStructuralRevision,
+              structural == reviewedStructuralRevision,
+              !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        updateDesignGate(nodeId: nodeId, state: .waived, decidedBy: "Owner", reason: reason, decidedAtMs: 1_734_101_000_000)
+        return true
+    }
+
+    private func updateDesignGate(nodeId: String, state: DesignGateState, decidedBy: String?, reason: String?, decidedAtMs: Int64?) {
+        guard let idx = designGates.firstIndex(where: { $0.nodeId == nodeId }) else { return }
+        let current = designGates[idx]
+        designGates[idx] = DesignGateRecord(
+            nodeId: current.nodeId,
+            missionId: current.missionId,
+            state: state,
+            artifact: current.artifact,
+            decidedBy: decidedBy,
+            reason: reason,
+            decidedAtMs: decidedAtMs,
+            nodeStructuralRevision: current.nodeStructuralRevision
+        )
+    }
+
+    public func fetchPlanAdoptions() async -> [PlanAdoptionRecord] {
+        planAdoptions
+    }
+
+    public func adoptAgent(nodeId: String, agentId: String) async -> Bool {
+        let adoption = PlanAdoptionRecord(
+            agentId: agentId,
+            nodeId: nodeId,
+            adoptedAtSha: "3ab82c11",
+            dirtySnapshotId: nil,
+            adoptedAtMs: 1_734_102_000_000
+        )
+        if let idx = planAdoptions.firstIndex(where: { $0.nodeId == nodeId }) {
+            planAdoptions[idx] = adoption
+        } else {
+            planAdoptions.append(adoption)
+        }
+        return true
+    }
+
+    public func inspectLane(nodeId: String) async -> LaneInspectionRecord? {
+        guard nodeId == "node-map" || nodeId == "node-location" || nodeId == "node-root" else { return nil }
+        return LaneInspectionRecord(
+            nodeId: nodeId,
+            missionId: "mission-atlas",
+            untriagedCount: nodeId == "node-map" ? 2 : 0,
+            blockingOpenCount: nodeId == "node-map" ? 1 : 0,
+            reviewRounds: nodeId == "node-map" ? 2 : 1,
+            verdict: nodeId == "node-map" ? "Revise" : "Approved",
+            reviewedSha: "3ab82c11",
+            adoption: planAdoptions.first { $0.nodeId == nodeId },
+            nodeStructuralRevision: nodeId == "node-map" ? 5 : 2
+        )
+    }
+
+    public func refreshThreadReadGrants() async -> [ThreadReadGrantRecord] {
+        threadReadGrants
+    }
+
+    public func createThreadReadGrant(threadId: String, granteeId: String, granteeKind: ThreadReadGranteeKind) async -> Bool {
+        guard !threadId.isEmpty, !granteeId.isEmpty else { return false }
+        let missionId = await fetchMissions().first(where: { $0.rootThreadId == threadId })?.id ?? "mission-atlas"
+        let record = ThreadReadGrantRecord(
+            id: "grant-\(UUID().uuidString.lowercased())",
+            revision: 1,
+            threadId: threadId,
+            missionId: missionId,
+            granteeId: granteeId,
+            granteeKind: granteeKind,
+            grantedBy: "principal-owner",
+            createdAtMs: 1_734_103_000_000
+        )
+        threadReadGrants.append(record)
+        return true
+    }
+
+    public func revokeThreadReadGrant(grantId: String) async -> Bool {
+        guard let idx = threadReadGrants.firstIndex(where: { $0.id == grantId }) else { return false }
+        let current = threadReadGrants[idx]
+        threadReadGrants[idx] = ThreadReadGrantRecord(
+            id: current.id,
+            revision: current.revision + 1,
+            threadId: current.threadId,
+            missionId: current.missionId,
+            granteeId: current.granteeId,
+            granteeKind: current.granteeKind,
+            grantedBy: current.grantedBy,
+            createdAtMs: current.createdAtMs,
+            revokedAtMs: 1_734_103_500_000,
+            revokedBy: "principal-owner"
+        )
+        return true
+    }
+
+    public func fetchDelegationEfficiency() async -> DelegationEfficiencyRecord? {
+        DelegationEfficiencyRecord(
+            actualTotalTokens: 184_200,
+            actualInputTokens: 121_400,
+            actualCachedTokens: 64_800,
+            actualCostMicros: 1_820_000,
+            hasCostData: true,
+            pricedSampleCount: 42,
+            totalSampleCount: 42,
+            allSamplesPriced: true,
+            usagePagesComplete: true,
+            activeAgentCount: 4,
+            estimatedSingleThreadTokens: 312_000,
+            estimatedSingleThreadCostMicros: 2_940_000,
+            inputTokenSavingsPct: 27,
+            plannedLaneCount: 3,
+            plannedReviewedCount: 2,
+            plannedFirstPassCount: 2,
+            plannedFirstPassPct: 67,
+            plannedAvgRoundsTenths: 12,
+            adhocLaneCount: 1,
+            adhocReviewedCount: 1,
+            adhocFirstPassCount: 1,
+            adhocFirstPassPct: 100,
+            adhocAvgRoundsTenths: 10,
+            resolvedSpecDecisions: 6,
+            openSpecDecisions: 1,
+            precodeSpecCatches: 3,
+            deltaReviewSaves: 2,
+            fileLockCollisions: 0
+        )
+    }
+
+    public func fetchMissionRoiSummaries() async -> [MissionRoiSummaryRecord] {
+        [
+            MissionRoiSummaryRecord(
+                missionId: "mission-atlas",
+                observedCostMicros: 1_820_000,
+                coordinatorCostMicros: 420_000,
+                routingSavingsMicros: 610_000,
+                contextCounterfactualLowMicros: 2_100_000,
+                contextCounterfactualMidMicros: 2_450_000,
+                contextCounterfactualHighMicros: 2_900_000,
+                compactionsObserved: 2,
+                compactionsAvoided200k: 1,
+                specCatches: 3,
+                specSpendMicros: 140_000,
+                repoMedianFixRoundMicros: 280_000,
+                repoFixRoundSampleCount: 12,
+                pairedDeltaReviewSavingsPct: 18.5,
+                fileLockConflictsPrevented: 0,
+                pairedCostMicros: 1_610_000
+            )
+        ]
+    }
+
+    public func refreshMissionRoi(missionId: String) async -> MissionRoiSummaryRecord? {
+        let all = await fetchMissionRoiSummaries()
+        if let match = all.first(where: { $0.missionId == missionId }) { return match }
+        return MissionRoiSummaryRecord(
+            missionId: missionId,
+            observedCostMicros: 0,
+            coordinatorCostMicros: 0,
+            routingSavingsMicros: 0,
+            contextCounterfactualLowMicros: 0,
+            contextCounterfactualMidMicros: 0,
+            contextCounterfactualHighMicros: 0,
+            compactionsObserved: 0,
+            compactionsAvoided200k: 0,
+            specCatches: 0,
+            specSpendMicros: 0,
+            repoMedianFixRoundMicros: nil,
+            repoFixRoundSampleCount: 0,
+            pairedDeltaReviewSavingsPct: nil,
+            fileLockConflictsPrevented: 0,
+            pairedCostMicros: 0
+        )
+    }
+
+    public func refreshDocs(projectId: String, kind: DocKind?) async -> [DocMetaRecord] {
+        _ = projectId
+        if let kind {
+            return docsCatalog.filter { $0.kind == kind }
+        }
+        return docsCatalog
+    }
+
+    public func searchDocs(projectId: String, query: String, kind: DocKind?) async -> [DocSectionHitRecord] {
+        _ = projectId
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let matches = docsCatalog.filter { doc in
+            if let kind, doc.kind != kind { return false }
+            guard !needle.isEmpty else { return true }
+            return doc.title.lowercased().contains(needle)
+                || doc.summary.lowercased().contains(needle)
+                || doc.tags.contains { $0.lowercased().contains(needle) }
+        }
+        return matches.map { doc in
+            DocSectionHitRecord(
+                docId: doc.id,
+                relPath: doc.relPath,
+                heading: doc.title,
+                snippet: doc.summary,
+                score: 1.0,
+                sectionSlug: doc.id,
+                tokenEstimate: doc.tokenEstimate
+            )
+        }
+    }
+
+    public func readDoc(projectId: String, docId: String, tocOnly: Bool, section: String?) async -> DocReadResultRecord? {
+        _ = projectId
+        _ = section
+        guard let meta = docsCatalog.first(where: { $0.id == docId }) else { return nil }
+        let toc = [
+            DocTocEntryRecord(heading: meta.title, level: 1, tokenEstimate: meta.tokenEstimate),
+            DocTocEntryRecord(heading: "Invariants", level: 2, tokenEstimate: 120)
+        ]
+        let content: DocContent = tocOnly ? .toc(toc) : .body("# \(meta.title)\n\n\(meta.summary)")
+        return DocReadResultRecord(meta: meta, content: content)
+    }
+
+    public func refreshStaleDocs(projectId: String) async -> [DocMetaRecord] {
+        _ = projectId
+        return docsCatalog.filter(\.stale)
+    }
+
+    public func refreshUpdateStatus() async -> UpdateStatusRecord? {
+        updateStatus
+    }
+
+    public func checkForUpdate(manifestUrl: String?) async -> Bool {
+        guard var current = updateStatus else { return false }
+        let candidate = UpdateCandidateRecord(
+            version: "0.9.1",
+            sourceSha: "5a4c2d10",
+            minSchemaVersion: 4,
+            target: "ios",
+            sha256: "9c1f7e2b",
+            sizeBytes: 18_400_000,
+            changelog: "Fixes tile diff reconnect telemetry.",
+            url: manifestUrl ?? "https://updates.akort.dev/ios/0.9.1"
+        )
+        current = UpdateStatusRecord(
+            currentVersion: current.currentVersion,
+            currentSourceSha: current.currentSourceSha,
+            phase: .available,
+            policy: current.policy,
+            available: candidate,
+            staged: current.staged,
+            progress: current.progress,
+            lastError: nil,
+            lastCheckedAtMs: 1_734_104_000_000,
+            activeUpdateId: nil,
+            pendingTarget: current.pendingTarget
+        )
+        updateStatus = current
+        return true
+    }
+
+    public func stageUpdate(version: String) async -> Bool {
+        guard var current = updateStatus, let candidate = current.available, candidate.version == version else { return false }
+        current = UpdateStatusRecord(
+            currentVersion: current.currentVersion,
+            currentSourceSha: current.currentSourceSha,
+            phase: .staged,
+            policy: current.policy,
+            available: candidate,
+            staged: candidate,
+            progress: UpdateProgressRecord(downloadedBytes: candidate.sizeBytes, totalBytes: candidate.sizeBytes),
+            lastError: nil,
+            lastCheckedAtMs: current.lastCheckedAtMs,
+            activeUpdateId: "upd-\(version)",
+            pendingTarget: current.pendingTarget
+        )
+        updateStatus = current
+        return true
+    }
+
+    public func applyUpdate(version: String, target: UpdateApplyTarget?, drainMode: UpdateDrainMode?, graceSecs: UInt32?) async -> Bool {
+        guard var current = updateStatus, let staged = current.staged, staged.version == version else { return false }
+        current = UpdateStatusRecord(
+            currentVersion: current.currentVersion,
+            currentSourceSha: current.currentSourceSha,
+            phase: .applying,
+            policy: current.policy,
+            available: current.available,
+            staged: staged,
+            progress: current.progress,
+            lastError: nil,
+            lastCheckedAtMs: current.lastCheckedAtMs,
+            activeUpdateId: current.activeUpdateId,
+            pendingTarget: target ?? current.pendingTarget
+        )
+        _ = drainMode
+        _ = graceSecs
+        updateStatus = current
+        return true
+    }
+
+    public func cancelUpdate(version: String?) async -> Bool {
+        guard var current = updateStatus else { return false }
+        if let version, current.activeUpdateId != "upd-\(version)", current.staged?.version != version, current.available?.version != version {
+            return false
+        }
+        current = UpdateStatusRecord(
+            currentVersion: current.currentVersion,
+            currentSourceSha: current.currentSourceSha,
+            phase: .idle,
+            policy: current.policy,
+            available: current.available,
+            staged: nil,
+            progress: nil,
+            lastError: nil,
+            lastCheckedAtMs: current.lastCheckedAtMs,
+            activeUpdateId: nil,
+            pendingTarget: nil
+        )
+        updateStatus = current
+        return true
+    }
+
+    public func saveUpdatePolicy(_ policy: UpdatePolicyRecord) async -> Bool {
+        guard var current = updateStatus else { return false }
+        current = UpdateStatusRecord(
+            currentVersion: current.currentVersion,
+            currentSourceSha: current.currentSourceSha,
+            phase: current.phase,
+            policy: policy,
+            available: current.available,
+            staged: current.staged,
+            progress: current.progress,
+            lastError: current.lastError,
+            lastCheckedAtMs: current.lastCheckedAtMs,
+            activeUpdateId: current.activeUpdateId,
+            pendingTarget: current.pendingTarget
+        )
+        updateStatus = current
+        return true
+    }
+
+    public func cancelOutboxEntry(clientRequestId: String) async -> Bool {
+        let before = outbox.count
+        outbox.removeAll { $0.clientRequestId == clientRequestId }
+        return outbox.count != before
+    }
+
+    public func editOutboxEntry(clientRequestId: String, newBody: String) async -> PendingOutboxItem? {
+        let trimmed = newBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = outbox.firstIndex(where: { $0.clientRequestId == clientRequestId }) else { return nil }
+        let current = outbox[idx]
+        let updated = PendingOutboxItem(
+            clientRequestId: current.clientRequestId,
+            threadId: current.threadId,
+            body: trimmed,
+            createdAtLabel: current.createdAtLabel,
+            environmentId: current.environmentId,
+            deviceId: current.deviceId
+        )
+        outbox[idx] = updated
+        return updated
+    }
+
+    public func flushOutbox() async -> [PendingOutboxItem] {
+        let flushed = outbox
+        outbox = []
+        return flushed
+    }
+
+    public func listPairedHosts() async -> [PairedHostRecord] {
+        pairedHosts
+    }
+
+    public func beginPairingQr(qrText: String, address: String) async -> PendingPairingRecord? {
+        guard !qrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return makePendingPairing(address: address.isEmpty ? nil : address)
+    }
+
+    public func beginPairingTyped(address: String, code: String) async -> PendingPairingRecord? {
+        guard !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return makePendingPairing(address: address)
+    }
+
+    private func makePendingPairing(address: String?) -> PendingPairingRecord {
+        let pending = PendingPairingRecord(
+            pendingId: "pending-\(UUID().uuidString.lowercased())",
+            envId: "env-studio",
+            address: address,
+            deviceId: "ios-local",
+            deviceFingerprint: "devfp-ios-local",
+            originFingerprint: "origfp-studio",
+            spkiFingerprint: "spki-studio",
+            grantedScopes: ["read", "act"],
+            offerExpiresAtMs: 1_734_104_300_000,
+            confirmByMs: 1_734_104_600_000
+        )
+        pendingPairings[pending.pendingId] = pending
+        return pending
+    }
+
+    public func confirmPairing(pendingId: String) async -> PairedHostRecord? {
+        guard let pending = pendingPairings.removeValue(forKey: pendingId) else { return nil }
+        let host = PairedHostRecord(
+            envId: pending.envId,
+            address: pending.address,
+            deviceId: pending.deviceId,
+            deviceFingerprint: pending.deviceFingerprint,
+            originFingerprint: pending.originFingerprint,
+            spkiFingerprint: pending.spkiFingerprint,
+            scopes: pending.grantedScopes,
+            pairedAtMs: 1_734_104_100_000,
+            status: .ready,
+            modes: HostModesRecord(
+                directEndpoint: pending.address,
+                order: [.direct],
+                hops: pending.address.map { [RouteHopRecord(kind: .directTls, endpoint: $0)] } ?? []
+            ),
+            retiredIntentCount: 0
+        )
+        if let idx = pairedHosts.firstIndex(where: { $0.envId == host.envId }) {
+            pairedHosts[idx] = host
+        } else {
+            pairedHosts.append(host)
+        }
+        return host
+    }
+
+    public func rejectPairing(pendingId: String) async -> Bool {
+        pendingPairings.removeValue(forKey: pendingId) != nil || pendingId.hasPrefix("pending-")
+    }
+
+    public func forgetHost(envId: String) async -> Bool {
+        let before = pairedHosts.count
+        pairedHosts.removeAll { $0.envId == envId }
+        return pairedHosts.count != before
+    }
+
+    public func enableCoordination(envId: String, coordinationUrl: String) async -> HostModesRecord? {
+        guard let idx = pairedHosts.firstIndex(where: { $0.envId == envId }) else { return nil }
+        let current = pairedHosts[idx]
+        var order = current.modes.order
+        if !order.contains(.coordination) {
+            order.append(.coordination)
+        }
+        let modes = HostModesRecord(
+            directEndpoint: current.modes.directEndpoint,
+            coordinationUrl: coordinationUrl,
+            publicEndpoint: current.modes.publicEndpoint,
+            publicAllowedCidrs: current.modes.publicAllowedCidrs,
+            publicAllowsAnyAddress: current.modes.publicAllowsAnyAddress,
+            order: order,
+            hops: current.modes.hops + [RouteHopRecord(kind: .coord, endpoint: coordinationUrl)]
+        )
+        pairedHosts[idx] = current.withModes(modes)
+        return modes
+    }
+
+    public func disableCoordination(envId: String) async -> HostModesRecord? {
+        guard let idx = pairedHosts.firstIndex(where: { $0.envId == envId }) else { return nil }
+        let current = pairedHosts[idx]
+        let modes = HostModesRecord(
+            directEndpoint: current.modes.directEndpoint,
+            coordinationUrl: nil,
+            publicEndpoint: current.modes.publicEndpoint,
+            publicAllowedCidrs: current.modes.publicAllowedCidrs,
+            publicAllowsAnyAddress: current.modes.publicAllowsAnyAddress,
+            order: current.modes.order.filter { $0 != .coordination },
+            hops: current.modes.hops.filter { $0.kind != .coord }
+        )
+        pairedHosts[idx] = current.withModes(modes)
+        return modes
+    }
+
+    public func enableDirectPublic(envId: String, endpoint: String, allowedCidrs: [String], riskAcknowledged: Bool) async -> HostModesRecord? {
+        guard let idx = pairedHosts.firstIndex(where: { $0.envId == envId }),
+              !endpoint.isEmpty,
+              !allowedCidrs.isEmpty,
+              riskAcknowledged else { return nil }
+        let current = pairedHosts[idx]
+        var order = current.modes.order
+        if !order.contains(.directPublic) {
+            order.append(.directPublic)
+        }
+        let allowsAny = allowedCidrs.contains("0.0.0.0/0") || allowedCidrs.contains("::/0")
+        let modes = HostModesRecord(
+            directEndpoint: current.modes.directEndpoint,
+            coordinationUrl: current.modes.coordinationUrl,
+            publicEndpoint: endpoint,
+            publicAllowedCidrs: allowedCidrs,
+            publicAllowsAnyAddress: allowsAny,
+            order: order,
+            hops: current.modes.hops + [RouteHopRecord(kind: .directTls, endpoint: endpoint)]
+        )
+        pairedHosts[idx] = current.withModes(modes)
+        return modes
+    }
+
+    public func disableDirectPublic(envId: String) async -> HostModesRecord? {
+        guard let idx = pairedHosts.firstIndex(where: { $0.envId == envId }) else { return nil }
+        let current = pairedHosts[idx]
+        let modes = HostModesRecord(
+            directEndpoint: current.modes.directEndpoint,
+            coordinationUrl: current.modes.coordinationUrl,
+            publicEndpoint: nil,
+            publicAllowedCidrs: [],
+            publicAllowsAnyAddress: false,
+            order: current.modes.order.filter { $0 != .directPublic },
+            hops: current.modes.hops
+        )
+        pairedHosts[idx] = current.withModes(modes)
+        return modes
+    }
+
+    public func setRouteOrder(envId: String, order: [RouteMode]) async -> HostModesRecord? {
+        guard let idx = pairedHosts.firstIndex(where: { $0.envId == envId }) else { return nil }
+        let current = pairedHosts[idx]
+        let modes = HostModesRecord(
+            directEndpoint: current.modes.directEndpoint,
+            coordinationUrl: current.modes.coordinationUrl,
+            publicEndpoint: current.modes.publicEndpoint,
+            publicAllowedCidrs: current.modes.publicAllowedCidrs,
+            publicAllowsAnyAddress: current.modes.publicAllowsAnyAddress,
+            order: order,
+            hops: current.modes.hops
+        )
+        pairedHosts[idx] = current.withModes(modes)
+        return modes
+    }
+
+    public func discardRetiredIntents(envId: String, clientRequestIds: [String]) async -> UInt64 {
+        _ = envId
+        _ = clientRequestIds
+        return 0
+    }
+
+    private static let knownRequestIds: Set<String> = [
+        "req-atlas-refresh",
+        "req-beacon-ci-92",
+        "req-cedar-grant",
+        "req-atlas-scarce-model",
+        "req-atlas-browser-origin"
+    ]
+}
+
+private final class WeakStoreRef: @unchecked Sendable {
+    weak var value: AkortMobileStore?
+
+    init(_ value: AkortMobileStore) {
+        self.value = value
     }
 }
 
 @MainActor
 @Observable
 public final class AkortMobileStore {
-    public let backendMode: BackendMode
+    public private(set) var backendMode: BackendMode
     private let client: any AkortMobileClient
+    @ObservationIgnored private var resumeKeysByGroup: [String: String] = [:]
+    private static let maxResumeGroupSize = 100
+    private static let maxOutcomePages = 64
+    @ObservationIgnored private var isApplyingLiveChange = false
+    @ObservationIgnored private var hasPendingLiveChange = false
 
     public var missions: [MissionRow] = []
     public var messagesByThread: [String: [ThreadMessage]] = [:]
@@ -792,6 +3494,25 @@ public final class AkortMobileStore {
     public var selectedMissionId: String? = "mission-atlas"
     public var isEnvironmentDisconnected: Bool = false
 
+    public var accountSources: [AccountSourceRecord] = []
+    public var modelApprovalPolicies: [ModelApprovalPolicyRecord] = []
+    public var tabBindings: [BrowserTabBindingRecord] = []
+    public var designGates: [DesignGateRecord] = []
+    public var designArtifacts: [DesignArtifactRecord] = []
+    public var planAdoptions: [PlanAdoptionRecord] = []
+    public var threadReadGrants: [ThreadReadGrantRecord] = []
+    public var delegationEfficiency: DelegationEfficiencyRecord?
+    public var missionRoiSummaries: [String: MissionRoiSummaryRecord] = [:]
+    public var docsIndex: [DocMetaRecord] = []
+    public var staleDocs: [DocMetaRecord] = []
+    public var updateStatus: UpdateStatusRecord?
+    public var pairedHosts: [PairedHostRecord] = []
+    public var pendingPairing: PendingPairingRecord?
+    public var staleCollections: Set<String> = []
+    public var lastBridgeError: String? = nil
+    public var selectedNodeId: String? = nil
+    public private(set) var focusedThreadId: String?
+
     public var confirmedRecoveryBannerCount: UInt32 {
         guard !isRecoveryBannerDismissed, let batch = recoveryBatch, batch.unresolvedCount > 0 else {
             return 0
@@ -802,9 +3523,58 @@ public final class AkortMobileStore {
     public init(client: any AkortMobileClient = ShadowAkortMobileClient()) {
         self.client = client
         self.backendMode = client.mode
+        let ref = WeakStoreRef(self)
+        client.setChangeHandler {
+            Task { @MainActor in
+                await ref.value?.handleLiveChange()
+            }
+        }
+    }
+
+    public static func makePaired(
+        storageDir: String?,
+        deviceId: String,
+        principalId: String,
+        deviceLabel: String,
+        initialEnvId: String? = nil
+    ) -> AkortMobileStore {
+        #if canImport(AkortMobileFFI)
+        if let client = FfiAkortMobileClient.connectPaired(
+            storageDir: storageDir,
+            deviceId: deviceId,
+            principalId: principalId,
+            deviceLabel: deviceLabel,
+            initialEnvId: initialEnvId
+        ) {
+            return AkortMobileStore(client: client)
+        }
+        #endif
+        return AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
+    }
+
+    public static func make(
+        mode: BackendMode,
+        environmentId: String = "env-studio",
+        principalId: String = "principal-ios",
+        deviceId: String = "ios-local",
+        storageDir: String? = nil
+    ) -> AkortMobileStore {
+        #if canImport(AkortMobileFFI)
+        if let client = FfiAkortMobileClient.connect(
+            mode: mode,
+            environmentId: environmentId,
+            principalId: principalId,
+            deviceId: deviceId,
+            storageDir: storageDir
+        ) {
+            return AkortMobileStore(client: client)
+        }
+        #endif
+        return AkortMobileStore(client: ShadowAkortMobileClient(mode: mode))
     }
 
     public func bootstrap() async {
+        await client.refreshSnapshot()
         async let m = client.fetchMissions()
         async let n = client.fetchNeedsYou()
         async let env = client.fetchMachines()
@@ -812,24 +3582,190 @@ public final class AkortMobileStore {
         async let acc = client.fetchAccounts()
         async let pol = client.fetchFallbackPolicy()
         async let rec = client.fetchRecoveryBatch()
+        async let srcs = client.refreshAccountSources()
+        async let approvalPolicies = client.fetchModelApprovalPolicies()
+        async let tabs = client.refreshTabBindings()
+        async let gates = client.fetchDesignGates()
+        async let artifacts = client.fetchDesignArtifacts()
+        async let adoptions = client.fetchPlanAdoptions()
+        async let grants = client.refreshThreadReadGrants()
+        async let efficiency = client.fetchDelegationEfficiency()
+        async let roi = client.fetchMissionRoiSummaries()
+        async let upd = client.refreshUpdateStatus()
+        async let queued = client.fetchOutbox()
 
         missions = await m
         needsYouItems = await n
         machines = await env
         capabilities = await cap
         accounts = await acc
-        fallbackPolicy = await pol
+        let fetchedPolicy = await pol
+        fallbackPolicy = mergeFallbackPolicy(current: fallbackPolicy, incoming: fetchedPolicy)
+        accountSources = await srcs
+        modelApprovalPolicies = await approvalPolicies
+        tabBindings = await tabs
+        designGates = await gates
+        designArtifacts = await artifacts
+        planAdoptions = await adoptions
+        threadReadGrants = await grants
+        delegationEfficiency = await efficiency
+        var roiMap: [String: MissionRoiSummaryRecord] = [:]
+        for summary in await roi {
+            roiMap[summary.missionId] = summary
+        }
+        missionRoiSummaries = roiMap
+        updateStatus = await upd
+        pendingOutbox = await queued
+        pairedHosts = await client.listPairedHosts()
         if let batch = await rec {
             applyConfirmedRecoveryBatch(batch)
-            let page = await client.listRecoveryLeads(recoveryId: batch.recoveryId, pageToken: nil)
-            recoveryLeads = page.leads
+            recoveryLeads = await loadAllRecoveryLeads(recoveryId: batch.recoveryId)
         }
-        if let selected = selectedMissionId {
-            treeNodes = await client.fetchTreeNodes(missionId: selected)
+        let knownSelection = selectedMissionId.flatMap { id in missions.contains(where: { $0.id == id }) ? id : nil }
+        let missionId = knownSelection ?? missions.first?.id
+        if let missionId {
+            await selectMission(missionId)
         }
         if let rootThread = missions.first?.rootThreadId {
-            messagesByThread[rootThread] = await client.fetchThreadMessages(threadId: rootThread)
+            await openThread(threadId: rootThread)
         }
+        syncDiagnostics()
+    }
+
+    public func selectMission(_ missionId: String) async {
+        if let previous = selectedMissionId, previous != missionId {
+            await client.closeMissionTree(missionId: previous)
+        }
+        selectedMissionId = missionId
+        await client.openMissionTree(missionId: missionId)
+        treeNodes = await client.fetchTreeNodes(missionId: missionId)
+        syncDiagnostics()
+    }
+
+    public func openThread(threadId: String) async {
+        if let previous = focusedThreadId, previous != threadId {
+            await client.closeThread(threadId: previous)
+        }
+        focusedThreadId = threadId
+        await client.openThread(threadId: threadId)
+        messagesByThread[threadId] = await client.fetchThreadMessages(threadId: threadId)
+        syncDiagnostics()
+    }
+
+    public func closeThread(threadId: String) async {
+        guard focusedThreadId == threadId else { return }
+        focusedThreadId = nil
+        await client.closeThread(threadId: threadId)
+    }
+
+    public func connectHost(envId: String) async {
+        if await client.connectHost(envId: envId) {
+            adoptHostSwitch()
+            await bootstrap()
+        }
+        syncDiagnostics()
+    }
+
+    public func selectHost(envId: String) async {
+        if await client.selectHost(envId: envId) {
+            adoptHostSwitch()
+            await bootstrap()
+        }
+        syncDiagnostics()
+    }
+
+    public func refreshHarnessCapabilities(harnessKey: String) async {
+        if let row = await client.refreshHarnessCapabilities(harnessKey: harnessKey) {
+            if let idx = capabilities.firstIndex(where: { $0.id == row.id }) {
+                capabilities[idx] = row
+            } else {
+                capabilities.append(row)
+            }
+        }
+        syncDiagnostics()
+    }
+
+    private func adoptHostSwitch() {
+        backendMode = client.mode
+        messagesByThread = [:]
+        treeNodes = []
+        focusedThreadId = nil
+        recoveryBatch = nil
+        recoveryLeads = []
+        recoveryOutcomesByLead = [:]
+        resumeKeysByGroup = [:]
+        fallbackPolicy = nil
+    }
+
+    private func mergeFallbackPolicy(current: FallbackPolicy?, incoming: FallbackPolicy?) -> FallbackPolicy? {
+        guard let incoming else { return current }
+        if let current, current.id == incoming.id, incoming.revision < current.revision {
+            return current
+        }
+        return incoming
+    }
+
+    private func handleLiveChange() async {
+        guard !isApplyingLiveChange else {
+            hasPendingLiveChange = true
+            return
+        }
+        isApplyingLiveChange = true
+        defer { isApplyingLiveChange = false }
+        repeat {
+            hasPendingLiveChange = false
+            await applyLiveSnapshot()
+        } while hasPendingLiveChange
+    }
+
+    private func applyLiveSnapshot() async {
+        missions = await client.fetchMissions()
+        needsYouItems = await client.fetchNeedsYou()
+        accounts = await client.fetchAccounts()
+        capabilities = await client.fetchCapabilities()
+        let livePolicy = await client.fetchFallbackPolicy()
+        fallbackPolicy = mergeFallbackPolicy(current: fallbackPolicy, incoming: livePolicy)
+        pendingOutbox = await client.fetchOutbox()
+        if let batch = await client.fetchRecoveryBatch() {
+            applyConfirmedRecoveryBatch(batch)
+        }
+        if let missionId = selectedMissionId {
+            treeNodes = await client.fetchTreeNodes(missionId: missionId)
+        }
+        if let threadId = focusedThreadId {
+            messagesByThread[threadId] = await client.fetchThreadMessages(threadId: threadId)
+        }
+        syncDiagnostics()
+    }
+
+    private func loadAllRecoveryLeads(recoveryId: String) async -> [RecoveryLeadEntry] {
+        var leads: [RecoveryLeadEntry] = []
+        var token: String? = nil
+        var seenTokens: Set<String> = []
+        while true {
+            let page = await client.listRecoveryLeads(recoveryId: recoveryId, pageToken: token)
+            leads.append(contentsOf: page.leads)
+            guard page.pageInfo.hasMore,
+                  let next = page.pageInfo.nextPageToken,
+                  seenTokens.insert(next).inserted else { break }
+            token = next
+        }
+        return leads
+    }
+
+    static func makeIdempotencyKey() -> String {
+        let ms = UInt64(max(0, Date().timeIntervalSince1970 * 1000))
+        var bytes = (0..<16).map { _ in UInt8.random(in: 0...255) }
+        for i in 0..<6 {
+            bytes[i] = UInt8((ms >> UInt64(8 * (5 - i))) & 0xff)
+        }
+        bytes[6] = (bytes[6] & 0x0f) | 0x70
+        bytes[8] = (bytes[8] & 0x3f) | 0x80
+        let uuid = UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+        return uuid.uuidString.lowercased()
     }
 
     public func applyConfirmedRecoveryBatch(_ incoming: RecoveryBatch) {
@@ -856,27 +3792,52 @@ public final class AkortMobileStore {
         isResumingRecovery = true
         defer { isResumingRecovery = false }
 
-        let page = await client.listRecoveryLeads(recoveryId: batch.recoveryId, pageToken: nil)
-        recoveryLeads = page.leads
-        let eligibleIds = page.leads
+        let leads = await loadAllRecoveryLeads(recoveryId: batch.recoveryId)
+        recoveryLeads = leads
+        let eligibleIds = leads
             .filter { $0.unresolved && $0.eligible }
             .map(\.leadId)
             .sorted()
         guard !eligibleIds.isEmpty else { return }
 
-        let key = UUID().uuidString.lowercased()
-        let response = await client.resumeAll(
-            recoveryId: batch.recoveryId,
-            leadIds: eligibleIds,
-            idempotencyKey: key
-        )
-        mergeRecoveryAttemptResponse(response)
+        let groups = stride(from: 0, to: eligibleIds.count, by: Self.maxResumeGroupSize).map {
+            Array(eligibleIds[$0..<min($0 + Self.maxResumeGroupSize, eligibleIds.count)])
+        }
+        for group in groups {
+            let groupKey = "\(batch.recoveryId):\(group.joined(separator: ","))"
+            let idempotencyKey = resumeKeysByGroup[groupKey] ?? Self.makeIdempotencyKey()
+            resumeKeysByGroup[groupKey] = idempotencyKey
+            let response = await client.resumeAll(
+                recoveryId: batch.recoveryId,
+                leadIds: group,
+                idempotencyKey: idempotencyKey
+            )
+            let confirmed = !(response.outcomes.isEmpty && client.lastError != nil)
+            mergeRecoveryAttemptResponse(response)
+            var page = response
+            var drainedPages = 0
+            while page.pageInfo.hasMore,
+                  let nextToken = page.pageInfo.nextPageToken,
+                  !nextToken.isEmpty,
+                  drainedPages < Self.maxOutcomePages {
+                page = await client.listRecoveryOutcomes(
+                    recoveryId: batch.recoveryId,
+                    idempotencyKey: idempotencyKey,
+                    pageToken: nextToken
+                )
+                mergeRecoveryAttemptResponse(page)
+                drainedPages += 1
+            }
+            if confirmed {
+                resumeKeysByGroup[groupKey] = nil
+            }
+        }
 
         if let refreshed = await client.fetchRecoveryBatch() {
             applyConfirmedRecoveryBatch(refreshed)
         }
-        let refreshedLeads = await client.listRecoveryLeads(recoveryId: batch.recoveryId, pageToken: nil)
-        recoveryLeads = refreshedLeads.leads
+        recoveryLeads = await loadAllRecoveryLeads(recoveryId: batch.recoveryId)
+        syncDiagnostics()
     }
 
     public func dismissRecoveryBanner() {
@@ -886,38 +3847,103 @@ public final class AkortMobileStore {
     public func queueMessage(threadId: String, text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        guard let shadow = client as? ShadowAkortMobileClient else {
+            Task { await queueMessageAsync(threadId: threadId, text: text) }
+            return
+        }
         if isEnvironmentDisconnected {
-            pendingOutbox.append(
-                PendingOutboxItem(
-                    clientRequestId: UUID().uuidString.lowercased(),
-                    threadId: threadId,
-                    body: trimmed,
-                    createdAtLabel: "Pending on this device"
-                )
+            let item = PendingOutboxItem(
+                clientRequestId: UUID().uuidString.lowercased(),
+                threadId: threadId,
+                body: trimmed,
+                createdAtLabel: "Pending on this device"
             )
+            pendingOutbox.append(item)
+            Task { await shadow.recordLocalOutbox(item) }
         } else {
-            var list = messagesByThread[threadId] ?? []
-            list.append(
-                ThreadMessage(
-                    id: UUID().uuidString.lowercased(),
-                    author: "You",
-                    roleBadge: "Queued",
-                    body: trimmed,
-                    timestamp: "Now",
-                    isDecision: false,
-                    isError: false,
-                    spawnSubtreeNodeId: nil,
-                    spawnLabel: nil
-                )
+            let message = ThreadMessage(
+                id: UUID().uuidString.lowercased(),
+                author: "You",
+                roleBadge: "Queued",
+                body: trimmed,
+                timestamp: "Now",
+                isDecision: false,
+                isError: false,
+                spawnSubtreeNodeId: nil,
+                spawnLabel: nil
             )
-            messagesByThread[threadId] = list
+            messagesByThread[threadId, default: []].append(message)
+            Task { await shadow.recordLocalMessage(message, threadId: threadId) }
         }
         draftsByThread[threadId] = ""
     }
 
+    public func queueMessageAsync(threadId: String, text: String) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let shadow = client as? ShadowAkortMobileClient {
+            await shadow.setOffline(isEnvironmentDisconnected)
+        }
+        do {
+            let receipt = try await client.queueMessage(threadId: threadId, text: trimmed)
+            guard receipt.phase.isSuccess else {
+                syncDiagnostics()
+                lastBridgeError = receipt.failureMessage
+                return
+            }
+            if draftsByThread[threadId]?.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
+                draftsByThread[threadId] = ""
+            }
+            pendingOutbox = await client.fetchOutbox()
+            messagesByThread[threadId] = await client.fetchThreadMessages(threadId: threadId)
+            syncDiagnostics()
+        } catch {
+            syncDiagnostics()
+            lastBridgeError = error.localizedDescription
+        }
+    }
+
     public func submitNeedsYouAnswer(requestId: String, answer: String) {
         guard !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !isEnvironmentDisconnected else {
+            lastBridgeError = Self.offlineAnswerMessage
+            return
+        }
+        guard let shadow = client as? ShadowAkortMobileClient else {
+            Task { await submitNeedsYouAnswerAsync(requestId: requestId, answer: answer) }
+            return
+        }
+        guard needsYouItems.contains(where: { $0.requestId == requestId && $0.desktopOutcome == nil }) else { return }
         needsYouItems.removeAll { $0.requestId == requestId && $0.desktopOutcome == nil }
+        Task { await shadow.recordLocalAnswer(requestId: requestId) }
+    }
+
+    public func submitNeedsYouAnswerAsync(requestId: String, answer: String) async {
+        let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !isEnvironmentDisconnected else {
+            lastBridgeError = Self.offlineAnswerMessage
+            return
+        }
+        let item = needsYouItems.first(where: { $0.requestId == requestId })
+        let option = item?.options.first(where: { $0.id == trimmed || $0.label == trimmed })
+        do {
+            let receipt = try await client.answerRequest(requestId: requestId, answer: trimmed, optionKey: option?.id)
+            guard receipt.phase.isSuccess else {
+                syncDiagnostics()
+                lastBridgeError = receipt.failureMessage
+                return
+            }
+            needsYouItems = await client.fetchNeedsYou()
+            syncDiagnostics()
+        } catch {
+            syncDiagnostics()
+            lastBridgeError = error.localizedDescription
+        }
+    }
+
+    private static var offlineAnswerMessage: String {
+        String(localized: "This host is offline. Answer again once it reconnects.")
     }
 
     public func updateAccountStatus(
@@ -940,7 +3966,2597 @@ public final class AkortMobileStore {
     }
 
     public func saveFallbackPolicy(_ policy: FallbackPolicy) async {
-        let saved = await client.setFallbackPolicy(policy)
-        fallbackPolicy = saved
+        do {
+            fallbackPolicy = try await client.setFallbackPolicy(policy)
+            syncDiagnostics()
+        } catch {
+            syncDiagnostics()
+            lastBridgeError = error.localizedDescription
+        }
+    }
+
+    private func syncDiagnostics() {
+        staleCollections = client.staleCollections
+        lastBridgeError = client.lastError
+    }
+
+    public func refreshAccountSources() async {
+        accountSources = await client.refreshAccountSources()
+        syncDiagnostics()
+    }
+
+    public func addAccountSource(_ input: AccountSourceInput) async {
+        if let added = await client.addAccountSource(input) {
+            accountSources.removeAll { $0.id == added.id }
+            accountSources.append(added)
+            accountSources.sort { $0.priority < $1.priority }
+        }
+        syncDiagnostics()
+    }
+
+    public func updateAccountSource(_ input: AccountSourceInput) async {
+        if let updated = await client.updateAccountSource(input),
+           let idx = accountSources.firstIndex(where: { $0.id == updated.id }) {
+            accountSources[idx] = updated
+        }
+        syncDiagnostics()
+    }
+
+    public func setAccountSourceEnabled(sourceId: String, enabled: Bool) async {
+        if let updated = await client.setAccountSourceEnabled(sourceId: sourceId, enabled: enabled),
+           let idx = accountSources.firstIndex(where: { $0.id == updated.id }) {
+            accountSources[idx] = updated
+        }
+        syncDiagnostics()
+    }
+
+    public func removeAccountSource(sourceId: String) async {
+        if await client.removeAccountSource(sourceId: sourceId) {
+            accountSources.removeAll { $0.id == sourceId }
+            let refreshed = await client.refreshAccountSources()
+            if client.lastError == nil {
+                accountSources = refreshed
+            }
+        }
+        syncDiagnostics()
+    }
+
+    public func reorderAccountSources(harnessKey: String, sourceIds: [String]) async {
+        accountSources = await client.reorderAccountSources(harnessKey: harnessKey, sourceIds: sourceIds)
+        syncDiagnostics()
+    }
+
+    public func approveModel(requestId: String, binding: ModelApprovalBindingRecord) async {
+        if await client.approveModel(requestId: requestId, binding: binding) {
+            needsYouItems.removeAll { $0.requestId == requestId && $0.desktopOutcome == nil }
+        }
+        syncDiagnostics()
+    }
+
+    public func denyModel(requestId: String) async {
+        if await client.denyModel(requestId: requestId) {
+            needsYouItems.removeAll { $0.requestId == requestId && $0.desktopOutcome == nil }
+        }
+        syncDiagnostics()
+    }
+
+    public func fetchModelApprovalPolicy(roleKey: String, modelKey: String) async -> ModelApprovalPolicyRecord? {
+        let policy = await client.fetchModelApprovalPolicy(roleKey: roleKey, modelKey: modelKey)
+        syncDiagnostics()
+        return policy
+    }
+
+    public func saveModelApprovalPolicy(_ policy: ModelApprovalPolicyRecord) async {
+        if let saved = await client.saveModelApprovalPolicy(policy) {
+            if let idx = modelApprovalPolicies.firstIndex(where: { $0.roleKey == saved.roleKey && $0.modelKey == saved.modelKey }) {
+                modelApprovalPolicies[idx] = saved
+            } else {
+                modelApprovalPolicies.append(saved)
+            }
+        }
+        syncDiagnostics()
+    }
+
+    public func answerBrowserOriginApproval(requestId: String, decision: ApprovalDecision) async {
+        if await client.answerBrowserOriginApproval(requestId: requestId, decision: decision) {
+            needsYouItems.removeAll { $0.requestId == requestId && $0.desktopOutcome == nil }
+            tabBindings = await client.refreshTabBindings()
+        }
+        syncDiagnostics()
+    }
+
+    public func refreshTabBindings() async {
+        tabBindings = await client.refreshTabBindings()
+        syncDiagnostics()
+    }
+
+    public func fetchArtifact(
+        artifactId: String,
+        expectedSha256: String,
+        maxBytes: UInt64 = maxMobileArtifactBytes
+    ) async throws -> ArtifactBytesResult {
+        guard maxBytes > 0, maxBytes <= maxMobileArtifactBytes else {
+            let error = AkortBridgeError.invalidArgument(message: "maxBytes must be between 1 and \(maxMobileArtifactBytes)")
+            lastBridgeError = error.errorDescription
+            throw error
+        }
+        do {
+            let result = try await client.fetchArtifact(artifactId: artifactId, expectedSha256: expectedSha256, maxBytes: maxBytes)
+            syncDiagnostics()
+            return result
+        } catch {
+            lastBridgeError = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func latestHandoff(threadId: String) -> HandoffNoticeRecord? {
+        client.latestHandoff(threadId: threadId)
+    }
+
+    public func switchAgentRoute(agentId: String, target: RouteTargetRecord, applyTiming: ApplyTiming, contextPolicy: ContextPolicy) async {
+        _ = await client.switchAgentRoute(agentId: agentId, target: target, applyTiming: applyTiming, contextPolicy: contextPolicy)
+        syncDiagnostics()
+    }
+
+    public func restartAgent(agentId: String, contextPolicy: ContextPolicy) async {
+        _ = await client.restartAgent(agentId: agentId, contextPolicy: contextPolicy)
+        syncDiagnostics()
+    }
+
+    public func failbackAgent(agentId: String, pinGeneration: UInt64) async {
+        _ = await client.failbackAgent(agentId: agentId, pinGeneration: pinGeneration)
+        syncDiagnostics()
+    }
+
+    public func handoffMission(missionId: String, destinationEnvironmentId: String, checkpoint: EntityRefRecord?, handoffFence: UInt64) async {
+        _ = await client.handoffMission(
+            missionId: missionId,
+            destinationEnvironmentId: destinationEnvironmentId,
+            checkpoint: checkpoint,
+            handoffFence: handoffFence
+        )
+        syncDiagnostics()
+    }
+
+    public func refreshDesignGate(nodeId: String) async {
+        if let gate = await client.refreshDesignGate(nodeId: nodeId) {
+            if let idx = designGates.firstIndex(where: { $0.nodeId == gate.nodeId }) {
+                designGates[idx] = gate
+            } else {
+                designGates.append(gate)
+            }
+            if let artifact = gate.artifact {
+                if let idx = designArtifacts.firstIndex(where: { $0.id == artifact.id }) {
+                    designArtifacts[idx] = artifact
+                } else {
+                    designArtifacts.append(artifact)
+                }
+            }
+        }
+        syncDiagnostics()
+    }
+
+    public func approveDesign(nodeId: String, reviewedStructuralRevision: UInt64, artifactRevision: UInt64, contentDigest: String) async {
+        if await client.approveDesign(
+            nodeId: nodeId,
+            reviewedStructuralRevision: reviewedStructuralRevision,
+            artifactRevision: artifactRevision,
+            contentDigest: contentDigest
+        ) {
+            await refreshDesignGate(nodeId: nodeId)
+        }
+        syncDiagnostics()
+    }
+
+    public func reviseDesign(nodeId: String, reviewedStructuralRevision: UInt64, artifactRevision: UInt64, feedback: String) async {
+        if await client.reviseDesign(
+            nodeId: nodeId,
+            reviewedStructuralRevision: reviewedStructuralRevision,
+            artifactRevision: artifactRevision,
+            feedback: feedback
+        ) {
+            await refreshDesignGate(nodeId: nodeId)
+        }
+        syncDiagnostics()
+    }
+
+    public func waiveDesignGate(nodeId: String, reviewedStructuralRevision: UInt64, reason: String) async {
+        if await client.waiveDesignGate(
+            nodeId: nodeId,
+            reviewedStructuralRevision: reviewedStructuralRevision,
+            reason: reason
+        ) {
+            await refreshDesignGate(nodeId: nodeId)
+        }
+        syncDiagnostics()
+    }
+
+    public func adoptAgent(nodeId: String, agentId: String) async {
+        if await client.adoptAgent(nodeId: nodeId, agentId: agentId) {
+            planAdoptions = await client.fetchPlanAdoptions()
+        }
+        syncDiagnostics()
+    }
+
+    @discardableResult
+    public func inspectLane(nodeId: String) async -> LaneInspectionRecord? {
+        let inspection = await client.inspectLane(nodeId: nodeId)
+        syncDiagnostics()
+        return inspection
+    }
+
+    public func refreshThreadReadGrants() async {
+        threadReadGrants = await client.refreshThreadReadGrants()
+        syncDiagnostics()
+    }
+
+    public func createThreadReadGrant(threadId: String, granteeId: String, granteeKind: ThreadReadGranteeKind) async {
+        if await client.createThreadReadGrant(threadId: threadId, granteeId: granteeId, granteeKind: granteeKind) {
+            threadReadGrants = await client.refreshThreadReadGrants()
+        }
+        syncDiagnostics()
+    }
+
+    public func revokeThreadReadGrant(grantId: String) async {
+        if await client.revokeThreadReadGrant(grantId: grantId) {
+            threadReadGrants = await client.refreshThreadReadGrants()
+        }
+        syncDiagnostics()
+    }
+
+    public func refreshMissionRoi(missionId: String) async {
+        if let summary = await client.refreshMissionRoi(missionId: missionId) {
+            missionRoiSummaries[summary.missionId] = summary
+        }
+        delegationEfficiency = await client.fetchDelegationEfficiency()
+        syncDiagnostics()
+    }
+
+    public func refreshDocs(projectId: String, kind: DocKind? = nil) async {
+        docsIndex = await client.refreshDocs(projectId: projectId, kind: kind)
+        syncDiagnostics()
+    }
+
+    public func searchDocs(projectId: String, query: String, kind: DocKind? = nil) async -> [DocSectionHitRecord] {
+        let hits = await client.searchDocs(projectId: projectId, query: query, kind: kind)
+        syncDiagnostics()
+        return hits
+    }
+
+    public func readDoc(projectId: String, docId: String, tocOnly: Bool = false, section: String? = nil) async -> DocReadResultRecord? {
+        let result = await client.readDoc(projectId: projectId, docId: docId, tocOnly: tocOnly, section: section)
+        syncDiagnostics()
+        return result
+    }
+
+    public func refreshStaleDocs(projectId: String) async {
+        staleDocs = await client.refreshStaleDocs(projectId: projectId)
+        syncDiagnostics()
+    }
+
+    public func refreshUpdateStatus() async {
+        updateStatus = await client.refreshUpdateStatus()
+        syncDiagnostics()
+    }
+
+    public func checkForUpdate(manifestUrl: String? = nil) async {
+        if await client.checkForUpdate(manifestUrl: manifestUrl) {
+            updateStatus = await client.refreshUpdateStatus()
+        }
+        syncDiagnostics()
+    }
+
+    public func stageUpdate(version: String) async {
+        if await client.stageUpdate(version: version) {
+            updateStatus = await client.refreshUpdateStatus()
+        }
+        syncDiagnostics()
+    }
+
+    public func applyUpdate(
+        version: String,
+        target: UpdateApplyTarget? = nil,
+        drainMode: UpdateDrainMode? = nil,
+        graceSecs: UInt32? = nil
+    ) async {
+        if await client.applyUpdate(version: version, target: target, drainMode: drainMode, graceSecs: graceSecs) {
+            updateStatus = await client.refreshUpdateStatus()
+        }
+        syncDiagnostics()
+    }
+
+    public func cancelUpdate(version: String? = nil) async {
+        if await client.cancelUpdate(version: version) {
+            updateStatus = await client.refreshUpdateStatus()
+        }
+        syncDiagnostics()
+    }
+
+    public func saveUpdatePolicy(_ policy: UpdatePolicyRecord) async {
+        if await client.saveUpdatePolicy(policy) {
+            updateStatus = await client.refreshUpdateStatus()
+        }
+        syncDiagnostics()
+    }
+
+    public func cancelOutboxEntry(clientRequestId: String) async {
+        let cancelled = await client.cancelOutboxEntry(clientRequestId: clientRequestId)
+        if cancelled {
+            pendingOutbox.removeAll { $0.clientRequestId == clientRequestId }
+        }
+        await reloadOutboxFromClient()
+        syncDiagnostics()
+        if !cancelled {
+            lastBridgeError = client.lastError ?? String(localized: "This queued message could not be cancelled.")
+        }
+    }
+
+    public func editOutboxEntry(clientRequestId: String, newBody: String) async {
+        let trimmed = newBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let updated = await client.editOutboxEntry(clientRequestId: clientRequestId, newBody: trimmed)
+        if let updated, let idx = pendingOutbox.firstIndex(where: { $0.clientRequestId == clientRequestId }) {
+            pendingOutbox[idx] = updated
+        }
+        await reloadOutboxFromClient()
+        syncDiagnostics()
+        if updated == nil {
+            lastBridgeError = client.lastError ?? String(localized: "This queued message could not be edited.")
+        }
+    }
+
+    private func reloadOutboxFromClient() async {
+        guard !(client is ShadowAkortMobileClient) else { return }
+        pendingOutbox = await client.fetchOutbox()
+    }
+
+    public func flushOutbox() async {
+        pendingOutbox = await client.flushOutbox()
+        syncDiagnostics()
+    }
+
+    public func beginPairingQr(qrText: String, address: String = "") async {
+        pendingPairing = await client.beginPairingQr(qrText: qrText, address: address)
+        syncDiagnostics()
+    }
+
+    public func beginPairingTyped(address: String, code: String) async {
+        pendingPairing = await client.beginPairingTyped(address: address, code: code)
+        syncDiagnostics()
+    }
+
+    public func confirmPairing(pendingId: String? = nil) async {
+        guard let pendingId = pendingId ?? pendingPairing?.pendingId else { return }
+        if await client.confirmPairing(pendingId: pendingId) != nil {
+            pendingPairing = nil
+            pairedHosts = await client.listPairedHosts()
+        }
+        syncDiagnostics()
+    }
+
+    public func rejectPairing(pendingId: String? = nil) async {
+        guard let pendingId = pendingId ?? pendingPairing?.pendingId else { return }
+        if await client.rejectPairing(pendingId: pendingId) {
+            pendingPairing = nil
+        }
+        syncDiagnostics()
+    }
+
+    public func forgetHost(envId: String) async {
+        if await client.forgetHost(envId: envId) {
+            pairedHosts = await client.listPairedHosts()
+        }
+        syncDiagnostics()
+    }
+
+    public func enableCoordination(envId: String, coordinationUrl: String) async {
+        _ = await client.enableCoordination(envId: envId, coordinationUrl: coordinationUrl)
+        pairedHosts = await client.listPairedHosts()
+        syncDiagnostics()
+    }
+
+    public func disableCoordination(envId: String) async {
+        _ = await client.disableCoordination(envId: envId)
+        pairedHosts = await client.listPairedHosts()
+        syncDiagnostics()
+    }
+
+    public func enableDirectPublic(envId: String, endpoint: String, allowedCidrs: [String], riskAcknowledged: Bool) async {
+        _ = await client.enableDirectPublic(
+            envId: envId,
+            endpoint: endpoint,
+            allowedCidrs: allowedCidrs,
+            riskAcknowledged: riskAcknowledged
+        )
+        pairedHosts = await client.listPairedHosts()
+        syncDiagnostics()
+    }
+
+    public func disableDirectPublic(envId: String) async {
+        _ = await client.disableDirectPublic(envId: envId)
+        pairedHosts = await client.listPairedHosts()
+        syncDiagnostics()
+    }
+
+    public func setRouteOrder(envId: String, order: [RouteMode]) async {
+        _ = await client.setRouteOrder(envId: envId, order: order)
+        pairedHosts = await client.listPairedHosts()
+        syncDiagnostics()
+    }
+
+    public func discardRetiredIntents(envId: String, clientRequestIds: [String]) async {
+        _ = await client.discardRetiredIntents(envId: envId, clientRequestIds: clientRequestIds)
+        syncDiagnostics()
+    }
+
+    public var selectedDesignGate: DesignGateRecord? {
+        guard let nodeId = selectedNodeId else { return nil }
+        return designGates.first { $0.nodeId == nodeId }
     }
 }
+
+#if canImport(AkortMobileFFI)
+import AkortMobileFFI
+
+private final class FfiSnapshotRelay: MobileObserver, @unchecked Sendable {
+    weak var owner: FfiAkortMobileClient?
+    let generation: UInt64
+
+    init(owner: FfiAkortMobileClient, generation: UInt64) {
+        self.owner = owner
+        self.generation = generation
+    }
+
+    func onSnapshot(snapshot: MobileSnapshot) {
+        owner?.receive(snapshot, generation: generation)
+    }
+}
+
+private struct OpenMissionInterest {
+    let missionId: String
+    let rootAgentId: String
+}
+
+public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable {
+    private let hosts: MobileHosts?
+    private let lock = NSLock()
+    private let snapshotLoadLock = NSLock()
+    private var storedError: String?
+    private var storedStaleCollections: Set<String> = []
+    private var activeMode: BackendMode
+    private var activeSession: MobileSession?
+    private var activeEnvironmentId: String
+    private var subscriptionId: UInt64?
+    private var sessionGeneration: UInt64 = 0
+    private var cachedSnapshot: MobileSnapshot?
+    private var openMission: OpenMissionInterest?
+    private var openThreadId: String?
+    private var changeHandler: (@Sendable () -> Void)?
+    private var lastConfirmedFallbackPolicy: FallbackPolicy?
+
+    private func withStateLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+
+    public var lastError: String? {
+        withStateLock { storedError }
+    }
+
+    public var staleCollections: Set<String> {
+        withStateLock { storedStaleCollections }
+    }
+
+    public var mode: BackendMode {
+        withStateLock { activeMode }
+    }
+
+    private var session: MobileSession? {
+        withStateLock { activeSession }
+    }
+
+    private var environmentId: String {
+        withStateLock { activeEnvironmentId }
+    }
+
+    public static func connectPaired(
+        storageDir: String?,
+        deviceId: String,
+        principalId: String,
+        deviceLabel: String,
+        initialEnvId: String?
+    ) -> FfiAkortMobileClient? {
+        guard let hosts = try? MobileHosts.open(
+            storageDir: storageDir,
+            deviceId: deviceId,
+            principalId: principalId,
+            deviceLabel: deviceLabel
+        ) else {
+            return nil
+        }
+        let envId = initialEnvId ?? hosts.hosts().first(where: { $0.status == .ready })?.envId
+        let client = FfiAkortMobileClient(mode: .shadow, session: nil, hosts: hosts, environmentId: envId ?? "")
+        if let envId {
+            _ = client.connectHostNow(envId: envId)
+        }
+        return client
+    }
+
+    public static func connect(
+        mode: BackendMode,
+        environmentId: String,
+        principalId: String,
+        deviceId: String,
+        storageDir: String?
+    ) -> FfiAkortMobileClient? {
+        let ffiMode: MobileBackendMode
+        switch mode {
+        case .shadow:
+            ffiMode = .shadow
+        case .grpc(let endpoint):
+            ffiMode = .grpc(endpoint: endpoint)
+        }
+        do {
+            let session = try MobileSession.connect(
+                mode: ffiMode,
+                environmentId: environmentId,
+                principalId: principalId,
+                deviceId: deviceId,
+                storageDir: storageDir
+            )
+            let hosts = try MobileHosts.open(
+                storageDir: storageDir,
+                deviceId: deviceId,
+                principalId: principalId,
+                deviceLabel: deviceId
+            )
+            return FfiAkortMobileClient(
+                mode: mode,
+                session: session,
+                hosts: hosts,
+                environmentId: environmentId
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    public init(mode: BackendMode, session: MobileSession?, hosts: MobileHosts?, environmentId: String) {
+        self.activeMode = mode
+        self.hosts = hosts
+        self.activeEnvironmentId = environmentId
+        adopt(session, environmentId: environmentId, mode: mode)
+    }
+
+    deinit {
+        adopt(nil, environmentId: "", mode: .shadow)
+    }
+
+    private func adopt(_ next: MobileSession?, environmentId: String, mode: BackendMode) {
+        let (previous, previousSubscription, previousMission, previousThread, generation) = withStateLock {
+            let captured = (activeSession, subscriptionId, openMission, openThreadId)
+            activeSession = next
+            activeEnvironmentId = environmentId
+            activeMode = mode
+            subscriptionId = nil
+            cachedSnapshot = nil
+            openMission = nil
+            openThreadId = nil
+            lastConfirmedFallbackPolicy = nil
+            sessionGeneration &+= 1
+            return (captured.0, captured.1, captured.2, captured.3, sessionGeneration)
+        }
+
+        if let previous, previous !== next {
+            if let previousSubscription {
+                previous.unsubscribe(subscriptionId: previousSubscription)
+            }
+            if let previousMission {
+                previous.closeMissionTree(missionId: previousMission.missionId)
+            }
+            if let previousThread {
+                previous.closeThreadTranscript(threadId: previousThread)
+                previous.closeThreadQueue(threadId: previousThread)
+            }
+            previous.close()
+        }
+        guard let next else { return }
+        let relay = FfiSnapshotRelay(owner: self, generation: generation)
+        let subscription = perform { try next.subscribe(observer: relay) }
+        let adopted = withStateLock {
+            guard sessionGeneration == generation else { return false }
+            subscriptionId = subscription
+            return true
+        }
+        if !adopted, let subscription {
+            next.unsubscribe(subscriptionId: subscription)
+        }
+    }
+
+    fileprivate func receive(_ snapshot: MobileSnapshot, generation: UInt64) {
+        let handler: (@Sendable () -> Void)? = withStateLock {
+            guard generation == sessionGeneration else { return nil }
+            storeLocked(snapshot)
+            return changeHandler
+        }
+        handler?()
+    }
+
+    private func storeLocked(_ snapshot: MobileSnapshot) {
+        if let cached = cachedSnapshot, cached.revision > snapshot.revision {
+            return
+        }
+        cachedSnapshot = snapshot
+        storedStaleCollections = Set(snapshot.staleCollections)
+    }
+
+    private func currentSnapshot() -> MobileSnapshot? {
+        if let cached = withStateLock({ cachedSnapshot }) {
+            return cached
+        }
+        return snapshotLoadLock.withLock {
+            let (cached, session, generation) = withStateLock { (cachedSnapshot, activeSession, sessionGeneration) }
+            if let cached {
+                return cached
+            }
+            guard let session else { return nil }
+            let snapshot = session.snapshot()
+            withStateLock {
+                if generation == sessionGeneration {
+                    storeLocked(snapshot)
+                }
+            }
+            return snapshot
+        }
+    }
+
+    private func invalidateSnapshot() {
+        withStateLock { cachedSnapshot = nil }
+    }
+
+    public func setChangeHandler(_ handler: (@Sendable () -> Void)?) {
+        withStateLock { changeHandler = handler }
+    }
+
+    public func refreshSnapshot() async {
+        invalidateSnapshot()
+        _ = currentSnapshot()
+    }
+
+    private func connectHostNow(envId: String) -> Bool {
+        guard let hosts else {
+            recordMessage(String(localized: "No paired hosts are available on this device."))
+            return false
+        }
+        guard let next = perform({ try hosts.connectHost(envId: envId) }) else { return false }
+        let nextMode: BackendMode
+        if let host = hosts.host(envId: envId) {
+            nextMode = .grpc(endpoint: host.address ?? host.modes.directEndpoint ?? host.modes.coordinationUrl ?? host.envId)
+        } else {
+            nextMode = mode
+        }
+        adopt(next, environmentId: envId, mode: nextMode)
+        return true
+    }
+
+    public func connectHost(envId: String) async -> Bool {
+        connectHostNow(envId: envId)
+    }
+
+    public func selectHost(envId: String) async -> Bool {
+        if envId == environmentId, session != nil {
+            return true
+        }
+        return connectHostNow(envId: envId)
+    }
+
+    public func openMissionTree(missionId: String) async {
+        guard let session else { return }
+        let rootAgentId = currentSnapshot()?.missions.first(where: { $0.id == missionId })?.rootId ?? missionId
+        let interest = OpenMissionInterest(missionId: missionId, rootAgentId: rootAgentId)
+        let previous = withStateLock {
+            let previous = openMission
+            openMission = interest
+            return previous
+        }
+        if let previous {
+            guard previous.missionId != missionId || previous.rootAgentId != rootAgentId else { return }
+            session.closeMissionTree(missionId: previous.missionId)
+        }
+        session.openMissionTree(missionId: missionId, rootAgentId: rootAgentId)
+    }
+
+    public func closeMissionTree(missionId: String) async {
+        guard let session else { return }
+        let isOpen = withStateLock {
+            guard openMission?.missionId == missionId else { return false }
+            openMission = nil
+            return true
+        }
+        if isOpen {
+            session.closeMissionTree(missionId: missionId)
+        }
+    }
+
+    public func openThread(threadId: String) async {
+        guard let session else { return }
+        let previous = withStateLock {
+            let previous = openThreadId
+            openThreadId = threadId
+            return previous
+        }
+        if previous == threadId { return }
+        if let previous {
+            session.closeThreadTranscript(threadId: previous)
+            session.closeThreadQueue(threadId: previous)
+        }
+        session.openThreadTranscript(threadId: threadId)
+        session.openThreadQueue(threadId: threadId)
+    }
+
+    public func closeThread(threadId: String) async {
+        guard let session else { return }
+        let isOpen = withStateLock {
+            guard openThreadId == threadId else { return false }
+            openThreadId = nil
+            return true
+        }
+        if isOpen {
+            session.closeThreadTranscript(threadId: threadId)
+            session.closeThreadQueue(threadId: threadId)
+        }
+    }
+
+    private func mapReceipt(_ receipt: MobileReceipt) -> ReceiptRecord {
+        let phase: ReceiptPhase
+        switch receipt.phase {
+        case .accepted: phase = .accepted
+        case .completed: phase = .completed
+        case .rejected: phase = .rejected
+        case .failed: phase = .failed
+        case .pendingOffline: phase = .pendingOffline
+        }
+        return ReceiptRecord(
+            clientRequestId: receipt.clientRequestId,
+            phase: phase,
+            revision: receipt.revision,
+            resultId: receipt.resultId,
+            issueCode: receipt.issueCode
+        )
+    }
+
+    public func queueMessage(threadId: String, text: String) async throws -> ReceiptRecord {
+        guard let session else {
+            throw AkortBridgeError.bridgeFailure(message: Self.sessionUnavailableMessage)
+        }
+        do {
+            let receipt = try session.queueMessage(threadId: threadId, text: text)
+            clearError()
+            _ = accepted(receipt)
+            return mapReceipt(receipt)
+        } catch {
+            record(error)
+            throw error
+        }
+    }
+
+    public func answerRequest(requestId: String, answer: String, optionKey: String?) async throws -> ReceiptRecord {
+        guard let session else {
+            throw AkortBridgeError.bridgeFailure(message: Self.sessionUnavailableMessage)
+        }
+        let mobileAnswer: MobileRequestAnswer = optionKey.map { .optionKey(key: $0) } ?? .customText(text: answer)
+        do {
+            let receipt = try session.answerRequest(requestId: requestId, answer: mobileAnswer)
+            clearError()
+            _ = accepted(receipt)
+            return mapReceipt(receipt)
+        } catch {
+            record(error)
+            throw error
+        }
+    }
+
+    public func fetchOutbox() async -> [PendingOutboxItem] {
+        currentSnapshot()?.outbox.map(mapOutbox) ?? []
+    }
+
+    private func mapCapabilitySupport(_ value: MobileCapabilitySupport) -> CapabilitySupport {
+        switch value {
+        case .supported: .supported
+        case .partial: .partial
+        case .unavailable: .unavailable
+        case .unknown: .unknown
+        }
+    }
+
+    private func mapHarness(_ row: MobileHarnessRow, capabilities: [MobileCapabilitySupport]? = nil) -> HarnessCapabilityRow {
+        let statusLabel: String
+        switch row.status {
+        case .connected: statusLabel = String(localized: "Connected")
+        case .available: statusLabel = String(localized: "Available")
+        case .disabled: statusLabel = String(localized: "Disabled")
+        }
+        return HarnessCapabilityRow(
+            id: row.harnessKey,
+            name: row.displayName,
+            statusLabel: statusLabel,
+            fields: (capabilities ?? row.capabilities).map(mapCapabilitySupport)
+        )
+    }
+
+    public func refreshHarnessCapabilities(harnessKey: String) async -> HarnessCapabilityRow? {
+        guard let session else { return nil }
+        guard let fields = perform({ try session.refreshHarnessCapabilities(harnessKey: harnessKey) }) else { return nil }
+        invalidateSnapshot()
+        guard let row = currentSnapshot()?.harnesses.first(where: { $0.harnessKey == harnessKey }) else { return nil }
+        return mapHarness(row, capabilities: fields)
+    }
+
+    private static var sessionUnavailableMessage: String {
+        String(localized: "No host session is connected.")
+    }
+
+    private func record(_ error: Error) {
+        withStateLock { storedError = error.localizedDescription }
+    }
+
+    private func recordMessage(_ message: String) {
+        withStateLock { storedError = message }
+    }
+
+    private func clearError() {
+        withStateLock { storedError = nil }
+    }
+
+    @discardableResult
+    private func perform<T>(_ body: () throws -> T) -> T? {
+        do {
+            let value = try body()
+            clearError()
+            return value
+        } catch {
+            record(error)
+            return nil
+        }
+    }
+
+    private func accepted(_ receipt: MobileReceipt?) -> Bool {
+        guard let receipt else { return false }
+        let mapped = mapReceipt(receipt)
+        guard mapped.phase.isSuccess else {
+            recordMessage(mapped.failureMessage)
+            return false
+        }
+        invalidateSnapshot()
+        return true
+    }
+
+    private func lifecycleStatus(_ value: MobileAccountLifecycleStatus) -> AccountLifecycleStatus {
+        switch value {
+        case .active: .active
+        case .draining: .draining
+        case .cooldown: .cooldown
+        case .disabled: .disabled
+        case .disconnected: .disconnected
+        }
+    }
+
+    private func mobileLifecycleStatus(_ value: AccountLifecycleStatus) -> MobileAccountLifecycleStatus {
+        switch value {
+        case .active: .active
+        case .draining: .draining
+        case .cooldown: .cooldown
+        case .disabled: .disabled
+        case .disconnected: .disconnected
+        }
+    }
+
+    private func drainPolicy(_ value: AccountDrainPolicy) -> MobileAccountDrainPolicy {
+        switch value {
+        case .keepPins: .keepPins
+        case .forceMigratePins: .forceMigratePins
+        }
+    }
+
+    private func agentState(_ value: MobileAgentState) -> AgentState {
+        switch value {
+        case .running: .running
+        case .waiting: .waiting
+        case .needsYou: .needsYou
+        case .queued: .queued
+        case .done: .done
+        case .failed: .failed
+        case .stopped: .stopped
+        }
+    }
+
+    private func overlay(_ value: MobileReconnectingOverlay?) -> ReconnectingOverlay? {
+        guard let value else { return nil }
+        return ReconnectingOverlay(
+            attempt: value.attempt,
+            probeFailingSecondsAgo: value.sinceMs.map { ms in
+                let now = Int64(Date().timeIntervalSince1970 * 1000)
+                return UInt64(max(0, now - ms)) / 1000
+            }
+        )
+    }
+
+    private func mapMission(_ mission: MobileMission, snapshot: MobileSnapshot) -> MissionRow {
+        let state: AgentState
+        if mission.needsYouCount > 0 {
+            state = .needsYou
+        } else if mission.failedCount > 0 {
+            state = .failed
+        } else if mission.runningCount > 0 {
+            state = .running
+        } else if mission.waitingCount > 0 {
+            state = .waiting
+        } else if mission.queuedCount > 0 {
+            state = .queued
+        } else if mission.stoppedCount > 0 {
+            state = .stopped
+        } else {
+            state = .done
+        }
+        let active = mission.runningCount + mission.waitingCount + mission.needsYouCount + mission.queuedCount
+        let rootThread = snapshot.agents.first(where: { $0.id == mission.rootId })?.threadId ?? mission.rootId
+        return MissionRow(
+            id: mission.id,
+            project: mission.projectId,
+            title: mission.title,
+            hostBadge: snapshot.environmentId,
+            state: state,
+            overlay: nil,
+            activeAgentCount: Int(min(active, UInt64(Int.max))),
+            updatedLabel: mission.staleSinceMs == nil ? String(localized: "now") : String(localized: "stale"),
+            rootThreadId: rootThread
+        )
+    }
+
+    private func mapAttachment(_ attachment: MobileAttachment) -> AttachmentRecord {
+        AttachmentRecord(
+            id: attachment.id,
+            mediaType: attachment.mediaType,
+            byteSize: attachment.byteSize,
+            sha256: attachment.sha256,
+            name: attachment.name,
+            width: attachment.width,
+            height: attachment.height,
+            artifactId: attachment.artifactId
+        )
+    }
+
+    private func mapRouteTarget(_ target: MobileRouteTarget) -> RouteTargetRecord {
+        RouteTargetRecord(
+            environmentId: target.environmentId,
+            harnessKey: target.harnessKey,
+            modelKey: target.modelKey,
+            poolKey: target.poolKey,
+            effortKey: target.effortKey,
+            executionMode: mapExecutionMode(target.executionMode)
+        )
+    }
+
+    private func mobileRouteTarget(_ target: RouteTargetRecord) -> MobileRouteTarget {
+        MobileRouteTarget(
+            environmentId: target.environmentId,
+            harnessKey: target.harnessKey,
+            modelKey: target.modelKey,
+            poolKey: target.poolKey,
+            effortKey: target.effortKey,
+            executionMode: mobileExecutionMode(target.executionMode)
+        )
+    }
+
+    private func mapHandoffReason(_ reason: MobileHandoffReason) -> HandoffReason {
+        switch reason {
+        case .manual: .manual
+        case .quota: .quota
+        case .outage: .outage
+        case .failback: .failback
+        }
+    }
+
+    private func mapCacheImpact(_ impact: MobileCacheImpact?) -> CacheImpact? {
+        guard let impact else { return nil }
+        switch impact {
+        case .warm: return .warm
+        case .partial: return .partial
+        case .cold: return .cold
+        }
+    }
+
+    private func mapContextPolicy(_ policy: MobileContextPolicy?) -> ContextPolicy? {
+        guard let policy else { return nil }
+        switch policy {
+        case .keep: return .keep
+        case .compact: return .compact
+        case .fresh: return .fresh
+        }
+    }
+
+    private func mobileContextPolicy(_ policy: ContextPolicy) -> MobileContextPolicy {
+        switch policy {
+        case .keep: .keep
+        case .compact: .compact
+        case .fresh: .fresh
+        }
+    }
+
+    private func mobileApplyTiming(_ timing: ApplyTiming) -> MobileApplyTiming {
+        switch timing {
+        case .immediate: .immediate
+        case .nextTurn: .nextTurn
+        }
+    }
+
+    private func mapHandoffNotice(_ notice: MobileHandoffNotice) -> HandoffNoticeRecord {
+        HandoffNoticeRecord(
+            fromRoute: mapRouteTarget(notice.fromRoute),
+            toRoute: mapRouteTarget(notice.toRoute),
+            reason: mapHandoffReason(notice.reason),
+            summaryStats: notice.summaryStats.map {
+                HandoffSummaryStatsRecord(
+                    turnsCompacted: $0.turnsCompacted,
+                    tokensBefore: $0.tokensBefore,
+                    tokensAfter: $0.tokensAfter,
+                    filesTouched: $0.filesTouched
+                )
+            },
+            cacheImpact: mapCacheImpact(notice.cacheImpact),
+            fromAccountKey: notice.fromAccountKey,
+            toAccountKey: notice.toAccountKey,
+            contextPolicy: mapContextPolicy(notice.contextPolicy),
+            pinGeneration: notice.pinGeneration,
+            artifactId: notice.artifactId
+        )
+    }
+
+    private func mapTranscriptItem(_ item: MobileTranscriptItem) -> ThreadMessage {
+        var author = String(localized: "Agent")
+        var roleBadge = String(localized: "Agent")
+        var body = ""
+        var isDecision = false
+        var isError = false
+        var spawnSubtreeNodeId: String? = nil
+        var spawnLabel: String? = nil
+        var handoff: HandoffNoticeRecord? = nil
+
+        switch item.body {
+        case .text(let authorId, let authorRole, let authorLabel, let text, _):
+            author = authorLabel ?? authorRole ?? authorId
+            roleBadge = authorRole ?? String(localized: "Agent")
+            body = text
+        case .tool(let toolKey, let summary, let outcome, _):
+            author = String(localized: "Tool")
+            roleBadge = toolKey
+            body = outcome.map { "\(summary) · \($0)" } ?? summary
+            isError = outcome?.lowercased().contains("fail") ?? false
+        case .spawn(let childAgentId, let roleKey, let title):
+            author = String(localized: "Spawn")
+            roleBadge = roleKey
+            body = title
+            spawnSubtreeNodeId = childAgentId
+            spawnLabel = title
+        case .approval(_, let summary):
+            author = String(localized: "Approval")
+            roleBadge = String(localized: "Approval")
+            body = summary
+            isDecision = true
+        case .marker(_, let label):
+            author = String(localized: "Marker")
+            roleBadge = String(localized: "Marker")
+            body = label
+        case .evidence(let artifactId, let kind):
+            author = String(localized: "Evidence")
+            roleBadge = kind
+            body = artifactId
+        case .handoff(let notice):
+            author = String(localized: "Handoff")
+            roleBadge = String(localized: "Handoff")
+            handoff = mapHandoffNotice(notice)
+            body = "\(handoff?.fromRoute.harnessKey ?? "") → \(handoff?.toRoute.harnessKey ?? "")"
+        case .unknown:
+            author = String(localized: "Unknown")
+            roleBadge = String(localized: "Unknown")
+            body = ""
+        }
+
+        let timestamp: String
+        if let ms = item.occurredAtMs {
+            timestamp = String(ms)
+        } else {
+            timestamp = String(item.ordinal)
+        }
+        return ThreadMessage(
+            id: item.id,
+            author: author,
+            roleBadge: roleBadge,
+            body: body,
+            timestamp: timestamp,
+            isDecision: isDecision,
+            isError: isError,
+            spawnSubtreeNodeId: spawnSubtreeNodeId,
+            spawnLabel: spawnLabel,
+            ordinal: item.ordinal,
+            attachments: item.attachments.map(mapAttachment),
+            handoff: handoff
+        )
+    }
+
+    private func mapNeedsYouKind(_ kind: MobileNeedsYouKind) -> NeedsYouKind {
+        switch kind {
+        case .modelApproval: .modelApproval
+        case .browserOrigin: .browserOrigin
+        case .decision: .decision
+        case .approval: .approval
+        case .escalation: .escalation
+        case .grant: .grant
+        case .failedCi: .failedCi
+        case .other: .other
+        }
+    }
+
+    private func mapModelApprovalBinding(_ binding: MobileModelApprovalBinding) -> ModelApprovalBindingRecord {
+        ModelApprovalBindingRecord(
+            routeSpec: binding.routeSpec,
+            selectedModel: binding.selectedModel,
+            reasoningEffort: binding.reasoningEffort,
+            accountId: binding.accountId,
+            accountGeneration: binding.accountGeneration,
+            policyRevision: binding.policyRevision,
+            roleKey: binding.roleKey
+        )
+    }
+
+    private func mobileModelApprovalBinding(_ binding: ModelApprovalBindingRecord) -> MobileModelApprovalBinding {
+        MobileModelApprovalBinding(
+            routeSpec: binding.routeSpec,
+            selectedModel: binding.selectedModel,
+            reasoningEffort: binding.reasoningEffort,
+            accountId: binding.accountId,
+            accountGeneration: binding.accountGeneration,
+            policyRevision: binding.policyRevision,
+            roleKey: binding.roleKey
+        )
+    }
+
+    private func mapModelApprovalDetail(_ detail: MobileModelApprovalDetail) -> ModelApprovalDetailRecord {
+        ModelApprovalDetailRecord(
+            roleKey: detail.roleKey,
+            primaryModel: detail.primaryModel,
+            binding: mapModelApprovalBinding(detail.binding)
+        )
+    }
+
+    private func mapBrowserTabBinding(_ binding: MobileBrowserTabBinding) -> BrowserTabBindingRecord {
+        let attachment: BrowserTabAttachment
+        switch binding.attachment {
+        case .akortTabGroup: attachment = .akortTabGroup
+        case .userAttached: attachment = .userAttached
+        }
+        let approval: ExternalOriginApproval
+        switch binding.externalOriginApproval {
+        case .notRequired: approval = .notRequired
+        case .pending: approval = .pending
+        case .approved: approval = .approved
+        case .denied: approval = .denied
+        }
+        return BrowserTabBindingRecord(
+            id: binding.id,
+            revision: binding.revision,
+            actorId: binding.actorId,
+            missionId: binding.missionId,
+            profileId: binding.profileId,
+            tabId: binding.tabId,
+            frameId: binding.frameId,
+            documentId: binding.documentId,
+            origin: binding.origin,
+            attachment: attachment,
+            externalOriginApproval: approval
+        )
+    }
+
+    private func mapBrowserOriginDetail(_ detail: MobileBrowserOriginDetail) -> BrowserOriginDetailRecord {
+        BrowserOriginDetailRecord(
+            binding: detail.binding.map(mapBrowserTabBinding),
+            tool: detail.tool,
+            targetOrigin: detail.targetOrigin,
+            summary: detail.summary
+        )
+    }
+
+    private func mapNeedsYou(_ request: MobileNeedsYouRequest, environmentId: String) -> NeedsYouItem {
+        NeedsYouItem(
+            requestId: request.requestId,
+            project: "",
+            mission: request.missionTitle ?? "",
+            agent: request.agentTitle ?? request.agentRole ?? "",
+            machine: environmentId,
+            ageLabel: String(request.createdAtMs),
+            isBlocking: request.blocking,
+            title: request.question,
+            evidenceSummary: request.detail,
+            options: request.options.map {
+                NeedsYouOption(id: $0.optionKey, label: $0.label, isRecommended: $0.recommended)
+            },
+            desktopOutcome: request.resolved ? String(localized: "Resolved") : nil,
+            kind: mapNeedsYouKind(request.typedKind),
+            modelApproval: request.modelApproval.map(mapModelApprovalDetail),
+            browserOrigin: request.browserOrigin.map(mapBrowserOriginDetail)
+        )
+    }
+
+    private func mapAccount(_ account: MobileAccountRow) -> AccountRecord {
+        AccountRecord(
+            id: account.id,
+            harnessId: account.harnessKey,
+            harnessName: account.harnessKey,
+            label: account.label,
+            status: lifecycleStatus(account.status),
+            activePins: Int(min(account.activePins, UInt64(Int.max))),
+            pinGeneration: account.revision,
+            headroomSummary: account.health,
+            resetFiveHour: account.resetsAtMs.map(String.init) ?? String(localized: "Telemetry unknown"),
+            resetWeekly: String(localized: "Telemetry unknown"),
+            sampleAge: account.measuredAtMs.map(String.init) ?? String(localized: "unknown"),
+            rolloverNote: account.pendingStatus.map { lifecycleStatus($0).displayName },
+            localSlotsSummary: account.slotsTotal.map { "\(account.slotsUsed ?? 0)/\($0)" }
+        )
+    }
+
+    private func mapAccountSource(_ source: MobileAccountSourceRow) -> AccountSourceRecord {
+        let kind: AccountSourceKind
+        switch source.kind {
+        case .local: kind = .local
+        case .cliProxy: kind = .cliProxy
+        case .custom: kind = .custom
+        }
+        let owner: AccountRefreshOwner
+        switch source.refreshOwner {
+        case .localHarness: owner = .localHarness
+        case .cliProxy: owner = .cliProxy
+        case .none: owner = .none
+        }
+        return AccountSourceRecord(
+            id: source.id,
+            revision: source.revision,
+            kind: kind,
+            harnessKey: source.harnessKey,
+            label: source.label,
+            priority: source.priority,
+            enabled: source.enabled,
+            baseUrl: source.baseUrl,
+            secretRef: source.secretRef,
+            upstreamIdentity: source.upstreamIdentity,
+            refreshOwner: owner,
+            homePath: source.homePath,
+            generation: source.generation,
+            accountId: source.accountId,
+            accountStatus: source.accountStatus.map(lifecycleStatus),
+            inCooldown: source.inCooldown,
+            activePins: source.activePins,
+            window5h: source.window5h.map(mapQuotaWindow),
+            window7d: source.window7d.map(mapQuotaWindow),
+            quotas: source.quotas.map(mapQuotaWindow)
+        )
+    }
+
+    private func mapQuotaWindow(_ window: MobileQuotaWindow) -> QuotaWindowRecord {
+        QuotaWindowRecord(
+            id: window.id,
+            accountKey: window.accountKey,
+            windowKey: window.windowKey,
+            usedFraction: window.usedFraction,
+            resetsAtMs: window.resetsAtMs,
+            measuredAtMs: window.measuredAtMs
+        )
+    }
+
+    private func mobileAccountSourceInput(_ input: AccountSourceInput) -> MobileAccountSourceInput {
+        let kind: MobileAccountSourceKind
+        switch input.kind {
+        case .local: kind = .local
+        case .cliProxy: kind = .cliProxy
+        case .custom: kind = .custom
+        }
+        let owner: MobileAccountRefreshOwner
+        switch input.refreshOwner {
+        case .localHarness: owner = .localHarness
+        case .cliProxy: owner = .cliProxy
+        case .none: owner = .none
+        }
+        return MobileAccountSourceInput(
+            id: input.id,
+            revision: input.revision,
+            kind: kind,
+            harnessKey: input.harnessKey,
+            label: input.label,
+            priority: input.priority,
+            enabled: input.enabled,
+            baseUrl: input.baseUrl,
+            secretRef: input.secretRef,
+            upstreamIdentity: input.upstreamIdentity,
+            refreshOwner: owner,
+            homePath: input.homePath,
+            generation: input.generation
+        )
+    }
+
+    private func mapModelApprovalPolicy(_ policy: MobileModelApprovalPolicy) -> ModelApprovalPolicyRecord {
+        ModelApprovalPolicyRecord(
+            roleKey: policy.roleKey,
+            modelKey: policy.modelKey,
+            requireOwnerApproval: policy.requireOwnerApproval,
+            minRemainingQuotaPct: policy.minRemainingQuotaPct,
+            policyRevision: policy.policyRevision
+        )
+    }
+
+    private func mobileModelApprovalPolicy(_ policy: ModelApprovalPolicyRecord) -> MobileModelApprovalPolicy {
+        MobileModelApprovalPolicy(
+            roleKey: policy.roleKey,
+            modelKey: policy.modelKey,
+            requireOwnerApproval: policy.requireOwnerApproval,
+            minRemainingQuotaPct: policy.minRemainingQuotaPct,
+            policyRevision: policy.policyRevision
+        )
+    }
+
+    private func mapApprovalDecision(_ decision: ApprovalDecision) -> MobileApprovalDecision {
+        switch decision {
+        case .allowOnce: .allowOnce
+        case .allowScope: .allowScope
+        case .deny: .deny
+        }
+    }
+
+    private func mapDesignArtifactSource(_ source: MobileDesignArtifactSource) -> DesignArtifactSource {
+        switch source {
+        case .path(let path): .path(path)
+        case .externalRef(let externalRef): .externalRef(externalRef)
+        case .unknown: .unknown
+        }
+    }
+
+    private func mapDesignArtifact(_ artifact: MobileDesignArtifact) -> DesignArtifactRecord {
+        DesignArtifactRecord(
+            id: artifact.id,
+            revision: artifact.revision,
+            planId: artifact.planId,
+            nodeId: artifact.nodeId,
+            source: mapDesignArtifactSource(artifact.source),
+            contentDigest: artifact.contentDigest
+        )
+    }
+
+    private func mapDesignGateState(_ state: MobileDesignGateState) -> DesignGateState {
+        switch state {
+        case .pending: .pending
+        case .approved: .approved
+        case .revise: .revise
+        case .waived: .waived
+        }
+    }
+
+    private func mapDesignGate(_ gate: MobileDesignGate) -> DesignGateRecord {
+        DesignGateRecord(
+            nodeId: gate.nodeId,
+            missionId: gate.missionId,
+            state: mapDesignGateState(gate.state),
+            artifact: gate.artifact.map(mapDesignArtifact),
+            decidedBy: gate.decidedBy,
+            reason: gate.reason,
+            decidedAtMs: gate.decidedAtMs,
+            nodeStructuralRevision: gate.nodeStructuralRevision
+        )
+    }
+
+    private func mapPlanAdoption(_ adoption: MobilePlanAdoption) -> PlanAdoptionRecord {
+        PlanAdoptionRecord(
+            agentId: adoption.agentId,
+            nodeId: adoption.nodeId,
+            adoptedAtSha: adoption.adoptedAtSha,
+            dirtySnapshotId: adoption.dirtySnapshotId,
+            adoptedAtMs: adoption.adoptedAtMs
+        )
+    }
+
+    private func mapLaneInspection(_ inspection: MobileLaneInspection) -> LaneInspectionRecord {
+        LaneInspectionRecord(
+            nodeId: inspection.nodeId,
+            missionId: inspection.missionId,
+            untriagedCount: inspection.untriagedCount,
+            blockingOpenCount: inspection.blockingOpenCount,
+            reviewRounds: inspection.reviewRounds,
+            verdict: inspection.verdict,
+            reviewedSha: inspection.reviewedSha,
+            adoption: inspection.adoption.map(mapPlanAdoption),
+            nodeStructuralRevision: inspection.nodeStructuralRevision
+        )
+    }
+
+    private func mapGranteeKind(_ kind: MobileThreadReadGranteeKind) -> ThreadReadGranteeKind {
+        switch kind {
+        case .principal: .principal
+        case .agent: .agent
+        }
+    }
+
+    private func mobileGranteeKind(_ kind: ThreadReadGranteeKind) -> MobileThreadReadGranteeKind {
+        switch kind {
+        case .principal: .principal
+        case .agent: .agent
+        }
+    }
+
+    private func mapThreadReadGrant(_ grant: MobileThreadReadGrant) -> ThreadReadGrantRecord {
+        ThreadReadGrantRecord(
+            id: grant.id,
+            revision: grant.revision,
+            threadId: grant.threadId,
+            missionId: grant.missionId,
+            granteeId: grant.granteeId,
+            granteeKind: mapGranteeKind(grant.granteeKind),
+            grantedBy: grant.grantedBy,
+            createdAtMs: grant.createdAtMs,
+            revokedAtMs: grant.revokedAtMs,
+            revokedBy: grant.revokedBy
+        )
+    }
+
+    private func mapDelegationEfficiency(_ value: MobileDelegationEfficiency) -> DelegationEfficiencyRecord {
+        DelegationEfficiencyRecord(
+            actualTotalTokens: value.actualTotalTokens,
+            actualInputTokens: value.actualInputTokens,
+            actualCachedTokens: value.actualCachedTokens,
+            actualCostMicros: value.actualCostMicros,
+            hasCostData: value.hasCostData,
+            pricedSampleCount: value.pricedSampleCount,
+            totalSampleCount: value.totalSampleCount,
+            allSamplesPriced: value.allSamplesPriced,
+            usagePagesComplete: value.usagePagesComplete,
+            activeAgentCount: value.activeAgentCount,
+            estimatedSingleThreadTokens: value.estimatedSingleThreadTokens,
+            estimatedSingleThreadCostMicros: value.estimatedSingleThreadCostMicros,
+            inputTokenSavingsPct: value.inputTokenSavingsPct,
+            plannedLaneCount: value.plannedLaneCount,
+            plannedReviewedCount: value.plannedReviewedCount,
+            plannedFirstPassCount: value.plannedFirstPassCount,
+            plannedFirstPassPct: value.plannedFirstPassPct,
+            plannedAvgRoundsTenths: value.plannedAvgRoundsTenths,
+            adhocLaneCount: value.adhocLaneCount,
+            adhocReviewedCount: value.adhocReviewedCount,
+            adhocFirstPassCount: value.adhocFirstPassCount,
+            adhocFirstPassPct: value.adhocFirstPassPct,
+            adhocAvgRoundsTenths: value.adhocAvgRoundsTenths,
+            resolvedSpecDecisions: value.resolvedSpecDecisions,
+            openSpecDecisions: value.openSpecDecisions,
+            precodeSpecCatches: value.precodeSpecCatches,
+            deltaReviewSaves: value.deltaReviewSaves,
+            fileLockCollisions: value.fileLockCollisions
+        )
+    }
+
+    private func mapMissionRoi(_ value: MobileMissionRoiSummary) -> MissionRoiSummaryRecord {
+        MissionRoiSummaryRecord(
+            missionId: value.missionId,
+            observedCostMicros: value.observedCostMicros,
+            coordinatorCostMicros: value.coordinatorCostMicros,
+            routingSavingsMicros: value.routingSavingsMicros,
+            contextCounterfactualLowMicros: value.contextCounterfactualLowMicros,
+            contextCounterfactualMidMicros: value.contextCounterfactualMidMicros,
+            contextCounterfactualHighMicros: value.contextCounterfactualHighMicros,
+            compactionsObserved: value.compactionsObserved,
+            compactionsAvoided200k: value.compactionsAvoided200k,
+            specCatches: value.specCatches,
+            specSpendMicros: value.specSpendMicros,
+            repoMedianFixRoundMicros: value.repoMedianFixRoundMicros,
+            repoFixRoundSampleCount: value.repoFixRoundSampleCount,
+            pairedDeltaReviewSavingsPct: value.pairedDeltaReviewSavingsPct,
+            fileLockConflictsPrevented: value.fileLockConflictsPrevented,
+            pairedCostMicros: value.pairedCostMicros
+        )
+    }
+
+    private func mapDocKind(_ kind: MobileDocKind) -> DocKind {
+        switch kind {
+        case .overview: .overview
+        case .domain: .domain
+        case .invariant: .invariant
+        case .decision: .decision
+        case .runbook: .runbook
+        case .external: .external
+        }
+    }
+
+    private func mobileDocKind(_ kind: DocKind) -> MobileDocKind {
+        switch kind {
+        case .overview: .overview
+        case .domain: .domain
+        case .invariant: .invariant
+        case .decision: .decision
+        case .runbook: .runbook
+        case .external: .external
+        }
+    }
+
+    private func mapDocMeta(_ meta: MobileDocMeta) -> DocMetaRecord {
+        DocMetaRecord(
+            id: meta.id,
+            kind: mapDocKind(meta.kind),
+            title: meta.title,
+            summary: meta.summary,
+            ownsPaths: meta.ownsPaths,
+            tags: meta.tags,
+            lastVerifiedCommit: meta.lastVerifiedCommit,
+            stale: meta.stale,
+            staleFiles: meta.staleFiles,
+            tokenEstimate: meta.tokenEstimate,
+            revision: meta.revision,
+            relPath: meta.relPath
+        )
+    }
+
+    private func mapDocSectionHit(_ hit: MobileDocSectionHit) -> DocSectionHitRecord {
+        DocSectionHitRecord(
+            docId: hit.docId,
+            relPath: hit.relPath,
+            heading: hit.heading,
+            snippet: hit.snippet,
+            score: hit.score,
+            sectionSlug: hit.sectionSlug,
+            tokenEstimate: hit.tokenEstimate
+        )
+    }
+
+    private func mapDocReadResult(_ result: MobileDocReadResult) -> DocReadResultRecord {
+        let content: DocContent
+        switch result.content {
+        case .body(let markdown):
+            content = .body(markdown)
+        case .toc(let entries):
+            content = .toc(entries.map { DocTocEntryRecord(heading: $0.heading, level: $0.level, tokenEstimate: $0.tokenEstimate) })
+        }
+        return DocReadResultRecord(meta: mapDocMeta(result.meta), content: content)
+    }
+
+    private func mapUpdatePhase(_ phase: MobileUpdatePhase) -> UpdatePhase {
+        switch phase {
+        case .idle: .idle
+        case .checking: .checking
+        case .available: .available
+        case .staging: .staging
+        case .staged: .staged
+        case .draining: .draining
+        case .applying: .applying
+        case .rolledBack: .rolledBack
+        case .failed: .failed
+        }
+    }
+
+    private func mapUpdateApplyTarget(_ target: MobileUpdateApplyTarget) -> UpdateApplyTarget {
+        switch target {
+        case .desktopOnly: .desktopOnly
+        case .daemon: .daemon
+        }
+    }
+
+    private func mobileUpdateApplyTarget(_ target: UpdateApplyTarget) -> MobileUpdateApplyTarget {
+        switch target {
+        case .desktopOnly: .desktopOnly
+        case .daemon: .daemon
+        }
+    }
+
+    private func mobileUpdateDrainMode(_ mode: UpdateDrainMode) -> MobileUpdateDrainMode {
+        switch mode {
+        case .waitActiveTurns: .waitActiveTurns
+        case .hibernateNow: .hibernateNow
+        }
+    }
+
+    private func mapUpdateChannel(_ channel: MobileUpdateChannel) -> UpdateChannel {
+        switch channel {
+        case .stable: .stable
+        case .beta: .beta
+        }
+    }
+
+    private func mobileUpdateChannel(_ channel: UpdateChannel) -> MobileUpdateChannel {
+        switch channel {
+        case .stable: .stable
+        case .beta: .beta
+        }
+    }
+
+    private func mapUpdatePolicy(_ policy: MobileUpdatePolicy) -> UpdatePolicyRecord {
+        UpdatePolicyRecord(
+            autoCheck: policy.autoCheck,
+            autoStage: policy.autoStage,
+            channel: mapUpdateChannel(policy.channel),
+            drainGraceSecs: policy.drainGraceSecs,
+            manifestUrl: policy.manifestUrl
+        )
+    }
+
+    private func mobileUpdatePolicy(_ policy: UpdatePolicyRecord) -> MobileUpdatePolicy {
+        MobileUpdatePolicy(
+            autoCheck: policy.autoCheck,
+            autoStage: policy.autoStage,
+            channel: mobileUpdateChannel(policy.channel),
+            drainGraceSecs: policy.drainGraceSecs,
+            manifestUrl: policy.manifestUrl
+        )
+    }
+
+    private func mapUpdateCandidate(_ candidate: MobileUpdateCandidate) -> UpdateCandidateRecord {
+        UpdateCandidateRecord(
+            version: candidate.version,
+            sourceSha: candidate.sourceSha,
+            minSchemaVersion: candidate.minSchemaVersion,
+            target: candidate.target,
+            sha256: candidate.sha256,
+            sizeBytes: candidate.sizeBytes,
+            changelog: candidate.changelog,
+            url: candidate.url
+        )
+    }
+
+    private func mapUpdateStatus(_ status: MobileUpdateStatus) -> UpdateStatusRecord {
+        UpdateStatusRecord(
+            currentVersion: status.currentVersion,
+            currentSourceSha: status.currentSourceSha,
+            phase: mapUpdatePhase(status.phase),
+            policy: status.policy.map(mapUpdatePolicy),
+            available: status.available.map(mapUpdateCandidate),
+            staged: status.staged.map(mapUpdateCandidate),
+            progress: status.progress.map { UpdateProgressRecord(downloadedBytes: $0.downloadedBytes, totalBytes: $0.totalBytes) },
+            lastError: status.lastError,
+            lastCheckedAtMs: status.lastCheckedAtMs,
+            activeUpdateId: status.activeUpdateId,
+            pendingTarget: status.pendingTarget.map(mapUpdateApplyTarget)
+        )
+    }
+
+    private func mapOutbox(_ entry: MobileOutboxEntry) -> PendingOutboxItem {
+        PendingOutboxItem(
+            clientRequestId: entry.clientRequestId,
+            threadId: entry.threadId,
+            body: entry.body,
+            createdAtLabel: String(entry.createdAtMs),
+            environmentId: entry.environmentId,
+            deviceId: entry.deviceId
+        )
+    }
+
+    private func mapRouteMode(_ mode: MobileRouteMode) -> RouteMode {
+        switch mode {
+        case .direct: .direct
+        case .coordination: .coordination
+        case .directPublic: .directPublic
+        }
+    }
+
+    private func mobileRouteMode(_ mode: RouteMode) -> MobileRouteMode {
+        switch mode {
+        case .direct: .direct
+        case .coordination: .coordination
+        case .directPublic: .directPublic
+        }
+    }
+
+    private func mapRouteKind(_ kind: MobileRouteKind) -> RouteKind {
+        switch kind {
+        case .directTls: .directTls
+        case .meshNoise: .meshNoise
+        case .coord: .coord
+        }
+    }
+
+    private func mapHostStatus(_ status: MobileHostStatus) -> HostStatus {
+        switch status {
+        case .ready: .ready
+        case .reconfirmRequired: .reconfirmRequired
+        }
+    }
+
+    private func mapHostModes(_ modes: MobileHostModes) -> HostModesRecord {
+        HostModesRecord(
+            directEndpoint: modes.directEndpoint,
+            coordinationUrl: modes.coordinationUrl,
+            publicEndpoint: modes.publicEndpoint,
+            publicAllowedCidrs: modes.publicAllowedCidrs,
+            publicAllowsAnyAddress: modes.publicAllowsAnyAddress,
+            order: modes.order.map(mapRouteMode),
+            hops: modes.hops.map { RouteHopRecord(kind: mapRouteKind($0.kind), endpoint: $0.endpoint) }
+        )
+    }
+
+    private func mapHost(_ host: MobileHost) -> PairedHostRecord {
+        PairedHostRecord(
+            envId: host.envId,
+            address: host.address,
+            deviceId: host.deviceId,
+            deviceFingerprint: host.deviceFingerprint,
+            originFingerprint: host.originFingerprint,
+            spkiFingerprint: host.spkiFingerprint,
+            scopes: host.scopes,
+            pairedAtMs: host.pairedAtMs,
+            status: mapHostStatus(host.status),
+            modes: mapHostModes(host.modes),
+            retiredIntentCount: host.retiredIntentCount
+        )
+    }
+
+    private func mapPendingPairing(_ pending: MobilePendingPairing) -> PendingPairingRecord {
+        PendingPairingRecord(
+            pendingId: pending.pendingId,
+            envId: pending.envId,
+            address: pending.address,
+            deviceId: pending.deviceId,
+            deviceFingerprint: pending.deviceFingerprint,
+            originFingerprint: pending.originFingerprint,
+            spkiFingerprint: pending.spkiFingerprint,
+            grantedScopes: pending.grantedScopes,
+            offerExpiresAtMs: pending.offerExpiresAtMs,
+            confirmByMs: pending.confirmByMs,
+            originKeyChanged: pending.originKeyChanged,
+            replacesExisting: pending.replacesExisting
+        )
+    }
+
+    public func fetchMissions() async -> [MissionRow] {
+        guard let snapshot = currentSnapshot() else { return [] }
+        return snapshot.missions.map { mapMission($0, snapshot: snapshot) }
+    }
+
+    public func fetchThreadMessages(threadId: String) async -> [ThreadMessage] {
+        guard let session else { return [] }
+        return session.threadTranscript(threadId: threadId, maxItems: 200).map(mapTranscriptItem)
+    }
+
+    public func fetchTreeNodes(missionId: String) async -> [TreeNodeRow] {
+        guard let snapshot = currentSnapshot() else { return [] }
+        return snapshot.agents.filter { $0.missionId == missionId }.map { agent in
+            TreeNodeRow(
+                id: agent.id,
+                parentId: agent.parentId,
+                missionId: missionId,
+                title: agent.title,
+                roleLabel: agent.roleKey,
+                depth: Int(agent.depth),
+                state: agentState(agent.state),
+                overlay: overlay(agent.overlay),
+                foldedCount: Int(min(agent.childCount, UInt64(Int.max))),
+                hasBlockingDescendant: agent.state == .needsYou,
+                threadId: agent.threadId
+            )
+        }
+    }
+
+    public func fetchNeedsYou() async -> [NeedsYouItem] {
+        guard let snapshot = currentSnapshot() else { return [] }
+        return snapshot.needsYou.filter { !$0.resolved }.map { mapNeedsYou($0, environmentId: snapshot.environmentId) }
+    }
+
+    public func fetchMachines() async -> [SovereignMachine] {
+        guard let snapshot = currentSnapshot() else { return [] }
+        return snapshot.environments.map { row in
+            SovereignMachine(
+                id: row.id,
+                name: row.name,
+                transport: .lan,
+                latencyMs: Int(row.latencyMs ?? 0),
+                lastContact: row.lastContactMs.map(String.init) ?? String(localized: "unknown"),
+                loadSummary: String(localized: "Active roots \(Int(min(row.activeRoots, UInt64(Int.max))))"),
+                activeRoots: Int(min(row.activeRoots, UInt64(Int.max))),
+                staleInterval: row.staleSinceMs == nil ? String(localized: "fresh") : String(localized: "stale"),
+                isConnected: snapshot.connection != .closed,
+                isCurrent: row.id == snapshot.environmentId
+            )
+        }
+    }
+
+    public func fetchCapabilities() async -> [HarnessCapabilityRow] {
+        currentSnapshot()?.harnesses.map { mapHarness($0) } ?? []
+    }
+
+    public func fetchAccounts() async -> [AccountRecord] {
+        guard let snapshot = currentSnapshot() else { return [] }
+        return snapshot.accounts.map(mapAccount)
+    }
+
+    private static let defaultEffortLabel = "default"
+
+    private func mapExecutionMode(_ mode: MobileRouteExecutionMode) -> RouteExecutionMode {
+        switch mode {
+        case .localExecution: .localExecution
+        case .remoteInference: .remoteInference
+        }
+    }
+
+    private func mobileExecutionMode(_ mode: RouteExecutionMode) -> MobileRouteExecutionMode {
+        switch mode {
+        case .localExecution: .localExecution
+        case .remoteInference: .remoteInference
+        }
+    }
+
+    private func mapFallbackPolicy(_ policy: MobileFallbackPolicy, harnesses: [MobileHarnessRow]) -> FallbackPolicy {
+        let failback: FailbackPolicy
+        switch policy.failback {
+        case .newAgentsImmediately: failback = .newAgentsImmediately
+        case .nextTurn: failback = .nextTurn
+        case .manual: failback = .manual
+        }
+        let scopeLabel = policy.scopeValue.isEmpty ? policy.scopeKind : policy.scopeValue
+        return FallbackPolicy(
+            scopeLabel: scopeLabel,
+            revision: policy.revision,
+            entries: policy.entries.map { entry in
+                FallbackEntry(
+                    id: "\(entry.ordinal)",
+                    harnessId: entry.harnessKey,
+                    harnessDisplay: harnesses.first(where: { $0.harnessKey == entry.harnessKey })?.displayName ?? entry.harnessKey,
+                    model: entry.modelKey,
+                    effort: entry.effortKey ?? Self.defaultEffortLabel,
+                    poolLabel: entry.poolKey,
+                    eligible: true,
+                    skippedReason: nil,
+                    executionMode: mapExecutionMode(entry.executionMode),
+                    environmentId: entry.environmentId
+                )
+            },
+            onMacroQuota: policy.onMacroQuota,
+            onProviderOutageAfterSecs: policy.onProviderOutageAfterSecs.map { UInt32(min($0, UInt64(UInt32.max))) },
+            onModelError: policy.onModelError,
+            onOfflineUseLocal: policy.onOfflineUseLocal,
+            failbackPolicy: failback,
+            id: policy.id,
+            scopeKind: policy.scopeKind,
+            scopeValue: policy.scopeValue,
+            primaryEnvironmentId: policy.primaryEnvironmentId,
+            primaryHarnessKey: policy.primaryHarnessKey,
+            primaryModelKey: policy.primaryModelKey,
+            primaryPoolKey: policy.primaryPoolKey,
+            primaryEffortKey: policy.primaryEffortKey,
+            primaryExecutionMode: mapExecutionMode(policy.primaryExecutionMode)
+        )
+    }
+
+    public func fetchFallbackPolicy() async -> FallbackPolicy {
+        let confirmed = withStateLock { lastConfirmedFallbackPolicy }
+        guard let snapshot = currentSnapshot(), let policy = snapshot.fallbackPolicies.first else {
+            if let confirmed {
+                return confirmed
+            }
+            return FallbackPolicy(
+                scopeLabel: String(localized: "Role · Coordinator"),
+                revision: 1,
+                entries: [],
+                onMacroQuota: false,
+                onProviderOutageAfterSecs: nil,
+                onModelError: false,
+                onOfflineUseLocal: false,
+                failbackPolicy: .newAgentsImmediately
+            )
+        }
+        let projected = mapFallbackPolicy(policy, harnesses: snapshot.harnesses)
+        if let confirmed, confirmed.id == projected.id, confirmed.revision > projected.revision {
+            return confirmed
+        }
+        return projected
+    }
+
+    public func fetchRecoveryBatch() async -> RecoveryBatch? {
+        guard let batch = currentSnapshot()?.recoveryBanner else { return nil }
+        return RecoveryBatch(
+            recoveryId: batch.recoveryId,
+            revision: batch.revision,
+            createdAtMs: batch.createdAtMs,
+            totalLeads: UInt32(min(batch.totalLeads, UInt64(UInt32.max))),
+            unresolvedCount: UInt32(min(batch.unresolvedCount, UInt64(UInt32.max)))
+        )
+    }
+
+    public func listRecoveryLeads(recoveryId: String, pageToken: String?) async -> RecoveryLeadPage {
+        guard let session else {
+            return RecoveryLeadPage(leads: [], pageInfo: PageInfo(nextPageToken: nil, hasMore: false))
+        }
+        return perform {
+            let page = try session.listRecoveryLeadsPage(
+                recoveryId: recoveryId,
+                pageSize: 200,
+                pageToken: pageToken ?? ""
+            )
+            let nextToken = page.hasMore && !page.nextPageToken.isEmpty ? page.nextPageToken : nil
+            return RecoveryLeadPage(
+                leads: page.leads.map { row in
+                    RecoveryLeadEntry(
+                        leadId: row.leadId,
+                        title: row.leadId,
+                        missionName: "",
+                        unresolved: row.unresolved,
+                        eligible: row.unresolved,
+                        lastOutcome: row.lastOutcome.map { outcome in
+                            RecoveryLeadOutcome(
+                                leadId: outcome.leadId,
+                                status: recoveryOutcomeStatus(outcome.status),
+                                errorClass: outcome.errorClass,
+                                detail: outcome.detail
+                            )
+                        }
+                    )
+                },
+                pageInfo: PageInfo(nextPageToken: nextToken, hasMore: nextToken != nil)
+            )
+        } ?? RecoveryLeadPage(leads: [], pageInfo: PageInfo(nextPageToken: nil, hasMore: false))
+    }
+
+    private func recoveryOutcomeStatus(_ status: MobileRecoveryOutcomeStatus) -> RecoveryOutcomeStatus {
+        switch status {
+        case .resumed: .resumed
+        case .stillPaused: .stillPaused
+        case .failedRetryable: .failedRetryable
+        case .skipped: .skipped
+        }
+    }
+
+    private func mapResumeAll(_ result: MobileResumeAllResult) -> ResumeAllResponse {
+        ResumeAllResponse(
+            recoveryId: result.recoveryId,
+            outcomes: result.outcomes.map { outcome in
+                RecoveryLeadOutcome(
+                    leadId: outcome.leadId,
+                    status: recoveryOutcomeStatus(outcome.status),
+                    errorClass: outcome.errorClass,
+                    detail: outcome.detail
+                )
+            },
+            pageInfo: PageInfo(nextPageToken: result.hasMore ? result.nextPageToken : nil, hasMore: result.hasMore),
+            remainingUnresolved: UInt32(min(result.remainingUnresolved, UInt64(UInt32.max)))
+        )
+    }
+
+    public func resumeAll(recoveryId: String, leadIds: [String], idempotencyKey: String) async -> ResumeAllResponse {
+        guard let session else {
+            return ResumeAllResponse(
+                recoveryId: recoveryId,
+                outcomes: [],
+                pageInfo: PageInfo(nextPageToken: nil, hasMore: false),
+                remainingUnresolved: 0
+            )
+        }
+        let result = perform {
+            try session.resumeAllWithKey(recoveryId: recoveryId, leadIds: leadIds, idempotencyKey: idempotencyKey)
+        }
+        if result != nil {
+            invalidateSnapshot()
+        }
+        if let result {
+            return mapResumeAll(result)
+        }
+        return ResumeAllResponse(
+            recoveryId: recoveryId,
+            outcomes: [],
+            pageInfo: PageInfo(nextPageToken: nil, hasMore: false),
+            remainingUnresolved: 0
+        )
+    }
+
+    public func listRecoveryOutcomes(recoveryId: String, idempotencyKey: String, pageToken: String?) async -> ResumeAllResponse {
+        guard let session else {
+            return ResumeAllResponse(
+                recoveryId: recoveryId,
+                outcomes: [],
+                pageInfo: PageInfo(nextPageToken: nil, hasMore: false),
+                remainingUnresolved: 0
+            )
+        }
+        let result = perform {
+            try session.listRecoveryOutcomes(
+                recoveryId: recoveryId,
+                idempotencyKey: idempotencyKey,
+                pageSize: 200,
+                pageToken: pageToken ?? ""
+            )
+        }
+        if let result {
+            return mapResumeAll(result)
+        }
+        return ResumeAllResponse(
+            recoveryId: recoveryId,
+            outcomes: [],
+            pageInfo: PageInfo(nextPageToken: nil, hasMore: false),
+            remainingUnresolved: 0
+        )
+    }
+
+    public func setAccountStatus(_ request: SetAccountStatusRequest) async -> AccountRecord? {
+        guard let session else { return nil }
+        let receipt = perform {
+            try session.setAccountStatus(
+                harnessId: request.harnessId,
+                accountId: request.accountId,
+                status: mobileLifecycleStatus(request.status),
+                drainPolicy: drainPolicy(request.drainPolicy)
+            )
+        }
+        guard let receipt, accepted(receipt) else { return nil }
+        return currentSnapshot()?.accounts.first { $0.id == request.accountId }.map(mapAccount)
+    }
+
+    public func setFallbackPolicy(_ policy: FallbackPolicy) async throws -> FallbackPolicy {
+        guard let session else {
+            throw AkortBridgeError.bridgeFailure(message: Self.sessionUnavailableMessage)
+        }
+        let failback: MobileFailbackPolicy
+        switch policy.failbackPolicy {
+        case .newAgentsImmediately: failback = .newAgentsImmediately
+        case .nextTurn: failback = .nextTurn
+        case .manual: failback = .manual
+        }
+        let mobilePolicy = MobileFallbackPolicy(
+            id: policy.id,
+            revision: policy.revision,
+            scopeKind: policy.scopeKind,
+            scopeValue: policy.scopeValue,
+            primaryEnvironmentId: policy.primaryEnvironmentId,
+            primaryHarnessKey: policy.primaryHarnessKey,
+            primaryModelKey: policy.primaryModelKey,
+            primaryPoolKey: policy.primaryPoolKey,
+            primaryEffortKey: policy.primaryEffortKey,
+            primaryExecutionMode: mobileExecutionMode(policy.primaryExecutionMode),
+            entries: policy.entries.enumerated().map { index, entry in
+                MobileFallbackEntry(
+                    ordinal: UInt64(index),
+                    environmentId: entry.environmentId,
+                    harnessKey: entry.harnessId,
+                    modelKey: entry.model,
+                    poolKey: entry.poolLabel,
+                    effortKey: entry.effort == Self.defaultEffortLabel ? nil : entry.effort,
+                    executionMode: mobileExecutionMode(entry.executionMode)
+                )
+            },
+            onMacroQuota: policy.onMacroQuota,
+            onProviderOutageAfterSecs: policy.onProviderOutageAfterSecs.map(UInt64.init),
+            onModelError: policy.onModelError,
+            onOfflineUseLocal: policy.onOfflineUseLocal,
+            failback: failback
+        )
+        let receipt: MobileReceipt
+        do {
+            receipt = try session.setFallbackPolicy(policy: mobilePolicy)
+            clearError()
+        } catch {
+            record(error)
+            throw error
+        }
+        guard receipt.phase == .accepted || receipt.phase == .completed else {
+            let mapped = mapReceipt(receipt)
+            recordMessage(mapped.failureMessage)
+            throw AkortBridgeError.rejected(message: mapped.failureMessage)
+        }
+        invalidateSnapshot()
+        let expectedRevision = max(policy.revision + 1, receipt.revision)
+        let confirmed: FallbackPolicy
+        if let snapshot = currentSnapshot(),
+           let saved = snapshot.fallbackPolicies.first(where: { $0.id == policy.id }),
+           saved.revision >= expectedRevision {
+            confirmed = mapFallbackPolicy(saved, harnesses: snapshot.harnesses)
+        } else {
+            confirmed = policy.withRevision(expectedRevision)
+        }
+        withStateLock { lastConfirmedFallbackPolicy = confirmed }
+        return confirmed
+    }
+
+    public func refreshAccountSources() async -> [AccountSourceRecord] {
+        guard let session else { return [] }
+        let page = perform {
+            try session.refreshAccountSources(pageToken: nil)
+        }
+        invalidateSnapshot()
+        return page?.rows.map(mapAccountSource) ?? []
+    }
+
+    public func addAccountSource(_ input: AccountSourceInput) async -> AccountSourceRecord? {
+        guard let session else { return nil }
+        let receipt = perform {
+            try session.addAccountSource(input: mobileAccountSourceInput(input))
+        }
+        guard let receipt, accepted(receipt) else { return nil }
+        let rows = await refreshAccountSources()
+        return rows.first { $0.id == receipt.resultId || $0.id == input.id }
+    }
+
+    public func updateAccountSource(_ input: AccountSourceInput) async -> AccountSourceRecord? {
+        guard let session else { return nil }
+        let receipt = perform {
+            try session.updateAccountSource(input: mobileAccountSourceInput(input))
+        }
+        guard let receipt, accepted(receipt) else { return nil }
+        let rows = await refreshAccountSources()
+        return rows.first { $0.id == receipt.resultId || $0.id == input.id }
+    }
+
+    public func setAccountSourceEnabled(sourceId: String, enabled: Bool) async -> AccountSourceRecord? {
+        guard let session else { return nil }
+        let receipt = perform {
+            try session.setAccountSourceEnabled(sourceId: sourceId, enabled: enabled)
+        }
+        guard let receipt, accepted(receipt) else { return nil }
+        let rows = await refreshAccountSources()
+        return rows.first { $0.id == sourceId }
+    }
+
+    public func removeAccountSource(sourceId: String) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.removeAccountSource(sourceId: sourceId)
+        }
+        return accepted(receipt)
+    }
+
+    public func reorderAccountSources(harnessKey: String, sourceIds: [String]) async -> [AccountSourceRecord] {
+        guard let session else { return [] }
+        _ = perform {
+            try session.reorderAccountSources(harnessKey: harnessKey, sourceIds: sourceIds)
+        }
+        return await refreshAccountSources()
+    }
+
+    public func fetchModelApprovalPolicies() async -> [ModelApprovalPolicyRecord] {
+        guard let snapshot = currentSnapshot() else { return [] }
+        return snapshot.modelApprovalPolicies.map(mapModelApprovalPolicy)
+    }
+
+    public func approveModel(requestId: String, binding: ModelApprovalBindingRecord) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.approveModel(requestId: requestId, binding: mobileModelApprovalBinding(binding))
+        }
+        return accepted(receipt)
+    }
+
+    public func denyModel(requestId: String) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.denyModel(requestId: requestId)
+        }
+        return accepted(receipt)
+    }
+
+    public func fetchModelApprovalPolicy(roleKey: String, modelKey: String) async -> ModelApprovalPolicyRecord? {
+        guard let session else { return nil }
+        let policy = perform {
+            try session.getModelApprovalPolicy(roleKey: roleKey, modelKey: modelKey)
+        }
+        return policy.map(mapModelApprovalPolicy)
+    }
+
+    public func saveModelApprovalPolicy(_ policy: ModelApprovalPolicyRecord) async -> ModelApprovalPolicyRecord? {
+        guard let session else { return nil }
+        let receipt = perform {
+            try session.setModelApprovalPolicy(policy: mobileModelApprovalPolicy(policy))
+        }
+        guard let receipt, accepted(receipt) else { return nil }
+        return await fetchModelApprovalPolicy(roleKey: policy.roleKey, modelKey: policy.modelKey) ?? policy
+    }
+
+    public func answerBrowserOriginApproval(requestId: String, decision: ApprovalDecision) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.answerBrowserOriginApproval(requestId: requestId, decision: mapApprovalDecision(decision))
+        }
+        return accepted(receipt)
+    }
+
+    public func refreshTabBindings() async -> [BrowserTabBindingRecord] {
+        guard let session else { return [] }
+        let page = perform {
+            try session.refreshTabBindings(pageToken: nil)
+        }
+        invalidateSnapshot()
+        return page?.rows.map(mapBrowserTabBinding) ?? []
+    }
+
+    public func fetchArtifact(artifactId: String, expectedSha256: String, maxBytes: UInt64) async throws -> ArtifactBytesResult {
+        guard maxBytes > 0, maxBytes <= maxMobileArtifactBytes else {
+            throw AkortBridgeError.invalidArgument(message: "maxBytes must be between 1 and \(maxMobileArtifactBytes)")
+        }
+        guard let session else {
+            throw AkortBridgeError.bridgeFailure(message: "session unavailable")
+        }
+        do {
+            let result = try session.fetchArtifact(artifactId: artifactId, expectedSha256: expectedSha256, maxBytes: maxBytes)
+            clearError()
+            return ArtifactBytesResult(
+                artifactId: result.artifactId,
+                sha256: result.sha256,
+                totalBytes: result.totalBytes,
+                bytes: result.bytes
+            )
+        } catch {
+            record(error)
+            throw error
+        }
+    }
+
+    public func latestHandoff(threadId: String) -> HandoffNoticeRecord? {
+        session?.latestHandoff(threadId: threadId).map(mapHandoffNotice)
+    }
+
+    public func switchAgentRoute(agentId: String, target: RouteTargetRecord, applyTiming: ApplyTiming, contextPolicy: ContextPolicy) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.setAgentRoute(
+                agentId: agentId,
+                target: mobileRouteTarget(target),
+                applyTiming: mobileApplyTiming(applyTiming),
+                contextPolicy: mobileContextPolicy(contextPolicy)
+            )
+        }
+        return accepted(receipt)
+    }
+
+    public func restartAgent(agentId: String, contextPolicy: ContextPolicy) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.restartAgent(agentId: agentId, contextPolicy: mobileContextPolicy(contextPolicy))
+        }
+        return accepted(receipt)
+    }
+
+    public func failbackAgent(agentId: String, pinGeneration: UInt64) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.failbackAgent(agentId: agentId, pinGeneration: pinGeneration)
+        }
+        return accepted(receipt)
+    }
+
+    public func handoffMission(missionId: String, destinationEnvironmentId: String, checkpoint: EntityRefRecord?, handoffFence: UInt64) async -> Bool {
+        guard let session else { return false }
+        let mobileCheckpoint = checkpoint.map { MobileRef(kind: $0.kind, id: $0.id, revision: $0.revision) }
+        let receipt = perform {
+            try session.handoffMission(
+                missionId: missionId,
+                destinationEnvironmentId: destinationEnvironmentId,
+                checkpoint: mobileCheckpoint,
+                handoffFence: handoffFence
+            )
+        }
+        return accepted(receipt)
+    }
+
+    public func fetchDesignGates() async -> [DesignGateRecord] {
+        guard let snapshot = currentSnapshot() else { return [] }
+        return snapshot.designGates.map(mapDesignGate)
+    }
+
+    public func fetchDesignArtifacts() async -> [DesignArtifactRecord] {
+        guard let snapshot = currentSnapshot() else { return [] }
+        return snapshot.designArtifacts.map(mapDesignArtifact)
+    }
+
+    public func refreshDesignGate(nodeId: String) async -> DesignGateRecord? {
+        guard let session else { return nil }
+        let gate = perform {
+            try session.refreshDesignGate(nodeId: nodeId)
+        }
+        return gate.map(mapDesignGate)
+    }
+
+    public func approveDesign(nodeId: String, reviewedStructuralRevision: UInt64, artifactRevision: UInt64, contentDigest: String) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.approveDesign(
+                nodeId: nodeId,
+                reviewedStructuralRevision: reviewedStructuralRevision,
+                artifactRevision: artifactRevision,
+                contentDigest: contentDigest
+            )
+        }
+        return accepted(receipt)
+    }
+
+    public func reviseDesign(nodeId: String, reviewedStructuralRevision: UInt64, artifactRevision: UInt64, feedback: String) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.reviseDesign(
+                nodeId: nodeId,
+                reviewedStructuralRevision: reviewedStructuralRevision,
+                artifactRevision: artifactRevision,
+                feedback: feedback
+            )
+        }
+        return accepted(receipt)
+    }
+
+    public func waiveDesignGate(nodeId: String, reviewedStructuralRevision: UInt64, reason: String) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.waiveDesignGate(nodeId: nodeId, reviewedStructuralRevision: reviewedStructuralRevision, reason: reason)
+        }
+        return accepted(receipt)
+    }
+
+    public func fetchPlanAdoptions() async -> [PlanAdoptionRecord] {
+        guard let snapshot = currentSnapshot() else { return [] }
+        return snapshot.planAdoptions.map(mapPlanAdoption)
+    }
+
+    public func adoptAgent(nodeId: String, agentId: String) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.adoptAgent(nodeId: nodeId, agentId: agentId)
+        }
+        return accepted(receipt)
+    }
+
+    public func inspectLane(nodeId: String) async -> LaneInspectionRecord? {
+        guard let session else { return nil }
+        let inspection = perform {
+            try session.inspectLane(nodeId: nodeId)
+        }
+        return inspection.map(mapLaneInspection)
+    }
+
+    public func refreshThreadReadGrants() async -> [ThreadReadGrantRecord] {
+        guard let session else { return [] }
+        let page = perform {
+            try session.refreshThreadReadGrants(pageToken: nil)
+        }
+        invalidateSnapshot()
+        return page?.rows.map(mapThreadReadGrant) ?? []
+    }
+
+    public func createThreadReadGrant(threadId: String, granteeId: String, granteeKind: ThreadReadGranteeKind) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.createThreadReadGrant(
+                threadId: threadId,
+                granteeId: granteeId,
+                granteeKind: mobileGranteeKind(granteeKind)
+            )
+        }
+        return accepted(receipt)
+    }
+
+    public func revokeThreadReadGrant(grantId: String) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.revokeThreadReadGrant(grantId: grantId)
+        }
+        return accepted(receipt)
+    }
+
+    public func fetchDelegationEfficiency() async -> DelegationEfficiencyRecord? {
+        guard let snapshot = currentSnapshot() else { return nil }
+        return mapDelegationEfficiency(snapshot.delegationEfficiency)
+    }
+
+    public func fetchMissionRoiSummaries() async -> [MissionRoiSummaryRecord] {
+        guard let snapshot = currentSnapshot() else { return [] }
+        return snapshot.missionRoiSummaries.map(mapMissionRoi)
+    }
+
+    public func refreshMissionRoi(missionId: String) async -> MissionRoiSummaryRecord? {
+        guard let session else { return nil }
+        let summary = perform {
+            try session.refreshMissionRoi(missionId: missionId)
+        }
+        return summary.map(mapMissionRoi)
+    }
+
+    public func refreshDocs(projectId: String, kind: DocKind?) async -> [DocMetaRecord] {
+        guard let session else { return [] }
+        let page = perform {
+            try session.listDocs(projectId: projectId, kind: kind.map(mobileDocKind), pageSize: 100, pageToken: "")
+        }
+        return page?.rows.map(mapDocMeta) ?? []
+    }
+
+    public func searchDocs(projectId: String, query: String, kind: DocKind?) async -> [DocSectionHitRecord] {
+        guard let session else { return [] }
+        let page = perform {
+            try session.searchDocs(projectId: projectId, query: query, kind: kind.map(mobileDocKind), pageSize: 100, pageToken: "")
+        }
+        return page?.rows.map(mapDocSectionHit) ?? []
+    }
+
+    public func readDoc(projectId: String, docId: String, tocOnly: Bool, section: String?) async -> DocReadResultRecord? {
+        guard let session else { return nil }
+        let result = perform {
+            try session.readDoc(projectId: projectId, docId: docId, tocOnly: tocOnly, section: section)
+        }
+        return result.map(mapDocReadResult)
+    }
+
+    public func refreshStaleDocs(projectId: String) async -> [DocMetaRecord] {
+        guard let session else { return [] }
+        let page = perform {
+            try session.listStaleDocs(projectId: projectId, pageSize: 100, pageToken: "")
+        }
+        return page?.rows.map(mapDocMeta) ?? []
+    }
+
+    public func refreshUpdateStatus() async -> UpdateStatusRecord? {
+        guard let session else { return nil }
+        let status = perform {
+            try session.refreshUpdateStatus()
+        }
+        return status.map(mapUpdateStatus)
+    }
+
+    public func checkForUpdate(manifestUrl: String?) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.checkForUpdate(manifestUrl: manifestUrl)
+        }
+        return accepted(receipt)
+    }
+
+    public func stageUpdate(version: String) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.stageUpdate(version: version)
+        }
+        return accepted(receipt)
+    }
+
+    public func applyUpdate(version: String, target: UpdateApplyTarget?, drainMode: UpdateDrainMode?, graceSecs: UInt32?) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.applyUpdate(
+                version: version,
+                applyTarget: target.map(mobileUpdateApplyTarget),
+                drainMode: drainMode.map(mobileUpdateDrainMode),
+                graceSecs: graceSecs
+            )
+        }
+        return accepted(receipt)
+    }
+
+    public func cancelUpdate(version: String?) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.cancelUpdate(version: version)
+        }
+        return accepted(receipt)
+    }
+
+    public func saveUpdatePolicy(_ policy: UpdatePolicyRecord) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.setUpdatePolicy(policy: mobileUpdatePolicy(policy))
+        }
+        return accepted(receipt)
+    }
+
+    public func cancelOutboxEntry(clientRequestId: String) async -> Bool {
+        guard let session else { return false }
+        let cancelled = perform {
+            try session.cancelOutboxEntry(clientRequestId: clientRequestId)
+        } ?? false
+        invalidateSnapshot()
+        return cancelled
+    }
+
+    public func editOutboxEntry(clientRequestId: String, newBody: String) async -> PendingOutboxItem? {
+        guard let session else { return nil }
+        let entry = perform {
+            try session.editOutboxEntry(clientRequestId: clientRequestId, newBody: newBody)
+        }
+        invalidateSnapshot()
+        return entry.map(mapOutbox)
+    }
+
+    public func flushOutbox() async -> [PendingOutboxItem] {
+        guard let session else { return [] }
+        _ = perform {
+            try session.flushOutbox()
+        }
+        invalidateSnapshot()
+        return currentSnapshot()?.outbox.map(mapOutbox) ?? []
+    }
+
+    public func listPairedHosts() async -> [PairedHostRecord] {
+        hosts?.hosts().map(mapHost) ?? []
+    }
+
+    public func beginPairingQr(qrText: String, address: String) async -> PendingPairingRecord? {
+        guard let hosts else { return nil }
+        let pending = perform {
+            try hosts.beginPairingQr(qrText: qrText, address: address)
+        }
+        return pending.map(mapPendingPairing)
+    }
+
+    public func beginPairingTyped(address: String, code: String) async -> PendingPairingRecord? {
+        guard let hosts else { return nil }
+        let pending = perform {
+            try hosts.beginPairingTyped(address: address, code: code)
+        }
+        return pending.map(mapPendingPairing)
+    }
+
+    public func confirmPairing(pendingId: String) async -> PairedHostRecord? {
+        guard let hosts else { return nil }
+        let host = perform {
+            try hosts.confirmPairing(pendingId: pendingId)
+        }
+        return host.map(mapHost)
+    }
+
+    public func rejectPairing(pendingId: String) async -> Bool {
+        guard let hosts else { return false }
+        hosts.rejectPairing(pendingId: pendingId)
+        return true
+    }
+
+    public func forgetHost(envId: String) async -> Bool {
+        guard let hosts else { return false }
+        let result = perform {
+            try hosts.forgetHost(envId: envId)
+        }
+        return result != nil
+    }
+
+    public func enableCoordination(envId: String, coordinationUrl: String) async -> HostModesRecord? {
+        guard let hosts else { return nil }
+        let modes = perform {
+            try hosts.enableCoordination(envId: envId, coordinationUrl: coordinationUrl)
+        }
+        return modes.map(mapHostModes)
+    }
+
+    public func disableCoordination(envId: String) async -> HostModesRecord? {
+        guard let hosts else { return nil }
+        let modes = perform {
+            try hosts.disableCoordination(envId: envId)
+        }
+        return modes.map(mapHostModes)
+    }
+
+    public func enableDirectPublic(envId: String, endpoint: String, allowedCidrs: [String], riskAcknowledged: Bool) async -> HostModesRecord? {
+        guard let hosts else { return nil }
+        let modes = perform {
+            try hosts.enableDirectPublic(
+                envId: envId,
+                endpoint: endpoint,
+                allowedCidrs: allowedCidrs,
+                riskAcknowledged: riskAcknowledged
+            )
+        }
+        return modes.map(mapHostModes)
+    }
+
+    public func disableDirectPublic(envId: String) async -> HostModesRecord? {
+        guard let hosts else { return nil }
+        let modes = perform {
+            try hosts.disableDirectPublic(envId: envId)
+        }
+        return modes.map(mapHostModes)
+    }
+
+    public func setRouteOrder(envId: String, order: [RouteMode]) async -> HostModesRecord? {
+        guard let hosts else { return nil }
+        let modes = perform {
+            try hosts.setRouteOrder(envId: envId, order: order.map(mobileRouteMode))
+        }
+        return modes.map(mapHostModes)
+    }
+
+    public func discardRetiredIntents(envId: String, clientRequestIds: [String]) async -> UInt64 {
+        guard let hosts else { return 0 }
+        return perform {
+            try hosts.discardRetiredIntents(envId: envId, clientRequestIds: clientRequestIds)
+        } ?? 0
+    }
+}
+#endif
