@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountTree
+import androidx.compose.material.icons.outlined.Assignment
 import androidx.compose.material.icons.outlined.Diamond
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Tune
@@ -50,6 +51,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -70,6 +72,8 @@ import dev.akort.theme.AkortTheme
 import dev.akort.ui.AccountsScreen
 import dev.akort.ui.InboxScreen
 import dev.akort.ui.MissionsScreen
+import dev.akort.ui.PlanPrActions
+import dev.akort.ui.PlanPrScreen
 import dev.akort.ui.SettingsScreen
 import dev.akort.ui.ThreadScreen
 import dev.akort.ui.TreeOutlineScreen
@@ -83,6 +87,7 @@ import java.util.UUID
 enum class RootTab(val labelRes: Int, val icon: ImageVector, val tag: String) {
     Missions(R.string.tab_missions, Icons.Outlined.Layers, "nav.missions"),
     Tree(R.string.tab_tree, Icons.Outlined.AccountTree, "nav.tree"),
+    PlanPr(R.string.tab_plan_pr, Icons.Outlined.Assignment, "nav.plan_pr"),
     NeedsYou(R.string.tab_needs_you, Icons.Outlined.Diamond, "nav.needs_you"),
     Settings(R.string.tab_settings, Icons.Outlined.Tune, "nav.settings")
 }
@@ -329,7 +334,7 @@ fun AkortAppShell(viewModel: AkortMobileViewModel) {
                 showAccounts = false
                 activeThreadMissionId = null
                 activeThreadId = null
-                currentTab = RootTab.Missions
+                currentTab = RootTab.PlanPr
                 viewModel.consumePendingDeepLink()
             }
             is MobileDeepLinkTarget.Doc -> {
@@ -385,18 +390,46 @@ fun AkortAppShell(viewModel: AkortMobileViewModel) {
                                 currentTab = tab
                             },
                             icon = {
-                                if (tab == RootTab.NeedsYou && unresolvedNeedsYouCount > 0) {
-                                    BadgedBox(
-                                        badge = {
-                                            Badge(containerColor = AkortColors.StateNeedsYou, contentColor = AkortColors.Bg) {
-                                                Text(unresolvedNeedsYouCount.toString())
+                                when {
+                                    tab == RootTab.NeedsYou && unresolvedNeedsYouCount > 0 -> {
+                                        BadgedBox(
+                                            badge = {
+                                                Badge(containerColor = AkortColors.StateNeedsYou, contentColor = AkortColors.Bg) {
+                                                    Text(unresolvedNeedsYouCount.toString())
+                                                }
                                             }
+                                        ) {
+                                            Icon(
+                                                tab.icon,
+                                                contentDescription = pluralStringResource(
+                                                    R.plurals.needs_you_count,
+                                                    unresolvedNeedsYouCount,
+                                                    unresolvedNeedsYouCount
+                                                )
+                                            )
                                         }
-                                    ) {
+                                    }
+                                    tab == RootTab.PlanPr && state.pendingOutbox.isNotEmpty() -> {
+                                        BadgedBox(
+                                            badge = {
+                                                Badge(containerColor = AkortColors.Accent, contentColor = AkortColors.Bg) {
+                                                    Text(state.pendingOutbox.size.toString())
+                                                }
+                                            }
+                                        ) {
+                                            Icon(
+                                                tab.icon,
+                                                contentDescription = pluralStringResource(
+                                                    R.plurals.queued_messages_count,
+                                                    state.pendingOutbox.size,
+                                                    state.pendingOutbox.size
+                                                )
+                                            )
+                                        }
+                                    }
+                                    else -> {
                                         Icon(tab.icon, contentDescription = stringResource(tab.labelRes))
                                     }
-                                } else {
-                                    Icon(tab.icon, contentDescription = stringResource(tab.labelRes))
                                 }
                             },
                             label = { Text(stringResource(tab.labelRes)) },
@@ -540,6 +573,22 @@ fun AkortAppShell(viewModel: AkortMobileViewModel) {
                             onConsumeFocusedNode = { focusedTreeNodeId = null }
                         )
 
+                        RootTab.PlanPr -> PlanPrScreen(
+                            state = state,
+                            actions = PlanPrActions.from(
+                                viewModel = viewModel,
+                                onOpenMissionTree = { mission ->
+                                    focusedTreeNodeId = null
+                                    viewModel.openMissionTree(mission.id)
+                                    currentTab = RootTab.Tree
+                                },
+                                onOpenMissionThread = { mission ->
+                                    activeThreadMissionId = mission.id
+                                    activeThreadId = mission.rootThreadId
+                                }
+                            )
+                        )
+
                         RootTab.NeedsYou -> InboxScreen(
                             state = state,
                             onSubmitAnswer = { requestId, answer ->
@@ -551,7 +600,9 @@ fun AkortAppShell(viewModel: AkortMobileViewModel) {
                         RootTab.Settings -> SettingsScreen(
                             state = state,
                             onOpenAccounts = { showAccounts = true },
-                            actions = SettingsActions.from(viewModel)
+                            actions = SettingsActions.from(viewModel),
+                            onRevokeDevice = viewModel::revokeDevice,
+                            onRefreshPairedDevices = { viewModel.refreshPairedDevices() }
                         )
                     }
                 }

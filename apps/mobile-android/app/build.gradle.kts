@@ -1,8 +1,12 @@
+import org.gradle.api.tasks.Exec
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val generatedJniLibsDir = layout.buildDirectory.dir("generated/jniLibs")
 
 android {
     namespace = "dev.akort"
@@ -38,13 +42,66 @@ android {
 
     sourceSets {
         getByName("main") {
-            jniLibs.srcDirs("src/main/jniLibs")
+            jniLibs.srcDirs("src/main/jniLibs", generatedJniLibsDir)
             java.srcDirs(
                 "../../../crates/akort-mobile-ffi/bindings/kotlin",
                 "../../../crates/akort-mobile-ffi/android-adapter"
             )
         }
     }
+}
+
+val workspaceRoot = rootProject.projectDir.resolve("../..").canonicalFile
+val ffiCrateDir = workspaceRoot.resolve("crates/akort-mobile-ffi")
+val rustAbis = ((findProperty("akort.rustAbis") as? String) ?: "arm64-v8a,x86_64")
+    .split(',')
+    .map { it.trim() }
+    .filter { it.isNotEmpty() }
+val rustProfile = ((findProperty("akort.rustProfile") as? String) ?: "release").trim()
+val rustToolchain = ((findProperty("akort.rustToolchain") as? String)
+    ?: System.getenv("RUSTUP_TOOLCHAIN")
+    ?: "1.100.1").trim()
+
+val buildAkortMobileFfiJniLibs by tasks.registering(Exec::class) {
+    group = "build"
+    description = "Cross-compiles libakort_mobile_ffi.so via cargo-ndk into generated jniLibs for Android ABIs."
+    workingDir = workspaceRoot
+    environment("RUSTUP_TOOLCHAIN", rustToolchain)
+    if (ffiCrateDir.exists()) {
+        inputs.dir(ffiCrateDir.resolve("src"))
+        inputs.file(ffiCrateDir.resolve("Cargo.toml"))
+    }
+    outputs.dir(generatedJniLibsDir)
+    doFirst {
+        val outputDir = generatedJniLibsDir.get().asFile
+        outputDir.mkdirs()
+        commandLine(
+            buildList {
+                add("cargo")
+                add("ndk")
+                rustAbis.forEach { abi ->
+                    add("-t")
+                    add(abi)
+                }
+                add("-o")
+                add(outputDir.absolutePath)
+                add("build")
+                if (rustProfile.equals("release", ignoreCase = true)) {
+                    add("--release")
+                }
+                add("-p")
+                add("akort-mobile-ffi")
+            }
+        )
+    }
+}
+
+// Opt-in native build so pure-JVM/CI Gradle evaluation succeeds without NDK or cargo-ndk
+val autoBuildRustJniLibs = (findProperty("akort.buildRustJniLibs") as? String)?.toBoolean() == true ||
+    System.getenv("AKORT_BUILD_RUST_JNILIBS") == "1"
+if (autoBuildRustJniLibs) {
+    tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }
+        .configureEach { dependsOn(buildAkortMobileFfiJniLibs) }
 }
 
 dependencies {

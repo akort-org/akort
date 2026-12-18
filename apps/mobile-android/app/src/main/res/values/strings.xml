@@ -3,6 +3,7 @@
     <string name="app_name">Akort</string>
     <string name="tab_missions">Missions</string>
     <string name="tab_tree">Tree</string>
+    <string name="tab_plan_pr">Plan &amp; PR</string>
     <string name="tab_needs_you">Needs you</string>
     <string name="tab_settings">Settings</string>
 
@@ -77,4 +78,90 @@
     <string name="inbox_retired_discard_confirm">Discard retired intents</string>
     <string name="inbox_retired_fetch_failed">Failed to load retired intents: %1$s</string>
     <string name="inbox_retired_retry">Retry</string>
+
+    <plurals name="queued_messages_count">
+        <item quantity="one">%d queued message</item>
+        <item quantity="other">%d queued messages</item>
+    </plurals>
+    <plurals name="paired_devices_count">
+        <item quantity="one">%d paired device</item>
+        <item quantity="other">%d paired devices</item>
+    </plurals>
+    <plurals name="needs_you_count">
+        <item quantity="one">%d request needs you</item>
+        <item quantity="other">%d requests need you</item>
+    </plurals>
+    <plurals name="missions_count">
+        <item quantity="one">%d active mission</item>
+        <item quantity="other">%d active missions</item>
+    </plurals>
+    <plurals name="plan_adoptions_count">
+        <item quantity="one">%d plan adoption</item>
+        <item quantity="other">%d plan adoptions</item>
+    </plurals>
+    <plurals name="design_gates_count">
+        <item quantity="one">%d design gate</item>
+        <item quantity="other">%d design gates</item>
+    </plurals>
+    <plurals name="retired_intents_count">
+        <item quantity="one">%1$d retired intent on %2$s</item>
+        <item quantity="other">%1$d retired intents on %2$s</item>
+    </plurals>
+
+    <string name="settings_paired_devices_title">Paired devices</string>
+    <string name="settings_paired_devices_refresh">Refresh</string>
+    <string name="settings_paired_devices_empty">No paired devices reported by this host.</string>
+    <string name="settings_device_meta">%1$s · %2$s</string>
+    <string name="settings_device_id">Device ID: %1$s</string>
+    <string name="settings_device_status_active">Active</string>
+    <string name="settings_device_status_revoked">Revoked</string>
+    <string name="settings_device_revoke_offline">Connect to a host to revoke a paired device.</string>
+    <string name="settings_device_revoke_dialog_title">Revoke paired device</string>
+    <string name="settings_device_revoke_dialog_message">Revoke %1$s (%2$s)? This device will immediately lose access to the host.</string>
+    <string name="settings_device_revoke_confirm">Revoke device</string>
+    <string name="settings_capability_low_memory">Low memory</string>
+
+    <string name="plan_pr_title">Plan &amp; PR</string>
+    <string name="plan_pr_filter_all">All</string>
+    <string name="plan_pr_filter_plan_pr">Plan &amp; PR</string>
+    <string name="plan_pr_filter_new_mission">New Mission</string>
+    <string name="plan_pr_filter_outbox">Edit Queue</string>
+    <string name="plan_pr_deeplink_pr_title">Pull request #%1$s</string>
+    <string name="plan_pr_deeplink_pr_dismiss">Dismiss</string>
+    <string name="plan_pr_ci_section_title">PR &amp; CI checks</string>
+    <string name="plan_pr_ci_empty">No pull request or CI checks waiting.</string>
+    <string name="plan_pr_adoptions_title">Plan adoptions</string>
+    <string name="plan_pr_adoptions_empty">No plan adoptions recorded for this host.</string>
+    <string name="plan_pr_adopt_action">Adopt agent</string>
+    <string name="plan_pr_adopt_dialog_title">Adopt agent into plan node</string>
+    <string name="plan_pr_adopt_node_label">Plan node ID</string>
+    <string name="plan_pr_adopt_agent_label">Agent ID</string>
+    <string name="plan_pr_adopt_submit">Adopt</string>
+    <string name="plan_pr_inspect_lane">Inspect lane</string>
+    <string name="plan_pr_lane_summary">Rounds: %1$d · Blocking: %2$d · Untriaged: %3$d</string>
+    <string name="plan_pr_lane_verdict">Verdict: %1$s</string>
+    <string name="plan_pr_gates_title">Design gates</string>
+    <string name="plan_pr_gates_empty">No design gates for the active session.</string>
+    <string name="plan_pr_roi_title">Mission ROI summaries</string>
+    <string name="plan_pr_roi_empty">No mission ROI telemetry available yet.</string>
+    <string name="plan_pr_roi_open_tree">Open tree</string>
+    <string name="plan_pr_roi_open_thread">Open thread</string>
+    <string name="plan_pr_new_mission_title">New Mission</string>
+    <string name="plan_pr_new_mission_subtitle">Dispatch an objective to an active mission thread or queue it for delivery.</string>
+    <string name="plan_pr_new_mission_host_label">Target host</string>
+    <string name="plan_pr_new_mission_host_empty">No sovereign machines connected. Pair a host in Settings first.</string>
+    <string name="plan_pr_new_mission_target_label">Target mission</string>
+    <string name="plan_pr_new_mission_target_empty">No active missions. Enter a thread ID below to send or queue.</string>
+    <string name="plan_pr_new_mission_thread_id_label">Thread ID</string>
+    <string name="plan_pr_new_mission_title_label">Mission title (optional)</string>
+    <string name="plan_pr_new_mission_prompt_label">Objective / instructions</string>
+    <string name="plan_pr_new_mission_send">Send now</string>
+    <string name="plan_pr_new_mission_queue">Queue</string>
+    <string name="plan_pr_new_mission_queue_offline">Queue offline</string>
+    <string name="plan_pr_new_mission_dispatched">Submitted to %1$s</string>
+    <string name="plan_pr_outbox_title">Edit &amp; Outbox Queue</string>
+    <string name="plan_pr_outbox_empty">No queued messages pending on this device.</string>
+    <string name="plan_pr_outbox_refresh">Refresh queue</string>
+    <string name="plan_pr_outbox_flush">Flush / reconcile now</string>
+    <string name="plan_pr_outbox_offline_hint">Host is offline. Edit or cancel queued messages now, then flush when reconnected.</string>
 </resources>

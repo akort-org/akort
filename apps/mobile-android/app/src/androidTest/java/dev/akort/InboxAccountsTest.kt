@@ -5,9 +5,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
@@ -21,6 +23,8 @@ import dev.akort.bridge.AkortMobileClient
 import dev.akort.bridge.AkortMobileViewModel
 import dev.akort.bridge.AkortUiState
 import dev.akort.bridge.ApprovalDecision
+import dev.akort.bridge.BackendMode
+import dev.akort.bridge.CapabilitySupport
 import dev.akort.bridge.DesignGateState
 import dev.akort.bridge.DocContent
 import dev.akort.bridge.DocKind
@@ -37,6 +41,8 @@ import dev.akort.bridge.UpdatePolicyRecord
 import dev.akort.theme.AkortTheme
 import dev.akort.ui.AccountsScreen
 import dev.akort.ui.InboxScreen
+import dev.akort.ui.PlanPrActions
+import dev.akort.ui.PlanPrScreen
 import dev.akort.ui.SettingsScreen
 import dev.akort.ui.inbox.AccountsActions
 import dev.akort.ui.inbox.InboxActions
@@ -567,10 +573,14 @@ class InboxAccountsTest {
 
     @Test
     fun settingsRendersCleanEmptyStatesForRoiDocsAndUpdates() {
+        val defaultState = AkortUiState()
+        assertEquals(BackendMode.Grpc(""), defaultState.backendMode)
+        assertFalse(defaultState.hasActiveSession)
+
         composeRule.setContent {
             AkortTheme {
                 SettingsScreen(
-                    state = AkortUiState(),
+                    state = defaultState,
                     onOpenAccounts = {}
                 )
             }
@@ -578,11 +588,255 @@ class InboxAccountsTest {
 
         composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.hosts.empty"))
         composeRule.onNodeWithTag("settings.hosts.empty").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.devices.empty"))
+        composeRule.onNodeWithTag("settings.devices.empty").assertIsDisplayed()
         composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.roi.section"))
         composeRule.onNodeWithTag("settings.roi.empty").assertIsDisplayed()
         composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.docs.section"))
         composeRule.onNodeWithTag("settings.docs.empty").assertIsDisplayed()
         composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.updates.section"))
         composeRule.onNodeWithTag("settings.updates.empty").assertIsDisplayed()
+    }
+
+    @Test
+    fun planPrScreenDisplaysAdoptionsGatesRoiNewMissionAndOutbox() = runBlocking {
+        val client = ShadowAkortMobileClient()
+        val viewModel = AkortMobileViewModel(client)
+        viewModel.bootstrap()
+        val rootThreadId = viewModel.uiState.value.missions.first().rootThreadId
+
+        viewModel.setEnvironmentDisconnected(true)
+        viewModel.queueMessage(rootThreadId, "Queued plan verification")
+        val queuedItem = viewModel.uiState.value.pendingOutbox.single()
+        viewModel.setEnvironmentDisconnected(false)
+
+        var adoptedArgs: Pair<String, String>? = null
+        var approvedGateNodeId: String? = null
+        var refreshedRoiMissionId: String? = null
+        var sentMissionArgs: Pair<String, String>? = null
+        var editedOutboxArgs: Pair<String, String>? = null
+        var cancelledOutboxId: String? = null
+        var flushedOutbox = false
+        var dismissedDeepLinkPr = false
+
+        composeRule.setContent {
+            val state by viewModel.uiState.collectAsState()
+            AkortTheme {
+                PlanPrScreen(
+                    state = state.copy(activeDeepLinkPrId = if (dismissedDeepLinkPr) null else "92"),
+                    actions = PlanPrActions.from(viewModel).copy(
+                        onAdoptAgent = { nodeId, agentId ->
+                            adoptedArgs = nodeId to agentId
+                            viewModel.adoptAgent(nodeId, agentId)
+                        },
+                        onApproveDesign = { nodeId, structuralRev, artifactRev, digest ->
+                            approvedGateNodeId = nodeId
+                            viewModel.approveDesign(nodeId, structuralRev, artifactRev, digest)
+                        },
+                        onRefreshMissionRoi = { missionId ->
+                            refreshedRoiMissionId = missionId
+                            viewModel.refreshMissionRoi(missionId)
+                        },
+                        onSendMessage = { threadId, text ->
+                            sentMissionArgs = threadId to text
+                            viewModel.sendMessage(threadId, text)
+                        },
+                        onEditOutboxEntry = { id, body ->
+                            editedOutboxArgs = id to body
+                            viewModel.editOutboxEntry(id, body)
+                        },
+                        onCancelOutboxEntry = { id ->
+                            cancelledOutboxId = id
+                            viewModel.cancelOutboxEntry(id)
+                        },
+                        onFlushOutbox = {
+                            flushedOutbox = true
+                            viewModel.flushOutbox()
+                        },
+                        onClearDeepLinkPr = {
+                            dismissedDeepLinkPr = true
+                            viewModel.clearActiveDeepLinkPr()
+                        }
+                    )
+                )
+            }
+        }
+
+        // Deep-link PR banner dismisses cleanly
+        composeRule.onNodeWithTag("plan_pr.deeplink_pr").assertIsDisplayed()
+        composeRule.onNodeWithTag("plan_pr.deeplink_pr.dismiss").performClick()
+        composeRule.waitForIdle()
+        assertTrue(dismissedDeepLinkPr)
+
+        // Plan adoptions render and Adopt agent dialog submits to ViewModel
+        composeRule.onNodeWithTag("plan_pr.list")
+            .performScrollToNode(hasTestTag("plan_pr.adoption.node-location.agent-location"))
+        composeRule.onNodeWithTag("plan_pr.adoption.node-location.agent-location").assertIsDisplayed()
+        composeRule.onNodeWithTag("plan_pr.list").performScrollToNode(hasTestTag("plan_pr.adopt.open"))
+        composeRule.onNodeWithTag("plan_pr.adopt.open").performClick()
+        composeRule.onNodeWithTag("plan_pr.adopt.node_input").performTextInput("node-cluster")
+        composeRule.onNodeWithTag("plan_pr.adopt.agent_input").performTextInput("agent-cluster")
+        composeRule.onNodeWithTag("plan_pr.adopt.submit").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals("node-cluster" to "agent-cluster", adoptedArgs)
+
+        // Design gate Approve wires through ViewModel
+        composeRule.onNodeWithTag("plan_pr.list").performScrollToNode(hasTestTag("plan_pr.gate.node-map"))
+        composeRule.onNodeWithTag("plan_pr.gate.approve.node-map").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals("node-map", approvedGateNodeId)
+
+        // Mission ROI summary renders and refreshes
+        composeRule.onNodeWithTag("plan_pr.list").performScrollToNode(hasTestTag("plan_pr.roi.mission-atlas"))
+        composeRule.onNodeWithTag("plan_pr.roi.refresh.mission-atlas").performClick()
+        composeRule.waitForIdle()
+        assertEquals("mission-atlas", refreshedRoiMissionId)
+
+        // New Mission panel dispatches prompt via sendMessage
+        composeRule.onNodeWithTag("plan_pr.list").performScrollToNode(hasTestTag("plan_pr.new_mission.panel"))
+        composeRule.onNodeWithTag("plan_pr.new_mission.title_input").performTextInput("Telemetry check")
+        composeRule.onNodeWithTag("plan_pr.new_mission.prompt_input").performTextInput("Verify frame latency")
+        composeRule.onNodeWithTag("plan_pr.new_mission.send").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals(rootThreadId to "Telemetry check: Verify frame latency", sentMissionArgs)
+
+        // Outbox Queue panel supports edit, confirm-gated cancel, and flush
+        composeRule.onNodeWithTag("plan_pr.list").performScrollToNode(hasTestTag("plan_pr.outbox.panel"))
+        composeRule.onNodeWithTag("plan_pr.outbox.count").assertTextContains("1 queued message")
+        composeRule.onNodeWithTag("plan_pr.outbox.edit.${queuedItem.clientRequestId}").performClick()
+        composeRule.onNodeWithTag("plan_pr.outbox.edit_input").performTextReplacement("Updated plan verification")
+        composeRule.onNodeWithTag("plan_pr.outbox.edit_save").performClick()
+        composeRule.waitForIdle()
+        assertEquals(queuedItem.clientRequestId to "Updated plan verification", editedOutboxArgs)
+
+        composeRule.onNodeWithTag("plan_pr.outbox.cancel.${queuedItem.clientRequestId}").performClick()
+        composeRule.waitForIdle()
+        assertNull(cancelledOutboxId)
+        composeRule.onNodeWithTag("plan_pr.outbox.cancel_confirm").performClick()
+        composeRule.waitForIdle()
+        assertEquals(queuedItem.clientRequestId, cancelledOutboxId)
+
+        viewModel.setEnvironmentDisconnected(true)
+        viewModel.queueMessage(rootThreadId, "Second queued plan message")
+        viewModel.setEnvironmentDisconnected(false)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("plan_pr.outbox.flush").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertTrue(flushedOutbox)
+    }
+
+    @Test
+    fun planPrScreenEmptyNonShadowStateHasNoHardcodedAtlasData() {
+        val emptyState = AkortUiState()
+        assertEquals(BackendMode.Grpc(""), emptyState.backendMode)
+        assertFalse(emptyState.backendMode is BackendMode.Shadow)
+
+        composeRule.setContent {
+            AkortTheme {
+                PlanPrScreen(state = emptyState)
+            }
+        }
+
+        composeRule.onNodeWithTag("plan_pr.missions_count").assertTextContains("0 active missions")
+        composeRule.onNodeWithTag("plan_pr.list").performScrollToNode(hasTestTag("plan_pr.adoptions.empty"))
+        composeRule.onNodeWithTag("plan_pr.adoptions.empty").assertIsDisplayed()
+        composeRule.onNodeWithTag("plan_pr.list").performScrollToNode(hasTestTag("plan_pr.gates.empty"))
+        composeRule.onNodeWithTag("plan_pr.gates.empty").assertIsDisplayed()
+        composeRule.onNodeWithTag("plan_pr.list").performScrollToNode(hasTestTag("plan_pr.roi.empty"))
+        composeRule.onNodeWithTag("plan_pr.roi.empty").assertIsDisplayed()
+        composeRule.onNodeWithTag("plan_pr.list").performScrollToNode(hasTestTag("plan_pr.new_mission.panel"))
+        composeRule.onNodeWithTag("plan_pr.new_mission.hosts_empty").assertIsDisplayed()
+        composeRule.onNodeWithTag("plan_pr.new_mission.missions_empty").assertIsDisplayed()
+        composeRule.onNodeWithTag("plan_pr.list").performScrollToNode(hasTestTag("plan_pr.outbox.empty"))
+        composeRule.onNodeWithTag("plan_pr.outbox.empty").assertIsDisplayed()
+        composeRule.onNodeWithText("Atlas", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithText("mission-atlas", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun settingsRevokeDeviceAndNineCapabilityColumnsWork() = runBlocking {
+        val client = ShadowAkortMobileClient()
+        val viewModel = AkortMobileViewModel(client)
+        viewModel.bootstrap()
+
+        var revokedDeviceId: String? = null
+        var refreshedDevices = false
+
+        composeRule.setContent {
+            val state by viewModel.uiState.collectAsState()
+            val nineColCaps = state.capabilities.map { row ->
+                if (row.id == "local-v1" && row.fields.size == 8) {
+                    row.copy(fields = row.fields + CapabilitySupport.Supported)
+                } else {
+                    row
+                }
+            }
+            AkortTheme {
+                SettingsScreen(
+                    state = state.copy(capabilities = nineColCaps),
+                    onOpenAccounts = {},
+                    actions = SettingsActions.from(viewModel),
+                    onRevokeDevice = { deviceId ->
+                        revokedDeviceId = deviceId
+                        viewModel.revokeDevice(deviceId)
+                    },
+                    onRefreshPairedDevices = {
+                        refreshedDevices = true
+                        viewModel.refreshPairedDevices()
+                    }
+                )
+            }
+        }
+
+        // Paired devices section renders plural count and real confirmation-gated RevokeDevice
+        composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.devices.section"))
+        composeRule.onNodeWithTag("settings.devices.count").assertTextContains("1 paired device")
+        composeRule.onNodeWithTag("settings.devices.refresh").performClick()
+        composeRule.waitForIdle()
+        assertTrue(refreshedDevices)
+
+        composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.device.android-local"))
+        composeRule.onNodeWithTag("settings.device.revoke.android-local").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertNull(revokedDeviceId)
+        composeRule.onNodeWithTag("settings.device.revoke_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings.device.revoke_confirm").performClick()
+        composeRule.waitForIdle()
+        assertEquals("android-local", revokedDeviceId)
+        assertTrue(viewModel.uiState.value.pairedDevices.first { it.id == "android-local" }.revoked)
+
+        // Revoking an unknown device reports a bridge error in SettingsErrorBanner
+        viewModel.revokeDevice("device-missing")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.error_banner"))
+        composeRule.onNodeWithTag("settings.error_banner").assertIsDisplayed()
+
+        // All 9 capability columns including Low memory (index 8) render
+        composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.capability.local-v1"))
+        composeRule.onNodeWithTag("settings.capability.local-v1.col.8")
+            .assertIsDisplayed()
+            .assertTextContains("Low memory", substring = true)
+            .assertTextContains("Supported", substring = true)
+
+        composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.capability.claude"))
+        composeRule.onNodeWithTag("settings.capability.claude.col.8")
+            .assertIsDisplayed()
+            .assertTextContains("Low memory", substring = true)
+    }
+
+    @Test
+    fun appShellNavigatesToPlanPrTab() = runBlocking {
+        val viewModel = AkortMobileViewModel(ShadowAkortMobileClient())
+        viewModel.bootstrap()
+
+        composeRule.setContent {
+            AkortTheme {
+                AkortAppShell(viewModel = viewModel)
+            }
+        }
+
+        composeRule.onNodeWithTag("nav.plan_pr").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("plan_pr.list").assertIsDisplayed()
     }
 }
