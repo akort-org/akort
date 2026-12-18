@@ -40,7 +40,12 @@ const SESSION_LIMIT: Duration = Duration::from_secs(600);
 const RERUN_MAX_RSS: u64 = 1 << 30;
 const BRIDGE_BINARY: &str = "akort-mcp-bridge";
 /// Only what claude needs to authenticate to its provider crosses into the session's scrubbed env.
-const PROVIDER_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"];
+const PROVIDER_ENV: [&str; 3] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
+const BASE_URL_ENV: &str = "ANTHROPIC_BASE_URL";
 const CREDENTIALS_SECRET_KEY_PARTS: [&str; 9] = [
     "token",
     "secret",
@@ -1030,6 +1035,7 @@ pub struct ClaudeRedFirst {
     record: Option<PathBuf>,
     credential: Option<(String, String)>,
     credentials_file: Option<PathBuf>,
+    base_url: Option<String>,
 }
 
 impl ClaudeRedFirst {
@@ -1042,6 +1048,7 @@ impl ClaudeRedFirst {
         } else {
             None
         };
+        let base_url = provider_base_url(&lookup);
         Self {
             binary: binary.into(),
             jail: Jail::host(),
@@ -1049,14 +1056,22 @@ impl ClaudeRedFirst {
             record: None,
             credential,
             credentials_file,
+            base_url,
         }
     }
 
-    /// The provider credential claude gets; `name` must be one of `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`.
+    /// The provider credential claude gets; `name` must be one of `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or `CLAUDE_CODE_OAUTH_TOKEN`.
     #[must_use]
     pub fn with_credential(mut self, name: &str, value: &str) -> Self {
         self.credential = (!value.is_empty()).then(|| (name.to_owned(), value.to_owned()));
         self.credentials_file = None;
+        self
+    }
+
+    /// Explicit Anthropic API base URL (e.g. a proxy); blank clears any host `ANTHROPIC_BASE_URL`.
+    #[must_use]
+    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
+        self.base_url = normalize_base_url_input(&url.into());
         self
     }
 
@@ -1143,11 +1158,16 @@ impl ClaudeRedFirst {
             cell.spec()
                 .with_extra_env("CLAUDE_CONFIG_DIR", "/tmp/claude-config")
         };
+        if let Some(url) = &self.base_url {
+            let validated = validate_base_url(url).map_err(RunError::Failed)?;
+            spec = spec.with_extra_env(BASE_URL_ENV, validated);
+        }
         let (mut program, mut args) = (binary.to_owned(), Self::args(model));
         if let Some((name, value)) = &self.credential {
             if !PROVIDER_ENV.contains(&name.as_str()) {
                 return Err(RunError::Failed(format!(
-                    "unsupported provider credential {name}"
+                    "unsupported provider credential {name} (expected one of {})",
+                    PROVIDER_ENV.join(", ")
                 )));
             }
             spec = spec.with_inherited_fd(seal_agent_token(value).map_err(containment_error)?);
@@ -1197,6 +1217,62 @@ pub fn provider_credential(lookup: &dyn Fn(&str) -> Option<String>) -> Option<(S
         let value = lookup(name).filter(|v| !v.is_empty())?;
         Some(((*name).to_owned(), value))
     })
+}
+
+fn normalize_base_url_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_matches(' ');
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Host `ANTHROPIC_BASE_URL` if set and non-blank (ASCII spaces trimmed); validated before launch.
+pub fn provider_base_url(lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    lookup(BASE_URL_ENV).and_then(|value| normalize_base_url_input(&value))
+}
+
+/// Validates an Anthropic base URL: `http://` or `https://`, non-empty host, no whitespace/control chars, no `@`, and no query/fragment.
+pub fn validate_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() {
+        return Err(format!("invalid {BASE_URL_ENV}: value is empty"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "invalid {BASE_URL_ENV}: contains whitespace or control characters"
+        ));
+    }
+    if trimmed.contains('@') {
+        return Err(format!(
+            "invalid {BASE_URL_ENV}: embedded userinfo (@) is not allowed"
+        ));
+    }
+    if trimmed.contains(['?', '#']) {
+        return Err(format!(
+            "invalid {BASE_URL_ENV}: query strings and fragments are not allowed"
+        ));
+    }
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(format!(
+            "invalid {BASE_URL_ENV}: must start with http:// or https://"
+        ));
+    }
+    let uri: http::Uri = trimmed
+        .parse()
+        .map_err(|_| format!("invalid {BASE_URL_ENV}: malformed URL"))?;
+    let Some(authority) = uri.authority() else {
+        return Err(format!("invalid {BASE_URL_ENV}: missing host"));
+    };
+    if authority.host().is_empty() {
+        return Err(format!("invalid {BASE_URL_ENV}: missing host"));
+    }
+    if authority.as_str().contains('@') {
+        return Err(format!(
+            "invalid {BASE_URL_ENV}: embedded userinfo (@) is not allowed"
+        ));
+    }
+    if authority.as_str() != authority.host() && authority.port_u16().is_none_or(|port| port == 0) {
+        return Err(format!("invalid {BASE_URL_ENV}: invalid port"));
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Regular `$HOME/.claude/.credentials.json` fallback when live mode is on; symlinks and invalid JSON are rejected.
@@ -1353,7 +1429,7 @@ fn stage_credentials_dir(cell: &Cell, bytes: &[u8]) -> Result<PathBuf, RunError>
 fn no_credential() -> String {
     format!(
         "BLOCKED: no non-empty provider credential ({}) or regular ~/.claude/.credentials.json; a live session cannot authenticate",
-        PROVIDER_ENV.join(" or ")
+        PROVIDER_ENV.join(", ")
     )
 }
 
@@ -1367,6 +1443,9 @@ impl ClaudeRedFirst {
     /// Why this session cannot start contained and authenticated; a live (egress) session needs a credential.
     fn blocked(&self) -> Result<(), String> {
         self.jail.available()?;
+        if let Some(url) = &self.base_url {
+            validate_base_url(url).map_err(|why| format!("BLOCKED: {why}"))?;
+        }
         if self.credential.is_none()
             && let Some(path) = &self.credentials_file
         {
@@ -1756,5 +1835,75 @@ mod tests {
         }
         assert!(!is_forbidden_ro_dir(Path::new("/opt/claude-code"), &homes));
         assert!(!is_forbidden_ro_dir(&fake_home.join("bin"), &homes));
+    }
+
+    #[test]
+    fn validate_base_url_accepts_clean_http_and_https_urls() {
+        for (input, expected) in [
+            ("https://cliproxy.umceko.com", "https://cliproxy.umceko.com"),
+            (
+                "  https://cliproxy.umceko.com/v1  ",
+                "https://cliproxy.umceko.com/v1",
+            ),
+            (
+                "https://cliproxy.umceko.com:8443/anthropic/",
+                "https://cliproxy.umceko.com:8443/anthropic/",
+            ),
+            ("http://127.0.0.1:8317", "http://127.0.0.1:8317"),
+            ("http://[::1]:8317/v1", "http://[::1]:8317/v1"),
+        ] {
+            assert_eq!(
+                validate_base_url(input),
+                Ok(expected.to_owned()),
+                "input={input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_base_url_rejects_malformed_control_and_userinfo_urls_without_leaking_secrets() {
+        for bad in [
+            "",
+            "   ",
+            "cliproxy.umceko.com",
+            "ftp://cliproxy.umceko.com",
+            "HTTPS://cliproxy.umceko.com",
+            "https://",
+            "https:///v1",
+            "https://:443",
+            "https://cliproxy.umceko.com:99999",
+            "https://user:s3cr3tpass@cliproxy.umceko.com",
+            "https://cliproxy.umceko.com/path@evil",
+            "https://cliproxy.umceko.com/v1?api_key=s3cr3tpass",
+            "https://cliproxy.umceko.com/v1#frag",
+            "https://cliproxy.umceko.com/v1\nX=1",
+            "https://cliproxy.umceko.com\r\n",
+            "https://cliproxy.umceko.com/v1\0",
+            "https://cliproxy.umceko.com extra",
+            "https://cliproxy.umceko.com\\evil",
+        ] {
+            let err = validate_base_url(bad).expect_err(&format!("expected rejection for {bad:?}"));
+            assert!(
+                err.contains(BASE_URL_ENV),
+                "missing env name for {bad:?}: {err}"
+            );
+            assert!(
+                !err.contains("s3cr3tpass"),
+                "secret leaked in error for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_base_url_trims_spaces_and_treats_blank_as_none() {
+        let env_set =
+            |k: &str| (k == BASE_URL_ENV).then(|| "  https://cliproxy.umceko.com  ".to_owned());
+        assert_eq!(
+            provider_base_url(&env_set),
+            Some("https://cliproxy.umceko.com".to_owned())
+        );
+        let env_blank = |k: &str| (k == BASE_URL_ENV).then(|| "   ".to_owned());
+        assert_eq!(provider_base_url(&env_blank), None);
+        assert_eq!(provider_base_url(&|_| None), None);
     }
 }
