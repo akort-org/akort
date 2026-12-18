@@ -858,6 +858,102 @@ impl Shared {
             .ok_or_else(|| ClientError::NotFound(format!("plan node {node}")))
     }
 
+    pub(crate) fn lane_inspect(&self, req: v1::Target) -> R<v1::LaneInspection> {
+        let w = self.world.lock();
+        if req.environment_id != w.env_id {
+            return Err(ClientError::NotFound(format!(
+                "environment {}",
+                req.environment_id
+            )));
+        }
+        let node_id = req
+            .node_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ClientError::NotFound("lane".into()))?;
+        let rec = w
+            .nodes
+            .get(node_id)
+            .ok_or_else(|| ClientError::NotFound(format!("lane {node_id}")))?;
+        let gate = w
+            .lane_gate(node_id)
+            .ok_or_else(|| ClientError::NotFound(format!("lane {node_id}")))?;
+        let blockers = w.lane_blockers(node_id, true);
+        let untriaged_count = w
+            .findings
+            .values()
+            .filter(|f| {
+                f.lane_id == node_id
+                    && f.disposition.is_none()
+                    && f.state != Some(v1::FindingState::Resolved as i32)
+            })
+            .count() as u64;
+        let blocking_open_count = blockers
+            .iter()
+            .filter(|b| b.reason_code == "blocking_finding_open")
+            .count() as u64;
+        Ok(v1::LaneInspection {
+            target: Some(req.clone()),
+            gate: Some(gate),
+            diffstat: None,
+            verification: None,
+            untriaged_count,
+            blocking_open_count,
+            review_rounds: rec.node.review_count as u32,
+            verdict: rec.node.verdict,
+            reviewed_sha: rec.node.reviewed_sha.clone(),
+            adoption: w.live_plan_adoption(node_id),
+            attestation: None,
+        })
+    }
+
+    pub(crate) fn get_scope(&self, req: v1::Target) -> R<v1::LeadScope> {
+        let w = self.world.lock();
+        if !req.environment_id.is_empty() && req.environment_id != w.env_id {
+            return Err(ClientError::NotFound(format!(
+                "environment {}",
+                req.environment_id
+            )));
+        }
+        let (Some(mission_id), Some(agent_id)) = (
+            req.mission_id.as_deref().filter(|v| !v.is_empty()),
+            req.entity_id.as_deref().filter(|v| !v.is_empty()),
+        ) else {
+            return Err(ClientError::InvalidPageCut(
+                "ISSUE_CODE_INVALID_ARGUMENT".into(),
+            ));
+        };
+        let stored = w
+            .plan_w4
+            .scopes
+            .get(&(mission_id.to_owned(), agent_id.to_owned()))
+            .ok_or_else(|| ClientError::InvalidPageCut("ISSUE_CODE_NOT_FOUND".into()))?;
+        let mut scope = stored.scope.clone();
+        scope.mission_id = mission_id.to_owned();
+        scope.agent_id = agent_id.to_owned();
+        scope.r#ref = Some(v1::Ref {
+            kind: "scope_ledgers".to_owned(),
+            id: agent_id.to_owned(),
+            revision: stored.revision,
+            environment_id: req.environment_id,
+        });
+        Ok(scope)
+    }
+
+    pub(crate) fn check_scope_criteria(&self, req: v1::Target) -> R<v1::ScopeCriteriaReport> {
+        let scope = self.get_scope(req)?;
+        let mut report = v1::ScopeCriteriaReport::default();
+        for criterion in scope.criteria {
+            match criterion.state() {
+                v1::ScopeCriterionState::Open => report.open.push(criterion),
+                v1::ScopeCriterionState::Verified => report.verified.push(criterion),
+                v1::ScopeCriterionState::Waived => report.waived.push(criterion),
+            }
+        }
+        report.complete = report.open.is_empty();
+        Ok(report)
+    }
+
     pub(crate) fn list_prs(&self, req: v1::ListPrsRequest) -> R<v1::ListPrsResponse> {
         let w = self.world.lock();
         let rows = w
@@ -876,7 +972,7 @@ impl Shared {
         let rows = w
             .pr_checks
             .values()
-            .filter(|c| c.pr_id == req.pr_id)
+            .filter(|c| req.pr_id.is_empty() || c.pr_id == req.pr_id)
             .map(|c| Row::new(c.rid(), c.rid(), c.clone()))
             .collect();
         respond!(
@@ -897,7 +993,7 @@ impl Shared {
         let rows = w
             .guide
             .values()
-            .filter(|g| g.pr_id == req.pr_id)
+            .filter(|g| req.pr_id.is_empty() || g.pr_id == req.pr_id)
             .map(|g| Row::new(format!("{:08}", g.ordinal), g.rid(), g.clone()))
             .collect();
         respond!(
@@ -911,7 +1007,7 @@ impl Shared {
         let rows = w
             .threads
             .values()
-            .filter(|t| t.pr_id == req.pr_id)
+            .filter(|t| req.pr_id.is_empty() || t.pr_id == req.pr_id)
             .map(|t| Row::new(t.rid(), t.rid(), t.clone()))
             .collect();
         respond!(
@@ -925,7 +1021,7 @@ impl Shared {
         let rows = w
             .changes
             .values()
-            .filter(|c| c.pr_id == req.pr_id)
+            .filter(|c| req.pr_id.is_empty() || c.pr_id == req.pr_id)
             .map(|c| Row::new(c.path.clone(), c.rid(), c.clone()))
             .collect();
         respond!(
@@ -939,7 +1035,7 @@ impl Shared {
         let rows = w
             .hunks
             .values()
-            .filter(|h| h.file_id == req.file_id)
+            .filter(|h| req.file_id.is_empty() || h.file_id == req.file_id)
             .map(|h| Row::new(format!("{:08}", h.ordinal), h.rid(), h.clone()))
             .collect();
         respond!(
