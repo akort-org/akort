@@ -1649,8 +1649,15 @@ async fn read_shim_stream(
                             );
                         }
                     }
-                    if let Some(observer) = &observer {
-                        observer.flush_durably().await;
+                    if let Some(observer) = &observer
+                        && !observer.flush_durably().await
+                    {
+                        tracing::warn!(
+                            session = %session.external_session_id,
+                            seq,
+                            "durable flush failed; withholding shim ack"
+                        );
+                        return;
                     }
                     let safe_seq = safe_ack_seq(
                         max_completed_seq,
@@ -1724,10 +1731,19 @@ async fn read_shim_stream(
         }
     }
     if let Some(seq) = exited_seq {
-        if let Some(observer) = &observer {
-            observer.flush_durably().await;
+        let flushed = match &observer {
+            Some(observer) => observer.flush_durably().await,
+            None => true,
+        };
+        if flushed {
+            let _ = shim.send_frame(&akort_shim::ClientFrame::Ack { seq }).await;
+        } else {
+            tracing::warn!(
+                session = %session.external_session_id,
+                seq,
+                "durable flush failed; withholding shim Exited ack"
+            );
         }
-        let _ = shim.send_frame(&akort_shim::ClientFrame::Ack { seq }).await;
     }
 }
 
