@@ -8,10 +8,13 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::client::{
-    AkortClient, ArtifactStream, Inbound, Rpc, fetch_artifact_request,
+    AkortClient, ArtifactStream, Inbound, Rpc, docs_for_files_request, docs_index_request,
+    docs_list_stale_request, docs_read_request, docs_search_request, fetch_artifact_request,
     get_model_approval_policy_request, get_update_status_request, list_account_sources_request,
-    list_import_items_request, list_review_guide_request, list_tab_bindings_request,
-    list_thread_read_grants_request, list_transcript_bounded_request,
+    list_changes_request, list_hunks_request, list_import_items_request, list_markers_request,
+    list_pr_checks_request, list_review_guide_request, list_tab_bindings_request,
+    list_thread_read_grants_request, list_threads_request, list_transcript_bounded_request,
+    mint_bridge_token_request, upload_artifact_request,
 };
 use crate::command::Command;
 use crate::outbox::{
@@ -213,6 +216,11 @@ pub struct StoreSnapshot {
     pub import_manifests: Arc<BTreeMap<String, v1::ImportManifest>>,
     pub import_items: Arc<BTreeMap<String, v1::ImportItem>>,
     pub pr_guides: Arc<BTreeMap<String, v1::GuideEntry>>,
+    pub pr_checks: Arc<BTreeMap<String, v1::PrCheck>>,
+    pub pr_threads: Arc<BTreeMap<String, v1::ReviewThread>>,
+    pub pr_changes: Arc<BTreeMap<String, v1::ChangedFile>>,
+    pub pr_hunks: Arc<BTreeMap<String, v1::Hunk>>,
+    pub markers: Arc<BTreeMap<String, v1::Marker>>,
     /// PRs whose cached guide a delta invalidated; a global `guides` entry in `stale` covers every PR.
     pub stale_pr_guides: Arc<BTreeSet<String>>,
     /// Peer rows refused by a Wave 4 validator or byte budget; the stream keeps flowing.
@@ -283,6 +291,16 @@ pub const MAX_IMPORT_ITEM_ROW_BYTES: usize = 2 * 1024;
 pub const MAX_PR_GUIDE_ENTRIES: usize = 2048;
 /// Covers a full `RedBeforeGreen` witness plus its `Vec<String>` headers, title, summary and quote; refuses header spam.
 pub const MAX_PR_GUIDE_ENTRY_ROW_BYTES: usize = 96 * 1024;
+const MAX_PR_CHECKS: usize = 4096;
+const MAX_PR_CHECK_ROW_BYTES: usize = 4 * 1024;
+const MAX_PR_THREADS: usize = 2048;
+const MAX_PR_THREAD_ROW_BYTES: usize = 16 * 1024;
+const MAX_PR_CHANGES: usize = 8192;
+const MAX_PR_CHANGE_ROW_BYTES: usize = 4 * 1024;
+const MAX_PR_HUNKS: usize = 16384;
+const MAX_PR_HUNK_ROW_BYTES: usize = 2 * 1024;
+const MAX_MARKERS: usize = 8192;
+const MAX_MARKER_ROW_BYTES: usize = 2 * 1024;
 pub const MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES: usize = 4 * 1024;
 pub const MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES: usize = 4 * 1024;
 pub const MAX_REQUESTS_RESIDENCY: usize = 1024;
@@ -419,10 +437,54 @@ pub fn estimate_import_item_row_bytes(item: &v1::ImportItem) -> usize {
         + ref_bytes(&item.copy_ref)
 }
 
-pub fn estimate_pr_guide_entry_row_bytes(entry: &v1::GuideEntry) -> usize {
-    let quote = entry.quote.as_ref().map_or(0, |q| {
+fn quote_bytes(quote: &Option<v1::CodeQuote>) -> usize {
+    quote.as_ref().map_or(0, |q| {
         q.repo_id.len() + q.sha.len() + q.path.len() + ref_bytes(&q.excerpt_ref)
-    });
+    })
+}
+
+fn estimate_pr_check_row_bytes(check: &v1::PrCheck) -> usize {
+    std::mem::size_of::<v1::PrCheck>()
+        + ref_bytes(&check.r#ref)
+        + check.pr_id.len()
+        + check.name.len()
+        + check.head_sha.len()
+        + ref_bytes(&check.log_ref)
+}
+
+fn estimate_pr_thread_row_bytes(thread: &v1::ReviewThread) -> usize {
+    std::mem::size_of::<v1::ReviewThread>()
+        + ref_bytes(&thread.r#ref)
+        + thread.pr_id.len()
+        + quote_bytes(&thread.quote)
+        + ref_bytes(&thread.comments_ref)
+}
+
+fn estimate_pr_change_row_bytes(file: &v1::ChangedFile) -> usize {
+    std::mem::size_of::<v1::ChangedFile>()
+        + ref_bytes(&file.r#ref)
+        + file.pr_id.len()
+        + file.path.len()
+        + opt_bytes(&file.old_path)
+}
+
+fn estimate_pr_hunk_row_bytes(hunk: &v1::Hunk) -> usize {
+    std::mem::size_of::<v1::Hunk>()
+        + ref_bytes(&hunk.r#ref)
+        + hunk.file_id.len()
+        + ref_bytes(&hunk.body_ref)
+}
+
+fn estimate_marker_row_bytes(marker: &v1::Marker) -> usize {
+    std::mem::size_of::<v1::Marker>()
+        + ref_bytes(&marker.r#ref)
+        + marker.thread_id.len()
+        + marker.turn_id.len()
+        + marker.label.len()
+}
+
+pub fn estimate_pr_guide_entry_row_bytes(entry: &v1::GuideEntry) -> usize {
+    let quote = quote_bytes(&entry.quote);
     let witness = entry.red_before_green.as_ref().map_or(0, |w| {
         w.test_command.len()
             + w.test_ids.iter().map(String::capacity).sum::<usize>()
@@ -827,6 +889,110 @@ impl BoundedRow for v1::GuideEntry {
             .map_or(Ok(()), |w| Ok(akort_proto::validate_red_before_green(w)?))
     }
 }
+
+/// Implements `BoundedRow` and `ScopedRow` for an id-keyed row listed under one parent (a PR, a file or a thread).
+macro_rules! scoped_row {
+    ($row:ty, $kind:literal, $field:ident, $scope:ident, $max_rows:ident, $max_bytes:ident, $estimate:ident, |$this:ident| $validate:block) => {
+        impl BoundedRow for $row {
+            type Key = String;
+            const KIND: &'static str = $kind;
+            const MAX_ROWS: usize = $max_rows;
+            const MAX_ROW_BYTES: usize = $max_bytes;
+            fn row_key(&self) -> Option<String> {
+                non_empty(rid(&self.r#ref)).map(str::to_owned)
+            }
+            fn row_revision(&self) -> u64 {
+                rrev(&self.r#ref)
+            }
+            fn row_bytes(&self) -> usize {
+                $estimate(self)
+            }
+            fn validate_row(&self) -> Result<(), ClientError> {
+                let $this = self;
+                $validate
+            }
+        }
+
+        impl ScopedRow for $row {
+            fn scope_id(&self) -> &str {
+                &self.$scope
+            }
+            fn select(view: &mut StoreSnapshot) -> &mut RowMap<Self> {
+                &mut view.$field
+            }
+        }
+    };
+}
+
+/// A bounded row listed under one parent id, so a scoped read replaces only that parent's rows.
+trait ScopedRow: BoundedRow<Key = String> {
+    fn scope_id(&self) -> &str;
+    fn select(view: &mut StoreSnapshot) -> &mut RowMap<Self>;
+}
+
+scoped_row!(
+    v1::PrCheck,
+    "pr_check",
+    pr_checks,
+    pr_id,
+    MAX_PR_CHECKS,
+    MAX_PR_CHECK_ROW_BYTES,
+    estimate_pr_check_row_bytes,
+    |check| {
+        require_text("pr_id", &check.pr_id)?;
+        require_text("name", &check.name)?;
+        akort_proto::optional_enum::<v1::CheckStatus>("status", check.status)?;
+        Ok(())
+    }
+);
+scoped_row!(
+    v1::ReviewThread,
+    "review_thread",
+    pr_threads,
+    pr_id,
+    MAX_PR_THREADS,
+    MAX_PR_THREAD_ROW_BYTES,
+    estimate_pr_thread_row_bytes,
+    |thread| { require_text("pr_id", &thread.pr_id) }
+);
+scoped_row!(
+    v1::ChangedFile,
+    "pr_change",
+    pr_changes,
+    pr_id,
+    MAX_PR_CHANGES,
+    MAX_PR_CHANGE_ROW_BYTES,
+    estimate_pr_change_row_bytes,
+    |file| {
+        require_text("pr_id", &file.pr_id)?;
+        require_text("path", &file.path)?;
+        akort_proto::optional_enum::<v1::FileChangeKind>("change", file.change)?;
+        Ok(())
+    }
+);
+scoped_row!(
+    v1::Hunk,
+    "pr_hunk",
+    pr_hunks,
+    file_id,
+    MAX_PR_HUNKS,
+    MAX_PR_HUNK_ROW_BYTES,
+    estimate_pr_hunk_row_bytes,
+    |hunk| { require_text("file_id", &hunk.file_id) }
+);
+scoped_row!(
+    v1::Marker,
+    "marker",
+    markers,
+    thread_id,
+    MAX_MARKERS,
+    MAX_MARKER_ROW_BYTES,
+    estimate_marker_row_bytes,
+    |marker| {
+        require_text("thread_id", &marker.thread_id)?;
+        require_text("label", &marker.label)
+    }
+);
 
 /// The one admission check for a Wave 4 row: map key, wire validator, then in-memory byte budget.
 fn check_row<T: BoundedRow>(row: &T) -> Result<(), ClientError> {
@@ -2256,6 +2422,15 @@ impl StoreSnapshot {
             "guide" | "guides" | "guide_entry" | "guide_entries" => {
                 remove(&mut self.pr_guides, &r.id)
             }
+            "pr_check" | "pr_checks" => remove(&mut self.pr_checks, &r.id),
+            "review_thread" | "review_threads" | "pr_thread" | "pr_threads" => {
+                remove(&mut self.pr_threads, &r.id)
+            }
+            "pr_change" | "pr_changes" | "changed_file" | "changed_files" => {
+                remove(&mut self.pr_changes, &r.id)
+            }
+            "pr_hunk" | "pr_hunks" | "hunk" | "hunks" => remove(&mut self.pr_hunks, &r.id),
+            "marker" | "markers" => remove(&mut self.markers, &r.id),
             "update_status" | "update" => {
                 if self.update_status.is_some() {
                     self.update_status = None;
@@ -2536,6 +2711,179 @@ impl StoreSnapshot {
         Ok(())
     }
 
+    fn replace_scoped<T: ScopedRow>(
+        &mut self,
+        field: &'static str,
+        scope: &str,
+        rows: Vec<T>,
+    ) -> Result<(), ClientError> {
+        require_text(field, scope)?;
+        for row in &rows {
+            check_row(row)?;
+            if row.scope_id() != scope {
+                return Err(ClientError::InvalidArgument(format!(
+                    "{} belongs to {} {}, not {scope}",
+                    T::KIND,
+                    field,
+                    row.scope_id()
+                )));
+            }
+        }
+        replace_subset_admitted(T::select(self), |row| row.scope_id() == scope, rows);
+        Ok(())
+    }
+
+    /// Admits a listed scoped page: counts malformed and foreign rows, then replaces the scope or merges.
+    fn install_scoped<T: ScopedRow>(
+        &mut self,
+        scope: Option<&str>,
+        rows: Vec<T>,
+        replace: bool,
+    ) -> Vec<T> {
+        let mut rows = admit_rows(rows, &mut self.rejected_malformed_events);
+        if let Some(scope) = scope {
+            let before = rows.len();
+            rows.retain(|row| row.scope_id() == scope);
+            self.rejected_malformed_events = self
+                .rejected_malformed_events
+                .saturating_add((before - rows.len()) as u64);
+        }
+        let map = T::select(self);
+        match scope {
+            Some(scope) if replace => {
+                replace_subset_admitted(map, |row| row.scope_id() == scope, rows.clone());
+            }
+            _ => install_rows(map, rows.clone(), replace),
+        }
+        rows
+    }
+
+    pub fn apply_pr_check(&mut self, check: v1::PrCheck) -> Result<(), ClientError> {
+        upsert_bounded(&mut self.pr_checks, check)
+    }
+
+    pub fn replace_pr_checks(
+        &mut self,
+        pr_id: &str,
+        rows: Vec<v1::PrCheck>,
+    ) -> Result<(), ClientError> {
+        self.replace_scoped("pr_id", pr_id, rows)
+    }
+
+    pub fn apply_pr_thread(&mut self, thread: v1::ReviewThread) -> Result<(), ClientError> {
+        upsert_bounded(&mut self.pr_threads, thread)
+    }
+
+    pub fn replace_pr_threads(
+        &mut self,
+        pr_id: &str,
+        rows: Vec<v1::ReviewThread>,
+    ) -> Result<(), ClientError> {
+        self.replace_scoped("pr_id", pr_id, rows)
+    }
+
+    pub fn apply_pr_change(&mut self, file: v1::ChangedFile) -> Result<(), ClientError> {
+        upsert_bounded(&mut self.pr_changes, file)
+    }
+
+    pub fn replace_pr_changes(
+        &mut self,
+        pr_id: &str,
+        rows: Vec<v1::ChangedFile>,
+    ) -> Result<(), ClientError> {
+        self.replace_scoped("pr_id", pr_id, rows)
+    }
+
+    pub fn apply_pr_hunk(&mut self, hunk: v1::Hunk) -> Result<(), ClientError> {
+        upsert_bounded(&mut self.pr_hunks, hunk)
+    }
+
+    pub fn replace_pr_hunks(
+        &mut self,
+        file_id: &str,
+        rows: Vec<v1::Hunk>,
+    ) -> Result<(), ClientError> {
+        self.replace_scoped("file_id", file_id, rows)
+    }
+
+    pub fn apply_marker(&mut self, marker: v1::Marker) -> Result<(), ClientError> {
+        upsert_bounded(&mut self.markers, marker)
+    }
+
+    pub fn replace_thread_markers(
+        &mut self,
+        thread_id: &str,
+        rows: Vec<v1::Marker>,
+    ) -> Result<(), ClientError> {
+        self.replace_scoped("thread_id", thread_id, rows)
+    }
+
+    pub fn pr_checks(&self, pr_id: &str) -> Vec<&v1::PrCheck> {
+        let mut rows: Vec<_> = self
+            .pr_checks
+            .values()
+            .filter(|c| c.pr_id == pr_id)
+            .collect();
+        rows.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
+        });
+        rows
+    }
+
+    pub fn pr_threads(&self, pr_id: &str) -> Vec<&v1::ReviewThread> {
+        let mut rows: Vec<_> = self
+            .pr_threads
+            .values()
+            .filter(|t| t.pr_id == pr_id)
+            .collect();
+        rows.sort_by(|a, b| rid(&a.r#ref).cmp(rid(&b.r#ref)));
+        rows
+    }
+
+    pub fn pr_changes(&self, pr_id: &str) -> Vec<&v1::ChangedFile> {
+        let mut rows: Vec<_> = self
+            .pr_changes
+            .values()
+            .filter(|f| f.pr_id == pr_id)
+            .collect();
+        rows.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
+        });
+        rows
+    }
+
+    pub fn pr_hunks(&self, file_id: &str) -> Vec<&v1::Hunk> {
+        let mut rows: Vec<_> = self
+            .pr_hunks
+            .values()
+            .filter(|h| h.file_id == file_id)
+            .collect();
+        rows.sort_by(|a, b| {
+            a.ordinal
+                .cmp(&b.ordinal)
+                .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
+        });
+        rows
+    }
+
+    pub fn thread_markers(&self, thread_id: &str) -> Vec<&v1::Marker> {
+        let mut rows: Vec<_> = self
+            .markers
+            .values()
+            .filter(|m| m.thread_id == thread_id)
+            .collect();
+        rows.sort_by(|a, b| {
+            a.ordinal
+                .cmp(&b.ordinal)
+                .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
+        });
+        rows
+    }
+
     /// Hydrates one listed Wave 4 collection, counting and skipping rows that fail admission.
     fn hydrate<T: BoundedRow>(&mut self, select: SelectRows<T>, rows: Vec<T>, replace: bool) {
         let admitted = admit_rows(rows, &mut self.rejected_malformed_events);
@@ -2780,6 +3128,70 @@ enum Loaded {
     ThreadReadGrants(Vec<v1::ThreadReadGrant>, bool),
     TabBindings(Vec<v1::BrowserTabBinding>, bool),
     UpdateStatus(v1::UpdateStatus),
+    PrChecks(ScopedRows<v1::PrCheck>),
+    PrThreads(ScopedRows<v1::ReviewThread>),
+    PrChanges(ScopedRows<v1::ChangedFile>),
+    PrHunks(ScopedRows<v1::Hunk>),
+    Markers(ScopedRows<v1::Marker>),
+}
+
+/// One listing of a scoped collection: `scope` is the PR, file or thread id the interest targets, if any.
+struct ScopedRows<T> {
+    rows: Vec<T>,
+    scope: Option<String>,
+    complete: bool,
+}
+
+impl<T> ScopedRows<T> {
+    fn new(listed: PagedList<T>, scope: Option<String>) -> Self {
+        Self {
+            rows: listed.rows,
+            scope,
+            complete: listed.complete,
+        }
+    }
+}
+
+fn scope_of(id: Option<&str>) -> Option<String> {
+    id.filter(|id| !id.is_empty()).map(str::to_owned)
+}
+
+/// Fails the call without reaching the transport when its request did not validate.
+fn dispatch<Req, Resp: Send + 'static>(
+    request: Result<Req, ClientError>,
+    call: impl FnOnce(Req) -> Rpc<Resp>,
+) -> Rpc<Resp> {
+    match request {
+        Ok(request) => call(request),
+        Err(error) => Box::pin(async move { Err(error) }),
+    }
+}
+
+/// One listing response split into its rows, continuation and `at` cursor.
+type SplitPage<T> = (Vec<T>, Option<v1::PageInfo>, Option<v1::Cursor>);
+
+/// Pages one scoped listing, also returning the first page's `at` cursor.
+async fn list_all_pages<T: BoundedRow, Resp>(
+    start_token: Option<&str>,
+    call: impl Fn(String, u32) -> Rpc<Resp>,
+    split: fn(Resp) -> SplitPage<T>,
+) -> Result<(PagedList<T>, Option<v1::Cursor>), ClientError> {
+    let first_at = Mutex::new(None);
+    let listed = collect_pages(MAX_LIST_PAGES, T::MAX_ROWS, start_token, |token, size| {
+        let call = call(token, size);
+        let first_at = &first_at;
+        async move {
+            call.await.map(|response| {
+                let (rows, page, at) = split(response);
+                if let Some(at) = at {
+                    first_at.lock().get_or_insert(at);
+                }
+                (rows, page)
+            })
+        }
+    })
+    .await?;
+    Ok((listed, first_at.into_inner()))
 }
 
 struct State {
@@ -2823,6 +3235,52 @@ impl State {
         } else {
             false
         }
+    }
+
+    /// Orders reads of one scope (a PR, file or thread) across interests and refreshes, and marks `base` as scoped-merged; a newer global listing of `base` rejects it.
+    fn accept_scope(&mut self, base: &str, scope: &str, generation: u64) -> bool {
+        if self
+            .refresh_applied
+            .get(base)
+            .is_some_and(|&global| generation < global)
+        {
+            return false;
+        }
+        if !self.accept_generation(&format!("{base}:id:{scope}"), generation) {
+            return false;
+        }
+        let latest = self
+            .refresh_scoped_latest
+            .entry(base.to_owned())
+            .or_insert(0);
+        *latest = (*latest).max(generation);
+        true
+    }
+
+    /// Installs one interest snapshot of a scoped collection; a complete scoped listing replaces only its scope.
+    fn install_scoped_listing<T: ScopedRow>(
+        &mut self,
+        base: &str,
+        interest_id: &str,
+        unscoped: bool,
+        generation: u64,
+        listed: ScopedRows<T>,
+    ) {
+        let ScopedRows {
+            rows,
+            scope,
+            complete,
+        } = listed;
+        let accepted = match &scope {
+            Some(scope) => self.accept_scope(base, scope, generation),
+            None => self.accept_listing(base, interest_id, unscoped, generation),
+        };
+        if !accepted {
+            return;
+        }
+        let replace =
+            complete && (scope.is_some() || (unscoped && !self.has_newer_scoped(base, generation)));
+        self.view.install_scoped(scope.as_deref(), rows, replace);
     }
 
     /// Whether a later-issued scoped read of `base` already landed since `generation` started.
@@ -5012,6 +5470,453 @@ impl AkortStore {
         };
         self.submit_built(Command::generate_guide(self.meta(target, 0), head_sha))
     }
+
+    fn project_target(&self, project_id: &str) -> v1::Target {
+        v1::Target {
+            project_id: non_empty(project_id).map(str::to_owned),
+            ..self.target()
+        }
+    }
+
+    fn project_window(&self, project_id: &str, page: v1::PageRequest) -> v1::Window {
+        v1::Window {
+            target: Some(self.project_target(project_id)),
+            page: Some(page),
+            ..Default::default()
+        }
+    }
+
+    pub fn docs_index(
+        &self,
+        project_id: &str,
+        kind: Option<v1::DocKind>,
+        page: v1::PageRequest,
+    ) -> Rpc<v1::DocsIndexResponse> {
+        let request = docs_index_request(self.project_window(project_id, page), kind);
+        self.inner.client.docs_index(request)
+    }
+
+    pub fn docs_for_files(
+        &self,
+        project_id: &str,
+        paths: Vec<String>,
+    ) -> Rpc<v1::DocsForFilesResponse> {
+        let request = docs_for_files_request(self.project_target(project_id), paths);
+        dispatch(request, |request| self.inner.client.docs_for_files(request))
+    }
+
+    pub fn docs_search(
+        &self,
+        project_id: &str,
+        query: &str,
+        kind: Option<v1::DocKind>,
+        page: v1::PageRequest,
+    ) -> Rpc<v1::DocsSearchResponse> {
+        let request = docs_search_request(self.project_window(project_id, page), query, kind);
+        dispatch(request, |request| self.inner.client.docs_search(request))
+    }
+
+    pub fn docs_read(
+        &self,
+        project_id: &str,
+        doc_id: &str,
+        toc_only: bool,
+        section: Option<String>,
+    ) -> Rpc<v1::DocsReadResponse> {
+        let request = docs_read_request(self.project_target(project_id), doc_id, toc_only, section);
+        dispatch(request, |request| self.inner.client.docs_read(request))
+    }
+
+    pub fn docs_list_stale(
+        &self,
+        project_id: &str,
+        page: v1::PageRequest,
+    ) -> Rpc<v1::DocsListStaleResponse> {
+        let request = docs_list_stale_request(self.project_window(project_id, page));
+        self.inner.client.docs_list_stale(request)
+    }
+
+    pub fn docs_upsert(
+        &self,
+        project_id: &str,
+        rel_path: &str,
+        body: Vec<u8>,
+        expected_revision: u64,
+    ) -> Rpc<v1::Receipt> {
+        let meta = self.meta(self.project_target(project_id), 0);
+        self.submit_built(Command::docs_upsert(
+            meta,
+            rel_path,
+            body,
+            expected_revision,
+        ))
+    }
+
+    pub fn docs_mark_verified(
+        &self,
+        project_id: &str,
+        doc_id: &str,
+        commit: &str,
+    ) -> Rpc<v1::Receipt> {
+        let meta = self.meta(self.project_target(project_id), 0);
+        self.submit_built(Command::docs_mark_verified(meta, doc_id, commit))
+    }
+
+    pub fn docs_rebuild_index(&self, project_id: &str) -> Rpc<v1::Receipt> {
+        let meta = self.meta(self.project_target(project_id), 0);
+        self.submit(Command::docs_rebuild_index(meta))
+    }
+
+    pub fn set_project_repo(&self, project_id: &str, repo_root: &str) -> Rpc<v1::Receipt> {
+        let meta = self.meta(self.project_target(project_id), 0);
+        self.submit_built(Command::set_project_repo(meta, project_id, repo_root))
+    }
+
+    pub fn upload_artifact(
+        &self,
+        media_type: &str,
+        filename: &str,
+        data: Vec<u8>,
+        thread_id: Option<String>,
+        mission_id: Option<String>,
+    ) -> Rpc<v1::UploadArtifactResponse> {
+        let target = v1::Target {
+            thread_id: thread_id.clone(),
+            mission_id: mission_id.clone(),
+            ..self.target()
+        };
+        let request =
+            upload_artifact_request(target, media_type, filename, data, thread_id, mission_id);
+        dispatch(request, |request| {
+            self.inner.client.upload_artifact(request)
+        })
+    }
+
+    pub fn send_with_attachments(
+        &self,
+        thread_id: &str,
+        message_ref: v1::Ref,
+        attachment_refs: Vec<v1::Ref>,
+    ) -> Rpc<v1::Receipt> {
+        let built = require_text("thread_id", thread_id).and_then(|()| {
+            let meta = self.meta(self.thread_target(thread_id), 0);
+            Command::send_with_attachments(meta, message_ref, attachment_refs)
+        });
+        self.submit_built(built)
+    }
+
+    /// Stages `text` as the message body, then sends it with the attachments; bad input fails before anything is staged.
+    pub fn send_message_with_attachments(
+        &self,
+        thread_id: &str,
+        text: &str,
+        attachment_refs: Vec<v1::Ref>,
+    ) -> Rpc<v1::Receipt> {
+        let store = self.clone();
+        let (thread_id, text) = (thread_id.to_owned(), text.to_owned());
+        Box::pin(async move {
+            require_text("thread_id", &thread_id)?;
+            let target = store.thread_target(&thread_id);
+            // A placeholder body ref lets the command builder validate the attachments before staging.
+            let placeholder = v1::Ref {
+                kind: "staged".into(),
+                id: "pending".into(),
+                ..Default::default()
+            };
+            Command::send_with_attachments(
+                store.meta(target.clone(), 0),
+                placeholder,
+                attachment_refs.clone(),
+            )?;
+            let stage_target = if target.mission_id.is_some() && target.entity_id.is_some() {
+                target.clone()
+            } else {
+                store.target()
+            };
+            let message_ref = store
+                .stage_for(
+                    v1::StagePurpose::MessageBody,
+                    stage_target,
+                    text.into_bytes(),
+                )
+                .await?;
+            let command = Command::send_with_attachments(
+                store.meta(target, 0),
+                message_ref,
+                attachment_refs,
+            )?;
+            store.submit(command).await
+        })
+    }
+
+    pub fn register_push_token(
+        &self,
+        device_id: &str,
+        platform: &str,
+        token: &str,
+        endpoint: Option<String>,
+        topic: Option<String>,
+        unregister: bool,
+    ) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::register_push_token(
+            self.meta(self.target(), 0),
+            device_id,
+            platform,
+            token,
+            endpoint,
+            topic,
+            unregister,
+        ))
+    }
+
+    pub fn launch_local_account_login(
+        &self,
+        source_id: &str,
+        provider_key: &str,
+        login_profile: Option<String>,
+        callback_uri: Option<String>,
+    ) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::launch_local_account_login(
+            self.meta(self.target(), 0),
+            source_id,
+            provider_key,
+            login_profile,
+            callback_uri,
+        ))
+    }
+
+    /// Mints a bridge token; this is a direct call, so the request carries its own fresh identity.
+    pub fn mint_bridge_token(
+        &self,
+        profile_id: &str,
+        ttl_secs: Option<u32>,
+    ) -> Rpc<v1::MintBridgeTokenResponse> {
+        let meta = Some(v1::CommandMeta {
+            client_request_id: akort_proto::new_request_id(),
+            target: Some(self.target()),
+            expected_revision: 0,
+            device_id: self.inner.scope.device_id.clone(),
+        });
+        let request = mint_bridge_token_request(meta, profile_id, ttl_secs);
+        dispatch(request, |request| {
+            self.inner.client.mint_bridge_token(request)
+        })
+    }
+
+    /// Lists a PR's checks; only a complete first-page listing replaces that PR's cached checks.
+    pub fn pr_checks(&self, pr_id: &str) -> Rpc<PagedList<v1::PrCheck>> {
+        self.list_pr_checks_page(pr_id, None)
+    }
+
+    pub fn pr_checks_from(&self, pr_id: &str, page_token: &str) -> Rpc<PagedList<v1::PrCheck>> {
+        self.list_pr_checks_page(pr_id, Some(page_token.to_owned()))
+    }
+
+    fn list_pr_checks_page(
+        &self,
+        pr_id: &str,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::PrCheck>> {
+        let request = list_pr_checks_request(self.entity_window(pr_id), pr_id);
+        self.list_scoped_page(
+            "pr_checks",
+            pr_id,
+            start,
+            request,
+            |client, request, token, size| {
+                client.list_pr_checks(v1::ListPrChecksRequest {
+                    window: with_page(request.window.clone(), token, size),
+                    ..request.clone()
+                })
+            },
+            |r: v1::ListPrChecksResponse| (r.rows, r.page, r.at),
+        )
+    }
+
+    /// Lists a PR's review threads; only a complete first-page listing replaces that PR's cached threads.
+    pub fn pr_threads(&self, pr_id: &str) -> Rpc<PagedList<v1::ReviewThread>> {
+        self.list_pr_threads_page(pr_id, None)
+    }
+
+    pub fn pr_threads_from(
+        &self,
+        pr_id: &str,
+        page_token: &str,
+    ) -> Rpc<PagedList<v1::ReviewThread>> {
+        self.list_pr_threads_page(pr_id, Some(page_token.to_owned()))
+    }
+
+    fn list_pr_threads_page(
+        &self,
+        pr_id: &str,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::ReviewThread>> {
+        let request = list_threads_request(self.entity_window(pr_id), pr_id);
+        self.list_scoped_page(
+            "pr_threads",
+            pr_id,
+            start,
+            request,
+            |client, request, token, size| {
+                client.list_threads(v1::ListThreadsRequest {
+                    window: with_page(request.window.clone(), token, size),
+                    ..request.clone()
+                })
+            },
+            |r: v1::ListThreadsResponse| (r.rows, r.page, r.at),
+        )
+    }
+
+    /// Lists a PR's changed files; only a complete first-page listing replaces that PR's cached files.
+    pub fn pr_changes(&self, pr_id: &str) -> Rpc<PagedList<v1::ChangedFile>> {
+        self.list_pr_changes_page(pr_id, None)
+    }
+
+    pub fn pr_changes_from(
+        &self,
+        pr_id: &str,
+        page_token: &str,
+    ) -> Rpc<PagedList<v1::ChangedFile>> {
+        self.list_pr_changes_page(pr_id, Some(page_token.to_owned()))
+    }
+
+    fn list_pr_changes_page(
+        &self,
+        pr_id: &str,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::ChangedFile>> {
+        let request = list_changes_request(self.entity_window(pr_id), pr_id);
+        self.list_scoped_page(
+            "pr_changes",
+            pr_id,
+            start,
+            request,
+            |client, request, token, size| {
+                client.list_changes(v1::ListChangesRequest {
+                    window: with_page(request.window.clone(), token, size),
+                    ..request.clone()
+                })
+            },
+            |r: v1::ListChangesResponse| (r.rows, r.page, r.at),
+        )
+    }
+
+    /// Lists a changed file's hunks; only a complete first-page listing replaces that file's cached hunks.
+    pub fn pr_hunks(&self, file_id: &str) -> Rpc<PagedList<v1::Hunk>> {
+        self.list_pr_hunks_page(file_id, None)
+    }
+
+    pub fn pr_hunks_from(&self, file_id: &str, page_token: &str) -> Rpc<PagedList<v1::Hunk>> {
+        self.list_pr_hunks_page(file_id, Some(page_token.to_owned()))
+    }
+
+    fn list_pr_hunks_page(&self, file_id: &str, start: Option<String>) -> Rpc<PagedList<v1::Hunk>> {
+        let request = list_hunks_request(self.entity_window(file_id), file_id);
+        self.list_scoped_page(
+            "pr_hunks",
+            file_id,
+            start,
+            request,
+            |client, request, token, size| {
+                client.list_hunks(v1::ListHunksRequest {
+                    window: with_page(request.window.clone(), token, size),
+                    ..request.clone()
+                })
+            },
+            |r: v1::ListHunksResponse| (r.rows, r.page, r.at),
+        )
+    }
+
+    /// Lists a thread's markers; only a complete first-page listing replaces that thread's cached markers.
+    pub fn markers(&self, thread_id: &str) -> Rpc<PagedList<v1::Marker>> {
+        self.list_markers_page(thread_id, None)
+    }
+
+    pub fn markers_from(&self, thread_id: &str, page_token: &str) -> Rpc<PagedList<v1::Marker>> {
+        self.list_markers_page(thread_id, Some(page_token.to_owned()))
+    }
+
+    fn list_markers_page(
+        &self,
+        thread_id: &str,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::Marker>> {
+        let window = v1::Window {
+            target: Some(v1::Target {
+                thread_id: Some(thread_id.to_owned()),
+                ..self.target()
+            }),
+            ..Default::default()
+        };
+        let request = crate::command::require_nonempty("thread_id", thread_id)
+            .map(|_| list_markers_request(window));
+        self.list_scoped_page(
+            "markers",
+            thread_id,
+            start,
+            request,
+            |client, request, token, size| {
+                client.list_markers(v1::ListMarkersRequest {
+                    window: with_page(request.window.clone(), token, size),
+                })
+            },
+            |r: v1::ListMarkersResponse| (r.rows, r.page, r.at),
+        )
+    }
+
+    fn entity_window(&self, entity_id: &str) -> v1::Window {
+        v1::Window {
+            target: Some(v1::Target {
+                entity_id: Some(entity_id.to_owned()),
+                ..self.target()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Follows one scoped listing and installs it unless a later-issued read of the same scope already landed.
+    fn list_scoped_page<T, Req, Resp>(
+        &self,
+        base: &'static str,
+        scope: &str,
+        start: Option<String>,
+        request: Result<Req, ClientError>,
+        call: fn(&dyn AkortClient, &Req, String, u32) -> Rpc<Resp>,
+        split: fn(Resp) -> SplitPage<T>,
+    ) -> Rpc<PagedList<T>>
+    where
+        T: ScopedRow + Send + 'static,
+        Req: Send + Sync + 'static,
+        Resp: Send + 'static,
+    {
+        let inner = self.inner.clone();
+        let scope = scope.to_owned();
+        Box::pin(async move {
+            let request = request?;
+            let generation = inner.state.lock().begin_refresh();
+            let (mut listed, _) = list_all_pages(
+                start.as_deref(),
+                |token, size| call(inner.client.as_ref(), &request, token, size),
+                split,
+            )
+            .await?;
+            let mut state = inner.state.lock();
+            if !state.accept_scope(base, &scope, generation) {
+                listed
+                    .rows
+                    .retain(|row| row.scope_id() == scope && check_row(row).is_ok());
+                return Ok(listed);
+            }
+            let replace = start.is_none() && listed.complete;
+            let rows =
+                state
+                    .view
+                    .install_scoped(Some(&scope), std::mem::take(&mut listed.rows), replace);
+            inner.publish(&mut state);
+            listed.rows = rows;
+            Ok(listed)
+        })
+    }
 }
 
 impl Inner {
@@ -5508,6 +6413,41 @@ impl Inner {
                             let _ = state.view.note_rejection(applied);
                         }
                     }
+                    Loaded::PrChecks(listed) => state.install_scoped_listing(
+                        "pr_checks",
+                        &interest_id,
+                        unscoped,
+                        generation_fetch,
+                        listed,
+                    ),
+                    Loaded::PrThreads(listed) => state.install_scoped_listing(
+                        "pr_threads",
+                        &interest_id,
+                        unscoped,
+                        generation_fetch,
+                        listed,
+                    ),
+                    Loaded::PrChanges(listed) => state.install_scoped_listing(
+                        "pr_changes",
+                        &interest_id,
+                        unscoped,
+                        generation_fetch,
+                        listed,
+                    ),
+                    Loaded::PrHunks(listed) => state.install_scoped_listing(
+                        "pr_hunks",
+                        &interest_id,
+                        unscoped,
+                        generation_fetch,
+                        listed,
+                    ),
+                    Loaded::Markers(listed) => state.install_scoped_listing(
+                        "markers",
+                        &interest_id,
+                        unscoped,
+                        generation_fetch,
+                        listed,
+                    ),
                 }
             }
             for event in events {
@@ -5853,6 +6793,106 @@ impl Inner {
                             .into_iter()
                             .map(|x| Loaded::Change(Change::RecoveryBatch(x))),
                     );
+                }
+                Collection::PrChecks => {
+                    let scope = scope_of(target.entity_id.as_deref());
+                    let (listed, first_at) = list_all_pages(
+                        None,
+                        |token, size| {
+                            let window = with_page(fwd(), token, size).unwrap_or_default();
+                            let request = match &scope {
+                                Some(pr_id) => list_pr_checks_request(window, pr_id.clone()),
+                                None => Ok(v1::ListPrChecksRequest {
+                                    window: Some(window),
+                                    pr_id: String::new(),
+                                }),
+                            };
+                            dispatch(request, |request| client.list_pr_checks(request))
+                        },
+                        |r: v1::ListPrChecksResponse| (r.rows, r.page, r.at),
+                    )
+                    .await?;
+                    at = first_at.or(at);
+                    rows.push(Loaded::PrChecks(ScopedRows::new(listed, scope)));
+                }
+                Collection::PrThreads => {
+                    let scope = scope_of(target.entity_id.as_deref());
+                    let (listed, first_at) = list_all_pages(
+                        None,
+                        |token, size| {
+                            let window = with_page(fwd(), token, size).unwrap_or_default();
+                            let request = match &scope {
+                                Some(pr_id) => list_threads_request(window, pr_id.clone()),
+                                None => Ok(v1::ListThreadsRequest {
+                                    window: Some(window),
+                                    pr_id: String::new(),
+                                }),
+                            };
+                            dispatch(request, |request| client.list_threads(request))
+                        },
+                        |r: v1::ListThreadsResponse| (r.rows, r.page, r.at),
+                    )
+                    .await?;
+                    at = first_at.or(at);
+                    rows.push(Loaded::PrThreads(ScopedRows::new(listed, scope)));
+                }
+                Collection::PrChanges => {
+                    let scope = scope_of(target.entity_id.as_deref());
+                    let (listed, first_at) = list_all_pages(
+                        None,
+                        |token, size| {
+                            let window = with_page(fwd(), token, size).unwrap_or_default();
+                            let request = match &scope {
+                                Some(pr_id) => list_changes_request(window, pr_id.clone()),
+                                None => Ok(v1::ListChangesRequest {
+                                    window: Some(window),
+                                    pr_id: String::new(),
+                                }),
+                            };
+                            dispatch(request, |request| client.list_changes(request))
+                        },
+                        |r: v1::ListChangesResponse| (r.rows, r.page, r.at),
+                    )
+                    .await?;
+                    at = first_at.or(at);
+                    rows.push(Loaded::PrChanges(ScopedRows::new(listed, scope)));
+                }
+                Collection::PrHunks => {
+                    let scope = scope_of(target.entity_id.as_deref());
+                    let (listed, first_at) = list_all_pages(
+                        None,
+                        |token, size| {
+                            let window = with_page(fwd(), token, size).unwrap_or_default();
+                            let request = match &scope {
+                                Some(file_id) => list_hunks_request(window, file_id.clone()),
+                                None => Ok(v1::ListHunksRequest {
+                                    window: Some(window),
+                                    file_id: String::new(),
+                                }),
+                            };
+                            dispatch(request, |request| client.list_hunks(request))
+                        },
+                        |r: v1::ListHunksResponse| (r.rows, r.page, r.at),
+                    )
+                    .await?;
+                    at = first_at.or(at);
+                    rows.push(Loaded::PrHunks(ScopedRows::new(listed, scope)));
+                }
+                Collection::Markers => {
+                    let scope = scope_of(target.thread_id.as_deref());
+                    let (listed, first_at) = list_all_pages(
+                        None,
+                        |token, size| {
+                            let window = with_page(fwd(), token, size).unwrap_or_default();
+                            dispatch(Ok(list_markers_request(window)), |request| {
+                                client.list_markers(request)
+                            })
+                        },
+                        |r: v1::ListMarkersResponse| (r.rows, r.page, r.at),
+                    )
+                    .await?;
+                    at = first_at.or(at);
+                    rows.push(Loaded::Markers(ScopedRows::new(listed, scope)));
                 }
                 Collection::Receipts | Collection::All => {}
             }
