@@ -176,10 +176,17 @@ fn cached_coordinator_summary(
     summary
 }
 
-fn resolve_composer_target(session: &DesktopSession, root_id: &str) -> AgentTarget {
+pub fn resolve_composer_target(session: &DesktopSession, root_id: &str) -> AgentTarget {
     let target_agent_id = session
-        .composer_target_agent_id()
-        .unwrap_or_else(|| root_id.to_owned());
+        .coordinator_agent_id()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| {
+            if root_id.is_empty() {
+                AGENT_COORDINATOR.to_owned()
+            } else {
+                root_id.to_owned()
+            }
+        });
     session
         .resolve_agent_target(&target_agent_id)
         .unwrap_or_else(|| AgentTarget {
@@ -309,6 +316,8 @@ pub fn render_coordinator_with_state(
         )
         .child(bottom_dock);
 
+    let overlay = agent_chat::overlays::render_active_media_overlay(bump, cx);
+
     div()
         .relative()
         .size_full()
@@ -317,6 +326,7 @@ pub fn render_coordinator_with_state(
         .font_weight(FontWeight::NORMAL)
         .child(placed(jump_local).child(jump))
         .child(placed(body_rect).child(body))
+        .children(overlay)
         .into_any_element()
 }
 
@@ -620,6 +630,7 @@ fn render_thread_column(
     let root_id = session
         .coordinator_agent_id()
         .unwrap_or_else(|| AGENT_COORDINATOR.to_owned());
+    let coord_target = resolve_composer_target(session, &root_id);
 
     let mut col = div()
         .flex()
@@ -751,53 +762,78 @@ fn render_thread_column(
                     let time = agent_chat::format_timestamp(
                         item.occurred_at.as_ref().map(|t| (t.seconds, t.nanos)),
                     );
-                    match item.body.as_ref() {
+                    let item_key = item
+                        .r#ref
+                        .as_ref()
+                        .map(|r| r.id.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(key.as_str());
+                    let body_element: Option<AnyElement> = match item.body.as_ref() {
                         Some(v1::transcript_item::Body::Text(seg)) => {
                             if seg.text.starts_with("Wave 03 · Live updates") {
                                 let clean_body = format!(
                                     "Batch 3 · {}. Map view handed off cleanly to North; Location stream is waiting on the refresh cadence.",
                                     batch_progress_label(w3_done, w3_req)
                                 );
-                                col = col.child(render_message_block(
+                                Some(render_message_block(
                                     "Coordinator",
                                     if time.is_empty() { "10:47" } else { &time },
                                     &clean_body,
                                     SpeakerStyle::Coordinator,
                                     Some("Replay evidence · 8 cases"),
                                     bump,
-                                ));
+                                ))
                             } else {
-                                col = col.child(render_attributed_text_segment(
-                                    session, seg, &time, bump,
-                                ));
+                                Some(render_attributed_text_segment(session, seg, &time, bump))
                             }
                         }
                         Some(v1::transcript_item::Body::Handoff(notice)) => {
-                            let item_key = item
-                                .r#ref
-                                .as_ref()
-                                .map(|r| r.id.as_str())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(key.as_str());
-                            col = col.child(agent_chat::render_handoff_divider_concise(
+                            Some(agent_chat::render_handoff_divider_concise(
                                 session, &root_id, item_key, notice, &time, bump, cx,
-                            ));
+                            ))
                         }
                         Some(v1::transcript_item::Body::Tool(tool)) => {
-                            col = col.child(agent_chat::render_tool_item(tool, &time, bump));
+                            Some(agent_chat::render_tool_item(tool, &time, bump))
                         }
-                        Some(v1::transcript_item::Body::Approval(notice)) => {
-                            col = col.child(agent_chat::render_approval_item(
-                                session, notice, &time, idx, bump, cx,
-                            ));
-                        }
+                        Some(v1::transcript_item::Body::Approval(notice)) => Some(
+                            agent_chat::render_approval_item(session, notice, &time, idx, bump, cx),
+                        ),
                         Some(v1::transcript_item::Body::Marker(notice)) => {
-                            col = col.child(agent_chat::render_marker_item(notice, bump));
+                            Some(agent_chat::render_marker_item(notice, bump))
                         }
                         Some(v1::transcript_item::Body::Evidence(ev)) => {
-                            col = col.child(agent_chat::render_evidence_item(ev, &time, bump));
+                            Some(agent_chat::render_evidence_item(ev, &time, bump))
                         }
-                        Some(v1::transcript_item::Body::Spawn(_)) | None => {}
+                        Some(v1::transcript_item::Body::Spawn(_)) | None => None,
+                    };
+                    let attachments = if item.attachments.is_empty() {
+                        None
+                    } else {
+                        agent_chat::media::render_item_attachments(
+                            session,
+                            &coord_target,
+                            item,
+                            item_key,
+                            bump,
+                            cx,
+                        )
+                    };
+                    match (body_element, attachments) {
+                        (Some(body), Some(attachments)) => {
+                            col = col.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap(px(6.0))
+                                    .child(body)
+                                    .child(attachments),
+                            );
+                        }
+                        (Some(body), None) => col = col.child(body),
+                        (None, Some(attachments)) => col = col.child(attachments),
+                        (None, None) => {}
                     }
                 }
                 CoordinatorTimelineEntry::FallbackHandoff {

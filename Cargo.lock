@@ -289,8 +289,10 @@ dependencies = [
  "chrono",
  "gpui",
  "parking_lot",
+ "serde_json",
  "smallvec",
  "tokio",
+ "tokio-stream",
  "tracing",
  "uuid",
 ]

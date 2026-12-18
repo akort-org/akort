@@ -1,8 +1,18 @@
 //! Single-agent chat surface shared by inline Control Panel drill-in and detached agent pop-outs.
 
+pub mod decode;
 mod input;
+pub mod links;
+pub mod media;
+pub mod overlays;
+pub mod rich_text;
+pub mod sanitize;
 pub(crate) use input::render_staged_handoff_pill;
-pub use input::{is_any_composer_focused, prune_unmounted_composers};
+pub use input::{
+    StagedComposerAttachment, clear_staged_attachments, is_any_composer_focused,
+    prune_unmounted_composers, remove_staged_attachment, stage_clipboard_item, stage_dropped_paths,
+    stage_pasted_image, staged_attachments,
+};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -28,8 +38,6 @@ use crate::views::shortcuts;
 
 const CONTENT_MAX_W: f32 = 760.0;
 const MESSAGE_AVATAR_SIZE: f32 = 28.0;
-const MESSAGE_TEXT_SIZE: f32 = 14.0;
-const MESSAGE_LINE_HEIGHT: f32 = 21.7;
 const DEFAULT_VISIBLE_ITEMS: usize = 60;
 const VISIBLE_ITEMS_STEP: usize = 60;
 
@@ -497,7 +505,10 @@ pub fn render_agent_chat_for_window(
 
     footer_stack = footer_stack.child(footer_inner);
 
+    let overlay = overlays::render_active_media_overlay(bump, cx);
+
     div()
+        .relative()
         .flex()
         .flex_col()
         .size_full()
@@ -509,6 +520,7 @@ pub fn render_agent_chat_for_window(
         .child(header)
         .child(transcript)
         .child(footer_stack)
+        .children(overlay)
         .into_any_element()
 }
 
@@ -886,30 +898,135 @@ fn render_transcript_item(
         .map(|r| r.id.as_str())
         .filter(|s| !s.is_empty())
         .map_or_else(|| format!("{}-{idx}", target.thread_id), str::to_owned);
-    match item.body.as_ref()? {
-        v1::transcript_item::Body::Text(seg) => {
-            Some(render_text_item(session, target, agent, seg, &time, bump))
+    match item.body.as_ref() {
+        Some(v1::transcript_item::Body::Text(seg)) => {
+            let text_el = render_text_item(session, target, agent, seg, &time, bump, cx);
+            match media::render_item_attachments(session, target, item, &item_key, bump, cx) {
+                Some(attachments) => Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(6.0))
+                        .child(text_el)
+                        .child(attachments)
+                        .into_any_element(),
+                ),
+                None => Some(text_el),
+            }
         }
-        v1::transcript_item::Body::Tool(tool) => Some(render_tool_item(tool, &time, bump)),
-        v1::transcript_item::Body::Spawn(notice) => {
-            Some(render_spawn_item(session, notice, idx, bump, cx))
+        Some(v1::transcript_item::Body::Tool(tool)) => {
+            let base = render_tool_item(tool, &time, bump);
+            match media::render_item_attachments(session, target, item, &item_key, bump, cx) {
+                Some(attachments) => Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(6.0))
+                        .child(base)
+                        .child(attachments)
+                        .into_any_element(),
+                ),
+                None => Some(base),
+            }
         }
-        v1::transcript_item::Body::Approval(notice) => {
-            Some(render_approval_item(session, notice, &time, idx, bump, cx))
+        Some(v1::transcript_item::Body::Spawn(notice)) => {
+            let base = render_spawn_item(session, notice, idx, bump, cx);
+            match media::render_item_attachments(session, target, item, &item_key, bump, cx) {
+                Some(attachments) => Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(6.0))
+                        .child(base)
+                        .child(attachments)
+                        .into_any_element(),
+                ),
+                None => Some(base),
+            }
         }
-        v1::transcript_item::Body::Marker(notice) => Some(render_marker_item(notice, bump)),
-        v1::transcript_item::Body::Evidence(evidence_ref) => {
-            Some(render_evidence_item(evidence_ref, &time, bump))
+        Some(v1::transcript_item::Body::Approval(notice)) => {
+            let base = render_approval_item(session, notice, &time, idx, bump, cx);
+            match media::render_item_attachments(session, target, item, &item_key, bump, cx) {
+                Some(attachments) => Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(6.0))
+                        .child(base)
+                        .child(attachments)
+                        .into_any_element(),
+                ),
+                None => Some(base),
+            }
         }
-        v1::transcript_item::Body::Handoff(notice) => Some(render_handoff_divider(
-            session,
-            &target.agent_id,
-            &item_key,
-            notice,
-            &time,
-            bump,
-            cx,
-        )),
+        Some(v1::transcript_item::Body::Marker(notice)) => {
+            let base = render_marker_item(notice, bump);
+            match media::render_item_attachments(session, target, item, &item_key, bump, cx) {
+                Some(attachments) => Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(6.0))
+                        .child(base)
+                        .child(attachments)
+                        .into_any_element(),
+                ),
+                None => Some(base),
+            }
+        }
+        Some(v1::transcript_item::Body::Evidence(evidence_ref)) => {
+            let base = render_evidence_item(evidence_ref, &time, bump);
+            match media::render_item_attachments(session, target, item, &item_key, bump, cx) {
+                Some(attachments) => Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(6.0))
+                        .child(base)
+                        .child(attachments)
+                        .into_any_element(),
+                ),
+                None => Some(base),
+            }
+        }
+        Some(v1::transcript_item::Body::Handoff(notice)) => {
+            let base = render_handoff_divider(
+                session,
+                &target.agent_id,
+                &item_key,
+                notice,
+                &time,
+                bump,
+                cx,
+            );
+            match media::render_item_attachments(session, target, item, &item_key, bump, cx) {
+                Some(attachments) => Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(6.0))
+                        .child(base)
+                        .child(attachments)
+                        .into_any_element(),
+                ),
+                None => Some(base),
+            }
+        }
+        None => media::render_item_attachments(session, target, item, &item_key, bump, cx),
     }
 }
 
@@ -1008,6 +1125,7 @@ fn render_text_item(
     seg: &v1::TextSegment,
     time: &str,
     bump: f32,
+    cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let identity = resolve_text_author(session, Some(target), current_agent, seg);
     let (avatar, author_name, author_color, body_color) = match identity {
@@ -1108,6 +1226,10 @@ fn render_text_item(
         );
     }
 
+    let message_key = format!("{}:{}:{}", target.thread_id, seg.author_id, time);
+    let body_element =
+        rich_text::render_rich_message_body(session, &message_key, &seg.text, body_color, bump, cx);
+
     div()
         .flex()
         .flex_row()
@@ -1126,16 +1248,7 @@ fn render_text_item(
                 .overflow_hidden()
                 .gap(px(4.0))
                 .child(header)
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_size(px(MESSAGE_TEXT_SIZE + bump))
-                        .line_height(px(MESSAGE_LINE_HEIGHT + bump))
-                        .text_color(body_color)
-                        .child(seg.text.clone()),
-                ),
+                .child(body_element),
         )
         .into_any_element()
 }
