@@ -2364,6 +2364,13 @@ mod tests {
                     }
                 }
             }
+
+            async fn upload_artifact(
+                &self,
+                _request: tonic::Request<v1::UploadArtifactRequest>,
+            ) -> Result<tonic::Response<v1::UploadArtifactResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("fake"))
+            }
         }
 
         struct ArtifactTestServer {

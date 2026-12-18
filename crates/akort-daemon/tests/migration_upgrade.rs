@@ -12,8 +12,8 @@ use akort_daemon::routing::accounts::{AccountPool, Binding, SecretScheme, accoun
 use akort_daemon::routing::cliproxy::{AuthFile, CliProxyError, ProxyReader};
 use akort_daemon::state::{AgentMeta, InternalState, MissionMeta, PendingRouteSwitch};
 use akort_daemon::storage::{
-    CREDENTIAL_VERIFIER_VERSION, DATABASE_FILE, RECEIPT_FORMAT_VERSION, canonical_legacy_target,
-    migrate_through,
+    CREDENTIAL_VERIFIER_VERSION, DATABASE_FILE, LATEST_SCHEMA_VERSION, RECEIPT_FORMAT_VERSION,
+    canonical_legacy_target, migrate_through,
 };
 use akort_daemon::v1;
 use akort_daemon::{Actor, AkortDaemon, Command, DaemonConfig, DaemonError, Io};
@@ -71,6 +71,7 @@ const MIGRATION_SQLS: &[(i64, &str)] = &[
         14,
         include_str!("../migrations/0014_rowid_sentinel_legacy.sql"),
     ),
+    (15, include_str!("../migrations/0015_remediation_v1.sql")),
 ];
 
 fn queue_request(
@@ -653,7 +654,7 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
         .collect();
     assert_eq!(
         recorded_migrations, expected_migrations,
-        "strict FNV-64 checksums for migrations 1..=14"
+        "strict FNV-64 checksums for migrations 1..=15"
     );
 
     let objects: Vec<(String, String)> = daemon
@@ -1473,7 +1474,7 @@ async fn upgrade_0004_to_0008_preserves_old_checksums_and_adds_nullable_columns(
     assert_eq!(
         &recorded[4..],
         installed.as_slice(),
-        "versions 5..=14 must record digest_hex of the shipped sql"
+        "versions 5..=15 must record digest_hex of the shipped sql"
     );
 
     let legacy_nulls = count(
@@ -4785,7 +4786,7 @@ fn assert_wave4_upgrade(name: &str, last_version: i64) {
         shutdown(open_plain(&dir, ENV, clock()));
         let conn = db(&dir);
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 14, "{pass}: 1..=14 are applied");
+        assert_eq!(after.len(), 15, "{pass}: 1..=15 are applied");
         assert_eq!(
             &after[..12],
             released(12).as_slice(),
@@ -5056,7 +5057,7 @@ async fn wave4_0014_lifts_a_legacy_top_rowid_below_the_sentinel() {
         shutdown(open_plain(&dir, ENV, clock()));
         let conn = db(&dir);
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 14, "{pass}: 1..=14 are applied");
+        assert_eq!(after.len(), 15, "{pass}: 1..=15 are applied");
         assert_eq!(
             &after[..12],
             released(12).as_slice(),
@@ -5102,6 +5103,15 @@ async fn wave4_0014_lifts_a_legacy_top_rowid_below_the_sentinel() {
         "an explicit -1 stays refused: {replaced:?}"
     );
 }
+
+/// Everything 0015 adds; its indexes go with their tables.
+const ROLLBACK_0015: &str = "
+    DROP TABLE transcript_attachments;
+    DROP TABLE pr_hunks;
+    DROP TABLE pr_changes;
+    DROP TABLE push_tokens;
+    ALTER TABLE account_sources DROP COLUMN label;
+    DELETE FROM schema_migrations WHERE version = 15;";
 
 /// Everything 0013 adds; its triggers and indexes go with their tables.
 const ROLLBACK_0013: &str = "
@@ -5153,6 +5163,7 @@ async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {
     install_probe_policy(&daemon).await;
     shutdown(daemon);
     let conn = db(&dir);
+    conn.execute_batch(ROLLBACK_0015).expect("0014 shape");
     conn.execute_batch(&rollback_0014()).expect("0013 shape");
     conn.execute_batch(ROLLBACK_0013).expect("0012 shape");
     conn.execute_batch(ROLLBACK_0012).expect("0011 shape");
@@ -5176,7 +5187,7 @@ async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {
             released(12).as_slice(),
             "{pass}: released checksums"
         );
-        assert_eq!(after.len(), 14, "{pass}: 0013 and 0014 applied once");
+        assert_eq!(after.len(), 15, "{pass}: 0013 to 0015 applied once");
         assert_eq!(
             after[12],
             vec![13.into(), shipped_0013.clone().into()],
@@ -6962,5 +6973,223 @@ fn assert_wave4_schema(conn: &Connection) {
         failures.is_empty(),
         "wave4 constraints:\n{}",
         failures.join("\n")
+    );
+}
+
+fn assert_constraint_violation(conn: &Connection, case: &str, sql: &str) {
+    match conn.execute_batch(sql) {
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::ConstraintViolation => {}
+        other => panic!("{case}: expected a constraint violation, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn upgrade_0014_to_0015_adds_remediation_tables_and_account_label() {
+    let dir = TestDir::new("migration-0015-remediation");
+    {
+        let mut conn = db(&dir);
+        migrate_through(&mut conn, 14).expect("migrate through 14");
+        conn.execute_batch(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, enabled, refresh_owner, base_url, secret_ref, generation, created_at_ms,
+               updated_at_ms)
+             VALUES ('acct-0015', 'claude', 'org-0015', 'custom', 1, 1, 'none',
+                     'https://gw.test/v1', 'vault:old', 2, 1, 1)",
+        )
+        .expect("0014-era account source");
+        assert!(!has_column(&conn, "account_sources", "label"));
+        assert!(!has_object(&conn, "table", "push_tokens"));
+    }
+
+    let shipped_0015 = digest_hex(&[MIGRATION_SQLS[14].1.as_bytes()]);
+    for pass in ["upgrade", "reopen"] {
+        shutdown(open_plain(&dir, ENV, clock()));
+        let conn = db(&dir);
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign_keys");
+        let newest: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("newest version");
+        assert_eq!(newest, LATEST_SCHEMA_VERSION, "{pass}: newest version");
+        assert_eq!(newest, 15, "{pass}: schema is at 15");
+        let after = all_rows(&conn, CHECKSUMS);
+        assert_eq!(after.len(), 15, "{pass}: 1..=15 are applied once");
+        assert_eq!(
+            after[14],
+            vec![15.into(), shipped_0015.clone().into()],
+            "{pass}: 0015 records the shipped sql"
+        );
+
+        for table in [
+            "push_tokens",
+            "pr_changes",
+            "pr_hunks",
+            "transcript_attachments",
+        ] {
+            assert!(has_object(&conn, "table", table), "{pass}: {table} exists");
+        }
+        for index in [
+            "push_tokens_owner_idx",
+            "pr_changes_pr_path_idx",
+            "pr_hunks_file_ordinal_idx",
+            "pr_hunks_pr_idx",
+            "transcript_attachments_artifact_idx",
+        ] {
+            assert!(has_object(&conn, "index", index), "{pass}: {index} exists");
+        }
+
+        assert_eq!(
+            all_rows(&conn, "SELECT account_id, label FROM account_sources"),
+            vec![vec!["acct-0015".to_owned().into(), "".to_owned().into()]],
+            "{pass}: the legacy account keeps its row with an empty label"
+        );
+    }
+
+    let conn = db(&dir);
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign_keys");
+
+    conn.execute_batch(
+        "UPDATE account_sources SET label = 'Work account' WHERE account_id = 'acct-0015'",
+    )
+    .expect("label update passes the existing triggers");
+    assert_eq!(
+        all_rows(
+            &conn,
+            "SELECT label, generation, secret_ref FROM account_sources"
+        ),
+        vec![vec![
+            "Work account".to_owned().into(),
+            2.into(),
+            "vault:old".to_owned().into()
+        ]],
+        "a label change does not touch the binding"
+    );
+
+    conn.execute_batch(
+        "INSERT INTO push_tokens (device_id, platform, token_ciphertext_or_opaque, updated_at, owner_principal)
+         VALUES ('dev-1', 'ios', 'opaque-token', 1, 'principal-1');
+         INSERT INTO pr_changes (file_id, pr_id, path, old_path, change_kind, additions, deletions,
+           hunk_count, updated_at_ms)
+         VALUES ('file-1', 'pr-1', 'src/b.rs', 'src/a.rs', 'renamed', 3, 1, 1, 1);
+         INSERT INTO pr_hunks (hunk_id, file_id, pr_id, ordinal, old_start, old_lines, new_start,
+           new_lines, updated_at_ms)
+         VALUES ('hunk-1', 'file-1', 'pr-1', 0, 1, 2, 1, 4, 1);
+         INSERT INTO transcript_attachments (item_id, ordinal, artifact_id, media_type, size_bytes,
+           sha256, created_at_ms)
+         VALUES ('item-1', 0, 'artifact-1', 'image/png', 10,
+                 '0000000000000000000000000000000000000000000000000000000000000000', 1);",
+    )
+    .expect("valid rows");
+    assert_eq!(
+        all_rows(
+            &conn,
+            "SELECT endpoint, topic FROM push_tokens WHERE device_id = 'dev-1'"
+        ),
+        vec![vec!["".to_owned().into(), "".to_owned().into()]],
+        "push token defaults"
+    );
+    assert_eq!(
+        all_rows(
+            &conn,
+            "SELECT revision, body_ref_kind, body_ref_id FROM pr_hunks WHERE hunk_id = 'hunk-1'"
+        ),
+        vec![vec![1.into(), "".to_owned().into(), "".to_owned().into()]],
+        "hunk defaults"
+    );
+
+    for (case, sql) in [
+        (
+            "push platform",
+            "INSERT INTO push_tokens (device_id, platform, token_ciphertext_or_opaque, updated_at, owner_principal) VALUES ('dev-2', 'web', 't', 1, 'p')",
+        ),
+        (
+            "push empty token",
+            "INSERT INTO push_tokens (device_id, platform, token_ciphertext_or_opaque, updated_at, owner_principal) VALUES ('dev-3', 'ios', '', 1, 'p')",
+        ),
+        (
+            "push duplicate device",
+            "INSERT INTO push_tokens (device_id, platform, token_ciphertext_or_opaque, updated_at, owner_principal) VALUES ('dev-1', 'ios', 't', 1, 'p')",
+        ),
+        (
+            "pr change kind",
+            "INSERT INTO pr_changes (file_id, pr_id, path, change_kind, updated_at_ms) VALUES ('file-2', 'pr-1', 'x', 'copied', 1)",
+        ),
+        (
+            "pr change revision",
+            "INSERT INTO pr_changes (file_id, pr_id, path, change_kind, revision, updated_at_ms) VALUES ('file-3', 'pr-1', 'x', 'added', 0, 1)",
+        ),
+        (
+            "orphan hunk file",
+            "INSERT INTO pr_hunks (hunk_id, file_id, pr_id, ordinal, old_start, old_lines, new_start, new_lines, updated_at_ms) VALUES ('hunk-2', 'file-missing', 'pr-1', 0, 1, 1, 1, 1, 1)",
+        ),
+        (
+            "hunk pr_id drifts from its file's pr_id",
+            "INSERT INTO pr_hunks (hunk_id, file_id, pr_id, ordinal, old_start, old_lines, new_start, new_lines, updated_at_ms) VALUES ('hunk-drift', 'file-1', 'pr-2', 5, 1, 1, 1, 1, 1)",
+        ),
+        (
+            "hunk body ref kind without id",
+            "INSERT INTO pr_hunks (hunk_id, file_id, pr_id, ordinal, old_start, old_lines, new_start, new_lines, body_ref_kind, body_ref_id, updated_at_ms) VALUES ('hunk-kind', 'file-1', 'pr-1', 6, 1, 1, 1, 1, 'blob', '', 1)",
+        ),
+        (
+            "hunk body ref id without kind",
+            "INSERT INTO pr_hunks (hunk_id, file_id, pr_id, ordinal, old_start, old_lines, new_start, new_lines, body_ref_kind, body_ref_id, updated_at_ms) VALUES ('hunk-id', 'file-1', 'pr-1', 7, 1, 1, 1, 1, '', 'ref-1', 1)",
+        ),
+        (
+            "attachment sha256 uppercase",
+            "INSERT INTO transcript_attachments (item_id, ordinal, artifact_id, media_type, size_bytes, sha256, created_at_ms) VALUES ('item-upper', 0, 'a', 'text/plain', 1, 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 1)",
+        ),
+        (
+            "attachment sha256 non-hex",
+            "INSERT INTO transcript_attachments (item_id, ordinal, artifact_id, media_type, size_bytes, sha256, created_at_ms) VALUES ('item-nonhex', 0, 'a', 'text/plain', 1, 'gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg', 1)",
+        ),
+        (
+            "account label over 256 bytes",
+            "UPDATE account_sources SET label = printf('%0257d', 0) WHERE account_id = 'acct-0015'",
+        ),
+        (
+            "duplicate hunk ordinal",
+            "INSERT INTO pr_hunks (hunk_id, file_id, pr_id, ordinal, old_start, old_lines, new_start, new_lines, updated_at_ms) VALUES ('hunk-3', 'file-1', 'pr-1', 0, 1, 1, 1, 1, 1)",
+        ),
+        (
+            "attachment sha256 length",
+            "INSERT INTO transcript_attachments (item_id, ordinal, artifact_id, media_type, size_bytes, sha256, created_at_ms) VALUES ('item-2', 0, 'a', 'text/plain', 1, 'abc', 1)",
+        ),
+        (
+            "attachment duplicate ordinal",
+            "INSERT INTO transcript_attachments (item_id, ordinal, artifact_id, media_type, size_bytes, sha256, created_at_ms) VALUES ('item-1', 0, 'a', 'text/plain', 1, '0000000000000000000000000000000000000000000000000000000000000000', 1)",
+        ),
+    ] {
+        assert_constraint_violation(&conn, case, sql);
+    }
+
+    conn.execute_batch("DELETE FROM pr_changes WHERE file_id = 'file-1'")
+        .expect("delete file");
+    assert_eq!(
+        all_rows(&conn, "SELECT COUNT(*) FROM pr_hunks"),
+        vec![vec![0.into()]],
+        "hunks cascade with their file"
+    );
+    drop(conn);
+
+    shutdown(open_plain(&dir, ENV, clock()));
+    let conn = db(&dir);
+    assert_eq!(
+        all_rows(&conn, "SELECT label FROM account_sources"),
+        vec![vec!["Work account".to_owned().into()]],
+        "reopening preserves the label"
+    );
+    assert_eq!(
+        all_rows(&conn, "SELECT device_id FROM push_tokens"),
+        vec![vec!["dev-1".to_owned().into()]],
+        "reopening preserves the push token"
+    );
+    assert_eq!(
+        all_rows(&conn, "SELECT COUNT(*) FROM schema_migrations"),
+        vec![vec![15.into()]],
+        "reopening does not reapply 0015"
     );
 }

@@ -557,6 +557,361 @@ fn requires_admission<R>(_tx: &mut Tx, _request: &R) -> Decision {
     Err(unsupported())
 }
 
+/// Remediation v1 commands: attachment sends, push token registry and local account login launch.
+mod remediation {
+    use akort_proto::v1;
+    use rusqlite::{OptionalExtension, params};
+
+    use crate::error::{Rejection, invalid, issue, not_found};
+    use crate::storage::{Accepted, Decision, Tx};
+
+    const MAX_ID_BYTES: usize = 256;
+    const MAX_ENDPOINT_BYTES: usize = 2048;
+    const MAX_TOPIC_BYTES: usize = 512;
+    const MAX_PUSH_TOKEN_BYTES: usize = 4096;
+    const MAX_PROVIDER_KEY_BYTES: usize = 64;
+    const MAX_CALLBACK_URI_BYTES: usize = 2048;
+
+    /// A loopback `http` callback whose authority is exactly the loopback host (optional port 1..=65535), or an `akort://` app link.
+    pub(super) fn is_valid_callback_uri(uri: &str) -> bool {
+        if uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return false;
+        }
+        if let Some(rest) = ["http://127.0.0.1", "http://localhost"]
+            .iter()
+            .find_map(|host| uri.strip_prefix(host))
+        {
+            if rest.is_empty() || rest.starts_with('/') {
+                return true;
+            }
+            let Some(after_colon) = rest.strip_prefix(':') else {
+                return false;
+            };
+            let port = after_colon
+                .split_once('/')
+                .map_or(after_colon, |(port, _)| port);
+            return !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|p| p >= 1);
+        }
+        let Some(rest) = uri.strip_prefix("akort://") else {
+            return false;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        !authority.is_empty() && !authority.contains('@')
+    }
+
+    pub(super) fn bounded_text(value: &str, max: usize) -> bool {
+        value.len() <= max && !value.chars().any(char::is_control)
+    }
+
+    fn bounded_id(value: &str) -> bool {
+        !value.is_empty() && bounded_text(value, MAX_ID_BYTES)
+    }
+
+    fn require(ok: bool) -> Result<(), Rejection> {
+        if ok { Ok(()) } else { Err(invalid()) }
+    }
+
+    fn sql_failed(error: rusqlite::Error) -> Rejection {
+        tracing::warn!(%error, "remediation sql failed");
+        issue(v1::IssueCode::Unsupported)
+    }
+
+    /// The `Attachment` for one artifact ref, refused unless the stored artifact carries a verifiable digest.
+    fn resolve_attachment(tx: &Tx, reference: &v1::Ref) -> Result<v1::Attachment, Rejection> {
+        require(
+            reference.kind == "artifacts"
+                && bounded_id(&reference.id)
+                && (reference.environment_id.is_empty() || reference.environment_id == tx.env),
+        )?;
+        let artifact = tx.get::<v1::Artifact>(&reference.id);
+        // Agents get one answer for missing and unreadable so the attach path is no existence oracle.
+        if tx.device == crate::authz::agent_device_id(tx.actor) {
+            let readable = crate::authz::canonical_agent_mission(tx.state(), tx.actor)
+                .zip(artifact)
+                .is_some_and(|(mission_id, artifact)| {
+                    crate::authz::artifact_readable_by_mission(
+                        tx.state(),
+                        mission_id,
+                        tx.actor,
+                        artifact,
+                    )
+                });
+            if !readable {
+                return Err(issue(v1::IssueCode::PermissionDenied));
+            }
+        }
+        let artifact = artifact.ok_or_else(not_found)?;
+        let sha256 = artifact
+            .digest
+            .strip_prefix("sha256:")
+            .unwrap_or(&artifact.digest);
+        akort_proto::validate_sha256("artifact.digest", sha256).map_err(|_| invalid())?;
+        require(
+            bounded_id(&artifact.media_type)
+                && bounded_text(&artifact.source_revision, super::MAX_UPLOAD_FILENAME_BYTES),
+        )?;
+        Ok(v1::Attachment {
+            id: reference.id.clone(),
+            media_type: artifact.media_type.clone(),
+            byte_size: artifact.size_bytes,
+            sha256: sha256.to_owned(),
+            name: artifact.source_revision.clone(),
+            artifact: Some(tx.make_ref(
+                "artifacts",
+                &reference.id,
+                artifact.r#ref.as_ref().map_or(1, |r| r.revision.max(1)),
+            )),
+            ..Default::default()
+        })
+    }
+
+    pub(super) fn send_with_attachments(
+        tx: &mut Tx,
+        request: &v1::SendWithAttachmentsRequest,
+    ) -> Decision {
+        let send = request.send.as_ref().ok_or_else(invalid)?;
+        let outer_target = request.meta.as_ref().and_then(|m| m.target.clone());
+        if let Some(inner) = send.meta.as_ref()
+            && inner.target.is_some()
+            && inner.target != outer_target
+        {
+            return Err(invalid());
+        }
+        require(request.attachment_refs.len() <= akort_proto::MAX_ATTACHMENTS_PER_ITEM)?;
+        let mut seen = std::collections::HashSet::new();
+        require(
+            request
+                .attachment_refs
+                .iter()
+                .all(|reference| seen.insert(reference.id.as_str())),
+        )?;
+        let attachments = request
+            .attachment_refs
+            .iter()
+            .map(|reference| resolve_attachment(tx, reference))
+            .collect::<Result<Vec<_>, _>>()?;
+        akort_proto::validate_attachments(&attachments).map_err(|_| invalid())?;
+        let effective = v1::SendRequest {
+            meta: request.meta.clone(),
+            message_ref: send.message_ref.clone(),
+        };
+        let accepted = crate::mission::send(tx, &effective)?;
+        if attachments.is_empty() {
+            return Ok(accepted);
+        }
+        let item_id = accepted
+            .result
+            .as_ref()
+            .map(|r| r.id.clone())
+            .ok_or_else(invalid)?;
+        let created_at_ms = tx.now.timestamp_millis().max(0);
+        for (ordinal, attachment) in attachments.iter().enumerate() {
+            tx.sql()
+                .execute(
+                    "INSERT INTO transcript_attachments
+                     (item_id, ordinal, artifact_id, media_type, filename, size_bytes, sha256, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        item_id,
+                        ordinal as i64,
+                        attachment.id,
+                        attachment.media_type,
+                        attachment.name,
+                        i64::try_from(attachment.byte_size).unwrap_or(i64::MAX),
+                        attachment.sha256,
+                        created_at_ms,
+                    ],
+                )
+                .map_err(sql_failed)?;
+        }
+        let mut item = tx
+            .get::<v1::TranscriptItem>(&item_id)
+            .cloned()
+            .ok_or_else(not_found)?;
+        item.attachments = attachments;
+        tx.put(item);
+        Ok(accepted)
+    }
+
+    /// The owner may register any device's slot; a paired device only its own authenticated `device_id`.
+    pub(super) async fn admit_push_token(
+        _daemon: &super::AkortDaemon,
+        actor: &super::Actor,
+        request: &v1::RegisterPushTokenRequest,
+    ) -> Result<(), Rejection> {
+        match actor.kind {
+            crate::authz::ActorKind::Owner => Ok(()),
+            crate::authz::ActorKind::Device if request.device_id == actor.device => Ok(()),
+            _ => Err(issue(v1::IssueCode::PermissionDenied)),
+        }
+    }
+
+    pub(super) fn register_push_token(
+        tx: &mut Tx,
+        request: &v1::RegisterPushTokenRequest,
+        admitted: Result<(), Rejection>,
+    ) -> Decision {
+        admitted?;
+        require(bounded_id(&request.device_id))?;
+        let endpoint = request.endpoint.as_deref().unwrap_or_default();
+        let topic = request.topic.as_deref().unwrap_or_default();
+        require(
+            bounded_text(endpoint, MAX_ENDPOINT_BYTES) && bounded_text(topic, MAX_TOPIC_BYTES),
+        )?;
+        let known_platform = matches!(request.platform.as_str(), "ios" | "android");
+        let result = Some(tx.make_ref("push_tokens", &request.device_id, 1));
+        if request.unregister {
+            require(request.platform.is_empty() || known_platform)?;
+            tx.sql()
+                .execute(
+                    "DELETE FROM push_tokens WHERE device_id = ?1",
+                    params![request.device_id],
+                )
+                .map_err(sql_failed)?;
+            return Ok(Accepted::completed(1, result));
+        }
+        require(
+            known_platform
+                && !request.token.is_empty()
+                && bounded_text(&request.token, MAX_PUSH_TOKEN_BYTES),
+        )?;
+        tx.sql()
+            .execute(
+                "INSERT INTO push_tokens
+                 (device_id, platform, token_ciphertext_or_opaque, endpoint, topic, updated_at, owner_principal)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(device_id) DO UPDATE SET
+                   platform = excluded.platform,
+                   token_ciphertext_or_opaque = excluded.token_ciphertext_or_opaque,
+                   endpoint = excluded.endpoint,
+                   topic = excluded.topic,
+                   updated_at = excluded.updated_at,
+                   owner_principal = excluded.owner_principal",
+                params![
+                    request.device_id,
+                    request.platform,
+                    request.token,
+                    endpoint,
+                    topic,
+                    tx.now.timestamp_millis().max(0),
+                    tx.actor,
+                ],
+            )
+            .map_err(sql_failed)?;
+        Ok(Accepted::completed(1, result))
+    }
+
+    pub(super) fn launch_local_account_login(
+        tx: &mut Tx,
+        request: &v1::LaunchLocalAccountLoginRequest,
+    ) -> Decision {
+        let profile = request.login_profile.as_deref().unwrap_or_default();
+        let callback = request.callback_uri.as_deref().unwrap_or_default();
+        require(
+            bounded_text(&request.source_id, MAX_ID_BYTES)
+                && bounded_text(&request.provider_key, MAX_PROVIDER_KEY_BYTES)
+                && bounded_text(profile, MAX_ID_BYTES)
+                && bounded_text(callback, MAX_CALLBACK_URI_BYTES),
+        )?;
+        require(!request.source_id.is_empty() || !request.provider_key.is_empty())?;
+        require(
+            request.provider_key.is_empty()
+                || akort_proto::ACCOUNT_PROVIDERS.contains(&request.provider_key.as_str()),
+        )?;
+        require(callback.is_empty() || is_valid_callback_uri(callback))?;
+        if !request.source_id.is_empty() {
+            let (provider, source_kind): (String, String) = tx
+                .sql()
+                .query_row(
+                    "SELECT provider, source_kind FROM account_sources WHERE account_id = ?1",
+                    params![request.source_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(sql_failed)?
+                .ok_or_else(not_found)?;
+            require(
+                source_kind == "local"
+                    && (request.provider_key.is_empty() || provider == request.provider_key),
+            )?;
+        }
+        let session_id = tx.next_id("local-login");
+        Ok(Accepted::intent(
+            1,
+            Some(tx.make_ref("local_account_login", &session_id, 1)),
+        ))
+    }
+}
+
+const MAX_UPLOAD_MEDIA_TYPE_BYTES: usize = 256;
+const MAX_UPLOAD_FILENAME_BYTES: usize = 512;
+const MAX_UPLOAD_SCOPE_ID_BYTES: usize = 256;
+
+fn validate_upload(request: &v1::UploadArtifactRequest) -> Result<(), Status> {
+    if request.data.len() as u64 > crate::artifacts::MAX_FETCH_ARTIFACT_BYTES {
+        return Err(Status::resource_exhausted(
+            "artifact exceeds the 16 MiB upload cap",
+        ));
+    }
+    let media_type = &request.media_type;
+    let token =
+        |part: &str| !part.is_empty() && !part.chars().any(|c| c.is_whitespace() || c.is_control());
+    let well_formed = media_type.len() <= MAX_UPLOAD_MEDIA_TYPE_BYTES
+        && media_type
+            .split_once('/')
+            .is_some_and(|(ty, sub)| token(ty) && token(sub) && !sub.contains('/'));
+    if !well_formed {
+        return Err(Status::invalid_argument(
+            "media_type must be a 1..=256 byte type/subtype",
+        ));
+    }
+    if media_type == crate::plan_engine::verify::MANIFEST_MEDIA_TYPE {
+        return Err(Status::invalid_argument(
+            "media_type is reserved for daemon verify manifests",
+        ));
+    }
+    let filename = &request.filename;
+    if !remediation::bounded_text(filename, MAX_UPLOAD_FILENAME_BYTES)
+        || filename.contains(['/', '\\'])
+        || filename.contains("..")
+    {
+        return Err(Status::invalid_argument(
+            "filename must be a <=512 byte bare name",
+        ));
+    }
+    for scope in [&request.thread_id, &request.mission_id] {
+        if scope
+            .as_deref()
+            .is_some_and(|id| !remediation::bounded_text(id, MAX_UPLOAD_SCOPE_ID_BYTES))
+        {
+            return Err(Status::invalid_argument(
+                "thread_id and mission_id must be <=256 non-control bytes",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn pr_change_kind(kind: &str) -> Option<v1::FileChangeKind> {
+    match kind {
+        "added" => Some(v1::FileChangeKind::Added),
+        "modified" => Some(v1::FileChangeKind::Modified),
+        "deleted" => Some(v1::FileChangeKind::Deleted),
+        "renamed" => Some(v1::FileChangeKind::Renamed),
+        _ => None,
+    }
+}
+
+fn sql_u64(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or_default()
+}
+
+fn sql_u32(value: i64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
 macro_rules! commands {
     ($($ty:ident => $decide:path $(, auth |$req:ident, $id:ident| $auth:expr)? $(, canonical $canon:ident)? $(, redact $secret:ident)? $(, validate $check:path)? $(, admit $admit:path => $admitted:path)? $(, settled $settled:path)?;)*) => {
         $(
@@ -613,6 +968,10 @@ commands! {
     CreateMissionRequest => mission::create_mission;
     ArchiveMissionRequest => mission::archive_mission;
     SendRequest => mission::send, auth |_r, _id| CommandAction::AgentControl {
+        queue_item_id: None,
+        allow_thread_fallback: true,
+    };
+    SendWithAttachmentsRequest => remediation::send_with_attachments, auth |_r, _id| CommandAction::AgentControl {
         queue_item_id: None,
         allow_thread_fallback: true,
     };
@@ -798,6 +1157,7 @@ commands! {
     BeginPairingRequest => remote::begin_pairing, auth |_r, _id| CommandAction::OwnerOnly("BeginPairingRequest"), canonical identity;
     PairDeviceRequest => remote::pair_device, auth |_r, _id| CommandAction::OwnerOnly("PairDeviceRequest"), canonical identity;
     RevokeDeviceRequest => remote::revoke_device, auth |_r, _id| CommandAction::OwnerOnly("RevokeDeviceRequest");
+    LaunchLocalAccountLoginRequest => remediation::launch_local_account_login, auth |_r, _id| CommandAction::OwnerOnly("LaunchLocalAccountLoginRequest");
     LinkEnvironmentRequest => remote::link_environment;
     UnlinkEnvironmentRequest => remote::unlink_environment;
     DispatchBranchRequest => mesh::service::dispatch_branch;
@@ -816,6 +1176,43 @@ commands! {
     };
     ForceReleaseRequest => process::force_release, auth |r, _id| if r.confirm_quiesced { CommandAction::OwnerOnly("ForceReleaseRequest") } else { CommandAction::OwnerOrDeviceOnly("ForceReleaseRequest") };
     DeclareResourceRequest => process::declare_resource, auth |_r, _id| CommandAction::DeclareResource;
+}
+
+impl Command for v1::RegisterPushTokenRequest {
+    const METHOD: &'static str = "RegisterPushTokenRequest";
+
+    fn identity(&self, env: &str) -> Result<CommandIdentity, Status> {
+        meta_identity(self.meta.as_ref(), env)
+    }
+
+    fn decide(_tx: &mut Tx, _request: &Self) -> Decision {
+        Err(unsupported())
+    }
+
+    fn auth_action(&self, _identity: &CommandIdentity) -> CommandAction {
+        CommandAction::OwnerOrDeviceOnly(Self::METHOD)
+    }
+
+    /// Relay endpoints can carry capability paths, so they are scrubbed alongside the token.
+    fn ledger_bytes(&self) -> Option<Vec<u8>> {
+        let mut redacted = self.clone();
+        LedgerRedact::redact(&mut redacted.token);
+        LedgerRedact::redact(&mut redacted.endpoint);
+        Some(redacted.encode_to_vec())
+    }
+
+    fn admit<'a>(&'a self, daemon: &'a AkortDaemon, actor: &'a Actor) -> Option<AdmitFuture<'a>> {
+        Some(Box::pin(async move {
+            Box::new(remediation::admit_push_token(daemon, actor, self).await) as Admission
+        }))
+    }
+
+    fn decide_admitted(tx: &mut Tx, request: &Self, admission: Option<Admission>) -> Decision {
+        match admission.and_then(|admission| admission.downcast().ok()) {
+            Some(admitted) => remediation::register_push_token(tx, request, *admitted),
+            None => Err(unsupported()),
+        }
+    }
 }
 
 impl Command for v1::SetAccountStatusRequest {
@@ -1984,6 +2381,256 @@ impl AkortDaemon {
     ) -> Result<crate::artifacts::ArtifactChunkStream, Status> {
         crate::artifacts::fetch_artifact_with_verify_config(self, actor, request, &self.verify)
             .await
+    }
+
+    /// Persists bounded bytes content-addressed, then commits the `Artifact` row `FetchArtifact` serves.
+    pub async fn upload_artifact(
+        &self,
+        actor: &Actor,
+        request: v1::UploadArtifactRequest,
+    ) -> Result<v1::UploadArtifactResponse, Status> {
+        use sha2::{Digest, Sha256};
+
+        self.refuse_while_updating()?;
+        if matches!(actor.kind, ActorKind::Bridge { .. }) {
+            return Err(Status::permission_denied(
+                "UploadArtifact is not available to browser bridges",
+            ));
+        }
+        let non_empty = |id: Option<&String>| id.filter(|id| !id.is_empty()).cloned();
+        let target = request.target.as_ref();
+        let mission_id = match (
+            non_empty(request.mission_id.as_ref()),
+            non_empty(target.and_then(|t| t.mission_id.as_ref())),
+        ) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(Status::invalid_argument(
+                    "mission_id disagrees with target.mission_id",
+                ));
+            }
+            (a, b) => a.or(b),
+        };
+        let thread_id = match (
+            non_empty(request.thread_id.as_ref()),
+            non_empty(target.and_then(|t| t.thread_id.as_ref())),
+        ) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(Status::invalid_argument(
+                    "thread_id disagrees with target.thread_id",
+                ));
+            }
+            (a, b) => a.or(b),
+        };
+        self.read_authorized(
+            actor,
+            ReadScope::Artifacts {
+                artifact_id: None,
+                mission_id,
+            },
+            |_| (),
+        )
+        .await?;
+        if let Some(thread_id) = thread_id {
+            self.read_authorized(
+                actor,
+                ReadScope::Thread {
+                    thread_id: Some(thread_id),
+                },
+                |_| (),
+            )
+            .await?;
+        }
+        validate_upload(&request)?;
+        let v1::UploadArtifactRequest {
+            media_type,
+            filename,
+            data,
+            ..
+        } = request;
+        let sha256 = hex::encode(Sha256::digest(&data));
+        let size_bytes = data.len() as u64;
+        #[cfg(unix)]
+        let chunks: Vec<Vec<u8>> = {
+            let state_dir = self.state_dir().to_path_buf();
+            let stored = tokio::task::spawn_blocking(move || {
+                crate::artifacts::store_artifact_blob(&state_dir, &data)
+            })
+            .await
+            .map_err(|_| Status::internal("artifact write worker aborted"))?
+            .map_err(|error| {
+                tracing::warn!(%error, "artifact upload write failed");
+                Status::internal("artifact write failed")
+            })?;
+            if stored != sha256 {
+                return Err(Status::data_loss("stored artifact digest mismatch"));
+            }
+            Vec::new()
+        };
+        #[cfg(not(unix))]
+        let chunks: Vec<Vec<u8>> = if data.is_empty() {
+            // One empty ordinal-0 chunk, or FetchArtifact would fall through to the (absent) disk store.
+            vec![Vec::new()]
+        } else {
+            data.chunks(akort_proto::MAX_ARTIFACT_CHUNK_BYTES)
+                .map(<[u8]>::to_vec)
+                .collect()
+        };
+        let author_id = actor.principal.clone();
+        let digest = format!("sha256:{sha256}");
+        let artifact_ref = self
+            .host(move |tx| {
+                let artifact_id = tx.next_id("artifact");
+                let artifact_ref = tx.make_ref("artifacts", &artifact_id, 1);
+                for (ordinal, bytes) in chunks.into_iter().enumerate() {
+                    let chunk_id = format!("{artifact_id}/{ordinal}");
+                    tx.put(v1::Chunk {
+                        r#ref: Some(tx.make_ref("chunks", &chunk_id, 1)),
+                        ordinal: ordinal as u64,
+                        digest: hex::encode(Sha256::digest(&bytes)),
+                        data: bytes,
+                    });
+                }
+                tx.put(v1::Artifact {
+                    r#ref: Some(artifact_ref.clone()),
+                    source_revision: filename,
+                    digest,
+                    media_type,
+                    size_bytes,
+                    author_id,
+                });
+                Ok(artifact_ref)
+            })
+            .await?
+            .map_err(crate::error::issue_status)?;
+        Ok(v1::UploadArtifactResponse {
+            artifact_ref: Some(artifact_ref),
+            sha256,
+            size_bytes,
+        })
+    }
+
+    /// `ListChanges` from the `pr_changes` projection, filtered to PRs the caller may see.
+    pub async fn read_pr_changes(
+        &self,
+        actor: &Actor,
+        request: v1::ListChangesRequest,
+    ) -> Result<v1::ListChangesResponse, Status> {
+        let cut = self.cut();
+        let at = cut.cursor();
+        let scope = ReadScope::PullRequests {
+            pr_id: (!request.pr_id.is_empty()).then(|| request.pr_id.clone()),
+        };
+        let actor_for_read = actor.clone();
+        let (rows, page) = self
+            .read_state_and_sql_authorized(actor, scope, move |state, sql| {
+                let viewer = read_viewer(sql, &actor_for_read);
+                let mut stmt = sql.prepare(
+                    "SELECT file_id, pr_id, path, old_path, change_kind, additions, deletions, hunk_count, revision
+                     FROM pr_changes WHERE (?1 = '' OR pr_id = ?1) ORDER BY pr_id, path, file_id",
+                )?;
+                let files = stmt
+                    .query_map(rusqlite::params![request.pr_id], |row| {
+                        Ok(v1::ChangedFile {
+                            r#ref: Some(v1::Ref {
+                                kind: "pr_changes".to_owned(),
+                                id: row.get(0)?,
+                                revision: sql_u64(row.get(8)?),
+                                environment_id: cut.env.clone(),
+                            }),
+                            pr_id: row.get(1)?,
+                            path: row.get(2)?,
+                            old_path: row.get(3)?,
+                            change: pr_change_kind(&row.get::<_, String>(4)?).map(|k| k as i32),
+                            additions: sql_u64(row.get(5)?),
+                            deletions: sql_u64(row.get(6)?),
+                            hunk_count: sql_u64(row.get(7)?),
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut visible: Vec<(String, &v1::ChangedFile)> = files
+                    .iter()
+                    .filter(|file| authz::agent_can_see_pr_id(state, &viewer, &file.pr_id))
+                    .map(|file| {
+                        let id = file.r#ref.as_ref().map_or("", |r| r.id.as_str());
+                        (format!("{}\0{}\0{id}", file.pr_id, file.path), file)
+                    })
+                    .collect();
+                visible.sort_by(|a, b| a.0.cmp(&b.0));
+                let scope = format!("changes:{}", request.pr_id);
+                Ok(crate::paging::page(&cut, request.window.as_ref(), &scope, visible))
+            })
+            .await??;
+        Ok(v1::ListChangesResponse {
+            rows,
+            page: Some(page),
+            at: Some(at),
+        })
+    }
+
+    /// `ListHunks` from the `pr_hunks` projection, filtered to PRs the caller may see.
+    pub async fn read_pr_hunks(
+        &self,
+        actor: &Actor,
+        request: v1::ListHunksRequest,
+    ) -> Result<v1::ListHunksResponse, Status> {
+        let cut = self.cut();
+        let at = cut.cursor();
+        let actor_for_read = actor.clone();
+        let scope = ReadScope::PullRequests { pr_id: None };
+        let (rows, page) = self
+            .read_state_and_sql_authorized(actor, scope, move |state, sql| {
+                let viewer = read_viewer(sql, &actor_for_read);
+                let mut stmt = sql.prepare(
+                    "SELECT hunk_id, file_id, pr_id, ordinal, old_start, old_lines, new_start, new_lines,
+                            body_ref_kind, body_ref_id, revision
+                     FROM pr_hunks WHERE (?1 = '' OR file_id = ?1) ORDER BY file_id, ordinal, hunk_id",
+                )?;
+                let hunks = stmt
+                    .query_map(rusqlite::params![request.file_id], |row| {
+                        let pr_id: String = row.get(2)?;
+                        let body_ref_kind: String = row.get(8)?;
+                        let body_ref_id: String = row.get(9)?;
+                        let hunk = v1::Hunk {
+                            r#ref: Some(v1::Ref {
+                                kind: "pr_hunks".to_owned(),
+                                id: row.get(0)?,
+                                revision: sql_u64(row.get(10)?),
+                                environment_id: cut.env.clone(),
+                            }),
+                            file_id: row.get(1)?,
+                            ordinal: sql_u64(row.get(3)?),
+                            old_start: sql_u32(row.get(4)?),
+                            old_lines: sql_u32(row.get(5)?),
+                            new_start: sql_u32(row.get(6)?),
+                            new_lines: sql_u32(row.get(7)?),
+                            body_ref: (!body_ref_id.is_empty()).then(|| v1::Ref {
+                                kind: body_ref_kind,
+                                id: body_ref_id,
+                                revision: 0,
+                                environment_id: cut.env.clone(),
+                            }),
+                        };
+                        Ok((pr_id, hunk))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut visible: Vec<(String, &v1::Hunk)> = hunks
+                    .iter()
+                    .filter(|(pr_id, _)| authz::agent_can_see_pr_id(state, &viewer, pr_id))
+                    .map(|(_, hunk)| {
+                        let id = hunk.r#ref.as_ref().map_or("", |r| r.id.as_str());
+                        (format!("{}\0{:020}\0{id}", hunk.file_id, hunk.ordinal), hunk)
+                    })
+                    .collect();
+                visible.sort_by(|a, b| a.0.cmp(&b.0));
+                let scope = format!("hunks:{}", request.file_id);
+                Ok(crate::paging::page(&cut, request.window.as_ref(), &scope, visible))
+            })
+            .await??;
+        Ok(v1::ListHunksResponse {
+            rows,
+            page: Some(page),
+            at: Some(at),
+        })
     }
 
     pub async fn invoke_browser_tool(

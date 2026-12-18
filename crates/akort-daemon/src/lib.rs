@@ -81,7 +81,13 @@ pub fn router_with(
         .add_service(EnvironmentServiceServer::from_arc(service.clone()))
         .add_service(SearchServiceServer::from_arc(service.clone()))
         .add_service(DocsServiceServer::from_arc(service.clone()))
-        .add_service(ArtifactServiceServer::from_arc(service.clone()))
+        .add_service(
+            ArtifactServiceServer::from_arc(service.clone())
+                // 16 MiB upload payload + 64 KiB protobuf framing headroom.
+                .max_decoding_message_size(
+                    (artifacts::MAX_FETCH_ARTIFACT_BYTES as usize) + 64 * 1024,
+                ),
+        )
         .add_service(BrowserServiceServer::from_arc(service.clone()))
         .add_service(UpdateServiceServer::from_arc(service.clone()))
         .add_service(mesh)

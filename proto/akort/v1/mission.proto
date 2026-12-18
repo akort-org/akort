@@ -39,6 +39,7 @@ service MissionService {
   rpc CreateMission(CreateMissionRequest) returns (Receipt);
   rpc ArchiveMission(ArchiveMissionRequest) returns (Receipt);
   rpc Send(SendRequest) returns (Receipt);
+  rpc SendWithAttachments(SendWithAttachmentsRequest) returns (Receipt);
   rpc Queue(QueueRequest) returns (Receipt);
   rpc EditQueue(EditQueueRequest) returns (Receipt);
   rpc Steer(SteerRequest) returns (Receipt);
@@ -702,6 +703,13 @@ message ArchiveMissionRequest {
 message SendRequest {
   CommandMeta meta = 1;
   Ref message_ref = 2;
+}
+
+// Wraps SendRequest + attachment refs without altering existing SendRequest struct literals.
+message SendWithAttachmentsRequest {
+  CommandMeta meta = 1;
+  SendRequest send = 2;
+  repeated Ref attachment_refs = 3;
 }
 
 message QueueRequest {
