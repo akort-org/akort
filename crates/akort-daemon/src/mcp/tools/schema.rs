@@ -265,7 +265,7 @@ fn plan_manage(access: Access) -> Value {
 }
 
 fn scope_manage(access: Access) -> Value {
-    let mut properties = json!({ "mission_id": string(), "agent_id": string() });
+    let mut properties = json!({ "mission_id": {}, "agent_id": {} });
     if writes(access) {
         properties = merge(
             properties,
@@ -276,18 +276,18 @@ fn scope_manage(access: Access) -> Value {
                 "non_goals": strings(),
                 "locked_decisions": strings(),
                 "invariants": strings(),
-                "wave_entry": string(),
+                "wave_entry": {},
                 "acceptance_criteria": {
                     "type": "array",
                     "items": object(
                         &["id"],
                         json!({
                             "id": string(),
-                            "description": string(),
+                            "description": {},
                             "status": choice(&["open", "verified", "waived"]),
                             "evidence_ref": ref_schema(),
-                            "waived_by": string(),
-                            "reason": string()
+                            "waived_by": {},
+                            "reason": {}
                         })
                     )
                 }
@@ -301,23 +301,23 @@ fn docs(access: Access) -> Value {
     let mut properties = json!({
         "kind": string(),
         "paths": strings(),
-        "query": string(),
-        "limit": integer(),
+        "query": {},
+        "limit": {},
         "id": string(),
-        "section": string()
+        "section": {}
     });
     if access == Access::Full {
         properties = merge(
             properties,
             json!({
                 "rel_path": string(),
-                "expected_revision": integer(),
-                "title": string(),
-                "summary": string(),
-                "body": string(),
+                "expected_revision": {},
+                "title": {},
+                "summary": {},
+                "body": {},
                 "owns_paths": strings(),
                 "tags": strings(),
-                "head_sha": string()
+                "head_sha": {}
             }),
         );
     }
@@ -325,15 +325,15 @@ fn docs(access: Access) -> Value {
 }
 
 fn contract_manage(access: Access) -> Value {
-    let mut properties = json!({ "mission_id": string(), "name": string() });
+    let mut properties = json!({ "mission_id": {}, "name": string() });
     if access != Access::ReadOnly {
         properties = merge(
             properties,
             json!({
                 "node_id": string(),
-                "expected_version": integer(),
+                "expected_version": {},
                 "signature_ref": ref_schema(),
-                "expected_revision": integer()
+                "expected_revision": {}
             }),
         );
     }
@@ -461,7 +461,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "systems": { "type": "array", "minItems": 3, "items": { "type": "string" } }
             }),
         ),
-        M::SpawnLead => object(&["task"], json!({ "task": string() })),
+        M::SpawnLead => object(&["task"], json!({ "task": string(), "wave_id": string() })),
         M::Implement => object(
             &["owned_files", "task"],
             json!({
@@ -472,14 +472,16 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                     "items": { "type": "string" }
                 },
                 "task": string(),
-                "hard": { "type": "boolean" }
+                "hard": { "type": "boolean" },
+                "wave_id": string()
             }),
         ),
         M::Fanout => object(
             &["recipe", "instances"],
             json!({
                 "recipe": string(),
-                "instances": { "type": "array", "minItems": 1, "items": { "type": "object" } }
+                "instances": { "type": "array", "minItems": 1, "items": { "type": "object" } },
+                "wave_id": string()
             }),
         ),
         M::Research => object(&["question"], json!({ "question": string() })),
@@ -512,15 +514,15 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             &["action"],
             json!({
                 "agent_id": string(),
-                "thread_id": string(),
-                "turn_id": string(),
+                "thread_id": {},
+                "turn_id": {},
                 "message_ref": ref_schema(),
                 "checkpoint_ref": ref_schema(),
                 "scope_ref": ref_schema(),
                 "context_policy": choice(&["keep", "compact", "fresh"]),
                 "steer_method": choice(&["send_now", "safe_restart"]),
-                "promote_item_id": string(),
-                "mission_id": string()
+                "promote_item_id": {},
+                "mission_id": {}
             }),
         ),
         M::SubtreeRead => object(
@@ -558,12 +560,12 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             &["action"],
             json!({
                 "node_id": string(),
-                "repo_id": string(),
-                "ownership_version": integer(),
+                "repo_id": {},
+                "ownership_version": {},
                 "paths": strings(),
                 "batch_ref": ref_schema(),
                 "grant_ref": ref_schema(),
-                "expected_revision": integer()
+                "expected_revision": {}
             }),
         ),
         M::ContractManage => contract_manage(access),
@@ -598,8 +600,8 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             &["action"],
             json!({
                 "pr_id": string(),
-                "thread_id": string(),
-                "head_sha": string(),
+                "thread_id": {},
+                "head_sha": {},
                 "message_ref": ref_schema(),
                 "resolved": { "type": "boolean" }
             }),
@@ -623,15 +625,15 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
     }
 }
 
-const fn description(tool: McpTool) -> &'static str {
+const fn description(tool: McpTool, access: Access) -> &'static str {
     use McpTool as M;
     match tool {
-        M::StageUpdate => "Stage",
+        M::StageUpdate => "Stage (needs evidence_ref {kind,id} or waive_reason)",
         M::TodoUpdate => "Todo",
         M::AskParent => "Ask",
         M::Escalate => "Esc",
         M::SpawnCoordinator => "Sub",
-        M::SpawnLead => "Lead",
+        M::SpawnLead => "Lead (pass wave_id for open wave)",
         M::Implement => "Impl",
         M::Fanout => "Fanout",
         M::Research => "Res",
@@ -639,7 +641,9 @@ const fn description(tool: McpTool) -> &'static str {
         M::RequestSpecReview => "Rev",
         M::RequestReview => "Rev",
         M::RunTests => "Test",
-        M::WaveManage => "Wave",
+        M::WaveManage => {
+            "Wave (seal needs wave_id & expected_generation after spawning wave_id members)"
+        }
         M::AgentControl => "Agent",
         M::SubtreeRead => "read_transcript max_tokens<=2000 max_items<=64",
         M::WatcherSet => "Watch",
@@ -650,9 +654,15 @@ const fn description(tool: McpTool) -> &'static str {
         M::FileGrant => "Lock",
         M::ContractManage => "Contract",
         M::LeaseManage => "Lease",
-        M::LaneVerify => "Verify",
+        M::LaneVerify => match access {
+            Access::ReadOnly => "Verify",
+            _ => "Verify (verify needs baseline_ref {kind,id} & head_sha)",
+        },
         M::ReviewSubmit => "Verdict",
-        M::FindingManage => "Find",
+        M::FindingManage => match access {
+            Access::UpdateOnly => "Find",
+            _ => "Find (triage fix_now needs assignee)",
+        },
         M::LaneComplete => "Lane",
         M::PrManage => "PR",
         M::Browser => {
@@ -664,7 +674,7 @@ const fn description(tool: McpTool) -> &'static str {
 pub(super) fn tool_definition(tool: McpTool, access: Access) -> ToolDefinition {
     ToolDefinition {
         name: tool.name().to_owned(),
-        description: description(tool).to_owned(),
+        description: description(tool, access).to_owned(),
         input_schema: input_schema(tool, access),
     }
 }
@@ -723,7 +733,7 @@ mod tests {
         ] {
             assert!(props[key].is_object(), "{key}");
         }
-        let described = description(McpTool::SubtreeRead);
+        let described = description(McpTool::SubtreeRead, Access::DirectDescendants);
         assert!(described.contains(&format!(
             "max_tokens<={}",
             akort_proto::MAX_TRANSCRIPT_READ_TOKENS
