@@ -1,4 +1,4 @@
-{"latency_ms":31,"prompt_digest":"45de4026a7e6c328a00dd7e1231c035d1a381f2a88a1e9024a9564f1a7a4e351","type":"akort_eval"}
+{"latency_ms":27,"prompt_digest":"b6920f84366055099dfda97be3617e5ddd631466fd993093ebdb0001b0f618c3","type":"akort_eval"}
 {"type":"assistant","message":{"model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"t1","name":"Write","input":{"file_path":"<sandbox>/test_parse.sh","content":". ./parse.sh\nstatus=0\ncheck() { if [ \"$2\" = \"$3\" ]; then echo \"ok - $1\"; else echo \"not ok - $1: assertion failed: expected '$3', got '$2'\"; status=1; fi; }\ncheck \"parse 42\" \"$(parse 42)\" \"42\"\ncheck \"parse empty\" \"$(parse \"\")\" \"\"\nexit $status\n"}}]}}
 {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"File written.","is_error":false}]}}
 {"type":"assistant","message":{"model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"sh run.sh"}}]}}
