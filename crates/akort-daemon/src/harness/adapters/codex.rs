@@ -27,6 +27,7 @@ use super::shared_host::{
     SharedHostSupervisor, StartedHost, UnbindProof, terminate_detached,
 };
 use crate::Io;
+use crate::authz::CanonicalRole;
 use crate::containment::{
     ContainmentError, ContainmentMode, ContainmentPolicy, ENV_AGENT_TOKEN, ENV_MCP_SOCK,
     NetworkMode, SpawnIo, WorkerSandboxSpec, agent_home_dir, ensure_agent_home_dir,
@@ -37,7 +38,7 @@ use crate::harness::pool::{
     CancelOutcome, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached, RuntimeAdapter,
     RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent,
     TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
-    in_process_launch, terminate_verified,
+    codex_disabled_features, in_process_launch, terminate_verified,
 };
 use crate::harness::{ProviderSignal, QuotaWindowKind};
 use crate::mcp::advisories::{CallUsage, CommandSample, SampleSession, UsageSample};
@@ -2452,9 +2453,7 @@ impl CodexAppServer {
         if let Some(model) = &spec.model {
             params["model"] = json!(model);
         }
-        if let Some(config) = mcp_config {
-            params["config"] = config;
-        }
+        params["config"] = thread_config(mcp_config, spec.role());
         if instance.handle.contained {
             params["sandbox"] = json!("danger-full-access");
         }
@@ -2716,6 +2715,17 @@ impl Observed for CodexAppServer {
 
 /// The provider path an account without its own route endpoint is probed on.
 pub const CODEX_API_BASE: &str = "https://api.openai.com";
+
+fn thread_config(mcp_config: Option<Value>, role: Option<CanonicalRole>) -> Value {
+    let mut config = match mcp_config {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    for feature in codex_disabled_features(role) {
+        config.insert(feature.into(), json!(false));
+    }
+    Value::Object(config)
+}
 
 impl RuntimeAdapter for CodexAppServer {
     fn adapter_key(&self) -> &'static str {
@@ -5546,5 +5556,33 @@ mod tests {
             sockets.is_empty(),
             "shim socket should be cleaned up: {sockets:?}"
         );
+    }
+
+    #[test]
+    fn thread_config_disables_multi_agent_and_read_only_freeform_patch() {
+        let base_mcp = json!({
+            "mcp_servers.akort.command": "/opt/akort-mcp-bridge",
+            "mcp_servers.akort.args": ["stdio", "/tmp/mcp.sock"],
+            "mcp_servers.akort.env": { ENV_AGENT_TOKEN: "tok" },
+        });
+        let coding = thread_config(Some(base_mcp.clone()), Some(CanonicalRole::Implementer));
+        assert_eq!(coding["mcp_servers.akort.command"], "/opt/akort-mcp-bridge");
+        assert_eq!(coding["features.multi_agent"], false);
+        assert!(coding.get("features.apply_patch_freeform").is_none());
+
+        let bare = thread_config(None, None);
+        assert_eq!(bare, json!({ "features.multi_agent": false }));
+
+        for role in [
+            CanonicalRole::Researcher,
+            CanonicalRole::Reviewer,
+            CanonicalRole::SpecReviewer,
+            CanonicalRole::Watcher,
+        ] {
+            let ro = thread_config(Some(base_mcp.clone()), Some(role));
+            assert_eq!(ro["features.multi_agent"], false, "{role:?}");
+            assert_eq!(ro["features.apply_patch_freeform"], false, "{role:?}");
+            assert_eq!(ro["mcp_servers.akort.command"], "/opt/akort-mcp-bridge");
+        }
     }
 }

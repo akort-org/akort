@@ -2275,6 +2275,7 @@ impl McpRig {
                     "mcp_servers.akort.command": self.bridge.display().to_string(),
                     "mcp_servers.akort.args": ["stdio", self.endpoint()],
                     "mcp_servers.akort.env": { ENV_AGENT_TOKEN: self.bearer },
+                    "features.multi_agent": false,
                 }),
                 "{method}"
             );

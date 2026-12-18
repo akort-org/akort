@@ -32,7 +32,7 @@ use crate::harness::pool::{
     LaunchSpec, PoolError, Prepared, QuotaWindowSample, ReattachRefused, Reattached,
     RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
     ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
-    TurnRequest, redact_bearers, terminate_verified,
+    TurnRequest, claude_disallowed_tools_arg, redact_bearers, terminate_verified,
 };
 use crate::harness::{ProviderSignal, QuotaWindowKind};
 use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
@@ -1290,6 +1290,10 @@ fn launch_args(
     .map(str::to_owned)
     .into();
     args.push(mcp_config.to_string());
+    args.extend([
+        "--disallowedTools".to_owned(),
+        claude_disallowed_tools_arg(spec.role()),
+    ]);
     if let Some(model) = &spec.model {
         args.extend(["--model".to_owned(), model.clone()]);
     }
@@ -2938,5 +2942,73 @@ mod tests {
         let seen = std::fs::read_to_string(worktree.join("claude-env"))
             .expect("fake claude recorded CLAUDE_CONFIG_DIR");
         assert_eq!(seen.trim(), home_str);
+    }
+
+    #[test]
+    fn launch_args_suppress_competing_tools_and_writes_on_read_only_roles() {
+        use crate::authz::CanonicalRole;
+
+        let config = ClaudeConfig::default();
+        let bridge = McpBridge {
+            command: "/opt/akort-mcp-bridge".into(),
+            args: vec!["stdio".into()],
+        };
+        let sock = Path::new("/tmp/mcp.sock");
+        let disallowed = |spec: &LaunchSpec| -> Vec<String> {
+            let args = launch_args(&config, &bridge, sock, spec, None, "sess-1");
+            let pos = args
+                .iter()
+                .position(|arg| arg == "--disallowedTools")
+                .expect("--disallowedTools present");
+            args[pos + 1]
+                .split(',')
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+
+        for spec in [
+            LaunchSpec::default(),
+            LaunchSpec::default().with_role(CanonicalRole::Implementer),
+            LaunchSpec::default().with_role(CanonicalRole::HighReasoningImplementer),
+            LaunchSpec::default().with_role(CanonicalRole::Lead),
+        ] {
+            let list = disallowed(&spec);
+            for blocked in ["Agent", "Task", "TodoWrite", "EnterPlanMode", "TeamCreate"] {
+                assert!(list.iter().any(|t| t == blocked), "missing {blocked}");
+            }
+            for kept in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "Read"] {
+                assert!(!list.iter().any(|t| t == kept), "unexpected {kept}");
+            }
+        }
+
+        for role in [
+            CanonicalRole::Researcher,
+            CanonicalRole::Reviewer,
+            CanonicalRole::SpecReviewer,
+            CanonicalRole::Watcher,
+        ] {
+            let list = disallowed(&LaunchSpec::default().with_role(role));
+            for blocked in [
+                "Agent",
+                "Task",
+                "TodoWrite",
+                "EnterPlanMode",
+                "Edit",
+                "Write",
+                "MultiEdit",
+                "NotebookEdit",
+            ] {
+                assert!(
+                    list.iter().any(|t| t == blocked),
+                    "{role:?} missing {blocked}"
+                );
+            }
+            for kept in ["Read", "Grep", "Glob", "Bash"] {
+                assert!(
+                    !list.iter().any(|t| t == kept),
+                    "{role:?} unexpectedly blocked {kept}"
+                );
+            }
+        }
     }
 }

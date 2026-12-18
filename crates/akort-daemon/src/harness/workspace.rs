@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use akort_proto::v1;
 
 use super::pool::{LaunchSpec, SessionKey};
+use crate::authz::CanonicalRole;
 use crate::docs::REPO_BINDING_KIND;
 use crate::state::DaemonState;
 
@@ -143,7 +144,7 @@ pub trait LaunchSpecSource: Send + Sync {
     ) -> Result<LaunchSpec, WorkspaceError>;
 }
 
-/// cwd from the agent's project workspace; model from the live pin's route when set.
+/// cwd from the agent's project workspace; model from the live pin's route and role from the agent row when set.
 impl LaunchSpecSource for WorkspaceResolver {
     fn launch_spec(
         &self,
@@ -155,11 +156,18 @@ impl LaunchSpecSource for WorkspaceResolver {
             .and_then(|pin| pin.route.as_ref())
             .map(|route| route.model_key.clone())
             .filter(|model| !model.trim().is_empty());
-        Ok(LaunchSpec {
+        let mut spec = LaunchSpec {
             cwd: self.resolve_agent(state, &key.agent_id)?,
             model,
             ..LaunchSpec::default()
-        })
+        };
+        if let Some(role) = state
+            .get::<v1::Agent>(&key.agent_id)
+            .and_then(|agent| CanonicalRole::parse(&agent.role_key))
+        {
+            spec = spec.with_role(role);
+        }
+        Ok(spec)
     }
 }
 
@@ -309,6 +317,59 @@ mod tests {
                 .unwrap();
             assert_eq!(spec.cwd, std::fs::canonicalize(&ws).unwrap());
             assert_eq!(spec.model, expected);
+        }
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn launch_spec_populates_role_from_canonical_agent_row() {
+        use std::sync::Arc;
+
+        use crate::clock::ManualClock;
+        use crate::daemon::{AkortDaemon, DaemonConfig};
+        use crate::fixture::at;
+
+        let dir = TempDir::new("workspace-role");
+        let ws = dir.0.join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(dir.0.join("state"))
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .unwrap();
+        let (agent_id, workspace_id) = daemon.read(|state| {
+            state
+                .rows::<v1::Agent>()
+                .keys()
+                .find_map(|id| Some((id.clone(), agent_workspace_id(state, id)?)))
+                .expect("atlas seed has an agent with a project workspace")
+        });
+        let resolver = WorkspaceResolver::new([(workspace_id, ws)]).unwrap();
+        let key = SessionKey {
+            agent_id: agent_id.clone(),
+            harness_key: "h".into(),
+            provider_key: "h".into(),
+            account_key: "a".into(),
+        };
+        for (role_key, expected) in [
+            ("researcher", Some(CanonicalRole::Researcher)),
+            ("implementer", Some(CanonicalRole::Implementer)),
+            ("custom-unmapped", None),
+        ] {
+            let (id, role_key) = (agent_id.clone(), role_key.to_owned());
+            crate::harness::session_store::write(&daemon, move |tx| {
+                let mut agent = tx.get::<v1::Agent>(&id).cloned().unwrap();
+                agent.role_key = role_key;
+                tx.put(agent);
+                Ok(())
+            })
+            .await
+            .unwrap();
+            let spec = daemon
+                .read(|state| resolver.launch_spec(state, &key))
+                .unwrap();
+            assert_eq!(spec.role(), expected);
         }
         daemon.shutdown();
     }

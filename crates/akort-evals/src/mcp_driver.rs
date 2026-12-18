@@ -10,6 +10,7 @@ use std::time::Duration;
 use akort_daemon::authz::CanonicalRole;
 use akort_daemon::docs;
 use akort_daemon::fixture::ids;
+use akort_daemon::harness::pool::claude_disallowed_tools_arg;
 use akort_daemon::mcp::{
     ExternalMcpPool, McpGateway, McpTokenAuthority, MintTokenSpec, serve_mcp_tcp_with_shutdown,
 };
@@ -945,6 +946,20 @@ impl ClaudeMcpAgent {
         }
     }
 
+    fn turn_args(&self, req: &ProviderRequest, mcp_config_path: &Path, turn: usize) -> Vec<String> {
+        let mut args = claude_print_args(&req.model, &req.system, "json");
+        args.extend(["--tools", ""].map(str::to_owned));
+        args.extend([
+            "--disallowedTools".to_owned(),
+            claude_disallowed_tools_arg(None),
+        ]);
+        args.push("--mcp-config".to_owned());
+        args.push(mcp_config_path.display().to_string());
+        args.extend(["--allowedTools", "mcp__akort"].map(str::to_owned));
+        args.extend(self.session_args(turn));
+        args
+    }
+
     fn record_assistant_text(&self, turn: usize, text: String) {
         let mut texts = self.assistant_texts.lock().expect("assistant_texts lock");
         if turn == 0 {
@@ -981,12 +996,7 @@ impl McpAgent for ClaudeMcpAgent {
             let redactor = Redactor::from_env().with_secret(endpoint.bearer());
             let config =
                 McpConfigFile::write(endpoint).map_err(|e| format!("write mcp config: {e}"))?;
-            let mut args = claude_print_args(&req.model, &req.system, "json");
-            args.extend(["--tools", ""].map(str::to_owned));
-            args.push("--mcp-config".to_owned());
-            args.push(config.path().display().to_string());
-            args.extend(["--allowedTools", "mcp__akort"].map(str::to_owned));
-            args.extend(self.session_args(turn));
+            let args = self.turn_args(req, config.path(), turn);
             let (stdout, latency_ms) =
                 run_claude(&self.binary, &args, &req.prompt, &redactor, None)
                     .await
@@ -1234,5 +1244,32 @@ mod tests {
         agent.record_assistant_text(1, String::new());
         assert_eq!(agent.assistant_text(0).as_deref(), Some("fresh turn 0"));
         assert_eq!(agent.assistant_text(1), None);
+    }
+
+    #[test]
+    fn claude_mcp_agent_turn_args_strip_builtin_and_competing_tools() {
+        let agent = ClaudeMcpAgent::new("/nonexistent/claude");
+        let req = ProviderRequest {
+            case_id: "test-case".into(),
+            model: "claude-haiku-5-5".into(),
+            system: "sys".into(),
+            prompt: "hi".into(),
+        };
+        let args = agent.turn_args(&req, Path::new("/tmp/mcp.json"), 0);
+        let flag = |name: &str| {
+            args.iter()
+                .position(|arg| arg == name)
+                .and_then(|idx| args.get(idx + 1))
+                .map(String::as_str)
+        };
+        assert_eq!(flag("--tools"), Some(""));
+        assert_eq!(
+            flag("--disallowedTools"),
+            Some(claude_disallowed_tools_arg(None).as_str())
+        );
+        assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
+        assert_eq!(flag("--mcp-config"), Some("/tmp/mcp.json"));
+        assert_eq!(flag("--allowedTools"), Some("mcp__akort"));
+        assert!(flag("--session-id").is_some());
     }
 }
