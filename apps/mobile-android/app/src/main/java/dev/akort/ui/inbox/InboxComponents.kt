@@ -58,7 +58,7 @@ data class InboxActions(
     val onEditOutboxEntry: (String, String) -> Unit = { _, _ -> },
     val onCancelOutboxEntry: (String) -> Unit = {},
     val onFlushOutbox: () -> Unit = {},
-    val onFetchRetiredIntents: suspend (String) -> List<PendingOutboxItem> = { emptyList() },
+    val onFetchRetiredIntents: suspend (String) -> Result<List<PendingOutboxItem>> = { Result.success(emptyList()) },
     val onDiscardRetiredIntents: (String, List<String>) -> Unit = { _, _ -> }
 ) {
     companion object {
@@ -168,28 +168,36 @@ fun InboxSectionHeader(title: String) {
 internal fun RetiredIntentsDiscardControl(
     envId: String,
     buttonTag: String,
-    onFetchRetiredIntents: suspend (String) -> List<PendingOutboxItem>,
+    onFetchRetiredIntents: suspend (String) -> Result<List<PendingOutboxItem>>,
     onDiscardRetiredIntents: (String, List<String>) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     var fetched by remember { mutableStateOf<List<PendingOutboxItem>?>(null) }
+    var fetchError by remember { mutableStateOf<String?>(null) }
     var isLoading by remember { mutableStateOf(false) }
 
-    Button(
-        onClick = {
-            isLoading = true
-            scope.launch {
-                val items = try {
-                    onFetchRetiredIntents(envId)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Throwable) {
-                    emptyList()
-                }
-                fetched = items
-                isLoading = false
+    fun loadRetiredIntents() {
+        isLoading = true
+        fetchError = null
+        fetched = null
+        scope.launch {
+            val result = try {
+                onFetchRetiredIntents(envId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                Result.failure(error)
             }
-        },
+            isLoading = false
+            result.fold(
+                onSuccess = { items -> fetched = items },
+                onFailure = { error -> fetchError = error.message ?: error::class.simpleName }
+            )
+        }
+    }
+
+    Button(
+        onClick = { loadRetiredIntents() },
         enabled = !isLoading,
         modifier = Modifier
             .fillMaxWidth()
@@ -202,6 +210,45 @@ internal fun RetiredIntentsDiscardControl(
         shape = RoundedCornerShape(10.dp)
     ) {
         Text(stringResource(R.string.inbox_retired_discard_action))
+    }
+
+    fetchError?.let { message ->
+        AlertDialog(
+            onDismissRequest = { fetchError = null },
+            containerColor = AkortColors.Palette,
+            title = {
+                Text(
+                    text = stringResource(R.string.inbox_retired_discard_dialog_title, envId),
+                    color = AkortColors.Ink
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.inbox_retired_fetch_failed, message),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = AkortColors.Body,
+                    modifier = Modifier.testTag("${buttonTag}_error")
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { fetchError = null }) {
+                    Text(stringResource(R.string.common_cancel), color = AkortColors.Muted)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { loadRetiredIntents() },
+                    enabled = !isLoading,
+                    modifier = Modifier.testTag("${buttonTag}_retry"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AkortColors.Primary,
+                        contentColor = AkortColors.OnPrimary
+                    )
+                ) {
+                    Text(stringResource(R.string.inbox_retired_retry))
+                }
+            }
+        )
     }
 
     fetched?.let { items ->

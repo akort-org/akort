@@ -82,7 +82,7 @@ data class SettingsActions(
     val onCancelUpdate: (String?) -> Unit = {},
     val onSaveUpdatePolicy: (UpdatePolicyRecord) -> Unit = {},
     val onRefreshHarnessCapabilities: (String) -> Unit = {},
-    val onFetchRetiredIntents: suspend (String) -> List<PendingOutboxItem> = { emptyList() },
+    val onFetchRetiredIntents: suspend (String) -> Result<List<PendingOutboxItem>> = { Result.success(emptyList()) },
     val onDiscardRetiredIntents: (String, List<String>) -> Unit = { _, _ -> }
 ) {
     companion object {
@@ -277,7 +277,7 @@ fun PairedHostCard(
     onDisableTunnel: (String) -> Unit,
     onSetRouteOrder: (String, List<RouteMode>) -> Unit,
     onRequestForget: (PairedHostRecord) -> Unit,
-    onFetchRetiredIntents: suspend (String) -> List<PendingOutboxItem> = { emptyList() },
+    onFetchRetiredIntents: suspend (String) -> Result<List<PendingOutboxItem>> = { Result.success(emptyList()) },
     onDiscardRetiredIntents: (String, List<String>) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {

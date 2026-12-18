@@ -29,10 +29,12 @@ targets:
         excludes:
           - "**/*.md"
           - "**/*.xcstrings"
-    resources:
       - path: Akort/Localizable.xcstrings
+        buildPhase: resources
       - path: Akort/Chat.xcstrings
+        buildPhase: resources
       - path: Akort/Inbox.xcstrings
+        buildPhase: resources
     dependencies:
       - target: AkortMobileFFI
     settings:
@@ -43,11 +45,14 @@ targets:
         SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift"
         HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift"
         OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFIFFI.modulemap"
-        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios-sim/release $(SRCROOT)/../../target/aarch64-apple-ios-sim/debug"
-        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios/release $(SRCROOT)/../../target/aarch64-apple-ios/debug"
       configs:
         Debug:
           ENABLE_TESTABILITY: true
+          "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios-sim/debug $(SRCROOT)/../../target/aarch64-apple-ios-sim/release"
+          "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios/debug $(SRCROOT)/../../target/aarch64-apple-ios/release"
+        Release:
+          "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios-sim/release"
+          "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios/release"
 
   AkortMobileFFI:
     type: library.static

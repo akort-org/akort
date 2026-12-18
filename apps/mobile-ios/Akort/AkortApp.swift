@@ -40,7 +40,7 @@ public struct AkortApp: App {
                 deviceId: deviceId,
                 principalId: principalId,
                 deviceLabel: envString("AKORT_DEVICE_LABEL") ?? "Akort iOS",
-                initialEnvId: envString("AKORT_ENVIRONMENT_ID")
+                initialEnvId: envString("AKORT_INITIAL_ENV_ID") ?? envString("AKORT_ENVIRONMENT_ID")
             ) {
                 return AkortMobileStore(client: client)
             }

@@ -291,6 +291,29 @@ public enum InertRichMediaParser {
     public static let maxBlockedNoticesPerMessage: Int = 8
     public static let maxInertLinksPerMessage: Int = 32
 
+    private static let maxCacheEntries = 256
+
+    @MainActor
+    private static var parseCache: [String: [InertContentBlock]] = [:]
+
+    @MainActor
+    private static var parseCacheOrder: [String] = []
+
+    @MainActor
+    public static func cachedParse(_ raw: String) -> [InertContentBlock] {
+        if let cached = parseCache[raw] {
+            return cached
+        }
+        let blocks = parse(raw)
+        parseCache[raw] = blocks
+        parseCacheOrder.append(raw)
+        if parseCacheOrder.count > maxCacheEntries {
+            let evicted = parseCacheOrder.removeFirst()
+            parseCache.removeValue(forKey: evicted)
+        }
+        return blocks
+    }
+
     public static func parse(_ raw: String) -> [InertContentBlock] {
         let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -991,6 +1014,7 @@ public enum InertArtifactImageDecoder {
     }
 }
 
+@MainActor
 public struct InertRichContentView: View {
     public let markdown: String
 
@@ -999,7 +1023,7 @@ public struct InertRichContentView: View {
 
     public init(markdown: String) {
         self.markdown = markdown
-        _cachedBlocks = State(initialValue: InertRichMediaParser.parse(markdown))
+        _cachedBlocks = State(initialValue: InertRichMediaParser.cachedParse(markdown))
     }
 
     public var body: some View {
@@ -1120,7 +1144,7 @@ public struct InertRichContentView: View {
             }
         }
         .onChange(of: markdown) { _, newValue in
-            cachedBlocks = InertRichMediaParser.parse(newValue)
+            cachedBlocks = InertRichMediaParser.cachedParse(newValue)
         }
     }
 

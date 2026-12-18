@@ -2359,6 +2359,7 @@ class AkortMobileViewModel(
     private var snapshotRefreshPending = false
     private val snapshotRefreshMutex = kotlinx.coroutines.sync.Mutex()
     private val recoveryGroupKeys = mutableMapOf<String, String>()
+    private var activeMissionTreeId: String? = null
 
     init {
         viewModelScope.launch { bootstrap() }
@@ -2482,7 +2483,10 @@ class AkortMobileViewModel(
         val firstMission = missions.firstOrNull()
         if (firstMission != null) {
             client.openMissionTree(firstMission.id)
+            activeMissionTreeId = firstMission.id
             client.openThreadTranscript(firstMission.rootThreadId)
+        } else {
+            activeMissionTreeId = null
         }
         val needsYou = client.fetchNeedsYou()
         val machines = client.fetchMachines()
@@ -2774,6 +2778,7 @@ class AkortMobileViewModel(
     fun connectHost(envId: String) {
         launchAction {
             if (!client.connectHost(envId)) throw IllegalStateException("Could not connect to host $envId")
+            activeMissionTreeId = null
             recoveryGroupKeys.clear()
             _uiState.update { it.copy(fallbackPolicy = null) }
             subscribeToSnapshots()
@@ -2783,6 +2788,11 @@ class AkortMobileViewModel(
 
     fun openMissionTree(missionId: String) {
         launchAction {
+            val previous = activeMissionTreeId
+            if (previous != null && previous != missionId) {
+                client.closeMissionTree(previous)
+            }
+            activeMissionTreeId = missionId
             client.openMissionTree(missionId)
             val nodes = client.fetchTreeNodes(missionId)
             _uiState.update { it.copy(treeNodes = nodes) }
@@ -2790,6 +2800,9 @@ class AkortMobileViewModel(
     }
 
     fun closeMissionTree(missionId: String) {
+        if (activeMissionTreeId == missionId) {
+            activeMissionTreeId = null
+        }
         launchAction { client.closeMissionTree(missionId) }
     }
 
@@ -3316,8 +3329,14 @@ class AkortMobileViewModel(
         }
     }
 
-    suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> =
-        client.fetchRetiredIntents(envId)
+    suspend fun fetchRetiredIntents(envId: String): Result<List<PendingOutboxItem>> = try {
+        Result.success(client.fetchRetiredIntents(envId))
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (error: Throwable) {
+        reportBridgeError(error)
+        Result.failure(error)
+    }
 
     private fun applyHostModes(envId: String, modes: HostModesRecord) {
         _uiState.update { state ->

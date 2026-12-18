@@ -1875,7 +1875,7 @@ public protocol AkortMobileClient: Sendable {
     func enableDirectPublic(envId: String, endpoint: String, allowedCidrs: [String], riskAcknowledged: Bool) async -> HostModesRecord?
     func disableDirectPublic(envId: String) async -> HostModesRecord?
     func setRouteOrder(envId: String, order: [RouteMode]) async -> HostModesRecord?
-    func fetchRetiredIntents(envId: String) async -> [PendingOutboxItem]
+    func fetchRetiredIntents(envId: String) async throws -> [PendingOutboxItem]
     func discardRetiredIntents(envId: String, clientRequestIds: [String]) async -> UInt64
 }
 
@@ -3522,7 +3522,7 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
         return modes
     }
 
-    public func fetchRetiredIntents(envId: String) async -> [PendingOutboxItem] {
+    public func fetchRetiredIntents(envId: String) async throws -> [PendingOutboxItem] {
         retiredIntentsByEnv[envId] ?? []
     }
 
@@ -4500,8 +4500,8 @@ public final class AkortMobileStore {
         syncDiagnostics()
     }
 
-    public func fetchRetiredIntents(envId: String) async -> [PendingOutboxItem] {
-        await client.fetchRetiredIntents(envId: envId)
+    public func fetchRetiredIntents(envId: String) async throws -> [PendingOutboxItem] {
+        try await client.fetchRetiredIntents(envId: envId)
     }
 
     public var selectedDesignGate: DesignGateRecord? {
@@ -6667,12 +6667,20 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
         return modes.map(mapHostModes)
     }
 
-    public func fetchRetiredIntents(envId: String) async -> [PendingOutboxItem] {
-        guard let hosts else { return [] }
-        let entries = perform {
-            try hosts.retiredIntents(envId: envId)
+    public func fetchRetiredIntents(envId: String) async throws -> [PendingOutboxItem] {
+        guard let hosts else {
+            let message = String(localized: "No paired hosts are available on this device.")
+            recordMessage(message)
+            throw AkortBridgeError.bridgeFailure(message: message)
         }
-        return entries?.map(mapOutbox) ?? []
+        do {
+            let entries = try hosts.retiredIntents(envId: envId)
+            clearError()
+            return entries.map(mapOutbox)
+        } catch {
+            record(error)
+            throw error
+        }
     }
 
     public func discardRetiredIntents(envId: String, clientRequestIds: [String]) async -> UInt64 {

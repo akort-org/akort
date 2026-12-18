@@ -73,10 +73,25 @@ fun TreeOutlineScreen(
     onWaiveDesignGate: ((nodeId: String, reviewedStructuralRevision: Long, reason: String) -> Unit)? = null,
     onOpenMissionTree: ((missionId: String) -> Unit)? = null,
     onStopAgent: ((agentId: String) -> Unit)? = null,
-    onSteerAgent: ((agentId: String) -> Unit)? = null
+    onSteerAgent: ((agentId: String) -> Unit)? = null,
+    focusedNodeId: String? = null,
+    onConsumeFocusedNode: (() -> Unit)? = null
 ) {
     var selectedNodeId by rememberSaveable { mutableStateOf<String?>(null) }
     var breadcrumbAnchorId by rememberSaveable { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(focusedNodeId, state.treeNodes) {
+        if (focusedNodeId != null) {
+            selectedNodeId = focusedNodeId
+            val node = state.treeNodes.firstOrNull { it.id == focusedNodeId }
+            if (node != null) {
+                if (node.depth >= AkortDimens.TreeMaxVisibleDepth) {
+                    breadcrumbAnchorId = node.parentId ?: node.id
+                }
+                onConsumeFocusedNode?.invoke()
+            }
+        }
+    }
 
     val selectedNode = state.treeNodes.firstOrNull { it.id == selectedNodeId }
     val currentMissionId = state.treeNodes.firstOrNull()?.missionId

@@ -64,4 +64,6 @@
     <string name="inbox_retired_discard_summary">%1$d retired intents will be permanently removed from this device.</string>
     <string name="inbox_retired_discard_item_thread">Thread: %1$s</string>
     <string name="inbox_retired_discard_confirm">Discard retired intents</string>
+    <string name="inbox_retired_fetch_failed">Failed to load retired intents: %1$s</string>
+    <string name="inbox_retired_retry">Retry</string>
 </resources>

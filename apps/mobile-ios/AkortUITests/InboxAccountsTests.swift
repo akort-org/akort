@@ -174,18 +174,18 @@ final class InboxAccountsTests: XCTestCase {
         let store = AkortMobileStore(client: client)
         await store.bootstrap()
 
-        let fetched = await client.fetchRetiredIntents(envId: "env-north")
+        let fetched = try await client.fetchRetiredIntents(envId: "env-north")
         XCTAssertEqual(fetched.count, 2)
         XCTAssertEqual(Set(fetched.map(\.clientRequestId)).count, 2)
         XCTAssertTrue(fetched.allSatisfy { $0.environmentId == "env-north" })
 
-        let storeFetched = await store.fetchRetiredIntents(envId: "env-north")
+        let storeFetched = try await store.fetchRetiredIntents(envId: "env-north")
         XCTAssertEqual(storeFetched.map(\.clientRequestId), fetched.map(\.clientRequestId))
 
         // Empty id list discards none, matching FFI semantics.
         let removedEmpty = await client.discardRetiredIntents(envId: "env-north", clientRequestIds: [])
         XCTAssertEqual(removedEmpty, 0)
-        let afterEmpty = await client.fetchRetiredIntents(envId: "env-north")
+        let afterEmpty = try await client.fetchRetiredIntents(envId: "env-north")
         XCTAssertEqual(afterEmpty.count, 2)
         let hostBefore = try XCTUnwrap(store.pairedHosts.first { $0.envId == "env-north" })
         XCTAssertGreaterThan(hostBefore.retiredIntentCount, 0)
@@ -196,7 +196,7 @@ final class InboxAccountsTests: XCTestCase {
         let firstId = fetched[0].clientRequestId
         let removedPartial = await client.discardRetiredIntents(envId: "env-north", clientRequestIds: [firstId])
         XCTAssertEqual(removedPartial, 1)
-        let remainingAfterPartial = await client.fetchRetiredIntents(envId: "env-north")
+        let remainingAfterPartial = try await client.fetchRetiredIntents(envId: "env-north")
         XCTAssertEqual(remainingAfterPartial.count, 1)
         XCTAssertNotEqual(remainingAfterPartial.first?.clientRequestId, firstId)
 
@@ -204,7 +204,7 @@ final class InboxAccountsTests: XCTestCase {
             envId: "env-north",
             clientRequestIds: storeFetched.map(\.clientRequestId)
         )
-        let remainingFinal = await client.fetchRetiredIntents(envId: "env-north")
+        let remainingFinal = try await client.fetchRetiredIntents(envId: "env-north")
         XCTAssertTrue(remainingFinal.isEmpty)
         let hostAfter = try XCTUnwrap(store.pairedHosts.first { $0.envId == "env-north" })
         XCTAssertEqual(hostAfter.retiredIntentCount, 0)

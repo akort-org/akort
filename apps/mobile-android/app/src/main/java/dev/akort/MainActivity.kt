@@ -76,6 +76,7 @@ fun AkortAppShell(viewModel: AkortMobileViewModel) {
     var currentTab by rememberSaveable { mutableStateOf(RootTab.Missions) }
     var activeThreadMissionId by rememberSaveable { mutableStateOf<String?>(null) }
     var activeThreadId by rememberSaveable { mutableStateOf<String?>(null) }
+    var focusedTreeNodeId by rememberSaveable { mutableStateOf<String?>(null) }
     var showAccounts by rememberSaveable { mutableStateOf(false) }
 
     val activeThreadMission = state.missions.firstOrNull { it.id == activeThreadMissionId }
@@ -166,7 +167,8 @@ fun AkortAppShell(viewModel: AkortMobileViewModel) {
                     onFetchArtifact = { artifactId, expectedSha256, maxBytes ->
                         viewModel.fetchArtifact(artifactId, expectedSha256, maxBytes)
                     },
-                    onOpenSubtree = { _ ->
+                    onOpenSubtree = { nodeId ->
+                        focusedTreeNodeId = nodeId
                         activeThreadMissionId = null
                         activeThreadId = null
                         viewModel.openMissionTree(activeThreadMission.id)
@@ -235,7 +237,9 @@ fun AkortAppShell(viewModel: AkortMobileViewModel) {
                         onApproveDesign = viewModel::approveDesign,
                         onReviseDesign = viewModel::reviseDesign,
                         onWaiveDesignGate = viewModel::waiveDesignGate,
-                        onOpenMissionTree = viewModel::openMissionTree
+                        onOpenMissionTree = viewModel::openMissionTree,
+                        focusedNodeId = focusedTreeNodeId,
+                        onConsumeFocusedNode = { focusedTreeNodeId = null }
                     )
 
                     RootTab.NeedsYou -> InboxScreen(
