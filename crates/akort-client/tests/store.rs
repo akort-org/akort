@@ -649,3 +649,3496 @@ async fn store_fetches_and_caches_the_mission_roi_summary() {
     assert_eq!(store.snapshot().roi_summaries.len(), 1);
     store.close();
 }
+
+mod wave4 {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    use akort_client::shadow::atlas::*;
+    use akort_client::{
+        AkortClient, AkortStore, ArtifactStream, ClientError, Collection, Command, ConnectionState,
+        DeviceScope, DeviceStorage, Inbound, InterestPhase, InterestSpec, LocalBatch, LocalState,
+        MemoryDeviceStorage, PendingIntent, Rpc, ShadowBackend, StoreSnapshot, v1,
+    };
+    use parking_lot::Mutex;
+    use prost::Message;
+    use tokio::sync::{mpsc, oneshot, watch};
+    use tokio_stream::StreamExt;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    use crate::common::{DEVICE, phase, scope, target, until, within};
+
+    fn live(snapshot: &StoreSnapshot, interest: &str) -> bool {
+        snapshot
+            .interest(interest)
+            .is_some_and(|i| i.phase == InterestPhase::Live && i.applied_cursor.is_some())
+    }
+
+    #[derive(Default)]
+    struct MockResponses {
+        list_account_sources: Option<Result<v1::ListAccountSourcesResponse, ClientError>>,
+        list_imports: Option<Result<v1::ListImportsResponse, ClientError>>,
+        list_import_items: Option<Result<v1::ListImportItemsResponse, ClientError>>,
+        list_review_guide: Option<Result<v1::ListReviewGuideResponse, ClientError>>,
+        list_thread_read_grants: Option<Result<v1::ListThreadReadGrantsResponse, ClientError>>,
+        list_tab_bindings: Option<Result<v1::ListTabBindingsResponse, ClientError>>,
+        get_update_status: Option<Result<v1::UpdateStatus, ClientError>>,
+        get_model_approval_policy: Option<Result<v1::ModelApprovalPolicy, ClientError>>,
+        list_transcript: Option<Result<v1::ListTranscriptResponse, ClientError>>,
+        lane_inspect: Option<Result<v1::LaneInspection, ClientError>>,
+        get_design_gate: Option<Result<v1::DesignGate, ClientError>>,
+        fetch_artifact: Option<Vec<v1::ArtifactChunk>>,
+    }
+
+    struct MockState {
+        calls: Mutex<Vec<(String, Vec<u8>)>>,
+        subscribes: Mutex<Vec<v1::SubscribeRequest>>,
+        acks: Mutex<Vec<v1::AckFrame>>,
+        subscribe_count: watch::Sender<usize>,
+        hold_next: Mutex<Option<oneshot::Receiver<()>>>,
+        silent_resubscribe: AtomicBool,
+        responses: Mutex<MockResponses>,
+        fetch_calls: AtomicUsize,
+        call_seq: watch::Sender<usize>,
+        read_holds: Mutex<Vec<(String, oneshot::Receiver<()>)>>,
+        page_size: AtomicUsize,
+        events: Mutex<Option<mpsc::Sender<Result<v1::ServerFrame, ClientError>>>>,
+        cursor: AtomicU64,
+    }
+
+    impl Default for MockState {
+        fn default() -> Self {
+            let (subscribe_count, _) = watch::channel(0);
+            let (call_seq, _) = watch::channel(0);
+            Self {
+                calls: Mutex::new(Vec::new()),
+                subscribes: Mutex::new(Vec::new()),
+                acks: Mutex::new(Vec::new()),
+                subscribe_count,
+                hold_next: Mutex::new(None),
+                silent_resubscribe: AtomicBool::new(false),
+                responses: Mutex::new(MockResponses::default()),
+                fetch_calls: AtomicUsize::new(0),
+                call_seq,
+                read_holds: Mutex::new(Vec::new()),
+                page_size: AtomicUsize::new(0),
+                events: Mutex::new(None),
+                cursor: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl MockState {
+        fn record(&self, method: &str, payload: &[u8]) {
+            let len = {
+                let mut calls = self.calls.lock();
+                calls.push((method.to_owned(), payload.to_vec()));
+                calls.len()
+            };
+            self.call_seq.send_replace(len);
+        }
+
+        /// Parks the next `method` read until the returned sender fires; the response is captured at call time.
+        fn hold_read(&self, method: &str) -> oneshot::Sender<()> {
+            let (tx, rx) = oneshot::channel();
+            self.read_holds.lock().push((method.to_owned(), rx));
+            tx
+        }
+
+        /// Claims the hold for this `method` call at call time, so concurrent callers never race for it.
+        fn take_hold(&self, method: &str) -> Option<oneshot::Receiver<()>> {
+            let mut holds = self.read_holds.lock();
+            holds
+                .iter()
+                .position(|(name, _)| name == method)
+                .map(|i| holds.remove(i).1)
+        }
+
+        /// Pushes one live delta on the `environment` interest's current generation.
+        async fn emit(&self, change: v1::event::Change) {
+            let generation = self
+                .subscribes
+                .lock()
+                .iter()
+                .rev()
+                .find(|s| s.interest_id == "environment")
+                .expect("environment subscribed")
+                .generation;
+            let cursor = self.cursor.fetch_add(1, Ordering::SeqCst) + 1;
+            let tx = self.events.lock().clone().expect("sync stream open");
+            tx.send(Ok(v1::ServerFrame {
+                frame: Some(v1::server_frame::Frame::Delta(v1::DeltaFrame {
+                    cursor,
+                    interest_id: "environment".into(),
+                    generation,
+                    event: Some(v1::Event {
+                        event_id: format!("evt-{cursor}"),
+                        client_request_id: None,
+                        change: Some(change),
+                    }),
+                })),
+            }))
+            .await
+            .expect("deliver delta");
+        }
+
+        /// Serves `rows` one page at a time, keyed by a numeric offset token; a page honors the smaller of the mock's and the caller's size.
+        fn page<T>(
+            &self,
+            mut rows: Vec<T>,
+            token: &str,
+            requested: u32,
+        ) -> (Vec<T>, Option<v1::PageInfo>) {
+            let size = match (self.page_size.load(Ordering::SeqCst), requested as usize) {
+                (0, _) => return (rows, None),
+                (size, 0) => size,
+                (size, asked) => size.min(asked),
+            };
+            let start = token.parse::<usize>().unwrap_or(0).min(rows.len());
+            let end = (start + size).min(rows.len());
+            let has_more = end < rows.len();
+            let page: Vec<T> = rows.drain(start..end).collect();
+            let info = v1::PageInfo {
+                next_page_token: if has_more {
+                    end.to_string()
+                } else {
+                    String::new()
+                },
+                has_more,
+                total_count_hint: None,
+            };
+            (page, Some(info))
+        }
+
+        async fn wait_for_calls(&self, method: &str, count: usize) {
+            let mut rx = self.call_seq.subscribe();
+            loop {
+                rx.borrow_and_update();
+                if self.call_count(method) >= count {
+                    return;
+                }
+                within(rx.changed())
+                    .await
+                    .expect("mock call sender dropped");
+            }
+        }
+
+        fn recorded(&self, method: &str) -> Vec<Vec<u8>> {
+            self.calls
+                .lock()
+                .iter()
+                .filter(|(name, _)| name == method)
+                .map(|(_, payload)| payload.clone())
+                .collect()
+        }
+
+        fn call_count(&self, method: &str) -> usize {
+            self.recorded(method).len()
+        }
+
+        async fn wait_for_subscribes(&self, count: usize) {
+            let mut rx = self.subscribe_count.subscribe();
+            loop {
+                if *rx.borrow_and_update() >= count {
+                    return;
+                }
+                within(rx.changed())
+                    .await
+                    .expect("mock subscribe sender dropped");
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockClient {
+        base: Arc<dyn AkortClient>,
+        state: Arc<MockState>,
+    }
+
+    fn mock() -> (MockClient, Arc<MockState>) {
+        let (backend, _) = ShadowBackend::atlas();
+        let base: Arc<dyn AkortClient> = Arc::new(backend.with_device_id(DEVICE));
+        let state = Arc::new(MockState::default());
+        (
+            MockClient {
+                base,
+                state: state.clone(),
+            },
+            state,
+        )
+    }
+
+    impl MockClient {
+        fn record_command<T: Message>(
+            &self,
+            method: &'static str,
+            meta: Option<v1::CommandMeta>,
+            request: &T,
+        ) -> Rpc<v1::Receipt> {
+            let state = self.state.clone();
+            state.record(method, &request.encode_to_vec());
+            Box::pin(async move {
+                let held = state.hold_next.lock().take();
+                if let Some(rx) = held {
+                    let _ = rx.await;
+                }
+                let meta = meta.unwrap_or_default();
+                Ok(v1::Receipt {
+                    client_request_id: meta.client_request_id,
+                    target: meta.target,
+                    phase: Some(v1::ReceiptPhase::Completed as i32),
+                    revision: 1,
+                    committed_at: None,
+                    result: None,
+                    issue: None,
+                })
+            })
+        }
+    }
+
+    fn decode<T: Message + Default>(bytes: &[u8]) -> T {
+        T::decode(bytes).expect("decode recorded request")
+    }
+
+    fn last_decoded<T: Message + Default>(state: &MockState, method: &str) -> T {
+        let payloads = state.recorded(method);
+        let last = payloads.last().expect("recorded call");
+        decode(last)
+    }
+
+    fn ref_of(kind: &str, id: &str, revision: u64) -> Option<v1::Ref> {
+        Some(v1::Ref {
+            kind: kind.into(),
+            id: id.into(),
+            revision,
+            environment_id: String::new(),
+        })
+    }
+
+    fn digest() -> String {
+        "a".repeat(64)
+    }
+
+    fn thread_target() -> v1::Target {
+        v1::Target {
+            thread_id: Some(THREAD_COORDINATOR.into()),
+            ..target()
+        }
+    }
+
+    fn account_source(id: &str, generation: u64, priority: u32) -> v1::AccountSource {
+        v1::AccountSource {
+            r#ref: ref_of("account_source", id, generation),
+            kind: Some(v1::AccountSourceKind::Custom as i32),
+            refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
+            harness_key: "claude".into(),
+            label: format!("source {id}"),
+            priority,
+            enabled: true,
+            base_url: Some("https://api.example.com".into()),
+            upstream_identity: format!("upstream-{id}"),
+            generation,
+            ..Default::default()
+        }
+    }
+
+    fn model_policy(role: &str, model: &str) -> v1::ModelApprovalPolicy {
+        v1::ModelApprovalPolicy {
+            role_key: role.into(),
+            model_key: model.into(),
+            require_owner_approval: true,
+            policy_revision: 1,
+            ..Default::default()
+        }
+    }
+
+    fn model_binding() -> v1::ModelApprovalBinding {
+        v1::ModelApprovalBinding {
+            role_key: "reviewer".into(),
+            route_spec: "route-a".into(),
+            selected_model: "gpt-5".into(),
+            reasoning_effort: "high".into(),
+            account_id: ACCOUNT_NORTH.into(),
+            account_generation: 1,
+            policy_revision: 1,
+        }
+    }
+
+    fn tab_binding(id: &str, mission_id: &str) -> v1::BrowserTabBinding {
+        v1::BrowserTabBinding {
+            r#ref: ref_of("tab_binding", id, 1),
+            actor_id: "actor".into(),
+            mission_id: mission_id.into(),
+            attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
+            external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
+            ..Default::default()
+        }
+    }
+
+    fn grant(id: &str, thread_id: &str, grantee_id: &str) -> v1::ThreadReadGrant {
+        v1::ThreadReadGrant {
+            r#ref: ref_of("thread_read_grant", id, 1),
+            thread_id: thread_id.into(),
+            grantee_id: grantee_id.into(),
+            granted_by: "principal-owner".into(),
+            grantee_kind: Some(v1::ThreadReadGranteeKind::Agent as i32),
+            ..Default::default()
+        }
+    }
+
+    fn manifest(id: &str) -> v1::ImportManifest {
+        v1::ImportManifest {
+            r#ref: ref_of("imports", id, 1),
+            source_ref: ref_of("imports", "src-1", 1),
+            status: Some(v1::ImportStatus::Previewed as i32),
+            item_count: 2,
+            ..Default::default()
+        }
+    }
+
+    fn import_item(id: &str, manifest_id: &str) -> v1::ImportItem {
+        v1::ImportItem {
+            r#ref: ref_of("import_item", id, 1),
+            manifest_id: manifest_id.into(),
+            source_path: format!("/tmp/{id}"),
+            disposition: Some(v1::ImportItemDisposition::New as i32),
+            ..Default::default()
+        }
+    }
+
+    fn guide_entry(id: &str, pr_id: &str, ordinal: u64) -> v1::GuideEntry {
+        v1::GuideEntry {
+            r#ref: ref_of("guide_entry", id, 1),
+            pr_id: pr_id.into(),
+            ordinal,
+            title: "Witness".into(),
+            summary: "Review entry".into(),
+            ..Default::default()
+        }
+    }
+
+    fn design_artifact(node_id: &str, id: &str, revision: u64) -> v1::DesignArtifact {
+        v1::DesignArtifact {
+            r#ref: ref_of("design_artifact", id, revision),
+            plan_id: "plan-1".into(),
+            node_id: node_id.into(),
+            source: Some(v1::design_artifact::Source::Path(
+                "ui/flow.akort.design.json".into(),
+            )),
+            content_digest: digest(),
+            revision,
+        }
+    }
+
+    fn design_gate(node_id: &str, artifact: &v1::DesignArtifact) -> v1::DesignGate {
+        v1::DesignGate {
+            target: Some(v1::Target {
+                environment_id: ENV_LOCAL.into(),
+                node_id: Some(node_id.into()),
+                entity_id: Some(node_id.into()),
+                ..Default::default()
+            }),
+            state: Some(v1::DesignGateState::Pending as i32),
+            artifact: Some(artifact.clone()),
+            ..Default::default()
+        }
+    }
+
+    fn update_status() -> v1::UpdateStatus {
+        v1::UpdateStatus {
+            current_version: "1.0.0".into(),
+            current_source_sha: "a".repeat(40),
+            phase: Some(v1::UpdatePhase::Available as i32),
+            policy: Some(v1::UpdatePolicy {
+                auto_check: true,
+                auto_stage: false,
+                channel: Some(v1::UpdateChannel::Stable as i32),
+                drain_grace_secs: 30,
+                manifest_url: None,
+            }),
+            available: Some(v1::UpdateCandidate {
+                version: "1.1.0".into(),
+                source_sha: "b".repeat(40),
+                min_schema_version: 1,
+                target: "desktop".into(),
+                sha256: digest(),
+                size_bytes: 10,
+                changelog: "notes".into(),
+                url: "https://updates.example.com/1.1.0".into(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn attachment(id: &str) -> v1::Attachment {
+        v1::Attachment {
+            id: id.into(),
+            media_type: "image/png".into(),
+            byte_size: 10,
+            sha256: digest(),
+            artifact: ref_of("artifact", id, 1),
+            ..Default::default()
+        }
+    }
+
+    macro_rules! delegate_unary {
+        ($( $method:ident($req:ident) -> $resp:ident; )*) => {
+            $(
+                fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
+                    self.base.$method(request)
+                }
+            )*
+        };
+    }
+
+    macro_rules! mock_receipt_methods {
+        ($( $method:ident($req:ident); )*) => {
+            $(
+                fn $method(&self, request: v1::$req) -> Rpc<v1::Receipt> {
+                    let meta = request.meta.clone();
+                    self.record_command(stringify!($method), meta, &request)
+                }
+            )*
+        };
+    }
+
+    macro_rules! mock_response_methods {
+        ($( $method:ident($req:ident) -> $resp:ident, $default:expr; )*) => {
+            $(
+                fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
+                    let state = self.state.clone();
+                    let payload = request.encode_to_vec();
+                    let response = state.responses.lock().$method.clone();
+                    let held = state.take_hold(stringify!($method));
+                    Box::pin(async move {
+                        state.record(stringify!($method), &payload);
+                        if let Some(rx) = held {
+                            let _ = rx.await;
+                        }
+                        match response {
+                            Some(result) => result,
+                            None => $default,
+                        }
+                    })
+                }
+            )*
+        };
+    }
+
+    macro_rules! mock_paged_methods {
+        ($( $method:ident($req:ident) -> $resp:ident; )*) => {
+            $(
+                fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
+                    let state = self.state.clone();
+                    let payload = request.encode_to_vec();
+                    let page = request.window.as_ref().and_then(|w| w.page.clone()).unwrap_or_default();
+                    let response = state.responses.lock().$method.clone();
+                    let held = state.take_hold(stringify!($method));
+                    state.record(stringify!($method), &payload);
+                    Box::pin(async move {
+                        if let Some(rx) = held {
+                            let _ = rx.await;
+                        }
+                        match response {
+                            Some(Ok(mut full)) => {
+                                let (rows, page) = state.page(
+                                    std::mem::take(&mut full.rows),
+                                    &page.page_token,
+                                    page.page_size,
+                                );
+                                full.rows = rows;
+                                if page.is_some() {
+                                    full.page = page;
+                                }
+                                Ok(full)
+                            }
+                            Some(Err(error)) => Err(error),
+                            None => Ok(Default::default()),
+                        }
+                    })
+                }
+            )*
+        };
+    }
+
+    impl AkortClient for MockClient {
+        delegate_unary! {
+            list_projects(ListProjectsRequest) -> ListProjectsResponse; list_missions(ListMissionsRequest) -> ListMissionsResponse; list_waves(ListWavesRequest) -> ListWavesResponse; list_markers(ListMarkersRequest) -> ListMarkersResponse;
+            list_queue(ListQueueRequest) -> ListQueueResponse; list_stages(ListStagesRequest) -> ListStagesResponse; list_checks(ListChecksRequest) -> ListChecksResponse; list_todos(ListTodosRequest) -> ListTodosResponse;
+            list_requests(ListRequestsRequest) -> ListRequestsResponse; list_blockers(ListBlockersRequest) -> ListBlockersResponse; list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse; list_chunks(ListChunksRequest) -> ListChunksResponse;
+            stage_batch(StageBatchRequest) -> Receipt; get_receipt(ReceiptQuery) -> ReceiptLookup; create_project(CreateProjectRequest) -> Receipt; create_mission(CreateMissionRequest) -> Receipt;
+            archive_mission(ArchiveMissionRequest) -> Receipt; send(SendRequest) -> Receipt; queue(QueueRequest) -> Receipt; edit_queue(EditQueueRequest) -> Receipt;
+            steer(SteerRequest) -> Receipt; update_stage(UpdateStageRequest) -> Receipt; update_todo(UpdateTodoRequest) -> Receipt; ask_parent(AskParentRequest) -> Receipt;
+            escalate(EscalateRequest) -> Receipt; set_permissions(SetPermissionsRequest) -> Receipt; list_subtree(ListSubtreeRequest) -> ListSubtreeResponse; list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;
+            list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse; list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse; list_watchers(ListWatchersRequest) -> ListWatchersResponse; list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse;
+            list_processes(ListProcessesRequest) -> ListProcessesResponse; list_logs(ListLogsRequest) -> ListLogsResponse; spawn(SpawnRequest) -> Receipt; stop_agent(StopAgentRequest) -> Receipt;
+            stop_subtree(StopSubtreeRequest) -> Receipt; stop_all(StopAllRequest) -> Receipt; resume_agent(ResumeAgentRequest) -> Receipt; restart_agent(RestartAgentRequest) -> Receipt;
+            pause_tree(PauseTreeRequest) -> Receipt; resume_tree(ResumeTreeRequest) -> Receipt; set_watcher(SetWatcherRequest) -> Receipt; kill_process(KillProcessRequest) -> Receipt;
+            list_recovery_batches(ListRecoveryBatchesRequest) -> ListRecoveryBatchesResponse; list_recovery_leads(ListRecoveryLeadsRequest) -> ListRecoveryLeadsResponse; resume_all(ResumeAllRequest) -> ResumeAllResponse; list_recovery_outcomes(ListRecoveryOutcomesRequest) -> ResumeAllResponse;
+            list_nodes(ListNodesRequest) -> ListNodesResponse; list_edges(ListEdgesRequest) -> ListEdgesResponse; list_delta(ListDeltaRequest) -> ListDeltaResponse; list_findings(ListFindingsRequest) -> ListFindingsResponse;
+            list_milestones(ListMilestonesRequest) -> ListMilestonesResponse; list_milestone_range(ListMilestoneRangeRequest) -> ListMilestoneRangeResponse; list_file_locks(ListFileLocksRequest) -> ListFileLocksResponse; list_contracts(ListContractsRequest) -> ListContractsResponse;
+            list_landing_stages(ListLandingStagesRequest) -> ListLandingStagesResponse; get_lane_gate(Target) -> LaneGate; get_scope(Target) -> LeadScope; check_scope_criteria(Target) -> ScopeCriteriaReport;
+            edit_node(EditNodeRequest) -> Receipt; review_delta(ReviewDeltaRequest) -> Receipt; run_ready(RunReadyRequest) -> Receipt; grant_files(GrantFilesRequest) -> Receipt;
+            release_files(ReleaseFilesRequest) -> Receipt; publish_contract(PublishContractRequest) -> Receipt; plan_verify_lane(PlanVerifyLaneRequest) -> Receipt; review_submit(ReviewSubmitRequest) -> Receipt;
+            triage_finding(TriageFindingRequest) -> Receipt; update_finding(UpdateFindingRequest) -> Receipt; land_lane(LandLaneRequest) -> Receipt; retry_landing(RetryLandingRequest) -> Receipt;
+            compact_plan(CompactPlanRequest) -> Receipt; list_prs(ListPrsRequest) -> ListPrsResponse; list_pr_checks(ListPrChecksRequest) -> ListPrChecksResponse; list_threads(ListThreadsRequest) -> ListThreadsResponse;
+            list_changes(ListChangesRequest) -> ListChangesResponse; list_hunks(ListHunksRequest) -> ListHunksResponse; link_pr(LinkPrRequest) -> Receipt; unlink_pr(UnlinkPrRequest) -> Receipt;
+            watch_pr(WatchPrRequest) -> Receipt; reply(ReplyRequest) -> Receipt; resolve_thread(ResolveThreadRequest) -> Receipt; approve_pr(ApprovePrRequest) -> Receipt;
+            withdraw_merge(WithdrawMergeRequest) -> Receipt; list_harnesses(ListHarnessesRequest) -> ListHarnessesResponse; list_models(ListModelsRequest) -> ListModelsResponse; list_pools(ListPoolsRequest) -> ListPoolsResponse;
+            list_accounts(ListAccountsRequest) -> ListAccountsResponse; list_pins(ListPinsRequest) -> ListPinsResponse; list_quotas(ListQuotasRequest) -> ListQuotasResponse; list_usage(ListUsageRequest) -> ListUsageResponse;
+            get_mission_roi_summary(Target) -> MissionRoiSummary; list_capabilities(ListCapabilitiesRequest) -> ListCapabilitiesResponse; list_policies(ListPoliciesRequest) -> ListPoliciesResponse; list_fallback_entries(ListFallbackEntriesRequest) -> ListFallbackEntriesResponse;
+            list_route_history(ListRouteHistoryRequest) -> ListRouteHistoryResponse; list_roles(ListRolesRequest) -> ListRolesResponse; list_mcp_servers(ListMcpServersRequest) -> ListMcpServersResponse; register_harness(RegisterHarnessRequest) -> Receipt;
+            discover_models(DiscoverModelsRequest) -> Receipt; connect_account(ConnectAccountRequest) -> Receipt; set_fallback_policy(SetFallbackPolicyRequest) -> Receipt; failback(FailbackRequest) -> Receipt;
+            update_role(UpdateRoleRequest) -> Receipt; set_mcp_server(SetMcpServerRequest) -> Receipt; set_account_status(SetAccountStatusRequest) -> Receipt; set_agent_route(SetAgentRouteRequest) -> Receipt;
+            list_environments(ListEnvironmentsRequest) -> ListEnvironmentsResponse; list_routes(ListRoutesRequest) -> ListRoutesResponse; list_devices(ListDevicesRequest) -> ListDevicesResponse; list_leases(ListLeasesRequest) -> ListLeasesResponse;
+            list_waiters(ListWaitersRequest) -> ListWaitersResponse; list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse; list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse; begin_pairing(BeginPairingRequest) -> Receipt;
+            pair_device(PairDeviceRequest) -> Receipt; revoke_device(RevokeDeviceRequest) -> Receipt; link_environment(LinkEnvironmentRequest) -> Receipt; unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
+            dispatch_branch(DispatchBranchRequest) -> Receipt; handoff_mission(HandoffMissionRequest) -> Receipt; prepare_transfer(PrepareTransferRequest) -> Receipt; deliver_peer_message(DeliverPeerMessageRequest) -> Receipt;
+            acquire_lease(AcquireLeaseRequest) -> Receipt; release_lease(ReleaseLeaseRequest) -> Receipt; cancel_wait(CancelWaitRequest) -> Receipt; force_release(ForceReleaseRequest) -> Receipt;
+            search(SearchRequest) -> SearchResponse; invoke_browser_tool(BrowserToolRequest) -> BrowserToolResponse; mint_bridge_token(MintBridgeTokenRequest) -> MintBridgeTokenResponse;
+
+        }
+
+        mock_receipt_methods! {
+            add_account_source(AddAccountSourceRequest);
+            update_account_source(UpdateAccountSourceRequest);
+            remove_account_source(RemoveAccountSourceRequest);
+            reorder_account_sources(ReorderAccountSourcesRequest);
+            set_model_approval_policy(SetModelApprovalPolicyRequest);
+            approve_model(ApproveModelRequest);
+            deny_model(DenyModelRequest);
+            answer_request(AnswerRequestRequest);
+            create_thread_read_grant(CreateThreadReadGrantRequest);
+            revoke_thread_read_grant(RevokeThreadReadGrantRequest);
+            adopt_agent(AdoptAgentRequest);
+            update_scope(UpdateScopeRequest);
+            open_wave(OpenWaveRequest);
+            seal_wave(SealWaveRequest);
+            notify_watcher_parent(NotifyWatcherParentRequest);
+            declare_resource(DeclareResourceRequest);
+            mark_done(MarkDoneRequest);
+            attach_design(AttachDesignRequest);
+            approve_design(ApproveDesignRequest);
+            revise_design(ReviseDesignRequest);
+            waive_design_gate(WaiveDesignGateRequest);
+            bind_tab(BindTabRequest);
+            unbind_tab(UnbindTabRequest);
+            revoke_bridge_token(RevokeBridgeTokenRequest);
+            check_for_update(CheckForUpdateRequest);
+            stage_update(StageUpdateRequest);
+            apply_update(ApplyUpdateRequest);
+            cancel_update(CancelUpdateRequest);
+            set_update_policy(SetUpdatePolicyRequest);
+            preview_import(PreviewImportRequest);
+            stage_import(StageImportRequest);
+            commit_import(CommitImportRequest);
+            cancel_import(CancelImportRequest);
+            remove_import(RemoveImportRequest);
+            generate_guide(GenerateGuideRequest);
+        }
+
+        mock_paged_methods! {
+            list_account_sources(ListAccountSourcesRequest) -> ListAccountSourcesResponse;
+            list_imports(ListImportsRequest) -> ListImportsResponse;
+            list_import_items(ListImportItemsRequest) -> ListImportItemsResponse;
+            list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse;
+            list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
+            list_tab_bindings(ListTabBindingsRequest) -> ListTabBindingsResponse;
+        }
+
+        mock_response_methods! {
+            get_update_status(GetUpdateStatusRequest) -> UpdateStatus, Ok(update_status());
+            get_model_approval_policy(GetModelApprovalPolicyRequest) -> ModelApprovalPolicy, Ok(v1::ModelApprovalPolicy::default());
+            list_transcript(ListTranscriptRequest) -> ListTranscriptResponse, Ok(v1::ListTranscriptResponse::default());
+            lane_inspect(Target) -> LaneInspection, Ok(v1::LaneInspection::default());
+            get_design_gate(Target) -> DesignGate, Ok(v1::DesignGate::default());
+        }
+
+        fn sync_events(&self, mut outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(64);
+                *state.events.lock() = Some(tx.clone());
+                tokio::spawn(async move {
+                    while let Some(frame) = outbound.next().await {
+                        match frame.frame {
+                            Some(v1::client_frame::Frame::Subscribe(request)) => {
+                                let first = {
+                                    let mut subs = state.subscribes.lock();
+                                    let first =
+                                        !subs.iter().any(|s| s.interest_id == request.interest_id);
+                                    subs.push(request.clone());
+                                    first
+                                };
+                                state
+                                    .subscribe_count
+                                    .send_replace(state.subscribes.lock().len());
+                                if state.silent_resubscribe.load(Ordering::SeqCst) && !first {
+                                    continue;
+                                }
+                                let _ = tx
+                                    .send(Ok(v1::ServerFrame {
+                                        frame: Some(v1::server_frame::Frame::Ready(
+                                            v1::SubscribeReady {
+                                                interest_id: request.interest_id.clone(),
+                                                generation: request.generation,
+                                                snapshot_cursor: 0,
+                                            },
+                                        )),
+                                    }))
+                                    .await;
+                                let _ = tx
+                                    .send(Ok(v1::ServerFrame {
+                                        frame: Some(v1::server_frame::Frame::CaughtUp(
+                                            v1::CaughtUpFrame {
+                                                interest_id: request.interest_id,
+                                                generation: request.generation,
+                                                cursor: 0,
+                                            },
+                                        )),
+                                    }))
+                                    .await;
+                            }
+                            Some(v1::client_frame::Frame::Ack(ack)) => {
+                                state.acks.lock().push(ack);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                Ok(Box::pin(ReceiverStream::new(rx)) as Inbound)
+            })
+        }
+
+        fn fetch_artifact(&self, request: v1::FetchArtifactRequest) -> Rpc<ArtifactStream> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                state.fetch_calls.fetch_add(1, Ordering::SeqCst);
+                state.record("fetch_artifact", &request.encode_to_vec());
+                let chunks = state
+                    .responses
+                    .lock()
+                    .fetch_artifact
+                    .clone()
+                    .unwrap_or_default();
+                let stream = tokio_stream::iter(
+                    chunks.into_iter().map(Ok::<v1::ArtifactChunk, ClientError>),
+                );
+                Ok(Box::pin(stream) as ArtifactStream)
+            })
+        }
+    }
+
+    fn mock_with_state() -> (Arc<dyn AkortClient>, Arc<MockState>) {
+        let (client, state) = mock();
+        (Arc::new(client), state)
+    }
+
+    async fn done(future: Rpc<v1::Receipt>) -> v1::Receipt {
+        let receipt = future.await.expect("command succeeds");
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed);
+        receipt
+    }
+
+    async fn started(client: Arc<dyn AkortClient>) -> AkortStore {
+        let store = AkortStore::new(client, scope());
+        store.open_environment_interest();
+        store.start();
+        until(&store, |s| live(s, "environment")).await;
+        store
+    }
+
+    #[tokio::test]
+    async fn wave4_hydration_populates_all_collections() {
+        let (client, state) = mock_with_state();
+        {
+            let mut r = state.responses.lock();
+            r.list_account_sources = Some(Ok(v1::ListAccountSourcesResponse {
+                rows: vec![account_source("src-1", 1, 0), account_source("src-2", 1, 1)],
+                ..Default::default()
+            }));
+            r.list_imports = Some(Ok(v1::ListImportsResponse {
+                rows: vec![manifest("imp-1")],
+                ..Default::default()
+            }));
+            r.list_thread_read_grants = Some(Ok(v1::ListThreadReadGrantsResponse {
+                rows: vec![grant("g-1", THREAD_COORDINATOR, "agent-a")],
+                ..Default::default()
+            }));
+            r.get_update_status = Some(Ok(update_status()));
+            r.list_tab_bindings = Some(Ok(v1::ListTabBindingsResponse {
+                rows: vec![tab_binding("tab-1", MISSION_LIVE)],
+                ..Default::default()
+            }));
+        }
+
+        let store = started(client).await;
+        let s = store.snapshot();
+        assert_eq!(s.account_sources.len(), 2);
+        assert_eq!(
+            s.account_sources_for_harness("claude")
+                .iter()
+                .map(|source| source.r#ref.as_ref().unwrap().id.as_str())
+                .collect::<Vec<_>>(),
+            ["src-1", "src-2"]
+        );
+        assert_eq!(s.import_manifests.len(), 1);
+        assert_eq!(s.import_manifests["imp-1"].item_count, 2);
+        assert_eq!(s.thread_read_grants.len(), 1);
+        assert_eq!(
+            s.active_thread_read_grants(THREAD_COORDINATOR)
+                .first()
+                .unwrap()
+                .grantee_id,
+            "agent-a"
+        );
+        let status = s.update_status().expect("update status hydrated");
+        assert_eq!(status.current_version, "1.0.0");
+        assert_eq!(s.update_phase(), Some(v1::UpdatePhase::Available));
+        assert!(s.has_available_update());
+        assert!(!s.has_staged_update());
+        assert_eq!(s.tab_bindings.len(), 1);
+        assert_eq!(s.tab_bindings_for_mission(MISSION_LIVE).len(), 1);
+        assert_eq!(s.rejected_malformed_events, 0);
+        for method in [
+            "list_account_sources",
+            "list_imports",
+            "list_thread_read_grants",
+            "get_update_status",
+            "list_tab_bindings",
+        ] {
+            assert_eq!(state.call_count(method), 1, "{method}");
+        }
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn wave4_hydration_treats_incompatible_protocol_as_absent() {
+        let (client, state) = mock_with_state();
+        let incompatible = || ClientError::IncompatibleProtocol("not served".into());
+        {
+            let mut r = state.responses.lock();
+            r.list_account_sources = Some(Err(incompatible()));
+            r.list_imports = Some(Err(incompatible()));
+            r.list_thread_read_grants = Some(Err(incompatible()));
+            r.get_update_status = Some(Err(incompatible()));
+            r.list_tab_bindings = Some(Err(incompatible()));
+        }
+
+        let store = started(client).await;
+        let s = store.snapshot();
+        assert_eq!(s.connection, ConnectionState::Live);
+        assert!(s.account_sources.is_empty());
+        assert!(s.import_manifests.is_empty());
+        assert!(s.thread_read_grants.is_empty());
+        assert!(s.update_status.is_none());
+        assert!(s.tab_bindings.is_empty());
+        assert_eq!(s.rejected_malformed_events, 0);
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn wave4_hydration_rebases_on_real_errors() {
+        for error in [
+            ClientError::Transport("offline".into()),
+            ClientError::NotFound("gone".into()),
+        ] {
+            let (client, state) = mock_with_state();
+            state.responses.lock().list_imports = Some(Err(error.clone()));
+            state.silent_resubscribe.store(true, Ordering::SeqCst);
+            let store = AkortStore::new(client, scope());
+            store.open_environment_interest();
+            store.start();
+            state.wait_for_subscribes(2).await;
+            let subs = state.subscribes.lock().clone();
+            assert_eq!(subs.len(), 2, "{error:?}");
+            assert_eq!(subs[1].generation, subs[0].generation + 1, "{error:?}");
+            let s = store.snapshot();
+            assert!(!live(&s, "environment"), "must not silently succeed");
+            assert_eq!(s.connection, ConnectionState::Live);
+            assert_eq!(state.call_count("list_imports"), 1);
+            store.close();
+        }
+    }
+
+    #[tokio::test]
+    async fn wave4_hydration_rejects_malformed_and_oversized_rows() {
+        let (client, state) = mock_with_state();
+        let mut bad_source = account_source("bad", 1, 0);
+        bad_source.harness_key = "nope".into();
+        let mut oversized_manifest = manifest("huge");
+        oversized_manifest.source_ref = ref_of("imports", &"s".repeat(1200), 1);
+        let bad_grant = v1::ThreadReadGrant {
+            r#ref: ref_of("thread_read_grant", "bad-grant", 1),
+            thread_id: String::new(),
+            grantee_id: "agent-a".into(),
+            grantee_kind: Some(v1::ThreadReadGranteeKind::Agent as i32),
+            ..Default::default()
+        };
+        let mut bad_binding = tab_binding("bad-tab", MISSION_LIVE);
+        bad_binding.attachment = None;
+        let mut oversized_status = update_status();
+        oversized_status.last_error = Some("e".repeat(20_000));
+        {
+            let mut r = state.responses.lock();
+            r.list_account_sources = Some(Ok(v1::ListAccountSourcesResponse {
+                rows: vec![account_source("src-ok", 1, 0), bad_source],
+                ..Default::default()
+            }));
+            r.list_imports = Some(Ok(v1::ListImportsResponse {
+                rows: vec![manifest("imp-ok"), oversized_manifest],
+                ..Default::default()
+            }));
+            r.list_thread_read_grants = Some(Ok(v1::ListThreadReadGrantsResponse {
+                rows: vec![grant("g-ok", THREAD_COORDINATOR, "agent-a"), bad_grant],
+                ..Default::default()
+            }));
+            r.get_update_status = Some(Ok(oversized_status));
+            r.list_tab_bindings = Some(Ok(v1::ListTabBindingsResponse {
+                rows: vec![tab_binding("tab-ok", MISSION_LIVE), bad_binding],
+                ..Default::default()
+            }));
+        }
+
+        let store = started(client).await;
+        let s = store.snapshot();
+        assert_eq!(s.rejected_malformed_events, 5);
+        assert_eq!(
+            s.account_sources
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["src-ok"]
+        );
+        assert_eq!(
+            s.import_manifests
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["imp-ok"]
+        );
+        assert_eq!(
+            s.thread_read_grants
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["g-ok"]
+        );
+        assert_eq!(
+            s.tab_bindings
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["tab-ok"]
+        );
+        assert!(s.update_status.is_none());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn wave4_account_sources_reads_and_commands_round_trip() {
+        let (client, state) = mock_with_state();
+        state.responses.lock().list_account_sources = Some(Ok(v1::ListAccountSourcesResponse {
+            rows: vec![account_source("src-1", 1, 1), account_source("src-2", 1, 0)],
+            ..Default::default()
+        }));
+        let store = AkortStore::new(client, scope());
+
+        let listed = store.refresh_account_sources().await.unwrap();
+        assert_eq!(listed.rows.len(), 2);
+        assert!(listed.complete);
+        assert_eq!(listed.next_page_token, None);
+        let s = store.snapshot();
+        assert_eq!(s.account_sources.len(), 2);
+        let order: Vec<&str> = s
+            .account_sources_for_harness("claude")
+            .iter()
+            .map(|source| source.r#ref.as_ref().unwrap().id.as_str())
+            .collect();
+        assert_eq!(order, ["src-2", "src-1"]);
+        let request: v1::ListAccountSourcesRequest = last_decoded(&state, "list_account_sources");
+        assert_eq!(
+            request.window.unwrap().target.unwrap().environment_id,
+            ENV_LOCAL
+        );
+
+        state.responses.lock().list_account_sources = Some(Ok(v1::ListAccountSourcesResponse {
+            rows: vec![account_source("src-2", 1, 0)],
+            ..Default::default()
+        }));
+        store.refresh_account_sources().await.unwrap();
+        assert_eq!(
+            store
+                .snapshot()
+                .account_sources
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["src-2"]
+        );
+
+        let added = account_source("src-3", 1, 2);
+        done(store.add_account_source(added.clone())).await;
+        let request: v1::AddAccountSourceRequest = last_decoded(&state, "add_account_source");
+        assert_eq!(request.source.unwrap(), added);
+        let meta = request.meta.unwrap();
+        assert_eq!(meta.device_id, DEVICE);
+        assert_eq!(meta.target.unwrap().environment_id, ENV_LOCAL);
+
+        let mut updated = account_source("src-3", 2, 1);
+        updated.label = "renamed".into();
+        done(store.update_account_source(updated.clone())).await;
+        let request: v1::UpdateAccountSourceRequest = last_decoded(&state, "update_account_source");
+        assert_eq!(request.source.unwrap(), updated);
+
+        done(store.remove_account_source("src-3")).await;
+        let request: v1::RemoveAccountSourceRequest = last_decoded(&state, "remove_account_source");
+        assert_eq!(request.source_id, "src-3");
+
+        done(store.reorder_account_sources("claude", vec!["src-2".into(), "src-1".into()])).await;
+        let request: v1::ReorderAccountSourcesRequest =
+            last_decoded(&state, "reorder_account_sources");
+        assert_eq!(request.harness_key, "claude");
+        assert_eq!(request.source_ids, ["src-2", "src-1"]);
+        assert!(store.snapshot().pending.is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn wave4_needs_you_grants_and_policy_round_trip() {
+        let (client, state) = mock_with_state();
+        let policy = model_policy("reviewer", MODEL_GPT5);
+        state.responses.lock().get_model_approval_policy = Some(Ok(policy.clone()));
+        state.responses.lock().list_thread_read_grants =
+            Some(Ok(v1::ListThreadReadGrantsResponse {
+                rows: vec![
+                    grant("g-1", THREAD_COORDINATOR, "agent-a"),
+                    grant("g-2", THREAD_COORDINATOR, "agent-b"),
+                ],
+                ..Default::default()
+            }));
+        let store = AkortStore::new(client, scope());
+
+        let fetched = store
+            .model_approval_policy("reviewer", MODEL_GPT5)
+            .await
+            .unwrap();
+        assert_eq!(fetched, policy);
+        let request: v1::GetModelApprovalPolicyRequest =
+            last_decoded(&state, "get_model_approval_policy");
+        assert_eq!(
+            (request.role_key.as_str(), request.model_key.as_str()),
+            ("reviewer", MODEL_GPT5)
+        );
+        let s = store.snapshot();
+        assert_eq!(
+            s.model_approval_policies[&("reviewer".into(), MODEL_GPT5.into())],
+            policy
+        );
+
+        let new_policy = v1::ModelApprovalPolicy {
+            role_key: "builder".into(),
+            model_key: MODEL_GPT5.into(),
+            policy_revision: 2,
+            ..Default::default()
+        };
+        done(store.set_model_approval_policy(new_policy.clone())).await;
+        let request: v1::SetModelApprovalPolicyRequest =
+            last_decoded(&state, "set_model_approval_policy");
+        assert_eq!(request.meta.unwrap().expected_revision, 2);
+        assert_eq!(request.policy.unwrap(), new_policy);
+
+        let binding = model_binding();
+        done(store.approve_model("req-1", binding.clone())).await;
+        let request: v1::ApproveModelRequest = last_decoded(&state, "approve_model");
+        assert_eq!(request.request_id, "req-1");
+        assert_eq!(request.binding.unwrap(), binding);
+        assert_eq!(
+            request.meta.unwrap().target.unwrap().entity_id.as_deref(),
+            Some("req-1")
+        );
+
+        done(store.deny_model("req-1")).await;
+        let request: v1::DenyModelRequest = last_decoded(&state, "deny_model");
+        assert_eq!(request.request_id, "req-1");
+
+        done(store.answer_browser_origin_approval("req-2", v1::ApprovalDecision::AllowOnce)).await;
+        let request: v1::AnswerRequestRequest = last_decoded(&state, "answer_request");
+        assert_eq!(request.request_id, "req-2");
+        assert_eq!(
+            request.answer.unwrap().answer,
+            Some(v1::request_answer::Answer::Approval(
+                v1::ApprovalDecision::AllowOnce as i32
+            ))
+        );
+
+        done(store.create_thread_read_grant(
+            THREAD_COORDINATOR,
+            "agent-a",
+            v1::ThreadReadGranteeKind::Agent,
+        ))
+        .await;
+        let request: v1::CreateThreadReadGrantRequest =
+            last_decoded(&state, "create_thread_read_grant");
+        assert_eq!(request.thread_id, THREAD_COORDINATOR);
+        assert_eq!(request.grantee_id, "agent-a");
+        assert_eq!(
+            request.grantee_kind,
+            Some(v1::ThreadReadGranteeKind::Agent as i32)
+        );
+        let meta = request.meta.unwrap();
+        assert_eq!(
+            meta.target.unwrap().thread_id.as_deref(),
+            Some(THREAD_COORDINATOR)
+        );
+
+        done(store.revoke_thread_read_grant("g-1")).await;
+        let request: v1::RevokeThreadReadGrantRequest =
+            last_decoded(&state, "revoke_thread_read_grant");
+        assert_eq!(request.grant_id, "g-1");
+
+        let listed = store.refresh_thread_read_grants().await.unwrap();
+        assert_eq!(listed.rows.len(), 2);
+        assert!(listed.complete);
+        assert_eq!(listed.next_page_token, None);
+        let s = store.snapshot();
+        assert_eq!(s.thread_read_grants.len(), 2);
+        assert_eq!(s.active_thread_read_grants(THREAD_COORDINATOR).len(), 2);
+        assert_eq!(s.thread_read_grants_for_grantee("agent-b").len(), 1);
+        assert!(s.pending.is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn wave4_adopt_plan_tree_and_design_round_trip() {
+        let (client, state) = mock_with_state();
+        let artifact = design_artifact(NODE_MAP_VIEW, "art-1", 2);
+        let gate = design_gate(NODE_MAP_VIEW, &artifact);
+        let lane_gate = v1::LaneGate {
+            target: Some(target()),
+            eligible: true,
+            head_sha: "a".repeat(40),
+            blocker_count: 0,
+            ..Default::default()
+        };
+        let adoption = v1::PlanAdoption {
+            node_id: NODE_MAP_VIEW.into(),
+            agent_id: AGENT_MAP_VIEW.into(),
+            adopted_at_sha: "b".repeat(40),
+            ..Default::default()
+        };
+        {
+            let mut r = state.responses.lock();
+            r.lane_inspect = Some(Ok(v1::LaneInspection {
+                target: Some(target()),
+                gate: Some(lane_gate.clone()),
+                adoption: Some(adoption.clone()),
+                ..Default::default()
+            }));
+            r.get_design_gate = Some(Ok(gate.clone()));
+        }
+        let store = AkortStore::new(client, scope());
+
+        let inspection = store.lane_inspection(NODE_MAP_VIEW).await.unwrap();
+        assert_eq!(inspection.gate.unwrap(), lane_gate);
+        let s = store.snapshot();
+        assert_eq!(s.lane_gates[&NODE_MAP_VIEW.to_owned()], lane_gate);
+        assert_eq!(s.plan_adoption(NODE_MAP_VIEW), Some(&adoption));
+        assert_eq!(s.adoptions_for_agent(AGENT_MAP_VIEW), vec![&adoption]);
+        let request: v1::Target = last_decoded(&state, "lane_inspect");
+        assert_eq!(request.node_id.as_deref(), Some(NODE_MAP_VIEW));
+
+        done(store.adopt_agent(NODE_POSITION_EVENT, AGENT_LOCATION_STREAM)).await;
+        let request: v1::AdoptAgentRequest = last_decoded(&state, "adopt_agent");
+        assert_eq!(request.agent_id, AGENT_LOCATION_STREAM);
+        assert_eq!(
+            request.meta.unwrap().target.unwrap().node_id.as_deref(),
+            Some(NODE_POSITION_EVENT)
+        );
+
+        done(store.update_scope(
+            AGENT_LOCATION_STREAM,
+            MISSION_LIVE,
+            3,
+            v1::LeadScopePatch {
+                objective: Some("Ship the map".into()),
+                ..Default::default()
+            },
+        ))
+        .await;
+        let request: v1::UpdateScopeRequest = last_decoded(&state, "update_scope");
+        assert_eq!(request.expected_revision, 3);
+        assert_eq!(
+            request.patch.unwrap().objective.as_deref(),
+            Some("Ship the map")
+        );
+        let meta = request.meta.unwrap();
+        assert_eq!(meta.expected_revision, 3);
+        let scope_target = meta.target.unwrap();
+        assert_eq!(
+            scope_target.entity_id.as_deref(),
+            Some(AGENT_LOCATION_STREAM)
+        );
+        assert_eq!(scope_target.mission_id.as_deref(), Some(MISSION_LIVE));
+
+        done(store.open_wave(
+            AGENT_LOCATION_STREAM,
+            "wave-new",
+            Some(v1::WaveRule::All),
+            Some(2),
+            Some(v1::WaveFailurePolicy::FailFast),
+        ))
+        .await;
+        let request: v1::OpenWaveRequest = last_decoded(&state, "open_wave");
+        assert_eq!(request.wave_id, "wave-new");
+        assert_eq!(request.parent_id, AGENT_LOCATION_STREAM);
+        assert_eq!(request.rule, Some(v1::WaveRule::All as i32));
+        assert_eq!(request.expected_count, Some(2));
+        assert_eq!(
+            request.failure_policy,
+            Some(v1::WaveFailurePolicy::FailFast as i32)
+        );
+
+        done(store.seal_wave("wave-new", 4)).await;
+        let request: v1::SealWaveRequest = last_decoded(&state, "seal_wave");
+        assert_eq!(request.wave_id, "wave-new");
+        assert_eq!(request.expected_generation, 4);
+        assert_eq!(
+            request.meta.unwrap().target.unwrap().entity_id.as_deref(),
+            Some("wave-new")
+        );
+
+        done(store.notify_watcher_parent(
+            "watch-1",
+            2,
+            "trigger-a",
+            "idem-1",
+            ref_of("landing_stage", "stage-1", 1),
+        ))
+        .await;
+        let request: v1::NotifyWatcherParentRequest = last_decoded(&state, "notify_watcher_parent");
+        assert_eq!(request.watcher_id, "watch-1");
+        assert_eq!(request.watcher_generation, 2);
+        assert_eq!(request.trigger_key, "trigger-a");
+        assert_eq!(request.notification_idempotency_key, "idem-1");
+        assert_eq!(request.result_ref.unwrap().id, "stage-1");
+
+        done(store.declare_resource("gpu", 3)).await;
+        let request: v1::DeclareResourceRequest = last_decoded(&state, "declare_resource");
+        assert_eq!(request.resource_key, "gpu");
+        assert_eq!(request.capacity, 3);
+
+        let attestation = v1::LaneAttestation {
+            head_sha: "b".repeat(40),
+            diffstat: "1 file changed".into(),
+            tests_passed: 12,
+            tests_failed: 0,
+            ..Default::default()
+        };
+        done(store.mark_done_with_attestation(NODE_MAP_VIEW, attestation.clone())).await;
+        let request: v1::MarkDoneRequest = last_decoded(&state, "mark_done");
+        assert_eq!(request.attestation.unwrap(), attestation);
+        assert_eq!(
+            request.meta.unwrap().target.unwrap().node_id.as_deref(),
+            Some(NODE_MAP_VIEW)
+        );
+
+        done(store.attach_design_path(NODE_MAP_VIEW, "ui/flow.akort.design.json", &digest())).await;
+        let request: v1::AttachDesignRequest = last_decoded(&state, "attach_design");
+        assert_eq!(
+            request.source,
+            Some(v1::attach_design_request::Source::Path(
+                "ui/flow.akort.design.json".into()
+            ))
+        );
+        assert_eq!(request.content_digest, digest());
+        let meta = request.meta.unwrap();
+        assert_eq!(
+            meta.target.as_ref().unwrap().node_id.as_deref(),
+            Some(NODE_MAP_VIEW)
+        );
+        assert_eq!(
+            meta.target.unwrap().entity_id.as_deref(),
+            Some(NODE_MAP_VIEW)
+        );
+
+        done(store.attach_design_external(NODE_MAP_VIEW, ".figma/flow", &digest())).await;
+        let request: v1::AttachDesignRequest = last_decoded(&state, "attach_design");
+        assert_eq!(
+            request.source,
+            Some(v1::attach_design_request::Source::ExternalRef(
+                ".figma/flow".into()
+            ))
+        );
+        assert_eq!(state.call_count("attach_design"), 2);
+
+        let fetched = store.design_gate(NODE_MAP_VIEW).await.unwrap();
+        assert_eq!(fetched, gate);
+        let s = store.snapshot();
+        assert_eq!(s.design_gate(NODE_MAP_VIEW), Some(&gate));
+        assert_eq!(s.design_artifact("art-1"), Some(&artifact));
+        assert_eq!(s.design_artifacts_for_node(NODE_MAP_VIEW), vec![&artifact]);
+        assert!(
+            matches!(
+                s.design_artifact("art-1").unwrap().source,
+                Some(v1::design_artifact::Source::Path(_))
+            ),
+            "lightweight metadata only; no inline bytes"
+        );
+        let request: v1::Target = last_decoded(&state, "get_design_gate");
+        assert_eq!(request.node_id.as_deref(), Some(NODE_MAP_VIEW));
+        assert_eq!(request.entity_id.as_deref(), Some(NODE_MAP_VIEW));
+
+        done(store.approve_design(NODE_MAP_VIEW, 7, 2, &digest())).await;
+        let request: v1::ApproveDesignRequest = last_decoded(&state, "approve_design");
+        assert_eq!(request.artifact_revision, 2);
+        assert_eq!(request.content_digest, digest());
+        assert_eq!(request.meta.unwrap().expected_revision, 7);
+
+        done(store.revise_design(NODE_MAP_VIEW, 7, 2, "tighten spacing")).await;
+        let request: v1::ReviseDesignRequest = last_decoded(&state, "revise_design");
+        assert_eq!(request.artifact_revision, 2);
+        assert_eq!(request.feedback, "tighten spacing");
+        assert_eq!(request.meta.unwrap().expected_revision, 7);
+
+        done(store.waive_design_gate(NODE_MAP_VIEW, 7, "owner approved")).await;
+        let request: v1::WaiveDesignGateRequest = last_decoded(&state, "waive_design_gate");
+        assert_eq!(request.reason, "owner approved");
+        let meta = request.meta.unwrap();
+        assert_eq!(meta.expected_revision, 7);
+        assert_eq!(meta.target.unwrap().node_id.as_deref(), Some(NODE_MAP_VIEW));
+        assert!(store.snapshot().pending.is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn wave4_updates_imports_guides_tabs_and_bridge_round_trip() {
+        let (client, state) = mock_with_state();
+        state.responses.lock().get_update_status = Some(Ok(update_status()));
+        state.responses.lock().list_imports = Some(Ok(v1::ListImportsResponse {
+            rows: vec![manifest("imp-1"), manifest("imp-2")],
+            ..Default::default()
+        }));
+        state.responses.lock().list_import_items = Some(Ok(v1::ListImportItemsResponse {
+            rows: vec![
+                import_item("ii-1", "imp-1"),
+                import_item("ii-wrong", "imp-2"),
+            ],
+            ..Default::default()
+        }));
+        state.responses.lock().list_review_guide = Some(Ok(v1::ListReviewGuideResponse {
+            rows: vec![
+                guide_entry("g-1", PR_248, 1),
+                guide_entry("g-2", PR_248, 2),
+                guide_entry("g-other", PR_193, 1),
+            ],
+            ..Default::default()
+        }));
+        state.responses.lock().list_tab_bindings = Some(Ok(v1::ListTabBindingsResponse {
+            rows: vec![
+                tab_binding("tab-1", MISSION_LIVE),
+                tab_binding("tab-2", MISSION_SEARCH),
+            ],
+            ..Default::default()
+        }));
+        let store = AkortStore::new(client, scope());
+
+        let status = store.refresh_update_status().await.unwrap();
+        assert_eq!(status.current_version, "1.0.0");
+        let s = store.snapshot();
+        assert_eq!(s.update_status(), Some(&status));
+        assert_eq!(s.update_phase(), Some(v1::UpdatePhase::Available));
+        assert!(s.has_available_update());
+        let request: v1::GetUpdateStatusRequest = last_decoded(&state, "get_update_status");
+        assert_eq!(request.target.unwrap().environment_id, ENV_LOCAL);
+
+        done(store.check_for_update(Some("https://updates.example.com/manifest.json".into())))
+            .await;
+        let request: v1::CheckForUpdateRequest = last_decoded(&state, "check_for_update");
+        assert_eq!(
+            request.manifest_url.as_deref(),
+            Some("https://updates.example.com/manifest.json")
+        );
+
+        done(store.stage_update("1.1.0")).await;
+        let request: v1::StageUpdateRequest = last_decoded(&state, "stage_update");
+        assert_eq!(request.version, "1.1.0");
+
+        done(store.apply_update(
+            "1.1.0",
+            Some(v1::UpdateApplyTarget::Daemon),
+            Some(v1::UpdateDrainMode::HibernateNow),
+            Some(15),
+        ))
+        .await;
+        let request: v1::ApplyUpdateRequest = last_decoded(&state, "apply_update");
+        assert_eq!(request.version, "1.1.0");
+        assert_eq!(
+            request.apply_target,
+            Some(v1::UpdateApplyTarget::Daemon as i32)
+        );
+        assert_eq!(
+            request.drain_mode,
+            Some(v1::UpdateDrainMode::HibernateNow as i32)
+        );
+        assert_eq!(request.grace_secs, Some(15));
+
+        done(store.cancel_update(Some("1.1.0".into()))).await;
+        let request: v1::CancelUpdateRequest = last_decoded(&state, "cancel_update");
+        assert_eq!(request.version.as_deref(), Some("1.1.0"));
+
+        let policy = v1::UpdatePolicy {
+            auto_check: true,
+            auto_stage: true,
+            channel: Some(v1::UpdateChannel::Beta as i32),
+            drain_grace_secs: 5,
+            manifest_url: Some("https://updates.example.com/beta.json".into()),
+        };
+        done(store.set_update_policy(policy.clone())).await;
+        let request: v1::SetUpdatePolicyRequest = last_decoded(&state, "set_update_policy");
+        assert_eq!(request.policy.unwrap(), policy);
+
+        let manifests = store.refresh_imports().await.unwrap();
+        assert_eq!(manifests.rows.len(), 2);
+        assert!(manifests.complete);
+        assert_eq!(manifests.next_page_token, None);
+        assert_eq!(store.snapshot().import_manifests.len(), 2);
+
+        let manifest_ref = ref_of("imports", "imp-1", 1).unwrap();
+        let rejected_before = store.snapshot().rejected_malformed_events;
+        let items = store.import_items(manifest_ref.clone()).await.unwrap();
+        assert!(items.complete);
+        assert_eq!(items.next_page_token, None);
+        assert_eq!(items.rows.len(), 1);
+        assert_eq!(items.rows[0].r#ref.as_ref().unwrap().id, "ii-1");
+        let s = store.snapshot();
+        assert_eq!(s.import_items_for_manifest("imp-1").len(), 1);
+        assert!(s.import_items_for_manifest("imp-2").is_empty());
+        assert_eq!(s.rejected_malformed_events, rejected_before + 1);
+        let request: v1::ListImportItemsRequest = last_decoded(&state, "list_import_items");
+        assert_eq!(request.manifest_ref.unwrap().id, "imp-1");
+
+        let source_ref = ref_of("imports", "src-1", 1).unwrap();
+        done(store.preview_import(source_ref.clone())).await;
+        let request: v1::PreviewImportRequest = last_decoded(&state, "preview_import");
+        assert_eq!(request.source_ref.unwrap().id, "src-1");
+
+        done(store.stage_import(manifest_ref.clone(), v1::DuplicatePolicy::Skip)).await;
+        let request: v1::StageImportRequest = last_decoded(&state, "stage_import");
+        assert_eq!(request.manifest_ref.unwrap().id, "imp-1");
+        assert_eq!(request.meta.unwrap().expected_revision, 1);
+        assert_eq!(
+            request.duplicate_policy,
+            Some(v1::DuplicatePolicy::Skip as i32)
+        );
+
+        done(store.commit_import(manifest_ref.clone())).await;
+        let request: v1::CommitImportRequest = last_decoded(&state, "commit_import");
+        assert_eq!(request.manifest_ref.unwrap().id, "imp-1");
+        assert_eq!(request.meta.unwrap().expected_revision, 1);
+
+        done(store.cancel_import(manifest_ref)).await;
+        let request: v1::CancelImportRequest = last_decoded(&state, "cancel_import");
+        assert_eq!(request.manifest_ref.unwrap().id, "imp-1");
+        assert_eq!(request.meta.unwrap().expected_revision, 1);
+
+        let copy_ref = ref_of("projects", "copy-1", 1).unwrap();
+        done(store.remove_import(copy_ref, 4)).await;
+        let request: v1::RemoveImportRequest = last_decoded(&state, "remove_import");
+        assert_eq!(request.copy_ref.unwrap().id, "copy-1");
+        assert_eq!(request.meta.unwrap().expected_revision, 4);
+
+        done(store.generate_guide(PR_248, &"b".repeat(40))).await;
+        let request: v1::GenerateGuideRequest = last_decoded(&state, "generate_guide");
+        assert_eq!(request.head_sha, "b".repeat(40));
+        assert_eq!(
+            request.meta.unwrap().target.unwrap().entity_id.as_deref(),
+            Some(PR_248)
+        );
+
+        let rejected_before = store.snapshot().rejected_malformed_events;
+        let entries = store.review_guide(PR_248).await.unwrap();
+        assert!(entries.complete);
+        assert_eq!(entries.next_page_token, None);
+        assert_eq!(
+            entries
+                .rows
+                .iter()
+                .map(|entry| entry.r#ref.as_ref().unwrap().id.as_str())
+                .collect::<Vec<_>>(),
+            ["g-1", "g-2"]
+        );
+        let s = store.snapshot();
+        assert_eq!(s.pr_guide(PR_248).len(), 2);
+        assert!(s.pr_guide(PR_193).is_empty());
+        assert_eq!(s.rejected_malformed_events, rejected_before + 1);
+        let request: v1::ListReviewGuideRequest = last_decoded(&state, "list_review_guide");
+        assert_eq!(request.pr_id, PR_248);
+
+        let binding = tab_binding("tab-3", MISSION_LIVE);
+        done(store.bind_tab(binding.clone())).await;
+        let request: v1::BindTabRequest = last_decoded(&state, "bind_tab");
+        assert_eq!(request.binding.unwrap(), binding);
+        assert_eq!(
+            request.meta.unwrap().target.unwrap().mission_id.as_deref(),
+            Some(MISSION_LIVE)
+        );
+
+        done(store.unbind_tab("tab-3")).await;
+        let request: v1::UnbindTabRequest = last_decoded(&state, "unbind_tab");
+        assert_eq!(request.binding_id, "tab-3");
+
+        let listed = store.refresh_tab_bindings().await.unwrap();
+        assert_eq!(listed.rows.len(), 2);
+        assert!(listed.complete);
+        assert_eq!(listed.next_page_token, None);
+        let s = store.snapshot();
+        assert_eq!(s.tab_bindings.len(), 2);
+        assert_eq!(s.tab_bindings_for_mission(MISSION_LIVE).len(), 1);
+        assert_eq!(s.tab_bindings_for_actor("actor").len(), 2);
+
+        done(store.revoke_bridge_token("tok-1")).await;
+        let request: v1::RevokeBridgeTokenRequest = last_decoded(&state, "revoke_bridge_token");
+        assert_eq!(request.token_id, "tok-1");
+        assert!(store.snapshot().pending.is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn frozen_fetch_artifact_streams_without_touching_the_snapshot() {
+        let (client, state) = mock_with_state();
+        state.responses.lock().fetch_artifact = Some(vec![
+            v1::ArtifactChunk {
+                offset: 0,
+                data: b"hello".to_vec(),
+                final_chunk: false,
+                total_bytes: 10,
+                sha256: digest(),
+            },
+            v1::ArtifactChunk {
+                offset: 5,
+                data: b"world".to_vec(),
+                final_chunk: true,
+                total_bytes: 10,
+                sha256: digest(),
+            },
+        ]);
+        let store = AkortStore::new(client, scope());
+        let before = store.snapshot();
+
+        let mut stream = store
+            .fetch_artifact(target(), "artifact-1", &digest(), 0)
+            .await
+            .unwrap();
+        let mut chunks = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            chunks.push(chunk.unwrap());
+        }
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].data, b"hello");
+        assert!(!chunks[0].final_chunk);
+        assert_eq!(chunks[1].data, b"world");
+        assert!(chunks[1].final_chunk);
+        assert_eq!(state.fetch_calls.load(Ordering::SeqCst), 1);
+        let request: v1::FetchArtifactRequest = last_decoded(&state, "fetch_artifact");
+        assert_eq!(request.artifact_id, "artifact-1");
+        assert_eq!(request.expected_sha256, digest());
+        assert_eq!(request.offset, 0);
+        assert_eq!(request.target.unwrap().environment_id, ENV_LOCAL);
+        assert!(
+            matches!(
+                store
+                    .fetch_artifact(target(), "artifact-1", &digest(), 7)
+                    .await,
+                Err(ClientError::InvalidArgument(_))
+            ),
+            "offset resume is not served"
+        );
+        assert!(Arc::ptr_eq(&before, &store.snapshot()));
+        assert!(store.snapshot().transcript.is_empty());
+        assert!(store.snapshot().design_artifacts.is_empty());
+
+        assert!(matches!(
+            store.fetch_artifact(target(), "", &digest(), 0).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.fetch_artifact(target(), "artifact-1", "bad", 0).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert_eq!(
+            state.fetch_calls.load(Ordering::SeqCst),
+            1,
+            "invalid builders reject before transport"
+        );
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn bounded_transcript_rejects_bad_bounds_and_attachments() {
+        let (client, state) = mock_with_state();
+        let store = AkortStore::new(client, scope());
+        let valid_bounds = || v1::TranscriptReadBounds {
+            start: Some(v1::transcript_read_bounds::Start::Tail(2)),
+            max_tokens: Some(100),
+            max_items: Some(10),
+        };
+        for bounds in [
+            v1::TranscriptReadBounds {
+                max_tokens: Some(2_001),
+                ..Default::default()
+            },
+            v1::TranscriptReadBounds {
+                max_items: Some(65),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                store.list_transcript_bounded(thread_target(), bounds).await,
+                Err(ClientError::InvalidArgument(_))
+            ));
+        }
+        for selector in [
+            target(),
+            v1::Target {
+                entity_id: Some("agent-a".into()),
+                ..thread_target()
+            },
+            v1::Target {
+                thread_id: Some(" ".into()),
+                ..target()
+            },
+        ] {
+            assert!(
+                matches!(
+                    store
+                        .list_transcript_bounded(selector.clone(), valid_bounds())
+                        .await,
+                    Err(ClientError::InvalidArgument(_))
+                ),
+                "exactly one non-empty thread_id or entity_id: {selector:?}"
+            );
+        }
+        assert_eq!(
+            state.call_count("list_transcript"),
+            0,
+            "invalid bounds reject before transport"
+        );
+
+        let item = |attachments| v1::TranscriptItem {
+            r#ref: ref_of("transcript_item", "ti-1", 1),
+            thread_id: THREAD_COORDINATOR.into(),
+            ordinal: 1,
+            attachments,
+            ..Default::default()
+        };
+        let too_many: Vec<v1::Attachment> = (0..17).map(|i| attachment(&format!("a{i}"))).collect();
+        state.responses.lock().list_transcript = Some(Ok(v1::ListTranscriptResponse {
+            rows: vec![item(too_many)],
+            ..Default::default()
+        }));
+        assert!(matches!(
+            store
+                .list_transcript_bounded(thread_target(), valid_bounds())
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(store.snapshot().transcript.is_empty());
+        assert_eq!(store.snapshot().rejected_malformed_events, 1);
+        assert_eq!(state.call_count("list_transcript"), 1);
+
+        let mut oversized = attachment("oversized");
+        oversized.name = "n".repeat(1_100);
+        state.responses.lock().list_transcript = Some(Ok(v1::ListTranscriptResponse {
+            rows: vec![item(vec![oversized])],
+            ..Default::default()
+        }));
+        assert!(matches!(
+            store
+                .list_transcript_bounded(thread_target(), valid_bounds())
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(store.snapshot().transcript.is_empty());
+        assert_eq!(store.snapshot().rejected_malformed_events, 2);
+        assert_eq!(state.call_count("list_transcript"), 2);
+
+        state.responses.lock().list_transcript = Some(Ok(v1::ListTranscriptResponse {
+            rows: vec![item(vec![attachment("ok")])],
+            ..Default::default()
+        }));
+        let response = store
+            .list_transcript_bounded(thread_target(), valid_bounds())
+            .await
+            .unwrap();
+        assert_eq!(response.rows.len(), 1);
+        assert_eq!(response.rows[0].attachments.len(), 1);
+        assert!(
+            store.snapshot().transcript.is_empty(),
+            "bounded transcript reads are never cached"
+        );
+        assert_eq!(store.snapshot().rejected_malformed_events, 2);
+        let request: v1::ListTranscriptRequest = last_decoded(&state, "list_transcript");
+        assert_eq!(request.bounds.unwrap().max_items, Some(10));
+        store.close();
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingStorage {
+        inner: MemoryDeviceStorage,
+        intents: Arc<Mutex<Vec<PendingIntent>>>,
+    }
+
+    impl DeviceStorage for RecordingStorage {
+        fn load(&self, scope: DeviceScope) -> Rpc<LocalState> {
+            self.inner.load(scope)
+        }
+        fn commit(&self, batch: LocalBatch) -> Rpc<()> {
+            self.intents.lock().extend(batch.put_intents.clone());
+            self.inner.commit(batch)
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_intents_round_trip_and_settle_without_leaking_pending() {
+        let (client, state) = mock_with_state();
+        let storage = RecordingStorage::default();
+        let store = AkortStore::with_storage(client, scope(), Arc::new(storage.clone()));
+
+        let source = account_source("src-1", 1, 0);
+        let (release_tx, release_rx) = oneshot::channel();
+        *state.hold_next.lock() = Some(release_rx);
+        let task = {
+            let store = store.clone();
+            let source = source.clone();
+            tokio::spawn(async move { store.add_account_source(source).await })
+        };
+        until(&store, |s| {
+            s.pending.values().any(|p| {
+                p.method == "add_account_source" && p.phase == akort_client::PendingPhase::Sending
+            })
+        })
+        .await;
+        release_tx.send(()).unwrap();
+        let receipt = task.await.unwrap().unwrap();
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed);
+        until(&store, |s| s.pending.is_empty()).await;
+
+        let recorded = storage.intents.lock().clone();
+        let intent = recorded
+            .iter()
+            .find(|intent| intent.method == "add_account_source")
+            .expect("add_account_source intent");
+        match Command::decode(&intent.method, &intent.payload).expect("roundtrip") {
+            Command::AddAccountSource(request) => {
+                let meta = request.meta.unwrap();
+                assert_eq!(meta.client_request_id, intent.client_request_id);
+                assert_eq!(meta.device_id, DEVICE);
+                assert_eq!(meta.target.unwrap().environment_id, ENV_LOCAL);
+                assert_eq!(request.source.unwrap(), source);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+        assert!(storage.inner.state(&scope()).intents.is_empty());
+
+        let (release_tx, release_rx) = oneshot::channel();
+        *state.hold_next.lock() = Some(release_rx);
+        let task = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .apply_update(
+                        "1.1.0",
+                        Some(v1::UpdateApplyTarget::Daemon),
+                        Some(v1::UpdateDrainMode::WaitActiveTurns),
+                        Some(30),
+                    )
+                    .await
+            })
+        };
+        until(&store, |s| {
+            s.pending.values().any(|p| p.method == "apply_update")
+        })
+        .await;
+        release_tx.send(()).unwrap();
+        let receipt = task.await.unwrap().unwrap();
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed);
+        until(&store, |s| s.pending.is_empty()).await;
+        let recorded = storage.intents.lock().clone();
+        let intent = recorded
+            .iter()
+            .find(|intent| intent.method == "apply_update")
+            .expect("apply_update intent");
+        match Command::decode(&intent.method, &intent.payload).expect("roundtrip") {
+            Command::ApplyUpdate(request) => {
+                assert_eq!(request.version, "1.1.0");
+                assert_eq!(
+                    request.apply_target,
+                    Some(v1::UpdateApplyTarget::Daemon as i32)
+                );
+                assert_eq!(
+                    request.drain_mode,
+                    Some(v1::UpdateDrainMode::WaitActiveTurns as i32)
+                );
+                assert_eq!(request.grace_secs, Some(30));
+                assert_eq!(
+                    request.meta.unwrap().client_request_id,
+                    intent.client_request_id
+                );
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+        assert!(storage.inner.state(&scope()).intents.is_empty());
+
+        let (release_tx, release_rx) = oneshot::channel();
+        *state.hold_next.lock() = Some(release_rx);
+        let task = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .create_thread_read_grant(
+                        THREAD_COORDINATOR,
+                        "agent-a",
+                        v1::ThreadReadGranteeKind::Agent,
+                    )
+                    .await
+            })
+        };
+        until(&store, |s| {
+            s.pending
+                .values()
+                .any(|p| p.method == "create_thread_read_grant")
+        })
+        .await;
+        release_tx.send(()).unwrap();
+        let receipt = task.await.unwrap().unwrap();
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed);
+        until(&store, |s| s.pending.is_empty()).await;
+        let recorded = storage.intents.lock().clone();
+        let intent = recorded
+            .iter()
+            .find(|intent| intent.method == "create_thread_read_grant")
+            .expect("create_thread_read_grant intent");
+        match Command::decode(&intent.method, &intent.payload).expect("roundtrip") {
+            Command::CreateThreadReadGrant(request) => {
+                assert_eq!(request.thread_id, THREAD_COORDINATOR);
+                assert_eq!(request.grantee_id, "agent-a");
+                assert_eq!(
+                    request.grantee_kind,
+                    Some(v1::ThreadReadGranteeKind::Agent as i32)
+                );
+                let meta = request.meta.unwrap();
+                assert_eq!(
+                    meta.target.unwrap().thread_id.as_deref(),
+                    Some(THREAD_COORDINATOR)
+                );
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+        assert!(storage.inner.state(&scope()).intents.is_empty());
+        assert!(store.snapshot().pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_wave4_builders_fail_before_storage_and_transport() {
+        let (client, state) = mock_with_state();
+        let storage = RecordingStorage::default();
+        let store = AkortStore::with_storage(client, scope(), Arc::new(storage.clone()));
+
+        let mut bad_source = account_source("src-1", 1, 0);
+        bad_source.harness_key = "nope".into();
+        assert!(matches!(
+            store.add_account_source(bad_source).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .update_account_source(account_source("src-1", 0, 0))
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.reorder_account_sources("claude", vec![]).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .reorder_account_sources("claude", vec!["a".into(), "a".into()])
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.remove_account_source(" ").await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.model_approval_policy("", MODEL_GPT5).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .approve_model(
+                    "req-1",
+                    v1::ModelApprovalBinding {
+                        route_spec: String::new(),
+                        ..model_binding()
+                    },
+                )
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.deny_model("").await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .answer_browser_origin_approval("", v1::ApprovalDecision::Deny)
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .create_thread_read_grant(THREAD_COORDINATOR, "", v1::ThreadReadGranteeKind::Agent)
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.revoke_thread_read_grant("").await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.adopt_agent(NODE_MAP_VIEW, "").await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .update_scope(
+                    AGENT_MAP_VIEW,
+                    MISSION_LIVE,
+                    1,
+                    v1::LeadScopePatch {
+                        plan_node_id: Some(NODE_MAP_VIEW.into()),
+                        clear_plan_node_id: true,
+                        ..Default::default()
+                    },
+                )
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .open_wave(AGENT_MAP_VIEW, "wave-x", None, Some(0), None)
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.seal_wave("", 1).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.notify_watcher_parent("w", 1, "", "k", None).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.declare_resource("gpu", 0).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .mark_done_with_attestation(
+                    NODE_MAP_VIEW,
+                    v1::LaneAttestation {
+                        head_sha: "not-a-sha".into(),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .attach_design_path(NODE_MAP_VIEW, "ui/flow.json", &digest())
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .attach_design_external(NODE_MAP_VIEW, "", &digest())
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.approve_design(NODE_MAP_VIEW, 1, 0, &digest()).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.revise_design(NODE_MAP_VIEW, 1, 0, "fix").await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .waive_design_gate(NODE_MAP_VIEW, 1, &"r".repeat(1_025))
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.bind_tab(v1::BrowserTabBinding::default()).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.unbind_tab("").await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.revoke_bridge_token("").await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.check_for_update(Some(String::new())).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.stage_update(" ").await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.apply_update("", None, None, None).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.preview_import(v1::Ref::default()).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .stage_import(v1::Ref::default(), v1::DuplicatePolicy::Skip)
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.commit_import(v1::Ref::default()).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.cancel_import(v1::Ref::default()).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.remove_import(v1::Ref::default(), 1).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.generate_guide(PR_248, "bad").await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .list_transcript_bounded(
+                    target(),
+                    v1::TranscriptReadBounds {
+                        max_items: Some(0),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+
+        assert!(
+            state.calls.lock().is_empty(),
+            "no builder failure reached transport: {:?}",
+            state
+                .calls
+                .lock()
+                .iter()
+                .map(|(method, _)| method.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(storage.inner.commit_count(), 0);
+        assert!(storage.intents.lock().is_empty());
+        assert!(store.snapshot().pending.is_empty());
+        assert_eq!(
+            store.snapshot().rejected_malformed_events,
+            0,
+            "no malformed rows were touched"
+        );
+    }
+
+    fn grants_response(
+        rows: Vec<v1::ThreadReadGrant>,
+    ) -> Option<Result<v1::ListThreadReadGrantsResponse, ClientError>> {
+        Some(Ok(v1::ListThreadReadGrantsResponse {
+            rows,
+            ..Default::default()
+        }))
+    }
+
+    fn revoked_grant(id: &str, thread_id: &str, grantee_id: &str) -> v1::ThreadReadGrant {
+        v1::ThreadReadGrant {
+            r#ref: ref_of("thread_read_grant", id, 2),
+            revoked_at: Some(Default::default()),
+            ..grant(id, thread_id, grantee_id)
+        }
+    }
+
+    fn keys<V>(map: &std::collections::BTreeMap<String, V>) -> Vec<&str> {
+        map.keys().map(String::as_str).collect()
+    }
+
+    fn assert_untouched(state: &MockState, storage: &RecordingStorage, store: &AkortStore) {
+        assert!(
+            state.calls.lock().is_empty(),
+            "rejected before transport: {:?}",
+            state
+                .calls
+                .lock()
+                .iter()
+                .map(|(method, _)| method.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            storage.inner.commit_count(),
+            0,
+            "rejected before the outbox"
+        );
+        assert!(storage.intents.lock().is_empty());
+        assert!(store.snapshot().pending.is_empty());
+    }
+
+    fn expected_revision(state: &MockState, method: &str) -> u64 {
+        let payload = state.recorded(method);
+        let payload = payload.last().expect("recorded command");
+        let meta = match method {
+            "stage_import" => decode::<v1::StageImportRequest>(payload).meta,
+            "commit_import" => decode::<v1::CommitImportRequest>(payload).meta,
+            "cancel_import" => decode::<v1::CancelImportRequest>(payload).meta,
+            "remove_import" => decode::<v1::RemoveImportRequest>(payload).meta,
+            "approve_design" => decode::<v1::ApproveDesignRequest>(payload).meta,
+            "revise_design" => decode::<v1::ReviseDesignRequest>(payload).meta,
+            "waive_design_gate" => decode::<v1::WaiveDesignGateRequest>(payload).meta,
+            "attach_design" => decode::<v1::AttachDesignRequest>(payload).meta,
+            "set_model_approval_policy" => {
+                decode::<v1::SetModelApprovalPolicyRequest>(payload).meta
+            }
+            other => panic!("no meta decoder for {other}"),
+        };
+        meta.expect("command meta").expected_revision
+    }
+
+    #[tokio::test]
+    async fn f707_owner_only_wave4_reads_never_block_paired_device_hydration() {
+        let (client, state) = mock_with_state();
+        let denied =
+            || ClientError::Unauthorized("owner-only read denied for paired device".into());
+        {
+            let mut r = state.responses.lock();
+            r.list_account_sources = Some(Err(denied()));
+            r.get_update_status = Some(Err(denied()));
+            r.list_tab_bindings = Some(Err(denied()));
+            r.list_thread_read_grants = Some(Err(denied()));
+            r.list_imports = Some(Err(denied()));
+        }
+
+        let store = started(client).await;
+        let s = store.snapshot();
+        assert_eq!(s.connection, ConnectionState::Live);
+        assert!(!s.missions.is_empty(), "core collections still hydrate");
+        assert!(s.account_sources.is_empty());
+        assert!(s.update_status.is_none());
+        assert!(s.tab_bindings.is_empty());
+        assert!(s.thread_read_grants.is_empty());
+        assert!(s.import_manifests.is_empty());
+        assert_eq!(s.rejected_malformed_events, 0);
+        let subs = state.subscribes.lock().clone();
+        assert_eq!(
+            subs.len(),
+            1,
+            "no rebase loop on PermissionDenied: {subs:?}"
+        );
+        for method in [
+            "list_account_sources",
+            "get_update_status",
+            "list_tab_bindings",
+            "list_thread_read_grants",
+            "list_imports",
+        ] {
+            assert_eq!(state.call_count(method), 1, "{method} read exactly once");
+        }
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f708_import_transitions_send_the_manifest_cas_revision() {
+        let (client, state) = mock_with_state();
+        let storage = RecordingStorage::default();
+        let store = AkortStore::with_storage(client, scope(), Arc::new(storage.clone()));
+
+        let uncached = ref_of("imports", "imp-9", 0).unwrap();
+        let copy = ref_of("projects", "copy-1", 1).unwrap();
+        for result in [
+            store
+                .stage_import(uncached.clone(), v1::DuplicatePolicy::Skip)
+                .await,
+            store.commit_import(uncached.clone()).await,
+            store.cancel_import(uncached.clone()).await,
+            store.remove_import(copy.clone(), 0).await,
+            store
+                .stage_import(
+                    ref_of("import_manifest", "imp-9", 2).unwrap(),
+                    v1::DuplicatePolicy::Skip,
+                )
+                .await,
+            store
+                .remove_import(ref_of("imports", "copy-1", 1).unwrap(), 2)
+                .await,
+        ] {
+            assert!(
+                matches!(result, Err(ClientError::InvalidArgument(_))),
+                "{result:?}"
+            );
+        }
+        assert_untouched(&state, &storage, &store);
+
+        done(store.stage_import(
+            ref_of("imports", "imp-1", 5).unwrap(),
+            v1::DuplicatePolicy::Skip,
+        ))
+        .await;
+        assert_eq!(expected_revision(&state, "stage_import"), 5);
+        done(store.commit_import(ref_of("imports", "imp-1", 6).unwrap())).await;
+        assert_eq!(expected_revision(&state, "commit_import"), 6);
+        done(store.cancel_import(ref_of("imports", "imp-1", 7).unwrap())).await;
+        assert_eq!(expected_revision(&state, "cancel_import"), 7);
+        done(store.remove_import(copy.clone(), 8)).await;
+        assert_eq!(expected_revision(&state, "remove_import"), 8);
+        let threads_copy = ref_of("threads", "copy-t", 1).unwrap();
+        done(store.remove_import(threads_copy, 8)).await;
+        assert_eq!(state.call_count("remove_import"), 2);
+
+        {
+            let mut r = state.responses.lock();
+            r.list_imports = Some(Ok(v1::ListImportsResponse {
+                rows: vec![v1::ImportManifest {
+                    r#ref: ref_of("imports", "imp-1", 3),
+                    ..manifest("imp-1")
+                }],
+                ..Default::default()
+            }));
+            r.list_import_items = Some(Ok(v1::ListImportItemsResponse {
+                rows: vec![v1::ImportItem {
+                    copy_ref: Some(copy.clone()),
+                    ..import_item("ii-1", "imp-1")
+                }],
+                ..Default::default()
+            }));
+        }
+        store.refresh_imports().await.unwrap();
+        store
+            .import_items(ref_of("imports", "imp-1", 3).unwrap())
+            .await
+            .unwrap();
+        let cached = ref_of("imports", "imp-1", 0).unwrap();
+        done(store.stage_import(cached.clone(), v1::DuplicatePolicy::Replace)).await;
+        assert_eq!(expected_revision(&state, "stage_import"), 3);
+        done(store.commit_import(cached.clone())).await;
+        assert_eq!(expected_revision(&state, "commit_import"), 3);
+        done(store.cancel_import(cached)).await;
+        assert_eq!(expected_revision(&state, "cancel_import"), 3);
+        done(store.remove_import(copy, 0)).await;
+        assert_eq!(expected_revision(&state, "remove_import"), 3);
+
+        done(store.stage_import(
+            ref_of("imports", "imp-1", 9).unwrap(),
+            v1::DuplicatePolicy::Skip,
+        ))
+        .await;
+        assert_eq!(
+            expected_revision(&state, "stage_import"),
+            9,
+            "an explicit revision wins over the cache"
+        );
+
+        let staged = storage
+            .intents
+            .lock()
+            .iter()
+            .filter(|intent| intent.method == "stage_import")
+            .map(
+                |intent| match Command::decode(&intent.method, &intent.payload) {
+                    Some(Command::StageImport(request)) => request.meta.unwrap().expected_revision,
+                    other => panic!("unexpected {other:?}"),
+                },
+            )
+            .collect::<Vec<_>>();
+        assert_eq!(staged, [5, 3, 9], "the outbox persists the CAS revision");
+        assert!(store.snapshot().pending.is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f709_design_decisions_carry_the_reviewed_revision_after_the_cache_moves() {
+        let (client, state) = mock_with_state();
+        let store = started(client).await;
+        let reviewed = store.snapshot().plan_nodes[NODE_MAP_VIEW].clone();
+        assert!(reviewed.structural_revision > 0);
+        let reviewed_revision = reviewed.structural_revision;
+
+        let moved = v1::PlanNode {
+            revision: reviewed.revision + 1,
+            structural_revision: reviewed_revision + 5,
+            ..reviewed.clone()
+        };
+        state.emit(v1::event::Change::PlanNode(moved)).await;
+        until(&store, move |s| {
+            s.plan_nodes
+                .get(NODE_MAP_VIEW)
+                .is_some_and(|n| n.structural_revision == reviewed_revision + 5)
+        })
+        .await;
+
+        done(store.approve_design(NODE_MAP_VIEW, reviewed_revision, 2, &digest())).await;
+        assert_eq!(
+            expected_revision(&state, "approve_design"),
+            reviewed_revision,
+            "the owner's reviewed revision, never the newer cached one"
+        );
+        done(store.revise_design(NODE_MAP_VIEW, reviewed_revision, 2, "tighten spacing")).await;
+        assert_eq!(
+            expected_revision(&state, "revise_design"),
+            reviewed_revision
+        );
+        done(store.waive_design_gate(NODE_MAP_VIEW, reviewed_revision, "owner approved")).await;
+        assert_eq!(
+            expected_revision(&state, "waive_design_gate"),
+            reviewed_revision
+        );
+        done(store.attach_design_external(NODE_MAP_VIEW, ".figma/flow", &digest())).await;
+        assert_eq!(
+            expected_revision(&state, "attach_design"),
+            reviewed_revision + 5,
+            "an attach is not an owner review and guards the cached structural revision"
+        );
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f710_model_policy_writes_guard_the_policy_revision() {
+        let (client, state) = mock_with_state();
+        let store = AkortStore::new(client, scope());
+        let cached = v1::ModelApprovalPolicy {
+            policy_revision: 4,
+            ..model_policy("reviewer", MODEL_GPT5)
+        };
+        state.responses.lock().get_model_approval_policy = Some(Ok(cached.clone()));
+        store
+            .model_approval_policy("reviewer", MODEL_GPT5)
+            .await
+            .unwrap();
+
+        let update = v1::ModelApprovalPolicy {
+            require_owner_approval: false,
+            ..cached.clone()
+        };
+        done(store.set_model_approval_policy(update.clone())).await;
+        assert_eq!(expected_revision(&state, "set_model_approval_policy"), 4);
+
+        done(store.set_model_approval_policy(v1::ModelApprovalPolicy {
+            policy_revision: 3,
+            ..update.clone()
+        }))
+        .await;
+        assert_eq!(
+            expected_revision(&state, "set_model_approval_policy"),
+            3,
+            "the caller's stale revision is sent as-is so the daemon can reject it"
+        );
+
+        let before = state.call_count("set_model_approval_policy");
+        assert!(matches!(
+            store
+                .set_model_approval_policy(v1::ModelApprovalPolicy {
+                    policy_revision: 0,
+                    ..update
+                })
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert_eq!(state.call_count("set_model_approval_policy"), before);
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f712_wave4_refreshes_and_hydration_follow_every_page() {
+        const ROWS: usize = 55;
+        let (client, state) = mock_with_state();
+        state.page_size.store(20, Ordering::SeqCst);
+        let grants: Vec<_> = (0..ROWS)
+            .map(|i| {
+                grant(
+                    &format!("g-{i:03}"),
+                    THREAD_COORDINATOR,
+                    &format!("agent-{i}"),
+                )
+            })
+            .collect();
+        {
+            let mut r = state.responses.lock();
+            r.list_thread_read_grants = grants_response(grants.clone());
+            r.list_account_sources = Some(Ok(v1::ListAccountSourcesResponse {
+                rows: (0..ROWS)
+                    .map(|i| account_source(&format!("src-{i:03}"), 1, i as u32))
+                    .collect(),
+                ..Default::default()
+            }));
+            r.list_imports = Some(Ok(v1::ListImportsResponse {
+                rows: (0..ROWS)
+                    .map(|i| manifest(&format!("imp-{i:03}")))
+                    .collect(),
+                ..Default::default()
+            }));
+            r.list_tab_bindings = Some(Ok(v1::ListTabBindingsResponse {
+                rows: (0..ROWS)
+                    .map(|i| tab_binding(&format!("tab-{i:03}"), MISSION_LIVE))
+                    .collect(),
+                ..Default::default()
+            }));
+        }
+
+        let store = started(client).await;
+        let s = store.snapshot();
+        assert_eq!(s.thread_read_grants.len(), ROWS);
+        assert_eq!(s.account_sources.len(), ROWS);
+        assert_eq!(s.import_manifests.len(), ROWS);
+        assert_eq!(s.tab_bindings.len(), ROWS);
+        for method in [
+            "list_thread_read_grants",
+            "list_account_sources",
+            "list_imports",
+            "list_tab_bindings",
+        ] {
+            assert_eq!(state.call_count(method), 3, "{method} pages");
+        }
+        let tokens = |state: &MockState| {
+            state
+                .recorded("list_thread_read_grants")
+                .iter()
+                .map(|payload| {
+                    decode::<v1::ListThreadReadGrantsRequest>(payload)
+                        .window
+                        .and_then(|w| w.page)
+                        .map(|p| p.page_token)
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tokens(&state), ["", "20", "40"]);
+
+        let mut remaining = grants;
+        remaining.truncate(51);
+        state.responses.lock().list_thread_read_grants = grants_response(remaining);
+        let listed = store.refresh_thread_read_grants().await.unwrap();
+        assert_eq!(listed.rows.len(), 51);
+        assert!(listed.complete);
+        assert_eq!(listed.next_page_token, None);
+        let s = store.snapshot();
+        assert_eq!(
+            s.thread_read_grants.len(),
+            51,
+            "a complete refresh replaces"
+        );
+        assert!(!s.thread_read_grants.contains_key("g-054"));
+        assert_eq!(tokens(&state)[3..], ["", "20", "40"]);
+
+        let sources = store.refresh_account_sources().await.unwrap();
+        assert_eq!((sources.rows.len(), sources.complete), (ROWS, true));
+        let imports = store.refresh_imports().await.unwrap();
+        assert_eq!((imports.rows.len(), imports.complete), (ROWS, true));
+        let tabs = store.refresh_tab_bindings().await.unwrap();
+        assert_eq!((tabs.rows.len(), tabs.complete), (ROWS, true));
+        for method in ["list_account_sources", "list_imports", "list_tab_bindings"] {
+            assert_eq!(state.call_count(method), 6, "{method} refresh pages");
+        }
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f713_an_older_refresh_never_overwrites_a_newer_one() {
+        let (client, state) = mock_with_state();
+        let store = AkortStore::new(client, scope());
+        let active = grant("g-1", THREAD_COORDINATOR, "agent-a");
+        let revoked = revoked_grant("g-1", THREAD_COORDINATOR, "agent-a");
+
+        state.responses.lock().list_thread_read_grants = grants_response(vec![active.clone()]);
+        let release = state.hold_read("list_thread_read_grants");
+        let older = tokio::spawn({
+            let store = store.clone();
+            async move { store.refresh_thread_read_grants().await }
+        });
+        state.wait_for_calls("list_thread_read_grants", 1).await;
+
+        state.responses.lock().list_thread_read_grants = grants_response(vec![revoked.clone()]);
+        let newer = store.refresh_thread_read_grants().await.unwrap();
+        assert_eq!(newer.rows, vec![revoked.clone()]);
+        assert!(
+            store
+                .snapshot()
+                .active_thread_read_grants(THREAD_COORDINATOR)
+                .is_empty()
+        );
+
+        release.send(()).unwrap();
+        let older_rows = older.await.unwrap().unwrap();
+        assert_eq!(
+            older_rows.rows,
+            vec![active],
+            "the late caller still sees its own rows"
+        );
+        let s = store.snapshot();
+        assert_eq!(
+            s.thread_read_grants["g-1"], revoked,
+            "the newer refresh wins"
+        );
+        assert!(s.active_thread_read_grants(THREAD_COORDINATOR).is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f713_a_delayed_snapshot_never_overwrites_a_newer_refresh() {
+        let (client, state) = mock_with_state();
+        let active = grant("g-1", THREAD_COORDINATOR, "agent-a");
+        let revoked = revoked_grant("g-1", THREAD_COORDINATOR, "agent-a");
+        state.responses.lock().list_thread_read_grants = grants_response(vec![active]);
+        let release = state.hold_read("list_thread_read_grants");
+
+        let store = AkortStore::new(client, scope());
+        store.open_environment_interest();
+        store.start();
+        state.wait_for_calls("list_thread_read_grants", 1).await;
+
+        state.responses.lock().list_thread_read_grants = grants_response(vec![revoked.clone()]);
+        store.refresh_thread_read_grants().await.unwrap();
+        release.send(()).unwrap();
+        let s = until(&store, |s| live(s, "environment")).await;
+        assert_eq!(
+            s.thread_read_grants["g-1"], revoked,
+            "the snapshot cut before the refresh must not resurrect the grant"
+        );
+        assert!(s.active_thread_read_grants(THREAD_COORDINATOR).is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f713_scoped_interests_merge_instead_of_wiping_grants() {
+        let (client, state) = mock_with_state();
+        state.responses.lock().list_thread_read_grants = grants_response(vec![
+            grant("g-1", THREAD_COORDINATOR, "agent-a"),
+            grant("g-2", "thread-other", "agent-b"),
+        ]);
+        let store = started(client).await;
+        assert_eq!(keys(&store.snapshot().thread_read_grants), ["g-1", "g-2"]);
+
+        state.responses.lock().list_thread_read_grants =
+            grants_response(vec![grant("g-3", THREAD_COORDINATOR, "agent-c")]);
+        for (interest_id, target) in [
+            (
+                "scoped-mission",
+                v1::Target {
+                    mission_id: Some(MISSION_LIVE.into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "scoped-thread",
+                v1::Target {
+                    thread_id: Some(THREAD_COORDINATOR.into()),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            store.open_interest(InterestSpec {
+                interest_id: interest_id.into(),
+                collection: Collection::Missions,
+                target,
+                filter: String::new(),
+                page_size: 0,
+            });
+        }
+        let s = until(&store, |s| {
+            live(s, "scoped-mission") && live(s, "scoped-thread")
+        })
+        .await;
+        assert_eq!(
+            keys(&s.thread_read_grants),
+            ["g-1", "g-2", "g-3"],
+            "a scoped listing is partial and merges"
+        );
+
+        store.refresh_thread_read_grants().await.unwrap();
+        assert_eq!(
+            keys(&store.snapshot().thread_read_grants),
+            ["g-3"],
+            "an unscoped complete refresh stays authoritative"
+        );
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f721_update_scope_needs_an_explicit_or_cached_mission() {
+        let (client, state) = mock_with_state();
+        let storage = RecordingStorage::default();
+        let store = AkortStore::with_storage(client, scope(), Arc::new(storage.clone()));
+        let patch = || v1::LeadScopePatch {
+            objective: Some("Ship the map".into()),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .snapshot()
+                .agent_mission(AGENT_LOCATION_STREAM)
+                .is_none()
+        );
+        assert!(matches!(
+            store
+                .update_scope(AGENT_LOCATION_STREAM, "", 2, patch())
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert_untouched(&state, &storage, &store);
+
+        done(store.update_scope(AGENT_LOCATION_STREAM, MISSION_SEARCH, 2, patch())).await;
+        let request: v1::UpdateScopeRequest = last_decoded(&state, "update_scope");
+        let meta = request.meta.unwrap();
+        assert_eq!(meta.expected_revision, 2);
+        let scope_target = meta.target.unwrap();
+        assert_eq!(scope_target.mission_id.as_deref(), Some(MISSION_SEARCH));
+        assert_eq!(
+            scope_target.entity_id.as_deref(),
+            Some(AGENT_LOCATION_STREAM)
+        );
+        store.close();
+
+        let (client, state) = mock_with_state();
+        let store = AkortStore::new(client, scope());
+        store.open_interest(InterestSpec {
+            interest_id: "tree-live".into(),
+            collection: Collection::Agents,
+            target: v1::Target {
+                mission_id: Some(MISSION_LIVE.into()),
+                entity_id: Some(AGENT_COORDINATOR.into()),
+                ..Default::default()
+            },
+            filter: String::new(),
+            page_size: 200,
+        });
+        store.open_environment_interest();
+        store.start();
+        let s = until(&store, |s| live(s, "tree-live") && live(s, "environment")).await;
+        assert_eq!(
+            s.agent_mission(AGENT_LOCATION_STREAM).as_deref(),
+            Some(MISSION_LIVE)
+        );
+        done(store.update_scope(AGENT_LOCATION_STREAM, "", 2, patch())).await;
+        let request: v1::UpdateScopeRequest = last_decoded(&state, "update_scope");
+        assert_eq!(
+            request.meta.unwrap().target.unwrap().mission_id.as_deref(),
+            Some(MISSION_LIVE),
+            "falls back to the cached agent ancestry"
+        );
+        store.close();
+    }
+
+    fn many_grants(count: usize) -> Vec<v1::ThreadReadGrant> {
+        (0..count)
+            .map(|i| {
+                grant(
+                    &format!("g-{i:05}"),
+                    THREAD_COORDINATOR,
+                    &format!("agent-{i}"),
+                )
+            })
+            .collect()
+    }
+
+    fn grant_page_tokens(state: &MockState) -> Vec<String> {
+        state
+            .recorded("list_thread_read_grants")
+            .iter()
+            .map(|payload| {
+                decode::<v1::ListThreadReadGrantsRequest>(payload)
+                    .window
+                    .and_then(|w| w.page)
+                    .map(|p| p.page_token)
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn f712_grant_refresh_stops_at_the_row_cap_and_resumes_from_its_token() {
+        const MAX: usize = akort_client::MAX_THREAD_READ_GRANTS;
+        let grants = many_grants(MAX + 76);
+        let (client, state) = mock_with_state();
+        state.page_size.store(64, Ordering::SeqCst);
+        state.responses.lock().list_thread_read_grants = grants_response(grants.clone());
+        let store = AkortStore::new(client, scope());
+
+        let first = store.refresh_thread_read_grants().await.unwrap();
+        assert_eq!(first.rows.len(), MAX, "never more than the row cap");
+        assert_eq!(first.rows[..], grants[..MAX]);
+        assert!(!first.complete);
+        let token = first.next_page_token.clone().expect("a resumable token");
+        assert_eq!(token, MAX.to_string());
+        let first_calls = state.call_count("list_thread_read_grants");
+        assert!(store.snapshot().thread_read_grants.len() <= MAX);
+
+        let rest = store.refresh_thread_read_grants_from(&token).await.unwrap();
+        assert_eq!(
+            rest.rows[..],
+            grants[MAX..],
+            "the resumed read fetches the rest"
+        );
+        assert!(rest.complete);
+        assert_eq!(rest.next_page_token, None);
+        assert_eq!(grant_page_tokens(&state)[first_calls], token);
+        assert!(store.snapshot().thread_read_grants.len() <= MAX);
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f712_an_overfull_grant_page_is_truncated_to_the_row_cap() {
+        const MAX: usize = akort_client::MAX_THREAD_READ_GRANTS;
+        let grants = many_grants(MAX + 76);
+        let (client, state) = mock_with_state();
+        state.responses.lock().list_thread_read_grants = grants_response(grants.clone());
+        let store = AkortStore::new(client, scope());
+
+        let listed = store.refresh_thread_read_grants().await.unwrap();
+        assert_eq!(state.call_count("list_thread_read_grants"), 1);
+        assert_eq!(listed.rows[..], grants[..MAX], "the peer ignored page_size");
+        assert!(!listed.complete);
+        assert_eq!(
+            listed.next_page_token, None,
+            "no token resumes after rows the peer sent past the cap"
+        );
+        assert_eq!(store.snapshot().thread_read_grants.len(), MAX);
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f713_a_scoped_read_never_suppresses_the_in_flight_initial_global_snapshot() {
+        let (client, state) = mock_with_state();
+        let newer = v1::ThreadReadGrant {
+            r#ref: ref_of("thread_read_grant", "g-1", 2),
+            granted_by: "principal-newer".into(),
+            ..grant("g-1", THREAD_COORDINATOR, "agent-a")
+        };
+        let scoped_only = grant("g-4", THREAD_COORDINATOR, "agent-d");
+        state.responses.lock().list_thread_read_grants = grants_response(vec![
+            grant("g-1", THREAD_COORDINATOR, "agent-a"),
+            grant("g-2", THREAD_COORDINATOR, "agent-b"),
+            grant("g-3", "thread-other", "agent-c"),
+        ]);
+        let release = state.hold_read("list_thread_read_grants");
+        let store = AkortStore::new(client, scope());
+        store.open_environment_interest();
+        store.start();
+        state.wait_for_calls("list_thread_read_grants", 1).await;
+
+        state.responses.lock().list_thread_read_grants =
+            grants_response(vec![newer.clone(), scoped_only.clone()]);
+        store.open_interest(InterestSpec {
+            interest_id: "scoped-mission".into(),
+            collection: Collection::Missions,
+            target: v1::Target {
+                mission_id: Some(MISSION_LIVE.into()),
+                ..Default::default()
+            },
+            filter: String::new(),
+            page_size: 0,
+        });
+        let s = until(&store, |s| live(s, "scoped-mission")).await;
+        assert!(
+            !live(&s, "environment"),
+            "the global snapshot is still held"
+        );
+        assert_eq!(keys(&s.thread_read_grants), ["g-1", "g-4"]);
+
+        release.send(()).unwrap();
+        let s = until(&store, |s| live(s, "environment")).await;
+        assert_eq!(
+            keys(&s.thread_read_grants),
+            ["g-1", "g-2", "g-3", "g-4"],
+            "the delayed global snapshot installs global grants without dropping a brand-new grant confirmed by a newer scoped read"
+        );
+        assert_eq!(
+            s.thread_read_grants["g-1"], newer,
+            "the newer scoped revision survives the older global snapshot"
+        );
+        assert_eq!(
+            s.thread_read_grants["g-4"], scoped_only,
+            "the grant present only in the newer scoped read survives the delayed global snapshot"
+        );
+
+        // A later global refresh issued after the scoped read still authoritatively replaces.
+        state.responses.lock().list_thread_read_grants = grants_response(vec![
+            newer.clone(),
+            grant("g-2", THREAD_COORDINATOR, "agent-b"),
+        ]);
+        let refreshed = store.refresh_thread_read_grants().await.unwrap();
+        assert!(refreshed.complete);
+        assert_eq!(
+            keys(&store.snapshot().thread_read_grants),
+            ["g-1", "g-2"],
+            "a newer global refresh still removes server-deleted grants"
+        );
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f728_a_model_approval_without_a_primary_model_reaches_needs_you() {
+        let (client, state) = mock_with_state();
+        let store = started(client).await;
+        let rejected = store.snapshot().rejected_malformed_events;
+        let body = v1::ModelApprovalBody {
+            role_key: "reviewer".into(),
+            primary_model: String::new(),
+            binding: Some(model_binding()),
+        };
+        state
+            .emit(v1::event::Change::OwnerRequest(v1::OwnerRequest {
+                r#ref: ref_of("owner_request", "req-f728", 1),
+                blocking: true,
+                body: Some(v1::owner_request::Body::ModelApproval(body.clone())),
+                ..Default::default()
+            }))
+            .await;
+        let s = until(&store, move |s| {
+            s.requests.contains_key("req-f728") || s.rejected_malformed_events > rejected
+        })
+        .await;
+        assert_eq!(
+            s.rejected_malformed_events, rejected,
+            "the request is admitted"
+        );
+        let approvals = s.open_model_approvals();
+        let (_, found) = approvals
+            .iter()
+            .find(|(req, _)| req.r#ref.as_ref().is_some_and(|r| r.id == "req-f728"))
+            .expect("listed in open model approvals");
+        assert_eq!(*found, &body);
+        store.close();
+    }
+
+    async fn superseded_malformed_read_fails<T: Send + 'static>(
+        store: &AkortStore,
+        state: &MockState,
+        method: &str,
+        read: impl Fn(&AkortStore) -> Rpc<T>,
+        respond: impl Fn(&mut MockResponses, bool),
+    ) -> T {
+        respond(&mut state.responses.lock(), false);
+        let release = state.hold_read(method);
+        let calls = state.call_count(method);
+        let older = tokio::spawn(read(store));
+        state.wait_for_calls(method, calls + 1).await;
+
+        respond(&mut state.responses.lock(), true);
+        let newer = read(store)
+            .await
+            .unwrap_or_else(|e| panic!("{method}: {e:?}"));
+        let rejected = store.snapshot().rejected_malformed_events;
+        release.send(()).unwrap();
+        let older = older.await.unwrap();
+        assert!(
+            matches!(older, Err(ClientError::InvalidArgument(_))),
+            "{method}: a superseded malformed read still fails"
+        );
+        assert_eq!(
+            store.snapshot().rejected_malformed_events,
+            rejected + 1,
+            "{method}: and is still counted"
+        );
+        newer
+    }
+
+    #[tokio::test]
+    async fn f729_superseded_malformed_reads_still_fail_and_count() {
+        let (client, state) = mock_with_state();
+        let store = AkortStore::new(client, scope());
+
+        let gate = design_gate(NODE_MAP_VIEW, &design_artifact(NODE_MAP_VIEW, "art-1", 2));
+        let valid = gate.clone();
+        let newer = superseded_malformed_read_fails(
+            &store,
+            &state,
+            "get_design_gate",
+            |store| store.design_gate(NODE_MAP_VIEW),
+            move |r, ok| {
+                r.get_design_gate = Some(Ok(v1::DesignGate {
+                    state: if ok { gate.state } else { Some(999) },
+                    ..gate.clone()
+                }));
+            },
+        )
+        .await;
+        assert_eq!(newer, valid);
+        assert_eq!(store.snapshot().design_gate(NODE_MAP_VIEW), Some(&valid));
+
+        let policy = model_policy("reviewer", MODEL_GPT5);
+        let valid = policy.clone();
+        let newer = superseded_malformed_read_fails(
+            &store,
+            &state,
+            "get_model_approval_policy",
+            |store| store.model_approval_policy("reviewer", MODEL_GPT5),
+            move |r, ok| {
+                r.get_model_approval_policy = Some(Ok(v1::ModelApprovalPolicy {
+                    role_key: if ok {
+                        policy.role_key.clone()
+                    } else {
+                        "r".repeat(2 * akort_client::MAX_MODEL_APPROVAL_POLICY_ROW_BYTES)
+                    },
+                    ..policy.clone()
+                }));
+            },
+        )
+        .await;
+        assert_eq!(newer, valid);
+        assert_eq!(
+            store.snapshot().model_approval_policies[&("reviewer".into(), MODEL_GPT5.into())],
+            valid
+        );
+
+        let newer = superseded_malformed_read_fails(
+            &store,
+            &state,
+            "get_update_status",
+            |store| store.refresh_update_status(),
+            |r, ok| {
+                let mut status = update_status();
+                if !ok {
+                    status.last_error = Some("e".repeat(20_000));
+                }
+                r.get_update_status = Some(Ok(status));
+            },
+        )
+        .await;
+        assert_eq!(newer, update_status());
+        assert_eq!(store.snapshot().update_status(), Some(&update_status()));
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f730_an_in_flight_guide_read_never_clears_a_later_invalidation() {
+        let (client, state) = mock_with_state();
+        let store = started(client).await;
+        let guide = |id: &str| {
+            Some(Ok(v1::ListReviewGuideResponse {
+                rows: vec![guide_entry(id, PR_248, 1)],
+                ..Default::default()
+            }))
+        };
+        state.responses.lock().list_review_guide = guide("g-stale");
+        let release = state.hold_read("list_review_guide");
+        let calls = state.call_count("list_review_guide");
+        let in_flight = tokio::spawn({
+            let store = store.clone();
+            async move { store.review_guide(PR_248).await }
+        });
+        state.wait_for_calls("list_review_guide", calls + 1).await;
+
+        state
+            .emit(v1::event::Change::Invalidated(v1::Ref {
+                kind: "guides".into(),
+                id: format!("guide-{PR_248}-0000"),
+                revision: 1,
+                environment_id: String::new(),
+            }))
+            .await;
+        until(&store, |s| s.is_pr_guide_stale(PR_248)).await;
+        release.send(()).unwrap();
+        let listed = in_flight.await.unwrap().unwrap();
+        assert_eq!(listed.rows.len(), 1, "the caller still sees its own rows");
+        let s = store.snapshot();
+        assert!(s.pr_guide(PR_248).is_empty(), "stale rows never land");
+        assert!(
+            s.is_pr_guide_stale(PR_248),
+            "the read issued before the invalidation keeps the stale mark"
+        );
+
+        state.responses.lock().list_review_guide = guide("g-fresh");
+        let fresh = store.review_guide(PR_248).await.unwrap();
+        assert!(fresh.complete);
+        let s = store.snapshot();
+        assert!(
+            !s.is_pr_guide_stale(PR_248),
+            "a read issued after it clears the mark"
+        );
+        assert_eq!(
+            s.pr_guide(PR_248)
+                .iter()
+                .map(|e| e.r#ref.as_ref().unwrap().id.as_str())
+                .collect::<Vec<_>>(),
+            ["g-fresh"]
+        );
+        store.close();
+    }
+}
+
+/// Wave 4 review fixes against an in-process `akortd` over loopback gRPC (`GrpcTransport` + `AkortStore`).
+mod real_daemon {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use akort_client::shadow::atlas::{ENV_LOCAL, NODE_MAP_VIEW, NODE_POSITION_EVENT};
+    use akort_client::{
+        AkortClient, AkortStore, BackendMode, ClientError, ConnectionState, DeviceScope, GrpcAuth,
+        InterestPhase, StoreSnapshot, connect_with_auth, v1,
+    };
+    use akort_daemon::fixture::ids;
+    use akort_daemon::{AkortDaemon, DaemonConfig, DaemonError};
+    use tokio::sync::oneshot;
+    use tokio::task::JoinHandle;
+
+    use crate::common::{DEVICE, issue_code, phase, scope, target, until};
+
+    const ROLE: &str = "implementer";
+    const MODEL: &str = "gpt-6.3-astra";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("akort-{label}-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&path).expect("temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Live {
+        daemon: Arc<AkortDaemon>,
+        endpoint: String,
+        stop: Option<oneshot::Sender<()>>,
+        server: Option<JoinHandle<Result<(), DaemonError>>>,
+        _dir: TempDir,
+    }
+
+    impl Live {
+        async fn start() -> Self {
+            let dir = TempDir::new("store-live");
+            let daemon = AkortDaemon::open(
+                DaemonConfig::new(&dir.0)
+                    .with_atlas_seed()
+                    .with_trusted_local_device(Some(DEVICE.to_owned())),
+            )
+            .expect("open seeded daemon");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let endpoint = format!("grpc://{}", listener.local_addr().expect("local addr"));
+            let (stop, stopped) = oneshot::channel::<()>();
+            let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+                listener,
+                daemon.clone(),
+                async {
+                    let _ = stopped.await;
+                },
+            ));
+            Self {
+                daemon,
+                endpoint,
+                stop: Some(stop),
+                server: Some(server),
+                _dir: dir,
+            }
+        }
+
+        async fn client(&self, auth: GrpcAuth) -> Arc<dyn AkortClient> {
+            let connected = connect_with_auth(
+                BackendMode::parse(&self.endpoint).expect("grpc endpoint"),
+                Some(auth),
+            )
+            .await
+            .expect("connect");
+            assert!(connected.shadow.is_none(), "gRPC never carries Shadow");
+            connected.client
+        }
+
+        fn node(&self, node_id: &str) -> v1::PlanNode {
+            self.daemon
+                .read(|s| s.get::<v1::PlanNode>(node_id).cloned())
+                .expect("plan node")
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+            if let Some(server) = self.server.take() {
+                server.abort();
+            }
+            self.daemon.shutdown();
+        }
+    }
+
+    fn live(snapshot: &StoreSnapshot, interest: &str) -> bool {
+        snapshot
+            .interest(interest)
+            .is_some_and(|i| i.phase == InterestPhase::Live && i.applied_cursor.is_some())
+    }
+
+    async fn environment_store(client: Arc<dyn AkortClient>, scope: DeviceScope) -> AkortStore {
+        let store = AkortStore::new(client, scope);
+        store.open_environment_interest();
+        store.start();
+        until(&store, |s| live(s, "environment")).await;
+        store
+    }
+
+    fn completed(result: Result<v1::Receipt, ClientError>, what: &str) -> v1::Receipt {
+        let receipt = result.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+        assert_eq!(
+            phase(&receipt),
+            v1::ReceiptPhase::Completed,
+            "{what}: {receipt:?}"
+        );
+        receipt
+    }
+
+    fn revision_conflict(result: Result<v1::Receipt, ClientError>, what: &str) {
+        match result {
+            Ok(receipt) => {
+                assert_ne!(
+                    phase(&receipt),
+                    v1::ReceiptPhase::Completed,
+                    "{what}: {receipt:?}"
+                );
+                assert_eq!(
+                    issue_code(&receipt),
+                    Some(v1::IssueCode::RevisionConflict),
+                    "{what}: {receipt:?}"
+                );
+            }
+            Err(ClientError::Conflict(_)) => {}
+            Err(other) => panic!("{what}: expected a revision conflict, got {other:?}"),
+        }
+    }
+
+    fn make_repo(root: &Path) -> String {
+        std::fs::create_dir_all(root.join(".git")).expect("git dir");
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("source file");
+        std::fs::canonicalize(root)
+            .expect("canonical repo")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn manifest_revision(store: &AkortStore, manifest_id: &str) -> u64 {
+        store
+            .snapshot()
+            .import_manifests
+            .get(manifest_id)
+            .and_then(|m| m.r#ref.as_ref())
+            .map_or(0, |r| r.revision)
+    }
+
+    async fn preview(store: &AkortStore, repo: &str) -> v1::Ref {
+        let receipt = completed(
+            store
+                .preview_import(v1::Ref {
+                    kind: "repo".into(),
+                    id: repo.into(),
+                    ..Default::default()
+                })
+                .await,
+            "preview_import",
+        );
+        let manifest = receipt.result.expect("manifest ref");
+        assert_eq!(manifest.kind, "imports");
+        manifest
+    }
+
+    #[tokio::test]
+    async fn f707_paired_non_owner_device_reaches_live_against_a_real_daemon() {
+        let live_daemon = Live::start().await;
+        let client = live_daemon
+            .client(GrpcAuth::new(
+                "principal-owner",
+                ids::DEVICE_PHONE,
+                ids::DEVICE_PHONE_CREDENTIAL,
+            ))
+            .await;
+        let window = || {
+            Some(v1::Window {
+                target: Some(target()),
+                ..Default::default()
+            })
+        };
+        let denied = client
+            .list_account_sources(v1::ListAccountSourcesRequest { window: window() })
+            .await;
+        assert!(
+            matches!(denied, Err(ClientError::Unauthorized(_))),
+            "the daemon keeps account sources owner-only: {denied:?}"
+        );
+        let denied = client
+            .get_update_status(v1::GetUpdateStatusRequest {
+                target: Some(target()),
+            })
+            .await;
+        assert!(
+            matches!(denied, Err(ClientError::Unauthorized(_))),
+            "the daemon keeps update status owner-only: {denied:?}"
+        );
+
+        let store = environment_store(
+            client,
+            DeviceScope {
+                environment_id: ENV_LOCAL.to_owned(),
+                principal_id: "principal-owner".to_owned(),
+                device_id: ids::DEVICE_PHONE.to_owned(),
+            },
+        )
+        .await;
+        let s = store.snapshot();
+        assert_eq!(s.connection, ConnectionState::Live);
+        assert!(!s.missions.is_empty(), "core collections hydrate");
+        assert!(s.account_sources.is_empty());
+        assert!(s.update_status.is_none());
+        let paired_generation = s.interest("environment").unwrap().generation;
+
+        let owner = GrpcAuth::owner(DEVICE, live_daemon.daemon.owner_session_token());
+        let control = environment_store(live_daemon.client(owner).await, scope()).await;
+        assert_eq!(
+            paired_generation,
+            control
+                .snapshot()
+                .interest("environment")
+                .unwrap()
+                .generation,
+            "the paired device went live in the owner's first generation: no PermissionDenied rebase"
+        );
+        control.close();
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f708_f709_f710_owner_cas_transitions_succeed_against_a_real_daemon() {
+        let live_daemon = Live::start().await;
+        let owner = GrpcAuth::owner(DEVICE, live_daemon.daemon.owner_session_token());
+        let client = live_daemon.client(owner).await;
+        let store = environment_store(client.clone(), scope()).await;
+
+        // F710: the store guards `policy.policy_revision` as `meta.expected_revision`.
+        let initial = store.model_approval_policy(ROLE, MODEL).await.unwrap();
+        assert_eq!(initial.policy_revision, 1);
+        completed(
+            store
+                .set_model_approval_policy(v1::ModelApprovalPolicy {
+                    require_owner_approval: false,
+                    min_remaining_quota_pct: Some(20),
+                    ..initial.clone()
+                })
+                .await,
+            "set policy at revision 1",
+        );
+        let second = store.model_approval_policy(ROLE, MODEL).await.unwrap();
+        assert_eq!(second.policy_revision, 2);
+        assert!(!second.require_owner_approval);
+        revision_conflict(
+            store
+                .set_model_approval_policy(v1::ModelApprovalPolicy {
+                    require_owner_approval: true,
+                    ..initial
+                })
+                .await,
+            "stale policy revision 1",
+        );
+        let unchanged = store.model_approval_policy(ROLE, MODEL).await.unwrap();
+        assert_eq!(unchanged, second, "the stale write changed nothing");
+        completed(
+            store
+                .set_model_approval_policy(v1::ModelApprovalPolicy {
+                    require_owner_approval: true,
+                    min_remaining_quota_pct: None,
+                    ..second
+                })
+                .await,
+            "set policy at revision 2",
+        );
+        assert_eq!(
+            store
+                .model_approval_policy(ROLE, MODEL)
+                .await
+                .unwrap()
+                .policy_revision,
+            3
+        );
+
+        // F709: design decisions guard `structural_revision`, never the node's `revision`.
+        let seeded = live_daemon.node(NODE_MAP_VIEW);
+        assert_ne!(
+            seeded.revision, seeded.structural_revision,
+            "the seed separates the node's revisions"
+        );
+        let digest = "c".repeat(64);
+        completed(
+            store
+                .attach_design_external(NODE_MAP_VIEW, "figma:map-view", &digest)
+                .await,
+            "attach design",
+        );
+        let gate = store.design_gate(NODE_MAP_VIEW).await.unwrap();
+        assert_eq!(gate.state, Some(v1::DesignGateState::Pending as i32));
+        let artifact_revision = gate.artifact.as_ref().expect("artifact").revision;
+        let node = live_daemon.node(NODE_MAP_VIEW);
+        assert_ne!(node.revision, node.structural_revision);
+        let structural = node.structural_revision;
+        until(&store, move |s| {
+            s.plan_nodes
+                .get(NODE_MAP_VIEW)
+                .is_some_and(|n| n.structural_revision == structural)
+        })
+        .await;
+
+        let wrong_guard = client
+            .approve_design(v1::ApproveDesignRequest {
+                meta: crate::common::meta(
+                    v1::Target {
+                        node_id: Some(NODE_MAP_VIEW.into()),
+                        entity_id: Some(NODE_MAP_VIEW.into()),
+                        ..target()
+                    },
+                    node.revision,
+                ),
+                artifact_revision,
+                content_digest: digest.clone(),
+            })
+            .await;
+        revision_conflict(wrong_guard, "approve guarded by node.revision");
+        completed(
+            store
+                .approve_design(NODE_MAP_VIEW, structural, artifact_revision, &digest)
+                .await,
+            "approve design",
+        );
+        let gate = store.design_gate(NODE_MAP_VIEW).await.unwrap();
+        assert_eq!(gate.state, Some(v1::DesignGateState::Approved as i32));
+
+        let revised_digest = "d".repeat(64);
+        completed(
+            store
+                .attach_design_external(NODE_MAP_VIEW, "figma:map-view-2", &revised_digest)
+                .await,
+            "attach second design",
+        );
+        let gate = store.design_gate(NODE_MAP_VIEW).await.unwrap();
+        let revised_revision = gate.artifact.as_ref().expect("artifact").revision;
+        assert!(revised_revision > artifact_revision);
+        let structural = live_daemon.node(NODE_MAP_VIEW).structural_revision;
+        until(&store, move |s| {
+            s.plan_nodes
+                .get(NODE_MAP_VIEW)
+                .is_some_and(|n| n.structural_revision == structural)
+        })
+        .await;
+        completed(
+            store
+                .revise_design(
+                    NODE_MAP_VIEW,
+                    structural,
+                    revised_revision,
+                    "tighten spacing",
+                )
+                .await,
+            "revise design",
+        );
+        completed(
+            store
+                .waive_design_gate(NODE_MAP_VIEW, structural, "owner accepts the current map")
+                .await,
+            "waive design gate",
+        );
+
+        // F708: import transitions carry the manifest revision, explicit or cached.
+        let source = TempDir::new("store-import-src");
+        let repo = make_repo(&source.0.join("repo-a"));
+        let manifest = preview(&store, &repo).await;
+        store.refresh_imports().await.unwrap();
+        assert_eq!(manifest_revision(&store, &manifest.id), 1);
+        let cached = v1::Ref {
+            revision: 0,
+            environment_id: String::new(),
+            ..manifest.clone()
+        };
+        completed(
+            store
+                .stage_import(cached.clone(), v1::DuplicatePolicy::Skip)
+                .await,
+            "stage import (cached revision)",
+        );
+        store.refresh_imports().await.unwrap();
+        assert_eq!(manifest_revision(&store, &manifest.id), 2);
+        revision_conflict(
+            store
+                .commit_import(v1::Ref {
+                    revision: 1,
+                    ..cached.clone()
+                })
+                .await,
+            "commit with a stale explicit revision",
+        );
+        let committed = completed(
+            store.commit_import(cached.clone()).await,
+            "commit import (cached revision)",
+        );
+        let copy = committed.result.expect("copy ref");
+        assert!(
+            ["projects", "threads"].contains(&copy.kind.as_str()),
+            "{copy:?}"
+        );
+        store.refresh_imports().await.unwrap();
+        let revision = manifest_revision(&store, &manifest.id);
+        assert_eq!(revision, 3);
+        completed(
+            store.remove_import(copy, revision).await,
+            "remove import (explicit revision)",
+        );
+
+        let repo_b = make_repo(&source.0.join("repo-b"));
+        let second = preview(&store, &repo_b).await;
+        completed(
+            store
+                .stage_import(
+                    v1::Ref {
+                        revision: 1,
+                        ..second.clone()
+                    },
+                    v1::DuplicatePolicy::Skip,
+                )
+                .await,
+            "stage import (explicit revision)",
+        );
+        store.refresh_imports().await.unwrap();
+        completed(
+            store
+                .cancel_import(v1::Ref {
+                    revision: 0,
+                    ..second
+                })
+                .await,
+            "cancel import (cached revision)",
+        );
+        assert!(store.snapshot().pending.is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f727_f709_pre_attach_waiver_reads_back_and_stale_reviews_conflict_against_a_real_daemon()
+     {
+        let live_daemon = Live::start().await;
+        let owner = GrpcAuth::owner(DEVICE, live_daemon.daemon.owner_session_token());
+        let client = live_daemon.client(owner).await;
+        let store = environment_store(client.clone(), scope()).await;
+        let node_id = NODE_POSITION_EVENT;
+        let waived_state = Some(v1::DesignGateState::Waived as i32);
+        let reviewed = live_daemon.node(node_id).structural_revision;
+
+        // F727: a waiver recorded before any artifact reads back as a sourceless gate.
+        let waived = completed(
+            store
+                .waive_design_gate(node_id, reviewed, "pre-attach waiver")
+                .await,
+            "pre-attach waiver",
+        );
+        let gate = store
+            .design_gate(node_id)
+            .await
+            .expect("a sourceless waived gate reads back");
+        assert_eq!(gate.state, waived_state);
+        let artifact = gate.artifact.as_ref().expect("the gate revision carrier");
+        assert!(artifact.source.is_none());
+        assert_eq!(artifact.revision, waived.revision);
+        let s = store.snapshot();
+        assert_eq!(s.design_gate(node_id), Some(&gate));
+        assert!(
+            s.design_artifacts.values().all(|a| a.source.is_some()),
+            "no sourceless artifact is cached"
+        );
+        assert!(s.design_artifacts_for_node(node_id).is_empty());
+        completed(
+            store
+                .revise_design(node_id, reviewed, artifact.revision, "revoke waiver")
+                .await,
+            "revoke the pre-attach waiver",
+        );
+        assert_ne!(
+            store.design_gate(node_id).await.unwrap().state,
+            waived_state
+        );
+
+        // F709: once the node's structure moves, the old reviewed revision conflicts instead of waiving the newer node.
+        let node = live_daemon.node(node_id);
+        completed(
+            client
+                .edit_node(v1::EditNodeRequest {
+                    meta: crate::common::meta(
+                        v1::Target {
+                            node_id: Some(node_id.into()),
+                            entity_id: Some(node_id.into()),
+                            ..target()
+                        },
+                        node.revision,
+                    ),
+                    patch_ref: Some(v1::Ref {
+                        kind: "exclusive_resource".into(),
+                        id: "gpu-f709".into(),
+                        ..Default::default()
+                    }),
+                })
+                .await,
+            "move the node's structure",
+        );
+        let moved = live_daemon.node(node_id).structural_revision;
+        assert!(moved > reviewed);
+        until(&store, move |s| {
+            s.plan_nodes
+                .get(node_id)
+                .is_some_and(|n| n.structural_revision == moved)
+        })
+        .await;
+        revision_conflict(
+            store
+                .waive_design_gate(node_id, reviewed, "stale review")
+                .await,
+            "waive at the stale reviewed revision",
+        );
+        assert_ne!(
+            store.design_gate(node_id).await.unwrap().state,
+            waived_state,
+            "the stale waiver changed nothing"
+        );
+        completed(
+            store
+                .waive_design_gate(node_id, moved, "fresh review")
+                .await,
+            "waive at the current structural revision",
+        );
+        assert_eq!(
+            store.design_gate(node_id).await.unwrap().state,
+            waived_state
+        );
+        assert!(store.snapshot().pending.is_empty());
+        store.close();
+    }
+}

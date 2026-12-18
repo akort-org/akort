@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use akort_mesh::canon::{self, DestinationBinding};
@@ -231,6 +231,92 @@ impl DeviceSigner {
 
 /// Default per-interest byte budget for deltas buffered while a snapshot loads.
 pub const DEFAULT_BUFFER_BUDGET: usize = 4 * 1024 * 1024;
+
+/// Maximum attachments one `TranscriptItem` may carry.
+pub const MAX_ATTACHMENTS_PER_ITEM: usize = akort_proto::MAX_ATTACHMENTS_PER_ITEM;
+/// Encoded protobuf cap for one `Attachment`; bytes travel through `ArtifactService.FetchArtifact`.
+pub const MAX_ATTACHMENT_METADATA_BYTES: usize = akort_proto::MAX_ATTACHMENT_METADATA_BYTES;
+/// Total encoded attachment metadata cap across one `TranscriptItem`.
+pub const MAX_TRANSCRIPT_ATTACHMENTS_BYTES: usize =
+    MAX_ATTACHMENTS_PER_ITEM * MAX_ATTACHMENT_METADATA_BYTES;
+/// In-memory row budget for one decoded `Attachment`, including heap strings.
+pub const MAX_ATTACHMENT_ROW_BYTES: usize = 1_536;
+
+/// In-memory bytes one decoded `Attachment` occupies: struct size plus heap strings.
+pub fn estimate_attachment_bytes(attachment: &v1::Attachment) -> usize {
+    let artifact_bytes = attachment.artifact.as_ref().map_or(0, |artifact| {
+        artifact.environment_id.len() + artifact.kind.len() + artifact.id.len()
+    });
+    std::mem::size_of::<v1::Attachment>()
+        + attachment.id.len()
+        + attachment.media_type.len()
+        + attachment.sha256.len()
+        + attachment.name.len()
+        + artifact_bytes
+}
+
+/// Strictly validates the attachments of one `TranscriptItem` against Wave 4 wire and memory caps.
+pub fn validate_transcript_attachments(attachments: &[v1::Attachment]) -> Result<(), ClientError> {
+    if attachments.len() > MAX_ATTACHMENTS_PER_ITEM {
+        return Err(ClientError::InvalidArgument(format!(
+            "transcript item has {} attachments; maximum is {MAX_ATTACHMENTS_PER_ITEM}",
+            attachments.len()
+        )));
+    }
+    akort_proto::validate_attachments(attachments)
+        .map_err(|error| ClientError::InvalidArgument(error.to_string()))?;
+    let mut ids = HashSet::with_capacity(attachments.len());
+    let mut total_encoded_bytes = 0usize;
+    for attachment in attachments {
+        let encoded_bytes = attachment.encoded_len();
+        if encoded_bytes > MAX_ATTACHMENT_METADATA_BYTES {
+            return Err(ClientError::InvalidArgument(format!(
+                "attachment metadata is {encoded_bytes} bytes; maximum is {MAX_ATTACHMENT_METADATA_BYTES}"
+            )));
+        }
+        let row_bytes = estimate_attachment_bytes(attachment);
+        if row_bytes > MAX_ATTACHMENT_ROW_BYTES {
+            return Err(ClientError::InvalidArgument(format!(
+                "attachment row is {row_bytes} bytes; maximum is {MAX_ATTACHMENT_ROW_BYTES}"
+            )));
+        }
+        if !attachment.id.is_empty() && !ids.insert(attachment.id.as_str()) {
+            return Err(ClientError::InvalidArgument(
+                "duplicate attachment id".into(),
+            ));
+        }
+        total_encoded_bytes = total_encoded_bytes.saturating_add(encoded_bytes);
+        if total_encoded_bytes > MAX_TRANSCRIPT_ATTACHMENTS_BYTES {
+            return Err(ClientError::InvalidArgument(format!(
+                "transcript attachments exceed {MAX_TRANSCRIPT_ATTACHMENTS_BYTES} encoded bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates and returns a transcript item's attachments slice.
+pub fn decode_transcript_attachments(
+    item: &v1::TranscriptItem,
+) -> Result<&[v1::Attachment], ClientError> {
+    validate_transcript_attachments(&item.attachments)?;
+    Ok(&item.attachments)
+}
+
+/// Rejects oversized wire bytes before protobuf decoding, then strictly validates the decoded attachment.
+pub fn decode_attachment_proto(bytes: &[u8]) -> Result<v1::Attachment, ClientError> {
+    if bytes.len() > MAX_ATTACHMENT_METADATA_BYTES {
+        return Err(ClientError::InvalidArgument(format!(
+            "attachment metadata is {} bytes; maximum is {MAX_ATTACHMENT_METADATA_BYTES}",
+            bytes.len()
+        )));
+    }
+    let attachment = v1::Attachment::decode(bytes).map_err(|error| {
+        ClientError::InvalidArgument(format!("invalid attachment metadata: {error}"))
+    })?;
+    validate_transcript_attachments(std::slice::from_ref(&attachment))?;
+    Ok(attachment)
+}
 
 /// The collection an interest observes; `wire()` is the `SubscribeRequest.collection` string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -591,9 +677,8 @@ impl InterestTable {
                 if delta.cursor <= *cut || buffer.contains_key(&delta.cursor) {
                     return Vec::new();
                 }
-                *bytes += delta.encoded_len();
-                buffer.insert(delta.cursor, delta);
-                if *bytes > budget {
+                let next_bytes = bytes.saturating_add(delta.encoded_len());
+                if next_bytes > budget {
                     let id = interest.spec.interest_id.clone();
                     return self
                         .rebase(&id)
@@ -601,6 +686,8 @@ impl InterestTable {
                         .into_iter()
                         .collect();
                 }
+                *bytes = next_bytes;
+                buffer.insert(delta.cursor, delta);
                 Vec::new()
             }
             Phase::Live { staged } => {
@@ -888,5 +975,160 @@ mod tests {
             ));
             assert!(req.read_proof.is_none() && req.gateway_read_proof.is_none());
         }
+    }
+
+    fn delta_frame(cursor: u64, event_id: &str) -> v1::DeltaFrame {
+        v1::DeltaFrame {
+            cursor,
+            interest_id: "A".into(),
+            generation: 1,
+            event: Some(v1::Event {
+                event_id: event_id.into(),
+                client_request_id: None,
+                change: None,
+            }),
+        }
+    }
+
+    fn valid_attachment(id: &str) -> v1::Attachment {
+        v1::Attachment {
+            id: id.into(),
+            media_type: "image/png".into(),
+            byte_size: 12,
+            sha256: "a".repeat(64),
+            name: "shot.png".into(),
+            width: Some(10),
+            height: Some(20),
+            artifact: Some(v1::Ref {
+                kind: "artifact".into(),
+                id: format!("artifact-{id}"),
+                revision: 1,
+                environment_id: "env-a".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn on_delta_rebases_oversized_frame_before_inserting_it() {
+        let mut t = InterestTable::new("env-a").with_buffer_budget(16);
+        t.subscribe(InterestSpec {
+            interest_id: "A".into(),
+            collection: Collection::All,
+            target: v1::Target::default(),
+            filter: String::new(),
+            page_size: 0,
+        });
+        t.on_frame(v1::ServerFrame {
+            frame: Some(ServerFrameKind::Ready(v1::SubscribeReady {
+                interest_id: "A".into(),
+                generation: 1,
+                snapshot_cursor: 1,
+            })),
+        });
+        let oversized = delta_frame(2, &"x".repeat(200));
+        assert!(oversized.encoded_len() > 16);
+        let actions = t.on_delta(oversized);
+        let [SyncAction::Send(frame)] = actions.as_slice() else {
+            panic!("expected rebase subscribe, got {actions:?}");
+        };
+        let Some(ClientFrameKind::Subscribe(subscribe)) = &frame.frame else {
+            panic!("expected subscribe");
+        };
+        assert_eq!(subscribe.generation, 2);
+        let interest = t.interests.get("A").unwrap();
+        assert!(matches!(interest.phase, Phase::Subscribing { after: None }));
+        assert!(t.snapshot_installed("A", 1).is_none());
+
+        let mut t = InterestTable::new("env-a").with_buffer_budget(1024);
+        t.subscribe(InterestSpec {
+            interest_id: "A".into(),
+            collection: Collection::All,
+            target: v1::Target::default(),
+            filter: String::new(),
+            page_size: 0,
+        });
+        t.on_frame(v1::ServerFrame {
+            frame: Some(ServerFrameKind::Ready(v1::SubscribeReady {
+                interest_id: "A".into(),
+                generation: 1,
+                snapshot_cursor: 1,
+            })),
+        });
+        let small = delta_frame(2, "evt-2");
+        assert!(t.on_delta(small).is_empty());
+        let Phase::Loading { buffer, bytes, .. } = &t.interests.get("A").unwrap().phase else {
+            panic!("expected loading");
+        };
+        assert_eq!(buffer.len(), 1);
+        assert_eq!(*bytes, buffer.values().next().unwrap().encoded_len());
+    }
+
+    #[test]
+    fn transcript_attachment_decoder_enforces_wave_4_caps() {
+        assert_eq!(MAX_ATTACHMENTS_PER_ITEM, 16);
+        assert_eq!(MAX_ATTACHMENT_METADATA_BYTES, 1_024);
+        assert_eq!(MAX_TRANSCRIPT_ATTACHMENTS_BYTES, 16_384);
+        assert_eq!(MAX_ATTACHMENT_ROW_BYTES, 1_536);
+
+        let max_attachments: Vec<v1::Attachment> = (0..MAX_ATTACHMENTS_PER_ITEM)
+            .map(|i| valid_attachment(&format!("att-{i}")))
+            .collect();
+        assert!(validate_transcript_attachments(&max_attachments).is_ok());
+        let item = v1::TranscriptItem {
+            attachments: max_attachments.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            decode_transcript_attachments(&item).unwrap().len(),
+            MAX_ATTACHMENTS_PER_ITEM
+        );
+
+        let mut too_many = max_attachments.clone();
+        too_many.push(valid_attachment("att-16"));
+        assert!(matches!(
+            validate_transcript_attachments(&too_many),
+            Err(ClientError::InvalidArgument(_))
+        ));
+
+        let mut max_spec = valid_attachment("att-max");
+        let minimal_len = max_spec.encoded_len();
+        max_spec.name = "n".repeat(MAX_ATTACHMENT_METADATA_BYTES - minimal_len);
+        while max_spec.encoded_len() < MAX_ATTACHMENT_METADATA_BYTES {
+            max_spec.name.push('n');
+        }
+        assert_eq!(max_spec.encoded_len(), MAX_ATTACHMENT_METADATA_BYTES);
+        assert!(estimate_attachment_bytes(&max_spec) <= MAX_ATTACHMENT_ROW_BYTES);
+        assert!(validate_transcript_attachments(std::slice::from_ref(&max_spec)).is_ok());
+
+        let encoded = max_spec.encode_to_vec();
+        assert_eq!(decode_attachment_proto(&encoded).unwrap(), max_spec);
+
+        let oversized_wire = vec![0u8; MAX_ATTACHMENT_METADATA_BYTES + 1];
+        assert!(matches!(
+            decode_attachment_proto(&oversized_wire),
+            Err(ClientError::InvalidArgument(message)) if message.contains("1025")
+        ));
+
+        let oversized_metadata = v1::Attachment {
+            name: "n".repeat(MAX_ATTACHMENT_METADATA_BYTES),
+            ..valid_attachment("att-big")
+        };
+        assert!(matches!(
+            validate_transcript_attachments(std::slice::from_ref(&oversized_metadata)),
+            Err(ClientError::InvalidArgument(_))
+        ));
+
+        let mut bad_sha = valid_attachment("att-sha");
+        bad_sha.sha256 = "not-hex".into();
+        assert!(matches!(
+            validate_transcript_attachments(std::slice::from_ref(&bad_sha)),
+            Err(ClientError::InvalidArgument(_))
+        ));
+
+        let duplicate = vec![valid_attachment("dup"), valid_attachment("dup")];
+        assert!(matches!(
+            validate_transcript_attachments(&duplicate),
+            Err(ClientError::InvalidArgument(_))
+        ));
     }
 }

@@ -7,7 +7,12 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::client::{AkortClient, Inbound, Rpc};
+use crate::client::{
+    AkortClient, ArtifactStream, Inbound, Rpc, fetch_artifact_request,
+    get_model_approval_policy_request, get_update_status_request, list_account_sources_request,
+    list_import_items_request, list_review_guide_request, list_tab_bindings_request,
+    list_thread_read_grants_request, list_transcript_bounded_request,
+};
 use crate::command::Command;
 use crate::outbox::{
     AppliedCursor, DeviceScope, DeviceStorage, LocalBatch, MemoryDeviceStorage, PendingIntent,
@@ -196,6 +201,856 @@ pub struct StoreSnapshot {
     pub pending: Arc<BTreeMap<String, PendingCommand>>,
     pub drafts: Arc<BTreeMap<String, String>>,
     pub stale: Arc<BTreeSet<String>>,
+    pub account_sources: Arc<BTreeMap<String, v1::AccountSource>>,
+    pub model_approval_policies: Arc<BTreeMap<(String, String), v1::ModelApprovalPolicy>>,
+    pub tab_bindings: Arc<BTreeMap<String, v1::BrowserTabBinding>>,
+    pub thread_read_grants: Arc<BTreeMap<String, v1::ThreadReadGrant>>,
+    pub plan_adoptions: Arc<BTreeMap<String, v1::PlanAdoption>>,
+    pub design_gates: Arc<BTreeMap<String, v1::DesignGate>>,
+    /// Lightweight design metadata only; design bytes are fetched out of band and never cached here.
+    pub design_artifacts: Arc<BTreeMap<String, v1::DesignArtifact>>,
+    pub update_status: Option<Arc<v1::UpdateStatus>>,
+    pub import_manifests: Arc<BTreeMap<String, v1::ImportManifest>>,
+    pub import_items: Arc<BTreeMap<String, v1::ImportItem>>,
+    pub pr_guides: Arc<BTreeMap<String, v1::GuideEntry>>,
+    /// PRs whose cached guide a delta invalidated; a global `guides` entry in `stale` covers every PR.
+    pub stale_pr_guides: Arc<BTreeSet<String>>,
+    /// Peer rows refused by a Wave 4 validator or byte budget; the stream keeps flowing.
+    pub rejected_malformed_events: u64,
+    pub indexes: StoreIndexes,
+}
+
+/// Opaque secondary indexes the reducer keeps beside `requests` and `import_items` for `O(log N)` eviction and cascades.
+#[derive(Debug, Clone, Default)]
+pub struct StoreIndexes {
+    resolved_request_ids: Arc<BTreeSet<String>>,
+    import_items_by_manifest: Arc<BTreeMap<String, BTreeSet<String>>>,
+}
+
+/// One bounded listing: `complete` is false when a page or row cap, a broken continuation or an overfull page stopped it early.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PagedList<T> {
+    pub rows: Vec<T>,
+    pub complete: bool,
+    /// Resumes the listing via the matching `*_from` call; `None` when complete or not safely resumable.
+    pub next_page_token: Option<String>,
+}
+
+/// Join of one account source with its runtime account, cooldown state and quota windows.
+#[derive(Debug, Clone)]
+pub struct AccountSourceStatus<'a> {
+    pub source: &'a v1::AccountSource,
+    pub account: Option<&'a v1::Account>,
+    /// `None` when no runtime account matches the source, so cooldown is unknown.
+    pub in_cooldown: Option<bool>,
+    pub window_5h: Option<&'a v1::QuotaWindow>,
+    pub window_7d: Option<&'a v1::QuotaWindow>,
+    pub quotas: Vec<&'a v1::QuotaWindow>,
+}
+
+/// What an open owner request asks for, from its body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeedsYouKind {
+    ModelApproval,
+    BrowserOrigin,
+    Decision,
+    Approval,
+    Escalation,
+    Grant,
+    FailedCi,
+    Other,
+}
+
+pub const MAX_ACCOUNT_SOURCES: usize = 256;
+pub const MAX_ACCOUNT_SOURCE_ROW_BYTES: usize = 8 * 1024;
+pub const MAX_MODEL_APPROVAL_POLICIES: usize = 256;
+pub const MAX_MODEL_APPROVAL_POLICY_ROW_BYTES: usize = 1024;
+pub const MAX_TAB_BINDINGS: usize = 256;
+pub const MAX_TAB_BINDING_ROW_BYTES: usize = 2 * 1024;
+pub const MAX_THREAD_READ_GRANTS: usize = 1024;
+pub const MAX_THREAD_READ_GRANT_ROW_BYTES: usize = 2 * 1024;
+pub const MAX_PLAN_ADOPTIONS: usize = 512;
+pub const MAX_PLAN_ADOPTION_ROW_BYTES: usize = 1024;
+pub const MAX_DESIGN_GATES: usize = 512;
+pub const MAX_DESIGN_GATE_ROW_BYTES: usize = 4 * 1024;
+pub const MAX_DESIGN_ARTIFACTS: usize = 512;
+pub const MAX_DESIGN_ARTIFACT_ROW_BYTES: usize = 2 * 1024;
+pub const MAX_UPDATE_STATUS_ROW_BYTES: usize = 16 * 1024;
+pub const MAX_IMPORT_MANIFESTS: usize = 256;
+pub const MAX_IMPORT_MANIFEST_ROW_BYTES: usize = 1024;
+pub const MAX_IMPORT_ITEMS: usize = 4096;
+pub const MAX_IMPORT_ITEM_ROW_BYTES: usize = 2 * 1024;
+pub const MAX_PR_GUIDE_ENTRIES: usize = 2048;
+/// Covers a full `RedBeforeGreen` witness plus its `Vec<String>` headers, title, summary and quote; refuses header spam.
+pub const MAX_PR_GUIDE_ENTRY_ROW_BYTES: usize = 96 * 1024;
+pub const MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES: usize = 4 * 1024;
+pub const MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES: usize = 4 * 1024;
+pub const MAX_REQUESTS_RESIDENCY: usize = 1024;
+const MAX_LIST_PAGES: usize = 128;
+const DEFAULT_PAGE_SIZE: usize = 50;
+const MAX_USAGE_PAGES: usize = 256;
+
+fn ref_bytes(r: &Option<v1::Ref>) -> usize {
+    r.as_ref()
+        .map_or(0, |r| r.kind.len() + r.id.len() + r.environment_id.len())
+}
+
+fn opt_bytes(s: &Option<String>) -> usize {
+    s.as_deref().map_or(0, str::len)
+}
+
+fn target_bytes(t: &Option<v1::Target>) -> usize {
+    t.as_ref().map_or(0, |t| {
+        t.environment_id.len()
+            + opt_bytes(&t.project_id)
+            + opt_bytes(&t.mission_id)
+            + opt_bytes(&t.node_id)
+            + opt_bytes(&t.thread_id)
+            + opt_bytes(&t.turn_id)
+            + opt_bytes(&t.entity_id)
+    })
+}
+
+pub fn estimate_account_source_row_bytes(source: &v1::AccountSource) -> usize {
+    std::mem::size_of::<v1::AccountSource>()
+        + ref_bytes(&source.r#ref)
+        + source.harness_key.len()
+        + source.label.len()
+        + opt_bytes(&source.base_url)
+        + opt_bytes(&source.secret_ref)
+        + source.upstream_identity.len()
+        + opt_bytes(&source.home_path)
+}
+
+pub fn estimate_model_approval_policy_row_bytes(policy: &v1::ModelApprovalPolicy) -> usize {
+    std::mem::size_of::<v1::ModelApprovalPolicy>() + policy.role_key.len() + policy.model_key.len()
+}
+
+pub fn estimate_tab_binding_row_bytes(binding: &v1::BrowserTabBinding) -> usize {
+    std::mem::size_of::<v1::BrowserTabBinding>()
+        + ref_bytes(&binding.r#ref)
+        + binding.actor_id.len()
+        + binding.mission_id.len()
+        + binding.profile_id.len()
+        + binding.tab_id.len()
+        + binding.frame_id.len()
+        + binding.document_id.len()
+        + binding.origin.len()
+}
+
+pub fn estimate_thread_read_grant_row_bytes(grant: &v1::ThreadReadGrant) -> usize {
+    std::mem::size_of::<v1::ThreadReadGrant>()
+        + ref_bytes(&grant.r#ref)
+        + grant.thread_id.len()
+        + grant.grantee_id.len()
+        + grant.granted_by.len()
+        + grant.mission_id.len()
+        + opt_bytes(&grant.revoked_by)
+}
+
+pub fn estimate_plan_adoption_row_bytes(adoption: &v1::PlanAdoption) -> usize {
+    std::mem::size_of::<v1::PlanAdoption>()
+        + adoption.agent_id.len()
+        + adoption.node_id.len()
+        + adoption.adopted_at_sha.len()
+        + ref_bytes(&adoption.dirty_snapshot_ref)
+}
+
+fn design_artifact_heap_bytes(artifact: &v1::DesignArtifact) -> usize {
+    use v1::design_artifact::Source;
+    let source = match &artifact.source {
+        Some(Source::Path(s) | Source::ExternalRef(s)) => s.len(),
+        None => 0,
+    };
+    ref_bytes(&artifact.r#ref)
+        + artifact.plan_id.len()
+        + artifact.node_id.len()
+        + source
+        + artifact.content_digest.len()
+}
+
+pub fn estimate_design_artifact_row_bytes(artifact: &v1::DesignArtifact) -> usize {
+    std::mem::size_of::<v1::DesignArtifact>() + design_artifact_heap_bytes(artifact)
+}
+
+pub fn estimate_design_gate_row_bytes(gate: &v1::DesignGate) -> usize {
+    std::mem::size_of::<v1::DesignGate>()
+        + target_bytes(&gate.target)
+        + gate.artifact.as_ref().map_or(0, design_artifact_heap_bytes)
+        + opt_bytes(&gate.decided_by)
+        + opt_bytes(&gate.reason)
+}
+
+pub fn estimate_update_status_row_bytes(status: &v1::UpdateStatus) -> usize {
+    let candidate = |c: &Option<v1::UpdateCandidate>| {
+        c.as_ref().map_or(0, |c| {
+            c.version.len()
+                + c.source_sha.len()
+                + c.target.len()
+                + c.sha256.len()
+                + c.changelog.len()
+                + c.url.len()
+        })
+    };
+    std::mem::size_of::<v1::UpdateStatus>()
+        + status.current_version.len()
+        + status.current_source_sha.len()
+        + status
+            .policy
+            .as_ref()
+            .map_or(0, |p| opt_bytes(&p.manifest_url))
+        + candidate(&status.available)
+        + candidate(&status.staged)
+        + opt_bytes(&status.last_error)
+        + opt_bytes(&status.active_update_id)
+}
+
+pub fn estimate_import_manifest_row_bytes(manifest: &v1::ImportManifest) -> usize {
+    std::mem::size_of::<v1::ImportManifest>()
+        + ref_bytes(&manifest.r#ref)
+        + ref_bytes(&manifest.source_ref)
+}
+
+pub fn estimate_import_item_row_bytes(item: &v1::ImportItem) -> usize {
+    std::mem::size_of::<v1::ImportItem>()
+        + ref_bytes(&item.r#ref)
+        + item.manifest_id.len()
+        + item.source_path.len()
+        + ref_bytes(&item.copy_ref)
+}
+
+pub fn estimate_pr_guide_entry_row_bytes(entry: &v1::GuideEntry) -> usize {
+    let quote = entry.quote.as_ref().map_or(0, |q| {
+        q.repo_id.len() + q.sha.len() + q.path.len() + ref_bytes(&q.excerpt_ref)
+    });
+    let witness = entry.red_before_green.as_ref().map_or(0, |w| {
+        w.test_command.len()
+            + w.test_ids.iter().map(String::capacity).sum::<usize>()
+            + w.test_ids
+                .capacity()
+                .saturating_mul(std::mem::size_of::<String>())
+            + w.red_at_sha.len()
+            + w.red_output_digest.len()
+            + w.red_excerpt.len()
+            + w.green_at_sha.len()
+            + w.green_output_digest.len()
+            + w.green_excerpt.len()
+    });
+    std::mem::size_of::<v1::GuideEntry>()
+        + ref_bytes(&entry.r#ref)
+        + entry.pr_id.len()
+        + entry.title.len()
+        + entry.summary.len()
+        + quote
+        + witness
+}
+
+fn tab_binding_heap_bytes(binding: &v1::BrowserTabBinding) -> usize {
+    estimate_tab_binding_row_bytes(binding) - std::mem::size_of::<v1::BrowserTabBinding>()
+}
+
+pub fn estimate_owner_request_row_bytes(req: &v1::OwnerRequest) -> usize {
+    use v1::owner_request::Body;
+    let body = match &req.body {
+        Some(Body::ModelApproval(body)) => {
+            body.role_key.len()
+                + body.primary_model.len()
+                + body.binding.as_ref().map_or(0, |b| {
+                    b.route_spec.len()
+                        + b.selected_model.len()
+                        + b.reasoning_effort.len()
+                        + b.account_id.len()
+                        + b.role_key.len()
+                })
+        }
+        Some(Body::BrowserOrigin(body)) => {
+            body.binding.as_ref().map_or(0, tab_binding_heap_bytes)
+                + body.target_origin.len()
+                + body.summary.len()
+        }
+        _ => 0,
+    };
+    std::mem::size_of::<v1::OwnerRequest>()
+        + ref_bytes(&req.r#ref)
+        + req.source_id.len()
+        + ref_bytes(&req.route_ref)
+        + opt_bytes(&req.source_mission_id)
+        + opt_bytes(&req.source_mission_title)
+        + opt_bytes(&req.source_agent_title)
+        + opt_bytes(&req.source_agent_role)
+        + body
+}
+
+/// Admits model and browser-origin approval bodies: required fields, closed enums and their byte budgets.
+fn check_owner_request(req: &v1::OwnerRequest) -> Result<(), ClientError> {
+    use v1::owner_request::Body;
+    let max = match &req.body {
+        Some(Body::ModelApproval(body)) => {
+            require_text("model_approval.role_key", &body.role_key)?;
+            let binding = body.binding.as_ref().ok_or_else(|| {
+                ClientError::InvalidArgument("model_approval.binding is required".into())
+            })?;
+            akort_proto::validate_model_approval_binding(binding)?;
+            MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES
+        }
+        Some(Body::BrowserOrigin(body)) => {
+            akort_proto::validate_bind_tab(&v1::BindTabRequest {
+                meta: None,
+                binding: body.binding.clone(),
+            })?;
+            akort_proto::optional_enum::<v1::BrowserTool>("browser_origin.tool", body.tool)?;
+            require_text("browser_origin.target_origin", &body.target_origin)?;
+            MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES
+        }
+        _ => return Ok(()),
+    };
+    let bytes = estimate_owner_request_row_bytes(req);
+    if bytes > max {
+        return Err(ClientError::InvalidArgument(format!(
+            "owner_request row is {bytes} bytes; maximum is {max}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_update_status(status: &v1::UpdateStatus) -> Result<(), ClientError> {
+    require_text("current_version", &status.current_version)?;
+    akort_proto::optional_enum::<v1::UpdatePhase>("phase", status.phase)?;
+    akort_proto::optional_enum::<v1::UpdateApplyTarget>("pending_target", status.pending_target)?;
+    if let Some(policy) = &status.policy {
+        akort_proto::optional_enum::<v1::UpdateChannel>("policy.channel", policy.channel)?;
+    }
+    let bytes = estimate_update_status_row_bytes(status);
+    if bytes > MAX_UPDATE_STATUS_ROW_BYTES {
+        return Err(ClientError::InvalidArgument(format!(
+            "update_status row is {bytes} bytes; maximum is {MAX_UPDATE_STATUS_ROW_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
+fn require_text(field: &'static str, value: &str) -> Result<(), ClientError> {
+    if value.trim().is_empty() {
+        return Err(ClientError::InvalidArgument(format!("{field} is required")));
+    }
+    Ok(())
+}
+
+fn non_empty(value: &str) -> Option<&str> {
+    (!value.is_empty()).then_some(value)
+}
+
+/// A Wave 4 SQL-backed row: its map key, revision, residency cap, byte budget and wire validator.
+trait BoundedRow: Clone + PartialEq {
+    type Key: Ord + Clone;
+    const KIND: &'static str;
+    const MAX_ROWS: usize;
+    const MAX_ROW_BYTES: usize;
+    fn row_key(&self) -> Option<Self::Key>;
+    fn row_revision(&self) -> u64;
+    fn row_bytes(&self) -> usize;
+    fn validate_row(&self) -> Result<(), ClientError>;
+}
+
+impl BoundedRow for v1::AccountSource {
+    type Key = String;
+    const KIND: &'static str = "account_source";
+    const MAX_ROWS: usize = MAX_ACCOUNT_SOURCES;
+    const MAX_ROW_BYTES: usize = MAX_ACCOUNT_SOURCE_ROW_BYTES;
+    fn row_key(&self) -> Option<String> {
+        match non_empty(rid(&self.r#ref)) {
+            Some(id) => Some(id.to_owned()),
+            None if self.harness_key.is_empty() && self.upstream_identity.is_empty() => None,
+            None => Some(format!("{}:{}", self.harness_key, self.upstream_identity)),
+        }
+    }
+    fn row_revision(&self) -> u64 {
+        self.generation.max(rrev(&self.r#ref))
+    }
+    fn row_bytes(&self) -> usize {
+        estimate_account_source_row_bytes(self)
+    }
+    fn validate_row(&self) -> Result<(), ClientError> {
+        Ok(akort_proto::validate_account_source(self)?)
+    }
+}
+
+impl BoundedRow for v1::ModelApprovalPolicy {
+    type Key = (String, String);
+    const KIND: &'static str = "model_approval_policy";
+    const MAX_ROWS: usize = MAX_MODEL_APPROVAL_POLICIES;
+    const MAX_ROW_BYTES: usize = MAX_MODEL_APPROVAL_POLICY_ROW_BYTES;
+    fn row_key(&self) -> Option<(String, String)> {
+        (!self.role_key.is_empty() && !self.model_key.is_empty())
+            .then(|| (self.role_key.clone(), self.model_key.clone()))
+    }
+    fn row_revision(&self) -> u64 {
+        self.policy_revision
+    }
+    fn row_bytes(&self) -> usize {
+        estimate_model_approval_policy_row_bytes(self)
+    }
+    fn validate_row(&self) -> Result<(), ClientError> {
+        Ok(akort_proto::validate_model_approval_policy(self)?)
+    }
+}
+
+impl BoundedRow for v1::BrowserTabBinding {
+    type Key = String;
+    const KIND: &'static str = "tab_binding";
+    const MAX_ROWS: usize = MAX_TAB_BINDINGS;
+    const MAX_ROW_BYTES: usize = MAX_TAB_BINDING_ROW_BYTES;
+    fn row_key(&self) -> Option<String> {
+        non_empty(rid(&self.r#ref)).map(str::to_owned)
+    }
+    fn row_revision(&self) -> u64 {
+        rrev(&self.r#ref)
+    }
+    fn row_bytes(&self) -> usize {
+        estimate_tab_binding_row_bytes(self)
+    }
+    fn validate_row(&self) -> Result<(), ClientError> {
+        Ok(akort_proto::validate_bind_tab(&v1::BindTabRequest {
+            meta: None,
+            binding: Some(self.clone()),
+        })?)
+    }
+}
+
+impl BoundedRow for v1::ThreadReadGrant {
+    type Key = String;
+    const KIND: &'static str = "thread_read_grant";
+    const MAX_ROWS: usize = MAX_THREAD_READ_GRANTS;
+    const MAX_ROW_BYTES: usize = MAX_THREAD_READ_GRANT_ROW_BYTES;
+    fn row_key(&self) -> Option<String> {
+        non_empty(rid(&self.r#ref)).map(str::to_owned)
+    }
+    fn row_revision(&self) -> u64 {
+        rrev(&self.r#ref)
+    }
+    fn row_bytes(&self) -> usize {
+        estimate_thread_read_grant_row_bytes(self)
+    }
+    fn validate_row(&self) -> Result<(), ClientError> {
+        require_text("thread_id", &self.thread_id)?;
+        require_text("grantee_id", &self.grantee_id)?;
+        if self.grantee_kind.is_none() {
+            return Err(ClientError::InvalidArgument(
+                "thread_read_grant.grantee_kind is required".into(),
+            ));
+        }
+        akort_proto::optional_enum::<v1::ThreadReadGranteeKind>("grantee_kind", self.grantee_kind)?;
+        Ok(())
+    }
+}
+
+impl BoundedRow for v1::PlanAdoption {
+    type Key = String;
+    const KIND: &'static str = "plan_adoption";
+    const MAX_ROWS: usize = MAX_PLAN_ADOPTIONS;
+    const MAX_ROW_BYTES: usize = MAX_PLAN_ADOPTION_ROW_BYTES;
+    fn row_key(&self) -> Option<String> {
+        non_empty(&self.node_id).map(str::to_owned)
+    }
+    fn row_revision(&self) -> u64 {
+        0
+    }
+    fn row_bytes(&self) -> usize {
+        estimate_plan_adoption_row_bytes(self)
+    }
+    fn validate_row(&self) -> Result<(), ClientError> {
+        require_text("node_id", &self.node_id)?;
+        require_text("agent_id", &self.agent_id)?;
+        if !self.adopted_at_sha.is_empty() {
+            akort_proto::validate_git_sha("adopted_at_sha", &self.adopted_at_sha)?;
+        }
+        Ok(())
+    }
+}
+
+impl BoundedRow for v1::DesignArtifact {
+    type Key = String;
+    const KIND: &'static str = "design_artifact";
+    const MAX_ROWS: usize = MAX_DESIGN_ARTIFACTS;
+    const MAX_ROW_BYTES: usize = MAX_DESIGN_ARTIFACT_ROW_BYTES;
+    fn row_key(&self) -> Option<String> {
+        non_empty(rid(&self.r#ref)).map(str::to_owned)
+    }
+    fn row_revision(&self) -> u64 {
+        self.revision.max(rrev(&self.r#ref))
+    }
+    fn row_bytes(&self) -> usize {
+        estimate_design_artifact_row_bytes(self)
+    }
+    fn validate_row(&self) -> Result<(), ClientError> {
+        use v1::design_artifact::Source;
+        require_text("node_id", &self.node_id)?;
+        if !self.content_digest.is_empty() {
+            akort_proto::validate_sha256("content_digest", &self.content_digest)?;
+        }
+        match &self.source {
+            None => Err(ClientError::InvalidArgument("source is required".into())),
+            Some(Source::ExternalRef(external)) => require_text("external_ref", external),
+            Some(Source::Path(path)) => match path.strip_suffix(akort_proto::DESIGN_FILE_SUFFIX) {
+                Some(stem) if !stem.is_empty() => Ok(()),
+                _ => Err(ClientError::InvalidArgument(format!(
+                    "design path must name a file ending in {}",
+                    akort_proto::DESIGN_FILE_SUFFIX
+                ))),
+            },
+        }
+    }
+}
+
+impl BoundedRow for v1::DesignGate {
+    type Key = String;
+    const KIND: &'static str = "design_gate";
+    const MAX_ROWS: usize = MAX_DESIGN_GATES;
+    const MAX_ROW_BYTES: usize = MAX_DESIGN_GATE_ROW_BYTES;
+    fn row_key(&self) -> Option<String> {
+        let target = self.target.as_ref();
+        target
+            .and_then(|t| t.entity_id.as_deref())
+            .and_then(non_empty)
+            .or_else(|| {
+                target
+                    .and_then(|t| t.node_id.as_deref())
+                    .and_then(non_empty)
+            })
+            .or_else(|| self.artifact.as_ref().and_then(|a| non_empty(&a.node_id)))
+            .map(str::to_owned)
+    }
+    fn row_revision(&self) -> u64 {
+        0
+    }
+    fn row_bytes(&self) -> usize {
+        estimate_design_gate_row_bytes(self)
+    }
+    fn validate_row(&self) -> Result<(), ClientError> {
+        akort_proto::optional_enum::<v1::DesignGateState>("state", self.state)?;
+        if let Some(reason) = self.reason.as_deref()
+            && reason.len() > akort_proto::MAX_DESIGN_WAIVER_REASON_BYTES
+        {
+            return Err(ClientError::InvalidArgument(format!(
+                "design gate reason longer than {} bytes",
+                akort_proto::MAX_DESIGN_WAIVER_REASON_BYTES
+            )));
+        }
+        let Some(artifact) = &self.artifact else {
+            return Ok(());
+        };
+        if is_decision_only_artifact(self, artifact) {
+            require_text("node_id", &artifact.node_id)?;
+        } else {
+            artifact.validate_row()?;
+        }
+        let bytes = artifact.row_bytes();
+        if bytes > MAX_DESIGN_ARTIFACT_ROW_BYTES {
+            return Err(ClientError::InvalidArgument(format!(
+                "design_artifact row is {bytes} bytes; maximum is {MAX_DESIGN_ARTIFACT_ROW_BYTES}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A gate waived or sent back before any attach carries a sourceless artifact only to expose the gate revision.
+fn is_decision_only_artifact(gate: &v1::DesignGate, artifact: &v1::DesignArtifact) -> bool {
+    let decided = gate.state.is_some_and(|state| {
+        state == v1::DesignGateState::Waived as i32 || state == v1::DesignGateState::Revise as i32
+    });
+    decided && artifact.source.is_none() && artifact.content_digest.is_empty()
+}
+
+impl BoundedRow for v1::ImportManifest {
+    type Key = String;
+    const KIND: &'static str = "import_manifest";
+    const MAX_ROWS: usize = MAX_IMPORT_MANIFESTS;
+    const MAX_ROW_BYTES: usize = MAX_IMPORT_MANIFEST_ROW_BYTES;
+    fn row_key(&self) -> Option<String> {
+        non_empty(rid(&self.r#ref)).map(str::to_owned)
+    }
+    fn row_revision(&self) -> u64 {
+        rrev(&self.r#ref)
+    }
+    fn row_bytes(&self) -> usize {
+        estimate_import_manifest_row_bytes(self)
+    }
+    fn validate_row(&self) -> Result<(), ClientError> {
+        akort_proto::optional_enum::<v1::ImportStatus>("status", self.status)?;
+        Ok(())
+    }
+}
+
+impl BoundedRow for v1::ImportItem {
+    type Key = String;
+    const KIND: &'static str = "import_item";
+    const MAX_ROWS: usize = MAX_IMPORT_ITEMS;
+    const MAX_ROW_BYTES: usize = MAX_IMPORT_ITEM_ROW_BYTES;
+    fn row_key(&self) -> Option<String> {
+        non_empty(rid(&self.r#ref)).map(str::to_owned)
+    }
+    fn row_revision(&self) -> u64 {
+        rrev(&self.r#ref)
+    }
+    fn row_bytes(&self) -> usize {
+        estimate_import_item_row_bytes(self)
+    }
+    fn validate_row(&self) -> Result<(), ClientError> {
+        require_text("manifest_id", &self.manifest_id)?;
+        require_text("source_path", &self.source_path)?;
+        akort_proto::optional_enum::<v1::ImportItemDisposition>("disposition", self.disposition)?;
+        Ok(())
+    }
+}
+
+impl BoundedRow for v1::GuideEntry {
+    type Key = String;
+    const KIND: &'static str = "guide_entry";
+    const MAX_ROWS: usize = MAX_PR_GUIDE_ENTRIES;
+    const MAX_ROW_BYTES: usize = MAX_PR_GUIDE_ENTRY_ROW_BYTES;
+    fn row_key(&self) -> Option<String> {
+        non_empty(rid(&self.r#ref)).map(str::to_owned)
+    }
+    fn row_revision(&self) -> u64 {
+        rrev(&self.r#ref)
+    }
+    fn row_bytes(&self) -> usize {
+        estimate_pr_guide_entry_row_bytes(self)
+    }
+    fn validate_row(&self) -> Result<(), ClientError> {
+        require_text("pr_id", &self.pr_id)?;
+        require_text("title", &self.title)?;
+        self.red_before_green
+            .as_ref()
+            .map_or(Ok(()), |w| Ok(akort_proto::validate_red_before_green(w)?))
+    }
+}
+
+/// The one admission check for a Wave 4 row: map key, wire validator, then in-memory byte budget.
+fn check_row<T: BoundedRow>(row: &T) -> Result<(), ClientError> {
+    if row.row_key().is_none() {
+        return Err(ClientError::InvalidArgument(format!(
+            "{} missing key",
+            T::KIND
+        )));
+    }
+    row.validate_row()?;
+    let bytes = row.row_bytes();
+    if bytes > T::MAX_ROW_BYTES {
+        return Err(ClientError::InvalidArgument(format!(
+            "{} row is {bytes} bytes; maximum is {}",
+            T::KIND,
+            T::MAX_ROW_BYTES
+        )));
+    }
+    Ok(())
+}
+
+fn insert_capped<T: BoundedRow>(rows: &mut BTreeMap<T::Key, T>, key: T::Key, row: T) {
+    if !rows.contains_key(&key) {
+        while rows.len() >= T::MAX_ROWS {
+            rows.pop_first();
+        }
+    }
+    rows.insert(key, row);
+}
+
+/// Inserts an admitted row; keyless, stale and unchanged rows leave the shared `Arc` untouched.
+fn upsert_admitted<T: BoundedRow>(map: &mut Arc<BTreeMap<T::Key, T>>, row: T) {
+    let Some(key) = row.row_key() else { return };
+    match map.get(&key) {
+        Some(current) if current.row_revision() > row.row_revision() || *current == row => return,
+        _ => {}
+    }
+    insert_capped(Arc::make_mut(map), key, row);
+}
+
+fn upsert_bounded<T: BoundedRow>(
+    map: &mut Arc<BTreeMap<T::Key, T>>,
+    row: T,
+) -> Result<(), ClientError> {
+    check_row(&row)?;
+    upsert_admitted(map, row);
+    Ok(())
+}
+
+fn collect_rows<T: BoundedRow>(rows: Vec<T>) -> BTreeMap<T::Key, T> {
+    let mut next: BTreeMap<T::Key, T> = BTreeMap::new();
+    for row in rows {
+        let Some(key) = row.row_key() else { continue };
+        if next
+            .get(&key)
+            .is_some_and(|current| current.row_revision() > row.row_revision())
+        {
+            continue;
+        }
+        insert_capped(&mut next, key, row);
+    }
+    next
+}
+
+/// Keeps a cached row whose revision is strictly newer than the listed one, so a listing never regresses a delta.
+fn keep_newer<T: BoundedRow>(current: &BTreeMap<T::Key, T>, next: &mut BTreeMap<T::Key, T>) {
+    for (key, row) in next.iter_mut() {
+        if let Some(existing) = current.get(key)
+            && existing.row_revision() > row.row_revision()
+        {
+            *row = existing.clone();
+        }
+    }
+}
+
+/// Installs an authoritative, already-admitted listing so rows the server dropped do not linger.
+fn replace_admitted<T: BoundedRow>(map: &mut Arc<BTreeMap<T::Key, T>>, rows: Vec<T>) {
+    let mut next = collect_rows(rows);
+    keep_newer(map, &mut next);
+    if **map != next {
+        *map = Arc::new(next);
+    }
+}
+
+/// Replaces only the rows matching `in_subset` (one manifest's items, one PR's guide).
+fn replace_subset_admitted<T: BoundedRow>(
+    map: &mut Arc<BTreeMap<T::Key, T>>,
+    in_subset: impl Fn(&T) -> bool,
+    rows: Vec<T>,
+) {
+    let mut next = collect_rows(rows);
+    keep_newer(map, &mut next);
+    let unchanged = map.values().filter(|row| in_subset(row)).count() == next.len()
+        && next.iter().all(|(key, row)| map.get(key) == Some(row));
+    if unchanged {
+        return;
+    }
+    let rows = Arc::make_mut(map);
+    rows.retain(|_, row| !in_subset(row));
+    for (key, row) in next {
+        insert_capped(rows, key, row);
+    }
+}
+
+type RowMap<T> = Arc<BTreeMap<<T as BoundedRow>::Key, T>>;
+type SelectRows<T> = fn(&mut StoreSnapshot) -> &mut RowMap<T>;
+
+fn install_rows<T: BoundedRow>(map: &mut Arc<BTreeMap<T::Key, T>>, rows: Vec<T>, replace: bool) {
+    if replace {
+        replace_admitted(map, rows);
+    } else {
+        for row in rows {
+            upsert_admitted(map, row);
+        }
+    }
+}
+
+/// Drops rows that fail admission, counting each one, and returns the rest.
+fn admit_rows<T: BoundedRow>(rows: Vec<T>, rejected: &mut u64) -> Vec<T> {
+    let mut admitted = Vec::with_capacity(rows.len());
+    for row in rows {
+        if check_row(&row).is_ok() {
+            admitted.push(row);
+        } else {
+            *rejected = rejected.saturating_add(1);
+        }
+    }
+    admitted
+}
+
+/// Sets the continuation token and caps the page size at `page_size`, keeping any smaller size the caller asked for.
+fn with_page(window: Option<v1::Window>, page_token: String, page_size: u32) -> Option<v1::Window> {
+    let mut window = window.unwrap_or_default();
+    let page = window.page.get_or_insert_with(Default::default);
+    page.page_token = page_token;
+    page.page_size = match page.page_size {
+        0 => page_size,
+        asked => asked.min(page_size),
+    };
+    Some(window)
+}
+
+/// Follows continuation tokens from `start_token`, asking for at most the rows still allowed, so `rows.len() <= max_rows` always holds.
+async fn collect_pages<T, Fut>(
+    max_pages: usize,
+    max_rows: usize,
+    start_token: Option<&str>,
+    mut fetch: impl FnMut(String, u32) -> Fut,
+) -> Result<PagedList<T>, ClientError>
+where
+    Fut: std::future::Future<Output = Result<(Vec<T>, Option<v1::PageInfo>), ClientError>>,
+{
+    let mut rows = Vec::new();
+    let mut token = start_token.unwrap_or_default().to_owned();
+    let partial = |rows, token: String| PagedList {
+        rows,
+        complete: false,
+        next_page_token: non_empty(&token).map(str::to_owned),
+    };
+    for _ in 0..max_pages {
+        let remaining = max_rows.saturating_sub(rows.len());
+        if remaining == 0 {
+            return Ok(partial(rows, token));
+        }
+        let page_size = u32::try_from(remaining.min(DEFAULT_PAGE_SIZE)).unwrap_or(u32::MAX);
+        let (mut page_rows, page) = fetch(token.clone(), page_size).await?;
+        if page_rows.len() > remaining {
+            page_rows.truncate(remaining);
+            rows.extend(page_rows);
+            // The peer ignored `page_size`; no token resumes after the dropped rows.
+            return Ok(partial(rows, String::new()));
+        }
+        rows.extend(page_rows);
+        let Some(info) = page.filter(|p| p.has_more) else {
+            return Ok(PagedList {
+                rows,
+                complete: true,
+                next_page_token: None,
+            });
+        };
+        if info.next_page_token.is_empty() || info.next_page_token == token {
+            return Ok(partial(rows, String::new()));
+        }
+        token = info.next_page_token;
+    }
+    Ok(partial(rows, token))
+}
+
+/// An optional Wave 4 read the peer does not serve, or keeps owner-only for this viewer, hydrates nothing.
+fn optional<T>(result: Result<T, ClientError>) -> Result<Option<T>, ClientError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(ClientError::IncompatibleProtocol(_) | ClientError::Unauthorized(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_5h_window(key: &str) -> bool {
+    ["5h", "five_hour", "5_hour"]
+        .iter()
+        .any(|k| key.eq_ignore_ascii_case(k))
+}
+
+fn is_7d_window(key: &str) -> bool {
+    ["7d", "seven_day", "7_day", "weekly"]
+        .iter()
+        .any(|k| key.eq_ignore_ascii_case(k))
+}
+
+fn remove_row<K: Ord + Clone + std::borrow::Borrow<Q>, Q: Ord + ?Sized, T: Clone>(
+    map: &mut Arc<BTreeMap<K, T>>,
+    id: &Q,
+) {
+    if map.contains_key(id) {
+        Arc::make_mut(map).remove(id);
+    }
+}
+
+fn unindex_item(index: &mut BTreeMap<String, BTreeSet<String>>, manifest_id: &str, id: &str) {
+    if let Some(children) = index.get_mut(manifest_id) {
+        children.remove(id);
+        if children.is_empty() {
+            index.remove(manifest_id);
+        }
+    }
 }
 
 fn rid(r: &Option<v1::Ref>) -> &str {
@@ -206,23 +1061,42 @@ fn rrev(r: &Option<v1::Ref>) -> u64 {
     r.as_ref().map_or(0, |r| r.revision)
 }
 
-fn upsert<T: Clone>(
+/// Whether a delta for `id` is older than, or identical to, the cached row and so changes nothing.
+fn stale_or_unchanged<T: PartialEq>(
+    map: &BTreeMap<String, T>,
+    id: &str,
+    revision: u64,
+    item: &T,
+    rev_of: impl Fn(&T) -> u64,
+) -> bool {
+    id.is_empty()
+        || map
+            .get(id)
+            .is_some_and(|current| rev_of(current) > revision || current == item)
+}
+
+/// Inserts a delta; stale and identical deltas leave the shared `Arc` untouched.
+fn upsert<T: Clone + PartialEq>(
     map: &mut Arc<BTreeMap<String, T>>,
     id: &str,
     revision: u64,
     item: T,
     rev_of: impl Fn(&T) -> u64,
 ) {
-    if id.is_empty() {
-        return;
-    }
-    if map
-        .get(id)
-        .is_some_and(|current| rev_of(current) > revision)
-    {
+    if stale_or_unchanged(map, id, revision, &item, rev_of) {
         return;
     }
     Arc::make_mut(map).insert(id.to_owned(), item);
+}
+
+/// Pulls the PR id out of a guide entry id shaped `guide-{pr_id}-{ordinal}`; any other id names the PR itself.
+fn guide_pr_id(id: &str) -> &str {
+    id.strip_prefix("guide-")
+        .and_then(|rest| rest.rsplit_once('-'))
+        .filter(|(pr, ordinal)| {
+            !pr.is_empty() && !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())
+        })
+        .map_or(id, |(pr, _)| pr)
 }
 
 impl StoreSnapshot {
@@ -994,12 +1868,34 @@ impl StoreSnapshot {
         }
     }
 
+    /// Applies one change; a refused malformed row is already counted and marked stale, so the error is dropped.
     pub fn apply_change(&mut self, change: Change) {
-        let mut seen = BTreeSet::new();
-        self.apply_change_with_seen(change, &mut seen);
+        let _ = self.try_apply_change(change);
     }
 
-    fn apply_change_with_seen(&mut self, change: Change, seen: &mut BTreeSet<String>) {
+    pub fn try_apply_change(&mut self, change: Change) -> Result<(), ClientError> {
+        let mut seen = BTreeSet::new();
+        self.apply_change_with_seen(change, &mut seen)
+    }
+
+    fn mark_stale(&mut self, kind: &str) {
+        if !self.stale.contains(kind) {
+            Arc::make_mut(&mut self.stale).insert(kind.to_owned());
+        }
+    }
+
+    fn note_rejection<T>(&mut self, result: Result<T, ClientError>) -> Result<T, ClientError> {
+        if result.is_err() {
+            self.rejected_malformed_events = self.rejected_malformed_events.saturating_add(1);
+        }
+        result
+    }
+
+    fn apply_change_with_seen(
+        &mut self,
+        change: Change,
+        seen: &mut BTreeSet<String>,
+    ) -> Result<(), ClientError> {
         match change {
             Change::Agent(a) => {
                 let (id, rev) = (rid(&a.r#ref).to_owned(), rrev(&a.r#ref));
@@ -1018,16 +1914,29 @@ impl StoreSnapshot {
                 upsert(&mut self.queue, &id, rev, q, |x| rrev(&x.r#ref));
             }
             Change::TranscriptItem(t) => {
+                if let Err(error) = crate::sync::validate_transcript_attachments(&t.attachments) {
+                    self.rejected_malformed_events =
+                        self.rejected_malformed_events.saturating_add(1);
+                    self.mark_stale("transcript");
+                    return Err(error);
+                }
                 let (id, rev) = (rid(&t.r#ref).to_owned(), rrev(&t.r#ref));
                 upsert(&mut self.transcript, &id, rev, t, |x| rrev(&x.r#ref));
             }
             Change::OwnerRequest(r) => {
-                let (id, rev) = (rid(&r.r#ref).to_owned(), rrev(&r.r#ref));
-                upsert(&mut self.requests, &id, rev, r, |x| rrev(&x.r#ref));
+                let checked = check_owner_request(&r);
+                if checked.is_err() {
+                    self.mark_stale("requests");
+                }
+                self.note_rejection(checked)?;
+                self.upsert_request(r);
             }
             Change::PlanNode(n) => {
-                Arc::make_mut(&mut self.lane_gates).remove(&n.id);
                 let (id, rev) = (n.id.clone(), n.revision);
+                if stale_or_unchanged(&self.plan_nodes, &id, rev, &n, |x| x.revision) {
+                    return Ok(());
+                }
+                remove_row(&mut self.lane_gates, n.id.as_str());
                 upsert(&mut self.plan_nodes, &id, rev, n, |x| x.revision);
             }
             Change::Edge(e) => {
@@ -1035,8 +1944,11 @@ impl StoreSnapshot {
                 upsert(&mut self.plan_edges, &id, rev, e, |x| rrev(&x.r#ref));
             }
             Change::Finding(f) => {
-                Arc::make_mut(&mut self.lane_gates).remove(&f.lane_id);
                 let (id, rev) = (rid(&f.r#ref).to_owned(), rrev(&f.r#ref));
+                if stale_or_unchanged(&self.findings, &id, rev, &f, |x| rrev(&x.r#ref)) {
+                    return Ok(());
+                }
+                remove_row(&mut self.lane_gates, f.lane_id.as_str());
                 upsert(&mut self.findings, &id, rev, f, |x| rrev(&x.r#ref));
             }
             Change::Pin(p) => {
@@ -1054,9 +1966,11 @@ impl StoreSnapshot {
             Change::RouteEvent(e) => {
                 let (id, rev) = (rid(&e.r#ref).to_owned(), rrev(&e.r#ref));
                 upsert(&mut self.route_events, &id, rev, e, |x| rrev(&x.r#ref));
-                let events = Arc::make_mut(&mut self.route_events);
-                while events.len() > ROUTE_EVENT_RESIDENCY {
-                    events.pop_first();
+                if self.route_events.len() > ROUTE_EVENT_RESIDENCY {
+                    let events = Arc::make_mut(&mut self.route_events);
+                    while events.len() > ROUTE_EVENT_RESIDENCY {
+                        events.pop_first();
+                    }
                 }
             }
             Change::Environment(e) => {
@@ -1068,10 +1982,11 @@ impl StoreSnapshot {
                 upsert(&mut self.connection_routes, &id, rev, r, |x| rrev(&x.r#ref));
             }
             Change::PullRequest(pr) => {
-                if !pr.lane_id.is_empty() {
-                    Arc::make_mut(&mut self.lane_gates).remove(&pr.lane_id);
-                }
                 let (id, rev) = (rid(&pr.r#ref).to_owned(), rrev(&pr.r#ref));
+                if stale_or_unchanged(&self.prs, &id, rev, &pr, |x| rrev(&x.r#ref)) {
+                    return Ok(());
+                }
+                remove_row(&mut self.lane_gates, pr.lane_id.as_str());
                 upsert(&mut self.prs, &id, rev, pr, |x| rrev(&x.r#ref));
             }
             Change::Receipt(r) => self.reduce_receipt(r, seen),
@@ -1081,22 +1996,165 @@ impl StoreSnapshot {
                     .insert((l.recovery_id.clone(), l.lead_id.clone()), l);
             }
             Change::Deleted(r) => self.delete(&r),
+            Change::Invalidated(r) if matches!(r.kind.as_str(), "guides" | "guide") => {
+                if r.id.is_empty() {
+                    self.mark_stale("guides");
+                } else {
+                    let pr_id = guide_pr_id(&r.id);
+                    if !self.stale_pr_guides.contains(pr_id) {
+                        Arc::make_mut(&mut self.stale_pr_guides).insert(pr_id.to_owned());
+                    }
+                }
+            }
             Change::Invalidated(r) => {
-                Arc::make_mut(&mut self.stale).insert(r.kind.clone());
-                if matches!(
-                    r.kind.as_str(),
-                    "pull_request"
-                        | "prs"
-                        | "landing_stage"
-                        | "landing_stages"
-                        | "file_lock"
-                        | "file_locks"
-                        | "lane_gate"
-                        | "lane_gates"
-                ) {
+                self.mark_stale(&r.kind);
+                if !self.lane_gates.is_empty()
+                    && matches!(
+                        r.kind.as_str(),
+                        "pull_request"
+                            | "prs"
+                            | "landing_stage"
+                            | "landing_stages"
+                            | "file_lock"
+                            | "file_locks"
+                            | "lane_gate"
+                            | "lane_gates"
+                    )
+                {
                     Arc::make_mut(&mut self.lane_gates).clear();
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Upserts a request and keeps `resolved_request_ids` in step; at the residency cap it evicts resolved rows first.
+    fn upsert_request(&mut self, r: v1::OwnerRequest) {
+        let (id, rev) = (rid(&r.r#ref).to_owned(), rrev(&r.r#ref));
+        let inserting = !id.is_empty() && !self.requests.contains_key(&id);
+        upsert(&mut self.requests, &id, rev, r, |x| rrev(&x.r#ref));
+        let resolved = self
+            .requests
+            .get(&id)
+            .is_some_and(|req| req.resolution.is_some());
+        self.index_request(&id, resolved);
+        if !inserting || self.requests.len() <= MAX_REQUESTS_RESIDENCY {
+            return;
+        }
+        let requests = Arc::make_mut(&mut self.requests);
+        let index = Arc::make_mut(&mut self.indexes.resolved_request_ids);
+        let mut held = None;
+        while requests.len() > MAX_REQUESTS_RESIDENCY {
+            let victim = loop {
+                match index.pop_first() {
+                    Some(key) if key == id => held = Some(key),
+                    Some(key) if requests.contains_key(&key) => break Some(key),
+                    Some(_) => {}
+                    None => break None,
+                }
+            };
+            match victim {
+                Some(key) => {
+                    requests.remove(&key);
+                }
+                None => {
+                    if let Some((key, _)) = requests.pop_first() {
+                        index.remove(&key);
+                    }
+                }
+            }
+        }
+        if let Some(key) = held.filter(|key| requests.contains_key(key)) {
+            index.insert(key);
+        }
+    }
+
+    fn index_request(&mut self, id: &str, resolved: bool) {
+        if id.is_empty() || self.indexes.resolved_request_ids.contains(id) == resolved {
+            return;
+        }
+        let index = Arc::make_mut(&mut self.indexes.resolved_request_ids);
+        if resolved {
+            index.insert(id.to_owned());
+        } else {
+            index.remove(id);
+        }
+    }
+
+    /// Inserts an admitted import item, keeping `import_items_by_manifest` in step through moves and cap evictions.
+    fn upsert_import_item(&mut self, item: v1::ImportItem) {
+        let Some(key) = item.row_key() else { return };
+        let previous = match self.import_items.get(&key) {
+            Some(current) if current.row_revision() > item.row_revision() || *current == item => {
+                return;
+            }
+            current => current.map(|c| c.manifest_id.clone()),
+        };
+        let items = Arc::make_mut(&mut self.import_items);
+        let index = Arc::make_mut(&mut self.indexes.import_items_by_manifest);
+        match previous {
+            Some(manifest_id) => unindex_item(index, &manifest_id, &key),
+            None => {
+                while items.len() >= MAX_IMPORT_ITEMS {
+                    let Some((evicted, row)) = items.pop_first() else {
+                        break;
+                    };
+                    unindex_item(index, &row.manifest_id, &evicted);
+                }
+            }
+        }
+        index
+            .entry(item.manifest_id.clone())
+            .or_default()
+            .insert(key.clone());
+        items.insert(key, item);
+    }
+
+    fn remove_import_item(&mut self, id: &str) {
+        let Some(manifest_id) = self.import_items.get(id).map(|i| i.manifest_id.clone()) else {
+            return;
+        };
+        Arc::make_mut(&mut self.import_items).remove(id);
+        unindex_item(
+            Arc::make_mut(&mut self.indexes.import_items_by_manifest),
+            &manifest_id,
+            id,
+        );
+    }
+
+    /// Drops one manifest's indexed items in `O(k log N)`, never scanning other manifests' items.
+    fn remove_manifest_items(&mut self, manifest_id: &str) {
+        if !self
+            .indexes
+            .import_items_by_manifest
+            .contains_key(manifest_id)
+        {
+            return;
+        }
+        let children = Arc::make_mut(&mut self.indexes.import_items_by_manifest)
+            .remove(manifest_id)
+            .unwrap_or_default();
+        let items = Arc::make_mut(&mut self.import_items);
+        for id in children {
+            items.remove(&id);
+        }
+    }
+
+    /// Replaces one manifest's admitted items via the index; a newer cached row survives the listing.
+    fn replace_manifest_items(&mut self, manifest_id: &str, rows: Vec<v1::ImportItem>) {
+        let mut next = collect_rows(rows);
+        keep_newer(&self.import_items, &mut next);
+        let current = self.indexes.import_items_by_manifest.get(manifest_id);
+        let unchanged = current.map_or(0, BTreeSet::len) == next.len()
+            && next
+                .iter()
+                .all(|(key, row)| self.import_items.get(key) == Some(row));
+        if unchanged {
+            return;
+        }
+        self.remove_manifest_items(manifest_id);
+        for row in next.into_values() {
+            self.upsert_import_item(row);
         }
     }
 
@@ -1114,9 +2172,7 @@ impl StoreSnapshot {
 
     fn delete(&mut self, r: &v1::Ref) {
         fn remove<T: Clone>(map: &mut Arc<BTreeMap<String, T>>, id: &str) {
-            if map.contains_key(id) {
-                Arc::make_mut(map).remove(id);
-            }
+            remove_row(map, id);
         }
         match r.kind.as_str() {
             "agent" | "agents" => remove(&mut self.agents, &r.id),
@@ -1124,10 +2180,15 @@ impl StoreSnapshot {
             "wave" | "waves" => remove(&mut self.waves, &r.id),
             "queue_item" | "queue" => remove(&mut self.queue, &r.id),
             "transcript_item" | "transcript" => remove(&mut self.transcript, &r.id),
-            "owner_request" | "requests" => remove(&mut self.requests, &r.id),
+            "owner_request" | "requests" => {
+                remove(&mut self.requests, &r.id);
+                self.index_request(&r.id, false);
+            }
             "plan_node" | "plan_nodes" => {
                 remove(&mut self.plan_nodes, &r.id);
                 remove(&mut self.lane_gates, &r.id);
+                remove(&mut self.plan_adoptions, &r.id);
+                remove(&mut self.design_gates, &r.id);
             }
             "edge" | "edges" => remove(&mut self.plan_edges, &r.id),
             "finding" | "findings" => {
@@ -1164,9 +2225,42 @@ impl StoreSnapshot {
             "usage" | "usage_sample" | "usage_samples" => remove(&mut self.usage_samples, &r.id),
             "environment" | "environments" => remove(&mut self.environments, &r.id),
             "connection_route" | "routes" => remove(&mut self.connection_routes, &r.id),
-            other => {
-                Arc::make_mut(&mut self.stale).insert(other.to_owned());
+            "account_source" | "account_sources" => remove(&mut self.account_sources, &r.id),
+            "model_approval_policy" | "model_approval_policies" => {
+                let key = [':', '/']
+                    .into_iter()
+                    .filter_map(|sep| r.id.split_once(sep))
+                    .map(|(role, model)| (role.to_owned(), model.to_owned()))
+                    .find(|key| self.model_approval_policies.contains_key(key));
+                if let Some(key) = key {
+                    Arc::make_mut(&mut self.model_approval_policies).remove(&key);
+                }
             }
+            "tab_binding" | "tab_bindings" | "browser_tab_binding" => {
+                remove(&mut self.tab_bindings, &r.id)
+            }
+            "thread_read_grant" | "thread_read_grants" => {
+                remove(&mut self.thread_read_grants, &r.id)
+            }
+            "plan_adoption" | "plan_adoptions" | "adoption" => {
+                remove(&mut self.plan_adoptions, &r.id)
+            }
+            "design_gate" | "design_gates" => remove(&mut self.design_gates, &r.id),
+            "design_artifact" | "design_artifacts" => remove(&mut self.design_artifacts, &r.id),
+            "import_manifest" | "import_manifests" | "import" | "imports" => {
+                remove(&mut self.import_manifests, &r.id);
+                self.remove_manifest_items(&r.id);
+            }
+            "import_item" | "import_items" => self.remove_import_item(&r.id),
+            "guide" | "guides" | "guide_entry" | "guide_entries" => {
+                remove(&mut self.pr_guides, &r.id)
+            }
+            "update_status" | "update" => {
+                if self.update_status.is_some() {
+                    self.update_status = None;
+                }
+            }
+            other => self.mark_stale(other),
         }
     }
 
@@ -1262,8 +2356,393 @@ impl StoreSnapshot {
             "connection_route" | "routes" => {
                 at_least(self.connection_routes.get(&r.id).map(|x| rrev(&x.r#ref)))
             }
+            // SQL-only Wave 4 entities (account sources, read grants, design gates/artifacts, tab bindings, update status,
+            // imports, guides, model approval policies) emit no SyncEvents delta, so they settle on Completed here.
             _ => true,
         }
+    }
+
+    pub fn apply_account_source(&mut self, source: v1::AccountSource) -> Result<(), ClientError> {
+        upsert_bounded(&mut self.account_sources, source)
+    }
+
+    pub fn replace_account_sources(
+        &mut self,
+        rows: Vec<v1::AccountSource>,
+    ) -> Result<(), ClientError> {
+        rows.iter().try_for_each(check_row)?;
+        replace_admitted(&mut self.account_sources, rows);
+        Ok(())
+    }
+
+    /// Sets priorities `0..n` for this harness's listed sources, touching only rows whose priority moves.
+    pub fn apply_account_source_order(&mut self, harness_key: &str, source_ids: &[String]) {
+        let moves: Vec<(&String, u32)> = source_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(index, id)| {
+                let priority = u32::try_from(index).ok()?;
+                self.account_sources
+                    .get(id)
+                    .filter(|s| s.harness_key == harness_key && s.priority != priority)
+                    .map(|_| (id, priority))
+            })
+            .collect();
+        if moves.is_empty() {
+            return;
+        }
+        let sources = Arc::make_mut(&mut self.account_sources);
+        for (id, priority) in moves {
+            if let Some(source) = sources.get_mut(id) {
+                source.priority = priority;
+            }
+        }
+    }
+
+    pub fn apply_model_approval_policy(
+        &mut self,
+        policy: v1::ModelApprovalPolicy,
+    ) -> Result<(), ClientError> {
+        upsert_bounded(&mut self.model_approval_policies, policy)
+    }
+
+    pub fn apply_tab_binding(&mut self, binding: v1::BrowserTabBinding) -> Result<(), ClientError> {
+        upsert_bounded(&mut self.tab_bindings, binding)
+    }
+
+    pub fn replace_tab_bindings(
+        &mut self,
+        rows: Vec<v1::BrowserTabBinding>,
+    ) -> Result<(), ClientError> {
+        rows.iter().try_for_each(check_row)?;
+        replace_admitted(&mut self.tab_bindings, rows);
+        Ok(())
+    }
+
+    pub fn apply_thread_read_grant(
+        &mut self,
+        grant: v1::ThreadReadGrant,
+    ) -> Result<(), ClientError> {
+        upsert_bounded(&mut self.thread_read_grants, grant)
+    }
+
+    pub fn replace_thread_read_grants(
+        &mut self,
+        rows: Vec<v1::ThreadReadGrant>,
+    ) -> Result<(), ClientError> {
+        rows.iter().try_for_each(check_row)?;
+        replace_admitted(&mut self.thread_read_grants, rows);
+        Ok(())
+    }
+
+    pub fn apply_plan_adoption(&mut self, adoption: v1::PlanAdoption) -> Result<(), ClientError> {
+        upsert_bounded(&mut self.plan_adoptions, adoption)
+    }
+
+    pub fn apply_design_artifact(
+        &mut self,
+        artifact: v1::DesignArtifact,
+    ) -> Result<(), ClientError> {
+        upsert_bounded(&mut self.design_artifacts, artifact)
+    }
+
+    /// Caches the gate by node and, when it names a source, its embedded artifact metadata by artifact id.
+    pub fn apply_design_gate(&mut self, gate: v1::DesignGate) -> Result<(), ClientError> {
+        check_row(&gate)?;
+        if let Some(artifact) = gate
+            .artifact
+            .clone()
+            .filter(|a| a.source.is_some() && a.row_key().is_some())
+        {
+            upsert_admitted(&mut self.design_artifacts, artifact);
+        }
+        upsert_admitted(&mut self.design_gates, gate);
+        Ok(())
+    }
+
+    pub fn apply_update_status(&mut self, status: v1::UpdateStatus) -> Result<(), ClientError> {
+        validate_update_status(&status)?;
+        if self.update_status.as_deref() != Some(&status) {
+            self.update_status = Some(Arc::new(status));
+        }
+        Ok(())
+    }
+
+    pub fn apply_import_manifest(
+        &mut self,
+        manifest: v1::ImportManifest,
+    ) -> Result<(), ClientError> {
+        upsert_bounded(&mut self.import_manifests, manifest)
+    }
+
+    pub fn replace_import_manifests(
+        &mut self,
+        rows: Vec<v1::ImportManifest>,
+    ) -> Result<(), ClientError> {
+        rows.iter().try_for_each(check_row)?;
+        replace_admitted(&mut self.import_manifests, rows);
+        Ok(())
+    }
+
+    pub fn apply_import_item(&mut self, item: v1::ImportItem) -> Result<(), ClientError> {
+        check_row(&item)?;
+        self.upsert_import_item(item);
+        Ok(())
+    }
+
+    pub fn replace_import_items_for_manifest(
+        &mut self,
+        manifest_id: &str,
+        rows: Vec<v1::ImportItem>,
+    ) -> Result<(), ClientError> {
+        require_text("manifest_id", manifest_id)?;
+        for row in &rows {
+            check_row(row)?;
+            if row.manifest_id != manifest_id {
+                return Err(ClientError::InvalidArgument(format!(
+                    "import item belongs to manifest {}, not {manifest_id}",
+                    row.manifest_id
+                )));
+            }
+        }
+        self.replace_manifest_items(manifest_id, rows);
+        Ok(())
+    }
+
+    pub fn apply_pr_guide_entry(&mut self, entry: v1::GuideEntry) -> Result<(), ClientError> {
+        upsert_bounded(&mut self.pr_guides, entry)
+    }
+
+    pub fn replace_pr_guide(
+        &mut self,
+        pr_id: &str,
+        rows: Vec<v1::GuideEntry>,
+    ) -> Result<(), ClientError> {
+        require_text("pr_id", pr_id)?;
+        for row in &rows {
+            check_row(row)?;
+            if row.pr_id != pr_id {
+                return Err(ClientError::InvalidArgument(format!(
+                    "guide entry belongs to PR {}, not {pr_id}",
+                    row.pr_id
+                )));
+            }
+        }
+        replace_subset_admitted(&mut self.pr_guides, |entry| entry.pr_id == pr_id, rows);
+        if self.stale_pr_guides.contains(pr_id) {
+            Arc::make_mut(&mut self.stale_pr_guides).remove(pr_id);
+        }
+        Ok(())
+    }
+
+    /// Hydrates one listed Wave 4 collection, counting and skipping rows that fail admission.
+    fn hydrate<T: BoundedRow>(&mut self, select: SelectRows<T>, rows: Vec<T>, replace: bool) {
+        let admitted = admit_rows(rows, &mut self.rejected_malformed_events);
+        install_rows(select(self), admitted, replace);
+    }
+
+    pub fn account_sources_for_harness(&self, harness_key: &str) -> Vec<&v1::AccountSource> {
+        let mut sources: Vec<&v1::AccountSource> = self
+            .account_sources
+            .values()
+            .filter(|s| s.harness_key == harness_key)
+            .collect();
+        sources.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
+        });
+        sources
+    }
+
+    /// Joins the runtime account by exact source id or `{harness}:{upstream}` key, of the same harness only.
+    pub fn account_source_status(&self, source_id: &str) -> Option<AccountSourceStatus<'_>> {
+        let source = self.account_sources.get(source_id)?;
+        let source_key = rid(&source.r#ref);
+        let qualified = format!("{}:{}", source.harness_key, source.upstream_identity);
+        let qualified = (!source.harness_key.is_empty() && !source.upstream_identity.is_empty())
+            .then_some(qualified.as_str());
+        let (account_key, account) = [non_empty(source_key), qualified]
+            .into_iter()
+            .flatten()
+            .find_map(|key| {
+                self.accounts
+                    .get_key_value(key)
+                    .filter(|(_, account)| account.harness_key == source.harness_key)
+            })
+            .map_or((source_id, None), |(key, account)| {
+                (key.as_str(), Some(account))
+            });
+        let cooldown = Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32);
+        let in_cooldown = account.map(|a| a.status == cooldown || a.pending_status == cooldown);
+        let mut quotas: Vec<&v1::QuotaWindow> = self
+            .quotas
+            .values()
+            .filter(|q| q.account_key == account_key)
+            .collect();
+        quotas.sort_by(|a, b| {
+            a.window_key
+                .cmp(&b.window_key)
+                .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
+        });
+        let window_5h = quotas.iter().copied().find(|q| is_5h_window(&q.window_key));
+        let window_7d = quotas.iter().copied().find(|q| is_7d_window(&q.window_key));
+        Some(AccountSourceStatus {
+            source,
+            account,
+            in_cooldown,
+            window_5h,
+            window_7d,
+            quotas,
+        })
+    }
+
+    pub fn needs_you_kind(req: &v1::OwnerRequest) -> NeedsYouKind {
+        use v1::owner_request::Body;
+        match &req.body {
+            Some(Body::ModelApproval(_)) => NeedsYouKind::ModelApproval,
+            Some(Body::BrowserOrigin(_)) => NeedsYouKind::BrowserOrigin,
+            Some(Body::Decision(_)) => NeedsYouKind::Decision,
+            Some(Body::Approval(_)) => NeedsYouKind::Approval,
+            Some(Body::Escalation(_)) => NeedsYouKind::Escalation,
+            Some(Body::Grant(_)) => NeedsYouKind::Grant,
+            Some(Body::FailedCi(_)) => NeedsYouKind::FailedCi,
+            None => NeedsYouKind::Other,
+        }
+    }
+
+    pub fn open_model_approvals(&self) -> Vec<(&v1::OwnerRequest, &v1::ModelApprovalBody)> {
+        self.open_requests()
+            .into_iter()
+            .filter_map(|req| match &req.body {
+                Some(v1::owner_request::Body::ModelApproval(body)) => Some((req, body)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn open_browser_origin_approvals(
+        &self,
+    ) -> Vec<(&v1::OwnerRequest, &v1::BrowserOriginApprovalBody)> {
+        self.open_requests()
+            .into_iter()
+            .filter_map(|req| match &req.body {
+                Some(v1::owner_request::Body::BrowserOrigin(body)) => Some((req, body)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn active_thread_read_grants(&self, thread_id: &str) -> Vec<&v1::ThreadReadGrant> {
+        self.thread_read_grants
+            .values()
+            .filter(|g| g.thread_id == thread_id && g.revoked_at.is_none())
+            .collect()
+    }
+
+    pub fn thread_read_grants_for_grantee(&self, grantee_id: &str) -> Vec<&v1::ThreadReadGrant> {
+        self.thread_read_grants
+            .values()
+            .filter(|g| g.grantee_id == grantee_id)
+            .collect()
+    }
+
+    pub fn plan_adoption(&self, node_id: &str) -> Option<&v1::PlanAdoption> {
+        self.plan_adoptions.get(node_id)
+    }
+
+    pub fn adoptions_for_agent(&self, agent_id: &str) -> Vec<&v1::PlanAdoption> {
+        self.plan_adoptions
+            .values()
+            .filter(|a| a.agent_id == agent_id)
+            .collect()
+    }
+
+    pub fn design_gate(&self, node_id: &str) -> Option<&v1::DesignGate> {
+        self.design_gates.get(node_id)
+    }
+
+    pub fn design_artifact(&self, artifact_id: &str) -> Option<&v1::DesignArtifact> {
+        self.design_artifacts.get(artifact_id)
+    }
+
+    pub fn design_artifacts_for_node(&self, node_id: &str) -> Vec<&v1::DesignArtifact> {
+        let mut artifacts: Vec<&v1::DesignArtifact> = self
+            .design_artifacts
+            .values()
+            .filter(|a| a.node_id == node_id)
+            .collect();
+        artifacts.sort_by(|a, b| {
+            a.revision
+                .cmp(&b.revision)
+                .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
+        });
+        artifacts
+    }
+
+    pub fn update_status(&self) -> Option<&v1::UpdateStatus> {
+        self.update_status.as_deref()
+    }
+
+    pub fn update_phase(&self) -> Option<v1::UpdatePhase> {
+        self.update_status()?
+            .phase
+            .and_then(|p| v1::UpdatePhase::try_from(p).ok())
+    }
+
+    pub fn has_available_update(&self) -> bool {
+        self.update_status()
+            .and_then(|s| s.available.as_ref())
+            .is_some_and(|c| !c.version.is_empty())
+    }
+
+    pub fn has_staged_update(&self) -> bool {
+        self.update_status()
+            .and_then(|s| s.staged.as_ref())
+            .is_some_and(|c| !c.version.is_empty())
+    }
+
+    pub fn import_items_for_manifest(&self, manifest_id: &str) -> Vec<&v1::ImportItem> {
+        self.indexes
+            .import_items_by_manifest
+            .get(manifest_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.import_items.get(id))
+            .filter(|i| i.manifest_id == manifest_id)
+            .collect()
+    }
+
+    pub fn pr_guide(&self, pr_id: &str) -> Vec<&v1::GuideEntry> {
+        let mut entries: Vec<&v1::GuideEntry> = self
+            .pr_guides
+            .values()
+            .filter(|e| e.pr_id == pr_id)
+            .collect();
+        entries.sort_by(|a, b| {
+            a.ordinal
+                .cmp(&b.ordinal)
+                .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
+        });
+        entries
+    }
+
+    pub fn is_pr_guide_stale(&self, pr_id: &str) -> bool {
+        self.stale_pr_guides.contains(pr_id) || self.stale.contains("guides")
+    }
+
+    pub fn tab_bindings_for_mission(&self, mission_id: &str) -> Vec<&v1::BrowserTabBinding> {
+        self.tab_bindings
+            .values()
+            .filter(|b| b.mission_id == mission_id)
+            .collect()
+    }
+
+    pub fn tab_bindings_for_actor(&self, actor_id: &str) -> Vec<&v1::BrowserTabBinding> {
+        self.tab_bindings
+            .values()
+            .filter(|b| b.actor_id == actor_id)
+            .collect()
     }
 }
 
@@ -1278,6 +2757,11 @@ enum Loaded {
     FileLock(v1::FileLock),
     UsageSample(v1::UsageSample),
     UsagePagesComplete(bool),
+    AccountSources(Vec<v1::AccountSource>, bool),
+    ImportManifests(Vec<v1::ImportManifest>, bool),
+    ThreadReadGrants(Vec<v1::ThreadReadGrant>, bool),
+    TabBindings(Vec<v1::BrowserTabBinding>, bool),
+    UpdateStatus(v1::UpdateStatus),
 }
 
 struct State {
@@ -1286,14 +2770,78 @@ struct State {
     commands: BTreeMap<String, Command>,
     seen: BTreeSet<String>,
     seen_order: VecDeque<String>,
-    roi_requests: u64,
-    roi_applied: BTreeMap<String, u64>,
+    refresh_requests: u64,
+    refresh_applied: BTreeMap<String, u64>,
+    /// Highest generation of a scoped merge per base collection, so older global listings merge instead of dropping newer scoped rows.
+    refresh_scoped_latest: BTreeMap<String, u64>,
+    /// Refresh generation issued when an id-less guide invalidation arrived; older in-flight guide reads cannot land.
+    global_guide_invalidated_gen: u64,
 }
 
 impl State {
-    fn begin_roi_request(&mut self) -> u64 {
-        self.roi_requests += 1;
-        self.roi_requests
+    /// Issues a refresh generation; capture it before calling the peer.
+    fn begin_refresh(&mut self) -> u64 {
+        self.refresh_requests += 1;
+        self.refresh_requests
+    }
+
+    /// Only an unscoped snapshot advances the global replacement generation; a scoped one orders merges per interest.
+    fn accept_listing(
+        &mut self,
+        base: &str,
+        interest_id: &str,
+        unscoped: bool,
+        generation: u64,
+    ) -> bool {
+        if unscoped {
+            self.accept_generation(base, generation)
+        } else if self.accept_generation(&format!("{base}:scope:{interest_id}"), generation) {
+            let latest = self
+                .refresh_scoped_latest
+                .entry(base.to_owned())
+                .or_insert(0);
+            *latest = (*latest).max(generation);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether a later-issued scoped read of `base` already landed since `generation` started.
+    fn has_newer_scoped(&self, base: &str, generation: u64) -> bool {
+        self.refresh_scoped_latest
+            .get(base)
+            .is_some_and(|&latest| latest > generation)
+    }
+
+    /// Records `generation` for `key` unless a later-issued refresh of that key already landed; returns whether it may apply.
+    fn accept_generation(&mut self, key: &str, generation: u64) -> bool {
+        if self
+            .refresh_applied
+            .get(key)
+            .is_some_and(|&stored| generation < stored)
+        {
+            return false;
+        }
+        self.refresh_applied.insert(key.to_owned(), generation);
+        true
+    }
+
+    /// A guide read may land only when issued after every guide invalidation covering `pr_id`.
+    fn accept_guide_generation(&mut self, pr_id: &str, generation: u64) -> bool {
+        generation >= self.global_guide_invalidated_gen
+            && self.accept_generation(&format!("pr_guide:{pr_id}"), generation)
+    }
+
+    /// Supersedes guide reads already in flight so they cannot clear the stale mark this invalidation sets.
+    fn note_guide_invalidation(&mut self, id: &str) {
+        let generation = self.begin_refresh();
+        if id.is_empty() {
+            self.global_guide_invalidated_gen = generation;
+        } else {
+            self.refresh_applied
+                .insert(format!("pr_guide:{}", guide_pr_id(id)), generation);
+        }
     }
 
     /// Stores `summary` unless a later-issued request for the mission already landed; returns whether it did.
@@ -1303,14 +2851,9 @@ impl State {
         generation: u64,
         summary: v1::MissionRoiSummary,
     ) -> bool {
-        if self
-            .roi_applied
-            .get(mission_id)
-            .is_some_and(|&stored| generation < stored)
-        {
+        if !self.accept_generation(&format!("roi:{mission_id}"), generation) {
             return false;
         }
-        self.roi_applied.insert(mission_id.to_owned(), generation);
         Arc::make_mut(&mut self.view.roi_summaries).insert(mission_id.to_owned(), summary);
         true
     }
@@ -1336,7 +2879,13 @@ impl State {
                 Arc::make_mut(&mut self.view.pending).remove(id);
             }
         }
-        self.view.apply_change_with_seen(change, &mut self.seen);
+        if let Change::Invalidated(r) = &change
+            && matches!(r.kind.as_str(), "guides" | "guide")
+        {
+            self.note_guide_invalidation(&r.id);
+        }
+        // A refused row is counted and marked stale on the view; the stream keeps applying.
+        let _ = self.view.apply_change_with_seen(change, &mut self.seen);
     }
 }
 
@@ -1389,8 +2938,10 @@ impl AkortStore {
                     commands: BTreeMap::new(),
                     seen: BTreeSet::new(),
                     seen_order: VecDeque::new(),
-                    roi_requests: 0,
-                    roi_applied: BTreeMap::new(),
+                    refresh_requests: 0,
+                    refresh_applied: BTreeMap::new(),
+                    refresh_scoped_latest: BTreeMap::new(),
+                    global_guide_invalidated_gen: 0,
                 }),
                 scope,
                 published: RwLock::new(Arc::new(view)),
@@ -2299,7 +3850,7 @@ impl AkortStore {
         let target = self.mission_target(mission_id);
         let mission_id = mission_id.to_owned();
         Box::pin(async move {
-            let generation = inner.state.lock().begin_roi_request();
+            let generation = inner.state.lock().begin_refresh();
             let summary = inner.client.get_mission_roi_summary(target).await?;
             let mut state = inner.state.lock();
             if state.apply_roi_summary(&mission_id, generation, summary.clone()) {
@@ -2546,6 +4097,902 @@ impl AkortStore {
         };
         self.inner.client.search(request)
     }
+
+    fn window(&self) -> v1::Window {
+        v1::Window {
+            target: Some(self.target()),
+            ..Default::default()
+        }
+    }
+
+    /// Submits a validated command; a builder error fails the RPC before anything reaches the outbox.
+    fn submit_built(&self, built: Result<Command, ClientError>) -> Rpc<v1::Receipt> {
+        match built {
+            Ok(command) => self.submit(command),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
+    }
+
+    fn request_target(&self, request_id: &str) -> (v1::Target, u64) {
+        let revision = self
+            .snapshot()
+            .requests
+            .get(request_id)
+            .map_or(0, |r| rrev(&r.r#ref));
+        let target = v1::Target {
+            entity_id: Some(request_id.to_owned()),
+            ..self.target()
+        };
+        (target, revision)
+    }
+
+    /// Design RPCs need `node_id` and an agreeing `entity_id`; the gate guards the node's structural revision.
+    fn design_target(&self, node_id: &str) -> (v1::Target, u64) {
+        let revision = self
+            .snapshot()
+            .plan_nodes
+            .get(node_id)
+            .map_or(0, |n| n.structural_revision);
+        (self.design_node_target(node_id), revision)
+    }
+
+    fn design_node_target(&self, node_id: &str) -> v1::Target {
+        v1::Target {
+            node_id: Some(node_id.to_owned()),
+            entity_id: Some(node_id.to_owned()),
+            ..self.target()
+        }
+    }
+
+    /// The caller's manifest revision, else the cached one; import transitions are CAS-guarded and need it.
+    fn import_manifest_revision(&self, manifest_ref: &v1::Ref) -> Result<u64, ClientError> {
+        let revision = match manifest_ref.revision {
+            0 => self
+                .snapshot()
+                .import_manifests
+                .get(&manifest_ref.id)
+                .map_or(0, |m| rrev(&m.r#ref)),
+            revision => revision,
+        };
+        if revision == 0 {
+            return Err(ClientError::InvalidArgument(
+                "import manifest revision is required".into(),
+            ));
+        }
+        Ok(revision)
+    }
+
+    fn list_window(&self) -> impl Fn(String, u32) -> v1::Window + Send + 'static {
+        let window = self.window();
+        move |token, page_size| {
+            with_page(Some(window.clone()), token, page_size).unwrap_or_default()
+        }
+    }
+
+    pub fn refresh_account_sources(&self) -> Rpc<PagedList<v1::AccountSource>> {
+        self.list_account_sources_page(None)
+    }
+
+    pub fn refresh_account_sources_from(
+        &self,
+        page_token: &str,
+    ) -> Rpc<PagedList<v1::AccountSource>> {
+        self.list_account_sources_page(Some(page_token.to_owned()))
+    }
+
+    fn list_account_sources_page(
+        &self,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::AccountSource>> {
+        let inner = self.inner.clone();
+        let window = self.list_window();
+        Box::pin(async move {
+            let generation = inner.state.lock().begin_refresh();
+            let client = inner.client.clone();
+            let listed = collect_pages(
+                MAX_LIST_PAGES,
+                v1::AccountSource::MAX_ROWS,
+                start.as_deref(),
+                |token, size| {
+                    let call = client
+                        .list_account_sources(list_account_sources_request(window(token, size)));
+                    async move { call.await.map(|r| (r.rows, r.page)) }
+                },
+            )
+            .await?;
+            Ok(inner.install_listed(
+                "account_sources",
+                generation,
+                |v| &mut v.account_sources,
+                listed,
+                start.is_none(),
+            ))
+        })
+    }
+
+    pub fn model_approval_policy(
+        &self,
+        role_key: &str,
+        model_key: &str,
+    ) -> Rpc<v1::ModelApprovalPolicy> {
+        let inner = self.inner.clone();
+        let request = get_model_approval_policy_request(self.target(), role_key, model_key);
+        let key = format!("model_policy:{role_key}/{model_key}");
+        Box::pin(async move {
+            let request = request?;
+            let generation = inner.state.lock().begin_refresh();
+            let policy = inner.client.get_model_approval_policy(request).await?;
+            inner.reduce_fresh(&key, generation, check_row(&policy), |view| {
+                view.apply_model_approval_policy(policy.clone())
+            })?;
+            Ok(policy)
+        })
+    }
+
+    pub fn refresh_thread_read_grants(&self) -> Rpc<PagedList<v1::ThreadReadGrant>> {
+        self.list_thread_read_grants_page(None)
+    }
+
+    pub fn refresh_thread_read_grants_from(
+        &self,
+        page_token: &str,
+    ) -> Rpc<PagedList<v1::ThreadReadGrant>> {
+        self.list_thread_read_grants_page(Some(page_token.to_owned()))
+    }
+
+    fn list_thread_read_grants_page(
+        &self,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::ThreadReadGrant>> {
+        let inner = self.inner.clone();
+        let window = self.list_window();
+        Box::pin(async move {
+            let generation = inner.state.lock().begin_refresh();
+            let client = inner.client.clone();
+            let listed = collect_pages(
+                MAX_LIST_PAGES,
+                v1::ThreadReadGrant::MAX_ROWS,
+                start.as_deref(),
+                |token, size| {
+                    let call = client.list_thread_read_grants(list_thread_read_grants_request(
+                        window(token, size),
+                    ));
+                    async move { call.await.map(|r| (r.rows, r.page)) }
+                },
+            )
+            .await?;
+            Ok(inner.install_listed(
+                "thread_read_grants",
+                generation,
+                |v| &mut v.thread_read_grants,
+                listed,
+                start.is_none(),
+            ))
+        })
+    }
+
+    /// Fetches a lane inspection and caches its gate and adoption.
+    pub fn lane_inspection(&self, node_id: &str) -> Rpc<v1::LaneInspection> {
+        let inner = self.inner.clone();
+        let (target, _) = self.node_target(node_id);
+        let node_id = node_id.to_owned();
+        Box::pin(async move {
+            let generation = inner.state.lock().begin_refresh();
+            let inspection = inner.client.lane_inspect(target).await?;
+            let checked = inspection.adoption.as_ref().map_or(Ok(()), check_row);
+            inner.reduce_fresh(
+                &format!("lane_inspection:{node_id}"),
+                generation,
+                checked,
+                |view| {
+                    if let Some(adoption) = inspection.adoption.clone() {
+                        view.apply_plan_adoption(adoption)?;
+                    }
+                    if let Some(gate) = inspection.gate.clone() {
+                        Arc::make_mut(&mut view.lane_gates).insert(node_id, gate);
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(inspection)
+        })
+    }
+
+    /// Fetches a node's design gate and caches it with its lightweight artifact metadata.
+    pub fn design_gate(&self, node_id: &str) -> Rpc<v1::DesignGate> {
+        let inner = self.inner.clone();
+        let target = self.design_node_target(node_id);
+        let key = format!("design_gate:{node_id}");
+        Box::pin(async move {
+            let generation = inner.state.lock().begin_refresh();
+            let gate = inner.client.get_design_gate(target).await?;
+            inner.reduce_fresh(&key, generation, check_row(&gate), |view| {
+                view.apply_design_gate(gate.clone())
+            })?;
+            Ok(gate)
+        })
+    }
+
+    pub fn refresh_update_status(&self) -> Rpc<v1::UpdateStatus> {
+        let inner = self.inner.clone();
+        let request = get_update_status_request(self.target());
+        Box::pin(async move {
+            let generation = inner.state.lock().begin_refresh();
+            let status = inner.client.get_update_status(request).await?;
+            inner.reduce_fresh(
+                "update_status",
+                generation,
+                validate_update_status(&status),
+                |view| view.apply_update_status(status.clone()),
+            )?;
+            Ok(status)
+        })
+    }
+
+    pub fn refresh_imports(&self) -> Rpc<PagedList<v1::ImportManifest>> {
+        self.list_imports_page(None)
+    }
+
+    pub fn refresh_imports_from(&self, page_token: &str) -> Rpc<PagedList<v1::ImportManifest>> {
+        self.list_imports_page(Some(page_token.to_owned()))
+    }
+
+    fn list_imports_page(&self, start: Option<String>) -> Rpc<PagedList<v1::ImportManifest>> {
+        let inner = self.inner.clone();
+        let window = self.list_window();
+        Box::pin(async move {
+            let generation = inner.state.lock().begin_refresh();
+            let client = inner.client.clone();
+            let listed = collect_pages(
+                MAX_LIST_PAGES,
+                v1::ImportManifest::MAX_ROWS,
+                start.as_deref(),
+                |token, size| {
+                    let call = client.list_imports(v1::ListImportsRequest {
+                        window: Some(window(token, size)),
+                    });
+                    async move { call.await.map(|r| (r.rows, r.page)) }
+                },
+            )
+            .await?;
+            Ok(inner.install_listed(
+                "import_manifests",
+                generation,
+                |v| &mut v.import_manifests,
+                listed,
+                start.is_none(),
+            ))
+        })
+    }
+
+    /// Lists one manifest's items; only a complete listing from the first page replaces that manifest's cached items.
+    pub fn import_items(&self, manifest_ref: v1::Ref) -> Rpc<PagedList<v1::ImportItem>> {
+        self.list_import_items_page(manifest_ref, None)
+    }
+
+    pub fn import_items_from(
+        &self,
+        manifest_ref: v1::Ref,
+        page_token: &str,
+    ) -> Rpc<PagedList<v1::ImportItem>> {
+        self.list_import_items_page(manifest_ref, Some(page_token.to_owned()))
+    }
+
+    fn list_import_items_page(
+        &self,
+        manifest_ref: v1::Ref,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::ImportItem>> {
+        let inner = self.inner.clone();
+        let manifest_id = manifest_ref.id.clone();
+        let request = list_import_items_request(self.window(), manifest_ref);
+        Box::pin(async move {
+            let request = request?;
+            let generation = inner.state.lock().begin_refresh();
+            let client = inner.client.clone();
+            let mut listed = collect_pages(
+                MAX_LIST_PAGES,
+                v1::ImportItem::MAX_ROWS,
+                start.as_deref(),
+                |token, size| {
+                    let call = client.list_import_items(v1::ListImportItemsRequest {
+                        window: with_page(request.window.clone(), token, size),
+                        ..request.clone()
+                    });
+                    async move { call.await.map(|r| (r.rows, r.page)) }
+                },
+            )
+            .await?;
+            let mut state = inner.state.lock();
+            if !state.accept_generation(&format!("import_items:{manifest_id}"), generation) {
+                listed
+                    .rows
+                    .retain(|i| i.manifest_id == manifest_id && check_row(i).is_ok());
+                return Ok(listed);
+            }
+            let view = &mut state.view;
+            let mut rows = admit_rows(
+                std::mem::take(&mut listed.rows),
+                &mut view.rejected_malformed_events,
+            );
+            let before = rows.len();
+            rows.retain(|item| item.manifest_id == manifest_id);
+            view.rejected_malformed_events = view
+                .rejected_malformed_events
+                .saturating_add((before - rows.len()) as u64);
+            if start.is_none() && listed.complete {
+                view.replace_manifest_items(&manifest_id, rows.clone());
+            } else {
+                for row in rows.iter().cloned() {
+                    view.upsert_import_item(row);
+                }
+            }
+            inner.publish(&mut state);
+            listed.rows = rows;
+            Ok(listed)
+        })
+    }
+
+    /// Lists a PR's review guide; only a complete first-page listing replaces that PR's entries and clears its stale mark.
+    pub fn review_guide(&self, pr_id: &str) -> Rpc<PagedList<v1::GuideEntry>> {
+        self.list_review_guide_page(pr_id, None)
+    }
+
+    pub fn review_guide_from(
+        &self,
+        pr_id: &str,
+        page_token: &str,
+    ) -> Rpc<PagedList<v1::GuideEntry>> {
+        self.list_review_guide_page(pr_id, Some(page_token.to_owned()))
+    }
+
+    fn list_review_guide_page(
+        &self,
+        pr_id: &str,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::GuideEntry>> {
+        let inner = self.inner.clone();
+        let window = v1::Window {
+            target: Some(v1::Target {
+                entity_id: Some(pr_id.to_owned()),
+                ..self.target()
+            }),
+            ..Default::default()
+        };
+        let request = list_review_guide_request(window, pr_id);
+        let pr_id = pr_id.to_owned();
+        Box::pin(async move {
+            let request = request?;
+            let generation = inner.state.lock().begin_refresh();
+            let client = inner.client.clone();
+            let mut listed = collect_pages(
+                MAX_LIST_PAGES,
+                v1::GuideEntry::MAX_ROWS,
+                start.as_deref(),
+                |token, size| {
+                    let call = client.list_review_guide(v1::ListReviewGuideRequest {
+                        window: with_page(request.window.clone(), token, size),
+                        ..request.clone()
+                    });
+                    async move { call.await.map(|r| (r.rows, r.page)) }
+                },
+            )
+            .await?;
+            let mut state = inner.state.lock();
+            if !state.accept_guide_generation(&pr_id, generation) {
+                listed
+                    .rows
+                    .retain(|e| e.pr_id == pr_id && check_row(e).is_ok());
+                return Ok(listed);
+            }
+            let view = &mut state.view;
+            let mut rows = admit_rows(
+                std::mem::take(&mut listed.rows),
+                &mut view.rejected_malformed_events,
+            );
+            let before = rows.len();
+            rows.retain(|entry| entry.pr_id == pr_id);
+            view.rejected_malformed_events = view
+                .rejected_malformed_events
+                .saturating_add((before - rows.len()) as u64);
+            if start.is_none() && listed.complete {
+                view.replace_pr_guide(&pr_id, rows.clone())?;
+            } else {
+                install_rows(&mut view.pr_guides, rows.clone(), false);
+            }
+            inner.publish(&mut state);
+            listed.rows = rows;
+            Ok(listed)
+        })
+    }
+
+    pub fn refresh_tab_bindings(&self) -> Rpc<PagedList<v1::BrowserTabBinding>> {
+        self.list_tab_bindings_page(None)
+    }
+
+    pub fn refresh_tab_bindings_from(
+        &self,
+        page_token: &str,
+    ) -> Rpc<PagedList<v1::BrowserTabBinding>> {
+        self.list_tab_bindings_page(Some(page_token.to_owned()))
+    }
+
+    fn list_tab_bindings_page(
+        &self,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::BrowserTabBinding>> {
+        let inner = self.inner.clone();
+        let window = self.list_window();
+        Box::pin(async move {
+            let generation = inner.state.lock().begin_refresh();
+            let client = inner.client.clone();
+            let listed = collect_pages(
+                MAX_LIST_PAGES,
+                v1::BrowserTabBinding::MAX_ROWS,
+                start.as_deref(),
+                |token, size| {
+                    let call =
+                        client.list_tab_bindings(list_tab_bindings_request(window(token, size)));
+                    async move { call.await.map(|r| (r.rows, r.page)) }
+                },
+            )
+            .await?;
+            Ok(inner.install_listed(
+                "tab_bindings",
+                generation,
+                |v| &mut v.tab_bindings,
+                listed,
+                start.is_none(),
+            ))
+        })
+    }
+
+    /// A bounded transcript read for agents; refused whole if any item breaks the attachment caps. Never cached.
+    pub fn list_transcript_bounded(
+        &self,
+        target: v1::Target,
+        bounds: v1::TranscriptReadBounds,
+    ) -> Rpc<v1::ListTranscriptResponse> {
+        let inner = self.inner.clone();
+        let window = v1::Window {
+            target: Some(target),
+            ..Default::default()
+        };
+        let request = list_transcript_bounded_request(window, bounds);
+        Box::pin(async move {
+            let response = inner.client.list_transcript(request?).await?;
+            inner.reduce(|_| {
+                response.rows.iter().try_for_each(|item| {
+                    crate::sync::validate_transcript_attachments(&item.attachments)
+                })
+            })?;
+            Ok(response)
+        })
+    }
+
+    /// Streams artifact bytes straight from the peer; the snapshot never holds them.
+    pub fn fetch_artifact(
+        &self,
+        target: v1::Target,
+        artifact_id: &str,
+        expected_sha256: &str,
+        offset: u64,
+    ) -> Rpc<ArtifactStream> {
+        if offset != 0 {
+            return Box::pin(async move {
+                Err(ClientError::InvalidArgument(
+                    "artifact offset resume is not served; fetch from offset 0".into(),
+                ))
+            });
+        }
+        match fetch_artifact_request(target, artifact_id, expected_sha256, offset) {
+            Ok(request) => self.inner.client.fetch_artifact(request),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
+    }
+
+    pub fn add_account_source(&self, source: v1::AccountSource) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::add_account_source(
+            self.meta(self.target(), 0),
+            source,
+        ))
+    }
+
+    pub fn update_account_source(&self, source: v1::AccountSource) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::update_account_source(
+            self.meta(self.target(), 0),
+            source,
+        ))
+    }
+
+    pub fn remove_account_source(&self, source_id: &str) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::remove_account_source(
+            self.meta(self.target(), 0),
+            source_id,
+        ))
+    }
+
+    pub fn reorder_account_sources(
+        &self,
+        harness_key: &str,
+        source_ids: Vec<String>,
+    ) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::reorder_account_sources(
+            self.meta(self.target(), 0),
+            harness_key,
+            source_ids,
+        ))
+    }
+
+    /// Guards `policy.policy_revision` via `meta.expected_revision` (revisions start at 1).
+    pub fn set_model_approval_policy(&self, policy: v1::ModelApprovalPolicy) -> Rpc<v1::Receipt> {
+        let expected_revision = policy.policy_revision;
+        self.submit_built(Command::set_model_approval_policy(
+            self.meta(self.target(), expected_revision),
+            policy,
+        ))
+    }
+
+    pub fn approve_model(
+        &self,
+        request_id: &str,
+        binding: v1::ModelApprovalBinding,
+    ) -> Rpc<v1::Receipt> {
+        let (target, revision) = self.request_target(request_id);
+        self.submit_built(Command::approve_model(
+            self.meta(target, revision),
+            request_id,
+            binding,
+        ))
+    }
+
+    pub fn deny_model(&self, request_id: &str) -> Rpc<v1::Receipt> {
+        let (target, revision) = self.request_target(request_id);
+        self.submit_built(Command::deny_model(self.meta(target, revision), request_id))
+    }
+
+    pub fn answer_browser_origin_approval(
+        &self,
+        request_id: &str,
+        decision: v1::ApprovalDecision,
+    ) -> Rpc<v1::Receipt> {
+        let (target, revision) = self.request_target(request_id);
+        self.submit_built(Command::answer_browser_origin_approval(
+            self.meta(target, revision),
+            request_id,
+            decision,
+        ))
+    }
+
+    pub fn create_thread_read_grant(
+        &self,
+        thread_id: &str,
+        grantee_id: &str,
+        grantee_kind: v1::ThreadReadGranteeKind,
+    ) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::create_thread_read_grant(
+            self.meta(self.thread_target(thread_id), 0),
+            thread_id,
+            grantee_id,
+            grantee_kind,
+        ))
+    }
+
+    pub fn revoke_thread_read_grant(&self, grant_id: &str) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::revoke_thread_read_grant(
+            self.meta(self.target(), 0),
+            grant_id,
+        ))
+    }
+
+    pub fn adopt_agent(&self, node_id: &str, agent_id: &str) -> Rpc<v1::Receipt> {
+        let (target, revision) = self.node_target(node_id);
+        self.submit_built(Command::adopt_agent(self.meta(target, revision), agent_id))
+    }
+
+    /// Patches a lead's scope ledger, addressed by mission and agent; an empty `mission_id` falls back to the cached agent's.
+    pub fn update_scope(
+        &self,
+        agent_id: &str,
+        mission_id: &str,
+        expected_revision: u64,
+        patch: v1::LeadScopePatch,
+    ) -> Rpc<v1::Receipt> {
+        let mission_id = match mission_id {
+            "" => self.snapshot().agent_mission(agent_id).unwrap_or_default(),
+            mission_id => mission_id.to_owned(),
+        };
+        if mission_id.is_empty() {
+            return Box::pin(async {
+                Err(ClientError::InvalidArgument(
+                    "update_scope requires mission_id".into(),
+                ))
+            });
+        }
+        let target = v1::Target {
+            mission_id: Some(mission_id),
+            ..self.agent_target(agent_id)
+        };
+        self.submit_built(Command::update_scope(
+            self.meta(target, expected_revision),
+            expected_revision,
+            patch,
+        ))
+    }
+
+    pub fn open_wave(
+        &self,
+        parent_id: &str,
+        wave_id: &str,
+        rule: Option<v1::WaveRule>,
+        expected_count: Option<u64>,
+        failure_policy: Option<v1::WaveFailurePolicy>,
+    ) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::open_wave(
+            self.meta(self.agent_target(parent_id), 0),
+            wave_id,
+            parent_id,
+            rule,
+            expected_count,
+            failure_policy,
+        ))
+    }
+
+    pub fn seal_wave(&self, wave_id: &str, expected_generation: u64) -> Rpc<v1::Receipt> {
+        let target = v1::Target {
+            entity_id: Some(wave_id.to_owned()),
+            ..self.target()
+        };
+        self.submit_built(Command::seal_wave(
+            self.meta(target, 0),
+            wave_id,
+            expected_generation,
+        ))
+    }
+
+    pub fn notify_watcher_parent(
+        &self,
+        watcher_id: &str,
+        watcher_generation: u64,
+        trigger_key: &str,
+        notification_idempotency_key: &str,
+        result_ref: Option<v1::Ref>,
+    ) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::notify_watcher_parent(
+            self.meta(self.target(), 0),
+            watcher_id,
+            watcher_generation,
+            trigger_key,
+            notification_idempotency_key,
+            result_ref,
+        ))
+    }
+
+    pub fn declare_resource(&self, resource_key: &str, capacity: u32) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::declare_resource(
+            self.meta(self.target(), 0),
+            resource_key,
+            capacity,
+        ))
+    }
+
+    pub fn mark_done_with_attestation(
+        &self,
+        node_id: &str,
+        attestation: v1::LaneAttestation,
+    ) -> Rpc<v1::Receipt> {
+        let (target, revision) = self.node_target(node_id);
+        self.submit_built(Command::mark_done_with_attestation(
+            self.meta(target, revision),
+            attestation,
+        ))
+    }
+
+    pub fn attach_design_path(
+        &self,
+        node_id: &str,
+        path: &str,
+        content_digest: &str,
+    ) -> Rpc<v1::Receipt> {
+        let (target, revision) = self.design_target(node_id);
+        self.submit_built(Command::attach_design_path(
+            self.meta(target, revision),
+            path,
+            content_digest,
+        ))
+    }
+
+    pub fn attach_design_external(
+        &self,
+        node_id: &str,
+        external_ref: &str,
+        content_digest: &str,
+    ) -> Rpc<v1::Receipt> {
+        let (target, revision) = self.design_target(node_id);
+        self.submit_built(Command::attach_design_external(
+            self.meta(target, revision),
+            external_ref,
+            content_digest,
+        ))
+    }
+
+    /// Owner decisions guard the structural revision the owner reviewed, never whatever the cache holds at submit time.
+    pub fn approve_design(
+        &self,
+        node_id: &str,
+        reviewed_structural_revision: u64,
+        artifact_revision: u64,
+        content_digest: &str,
+    ) -> Rpc<v1::Receipt> {
+        let target = self.design_node_target(node_id);
+        self.submit_built(Command::approve_design(
+            self.meta(target, reviewed_structural_revision),
+            artifact_revision,
+            content_digest,
+        ))
+    }
+
+    pub fn revise_design(
+        &self,
+        node_id: &str,
+        reviewed_structural_revision: u64,
+        artifact_revision: u64,
+        feedback: &str,
+    ) -> Rpc<v1::Receipt> {
+        let target = self.design_node_target(node_id);
+        self.submit_built(Command::revise_design(
+            self.meta(target, reviewed_structural_revision),
+            artifact_revision,
+            feedback,
+        ))
+    }
+
+    pub fn waive_design_gate(
+        &self,
+        node_id: &str,
+        reviewed_structural_revision: u64,
+        reason: &str,
+    ) -> Rpc<v1::Receipt> {
+        let target = self.design_node_target(node_id);
+        self.submit_built(Command::waive_design_gate(
+            self.meta(target, reviewed_structural_revision),
+            reason,
+        ))
+    }
+
+    pub fn bind_tab(&self, binding: v1::BrowserTabBinding) -> Rpc<v1::Receipt> {
+        let target = match binding.mission_id.as_str() {
+            "" => self.target(),
+            mission_id => self.mission_target(mission_id),
+        };
+        self.submit_built(Command::bind_tab(self.meta(target, 0), binding))
+    }
+
+    pub fn unbind_tab(&self, binding_id: &str) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::unbind_tab(self.meta(self.target(), 0), binding_id))
+    }
+
+    pub fn revoke_bridge_token(&self, token_id: &str) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::revoke_bridge_token(
+            self.meta(self.target(), 0),
+            token_id,
+        ))
+    }
+
+    pub fn check_for_update(&self, manifest_url: Option<String>) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::check_for_update(
+            self.meta(self.target(), 0),
+            manifest_url,
+        ))
+    }
+
+    pub fn stage_update(&self, version: &str) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::stage_update(self.meta(self.target(), 0), version))
+    }
+
+    pub fn apply_update(
+        &self,
+        version: &str,
+        apply_target: Option<v1::UpdateApplyTarget>,
+        drain_mode: Option<v1::UpdateDrainMode>,
+        grace_secs: Option<u32>,
+    ) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::apply_update(
+            self.meta(self.target(), 0),
+            version,
+            apply_target,
+            drain_mode,
+            grace_secs,
+        ))
+    }
+
+    pub fn cancel_update(&self, version: Option<String>) -> Rpc<v1::Receipt> {
+        self.submit(Command::cancel_update(self.meta(self.target(), 0), version))
+    }
+
+    pub fn set_update_policy(&self, policy: v1::UpdatePolicy) -> Rpc<v1::Receipt> {
+        self.submit(Command::set_update_policy(
+            self.meta(self.target(), 0),
+            policy,
+        ))
+    }
+
+    pub fn preview_import(&self, source_ref: v1::Ref) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::preview_import(
+            self.meta(self.target(), 0),
+            source_ref,
+        ))
+    }
+
+    pub fn stage_import(
+        &self,
+        manifest_ref: v1::Ref,
+        duplicate_policy: v1::DuplicatePolicy,
+    ) -> Rpc<v1::Receipt> {
+        self.submit_built(
+            self.import_manifest_revision(&manifest_ref)
+                .and_then(|revision| {
+                    Command::stage_import(
+                        self.meta(self.target(), revision),
+                        manifest_ref,
+                        duplicate_policy,
+                    )
+                }),
+        )
+    }
+
+    pub fn commit_import(&self, manifest_ref: v1::Ref) -> Rpc<v1::Receipt> {
+        self.submit_built(
+            self.import_manifest_revision(&manifest_ref)
+                .and_then(|revision| {
+                    Command::commit_import(self.meta(self.target(), revision), manifest_ref)
+                }),
+        )
+    }
+
+    pub fn cancel_import(&self, manifest_ref: v1::Ref) -> Rpc<v1::Receipt> {
+        self.submit_built(
+            self.import_manifest_revision(&manifest_ref)
+                .and_then(|revision| {
+                    Command::cancel_import(self.meta(self.target(), revision), manifest_ref)
+                }),
+        )
+    }
+
+    /// Removes an imported copy; the daemon guards the owning manifest's revision, else the cached one is used.
+    pub fn remove_import(&self, copy_ref: v1::Ref, manifest_revision: u64) -> Rpc<v1::Receipt> {
+        let revision = match manifest_revision {
+            0 => {
+                let snapshot = self.snapshot();
+                snapshot
+                    .import_items
+                    .values()
+                    .find(|item| item.copy_ref.as_ref() == Some(&copy_ref))
+                    .and_then(|item| snapshot.import_manifests.get(&item.manifest_id))
+                    .map_or(0, |m| rrev(&m.r#ref))
+            }
+            revision => revision,
+        };
+        if revision == 0 {
+            return Box::pin(async {
+                Err(ClientError::InvalidArgument(
+                    "manifest revision is required for remove_import".into(),
+                ))
+            });
+        }
+        self.submit_built(Command::remove_import(
+            self.meta(self.target(), revision),
+            copy_ref,
+        ))
+    }
+
+    pub fn generate_guide(&self, pr_id: &str, head_sha: &str) -> Rpc<v1::Receipt> {
+        let target = v1::Target {
+            entity_id: Some(pr_id.to_owned()),
+            ..self.target()
+        };
+        self.submit_built(Command::generate_guide(self.meta(target, 0), head_sha))
+    }
 }
 
 impl Inner {
@@ -2555,6 +5002,67 @@ impl Inner {
             state.view.connection = connection;
             self.publish(&mut state);
         }
+    }
+
+    /// Runs a fallible snapshot reduction, counting a refusal, then publishes either way.
+    fn reduce<T>(
+        &self,
+        f: impl FnOnce(&mut StoreSnapshot) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
+        let mut state = self.state.lock();
+        let result = f(&mut state.view);
+        let result = state.view.note_rejection(result);
+        self.publish(&mut state);
+        result
+    }
+
+    /// Like `reduce`, but refuses a malformed read even when superseded, then drops it if a later refresh of `key` landed.
+    fn reduce_fresh(
+        &self,
+        key: &str,
+        generation: u64,
+        checked: Result<(), ClientError>,
+        f: impl FnOnce(&mut StoreSnapshot) -> Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
+        let mut state = self.state.lock();
+        if checked.is_err() {
+            let result = state.view.note_rejection(checked);
+            self.publish(&mut state);
+            return result;
+        }
+        if !state.accept_generation(key, generation) {
+            return Ok(());
+        }
+        let result = f(&mut state.view);
+        let result = state.view.note_rejection(result);
+        self.publish(&mut state);
+        result
+    }
+
+    /// Installs one listed Wave 4 collection unless a newer refresh of `key` landed; only a complete listing from the first page replaces it.
+    fn install_listed<T: BoundedRow>(
+        &self,
+        key: &str,
+        generation: u64,
+        select: SelectRows<T>,
+        mut listed: PagedList<T>,
+        from_start: bool,
+    ) -> PagedList<T> {
+        let mut state = self.state.lock();
+        if !state.accept_generation(key, generation) {
+            listed.rows.retain(|row| check_row(row).is_ok());
+            return listed;
+        }
+        let replace = from_start && listed.complete && !state.has_newer_scoped(key, generation);
+        let view = &mut state.view;
+        let rows = admit_rows(
+            std::mem::take(&mut listed.rows),
+            &mut view.rejected_malformed_events,
+        );
+        install_rows(select(view), rows.clone(), replace);
+        self.publish(&mut state);
+        listed.rows = rows;
+        listed
     }
 
     /// Publishes under the state lock so revisions never go backwards.
@@ -2806,7 +5314,25 @@ impl Inner {
         let Some(spec) = self.state.lock().table.spec(&interest_id).cloned() else {
             return;
         };
-        let epoch = self.state.lock().table.epoch().map(str::to_owned);
+        let (epoch, generation_fetch) = {
+            let mut state = self.state.lock();
+            (
+                state.table.epoch().map(str::to_owned),
+                state.begin_refresh(),
+            )
+        };
+        let t = &spec.target;
+        let unscoped = spec.filter.is_empty()
+            && [
+                &t.project_id,
+                &t.mission_id,
+                &t.node_id,
+                &t.thread_id,
+                &t.turn_id,
+                &t.entity_id,
+            ]
+            .iter()
+            .all(|scope| scope.is_none());
         let loaded = match self.fetch(&spec, cut, epoch).await {
             Ok(loaded) => loaded,
             Err(_) => {
@@ -2832,7 +5358,7 @@ impl Inner {
                 match row {
                     Loaded::Change(change) => {
                         let State { view, seen, .. } = &mut *state;
-                        view.apply_change_with_seen(change, seen);
+                        let _ = view.apply_change_with_seen(change, seen);
                     }
                     Loaded::Policy(policy) => {
                         let (id, rev) = (rid(&policy.r#ref).to_owned(), rrev(&policy.r#ref));
@@ -2893,6 +5419,75 @@ impl Inner {
                     }
                     Loaded::UsagePagesComplete(complete) => {
                         state.view.usage_pages_complete = complete;
+                    }
+                    Loaded::AccountSources(rows, complete) => {
+                        if state.accept_listing(
+                            "account_sources",
+                            &interest_id,
+                            unscoped,
+                            generation_fetch,
+                        ) {
+                            let replace = complete
+                                && unscoped
+                                && !state.has_newer_scoped("account_sources", generation_fetch);
+                            state
+                                .view
+                                .hydrate(|v| &mut v.account_sources, rows, replace);
+                        }
+                    }
+                    Loaded::ImportManifests(rows, complete) => {
+                        if state.accept_listing(
+                            "import_manifests",
+                            &interest_id,
+                            unscoped,
+                            generation_fetch,
+                        ) {
+                            let replace = complete
+                                && unscoped
+                                && !state.has_newer_scoped("import_manifests", generation_fetch);
+                            state
+                                .view
+                                .hydrate(|v| &mut v.import_manifests, rows, replace);
+                        }
+                    }
+                    Loaded::ThreadReadGrants(rows, complete) => {
+                        if state.accept_listing(
+                            "thread_read_grants",
+                            &interest_id,
+                            unscoped,
+                            generation_fetch,
+                        ) {
+                            let replace = complete
+                                && unscoped
+                                && !state.has_newer_scoped("thread_read_grants", generation_fetch);
+                            state
+                                .view
+                                .hydrate(|v| &mut v.thread_read_grants, rows, replace);
+                        }
+                    }
+                    Loaded::TabBindings(rows, complete) => {
+                        if state.accept_listing(
+                            "tab_bindings",
+                            &interest_id,
+                            unscoped,
+                            generation_fetch,
+                        ) {
+                            let replace = complete
+                                && unscoped
+                                && !state.has_newer_scoped("tab_bindings", generation_fetch);
+                            state.view.hydrate(|v| &mut v.tab_bindings, rows, replace);
+                        }
+                    }
+                    Loaded::UpdateStatus(status) => {
+                        if state.accept_listing(
+                            "update_status",
+                            &interest_id,
+                            unscoped,
+                            generation_fetch,
+                        ) {
+                            let applied = state.view.apply_update_status(status);
+                            let _ = state.view.note_rejection(applied);
+                        }
                     }
                 }
             }
@@ -2961,6 +5556,40 @@ impl Inner {
                             .into_iter()
                             .map(|x| Loaded::Change(Change::Mission(x))),
                     );
+                    if let Some(listed) = optional(
+                        collect_pages(
+                            MAX_LIST_PAGES,
+                            v1::ImportManifest::MAX_ROWS,
+                            None,
+                            |token, size| {
+                                let call = client.list_imports(v1::ListImportsRequest {
+                                    window: with_page(fwd(), token, size),
+                                });
+                                async move { call.await.map(|r| (r.rows, r.page)) }
+                            },
+                        )
+                        .await,
+                    )? {
+                        rows.push(Loaded::ImportManifests(listed.rows, listed.complete));
+                    }
+                    if let Some(listed) = optional(
+                        collect_pages(
+                            MAX_LIST_PAGES,
+                            v1::ThreadReadGrant::MAX_ROWS,
+                            None,
+                            |token, size| {
+                                let call = client.list_thread_read_grants(
+                                    list_thread_read_grants_request(
+                                        with_page(fwd(), token, size).unwrap_or_default(),
+                                    ),
+                                );
+                                async move { call.await.map(|r| (r.rows, r.page)) }
+                            },
+                        )
+                        .await,
+                    )? {
+                        rows.push(Loaded::ThreadReadGrants(listed.rows, listed.complete));
+                    }
                 }
                 Collection::Agents => {
                     let root = target.entity_id.clone().unwrap_or_default();
@@ -3125,40 +5754,33 @@ impl Inner {
                         })
                         .await?;
                     rows.extend(r.rows.into_iter().map(Loaded::Pool));
-                    const MAX_USAGE_PAGES: usize = 256;
-                    let mut page_token = String::new();
-                    let mut pages_fetched = 0usize;
-                    let mut usage_complete = false;
-                    while pages_fetched < MAX_USAGE_PAGES {
-                        let mut usage_window = fwd();
-                        if !page_token.is_empty()
-                            && let Some(page) = usage_window.as_mut().and_then(|w| w.page.as_mut())
-                        {
-                            page.page_token = page_token.clone();
-                        }
-                        let r = client
-                            .list_usage(v1::ListUsageRequest {
-                                window: usage_window,
-                                account_key: None,
-                            })
-                            .await?;
-                        rows.extend(r.rows.into_iter().map(Loaded::UsageSample));
-                        pages_fetched += 1;
-                        match r.page {
-                            Some(info) if info.has_more && !info.next_page_token.is_empty() => {
-                                if info.next_page_token == page_token {
-                                    break;
-                                }
-                                page_token = info.next_page_token;
-                            }
-                            Some(info) if info.has_more => break,
-                            _ => {
-                                usage_complete = true;
-                                break;
-                            }
-                        }
+                    let usage = collect_pages(MAX_USAGE_PAGES, usize::MAX, None, |token, size| {
+                        let call = client.list_usage(v1::ListUsageRequest {
+                            window: with_page(fwd(), token, size),
+                            account_key: None,
+                        });
+                        async move { call.await.map(|r| (r.rows, r.page)) }
+                    })
+                    .await?;
+                    rows.extend(usage.rows.into_iter().map(Loaded::UsageSample));
+                    rows.push(Loaded::UsagePagesComplete(usage.complete));
+                    if let Some(listed) = optional(
+                        collect_pages(
+                            MAX_LIST_PAGES,
+                            v1::AccountSource::MAX_ROWS,
+                            None,
+                            |token, size| {
+                                let call =
+                                    client.list_account_sources(list_account_sources_request(
+                                        with_page(fwd(), token, size).unwrap_or_default(),
+                                    ));
+                                async move { call.await.map(|r| (r.rows, r.page)) }
+                            },
+                        )
+                        .await,
+                    )? {
+                        rows.push(Loaded::AccountSources(listed.rows, listed.complete));
                     }
-                    rows.push(Loaded::UsagePagesComplete(usage_complete));
                 }
                 Collection::Environments => {
                     let r = client
@@ -3178,6 +5800,29 @@ impl Inner {
                             .into_iter()
                             .map(|x| Loaded::Change(Change::ConnectionRoute(x))),
                     );
+                    if let Some(status) = optional(
+                        client
+                            .get_update_status(get_update_status_request(target.clone()))
+                            .await,
+                    )? {
+                        rows.push(Loaded::UpdateStatus(status));
+                    }
+                    if let Some(listed) = optional(
+                        collect_pages(
+                            MAX_LIST_PAGES,
+                            v1::BrowserTabBinding::MAX_ROWS,
+                            None,
+                            |token, size| {
+                                let call = client.list_tab_bindings(list_tab_bindings_request(
+                                    with_page(fwd(), token, size).unwrap_or_default(),
+                                ));
+                                async move { call.await.map(|r| (r.rows, r.page)) }
+                            },
+                        )
+                        .await,
+                    )? {
+                        rows.push(Loaded::TabBindings(listed.rows, listed.complete));
+                    }
                 }
                 Collection::Recovery => {
                     let r = client
@@ -3274,16 +5919,18 @@ mod tests {
             commands: BTreeMap::new(),
             seen: BTreeSet::new(),
             seen_order: VecDeque::new(),
-            roi_requests: 0,
-            roi_applied: BTreeMap::new(),
+            refresh_requests: 0,
+            refresh_applied: BTreeMap::new(),
+            refresh_scoped_latest: BTreeMap::new(),
+            global_guide_invalidated_gen: 0,
         };
         let summary = |cost| v1::MissionRoiSummary {
             observed_cost_micros: cost,
             ..Default::default()
         };
-        let older = state.begin_roi_request();
-        let newer = state.begin_roi_request();
-        let other = state.begin_roi_request();
+        let older = state.begin_refresh();
+        let newer = state.begin_refresh();
+        let other = state.begin_refresh();
         assert!(state.apply_roi_summary("m1", newer, summary(2)));
         assert!(!state.apply_roi_summary("m1", older, summary(1)));
         assert_eq!(state.view.roi_summaries["m1"].observed_cost_micros, 2);
@@ -3668,5 +6315,1545 @@ mod tests {
         assert_eq!(all.resolved_spec_decisions, 0);
         assert_eq!(all.open_spec_decisions, 1);
         assert_eq!(all.precode_spec_catches, 0);
+    }
+
+    fn reference(kind: &str, id: &str, revision: u64) -> Option<v1::Ref> {
+        Some(v1::Ref {
+            kind: kind.into(),
+            id: id.into(),
+            revision,
+            environment_id: String::new(),
+        })
+    }
+
+    fn account_source(id: &str, generation: u64, priority: u32) -> v1::AccountSource {
+        v1::AccountSource {
+            r#ref: reference("account_source", id, generation),
+            kind: Some(v1::AccountSourceKind::Custom as i32),
+            refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
+            harness_key: "claude".into(),
+            upstream_identity: format!("upstream-{id}"),
+            base_url: Some("https://api.example.com".into()),
+            generation,
+            priority,
+            ..Default::default()
+        }
+    }
+
+    fn tab_binding(id: &str, mission_id: &str) -> v1::BrowserTabBinding {
+        v1::BrowserTabBinding {
+            r#ref: reference("tab_binding", id, 1),
+            mission_id: mission_id.into(),
+            actor_id: "actor".into(),
+            attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
+            external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
+            ..Default::default()
+        }
+    }
+
+    fn attachment(id: &str) -> v1::Attachment {
+        v1::Attachment {
+            id: id.into(),
+            media_type: "image/png".into(),
+            byte_size: 10,
+            sha256: "a".repeat(64),
+            artifact: reference("artifact", id, 1),
+            ..Default::default()
+        }
+    }
+
+    fn guide(id: &str, pr_id: &str, ordinal: u64) -> v1::GuideEntry {
+        v1::GuideEntry {
+            r#ref: reference("guide_entry", id, 1),
+            pr_id: pr_id.into(),
+            title: format!("step {ordinal}"),
+            ordinal,
+            ..Default::default()
+        }
+    }
+
+    fn guide_witness() -> v1::RedBeforeGreen {
+        v1::RedBeforeGreen {
+            test_command: "cargo test".into(),
+            test_ids: vec!["t".into()],
+            red_at_sha: "a".repeat(40),
+            red_exit_code: 1,
+            red_output_digest: "d".repeat(64),
+            green_at_sha: "b".repeat(40),
+            green_output_digest: "d".repeat(64),
+            ..Default::default()
+        }
+    }
+
+    fn update_status() -> v1::UpdateStatus {
+        v1::UpdateStatus {
+            current_version: "1.0.0".into(),
+            ..Default::default()
+        }
+    }
+
+    fn model_binding() -> v1::ModelApprovalBinding {
+        v1::ModelApprovalBinding {
+            route_spec: "claude/opus".into(),
+            selected_model: "opus".into(),
+            reasoning_effort: "high".into(),
+            account_id: "acct".into(),
+            account_generation: 1,
+            policy_revision: 1,
+            role_key: "role".into(),
+        }
+    }
+
+    fn model_request(id: &str) -> v1::OwnerRequest {
+        v1::OwnerRequest {
+            r#ref: reference("owner_request", id, 1),
+            body: Some(v1::owner_request::Body::ModelApproval(
+                v1::ModelApprovalBody {
+                    role_key: "role".into(),
+                    primary_model: "opus".into(),
+                    binding: Some(model_binding()),
+                },
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn browser_request(id: &str) -> v1::OwnerRequest {
+        v1::OwnerRequest {
+            r#ref: reference("owner_request", id, 1),
+            body: Some(v1::owner_request::Body::BrowserOrigin(
+                v1::BrowserOriginApprovalBody {
+                    binding: Some(tab_binding("tb", "m")),
+                    tool: Some(v1::BrowserTool::Navigate as i32),
+                    target_origin: "https://example.com".into(),
+                    summary: "open docs".into(),
+                },
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn wave4_row_estimates_fit_their_budgets_at_wire_limits() {
+        let mut source = account_source("s", 1, 0);
+        source.base_url = Some(format!(
+            "https://{}.example.com",
+            "a".repeat(akort_proto::MAX_ACCOUNT_BASE_URL_BYTES - 32)
+        ));
+        source.secret_ref = Some(format!(
+            "vault:{}",
+            "k".repeat(akort_proto::MAX_SECRET_REF_BYTES - 6)
+        ));
+        source.upstream_identity = "u".repeat(akort_proto::MAX_PROVIDER_ACCOUNT_ID_BYTES);
+        assert!(estimate_account_source_row_bytes(&source) <= MAX_ACCOUNT_SOURCE_ROW_BYTES);
+
+        let witness = v1::RedBeforeGreen {
+            test_command: "c".repeat(akort_proto::MAX_TEST_COMMAND_BYTES),
+            test_ids: vec!["t".repeat(akort_proto::MAX_TEST_IDS_JSON_BYTES - 4)],
+            red_at_sha: "a".repeat(40),
+            red_exit_code: 1,
+            red_output_digest: "d".repeat(64),
+            red_excerpt: "r".repeat(akort_proto::MAX_TEST_EXCERPT_BYTES),
+            green_at_sha: "b".repeat(40),
+            green_exit_code: 0,
+            green_output_digest: "d".repeat(64),
+            green_excerpt: "g".repeat(akort_proto::MAX_TEST_EXCERPT_BYTES),
+        };
+        akort_proto::validate_red_before_green(&witness).expect("witness at the wire limits");
+        let entry = v1::GuideEntry {
+            red_before_green: Some(witness),
+            title: "t".repeat(512),
+            summary: "s".repeat(2048),
+            ..guide("g", "pr", 0)
+        };
+        assert!(estimate_pr_guide_entry_row_bytes(&entry) <= MAX_PR_GUIDE_ENTRY_ROW_BYTES);
+        let mut view = StoreSnapshot::default();
+        view.apply_pr_guide_entry(entry)
+            .expect("fits the guide budget");
+
+        let spam = v1::RedBeforeGreen {
+            test_ids: vec![String::new(); akort_proto::MAX_TEST_IDS_JSON_BYTES / 3],
+            ..guide_witness()
+        };
+        let spam_entry = v1::GuideEntry {
+            red_before_green: Some(spam),
+            ..guide("spam", "pr", 1)
+        };
+        assert!(
+            estimate_pr_guide_entry_row_bytes(&spam_entry) > MAX_PR_GUIDE_ENTRY_ROW_BYTES,
+            "Vec<String> headers count toward the budget"
+        );
+        assert!(view.apply_pr_guide_entry(spam_entry).is_err());
+
+        assert!(
+            estimate_design_gate_row_bytes(&v1::DesignGate {
+                reason: Some("r".repeat(akort_proto::MAX_DESIGN_WAIVER_REASON_BYTES)),
+                ..Default::default()
+            }) <= MAX_DESIGN_GATE_ROW_BYTES
+        );
+        for bytes in [
+            estimate_model_approval_policy_row_bytes(&Default::default()),
+            estimate_plan_adoption_row_bytes(&Default::default()),
+            estimate_import_manifest_row_bytes(&Default::default()),
+        ] {
+            assert!(bytes <= 1024, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn bounded_upsert_skips_stale_and_oversized_rows_without_cloning_the_map() {
+        let mut view = StoreSnapshot::default();
+        view.apply_account_source(account_source("a", 2, 0))
+            .unwrap();
+        let before = view.account_sources.clone();
+
+        view.apply_account_source(account_source("a", 1, 5))
+            .unwrap();
+        assert!(Arc::ptr_eq(&before, &view.account_sources), "stale row");
+        view.apply_account_source(account_source("a", 2, 0))
+            .unwrap();
+        assert!(Arc::ptr_eq(&before, &view.account_sources), "unchanged row");
+
+        let mut oversized = account_source("b", 1, 0);
+        oversized.label = "x".repeat(MAX_ACCOUNT_SOURCE_ROW_BYTES);
+        assert!(matches!(
+            view.apply_account_source(oversized),
+            Err(ClientError::InvalidArgument(_))
+        ));
+        let mut invalid = account_source("c", 1, 0);
+        invalid.harness_key = "nope".into();
+        assert!(view.apply_account_source(invalid).is_err());
+        assert!(Arc::ptr_eq(&before, &view.account_sources), "refused rows");
+    }
+
+    #[test]
+    fn bounded_upsert_evicts_deterministically_at_the_residency_cap() {
+        let mut view = StoreSnapshot::default();
+        for i in 0..MAX_TAB_BINDINGS {
+            view.apply_tab_binding(tab_binding(&format!("t{i:04}"), "m"))
+                .unwrap();
+        }
+        assert_eq!(view.tab_bindings.len(), MAX_TAB_BINDINGS);
+        view.apply_tab_binding(tab_binding("t0000", "m2")).unwrap();
+        assert_eq!(
+            view.tab_bindings.len(),
+            MAX_TAB_BINDINGS,
+            "update keeps rows"
+        );
+        view.apply_tab_binding(tab_binding("z", "m")).unwrap();
+        assert_eq!(view.tab_bindings.len(), MAX_TAB_BINDINGS);
+        assert!(!view.tab_bindings.contains_key("t0000"));
+        assert!(view.tab_bindings.contains_key("z"));
+    }
+
+    #[test]
+    fn malformed_transcript_attachments_are_refused_counted_and_marked_stale() {
+        let mut view = StoreSnapshot::default();
+        let item = |attachments| v1::TranscriptItem {
+            r#ref: reference("transcript_item", "t1", 1),
+            thread_id: "th".into(),
+            attachments,
+            ..Default::default()
+        };
+        let too_many = (0..=crate::sync::MAX_ATTACHMENTS_PER_ITEM)
+            .map(|i| attachment(&format!("a{i}")))
+            .collect();
+        let before = view.transcript.clone();
+        assert!(
+            view.try_apply_change(Change::TranscriptItem(item(too_many)))
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&before, &view.transcript));
+        assert_eq!(view.rejected_malformed_events, 1);
+        assert!(view.stale.contains("transcript"));
+
+        let stale = view.stale.clone();
+        view.apply_change(Change::TranscriptItem(item(vec![
+            attachment("x"),
+            attachment("x"),
+        ])));
+        assert_eq!(view.rejected_malformed_events, 2);
+        assert!(Arc::ptr_eq(&stale, &view.stale), "already stale");
+
+        view.try_apply_change(Change::TranscriptItem(item(vec![attachment("ok")])))
+            .unwrap();
+        assert_eq!(view.thread_transcript("th").len(), 1);
+    }
+
+    #[test]
+    fn unrelated_changes_leave_lane_gates_stale_and_route_events_shared() {
+        let mut view = StoreSnapshot::default();
+        view.mark_stale("prs");
+        let (gates, stale, events) = (
+            view.lane_gates.clone(),
+            view.stale.clone(),
+            view.route_events.clone(),
+        );
+        view.apply_change(Change::PlanNode(v1::PlanNode {
+            id: "n".into(),
+            revision: 1,
+            ..Default::default()
+        }));
+        view.apply_change(Change::Invalidated(v1::Ref {
+            kind: "prs".into(),
+            ..Default::default()
+        }));
+        view.apply_change(Change::RouteEvent(v1::RouteEvent {
+            r#ref: reference("route_event", "e", 1),
+            ..Default::default()
+        }));
+        assert!(Arc::ptr_eq(&gates, &view.lane_gates));
+        assert!(Arc::ptr_eq(&stale, &view.stale));
+        assert_eq!(view.route_events.len(), 1);
+        assert!(!Arc::ptr_eq(&events, &view.route_events));
+    }
+
+    #[test]
+    fn deletes_reach_every_wave4_collection() {
+        let mut view = StoreSnapshot::default();
+        view.apply_account_source(account_source("a", 1, 0))
+            .unwrap();
+        view.apply_model_approval_policy(v1::ModelApprovalPolicy {
+            role_key: "role".into(),
+            model_key: "model".into(),
+            policy_revision: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        view.apply_plan_adoption(v1::PlanAdoption {
+            node_id: "n".into(),
+            agent_id: "agent".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        view.apply_design_gate(v1::DesignGate {
+            target: Some(v1::Target {
+                entity_id: Some("n".into()),
+                ..Default::default()
+            }),
+            artifact: Some(v1::DesignArtifact {
+                r#ref: reference("design_artifact", "n@1", 1),
+                node_id: "n".into(),
+                source: Some(v1::design_artifact::Source::Path(
+                    "ui/a.akort.design.json".into(),
+                )),
+                content_digest: "b".repeat(64),
+                revision: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(view.design_artifacts_for_node("n").len(), 1);
+        view.apply_import_manifest(v1::ImportManifest {
+            r#ref: reference("import_manifest", "im", 1),
+            ..Default::default()
+        })
+        .unwrap();
+        view.apply_import_item(v1::ImportItem {
+            r#ref: reference("import_item", "ii", 1),
+            manifest_id: "im".into(),
+            source_path: "a.jsonl".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        view.apply_update_status(update_status()).unwrap();
+
+        let del = |kind: &str, id: &str| {
+            Change::Deleted(v1::Ref {
+                kind: kind.into(),
+                id: id.into(),
+                ..Default::default()
+            })
+        };
+        view.apply_change(del("account_source", "a"));
+        view.apply_change(del("model_approval_policy", "role:model"));
+        view.apply_change(del("plan_node", "n"));
+        view.apply_change(del("design_artifact", "n@1"));
+        view.apply_import_item(v1::ImportItem {
+            r#ref: reference("import_item", "other", 1),
+            manifest_id: "im2".into(),
+            source_path: "b.jsonl".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        view.apply_change(del("imports", "im"));
+        assert_eq!(
+            view.import_items.keys().collect::<Vec<_>>(),
+            ["other"],
+            "manifest delete cascades to its own items only"
+        );
+        assert!(!view.indexes.import_items_by_manifest.contains_key("im"));
+        view.apply_change(del("import_item", "other"));
+        assert!(view.indexes.import_items_by_manifest.is_empty());
+        view.apply_change(del("update_status", ""));
+        assert!(view.account_sources.is_empty());
+        assert!(view.model_approval_policies.is_empty());
+        assert!(view.plan_adoptions.is_empty());
+        assert!(view.design_gates.is_empty());
+        assert!(view.design_artifacts.is_empty());
+        assert!(view.import_manifests.is_empty());
+        assert!(view.import_items.is_empty());
+        assert!(view.update_status.is_none());
+        assert!(view.stale.is_empty(), "known kinds never mark stale");
+    }
+
+    #[test]
+    fn replace_keeps_shared_arcs_when_unchanged_and_drops_server_deletions() {
+        let mut view = StoreSnapshot::default();
+        view.replace_account_sources(vec![account_source("a", 1, 0), account_source("b", 1, 1)])
+            .unwrap();
+        let before = view.account_sources.clone();
+        view.replace_account_sources(vec![account_source("b", 1, 1), account_source("a", 1, 0)])
+            .unwrap();
+        assert!(Arc::ptr_eq(&before, &view.account_sources));
+        let mut bad = account_source("c", 1, 0);
+        bad.generation = 0;
+        bad.r#ref = reference("account_source", "c", 0);
+        assert!(
+            view.replace_account_sources(vec![account_source("a", 1, 0), bad])
+                .is_err()
+        );
+        assert!(
+            Arc::ptr_eq(&before, &view.account_sources),
+            "validated up front"
+        );
+        view.replace_account_sources(vec![account_source("a", 1, 0)])
+            .unwrap();
+        assert_eq!(view.account_sources.len(), 1);
+
+        let invalidate = |id: &str| {
+            Change::Invalidated(v1::Ref {
+                kind: "guides".into(),
+                id: id.into(),
+                ..Default::default()
+            })
+        };
+        view.apply_change(invalidate("guide-pr-3"));
+        view.apply_change(invalidate("other"));
+        assert!(view.is_pr_guide_stale("pr") && view.is_pr_guide_stale("other"));
+        assert!(
+            !view.stale.contains("guides"),
+            "per-PR invalidation is not global"
+        );
+        view.replace_pr_guide("pr", vec![guide("g2", "pr", 2), guide("g1", "pr", 1)])
+            .unwrap();
+        view.apply_pr_guide_entry(guide("o", "other", 0)).unwrap();
+        let ids: Vec<&str> = view.pr_guide("pr").iter().map(|e| rid(&e.r#ref)).collect();
+        assert_eq!(ids, ["g1", "g2"]);
+        assert!(!view.is_pr_guide_stale("pr"));
+        assert!(view.is_pr_guide_stale("other"), "other PRs stay stale");
+        view.apply_change(invalidate(""));
+        assert!(
+            view.is_pr_guide_stale("pr"),
+            "an id-less invalidation is global"
+        );
+        view.replace_pr_guide("pr", vec![guide("g1", "pr", 1), guide("g2", "pr", 2)])
+            .unwrap();
+        assert!(
+            view.stale.contains("guides"),
+            "one PR refresh never clears global staleness"
+        );
+        view.replace_pr_guide("pr", vec![guide("g1", "pr", 1)])
+            .unwrap();
+        assert_eq!(view.pr_guide("pr").len(), 1);
+        assert_eq!(view.pr_guide("other").len(), 1);
+        assert!(
+            view.replace_pr_guide("pr", vec![guide("x", "other", 0)])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn hydration_counts_malformed_rows_and_keeps_the_rest() {
+        let mut view = StoreSnapshot::default();
+        view.apply_tab_binding(tab_binding("gone", "m")).unwrap();
+        let mut bad = tab_binding("bad", "m");
+        bad.attachment = None;
+        view.hydrate(
+            |v| &mut v.tab_bindings,
+            vec![tab_binding("kept", "m"), bad],
+            true,
+        );
+        assert_eq!(view.rejected_malformed_events, 1);
+        let ids: Vec<&String> = view.tab_bindings.keys().collect();
+        assert_eq!(ids, ["kept"]);
+        assert_eq!(view.tab_bindings_for_mission("m").len(), 1);
+    }
+
+    #[test]
+    fn optional_wave4_reads_skip_incompatible_and_owner_only_reads() {
+        for error in [
+            ClientError::IncompatibleProtocol("x".into()),
+            ClientError::Unauthorized("owner only".into()),
+        ] {
+            assert_eq!(optional::<()>(Err(error)), Ok(None));
+        }
+        for error in [
+            ClientError::Transport("x".into()),
+            ClientError::InvalidArgument("x".into()),
+            ClientError::InvalidPageCut("x".into()),
+            ClientError::Conflict("x".into()),
+        ] {
+            assert_eq!(optional::<()>(Err(error.clone())), Err(error));
+        }
+    }
+
+    #[test]
+    fn account_source_status_joins_account_cooldown_and_quota_windows() {
+        let mut view = StoreSnapshot::default();
+        view.apply_account_source(account_source("b", 1, 1))
+            .unwrap();
+        view.apply_account_source(account_source("a", 1, 1))
+            .unwrap();
+        view.apply_account_source(account_source("c", 1, 0))
+            .unwrap();
+        let order: Vec<&str> = view
+            .account_sources_for_harness("claude")
+            .iter()
+            .map(|s| rid(&s.r#ref))
+            .collect();
+        assert_eq!(order, ["c", "a", "b"]);
+        view.apply_account_source_order("claude", &["a".into(), "b".into(), "c".into()]);
+        let order: Vec<&str> = view
+            .account_sources_for_harness("claude")
+            .iter()
+            .map(|s| rid(&s.r#ref))
+            .collect();
+        assert_eq!(order, ["a", "b", "c"]);
+        let before = view.account_sources.clone();
+        view.apply_account_source_order("claude", &["a".into(), "b".into()]);
+        assert!(Arc::ptr_eq(&before, &view.account_sources));
+
+        view.apply_change(Change::Account(v1::Account {
+            r#ref: reference("account", "claude:upstream-a", 1),
+            harness_key: "claude".into(),
+            pending_status: Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32),
+            ..Default::default()
+        }));
+        for (id, window) in [("q1", "five_hour"), ("q2", "Weekly"), ("q3", "daily")] {
+            view.apply_change(Change::QuotaWindow(v1::QuotaWindow {
+                r#ref: reference("quota", id, 1),
+                account_key: "claude:upstream-a".into(),
+                window_key: window.into(),
+                ..Default::default()
+            }));
+        }
+        let status = view.account_source_status("a").unwrap();
+        assert!(status.account.is_some());
+        assert_eq!(status.in_cooldown, Some(true));
+        assert_eq!(status.window_5h.map(|q| rid(&q.r#ref)), Some("q1"));
+        assert_eq!(status.window_7d.map(|q| rid(&q.r#ref)), Some("q2"));
+        assert_eq!(status.quotas.len(), 3);
+        assert_eq!(view.account_source_status("b").unwrap().in_cooldown, None);
+
+        view.apply_change(Change::Account(v1::Account {
+            r#ref: reference("account", "upstream-b", 1),
+            harness_key: "claude".into(),
+            status: Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32),
+            ..Default::default()
+        }));
+        view.apply_change(Change::Account(v1::Account {
+            r#ref: reference("account", "c", 1),
+            harness_key: "codex".into(),
+            status: Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32),
+            ..Default::default()
+        }));
+        let b = view.account_source_status("b").unwrap();
+        assert!(
+            b.account.is_none(),
+            "unqualified upstream identity never joins"
+        );
+        let c = view.account_source_status("c").unwrap();
+        assert!(c.account.is_none(), "another harness's account never joins");
+        assert_eq!(c.in_cooldown, None);
+        view.apply_change(Change::Account(v1::Account {
+            r#ref: reference("account", "c", 2),
+            harness_key: "claude".into(),
+            status: Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+            ..Default::default()
+        }));
+        assert_eq!(
+            view.account_source_status("c").unwrap().in_cooldown,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn needs_you_selectors_split_model_and_browser_approvals() {
+        let mut view = StoreSnapshot::default();
+        view.try_apply_change(Change::OwnerRequest(model_request("m")))
+            .unwrap();
+        view.try_apply_change(Change::OwnerRequest(browser_request("b")))
+            .unwrap();
+        assert_eq!(view.open_model_approvals().len(), 1);
+        assert_eq!(view.open_browser_origin_approvals().len(), 1);
+        assert_eq!(
+            StoreSnapshot::needs_you_kind(view.requests.get("b").unwrap()),
+            NeedsYouKind::BrowserOrigin
+        );
+    }
+
+    #[test]
+    fn keyless_and_malformed_wave4_rows_are_refused() {
+        let mut view = StoreSnapshot::default();
+        let keyless = v1::BrowserTabBinding {
+            r#ref: None,
+            ..tab_binding("x", "m")
+        };
+        assert!(view.apply_tab_binding(keyless.clone()).is_err());
+        assert!(view.replace_tab_bindings(vec![keyless]).is_err());
+
+        let mut bad_kind = tab_binding("t", "m");
+        bad_kind.attachment = Some(99);
+        assert!(view.apply_tab_binding(bad_kind).is_err());
+        assert!(
+            view.apply_thread_read_grant(v1::ThreadReadGrant {
+                r#ref: reference("thread_read_grant", "g", 1),
+                thread_id: "th".into(),
+                grantee_id: "agent".into(),
+                grantee_kind: Some(42),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            view.apply_import_manifest(v1::ImportManifest {
+                r#ref: reference("import_manifest", "im", 1),
+                status: Some(77),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        let item = v1::ImportItem {
+            r#ref: reference("import_item", "ii", 1),
+            manifest_id: "im".into(),
+            source_path: "a.jsonl".into(),
+            ..Default::default()
+        };
+        assert!(
+            view.apply_import_item(v1::ImportItem {
+                source_path: String::new(),
+                ..item.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            view.apply_import_item(v1::ImportItem {
+                disposition: Some(9),
+                ..item.clone()
+            })
+            .is_err()
+        );
+        view.apply_import_item(item).unwrap();
+        assert!(
+            view.apply_pr_guide_entry(v1::GuideEntry {
+                title: String::new(),
+                ..guide("g", "pr", 0)
+            })
+            .is_err()
+        );
+        let artifact = v1::DesignArtifact {
+            r#ref: reference("design_artifact", "a", 1),
+            node_id: "n".into(),
+            source: Some(v1::design_artifact::Source::Path(
+                "ui/a.akort.design.json".into(),
+            )),
+            ..Default::default()
+        };
+        for broken in [
+            v1::DesignArtifact {
+                source: None,
+                ..artifact.clone()
+            },
+            v1::DesignArtifact {
+                source: Some(v1::design_artifact::Source::Path(
+                    ".akort.design.json".into(),
+                )),
+                ..artifact.clone()
+            },
+            v1::DesignArtifact {
+                source: Some(v1::design_artifact::Source::ExternalRef(String::new())),
+                ..artifact.clone()
+            },
+            v1::DesignArtifact {
+                node_id: String::new(),
+                ..artifact.clone()
+            },
+        ] {
+            assert!(view.apply_design_artifact(broken).is_err());
+        }
+        let gate = |state| v1::DesignGate {
+            target: Some(v1::Target {
+                entity_id: Some("n".into()),
+                ..Default::default()
+            }),
+            state,
+            ..Default::default()
+        };
+        assert!(view.apply_design_gate(gate(Some(12))).is_err());
+        assert!(view.apply_design_gate(v1::DesignGate::default()).is_err());
+        view.apply_design_gate(gate(Some(v1::DesignGateState::Approved as i32)))
+            .unwrap();
+        for broken in [
+            v1::UpdateStatus::default(),
+            v1::UpdateStatus {
+                phase: Some(99),
+                ..update_status()
+            },
+            v1::UpdateStatus {
+                pending_target: Some(99),
+                ..update_status()
+            },
+            v1::UpdateStatus {
+                policy: Some(v1::UpdatePolicy {
+                    channel: Some(99),
+                    ..Default::default()
+                }),
+                ..update_status()
+            },
+        ] {
+            assert!(view.apply_update_status(broken).is_err());
+        }
+        assert!(view.update_status.is_none());
+    }
+
+    #[test]
+    fn replace_never_regresses_a_newer_cached_row() {
+        let mut view = StoreSnapshot::default();
+        view.apply_account_source(account_source("a", 3, 0))
+            .unwrap();
+        view.replace_account_sources(vec![account_source("a", 2, 7), account_source("b", 1, 0)])
+            .unwrap();
+        assert_eq!(view.account_sources["a"].generation, 3);
+        assert_eq!(view.account_sources.len(), 2);
+        view.replace_pr_guide("pr", vec![guide("g", "pr", 0)])
+            .unwrap();
+        let mut newer = guide("g", "pr", 0);
+        newer.r#ref = reference("guide_entry", "g", 5);
+        newer.title = "newer".into();
+        view.apply_pr_guide_entry(newer).unwrap();
+        view.replace_pr_guide("pr", vec![guide("g", "pr", 0)])
+            .unwrap();
+        assert_eq!(view.pr_guides["g"].title, "newer");
+    }
+
+    #[test]
+    fn refresh_generations_drop_older_responses_per_key() {
+        let mut state = State {
+            view: StoreSnapshot::default(),
+            table: InterestTable::new(String::from("env-local")),
+            commands: BTreeMap::new(),
+            seen: BTreeSet::new(),
+            seen_order: VecDeque::new(),
+            refresh_requests: 0,
+            refresh_applied: BTreeMap::new(),
+            refresh_scoped_latest: BTreeMap::new(),
+            global_guide_invalidated_gen: 0,
+        };
+        let older = state.begin_refresh();
+        let newer = state.begin_refresh();
+        assert!(state.accept_generation("tab_bindings", newer));
+        assert!(!state.accept_generation("tab_bindings", older));
+        assert!(state.accept_generation("import_items:m1", older));
+        assert!(
+            state.accept_generation("tab_bindings", newer),
+            "same request may reapply"
+        );
+    }
+
+    #[test]
+    fn guide_invalidation_ids_name_their_pr() {
+        assert_eq!(guide_pr_id("guide-pr-7-12"), "pr-7");
+        assert_eq!(guide_pr_id("guide-pr-x"), "guide-pr-x");
+        assert_eq!(guide_pr_id("guide--3"), "guide--3");
+        assert_eq!(guide_pr_id("pr-9"), "pr-9");
+    }
+
+    #[test]
+    fn stale_or_identical_deltas_keep_arcs_and_lane_gates() {
+        let mut view = StoreSnapshot::default();
+        let node = v1::PlanNode {
+            id: "n".into(),
+            revision: 2,
+            ..Default::default()
+        };
+        view.apply_change(Change::PlanNode(node.clone()));
+        Arc::make_mut(&mut view.lane_gates).insert("n".into(), Default::default());
+        let (nodes, gates) = (view.plan_nodes.clone(), view.lane_gates.clone());
+        view.apply_change(Change::PlanNode(node.clone()));
+        view.apply_change(Change::PlanNode(v1::PlanNode {
+            revision: 1,
+            title: Some("old".into()),
+            ..node.clone()
+        }));
+        assert!(Arc::ptr_eq(&nodes, &view.plan_nodes));
+        assert!(Arc::ptr_eq(&gates, &view.lane_gates));
+
+        let finding = v1::Finding {
+            r#ref: reference("finding", "f", 1),
+            lane_id: "n".into(),
+            ..Default::default()
+        };
+        view.apply_change(Change::Finding(finding.clone()));
+        Arc::make_mut(&mut view.lane_gates).insert("n".into(), Default::default());
+        let gates = view.lane_gates.clone();
+        view.apply_change(Change::Finding(finding));
+        let pr = v1::PullRequest {
+            r#ref: reference("pull_request", "p", 1),
+            lane_id: "n".into(),
+            ..Default::default()
+        };
+        view.apply_change(Change::PullRequest(pr.clone()));
+        Arc::make_mut(&mut view.lane_gates).insert("n".into(), Default::default());
+        let gates_after_pr = view.lane_gates.clone();
+        view.apply_change(Change::PullRequest(pr));
+        assert!(Arc::ptr_eq(&gates_after_pr, &view.lane_gates));
+        assert!(view.lane_gates.contains_key("n"));
+        drop(gates);
+
+        let item = v1::TranscriptItem {
+            r#ref: reference("transcript_item", "t", 1),
+            thread_id: "th".into(),
+            ..Default::default()
+        };
+        view.apply_change(Change::TranscriptItem(item.clone()));
+        let transcript = view.transcript.clone();
+        view.apply_change(Change::TranscriptItem(item));
+        assert!(Arc::ptr_eq(&transcript, &view.transcript));
+    }
+
+    #[test]
+    fn approval_bodies_are_validated_budgeted_and_capped() {
+        let mut view = StoreSnapshot::default();
+        assert!(
+            estimate_owner_request_row_bytes(&model_request("m"))
+                <= MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES
+        );
+        assert!(
+            estimate_owner_request_row_bytes(&browser_request("b"))
+                <= MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES
+        );
+        let mut oversized = browser_request("big");
+        if let Some(v1::owner_request::Body::BrowserOrigin(body)) = oversized.body.as_mut() {
+            body.summary = "s".repeat(MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES);
+        }
+        let mut unbound = model_request("unbound");
+        if let Some(v1::owner_request::Body::ModelApproval(body)) = unbound.body.as_mut() {
+            body.binding = None;
+        }
+        let mut bad_tool = browser_request("tool");
+        if let Some(v1::owner_request::Body::BrowserOrigin(body)) = bad_tool.body.as_mut() {
+            body.tool = Some(999);
+        }
+        let before = view.requests.clone();
+        for (n, request) in [oversized, unbound, bad_tool].into_iter().enumerate() {
+            assert!(matches!(
+                view.try_apply_change(Change::OwnerRequest(request)),
+                Err(ClientError::InvalidArgument(_))
+            ));
+            assert_eq!(view.rejected_malformed_events, n as u64 + 1);
+        }
+        assert!(Arc::ptr_eq(&before, &view.requests));
+        assert!(view.stale.contains("requests"));
+
+        for i in 0..MAX_REQUESTS_RESIDENCY {
+            let mut request = v1::OwnerRequest {
+                r#ref: reference("owner_request", &format!("r{i:05}"), 1),
+                ..Default::default()
+            };
+            if i == 10 {
+                request.resolution = Some(Default::default());
+            }
+            view.apply_change(Change::OwnerRequest(request));
+        }
+        view.apply_change(Change::OwnerRequest(model_request("z")));
+        assert_eq!(view.requests.len(), MAX_REQUESTS_RESIDENCY);
+        assert!(
+            !view.requests.contains_key("r00010"),
+            "resolved rows go first"
+        );
+        assert!(view.requests.contains_key("r00000"));
+        view.apply_change(Change::OwnerRequest(model_request("zz")));
+        assert_eq!(view.requests.len(), MAX_REQUESTS_RESIDENCY);
+        assert!(!view.requests.contains_key("r00000"));
+    }
+
+    #[test]
+    fn collect_pages_follows_tokens_and_stops_on_repeats_and_caps() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let page = |rows: Vec<u32>, next: &str, has_more: bool| {
+            Ok((
+                rows,
+                Some(v1::PageInfo {
+                    next_page_token: next.into(),
+                    has_more,
+                    total_count_hint: None,
+                }),
+            ))
+        };
+        let listed = rt
+            .block_on(collect_pages(8, usize::MAX, None, |token, _| {
+                let result = match token.as_str() {
+                    "" => page(vec![1, 2], "a", true),
+                    "a" => page(vec![3], "b", true),
+                    _ => page(vec![4], "", false),
+                };
+                async move { result }
+            }))
+            .unwrap();
+        assert_eq!(
+            listed,
+            PagedList {
+                rows: vec![1, 2, 3, 4],
+                complete: true,
+                next_page_token: None
+            }
+        );
+        let listed = rt
+            .block_on(collect_pages(8, usize::MAX, None, |_, _| {
+                let result = page(vec![1], "a", true);
+                async move { result }
+            }))
+            .unwrap();
+        assert_eq!(
+            (listed.rows.len(), listed.complete, listed.next_page_token),
+            (2, false, None),
+            "a repeated token stops without a resumable token"
+        );
+        let listed = rt
+            .block_on(collect_pages(3, usize::MAX, None, |token, _| {
+                let result = page(vec![1], &format!("{token}x"), true);
+                async move { result }
+            }))
+            .unwrap();
+        assert_eq!((listed.rows.len(), listed.complete), (3, false), "page cap");
+        assert_eq!(listed.next_page_token.as_deref(), Some("xxx"));
+        let listed = rt
+            .block_on(collect_pages(8, 2, None, |token, _| {
+                let result = page(vec![1], &format!("{token}x"), true);
+                async move { result }
+            }))
+            .unwrap();
+        assert_eq!((listed.rows.len(), listed.complete), (2, false), "row cap");
+        assert_eq!(listed.next_page_token.as_deref(), Some("xx"));
+        let error = rt.block_on(collect_pages::<u32, _>(8, 8, None, |_, _| async {
+            Err(ClientError::Transport("down".into()))
+        }));
+        assert!(matches!(error, Err(ClientError::Transport(_))));
+    }
+
+    #[test]
+    fn collect_pages_bounds_page_size_and_never_exceeds_the_row_cap() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let sizes = std::sync::Mutex::new(Vec::new());
+        let listed = rt
+            .block_on(collect_pages(8, 120, None, |token, size| {
+                sizes.lock().unwrap().push(size);
+                let n: u32 = token.parse().unwrap_or(0);
+                let rows: Vec<u32> = (n..n + size).collect();
+                let next = (n + size).to_string();
+                async move {
+                    Ok((
+                        rows,
+                        Some(v1::PageInfo {
+                            next_page_token: next,
+                            has_more: true,
+                            total_count_hint: None,
+                        }),
+                    ))
+                }
+            }))
+            .unwrap();
+        assert_eq!(
+            *sizes.lock().unwrap(),
+            [50, 50, 20],
+            "asks only for what fits"
+        );
+        assert_eq!(listed.rows.len(), 120);
+        assert!(!listed.complete);
+        assert_eq!(listed.next_page_token.as_deref(), Some("120"));
+
+        let starts = std::sync::Mutex::new(Vec::new());
+        let resumed = rt
+            .block_on(collect_pages(8, 120, Some("120"), |token, _| {
+                starts.lock().unwrap().push(token);
+                async move { Ok((vec![7u32], None)) }
+            }))
+            .unwrap();
+        assert_eq!(*starts.lock().unwrap(), ["120"]);
+        assert!(resumed.complete && resumed.next_page_token.is_none());
+
+        let overfull = rt
+            .block_on(collect_pages(8, 3, None, |_, _| async {
+                Ok((
+                    (0..10u32).collect(),
+                    Some(v1::PageInfo {
+                        next_page_token: "n".into(),
+                        has_more: true,
+                        total_count_hint: None,
+                    }),
+                ))
+            }))
+            .unwrap();
+        assert_eq!(
+            overfull.rows,
+            [0, 1, 2],
+            "a peer ignoring page_size is truncated"
+        );
+        assert!(!overfull.complete);
+        assert_eq!(overfull.next_page_token, None);
+
+        let window = with_page(
+            Some(v1::Window {
+                page: Some(v1::PageRequest {
+                    page_size: 10,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+            "t".into(),
+            50,
+        )
+        .unwrap();
+        assert_eq!(
+            window.page.map(|p| (p.page_size, p.page_token)),
+            Some((10, "t".into()))
+        );
+    }
+
+    fn test_state() -> State {
+        State {
+            view: StoreSnapshot::default(),
+            table: InterestTable::new(String::from("env-local")),
+            commands: BTreeMap::new(),
+            seen: BTreeSet::new(),
+            seen_order: VecDeque::new(),
+            refresh_requests: 0,
+            refresh_applied: BTreeMap::new(),
+            refresh_scoped_latest: BTreeMap::new(),
+            global_guide_invalidated_gen: 0,
+        }
+    }
+
+    fn decision_only_gate(state: v1::DesignGateState) -> v1::DesignGate {
+        v1::DesignGate {
+            target: Some(v1::Target {
+                entity_id: Some("n".into()),
+                node_id: Some("n".into()),
+                ..Default::default()
+            }),
+            state: Some(state as i32),
+            reason: Some("owner waiver".into()),
+            artifact: Some(v1::DesignArtifact {
+                r#ref: reference("design_artifact", "n@gate", 0),
+                node_id: "n".into(),
+                source: None,
+                content_digest: String::new(),
+                revision: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn f727_artifact_free_waivers_and_revisions_are_admitted_with_their_gate_revision() {
+        let mut view = StoreSnapshot::default();
+        for state in [v1::DesignGateState::Waived, v1::DesignGateState::Revise] {
+            view.apply_design_gate(decision_only_gate(state)).unwrap();
+            let gate = view.design_gate("n").expect("gate admitted");
+            assert_eq!(gate.artifact.as_ref().map(|a| a.revision), Some(7));
+        }
+        assert!(
+            view.design_artifacts.is_empty(),
+            "sourceless artifacts never cache"
+        );
+        assert!(
+            view.apply_design_artifact(
+                decision_only_gate(v1::DesignGateState::Waived)
+                    .artifact
+                    .unwrap()
+            )
+            .is_err(),
+            "standalone sourceless artifacts stay refused"
+        );
+        let mut pending = decision_only_gate(v1::DesignGateState::Pending);
+        assert!(
+            view.apply_design_gate(pending.clone()).is_err(),
+            "only decisions skip the source"
+        );
+        pending.state = Some(v1::DesignGateState::Waived as i32);
+        if let Some(a) = pending.artifact.as_mut() {
+            a.content_digest = "b".repeat(64);
+        }
+        assert!(
+            view.apply_design_gate(pending).is_err(),
+            "a digest needs a source"
+        );
+        let mut nodeless = decision_only_gate(v1::DesignGateState::Waived);
+        if let Some(a) = nodeless.artifact.as_mut() {
+            a.node_id.clear();
+        }
+        assert!(view.apply_design_gate(nodeless).is_err());
+        let mut oversized = decision_only_gate(v1::DesignGateState::Waived);
+        if let Some(a) = oversized.artifact.as_mut() {
+            a.plan_id = "p".repeat(MAX_DESIGN_ARTIFACT_ROW_BYTES);
+        }
+        assert!(view.apply_design_gate(oversized).is_err());
+        let mut long_reason = decision_only_gate(v1::DesignGateState::Waived);
+        long_reason.reason = Some("r".repeat(akort_proto::MAX_DESIGN_WAIVER_REASON_BYTES + 1));
+        assert!(view.apply_design_gate(long_reason).is_err());
+        let mut bad_state = decision_only_gate(v1::DesignGateState::Waived);
+        bad_state.state = Some(99);
+        assert!(view.apply_design_gate(bad_state).is_err());
+    }
+
+    #[test]
+    fn f728_model_approvals_without_a_primary_model_are_admitted() {
+        let mut view = StoreSnapshot::default();
+        let mut request = model_request("m");
+        if let Some(v1::owner_request::Body::ModelApproval(body)) = request.body.as_mut() {
+            body.primary_model.clear();
+        }
+        view.try_apply_change(Change::OwnerRequest(request.clone()))
+            .unwrap();
+        assert_eq!(view.open_model_approvals().len(), 1);
+        if let Some(v1::owner_request::Body::ModelApproval(body)) = request.body.as_mut() {
+            body.role_key.clear();
+        }
+        assert!(
+            view.try_apply_change(Change::OwnerRequest(request))
+                .is_err()
+        );
+    }
+
+    #[derive(Default)]
+    struct CapturingStorage {
+        memory: MemoryDeviceStorage,
+        intents: Mutex<Vec<PendingIntent>>,
+    }
+
+    impl DeviceStorage for CapturingStorage {
+        fn load(&self, scope: DeviceScope) -> Rpc<crate::outbox::LocalState> {
+            self.memory.load(scope)
+        }
+        fn commit(&self, batch: LocalBatch) -> Rpc<()> {
+            self.intents
+                .lock()
+                .extend(batch.put_intents.iter().cloned());
+            self.memory.commit(batch)
+        }
+    }
+
+    #[tokio::test]
+    async fn f709_design_decisions_guard_the_reviewed_structural_revision() {
+        let (client, _) = crate::shadow::ShadowBackend::atlas();
+        let storage = Arc::new(CapturingStorage::default());
+        let store = AkortStore::with_storage(
+            Arc::new(client),
+            DeviceScope {
+                environment_id: "env-local".into(),
+                principal_id: "owner".into(),
+                device_id: "dev".into(),
+            },
+            storage.clone(),
+        );
+        seed(&store, |view| {
+            Arc::make_mut(&mut view.plan_nodes).insert(
+                "n".into(),
+                v1::PlanNode {
+                    id: "n".into(),
+                    structural_revision: 9,
+                    ..Default::default()
+                },
+            );
+        });
+        let _ = store.approve_design("n", 3, 1, &"b".repeat(64)).await;
+        let _ = store.revise_design("n", 4, 1, "tighten").await;
+        let _ = store.waive_design_gate("n", 5, "accepted").await;
+        let sent: Vec<(String, u64)> = storage
+            .intents
+            .lock()
+            .iter()
+            .map(|intent| {
+                let command = Command::decode(&intent.method, &intent.payload).unwrap();
+                let meta = command.meta().unwrap();
+                let target = meta.target.clone().unwrap();
+                assert_eq!(target.node_id.as_deref(), Some("n"));
+                assert_eq!(target.entity_id.as_deref(), Some("n"));
+                (intent.method.clone(), meta.expected_revision)
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("approve_design".to_owned(), 3),
+                ("revise_design".to_owned(), 4),
+                ("waive_design_gate".to_owned(), 5)
+            ],
+            "the reviewed revision, never the cached structural_revision 9"
+        );
+    }
+
+    #[test]
+    fn f713_scoped_snapshots_never_advance_the_global_replacement_generation() {
+        let mut state = test_state();
+        let global = state.begin_refresh();
+        let scoped = state.begin_refresh();
+        assert!(state.accept_listing("thread_read_grants", "mission-1", false, scoped));
+        assert!(
+            state.accept_listing("thread_read_grants", "all", true, global),
+            "an earlier global snapshot still installs after a scoped one"
+        );
+        assert!(!state.accept_listing("thread_read_grants", "mission-1", false, global));
+        assert!(state.accept_listing("thread_read_grants", "mission-2", false, global));
+
+        let mut grant = v1::ThreadReadGrant {
+            r#ref: reference("thread_read_grant", "g", 5),
+            thread_id: "th".into(),
+            grantee_id: "agent".into(),
+            grantee_kind: Some(v1::ThreadReadGranteeKind::Agent as i32),
+            ..Default::default()
+        };
+        state.view.apply_thread_read_grant(grant.clone()).unwrap();
+        grant.r#ref = reference("thread_read_grant", "g", 2);
+        grant.grantee_id = "older".into();
+        state
+            .view
+            .hydrate(|v| &mut v.thread_read_grants, vec![grant], true);
+        assert_eq!(state.view.thread_read_grants["g"].grantee_id, "agent");
+    }
+
+    #[test]
+    fn f716_guide_budget_counts_allocated_capacity() {
+        let mut tight = guide("g", "pr", 0);
+        tight.red_before_green = Some(guide_witness());
+        let baseline = estimate_pr_guide_entry_row_bytes(&tight);
+        let mut ids = Vec::with_capacity(4096);
+        let mut id = String::with_capacity(32 * 1024);
+        id.push('t');
+        ids.push(id);
+        let mut padded = tight.clone();
+        if let Some(w) = padded.red_before_green.as_mut() {
+            w.test_ids = ids;
+        }
+        let padded_bytes = estimate_pr_guide_entry_row_bytes(&padded);
+        assert!(padded_bytes >= baseline + (32 * 1024 - 1) + 4095 * std::mem::size_of::<String>());
+        assert!(padded_bytes > MAX_PR_GUIDE_ENTRY_ROW_BYTES);
+        assert!(
+            StoreSnapshot::default()
+                .apply_pr_guide_entry(padded)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn f717_thread_read_grants_require_a_grantee_kind() {
+        let mut view = StoreSnapshot::default();
+        let grant = v1::ThreadReadGrant {
+            r#ref: reference("thread_read_grant", "g", 1),
+            thread_id: "th".into(),
+            grantee_id: "agent".into(),
+            grantee_kind: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            view.apply_thread_read_grant(grant.clone()),
+            Err(ClientError::InvalidArgument(
+                "thread_read_grant.grantee_kind is required".into()
+            ))
+        );
+        view.apply_thread_read_grant(v1::ThreadReadGrant {
+            grantee_kind: Some(v1::ThreadReadGranteeKind::Agent as i32),
+            ..grant
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn f718_request_eviction_and_manifest_cascade_use_their_indexes() {
+        let mut view = StoreSnapshot::default();
+        let request = |id: &str, resolved: bool| v1::OwnerRequest {
+            r#ref: reference("owner_request", id, 1),
+            resolution: resolved.then(Default::default),
+            ..Default::default()
+        };
+        for i in 0..MAX_REQUESTS_RESIDENCY {
+            view.apply_change(Change::OwnerRequest(request(
+                &format!("r{i:05}"),
+                i % 100 == 50,
+            )));
+        }
+        assert_eq!(view.indexes.resolved_request_ids.len(), 10);
+        view.apply_change(Change::OwnerRequest(request("z0", true)));
+        assert_eq!(view.requests.len(), MAX_REQUESTS_RESIDENCY);
+        assert!(
+            !view.requests.contains_key("r00050"),
+            "lowest resolved goes first"
+        );
+        assert!(view.requests.contains_key("z0") && view.requests.contains_key("r00000"));
+        assert!(view.indexes.resolved_request_ids.contains("z0"));
+        assert!(!view.indexes.resolved_request_ids.contains("r00050"));
+        view.apply_change(Change::OwnerRequest(v1::OwnerRequest {
+            r#ref: reference("owner_request", "r00150", 2),
+            ..Default::default()
+        }));
+        assert!(
+            !view.indexes.resolved_request_ids.contains("r00150"),
+            "reopened"
+        );
+        view.apply_change(Change::Deleted(v1::Ref {
+            kind: "owner_request".into(),
+            id: "r00250".into(),
+            ..Default::default()
+        }));
+        assert!(!view.indexes.resolved_request_ids.contains("r00250"));
+        assert!(
+            view.indexes
+                .resolved_request_ids
+                .iter()
+                .all(|id| view.requests[id].resolution.is_some())
+        );
+
+        let item = |id: &str, manifest: &str| v1::ImportItem {
+            r#ref: reference("import_item", id, 1),
+            manifest_id: manifest.into(),
+            source_path: format!("{id}.jsonl"),
+            ..Default::default()
+        };
+        let mut view = StoreSnapshot::default();
+        for i in 0..MAX_IMPORT_ITEMS {
+            view.apply_import_item(item(&format!("i{i:05}"), if i < 3 { "a" } else { "b" }))
+                .unwrap();
+        }
+        view.apply_import_item(item("zz", "c")).unwrap();
+        assert_eq!(view.import_items.len(), MAX_IMPORT_ITEMS);
+        assert_eq!(
+            view.indexes.import_items_by_manifest["a"].len(),
+            2,
+            "eviction unindexes"
+        );
+        view.apply_import_item(v1::ImportItem {
+            r#ref: reference("import_item", "zz", 2),
+            ..item("zz", "a")
+        })
+        .unwrap();
+        assert!(
+            !view.indexes.import_items_by_manifest.contains_key("c"),
+            "moves reindex"
+        );
+        assert_eq!(view.import_items_for_manifest("a").len(), 3);
+        view.replace_import_items_for_manifest("a", vec![item("i00001", "a")])
+            .unwrap();
+        assert_eq!(view.import_items_for_manifest("a").len(), 1);
+        assert!(!view.import_items.contains_key("zz"));
+        view.apply_change(Change::Deleted(v1::Ref {
+            kind: "imports".into(),
+            id: "a".into(),
+            ..Default::default()
+        }));
+        assert!(!view.import_items.contains_key("i00001"));
+        assert_eq!(view.import_items.len(), MAX_IMPORT_ITEMS - 3);
+        let indexed: usize = view
+            .indexes
+            .import_items_by_manifest
+            .values()
+            .map(BTreeSet::len)
+            .sum();
+        assert_eq!(indexed, view.import_items.len(), "zero orphans");
+    }
+
+    #[tokio::test]
+    async fn f729_malformed_detail_reads_are_refused_even_when_superseded() {
+        let store = shadow_store();
+        let inner = store.inner.clone();
+        let (older, newer) = {
+            let mut state = inner.state.lock();
+            (state.begin_refresh(), state.begin_refresh())
+        };
+        let good = decision_only_gate(v1::DesignGateState::Waived);
+        inner
+            .reduce_fresh("design_gate:n", newer, check_row(&good), |view| {
+                view.apply_design_gate(good.clone())
+            })
+            .unwrap();
+        let mut bad = good.clone();
+        bad.state = Some(99);
+        let result = inner.reduce_fresh("design_gate:n", older, check_row(&bad), |view| {
+            view.apply_design_gate(bad.clone())
+        });
+        assert!(matches!(result, Err(ClientError::InvalidArgument(_))));
+        assert_eq!(store.snapshot().rejected_malformed_events, 1);
+        let status = v1::UpdateStatus::default();
+        let result = inner.reduce_fresh(
+            "update_status",
+            older,
+            validate_update_status(&status),
+            |view| view.apply_update_status(status.clone()),
+        );
+        assert!(result.is_err());
+        assert_eq!(store.snapshot().rejected_malformed_events, 2);
+        let fine = good.clone();
+        assert_eq!(
+            inner.reduce_fresh("design_gate:n", older, check_row(&fine), |_| {
+                panic!("superseded valid reads never apply")
+            }),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn f730_guide_invalidations_supersede_in_flight_guide_reads() {
+        let mut state = test_state();
+        let in_flight = state.begin_refresh();
+        state.apply_event(v1::Event {
+            change: Some(Change::Invalidated(v1::Ref {
+                kind: "guides".into(),
+                id: "guide-pr-1-3".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert!(state.view.is_pr_guide_stale("pr-1"));
+        assert!(!state.accept_guide_generation("pr-1", in_flight));
+        assert!(
+            state.accept_guide_generation("pr-2", in_flight),
+            "other PRs unaffected"
+        );
+        let after = state.begin_refresh();
+        assert!(state.accept_guide_generation("pr-1", after));
+
+        let in_flight = state.begin_refresh();
+        state.apply_event(v1::Event {
+            change: Some(Change::Invalidated(v1::Ref {
+                kind: "guide".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert!(
+            !state.accept_guide_generation("pr-3", in_flight),
+            "global covers every PR"
+        );
+        let after = state.begin_refresh();
+        assert!(state.accept_guide_generation("pr-3", after));
+    }
+
+    #[tokio::test]
+    async fn f730_review_guide_landing_after_invalidation_keeps_the_stale_mark() {
+        let store = shadow_store();
+        let generation = store.inner.state.lock().begin_refresh();
+        {
+            let mut state = store.inner.state.lock();
+            state.apply_event(v1::Event {
+                change: Some(Change::Invalidated(v1::Ref {
+                    kind: "guides".into(),
+                    id: "pr-1".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            assert!(!state.accept_guide_generation("pr-1", generation));
+            store.inner.publish(&mut state);
+        }
+        assert!(store.snapshot().is_pr_guide_stale("pr-1"));
+    }
+
+    fn shadow_store() -> AkortStore {
+        let (client, _) = crate::shadow::ShadowBackend::atlas();
+        AkortStore::new(
+            Arc::new(client),
+            DeviceScope {
+                environment_id: "env-local".into(),
+                principal_id: "owner".into(),
+                device_id: "dev".into(),
+            },
+        )
+    }
+
+    fn seed(store: &AkortStore, f: impl FnOnce(&mut StoreSnapshot)) {
+        let mut state = store.inner.state.lock();
+        f(&mut state.view);
+        store.inner.publish(&mut state);
+    }
+
+    #[test]
+    fn guarded_commands_resolve_the_daemon_cas_revision() {
+        let store = shadow_store();
+        seed(&store, |view| {
+            Arc::make_mut(&mut view.plan_nodes).insert(
+                "n".into(),
+                v1::PlanNode {
+                    id: "n".into(),
+                    revision: 9,
+                    structural_revision: 4,
+                    ..Default::default()
+                },
+            );
+            view.apply_import_manifest(v1::ImportManifest {
+                r#ref: reference("import_manifest", "im", 3),
+                ..Default::default()
+            })
+            .unwrap();
+        });
+        let (target, revision) = store.design_target("n");
+        assert_eq!(revision, 4, "design gates guard structural_revision");
+        assert_eq!(target.node_id.as_deref(), Some("n"));
+        assert_eq!(target.entity_id.as_deref(), Some("n"));
+        let manifest = |revision| v1::Ref {
+            kind: "imports".into(),
+            id: "im".into(),
+            revision,
+            environment_id: String::new(),
+        };
+        assert_eq!(store.import_manifest_revision(&manifest(0)), Ok(3));
+        assert_eq!(store.import_manifest_revision(&manifest(7)), Ok(7));
+        assert!(
+            store
+                .import_manifest_revision(&v1::Ref {
+                    id: "unknown".into(),
+                    ..manifest(0)
+                })
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn unresolvable_guarded_commands_fail_before_the_outbox() {
+        let store = shadow_store();
+        let unknown = v1::Ref {
+            kind: "imports".into(),
+            id: "unknown".into(),
+            revision: 0,
+            environment_id: String::new(),
+        };
+        for result in [
+            store
+                .stage_import(unknown.clone(), v1::DuplicatePolicy::default())
+                .await,
+            store.commit_import(unknown.clone()).await,
+            store.cancel_import(unknown.clone()).await,
+            store.remove_import(unknown, 0).await,
+            store
+                .update_scope("agent-unknown", "", 1, Default::default())
+                .await,
+        ] {
+            assert!(
+                matches!(result, Err(ClientError::InvalidArgument(_))),
+                "{result:?}"
+            );
+        }
+        assert!(
+            store
+                .fetch_artifact(store.target(), "a", &"a".repeat(64), 1)
+                .await
+                .is_err()
+        );
+        assert!(store.snapshot().pending.is_empty());
     }
 }

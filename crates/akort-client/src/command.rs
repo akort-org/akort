@@ -1,5 +1,6 @@
 use prost::Message;
 
+use crate::ClientError;
 use crate::client::{AkortClient, Rpc};
 use crate::v1;
 
@@ -152,13 +153,638 @@ define_commands! {
         ReleaseLease(ReleaseLeaseRequest) => release_lease,
         CancelWait(CancelWaitRequest) => cancel_wait,
         ForceRelease(ForceReleaseRequest) => force_release,
+        CreateThreadReadGrant(CreateThreadReadGrantRequest) => create_thread_read_grant,
+        RevokeThreadReadGrant(RevokeThreadReadGrantRequest) => revoke_thread_read_grant,
+        OpenWave(OpenWaveRequest) => open_wave,
+        SealWave(SealWaveRequest) => seal_wave,
+        NotifyWatcherParent(NotifyWatcherParentRequest) => notify_watcher_parent,
+        UpdateScope(UpdateScopeRequest) => update_scope,
+        AdoptAgent(AdoptAgentRequest) => adopt_agent,
+        AttachDesign(AttachDesignRequest) => attach_design,
+        ApproveDesign(ApproveDesignRequest) => approve_design,
+        ReviseDesign(ReviseDesignRequest) => revise_design,
+        WaiveDesignGate(WaiveDesignGateRequest) => waive_design_gate,
+        SetModelApprovalPolicy(SetModelApprovalPolicyRequest) => set_model_approval_policy,
+        ApproveModel(ApproveModelRequest) => approve_model,
+        DenyModel(DenyModelRequest) => deny_model,
+        AddAccountSource(AddAccountSourceRequest) => add_account_source,
+        UpdateAccountSource(UpdateAccountSourceRequest) => update_account_source,
+        RemoveAccountSource(RemoveAccountSourceRequest) => remove_account_source,
+        ReorderAccountSources(ReorderAccountSourcesRequest) => reorder_account_sources,
+        DeclareResource(DeclareResourceRequest) => declare_resource,
+        BindTab(BindTabRequest) => bind_tab,
+        UnbindTab(UnbindTabRequest) => unbind_tab,
+        RevokeBridgeToken(RevokeBridgeTokenRequest) => revoke_bridge_token,
+        CheckForUpdate(CheckForUpdateRequest) => check_for_update,
+        StageUpdate(StageUpdateRequest) => stage_update,
+        ApplyUpdate(ApplyUpdateRequest) => apply_update,
+        CancelUpdate(CancelUpdateRequest) => cancel_update,
+        SetUpdatePolicy(SetUpdatePolicyRequest) => set_update_policy,
     }
     keyed {
         SetAccountStatus(SetAccountStatusRequest) => set_account_status,
     }
 }
 
+pub(crate) fn require_nonempty(
+    field: &'static str,
+    value: impl Into<String>,
+) -> Result<String, ClientError> {
+    let value = value.into();
+    if value.trim().is_empty() {
+        return Err(ClientError::InvalidArgument(format!("{field} is required")));
+    }
+    Ok(value)
+}
+
+pub(crate) fn require_ref_id(
+    field: &'static str,
+    reference: v1::Ref,
+) -> Result<v1::Ref, ClientError> {
+    if reference.id.trim().is_empty() {
+        return Err(ClientError::InvalidArgument(format!(
+            "{field}.id is required"
+        )));
+    }
+    Ok(reference)
+}
+
+pub(crate) fn require_ref_kind(
+    field: &'static str,
+    reference: v1::Ref,
+    allowed: &[&str],
+) -> Result<v1::Ref, ClientError> {
+    let reference = require_ref_id(field, reference)?;
+    if !allowed.contains(&reference.kind.as_str()) {
+        return Err(ClientError::InvalidArgument(format!(
+            "{field}.kind must be one of: {}",
+            allowed.join(", ")
+        )));
+    }
+    Ok(reference)
+}
+
+fn require_meta_entity_id(meta: &Option<v1::CommandMeta>) -> Result<(), ClientError> {
+    let meta = meta
+        .as_ref()
+        .ok_or_else(|| ClientError::InvalidArgument("meta is required".into()))?;
+    let target = meta
+        .target
+        .as_ref()
+        .ok_or_else(|| ClientError::InvalidArgument("meta.target is required".into()))?;
+    if target
+        .entity_id
+        .as_deref()
+        .is_none_or(|id| id.trim().is_empty())
+    {
+        return Err(ClientError::InvalidArgument(
+            "meta.target.entity_id is required".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Command {
+    pub fn update_scope(
+        meta: Option<v1::CommandMeta>,
+        expected_revision: u64,
+        patch: v1::LeadScopePatch,
+    ) -> Result<Self, ClientError> {
+        if patch.clear_plan_node_id && patch.plan_node_id.is_some() {
+            return Err(ClientError::InvalidArgument(
+                "plan_node_id and clear_plan_node_id are mutually exclusive".into(),
+            ));
+        }
+        if patch
+            .plan_node_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err(ClientError::InvalidArgument(
+                "plan_node_id must not be empty".into(),
+            ));
+        }
+        if patch.criteria.iter().any(|c| c.id.trim().is_empty()) {
+            return Err(ClientError::InvalidArgument(
+                "criterion id is required".into(),
+            ));
+        }
+        Ok(Self::UpdateScope(v1::UpdateScopeRequest {
+            meta,
+            expected_revision,
+            patch: Some(patch),
+        }))
+    }
+
+    pub fn open_wave(
+        meta: Option<v1::CommandMeta>,
+        wave_id: impl Into<String>,
+        parent_id: impl Into<String>,
+        rule: Option<v1::WaveRule>,
+        expected_count: Option<u64>,
+        failure_policy: Option<v1::WaveFailurePolicy>,
+    ) -> Result<Self, ClientError> {
+        let parent_id = require_nonempty("parent_id", parent_id)?;
+        if expected_count == Some(0) {
+            return Err(ClientError::InvalidArgument(
+                "expected_count must be at least 1".into(),
+            ));
+        }
+        Ok(Self::OpenWave(v1::OpenWaveRequest {
+            meta,
+            wave_id: wave_id.into(),
+            parent_id,
+            rule: rule.map(|value| value as i32),
+            expected_count,
+            failure_policy: failure_policy.map(|value| value as i32),
+        }))
+    }
+
+    pub fn seal_wave(
+        meta: Option<v1::CommandMeta>,
+        wave_id: impl Into<String>,
+        expected_generation: u64,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::SealWave(v1::SealWaveRequest {
+            meta,
+            wave_id: require_nonempty("wave_id", wave_id)?,
+            expected_generation,
+        }))
+    }
+
+    pub fn notify_watcher_parent(
+        meta: Option<v1::CommandMeta>,
+        watcher_id: impl Into<String>,
+        watcher_generation: u64,
+        trigger_key: impl Into<String>,
+        notification_idempotency_key: impl Into<String>,
+        result_ref: Option<v1::Ref>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::NotifyWatcherParent(v1::NotifyWatcherParentRequest {
+            meta,
+            watcher_id: require_nonempty("watcher_id", watcher_id)?,
+            watcher_generation,
+            trigger_key: require_nonempty("trigger_key", trigger_key)?,
+            notification_idempotency_key: require_nonempty(
+                "notification_idempotency_key",
+                notification_idempotency_key,
+            )?,
+            result_ref: result_ref
+                .map(|reference| require_ref_id("result_ref", reference))
+                .transpose()?,
+        }))
+    }
+
+    pub fn declare_resource(
+        meta: Option<v1::CommandMeta>,
+        resource_key: impl Into<String>,
+        capacity: u32,
+    ) -> Result<Self, ClientError> {
+        if capacity == 0 {
+            return Err(ClientError::InvalidArgument(
+                "capacity must be at least 1".into(),
+            ));
+        }
+        Ok(Self::DeclareResource(v1::DeclareResourceRequest {
+            meta,
+            resource_key: require_nonempty("resource_key", resource_key)?,
+            capacity,
+        }))
+    }
+
+    pub fn add_account_source(
+        meta: Option<v1::CommandMeta>,
+        source: v1::AccountSource,
+    ) -> Result<Self, ClientError> {
+        akort_proto::validate_account_source(&source)?;
+        Ok(Self::AddAccountSource(v1::AddAccountSourceRequest {
+            meta,
+            source: Some(source),
+        }))
+    }
+
+    pub fn update_account_source(
+        meta: Option<v1::CommandMeta>,
+        source: v1::AccountSource,
+    ) -> Result<Self, ClientError> {
+        akort_proto::validate_account_source(&source)?;
+        Ok(Self::UpdateAccountSource(v1::UpdateAccountSourceRequest {
+            meta,
+            source: Some(source),
+        }))
+    }
+
+    pub fn remove_account_source(
+        meta: Option<v1::CommandMeta>,
+        source_id: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::RemoveAccountSource(v1::RemoveAccountSourceRequest {
+            meta,
+            source_id: require_nonempty("source_id", source_id)?,
+        }))
+    }
+
+    pub fn reorder_account_sources(
+        meta: Option<v1::CommandMeta>,
+        harness_key: impl Into<String>,
+        source_ids: Vec<String>,
+    ) -> Result<Self, ClientError> {
+        let harness_key = require_nonempty("harness_key", harness_key)?;
+        if source_ids.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "source_ids must not be empty".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(source_ids.len());
+        for id in &source_ids {
+            if id.trim().is_empty() {
+                return Err(ClientError::InvalidArgument(
+                    "source_ids must not contain an empty id".into(),
+                ));
+            }
+            if !seen.insert(id.as_str()) {
+                return Err(ClientError::InvalidArgument(format!(
+                    "source_ids names {id} twice"
+                )));
+            }
+        }
+        Ok(Self::ReorderAccountSources(
+            v1::ReorderAccountSourcesRequest {
+                meta,
+                harness_key,
+                source_ids,
+            },
+        ))
+    }
+
+    pub fn set_model_approval_policy(
+        meta: Option<v1::CommandMeta>,
+        policy: v1::ModelApprovalPolicy,
+    ) -> Result<Self, ClientError> {
+        akort_proto::validate_model_approval_policy(&policy)?;
+        Ok(Self::SetModelApprovalPolicy(
+            v1::SetModelApprovalPolicyRequest {
+                meta,
+                policy: Some(policy),
+            },
+        ))
+    }
+
+    pub fn approve_model(
+        meta: Option<v1::CommandMeta>,
+        request_id: impl Into<String>,
+        binding: v1::ModelApprovalBinding,
+    ) -> Result<Self, ClientError> {
+        let request = v1::ApproveModelRequest {
+            meta,
+            request_id: request_id.into(),
+            binding: Some(binding),
+        };
+        akort_proto::validate_approve_model(&request)?;
+        Ok(Self::ApproveModel(request))
+    }
+
+    pub fn deny_model(
+        meta: Option<v1::CommandMeta>,
+        request_id: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::DenyModel(v1::DenyModelRequest {
+            meta,
+            request_id: require_nonempty("request_id", request_id)?,
+        }))
+    }
+
+    pub fn answer_browser_origin_approval(
+        meta: Option<v1::CommandMeta>,
+        request_id: impl Into<String>,
+        decision: v1::ApprovalDecision,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::AnswerRequest(v1::AnswerRequestRequest {
+            meta,
+            request_id: require_nonempty("request_id", request_id)?,
+            answer: Some(v1::RequestAnswer {
+                answer: Some(v1::request_answer::Answer::Approval(decision as i32)),
+            }),
+        }))
+    }
+
+    pub fn create_thread_read_grant(
+        meta: Option<v1::CommandMeta>,
+        thread_id: impl Into<String>,
+        grantee_id: impl Into<String>,
+        grantee_kind: v1::ThreadReadGranteeKind,
+    ) -> Result<Self, ClientError> {
+        let request = v1::CreateThreadReadGrantRequest {
+            meta,
+            thread_id: thread_id.into(),
+            grantee_id: grantee_id.into(),
+            grantee_kind: Some(grantee_kind as i32),
+        };
+        akort_proto::validate_create_thread_read_grant(&request)?;
+        Ok(Self::CreateThreadReadGrant(request))
+    }
+
+    pub fn revoke_thread_read_grant(
+        meta: Option<v1::CommandMeta>,
+        grant_id: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::RevokeThreadReadGrant(
+            v1::RevokeThreadReadGrantRequest {
+                meta,
+                grant_id: require_nonempty("grant_id", grant_id)?,
+            },
+        ))
+    }
+
+    pub fn adopt_agent(
+        meta: Option<v1::CommandMeta>,
+        agent_id: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::AdoptAgent(v1::AdoptAgentRequest {
+            meta,
+            agent_id: require_nonempty("agent_id", agent_id)?,
+        }))
+    }
+
+    pub fn mark_done_with_attestation(
+        meta: Option<v1::CommandMeta>,
+        attestation: v1::LaneAttestation,
+    ) -> Result<Self, ClientError> {
+        akort_proto::validate_lane_attestation(&attestation)?;
+        Ok(Self::MarkDone(v1::MarkDoneRequest {
+            meta,
+            attestation: Some(attestation),
+        }))
+    }
+
+    pub fn attach_design_path(
+        meta: Option<v1::CommandMeta>,
+        path: impl Into<String>,
+        content_digest: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        let request = v1::AttachDesignRequest {
+            meta,
+            source: Some(v1::attach_design_request::Source::Path(path.into())),
+            content_digest: content_digest.into(),
+        };
+        akort_proto::validate_attach_design(&request)?;
+        Ok(Self::AttachDesign(request))
+    }
+
+    pub fn attach_design_external(
+        meta: Option<v1::CommandMeta>,
+        external_ref: impl Into<String>,
+        content_digest: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        let request = v1::AttachDesignRequest {
+            meta,
+            source: Some(v1::attach_design_request::Source::ExternalRef(
+                external_ref.into(),
+            )),
+            content_digest: content_digest.into(),
+        };
+        akort_proto::validate_attach_design(&request)?;
+        Ok(Self::AttachDesign(request))
+    }
+
+    pub fn approve_design(
+        meta: Option<v1::CommandMeta>,
+        artifact_revision: u64,
+        content_digest: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        let request = v1::ApproveDesignRequest {
+            meta,
+            artifact_revision,
+            content_digest: content_digest.into(),
+        };
+        akort_proto::validate_approve_design(&request)?;
+        Ok(Self::ApproveDesign(request))
+    }
+
+    pub fn revise_design(
+        meta: Option<v1::CommandMeta>,
+        artifact_revision: u64,
+        feedback: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        let request = v1::ReviseDesignRequest {
+            meta,
+            artifact_revision,
+            feedback: feedback.into(),
+        };
+        akort_proto::validate_revise_design(&request)?;
+        Ok(Self::ReviseDesign(request))
+    }
+
+    pub fn waive_design_gate(
+        meta: Option<v1::CommandMeta>,
+        reason: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        let request = v1::WaiveDesignGateRequest {
+            meta,
+            reason: reason.into(),
+        };
+        akort_proto::validate_waive_design_gate(&request)?;
+        Ok(Self::WaiveDesignGate(request))
+    }
+
+    pub fn bind_tab(
+        meta: Option<v1::CommandMeta>,
+        binding: v1::BrowserTabBinding,
+    ) -> Result<Self, ClientError> {
+        let request = v1::BindTabRequest {
+            meta,
+            binding: Some(binding),
+        };
+        akort_proto::validate_bind_tab(&request)?;
+        Ok(Self::BindTab(request))
+    }
+
+    pub fn unbind_tab(
+        meta: Option<v1::CommandMeta>,
+        binding_id: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::UnbindTab(v1::UnbindTabRequest {
+            meta,
+            binding_id: require_nonempty("binding_id", binding_id)?,
+        }))
+    }
+
+    pub fn revoke_bridge_token(
+        meta: Option<v1::CommandMeta>,
+        token_id: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::RevokeBridgeToken(v1::RevokeBridgeTokenRequest {
+            meta,
+            token_id: require_nonempty("token_id", token_id)?,
+        }))
+    }
+
+    pub fn check_for_update(
+        meta: Option<v1::CommandMeta>,
+        manifest_url: Option<String>,
+    ) -> Result<Self, ClientError> {
+        if let Some(url) = manifest_url.as_deref() {
+            if url.is_empty() {
+                return Err(ClientError::InvalidArgument(
+                    "manifest_url must not be empty".into(),
+                ));
+            }
+            if url.len() > akort_proto::MAX_ACCOUNT_BASE_URL_BYTES {
+                return Err(ClientError::InvalidArgument(format!(
+                    "manifest_url longer than {} bytes",
+                    akort_proto::MAX_ACCOUNT_BASE_URL_BYTES
+                )));
+            }
+        }
+        Ok(Self::CheckForUpdate(v1::CheckForUpdateRequest {
+            meta,
+            manifest_url,
+        }))
+    }
+
+    pub fn stage_update(
+        meta: Option<v1::CommandMeta>,
+        version: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::StageUpdate(v1::StageUpdateRequest {
+            meta,
+            version: require_nonempty("version", version)?,
+        }))
+    }
+
+    pub fn apply_update(
+        meta: Option<v1::CommandMeta>,
+        version: impl Into<String>,
+        apply_target: Option<v1::UpdateApplyTarget>,
+        drain_mode: Option<v1::UpdateDrainMode>,
+        grace_secs: Option<u32>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::ApplyUpdate(v1::ApplyUpdateRequest {
+            meta,
+            version: require_nonempty("version", version)?,
+            apply_target: apply_target.map(|value| value as i32),
+            drain_mode: drain_mode.map(|value| value as i32),
+            grace_secs,
+        }))
+    }
+
+    pub fn cancel_update(meta: Option<v1::CommandMeta>, version: Option<String>) -> Self {
+        Self::CancelUpdate(v1::CancelUpdateRequest { meta, version })
+    }
+
+    pub fn set_update_policy(meta: Option<v1::CommandMeta>, policy: v1::UpdatePolicy) -> Self {
+        Self::SetUpdatePolicy(v1::SetUpdatePolicyRequest {
+            meta,
+            policy: Some(policy),
+        })
+    }
+
+    pub fn create_project(
+        meta: Option<v1::CommandMeta>,
+        workspace_ref: v1::Ref,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::CreateProject(v1::CreateProjectRequest {
+            meta,
+            workspace_ref: Some(require_ref_id("workspace_ref", workspace_ref)?),
+        }))
+    }
+
+    pub fn preview_import(
+        meta: Option<v1::CommandMeta>,
+        source_ref: v1::Ref,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::PreviewImport(v1::PreviewImportRequest {
+            meta,
+            source_ref: Some(require_ref_id("source_ref", source_ref)?),
+        }))
+    }
+
+    pub fn stage_import(
+        meta: Option<v1::CommandMeta>,
+        manifest_ref: v1::Ref,
+        duplicate_policy: v1::DuplicatePolicy,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::StageImport(v1::StageImportRequest {
+            meta,
+            manifest_ref: Some(require_ref_kind(
+                "manifest_ref",
+                manifest_ref,
+                &["imports"],
+            )?),
+            duplicate_policy: Some(duplicate_policy as i32),
+        }))
+    }
+
+    pub fn commit_import(
+        meta: Option<v1::CommandMeta>,
+        manifest_ref: v1::Ref,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::CommitImport(v1::CommitImportRequest {
+            meta,
+            manifest_ref: Some(require_ref_kind(
+                "manifest_ref",
+                manifest_ref,
+                &["imports"],
+            )?),
+        }))
+    }
+
+    pub fn cancel_import(
+        meta: Option<v1::CommandMeta>,
+        manifest_ref: v1::Ref,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::CancelImport(v1::CancelImportRequest {
+            meta,
+            manifest_ref: Some(require_ref_kind(
+                "manifest_ref",
+                manifest_ref,
+                &["imports"],
+            )?),
+        }))
+    }
+
+    pub fn remove_import(
+        meta: Option<v1::CommandMeta>,
+        copy_ref: v1::Ref,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::RemoveImport(v1::RemoveImportRequest {
+            meta,
+            copy_ref: Some(require_ref_kind(
+                "copy_ref",
+                copy_ref,
+                &["projects", "threads"],
+            )?),
+        }))
+    }
+
+    pub fn unlink_pr(meta: Option<v1::CommandMeta>) -> Result<Self, ClientError> {
+        require_meta_entity_id(&meta)?;
+        Ok(Self::UnlinkPr(v1::UnlinkPrRequest { meta }))
+    }
+
+    pub fn withdraw_merge(
+        meta: Option<v1::CommandMeta>,
+        head_sha: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        require_meta_entity_id(&meta)?;
+        Ok(Self::WithdrawMerge(v1::WithdrawMergeRequest {
+            meta,
+            head_sha: require_nonempty("head_sha", head_sha)?,
+        }))
+    }
+
+    pub fn generate_guide(
+        meta: Option<v1::CommandMeta>,
+        head_sha: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        let head_sha = require_nonempty("head_sha", head_sha)?;
+        akort_proto::validate_git_sha("head_sha", &head_sha)?;
+        Ok(Self::GenerateGuide(v1::GenerateGuideRequest {
+            meta,
+            head_sha,
+        }))
+    }
+
     /// The request identity: `meta.client_request_id`, or `idempotency_key` for keyed envelopes.
     pub fn client_request_id(&self) -> &str {
         match self {
@@ -208,5 +834,457 @@ impl Command {
                 | Self::WatchPr(_)
                 | Self::ArchiveMission(_)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta() -> Option<v1::CommandMeta> {
+        Some(v1::CommandMeta {
+            expected_revision: 3,
+            ..Default::default()
+        })
+    }
+
+    fn entity_meta(entity_id: &str) -> Option<v1::CommandMeta> {
+        Some(v1::CommandMeta {
+            expected_revision: 3,
+            target: Some(v1::Target {
+                environment_id: "env-1".into(),
+                entity_id: Some(entity_id.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    fn digest() -> String {
+        "a".repeat(64)
+    }
+
+    fn git_sha() -> String {
+        "b".repeat(40)
+    }
+
+    fn assert_round_trip(command: Command) {
+        let method = command.method();
+        let path = command.grpc_path();
+        assert!(path.starts_with("/akort.v1."), "{method} -> {path}");
+        let encoded = command.encode();
+        let decoded = Command::decode(method, &encoded).expect("decode");
+        assert_eq!(decoded, command);
+        assert_eq!(decoded.method(), method);
+        assert_eq!(decoded.grpc_path(), path);
+        let mut bound = command.clone();
+        let id = bound.bind("env-1", "dev-1");
+        assert!(!id.is_empty());
+        let bound_meta = bound.meta().expect("envelope command meta");
+        assert_eq!(bound_meta.client_request_id, id);
+        assert_eq!(bound_meta.device_id, "dev-1");
+        assert_eq!(
+            bound_meta
+                .target
+                .as_ref()
+                .map(|t| t.environment_id.as_str()),
+            Some("env-1")
+        );
+        assert_eq!(Command::decode(method, &bound.encode()).unwrap(), bound);
+    }
+
+    fn valid_account_source() -> v1::AccountSource {
+        v1::AccountSource {
+            kind: Some(v1::AccountSourceKind::Custom as i32),
+            refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
+            harness_key: "claude".into(),
+            upstream_identity: "acct-1".into(),
+            base_url: Some("https://api.example.com".into()),
+            generation: 1,
+            ..Default::default()
+        }
+    }
+
+    fn valid_policy() -> v1::ModelApprovalPolicy {
+        v1::ModelApprovalPolicy {
+            role_key: "probe".into(),
+            model_key: "model".into(),
+            require_owner_approval: true,
+            min_remaining_quota_pct: Some(50),
+            policy_revision: 1,
+        }
+    }
+
+    fn valid_binding() -> v1::ModelApprovalBinding {
+        v1::ModelApprovalBinding {
+            route_spec: "route".into(),
+            selected_model: "model".into(),
+            reasoning_effort: "high".into(),
+            account_id: "acct-1".into(),
+            account_generation: 1,
+            policy_revision: 1,
+            role_key: "probe".into(),
+        }
+    }
+
+    fn valid_tab_binding() -> v1::BrowserTabBinding {
+        v1::BrowserTabBinding {
+            attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
+            external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
+            ..Default::default()
+        }
+    }
+
+    fn valid_attestation() -> v1::LaneAttestation {
+        v1::LaneAttestation {
+            head_sha: git_sha(),
+            ..Default::default()
+        }
+    }
+
+    fn workspace_ref() -> v1::Ref {
+        v1::Ref {
+            kind: "workspace".into(),
+            id: "workspace-1".into(),
+            ..Default::default()
+        }
+    }
+
+    fn import_ref() -> v1::Ref {
+        v1::Ref {
+            kind: "imports".into(),
+            id: "import-1".into(),
+            ..Default::default()
+        }
+    }
+
+    fn copy_ref(kind: &str) -> v1::Ref {
+        v1::Ref {
+            kind: kind.into(),
+            id: "copy-1".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn every_receipt_rpc_has_a_command_variant_and_path() {
+        let mut receipts = 0;
+        macro_rules! check {
+            ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+                $($(
+                    if stringify!($resp) == "Receipt" {
+                        let command = Command::decode(stringify!($method), &[])
+                            .unwrap_or_else(|| panic!("missing Command for {}", stringify!($method)));
+                        assert_eq!(command.method(), stringify!($method));
+                        let path = command.grpc_path();
+                        assert!(path.starts_with("/akort.v1."), "unexpected path {path} for {}", stringify!($method));
+                        assert_eq!(
+                            crate::client::grpc_path(stringify!($method)).as_deref(),
+                            Some(path.as_str())
+                        );
+                        receipts += 1;
+                    }
+                )*)*
+            };
+        }
+        crate::client::for_each_unary_rpc!(check);
+        assert_eq!(receipts, 100);
+    }
+
+    #[test]
+    fn wave4_commands_round_trip_and_bind() {
+        let commands = vec![
+            Command::create_thread_read_grant(
+                meta(),
+                "thread-1",
+                "agent-1",
+                v1::ThreadReadGranteeKind::Agent,
+            )
+            .unwrap(),
+            Command::revoke_thread_read_grant(meta(), "grant-1").unwrap(),
+            Command::open_wave(
+                meta(),
+                "wave-1",
+                "parent-1",
+                Some(v1::WaveRule::All),
+                Some(2),
+                Some(v1::WaveFailurePolicy::FailFast),
+            )
+            .unwrap(),
+            Command::seal_wave(meta(), "wave-1", 1).unwrap(),
+            Command::notify_watcher_parent(
+                meta(),
+                "watcher-1",
+                2,
+                "trigger-1",
+                "notify-1",
+                Some(import_ref()),
+            )
+            .unwrap(),
+            Command::update_scope(
+                meta(),
+                3,
+                v1::LeadScopePatch {
+                    objective: Some("ship it".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            Command::adopt_agent(meta(), "agent-1").unwrap(),
+            Command::attach_design_path(meta(), "designs/flow.akort.design.json", digest())
+                .unwrap(),
+            Command::attach_design_external(meta(), "fig://flow", digest()).unwrap(),
+            Command::approve_design(meta(), 1, digest()).unwrap(),
+            Command::revise_design(meta(), 1, "tighten layout").unwrap(),
+            Command::waive_design_gate(meta(), "owner waiver").unwrap(),
+            Command::set_model_approval_policy(meta(), valid_policy()).unwrap(),
+            Command::approve_model(meta(), "req-1", valid_binding()).unwrap(),
+            Command::deny_model(meta(), "req-1").unwrap(),
+            Command::add_account_source(meta(), valid_account_source()).unwrap(),
+            Command::update_account_source(meta(), valid_account_source()).unwrap(),
+            Command::remove_account_source(meta(), "source-1").unwrap(),
+            Command::reorder_account_sources(meta(), "claude", vec!["source-1".into()]).unwrap(),
+            Command::declare_resource(meta(), "gpu", 2).unwrap(),
+            Command::bind_tab(meta(), valid_tab_binding()).unwrap(),
+            Command::unbind_tab(meta(), "binding-1").unwrap(),
+            Command::revoke_bridge_token(meta(), "token-1").unwrap(),
+            Command::check_for_update(meta(), Some("https://updates.example.com".into())).unwrap(),
+            Command::stage_update(meta(), "1.2.3").unwrap(),
+            Command::apply_update(
+                meta(),
+                "1.2.3",
+                Some(v1::UpdateApplyTarget::Daemon),
+                Some(v1::UpdateDrainMode::HibernateNow),
+                Some(30),
+            )
+            .unwrap(),
+            Command::cancel_update(meta(), Some("1.2.3".into())),
+            Command::set_update_policy(meta(), v1::UpdatePolicy::default()),
+        ];
+        assert_eq!(commands.len(), 28);
+        for command in commands {
+            assert_round_trip(command);
+        }
+        let waived = Command::waive_design_gate(meta(), "owner waiver").unwrap();
+        assert!(waived.meta().is_some());
+    }
+
+    #[test]
+    fn wave4_builders_cover_existing_variants_and_reject_bad_inputs() {
+        assert_round_trip(
+            Command::mark_done_with_attestation(meta(), valid_attestation()).unwrap(),
+        );
+        assert_round_trip(
+            Command::answer_browser_origin_approval(
+                meta(),
+                "req-1",
+                v1::ApprovalDecision::AllowOnce,
+            )
+            .unwrap(),
+        );
+        assert_round_trip(Command::preview_import(meta(), import_ref()).unwrap());
+        assert_round_trip(
+            Command::stage_import(meta(), import_ref(), v1::DuplicatePolicy::Skip).unwrap(),
+        );
+        assert_round_trip(Command::commit_import(meta(), import_ref()).unwrap());
+        assert_round_trip(Command::cancel_import(meta(), import_ref()).unwrap());
+        assert_round_trip(Command::remove_import(meta(), copy_ref("projects")).unwrap());
+        assert_round_trip(Command::remove_import(meta(), copy_ref("threads")).unwrap());
+        assert_round_trip(Command::unlink_pr(entity_meta("pr-1")).unwrap());
+        assert_round_trip(Command::withdraw_merge(entity_meta("pr-1"), git_sha()).unwrap());
+        assert_round_trip(Command::create_project(meta(), workspace_ref()).unwrap());
+        assert_round_trip(Command::generate_guide(meta(), git_sha()).unwrap());
+        assert!(Command::generate_guide(meta(), "").is_err());
+        assert!(Command::generate_guide(meta(), "   ").is_err());
+        let answer =
+            Command::answer_browser_origin_approval(meta(), "req-1", v1::ApprovalDecision::Deny)
+                .unwrap();
+        assert_eq!(answer.method(), "answer_request");
+
+        let bad_source = v1::AccountSource {
+            harness_key: "unknown".into(),
+            ..Default::default()
+        };
+        assert!(Command::add_account_source(meta(), bad_source.clone()).is_err());
+        assert!(Command::update_account_source(meta(), bad_source).is_err());
+        assert!(Command::remove_account_source(meta(), "  ").is_err());
+        assert!(Command::reorder_account_sources(meta(), "", vec!["a".into()]).is_err());
+        assert!(Command::reorder_account_sources(meta(), "claude", vec![]).is_err());
+        assert!(
+            Command::reorder_account_sources(meta(), "claude", vec!["a".into(), "a".into()])
+                .is_err()
+        );
+        assert!(
+            Command::reorder_account_sources(meta(), "claude", vec!["a".into(), " ".into()])
+                .is_err()
+        );
+        assert!(
+            Command::set_model_approval_policy(meta(), v1::ModelApprovalPolicy::default()).is_err()
+        );
+        assert!(Command::approve_model(meta(), "", valid_binding()).is_err());
+        assert!(
+            Command::approve_model(meta(), "req-1", v1::ModelApprovalBinding::default()).is_err()
+        );
+        assert!(Command::deny_model(meta(), " ").is_err());
+        assert!(
+            Command::answer_browser_origin_approval(meta(), "", v1::ApprovalDecision::AllowOnce)
+                .is_err()
+        );
+        assert!(
+            Command::create_thread_read_grant(
+                meta(),
+                "",
+                "agent",
+                v1::ThreadReadGranteeKind::Agent
+            )
+            .is_err()
+        );
+        assert!(Command::revoke_thread_read_grant(meta(), "").is_err());
+        assert!(Command::adopt_agent(meta(), "").is_err());
+        assert!(Command::attach_design_path(meta(), "designs/flow.json", digest()).is_err());
+        assert!(
+            Command::attach_design_path(meta(), "designs/flow.akort.design.json", "bad").is_err()
+        );
+        assert!(Command::attach_design_external(meta(), "", digest()).is_err());
+        assert!(Command::approve_design(meta(), 0, digest()).is_err());
+        assert!(Command::approve_design(meta(), 1, "bad").is_err());
+        assert!(Command::revise_design(meta(), 0, "feedback").is_err());
+        assert!(Command::waive_design_gate(meta(), "").is_err());
+        assert!(Command::waive_design_gate(meta(), "x".repeat(1025)).is_err());
+        assert!(Command::bind_tab(meta(), v1::BrowserTabBinding::default()).is_err());
+        assert!(Command::unbind_tab(meta(), "").is_err());
+        assert!(Command::revoke_bridge_token(meta(), "").is_err());
+        assert!(Command::check_for_update(meta(), Some(String::new())).is_err());
+        assert!(
+            Command::check_for_update(
+                meta(),
+                Some(format!(
+                    "https://x/{}",
+                    "a".repeat(akort_proto::MAX_ACCOUNT_BASE_URL_BYTES)
+                ))
+            )
+            .is_err()
+        );
+        assert!(Command::stage_update(meta(), "").is_err());
+        assert!(Command::apply_update(meta(), " ", None, None, None).is_err());
+        assert!(Command::open_wave(meta(), "", "", None, None, None).is_err());
+        assert!(Command::open_wave(meta(), "", "parent", None, Some(0), None).is_err());
+        assert!(Command::seal_wave(meta(), "", 1).is_err());
+        assert!(Command::notify_watcher_parent(meta(), "", 1, "t", "n", None).is_err());
+        assert!(Command::declare_resource(meta(), "gpu", 0).is_err());
+        assert!(Command::declare_resource(meta(), " ", 1).is_err());
+        assert!(
+            Command::mark_done_with_attestation(meta(), v1::LaneAttestation::default()).is_err()
+        );
+        let empty_ref = v1::Ref::default();
+        assert!(Command::preview_import(meta(), empty_ref.clone()).is_err());
+        assert!(
+            Command::stage_import(meta(), empty_ref.clone(), v1::DuplicatePolicy::Skip).is_err()
+        );
+        assert!(Command::commit_import(meta(), empty_ref.clone()).is_err());
+        assert!(Command::cancel_import(meta(), empty_ref.clone()).is_err());
+        assert!(Command::remove_import(meta(), empty_ref).is_err());
+        let wrong_kind_import = v1::Ref {
+            kind: "projects".into(),
+            id: "import-1".into(),
+            ..Default::default()
+        };
+        assert!(
+            Command::stage_import(meta(), wrong_kind_import.clone(), v1::DuplicatePolicy::Skip)
+                .is_err()
+        );
+        assert!(Command::commit_import(meta(), wrong_kind_import.clone()).is_err());
+        assert!(Command::cancel_import(meta(), wrong_kind_import).is_err());
+        let wrong_kind_copy = v1::Ref {
+            kind: "imports".into(),
+            id: "copy-1".into(),
+            ..Default::default()
+        };
+        assert!(Command::remove_import(meta(), wrong_kind_copy).is_err());
+        let empty_id_copy = v1::Ref {
+            kind: "projects".into(),
+            id: "  ".into(),
+            ..Default::default()
+        };
+        assert!(Command::remove_import(meta(), empty_id_copy).is_err());
+        assert!(Command::unlink_pr(None).is_err());
+        assert!(Command::unlink_pr(meta()).is_err());
+        assert!(
+            Command::unlink_pr(Some(v1::CommandMeta {
+                target: Some(v1::Target {
+                    entity_id: Some(" ".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .is_err()
+        );
+        assert!(Command::withdraw_merge(entity_meta("pr-1"), "").is_err());
+        assert!(Command::withdraw_merge(entity_meta("pr-1"), " ").is_err());
+        assert!(Command::withdraw_merge(meta(), git_sha()).is_err());
+        assert!(Command::withdraw_merge(None, git_sha()).is_err());
+        assert!(Command::generate_guide(meta(), "not-a-sha").is_err());
+        assert!(Command::generate_guide(meta(), "").is_err());
+        assert!(Command::generate_guide(meta(), "   ").is_err());
+        assert!(Command::generate_guide(meta(), git_sha().to_uppercase()).is_err());
+        assert!(Command::create_project(meta(), workspace_ref()).is_ok());
+        assert!(
+            Command::create_project(
+                meta(),
+                v1::Ref {
+                    kind: "workspace".into(),
+                    id: String::new(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            Command::create_project(
+                meta(),
+                v1::Ref {
+                    kind: "workspace".into(),
+                    id: "   ".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        let mut patch = v1::LeadScopePatch {
+            clear_plan_node_id: true,
+            plan_node_id: Some("node-1".into()),
+            ..Default::default()
+        };
+        assert!(Command::update_scope(meta(), 0, patch.clone()).is_err());
+        patch.clear_plan_node_id = false;
+        patch.plan_node_id = Some(" ".into());
+        assert!(Command::update_scope(meta(), 0, patch.clone()).is_err());
+        patch.plan_node_id = Some("node-1".into());
+        assert!(Command::update_scope(meta(), 0, patch).is_ok());
+        assert!(Command::update_scope(meta(), 0, v1::LeadScopePatch::default()).is_ok());
+    }
+
+    #[test]
+    fn wave4_destructive_commands_are_not_resend_eligible() {
+        for command in [
+            Command::apply_update(meta(), "1.2.3", None, None, None).unwrap(),
+            Command::stage_update(meta(), "1.2.3").unwrap(),
+            Command::adopt_agent(meta(), "agent-1").unwrap(),
+            Command::bind_tab(meta(), valid_tab_binding()).unwrap(),
+            Command::add_account_source(meta(), valid_account_source()).unwrap(),
+            Command::create_thread_read_grant(
+                meta(),
+                "thread-1",
+                "agent-1",
+                v1::ThreadReadGranteeKind::Agent,
+            )
+            .unwrap(),
+            Command::approve_model(meta(), "req-1", valid_binding()).unwrap(),
+            Command::deny_model(meta(), "req-1").unwrap(),
+            Command::revoke_thread_read_grant(meta(), "grant-1").unwrap(),
+            Command::remove_account_source(meta(), "source-1").unwrap(),
+        ] {
+            assert!(!command.resend_eligible(), "{}", command.method());
+        }
     }
 }

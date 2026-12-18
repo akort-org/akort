@@ -324,6 +324,151 @@ macro_rules! for_each_unary_rpc {
 }
 pub(crate) use for_each_unary_rpc;
 
+pub fn fetch_artifact_request(
+    target: v1::Target,
+    artifact_id: impl Into<String>,
+    expected_sha256: impl Into<String>,
+    offset: u64,
+) -> Result<v1::FetchArtifactRequest, ClientError> {
+    if offset > 0 {
+        return Err(ClientError::InvalidArgument(
+            "fetch_artifact requires offset == 0; resumed fetches require retained prefix verification"
+                .into(),
+        ));
+    }
+    let artifact_id = crate::command::require_nonempty("artifact_id", artifact_id)?;
+    let expected_sha256 = expected_sha256.into();
+    akort_proto::validate_sha256("expected_sha256", &expected_sha256)?;
+    Ok(v1::FetchArtifactRequest {
+        target: Some(target),
+        artifact_id,
+        expected_sha256,
+        offset,
+    })
+}
+
+pub fn list_transcript_bounded_request(
+    window: v1::Window,
+    bounds: v1::TranscriptReadBounds,
+) -> Result<v1::ListTranscriptRequest, ClientError> {
+    let target = window.target.as_ref();
+    let thread_id = target
+        .and_then(|t| t.thread_id.as_deref())
+        .filter(|id| !id.trim().is_empty());
+    let entity_id = target
+        .and_then(|t| t.entity_id.as_deref())
+        .filter(|id| !id.trim().is_empty());
+    if thread_id.is_some() == entity_id.is_some() {
+        return Err(ClientError::InvalidArgument(
+            "exactly one non-empty window.target.thread_id or window.target.entity_id is required"
+                .into(),
+        ));
+    }
+    akort_proto::validate_transcript_read(&bounds)?;
+    Ok(v1::ListTranscriptRequest {
+        window: Some(window),
+        bounds: Some(bounds),
+    })
+}
+
+pub fn mint_bridge_token_request(
+    meta: Option<v1::CommandMeta>,
+    profile_id: impl Into<String>,
+    ttl_secs: Option<u32>,
+) -> Result<v1::MintBridgeTokenRequest, ClientError> {
+    if ttl_secs == Some(0) {
+        return Err(ClientError::InvalidArgument(
+            "ttl_secs must be at least 1".into(),
+        ));
+    }
+    Ok(v1::MintBridgeTokenRequest {
+        meta,
+        profile_id: crate::command::require_nonempty("profile_id", profile_id)?,
+        ttl_secs,
+    })
+}
+
+pub fn invoke_browser_tool_request(
+    target: v1::Target,
+    call_id: impl Into<String>,
+    tool: v1::BrowserTool,
+    binding: v1::BrowserTabBinding,
+    arguments_json: impl Into<String>,
+) -> Result<v1::BrowserToolRequest, ClientError> {
+    let call_id = crate::command::require_nonempty("call_id", call_id)?;
+    akort_proto::validate_bind_tab(&v1::BindTabRequest {
+        meta: None,
+        binding: Some(binding.clone()),
+    })?;
+    Ok(v1::BrowserToolRequest {
+        target: Some(target),
+        call_id,
+        tool: Some(tool as i32),
+        binding: Some(binding),
+        arguments_json: arguments_json.into(),
+    })
+}
+
+pub fn get_update_status_request(target: v1::Target) -> v1::GetUpdateStatusRequest {
+    v1::GetUpdateStatusRequest {
+        target: Some(target),
+    }
+}
+
+pub fn get_model_approval_policy_request(
+    target: v1::Target,
+    role_key: impl Into<String>,
+    model_key: impl Into<String>,
+) -> Result<v1::GetModelApprovalPolicyRequest, ClientError> {
+    Ok(v1::GetModelApprovalPolicyRequest {
+        target: Some(target),
+        role_key: crate::command::require_nonempty("role_key", role_key)?,
+        model_key: crate::command::require_nonempty("model_key", model_key)?,
+    })
+}
+
+pub fn list_review_guide_request(
+    window: v1::Window,
+    pr_id: impl Into<String>,
+) -> Result<v1::ListReviewGuideRequest, ClientError> {
+    Ok(v1::ListReviewGuideRequest {
+        window: Some(window),
+        pr_id: crate::command::require_nonempty("pr_id", pr_id)?,
+    })
+}
+
+pub fn list_import_items_request(
+    window: v1::Window,
+    manifest_ref: v1::Ref,
+) -> Result<v1::ListImportItemsRequest, ClientError> {
+    Ok(v1::ListImportItemsRequest {
+        window: Some(window),
+        manifest_ref: Some(crate::command::require_ref_kind(
+            "manifest_ref",
+            manifest_ref,
+            &["imports"],
+        )?),
+    })
+}
+
+pub fn list_account_sources_request(window: v1::Window) -> v1::ListAccountSourcesRequest {
+    v1::ListAccountSourcesRequest {
+        window: Some(window),
+    }
+}
+
+pub fn list_thread_read_grants_request(window: v1::Window) -> v1::ListThreadReadGrantsRequest {
+    v1::ListThreadReadGrantsRequest {
+        window: Some(window),
+    }
+}
+
+pub fn list_tab_bindings_request(window: v1::Window) -> v1::ListTabBindingsRequest {
+    v1::ListTabBindingsRequest {
+        window: Some(window),
+    }
+}
+
 fn pascal_case(snake: &str) -> String {
     snake
         .split('_')
@@ -566,6 +711,208 @@ mod tests {
         assert!(
             forwardable >= 30,
             "only {forwardable} forwardable commands matched"
+        );
+    }
+
+    fn digest() -> String {
+        "a".repeat(64)
+    }
+
+    fn target() -> v1::Target {
+        v1::Target {
+            environment_id: "env-1".into(),
+            ..Default::default()
+        }
+    }
+
+    fn valid_binding() -> v1::BrowserTabBinding {
+        v1::BrowserTabBinding {
+            attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
+            external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
+            ..Default::default()
+        }
+    }
+
+    fn import_ref() -> v1::Ref {
+        v1::Ref {
+            kind: "imports".into(),
+            id: "import-1".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn wave4_request_builders_validate_their_inputs() {
+        let fetch = fetch_artifact_request(target(), "artifact-1", digest(), 0).unwrap();
+        assert_eq!(fetch.artifact_id, "artifact-1");
+        assert_eq!(fetch.expected_sha256, digest());
+        assert_eq!(fetch.offset, 0);
+        assert!(matches!(
+            fetch_artifact_request(target(), "artifact-1", digest(), 7),
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            fetch_artifact_request(target(), "", digest(), 0),
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            fetch_artifact_request(target(), "artifact-1", "bad", 0),
+            Err(ClientError::InvalidArgument(_))
+        ));
+
+        let window = v1::Window::default();
+        let thread_window = v1::Window {
+            target: Some(v1::Target {
+                thread_id: Some("thread-1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let entity_window = v1::Window {
+            target: Some(v1::Target {
+                entity_id: Some("agent-1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let both_window = v1::Window {
+            target: Some(v1::Target {
+                thread_id: Some("thread-1".into()),
+                entity_id: Some("agent-1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let empty_thread_window = v1::Window {
+            target: Some(v1::Target {
+                thread_id: Some("  ".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let valid_bounds = || v1::TranscriptReadBounds {
+            start: Some(v1::transcript_read_bounds::Start::Tail(2)),
+            max_tokens: Some(100),
+            max_items: Some(10),
+        };
+        let bounded = list_transcript_bounded_request(thread_window, valid_bounds()).unwrap();
+        assert_eq!(bounded.bounds.unwrap().max_items, Some(10));
+        assert!(list_transcript_bounded_request(entity_window, valid_bounds()).is_ok());
+        assert!(list_transcript_bounded_request(window.clone(), valid_bounds()).is_err());
+        assert!(list_transcript_bounded_request(both_window, valid_bounds()).is_err());
+        assert!(list_transcript_bounded_request(empty_thread_window, valid_bounds()).is_err());
+        assert!(
+            list_transcript_bounded_request(
+                v1::Window {
+                    target: Some(v1::Target {
+                        thread_id: Some("thread-1".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                v1::TranscriptReadBounds {
+                    max_items: Some(akort_proto::MAX_TRANSCRIPT_READ_ITEMS + 1),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            list_transcript_bounded_request(
+                v1::Window {
+                    target: Some(v1::Target {
+                        thread_id: Some("thread-1".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                v1::TranscriptReadBounds {
+                    max_tokens: Some(0),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+
+        let minted = mint_bridge_token_request(None, "profile-1", Some(60)).unwrap();
+        assert_eq!(minted.profile_id, "profile-1");
+        assert_eq!(minted.ttl_secs, Some(60));
+        assert!(mint_bridge_token_request(None, " ", None).is_err());
+        assert!(mint_bridge_token_request(None, "profile-1", Some(0)).is_err());
+
+        let tool = invoke_browser_tool_request(
+            target(),
+            "call-1",
+            v1::BrowserTool::ReadPage,
+            valid_binding(),
+            "{}",
+        )
+        .unwrap();
+        assert_eq!(tool.call_id, "call-1");
+        assert_eq!(tool.tool, Some(v1::BrowserTool::ReadPage as i32));
+        assert!(tool.binding.is_some());
+        assert!(
+            invoke_browser_tool_request(
+                target(),
+                "",
+                v1::BrowserTool::ReadPage,
+                valid_binding(),
+                "{}"
+            )
+            .is_err()
+        );
+        assert!(
+            invoke_browser_tool_request(
+                target(),
+                "call-1",
+                v1::BrowserTool::ReadPage,
+                v1::BrowserTabBinding::default(),
+                "{}"
+            )
+            .is_err()
+        );
+
+        assert_eq!(get_update_status_request(target()).target, Some(target()));
+        assert!(get_model_approval_policy_request(target(), "role", "model").is_ok());
+        assert!(get_model_approval_policy_request(target(), "", "model").is_err());
+        assert!(get_model_approval_policy_request(target(), "role", " ").is_err());
+        assert!(list_review_guide_request(window.clone(), "pr-1").is_ok());
+        assert!(list_review_guide_request(window.clone(), "").is_err());
+        assert!(list_import_items_request(window.clone(), import_ref()).is_ok());
+        assert!(list_import_items_request(window.clone(), v1::Ref::default()).is_err());
+        assert!(
+            list_import_items_request(
+                window.clone(),
+                v1::Ref {
+                    kind: "projects".into(),
+                    id: "import-1".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            list_import_items_request(
+                window.clone(),
+                v1::Ref {
+                    kind: "imports".into(),
+                    id: "  ".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(
+            list_account_sources_request(window.clone()).window,
+            Some(window.clone())
+        );
+        assert_eq!(
+            list_thread_read_grants_request(window.clone()).window,
+            Some(window.clone())
+        );
+        assert_eq!(
+            list_tab_bindings_request(window.clone()).window,
+            Some(window)
         );
     }
 }
