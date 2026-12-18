@@ -243,6 +243,19 @@ impl Actor {
             },
         }
     }
+
+    pub fn bridge(token_id: impl Into<String>, profile_id: impl Into<String>) -> Self {
+        let token_id = token_id.into();
+        let id = authz::bridge_device_id(&token_id);
+        Self {
+            principal: id.clone(),
+            device: id,
+            kind: ActorKind::Bridge {
+                token_id,
+                profile_id: profile_id.into(),
+            },
+        }
+    }
 }
 
 pub struct CommandIdentity {
@@ -714,9 +727,10 @@ commands! {
     UpdateAccountSourceRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("UpdateAccountSourceRequest"), redact source, validate admit::update_account_source, admit crate::routing::accounts::admit_update_account_source => crate::routing::accounts::update_account_source;
     RemoveAccountSourceRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("RemoveAccountSourceRequest"), admit crate::routing::accounts::admit_remove_account_source => crate::routing::accounts::remove_account_source;
     ReorderAccountSourcesRequest => crate::routing::accounts::reorder_account_sources, auth |_r, _id| CommandAction::OwnerOnly("ReorderAccountSourcesRequest");
-    BindTabRequest => requires_admission, validate admit::bind_tab, admit crate::browser::admit_bind_tab => crate::browser::bind_tab;
-    UnbindTabRequest => requires_admission, admit crate::browser::admit_unbind_tab => crate::browser::unbind_tab;
-    RevokeBridgeTokenRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("RevokeBridgeTokenRequest"), admit crate::ipc::admit_revoke_bridge_token => crate::ipc::revoke_bridge_token;
+    BindTabRequest => requires_admission, auth |_r, _id| CommandAction::BrowserBinding("BindTabRequest"), validate admit::bind_tab, admit crate::browser::admit_bind_tab => crate::browser::bind_tab;
+    UnbindTabRequest => requires_admission, auth |_r, _id| CommandAction::BrowserBinding("UnbindTabRequest"), admit crate::browser::admit_unbind_tab => crate::browser::unbind_tab;
+    RevokeBridgeTokenRequest => crate::ipc::revoke_bridge_token, auth |_r, _id| CommandAction::OwnerOnly("RevokeBridgeTokenRequest");
+    MintBridgeTokenRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("MintBridgeTokenRequest"), validate crate::ipc::validate_mint_bridge_token, admit crate::ipc::admit_mint_bridge_token => crate::ipc::mint_bridge_token_tx;
 
     CheckForUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CheckForUpdateRequest"), redact manifest_url, admit crate::updater::control::admit_check_for_update => crate::updater::control::check_for_update;
     StageUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("StageUpdateRequest"), admit crate::updater::control::admit_stage_update => crate::updater::control::stage_update;
@@ -782,8 +796,8 @@ fn read_viewer<'a>(sql: &rusqlite::Connection, actor: &'a Actor) -> authz::Viewe
 }
 
 /// Normalizes `target`'s node selector (`node_id` / `entity_id`, which must agree) in place and
-/// returns the `ReadScope::Plan` bound to exactly that selector, so authz and query never diverge.
-pub(crate) fn canonical_plan_read_scope(target: &mut v1::Target) -> Result<ReadScope, Status> {
+/// returns the `ReadScope::Browser` bound to exactly that selector, so authz and query never diverge.
+pub(crate) fn canonical_browser_read_scope(target: &mut v1::Target) -> Result<ReadScope, Status> {
     let node = target.node_id.as_deref().filter(|id| !id.is_empty());
     let entity = target.entity_id.as_deref().filter(|id| !id.is_empty());
     let node_id = match (node, entity) {
@@ -798,7 +812,7 @@ pub(crate) fn canonical_plan_read_scope(target: &mut v1::Target) -> Result<ReadS
     target.mission_id = target.mission_id.take().filter(|id| !id.is_empty());
     target.node_id.clone_from(&node_id);
     target.entity_id.clone_from(&node_id);
-    Ok(ReadScope::Plan {
+    Ok(ReadScope::Browser {
         mission_id: target.mission_id.clone(),
         node_id,
     })
@@ -831,6 +845,48 @@ pub struct AkortDaemon {
     mesh_work_root: Option<PathBuf>,
     workspaces: Option<Arc<crate::harness::workspace::WorkspaceResolver>>,
     verify: plan_engine::verify::VerifyConfig,
+    /// Serializes bridge mints so `reconcile_bridge_token_files` never sweeps a concurrent mint's pending secret.
+    bridge_mint: Arc<tokio::sync::Mutex<()>>,
+    /// Keeps the verified state directory pinned for the daemon's lifetime.
+    _state_dir_pin: Option<crate::ipc::VerifiedDir>,
+    #[cfg(test)]
+    enqueue_probe: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+/// Holds the bridge-mint lock until `bridge.token` is reconciled, even when the minting future is dropped.
+struct BridgeMintLock {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    state_dir: PathBuf,
+    db_path: PathBuf,
+}
+
+impl BridgeMintLock {
+    fn reconcile(mut self) -> Result<(), DaemonError> {
+        let result = reconcile_bridge_files_at(&self.state_dir, &self.db_path);
+        self.guard = None;
+        result
+    }
+}
+
+impl Drop for BridgeMintLock {
+    fn drop(&mut self) {
+        if self.guard.is_some()
+            && let Err(error) = reconcile_bridge_files_at(&self.state_dir, &self.db_path)
+        {
+            tracing::warn!(%error, "bridge token reconcile after an abandoned mint failed");
+        }
+    }
+}
+
+/// Promotes the ledger's active bridge token file and sweeps every other pending secret.
+fn reconcile_bridge_files_at(state_dir: &Path, db_path: &Path) -> Result<(), DaemonError> {
+    let reader = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let active_token_id = crate::ipc::current_active_bridge_token_id(&reader)?;
+    drop(reader);
+    crate::ipc::reconcile_bridge_token_files(state_dir, active_token_id.as_deref())
 }
 
 /// Contained git refuses sandbox paths that overlap the state dir, so the work root never may.
@@ -873,15 +929,7 @@ fn mint_session_token() -> Result<Zeroizing<String>, DaemonError> {
 }
 
 fn acquire_state_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
-    let lock_path = state_dir.join(LOCK_FILE);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(&lock_path)?;
+    let file = crate::ipc::open_private_lock_file(state_dir, LOCK_FILE)?;
     // A child forked by this process keeps a dup of a released lock fd until its exec closes it.
     let deadline = std::time::Instant::now() + STATE_LOCK_WAIT;
     let mut backoff = std::time::Duration::from_millis(5);
@@ -941,33 +989,6 @@ fn record_store_owner(
     Ok(predecessors)
 }
 
-fn write_session_token_file(state_dir: &Path, token: &str) -> Result<(), DaemonError> {
-    use std::io::Write;
-    let target = state_dir.join(SESSION_TOKEN_FILE);
-    let tmp = state_dir.join(format!(
-        ".{SESSION_TOKEN_FILE}.tmp.{}",
-        uuid::Uuid::now_v7()
-    ));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(token.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, &target)?;
-    Ok(())
-}
-
 impl AkortDaemon {
     pub fn open(config: DaemonConfig) -> Result<Arc<Self>, DaemonError> {
         let owner_session_token = match config.owner_session_token {
@@ -990,16 +1011,11 @@ impl AkortDaemon {
         let (shutdown_tx, _) = watch::channel(false);
         let mesh = mesh::MeshRuntime::new(config.mesh_clock.clone());
         let mesh_boot = mesh.clone();
-        let state_lock = if !state_dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(&state_dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))?;
-            }
-            Some(acquire_state_lock(&state_dir)?)
+        let (state_dir_pin, state_lock) = if !state_dir.as_os_str().is_empty() {
+            let pin = crate::ipc::open_verified_state_dir(&state_dir)?;
+            (Some(pin), Some(acquire_state_lock(&state_dir)?))
         } else {
-            None
+            (None, None)
         };
         let process = config.process.clone().or_else(DaemonInstance::current);
         let predecessors = match &state_lock {
@@ -1062,7 +1078,13 @@ impl AkortDaemon {
             },
         )?;
         if !state_dir.as_os_str().is_empty() {
-            write_session_token_file(&state_dir, owner_session_token.as_str())?;
+            crate::ipc::write_private_file(
+                &state_dir,
+                SESSION_TOKEN_FILE,
+                owner_session_token.as_bytes(),
+            )?;
+            // A crash between the mint commit and its rename strands the active secret in a pending file.
+            reconcile_bridge_files_at(&state_dir, &store.path)?;
         }
         if allow_uncontained {
             tracing::warn!(
@@ -1096,6 +1118,10 @@ impl AkortDaemon {
             mesh_work_root,
             workspaces: config.workspaces,
             verify: config.verify,
+            bridge_mint: Arc::new(tokio::sync::Mutex::new(())),
+            _state_dir_pin: state_dir_pin,
+            #[cfg(test)]
+            enqueue_probe: parking_lot::Mutex::new(None),
         }))
     }
 
@@ -1190,6 +1216,11 @@ impl AkortDaemon {
                 "agent bearer tokens require authenticate_request",
             ));
         }
+        if presented.starts_with(authz::BRIDGE_TOKEN_PREFIX) {
+            return Err(Status::unauthenticated(
+                "bridge bearer tokens require authenticate_request",
+            ));
+        }
         let local_device = self.trusted_local_device.as_deref();
         if is_loopback && authz::constant_time_str_eq(presented, self.owner_session_token.as_str())
         {
@@ -1274,6 +1305,17 @@ impl AkortDaemon {
             }
             return self
                 .authenticate_agent_token(actor_header, device_header, presented)
+                .await;
+        }
+        if presented.starts_with(authz::BRIDGE_TOKEN_PREFIX) {
+            // Loopback TCP is local but not owner-private; only the 0600 UDS / SID-scoped pipe carries bridge bearers.
+            if peer != PeerTransport::UnixSocket {
+                return Err(Status::permission_denied(
+                    "bridge credentials require local IPC",
+                ));
+            }
+            return self
+                .authenticate_bridge_token(actor_header, device_header, presented)
                 .await;
         }
         self.authenticate(
@@ -1375,6 +1417,44 @@ impl AkortDaemon {
         ))
     }
 
+    async fn authenticate_bridge_token(
+        &self,
+        actor_header: Option<&str>,
+        device_header: Option<&str>,
+        bearer_token: &str,
+    ) -> Result<Actor, Status> {
+        let (token_id, _secret) = authz::parse_bridge_bearer(bearer_token)
+            .ok_or_else(|| Status::unauthenticated("malformed bridge bearer token"))?;
+        let record = self.live_bridge_token(token_id.to_owned()).await?;
+        if !authz::constant_time_str_eq(&authz::token_digest_hex(bearer_token), &record.digest_hex)
+        {
+            return Err(Status::unauthenticated("bridge token rejected"));
+        }
+        authz::check_bridge_token_live(&record, self.now().timestamp_millis())?;
+        let expected = authz::bridge_device_id(&record.token_id);
+        if actor_header.is_some_and(|claimed| claimed != expected) {
+            return Err(Status::unauthenticated(
+                "actor header does not match bridge token",
+            ));
+        }
+        if device_header.is_some_and(|claimed| claimed != expected) {
+            return Err(Status::unauthenticated(
+                "device header does not match bridge token",
+            ));
+        }
+        Ok(Actor::bridge(record.token_id, record.profile_id))
+    }
+
+    async fn live_bridge_token(
+        &self,
+        token_id: String,
+    ) -> Result<crate::ipc::BridgeTokenRecord, Status> {
+        self.store
+            .read_sql(move |conn| crate::ipc::lookup_bridge_token(conn, &token_id))
+            .await?
+            .ok_or_else(|| Status::unauthenticated("unknown bridge token"))
+    }
+
     async fn verify_actor_active(&self, actor: &Actor) -> Result<(), Status> {
         if self.is_device_revoked(&actor.device) {
             return Err(Status::permission_denied("device revoked"));
@@ -1417,6 +1497,10 @@ impl AkortDaemon {
                     *pin_generation,
                 )
             })?;
+        }
+        if let ActorKind::Bridge { token_id, .. } = &actor.kind {
+            let record = self.live_bridge_token(token_id.clone()).await?;
+            authz::check_bridge_token_live(&record, self.now().timestamp_millis())?;
         }
         Ok(())
     }
@@ -1524,15 +1608,18 @@ impl AkortDaemon {
     ) -> Result<R, Status> {
         let state_arc = self.store.state.clone();
         let actor = actor.clone();
+        let clock = self.clock.clone();
         self.store
             .read_sql(move |conn| {
                 let tx = conn.unchecked_transaction()?;
                 let state = state_arc.read();
-                let result = authz::verify_actor_active_in_tx(&tx, &state, &actor).and_then(|()| {
-                    let viewer = read_viewer(&tx, &actor);
-                    authz::authorize_read(&state, &viewer, &scope)?;
-                    read(&state, &tx).map_err(Status::from)
-                });
+                let now_ms = clock.now().timestamp_millis();
+                let result = authz::verify_actor_active_in_tx_at(&tx, &state, &actor, now_ms)
+                    .and_then(|()| {
+                        let viewer = read_viewer(&tx, &actor);
+                        authz::authorize_read(&state, &viewer, &scope)?;
+                        read(&state, &tx).map_err(Status::from)
+                    });
                 tx.rollback()?;
                 Ok(result)
             })
@@ -1548,6 +1635,7 @@ impl AkortDaemon {
             .map_err(Status::from)?;
         let state_arc = self.store.state.clone();
         let actor = actor.clone();
+        let clock = self.clock.clone();
         self.store
             .read_sql(move |conn| {
                 let tx = conn.unchecked_transaction()?;
@@ -1556,7 +1644,14 @@ impl AkortDaemon {
                     let state = state_arc.read();
                     crate::authz::cross_read::read_cut_from_sql(&tx)
                         .map_err(Status::from)
-                        .and_then(|_| authz::verify_actor_active_in_tx(&tx, &state, &actor))
+                        .and_then(|_| {
+                            authz::verify_actor_active_in_tx_at(
+                                &tx,
+                                &state,
+                                &actor,
+                                clock.now().timestamp_millis(),
+                            )
+                        })
                         .and_then(|()| {
                             let viewer = read_viewer(&tx, &actor);
                             authz::authorize_read(
@@ -1623,11 +1718,56 @@ impl AkortDaemon {
         actor: &Actor,
         request: v1::MintBridgeTokenRequest,
     ) -> Result<v1::MintBridgeTokenResponse, Status> {
-        self.read_sql_authorized(actor, authz::ReadScope::OwnerOnly, |_| Ok(()))
+        let local = mesh::ConnCtx::from_peer_transport(PeerTransport::InProcess);
+        self.mint_bridge_token_from(actor, &local, request).await
+    }
+
+    /// Owner-only, serialized mint: submits, then reconciles `bridge.token` against the ledger's active token.
+    pub async fn mint_bridge_token_from(
+        &self,
+        actor: &Actor,
+        ctx: &mesh::ConnCtx,
+        request: v1::MintBridgeTokenRequest,
+    ) -> Result<v1::MintBridgeTokenResponse, Status> {
+        if actor.kind != ActorKind::Owner {
+            return Err(Status::permission_denied(
+                "MintBridgeToken is restricted to the owner",
+            ));
+        }
+        let state_dir = self.state_dir();
+        let lock = BridgeMintLock {
+            guard: Some(self.bridge_mint.clone().lock_owned().await),
+            state_dir: state_dir.to_path_buf(),
+            db_path: self.store.path.clone(),
+        };
+        let receipt = self
+            .submit_then(actor, ctx, request, move || lock.reconcile())
             .await?;
-        crate::ipc::mint_bridge_token(self, actor, &request)
+        let accepted = (receipt.phase == Some(v1::ReceiptPhase::Completed as i32))
+            .then(|| receipt.result.as_ref().map(|r| r.id.clone()))
+            .flatten();
+        let Some(token_id) = accepted else {
+            return Ok(v1::MintBridgeTokenResponse {
+                token_id: String::new(),
+                token_path: String::new(),
+                expires_at: None,
+                receipt: Some(receipt),
+            });
+        };
+        let record = self
+            .live_bridge_token(token_id.clone())
             .await
-            .map_err(Status::from)
+            .map_err(|_| Status::internal("accepted bridge token missing from ledger"))?;
+        let expires_at =
+            chrono::DateTime::from_timestamp_millis(record.expires_at_ms).map(crate::clock::ts);
+        Ok(v1::MintBridgeTokenResponse {
+            token_id,
+            token_path: crate::ipc::bridge_token_path(state_dir)
+                .display()
+                .to_string(),
+            expires_at,
+            receipt: Some(receipt),
+        })
     }
 
     pub async fn read_account_sources(
@@ -1651,8 +1791,8 @@ impl AkortDaemon {
             .as_mut()
             .and_then(|window| window.target.as_mut())
         {
-            Some(target) => canonical_plan_read_scope(target)?,
-            None => ReadScope::Plan {
+            Some(target) => canonical_browser_read_scope(target)?,
+            None => ReadScope::Browser {
                 mission_id: None,
                 node_id: None,
             },
@@ -1679,7 +1819,7 @@ impl AkortDaemon {
         actor: &Actor,
         mut request: v1::BrowserToolRequest,
     ) -> Result<v1::BrowserToolResponse, Status> {
-        let scope = canonical_plan_read_scope(request.target.get_or_insert_default())?;
+        let scope = canonical_browser_read_scope(request.target.get_or_insert_default())?;
         self.read_authorized(actor, scope, |_| ()).await?;
         crate::browser::invoke_browser_tool(self, actor, request).await
     }
@@ -1699,6 +1839,17 @@ impl AkortDaemon {
         actor: &Actor,
         ctx: &mesh::ConnCtx,
         request: C,
+    ) -> Result<v1::Receipt, Status> {
+        self.submit_then(actor, ctx, request, || Ok(())).await
+    }
+
+    /// Runs `after_commit` on the writer right after the command settles, even if this future is dropped once queued.
+    async fn submit_then<C: Command>(
+        &self,
+        actor: &Actor,
+        ctx: &mesh::ConnCtx,
+        request: C,
+        after_commit: impl FnOnce() -> Result<(), DaemonError> + Send + 'static,
     ) -> Result<v1::Receipt, Status> {
         if actor.device.is_empty() {
             return Err(Status::unauthenticated(
@@ -1723,6 +1874,7 @@ impl AkortDaemon {
         let fresh_peer_command = peer_command.clone();
         let actor_for_guard = actor.clone();
         let target_for_guard = identity.target.clone();
+        let clock = self.clock.clone();
         let envelope = CommandEnvelope {
             method: C::METHOD,
             actor: actor.principal.clone(),
@@ -1738,7 +1890,12 @@ impl AkortDaemon {
             {
                 return Ok(());
             }
-            authz::verify_actor_active_in_tx(sql, state, &actor_for_guard)?;
+            authz::verify_actor_active_in_tx_at(
+                sql,
+                state,
+                &actor_for_guard,
+                clock.now().timestamp_millis(),
+            )?;
             authz::authorize_command_with_replay(
                 Some(sql),
                 state,
@@ -1764,7 +1921,11 @@ impl AkortDaemon {
             .admit_authorized(&request, actor, authorize.clone())
             .await?;
         let guard: storage::PreReplayGuard = Box::new(move |sql, state| authorize(sql, state));
-        let receipt = self
+        #[cfg(test)]
+        if let Some(probe) = self.enqueue_probe.lock().take() {
+            let _ = probe.send(());
+        }
+        let (result, after) = self
             .store
             .run(move |writer| {
                 let commit_fence = admission
@@ -1781,10 +1942,11 @@ impl AkortDaemon {
                     |tx| C::decide_admitted(tx, &request, admission),
                 );
                 drop(commit_fence);
-                result
+                (result, after_commit())
             })
-            .await???;
-        Ok(receipt)
+            .await?;
+        after?;
+        result?
     }
 
     /// Runs `request`'s admission IO only once `authorize` passes on the ledger reader; the writer re-runs it.
@@ -1836,6 +1998,11 @@ impl AkortDaemon {
         actor: &Actor,
         query: v1::ReceiptQuery,
     ) -> Result<v1::ReceiptLookup, Status> {
+        if matches!(actor.kind, ActorKind::Bridge { .. }) {
+            return Err(Status::permission_denied(
+                "bridge credential is limited to local browser RPCs",
+            ));
+        }
         if actor.device.is_empty() {
             return Err(Status::unauthenticated(
                 "authenticated device_id is required",
@@ -1926,6 +2093,29 @@ impl AkortDaemon {
                 }),
             }),
         })
+    }
+
+    /// True when `actor` already holds a receipt for `client_request_id`, so a replay skips admission IO.
+    pub(crate) async fn has_receipt_for_request(
+        &self,
+        actor: &Actor,
+        client_request_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let (principal, device) = (actor.principal.clone(), actor.device.clone());
+        let (env, request_id) = (self.store.env.clone(), client_request_id.to_owned());
+        self.store
+            .read_sql(move |conn| {
+                use rusqlite::OptionalExtension;
+                Ok(conn
+                    .query_row(
+                        "SELECT 1 FROM receipts WHERE actor = ?1 AND environment_id = ?2 AND client_request_id = ?3 AND (provenance_unknown = 1 OR device_id = ?4) LIMIT 1",
+                        rusqlite::params![principal, env, request_id, device],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some())
+            })
+            .await
     }
 
     pub async fn query_ledger<R: Send + 'static>(
@@ -5273,15 +5463,15 @@ mod tests {
     }
 
     #[test]
-    fn canonical_plan_read_scope_binds_one_node_selector() {
+    fn canonical_browser_read_scope_binds_one_node_selector() {
         let mut agreeing = v1::Target {
             mission_id: Some(String::new()),
             node_id: Some(ids::NODE_MAP_VIEW.into()),
             ..Default::default()
         };
         assert_eq!(
-            canonical_plan_read_scope(&mut agreeing).expect("node_id only"),
-            ReadScope::Plan {
+            canonical_browser_read_scope(&mut agreeing).expect("node_id only"),
+            ReadScope::Browser {
                 mission_id: None,
                 node_id: Some(ids::NODE_MAP_VIEW.into()),
             }
@@ -5293,7 +5483,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            canonical_plan_read_scope(&mut conflicting)
+            canonical_browser_read_scope(&mut conflicting)
                 .expect_err("node_id vs entity_id")
                 .code(),
             tonic::Code::InvalidArgument
@@ -5554,6 +5744,522 @@ mod tests {
                 tonic::Code::PermissionDenied
             );
         }
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn bridge_tokens_mint_owner_only_and_authenticate_only_over_local_ipc() {
+        let dir = TempDir::new("bridge-auth");
+        let clock = Arc::new(ManualClock::new(at(10, 50)));
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&dir.0)
+                .with_clock(clock.clone())
+                .with_atlas_seed(),
+        )
+        .expect("open daemon");
+        let owner = Actor::owner();
+        let target = v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            ..Default::default()
+        };
+        let request = v1::MintBridgeTokenRequest {
+            meta: cmd_meta(&owner, target.clone(), 0),
+            profile_id: "default".into(),
+            ttl_secs: Some(60),
+        };
+        let minted = daemon
+            .mint_bridge_token(&owner, request.clone())
+            .await
+            .expect("owner mints");
+        assert!(!minted.token_id.is_empty());
+        let token_path = crate::ipc::bridge_token_path(&dir.0);
+        assert_eq!(minted.token_path, token_path.display().to_string());
+        let expires_at = minted.expires_at.expect("expiry");
+        assert_eq!(expires_at.seconds, at(10, 50).timestamp() + 60);
+        let replayed = daemon
+            .mint_bridge_token(&owner, request)
+            .await
+            .expect("replay");
+        assert_eq!(replayed.token_id, minted.token_id);
+        assert_eq!(replayed.expires_at, Some(expires_at));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+            .filter(|name| name.starts_with(".bridge.token.pending."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let bearer = std::fs::read_to_string(&token_path).expect("bridge.token");
+        assert!(bearer.starts_with(authz::BRIDGE_TOKEN_PREFIX));
+
+        let auth = |peer, device: Option<&str>, bearer: &str| {
+            let bearer = bearer.to_owned();
+            let device = device.map(str::to_owned);
+            let daemon = daemon.clone();
+            async move {
+                daemon
+                    .authenticate_request(None, device.as_deref(), Some(&bearer), peer)
+                    .await
+            }
+        };
+        let actor = auth(PeerTransport::UnixSocket, None, &bearer)
+            .await
+            .expect("bridge over UDS");
+        assert_eq!(actor, Actor::bridge(&minted.token_id, "default"));
+        let expected_device = authz::bridge_device_id(&minted.token_id);
+        auth(PeerTransport::UnixSocket, Some(&expected_device), &bearer)
+            .await
+            .expect("matching device header");
+        let code = |r: Result<Actor, Status>| r.expect_err("refused").code();
+        for peer in [
+            PeerTransport::LoopbackTcp,
+            PeerTransport::RemoteTcp,
+            PeerTransport::InProcess,
+        ] {
+            assert_eq!(
+                code(auth(peer, None, &bearer).await),
+                tonic::Code::PermissionDenied,
+                "{peer:?}"
+            );
+        }
+        assert_eq!(
+            code(daemon.authenticate(None, None, Some(&bearer), true)),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            code(auth(PeerTransport::UnixSocket, Some("desktop-local"), &bearer).await),
+            tonic::Code::Unauthenticated
+        );
+        let forged = format!(
+            "{}{}:{}",
+            authz::BRIDGE_TOKEN_PREFIX,
+            minted.token_id,
+            "0".repeat(64)
+        );
+        assert_eq!(
+            code(auth(PeerTransport::UnixSocket, None, &forged).await),
+            tonic::Code::Unauthenticated
+        );
+        let bridge_mint = v1::MintBridgeTokenRequest {
+            meta: cmd_meta(&actor, target.clone(), 0),
+            profile_id: "default".into(),
+            ttl_secs: None,
+        };
+        assert_eq!(
+            daemon
+                .mint_bridge_token(&actor, bridge_mint)
+                .await
+                .expect_err("a bridge cannot mint")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        clock.advance(chrono::Duration::seconds(60));
+        assert_eq!(
+            code(auth(PeerTransport::UnixSocket, None, &bearer).await),
+            tonic::Code::Unauthenticated,
+            "expired"
+        );
+        assert_eq!(
+            daemon
+                .verify_actor_active(&actor)
+                .await
+                .expect_err("expired actor")
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        daemon
+            .submit(
+                &owner,
+                v1::RevokeBridgeTokenRequest {
+                    meta: cmd_meta(&owner, target, 0),
+                    token_id: minted.token_id.clone(),
+                },
+            )
+            .await
+            .expect("owner revokes");
+        assert_eq!(
+            code(auth(PeerTransport::UnixSocket, None, &bearer).await),
+            tonic::Code::PermissionDenied,
+            "revoked"
+        );
+        assert_eq!(
+            daemon
+                .verify_actor_active(&actor)
+                .await
+                .expect_err("revoked actor")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        daemon.shutdown();
+    }
+
+    fn mint_request(owner: &Actor, profile_id: &str) -> v1::MintBridgeTokenRequest {
+        v1::MintBridgeTokenRequest {
+            meta: cmd_meta(owner, live_env_target(), 0),
+            profile_id: profile_id.into(),
+            ttl_secs: Some(60),
+        }
+    }
+
+    fn live_env_target() -> v1::Target {
+        v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            ..Default::default()
+        }
+    }
+
+    fn pending_bridge_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+            .filter(|name| name.starts_with(".bridge.token.pending."))
+            .collect()
+    }
+
+    /// Simulates a crash after the mint committed but before its pending secret was renamed.
+    fn strand_bridge_token(dir: &Path, token_id: &str) -> String {
+        let token_path = crate::ipc::bridge_token_path(dir);
+        let bearer = std::fs::read_to_string(&token_path).expect("bridge.token");
+        std::fs::rename(
+            &token_path,
+            dir.join(format!(".bridge.token.pending.{token_id}")),
+        )
+        .expect("strand");
+        bearer
+    }
+
+    #[tokio::test]
+    async fn bridge_actor_reaches_only_browser_service_entry_points() {
+        let dir = TempDir::new("bridge-entry-points");
+        let daemon = open_seeded(&dir);
+        let owner = Actor::owner();
+        let minted = daemon
+            .mint_bridge_token(&owner, mint_request(&owner, "default"))
+            .await
+            .expect("mint");
+        let bridge = Actor::bridge(&minted.token_id, "default");
+        let denied = |result: Result<(), Status>| result.expect_err("bridge refused").code();
+        let gate = v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            mission_id: Some(ids::MISSION_LIVE.into()),
+            entity_id: Some(ids::NODE_MAP_VIEW.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            denied(daemon.read_design_gate(&bridge, gate).await.map(drop)),
+            tonic::Code::PermissionDenied
+        );
+        let receipt = v1::ReceiptQuery {
+            environment_id: daemon.environment_id().into(),
+            device_id: bridge.device.clone(),
+            client_request_id: akort_proto::new_request_id(),
+        };
+        assert_eq!(
+            denied(daemon.get_receipt(&bridge, receipt).await.map(drop)),
+            tonic::Code::PermissionDenied
+        );
+        let bindings = daemon
+            .read_tab_bindings(&bridge, v1::ListTabBindingsRequest::default())
+            .await
+            .expect_err("stub");
+        assert_eq!(bindings.code(), tonic::Code::Unimplemented, "{bindings:?}");
+        let tool = daemon
+            .invoke_browser_tool(&bridge, v1::BrowserToolRequest::default())
+            .await
+            .expect_err("stub");
+        assert_eq!(tool.code(), tonic::Code::Unimplemented, "{tool:?}");
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn bridge_expiry_and_revocation_are_checked_inside_the_transaction() {
+        let dir = TempDir::new("bridge-tx-expiry");
+        let clock = Arc::new(ManualClock::new(at(10, 50)));
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&dir.0)
+                .with_clock(clock.clone())
+                .with_atlas_seed(),
+        )
+        .expect("open daemon");
+        let owner = Actor::owner();
+        let minted = daemon
+            .mint_bridge_token(&owner, mint_request(&owner, "default"))
+            .await
+            .expect("mint");
+        let bridge = Actor::bridge(&minted.token_id, "default");
+        let in_tx = |now_ms: i64| {
+            let state = daemon.store.state.clone();
+            let actor = bridge.clone();
+            daemon.store.read_sql(move |conn| {
+                Ok(authz::verify_actor_active_in_tx_at(
+                    conn,
+                    &state.read(),
+                    &actor,
+                    now_ms,
+                ))
+            })
+        };
+        assert!(in_tx(clock.now().timestamp_millis()).await.unwrap().is_ok());
+
+        clock.advance(chrono::Duration::seconds(61));
+        let expired = in_tx(clock.now().timestamp_millis()).await.unwrap();
+        assert_eq!(
+            expired.expect_err("expired").code(),
+            tonic::Code::Unauthenticated
+        );
+        let read = daemon
+            .read_tab_bindings(&bridge, v1::ListTabBindingsRequest::default())
+            .await
+            .expect_err("expired read");
+        assert_eq!(read.code(), tonic::Code::Unauthenticated, "{read:?}");
+        let bind = daemon
+            .submit(
+                &bridge,
+                v1::BindTabRequest {
+                    meta: cmd_meta(&bridge, live_env_target(), 0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("expired bind");
+        assert_eq!(bind.code(), tonic::Code::Unauthenticated, "{bind:?}");
+
+        daemon
+            .submit(
+                &owner,
+                v1::RevokeBridgeTokenRequest {
+                    meta: cmd_meta(&owner, live_env_target(), 0),
+                    token_id: minted.token_id.clone(),
+                },
+            )
+            .await
+            .expect("revoke");
+        let revoked = in_tx(clock.now().timestamp_millis()).await.unwrap();
+        assert_eq!(
+            revoked.expect_err("revoked").code(),
+            tonic::Code::PermissionDenied
+        );
+        let read = daemon
+            .read_tab_bindings(&bridge, v1::ListTabBindingsRequest::default())
+            .await
+            .expect_err("revoked read");
+        assert_eq!(read.code(), tonic::Code::PermissionDenied, "{read:?}");
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_rejected_mint_promotes_the_stranded_active_bridge_token() {
+        let dir = TempDir::new("bridge-mint-recover");
+        let daemon = open_seeded(&dir);
+        let owner = Actor::owner();
+        let minted = daemon
+            .mint_bridge_token(&owner, mint_request(&owner, "default"))
+            .await
+            .expect("mint");
+        let bearer = strand_bridge_token(&dir.0, &minted.token_id);
+        let _ = daemon
+            .mint_bridge_token(&owner, mint_request(&owner, "bad:profile"))
+            .await;
+        assert_eq!(
+            std::fs::read_to_string(crate::ipc::bridge_token_path(&dir.0)).expect("promoted"),
+            bearer
+        );
+        assert!(pending_bridge_files(&dir.0).is_empty());
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn open_promotes_a_bridge_token_stranded_by_a_crash() {
+        let dir = TempDir::new("bridge-boot-recover");
+        let daemon = open_seeded(&dir);
+        let owner = Actor::owner();
+        let minted = daemon
+            .mint_bridge_token(&owner, mint_request(&owner, "default"))
+            .await
+            .expect("mint");
+        let bearer = strand_bridge_token(&dir.0, &minted.token_id);
+        daemon.shutdown();
+        drop(daemon);
+        let reopened = open_seeded(&dir);
+        assert_eq!(
+            std::fs::read_to_string(crate::ipc::bridge_token_path(&dir.0)).expect("promoted"),
+            bearer
+        );
+        assert!(pending_bridge_files(&dir.0).is_empty());
+        reopened.shutdown();
+    }
+
+    /// Parks the writer thread (without holding the state lock) until the returned sender fires.
+    async fn park_writer(
+        daemon: &Arc<AkortDaemon>,
+    ) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+        let daemon = daemon.clone();
+        let parked = tokio::spawn(async move {
+            daemon
+                .store
+                .run(move |_writer| {
+                    let _ = parked_tx.send(());
+                    let _ = release_rx.recv();
+                })
+                .await
+                .expect("parked writer job");
+        });
+        parked_rx.await.expect("writer parked");
+        (release_tx, parked)
+    }
+
+    fn arm_enqueue_probe(daemon: &AkortDaemon) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *daemon.enqueue_probe.lock() = Some(tx);
+        rx
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_mint_holds_the_mint_lock_until_its_queued_commit_reconciles() {
+        let dir = TempDir::new("bridge-mint-cancel");
+        let daemon = open_seeded(&dir);
+        let owner = Actor::owner();
+        let token_path = crate::ipc::bridge_token_path(&dir.0);
+        let (release, parked) = park_writer(&daemon).await;
+        let queued = arm_enqueue_probe(&daemon);
+        let first_request = mint_request(&owner, "default");
+        let first = tokio::spawn({
+            let (daemon, owner, request) = (daemon.clone(), owner.clone(), first_request.clone());
+            async move { daemon.mint_bridge_token(&owner, request).await }
+        });
+        queued
+            .await
+            .expect("mint #1 queued behind the parked writer");
+        let pending = pending_bridge_files(&dir.0);
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        let staged = std::fs::read_to_string(dir.0.join(&pending[0])).expect("staged secret");
+        first.abort();
+        assert!(first.await.expect_err("aborted").is_cancelled());
+        assert!(
+            daemon.bridge_mint.try_lock().is_err(),
+            "the queued mint #1 job still owns the mint lock after its caller is gone"
+        );
+
+        let metaless = v1::MintBridgeTokenRequest {
+            meta: None,
+            ..mint_request(&owner, "default")
+        };
+        let mut second = std::pin::pin!(daemon.mint_bridge_token(&owner, metaless));
+        let first_poll = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(second.as_mut().poll(cx).is_pending())
+        })
+        .await;
+        assert!(
+            first_poll,
+            "mint #2 must block on the mint lock before validating"
+        );
+        assert_eq!(pending_bridge_files(&dir.0), pending);
+        assert!(!token_path.exists());
+
+        release.send(()).expect("release writer");
+        parked.await.expect("parked job");
+        let rejected = second.await;
+        assert!(rejected.is_err(), "{rejected:?}");
+        assert_eq!(
+            std::fs::read_to_string(&token_path).expect("mint #1 promoted"),
+            staged
+        );
+        assert!(pending_bridge_files(&dir.0).is_empty());
+
+        let replayed = daemon
+            .mint_bridge_token(&owner, first_request)
+            .await
+            .expect("replay mint #1");
+        assert!(staged.starts_with(&format!(
+            "{}{}:",
+            authz::BRIDGE_TOKEN_PREFIX,
+            replayed.token_id
+        )));
+        assert_eq!(std::fs::read_to_string(&token_path).unwrap(), staged);
+        let actor = daemon
+            .authenticate_request(None, None, Some(&staged), PeerTransport::UnixSocket)
+            .await
+            .expect("mint #1 secret is usable");
+        assert_eq!(actor, Actor::bridge(&replayed.token_id, "default"));
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_bridge_token_expiring_while_queued_for_the_writer_is_refused_in_the_transaction() {
+        let dir = TempDir::new("bridge-queued-expiry");
+        let clock = Arc::new(ManualClock::new(at(10, 50)));
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&dir.0)
+                .with_clock(clock.clone())
+                .with_atlas_seed(),
+        )
+        .expect("open daemon");
+        let owner = Actor::owner();
+        let minted = daemon
+            .mint_bridge_token(&owner, mint_request(&owner, "default"))
+            .await
+            .expect("mint");
+        let bridge = Actor::bridge(&minted.token_id, "default");
+        daemon
+            .verify_actor_active(&bridge)
+            .await
+            .expect("live when submitted");
+        let (release, parked) = park_writer(&daemon).await;
+        let queued = arm_enqueue_probe(&daemon);
+        let bind = tokio::spawn({
+            let (daemon, bridge) = (daemon.clone(), bridge.clone());
+            async move {
+                daemon
+                    .submit(
+                        &bridge,
+                        v1::BindTabRequest {
+                            meta: cmd_meta(&bridge, live_env_target(), 0),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            }
+        });
+        queued.await.expect("bind queued behind the parked writer");
+        clock.advance(chrono::Duration::seconds(61));
+        release.send(()).expect("release writer");
+        parked.await.expect("parked job");
+        let refused = bind
+            .await
+            .expect("bind task")
+            .expect_err("expired in the writer");
+        assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{refused:?}");
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_historical_mint_replay_keeps_the_newer_active_bridge_token() {
+        let dir = TempDir::new("bridge-mint-replay");
+        let daemon = open_seeded(&dir);
+        let owner = Actor::owner();
+        let first_request = mint_request(&owner, "default");
+        let first = daemon
+            .mint_bridge_token(&owner, first_request.clone())
+            .await
+            .expect("first mint");
+        let second = daemon
+            .mint_bridge_token(&owner, mint_request(&owner, "default"))
+            .await
+            .expect("second mint");
+        assert_ne!(first.token_id, second.token_id);
+        let token_path = crate::ipc::bridge_token_path(&dir.0);
+        let active = std::fs::read_to_string(&token_path).expect("bridge.token");
+        assert!(active.contains(&second.token_id));
+        let replayed = daemon
+            .mint_bridge_token(&owner, first_request)
+            .await
+            .expect("historical replay");
+        assert_eq!(replayed.token_id, first.token_id);
+        assert_eq!(replayed.expires_at, first.expires_at);
+        assert_eq!(std::fs::read_to_string(&token_path).unwrap(), active);
+        assert!(pending_bridge_files(&dir.0).is_empty());
         daemon.shutdown();
     }
 }

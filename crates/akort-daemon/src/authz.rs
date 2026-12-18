@@ -17,6 +17,7 @@ pub mod cross_read;
 pub mod custom_roles;
 
 pub const AGENT_TOKEN_PREFIX: &str = "akort-agent:";
+pub const BRIDGE_TOKEN_PREFIX: &str = "akort-bridge:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActorKind {
@@ -29,6 +30,10 @@ pub enum ActorKind {
         mission_id: String,
         owner_epoch: u64,
         pin_generation: u64,
+    },
+    Bridge {
+        token_id: String,
+        profile_id: String,
     },
 }
 
@@ -269,11 +274,42 @@ pub fn parse_agent_bearer(token: &str) -> Option<(&str, &str)> {
     Some((token_id, mac_hex))
 }
 
+pub fn bridge_device_id(token_id: &str) -> String {
+    format!("bridge:{token_id}")
+}
+
+pub fn parse_bridge_bearer(token: &str) -> Option<(&str, &str)> {
+    let rest = token.strip_prefix(BRIDGE_TOKEN_PREFIX)?;
+    let (token_id, secret) = rest.split_once(':')?;
+    let well_formed =
+        |part: &str| !part.is_empty() && !part.contains(':') && !part.contains(char::is_whitespace);
+    (well_formed(token_id) && well_formed(secret)).then_some((token_id, secret))
+}
+
+/// Revocation outranks expiry so a revoked bridge reports `PermissionDenied` either way.
+pub fn check_bridge_token_live(
+    record: &crate::ipc::BridgeTokenRecord,
+    now_ms: i64,
+) -> Result<(), Status> {
+    if record.revoked {
+        return Err(Status::permission_denied("bridge token revoked"));
+    }
+    if !record.is_live(now_ms) {
+        return Err(Status::unauthenticated("bridge token expired"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadScope {
     OwnerOnly,
     HostAdmin,
     Plan {
+        mission_id: Option<String>,
+        node_id: Option<String>,
+    },
+    /// Browser tab/tool state; agents get the `Plan` rule for the same selector, bridges reach nothing else.
+    Browser {
         mission_id: Option<String>,
         node_id: Option<String>,
     },
@@ -429,6 +465,7 @@ pub enum CommandAction {
     },
     OwnerOnly(&'static str),
     OwnerOrDeviceOnly(&'static str),
+    BrowserBinding(&'static str),
 }
 
 pub fn canonical_agent_mission<'a>(state: &'a DaemonState, agent_id: &str) -> Option<&'a str> {
@@ -822,11 +859,26 @@ pub fn verify_actor_active_in_tx(
     state: &DaemonState,
     actor: &Actor,
 ) -> Result<(), Status> {
+    verify_actor_active_in_tx_at(conn, state, actor, chrono::Utc::now().timestamp_millis())
+}
+
+/// `now_ms` must come from the daemon clock so bridge expiry agrees with bearer authentication.
+pub fn verify_actor_active_in_tx_at(
+    conn: &rusqlite::Connection,
+    state: &DaemonState,
+    actor: &Actor,
+    now_ms: i64,
+) -> Result<(), Status> {
     if state
         .get::<v1::Device>(&actor.device)
         .is_some_and(|device| device.revoked)
     {
         return Err(Status::permission_denied("device revoked"));
+    }
+    if let ActorKind::Bridge { token_id, .. } = &actor.kind {
+        let record = crate::ipc::lookup_bridge_token(conn, token_id)?
+            .ok_or_else(|| Status::permission_denied("bridge token revoked or unknown"))?;
+        check_bridge_token_live(&record, now_ms)?;
     }
     if let ActorKind::Agent {
         token_id,
@@ -899,6 +951,7 @@ pub fn agent_can_see_wave_member(state: &DaemonState, viewer: &Viewer<'_>, wave_
                     wave_parent_in_scope(state, role, agent_id, mission_id, &wave.parent_id).is_ok()
                 })
         }),
+        ActorKind::Bridge { .. } => false,
     }
 }
 
@@ -953,8 +1006,14 @@ pub fn authorize_read(
                 scope,
             )
         }
+        ActorKind::Bridge { .. } => match scope {
+            ReadScope::Browser { .. } => Ok(()),
+            _ => Err(Status::permission_denied(BRIDGE_LIMITED)),
+        },
     }
 }
+
+const BRIDGE_LIMITED: &str = "bridge credential is limited to local browser RPCs";
 
 fn authorize_agent_read(
     state: &DaemonState,
@@ -987,6 +1046,20 @@ fn authorize_agent_read(
             }
             Ok(())
         }
+        ReadScope::Browser {
+            mission_id: req_mission,
+            node_id,
+        } => authorize_agent_read(
+            state,
+            role,
+            allow,
+            agent_id,
+            mission_id,
+            &ReadScope::Plan {
+                mission_id: req_mission.clone(),
+                node_id: node_id.clone(),
+            },
+        ),
         ReadScope::Contracts {
             mission_id: req_mission,
         } => {
@@ -1380,6 +1453,10 @@ pub fn authorize_command_with_replay(
                 replay,
             )
         }
+        ActorKind::Bridge { .. } => match action {
+            CommandAction::BrowserBinding(_) => Ok(()),
+            _ => Err(Status::permission_denied(BRIDGE_LIMITED)),
+        },
     }
 }
 
@@ -3130,19 +3207,28 @@ fn authorize_agent_command(
                 role.as_str()
             )))
         }
-        CommandAction::OwnerOnly(method) | CommandAction::OwnerOrDeviceOnly(method) => {
-            Err(Status::permission_denied(format!(
-                "agent role {} is not authorized for {method}",
-                role.as_str()
-            )))
-        }
+        CommandAction::OwnerOnly(method)
+        | CommandAction::OwnerOrDeviceOnly(method)
+        | CommandAction::BrowserBinding(method) => Err(Status::permission_denied(format!(
+            "agent role {} is not authorized for {method}",
+            role.as_str()
+        ))),
     }
 }
 
 pub fn agent_mission(actor: &Actor) -> Option<&str> {
     match &actor.kind {
         ActorKind::Agent { mission_id, .. } => Some(mission_id.as_str()),
-        ActorKind::Owner | ActorKind::Device => None,
+        ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => None,
+    }
+}
+
+/// Row filters: `Ok(mission)` scopes an agent, `Err(true)` admits owner/device, `Err(false)` hides everything from a bridge.
+fn row_mission(actor: &Actor) -> Result<&str, bool> {
+    match &actor.kind {
+        ActorKind::Agent { mission_id, .. } => Ok(mission_id.as_str()),
+        ActorKind::Owner | ActorKind::Device => Err(true),
+        ActorKind::Bridge { .. } => Err(false),
     }
 }
 
@@ -3182,7 +3268,7 @@ impl<'a> Viewer<'a> {
     pub(crate) fn canonical(actor: &'a Actor) -> Self {
         let role = match &actor.kind {
             ActorKind::Agent { role_key, .. } => CanonicalRole::parse(role_key),
-            ActorKind::Owner | ActorKind::Device => None,
+            ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => None,
         };
         Self::new(actor, role, None)
     }
@@ -3221,13 +3307,14 @@ pub fn agent_can_see_agent(
                 None => false,
             }
         }
+        ActorKind::Bridge { .. } => false,
     }
 }
 
 pub fn agent_can_see_node(state: &DaemonState, viewer: &Viewer<'_>, node_id: &str) -> bool {
-    match agent_mission(viewer.actor) {
-        None => true,
-        Some(mission_id) => canonical_node_mission(state, node_id) == Some(mission_id),
+    match row_mission(viewer.actor) {
+        Err(all) => all,
+        Ok(mission_id) => canonical_node_mission(state, node_id) == Some(mission_id),
     }
 }
 
@@ -3425,6 +3512,7 @@ fn imported_scope_visible_to(
             scope.mission_id.as_deref() == Some(mission_id.as_str())
                 && viewer.has(BuiltInTool::SubtreeRead)
         }
+        ActorKind::Bridge { .. } => false,
     }
 }
 
@@ -3464,6 +3552,7 @@ pub fn agent_can_see_thread(state: &DaemonState, viewer: &Viewer<'_>, thread_id:
         ActorKind::Owner | ActorKind::Device => true,
         ActorKind::Agent { .. } => canonical_thread_agent(state, thread_id)
             .is_some_and(|owner| agent_can_see_agent(state, viewer, owner)),
+        ActorKind::Bridge { .. } => false,
     }
 }
 
@@ -3484,6 +3573,7 @@ pub fn agent_can_see_lease_holder(
             .is_some_and(|role| {
                 holder_authorized_for_agent(state, role, agent_id, mission_id, holder_id)
             }),
+        ActorKind::Bridge { .. } => false,
     }
 }
 
@@ -3638,12 +3728,14 @@ pub fn agent_can_see_artifact(
             mission_id,
             ..
         } => artifact_readable_by_mission(state, mission_id, agent_id, artifact),
+        ActorKind::Bridge { .. } => false,
     }
 }
 
 pub fn agent_can_see_stage(state: &DaemonState, viewer: &Viewer<'_>, stage: &v1::Stage) -> bool {
-    let Some(mission_id) = agent_mission(viewer.actor) else {
-        return true;
+    let mission_id = match row_mission(viewer.actor) {
+        Ok(mission_id) => mission_id,
+        Err(all) => return all,
     };
     let Some(owner) = stage.owner.as_ref() else {
         return false;
@@ -3661,8 +3753,8 @@ pub fn agent_can_see_stage_check(
     viewer: &Viewer<'_>,
     check: &v1::StageCheck,
 ) -> bool {
-    if agent_mission(viewer.actor).is_none() {
-        return true;
+    if let Err(all) = row_mission(viewer.actor) {
+        return all;
     }
     state
         .get::<v1::Stage>(&check.stage_id)
@@ -3670,15 +3762,16 @@ pub fn agent_can_see_stage_check(
 }
 
 pub fn agent_can_see_pr(state: &DaemonState, viewer: &Viewer<'_>, pr: &v1::PullRequest) -> bool {
-    let Some(mission_id) = agent_mission(viewer.actor) else {
-        return true;
+    let mission_id = match row_mission(viewer.actor) {
+        Ok(mission_id) => mission_id,
+        Err(all) => return all,
     };
     !pr.lane_id.is_empty() && canonical_node_mission(state, &pr.lane_id) == Some(mission_id)
 }
 
 pub fn agent_can_see_pr_id(state: &DaemonState, viewer: &Viewer<'_>, pr_id: &str) -> bool {
-    if agent_mission(viewer.actor).is_none() {
-        return true;
+    if let Err(all) = row_mission(viewer.actor) {
+        return all;
     }
     state
         .get::<v1::PullRequest>(pr_id)
@@ -3703,6 +3796,7 @@ pub fn agent_can_see_watcher(
             }
             _ => false,
         },
+        ActorKind::Bridge { .. } => false,
     }
 }
 
@@ -3711,8 +3805,8 @@ pub fn agent_can_see_watcher_run(
     viewer: &Viewer<'_>,
     run: &v1::WatcherRun,
 ) -> bool {
-    if agent_mission(viewer.actor).is_none() {
-        return true;
+    if let Err(all) = row_mission(viewer.actor) {
+        return all;
     }
     state
         .get::<v1::Watcher>(&run.watcher_id)
@@ -3720,8 +3814,9 @@ pub fn agent_can_see_watcher_run(
 }
 
 pub fn agent_can_see_edge(state: &DaemonState, viewer: &Viewer<'_>, edge: &v1::Edge) -> bool {
-    let Some(mission_id) = agent_mission(viewer.actor) else {
-        return true;
+    let mission_id = match row_mission(viewer.actor) {
+        Ok(mission_id) => mission_id,
+        Err(all) => return all,
     };
     let other_mission =
         |nid: &str| canonical_node_mission(state, nid).is_some_and(|found| found != mission_id);
@@ -3737,8 +3832,9 @@ pub fn agent_can_see_structural_change(
     viewer: &Viewer<'_>,
     change: &v1::StructuralChange,
 ) -> bool {
-    let Some(mission_id) = agent_mission(viewer.actor) else {
-        return true;
+    let mission_id = match row_mission(viewer.actor) {
+        Ok(mission_id) => mission_id,
+        Err(all) => return all,
     };
     let Some(sub) = change.subject.as_ref() else {
         return false;
@@ -3756,14 +3852,15 @@ pub fn agent_can_see_search_hit(
     viewer: &Viewer<'_>,
     hit: &v1::SearchHit,
 ) -> bool {
-    let ActorKind::Agent { mission_id, .. } = &viewer.actor.kind else {
-        return true;
+    let mission_id = match row_mission(viewer.actor) {
+        Ok(mission_id) => mission_id,
+        Err(all) => return all,
     };
     let Some(r) = hit.r#ref.as_ref() else {
         return false;
     };
     match r.kind.as_str() {
-        "missions" => r.id == *mission_id,
+        "missions" => r.id == mission_id,
         "agents" => agent_can_see_agent(state, viewer, &r.id),
         "plan_nodes" => agent_can_see_node(state, viewer, &r.id),
         "findings" => state
@@ -3783,15 +3880,15 @@ pub fn agent_can_see_search_hit(
 }
 
 pub fn contract_in_mission(viewer: &Viewer<'_>, contract: &v1::Contract) -> bool {
-    match agent_mission(viewer.actor) {
-        None => true,
-        Some(mission_id) => contract.mission_id == mission_id,
+    match row_mission(viewer.actor) {
+        Err(all) => all,
+        Ok(mission_id) => contract.mission_id == mission_id,
     }
 }
 
 pub fn chunk_readable(state: &DaemonState, viewer: &Viewer<'_>, chunk: &v1::Chunk) -> bool {
-    if agent_mission(viewer.actor).is_none() {
-        return true;
+    if let Err(all) = row_mission(viewer.actor) {
+        return all;
     }
     let id = ref_id(&chunk.r#ref);
     let source_id = id.split('/').next().unwrap_or(id.as_str());
@@ -4753,6 +4850,97 @@ mod tests {
         assert_eq!(parse_agent_bearer("akort-agent:tok-1:not-hex!"), None);
         assert_eq!(parse_agent_bearer("akort-agent:tok-1:aa:bb"), None);
         assert_eq!(parse_agent_bearer("other:tok-1:deadbeef"), None);
+    }
+
+    #[test]
+    fn parse_bridge_bearer_validates_format() {
+        assert_eq!(
+            parse_bridge_bearer("akort-bridge:tok-1:c0ffee"),
+            Some(("tok-1", "c0ffee"))
+        );
+        for bad in [
+            "akort-bridge::c0ffee",
+            "akort-bridge:tok-1:",
+            "akort-bridge:tok-1:aa:bb",
+            "akort-bridge:tok 1:c0ffee",
+            "akort-bridge:tok-1:c0 ffee",
+            "akort-bridge:tok-1",
+            "akort-agent:tok-1:c0ffee",
+        ] {
+            assert_eq!(parse_bridge_bearer(bad), None, "{bad:?}");
+        }
+        assert_eq!(bridge_device_id("tok-1"), "bridge:tok-1");
+    }
+
+    #[test]
+    fn bridge_actor_reaches_only_browser_bindings_and_sees_no_rows() {
+        let state = DaemonState::default();
+        let bridge = Actor {
+            principal: "owner".into(),
+            device: bridge_device_id("tok-1"),
+            kind: ActorKind::Bridge {
+                token_id: "tok-1".into(),
+                profile_id: "default".into(),
+            },
+        };
+        let viewer = Viewer::canonical(&bridge);
+        assert!(
+            authorize_read(
+                &state,
+                &viewer,
+                &ReadScope::Browser {
+                    mission_id: None,
+                    node_id: None
+                }
+            )
+            .is_ok()
+        );
+        for scope in [
+            ReadScope::Plan {
+                mission_id: None,
+                node_id: None,
+            },
+            ReadScope::OwnerOnly,
+            ReadScope::HostAdmin,
+            ReadScope::Thread { thread_id: None },
+            ReadScope::Search { mission_id: None },
+            ReadScope::Contracts { mission_id: None },
+        ] {
+            let denied = authorize_read(&state, &viewer, &scope).expect_err("bridge read");
+            assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{scope:?}");
+        }
+        let target = v1::Target::default();
+        assert!(
+            authorize_command_with_sql(
+                None,
+                &state,
+                &bridge,
+                &CommandAction::BrowserBinding("BindTabRequest"),
+                &target
+            )
+            .is_ok()
+        );
+        for action in [
+            CommandAction::OwnerOnly("RevokeBridgeTokenRequest"),
+            CommandAction::OwnerOrDeviceOnly("X"),
+            CommandAction::StageBatch,
+            CommandAction::SetPermissions,
+        ] {
+            let denied = authorize_command_with_sql(None, &state, &bridge, &action, &target)
+                .expect_err("bridge command");
+            assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{action:?}");
+        }
+        assert!(!agent_can_see_node(&state, &viewer, "n1"));
+        assert!(!agent_can_see_thread(&state, &viewer, "t1"));
+        assert!(!agent_can_see_agent(&state, &viewer, "a1"));
+        assert!(!agent_can_see_search_hit(
+            &state,
+            &viewer,
+            &v1::SearchHit::default()
+        ));
+        assert!(!contract_in_mission(&viewer, &v1::Contract::default()));
+        let owner = Actor::owner();
+        assert!(agent_can_see_node(&state, &Viewer::canonical(&owner), "n1"));
     }
 
     #[test]

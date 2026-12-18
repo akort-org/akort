@@ -50,6 +50,7 @@ pub(in crate::mcp::tools) async fn dispatch_ask_parent(
             let self_agent = match &actor.kind {
                 ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
                 ActorKind::Owner | ActorKind::Device => None,
+                ActorKind::Bridge { .. } => None,
             };
             let target = default_target(daemon, actor, None, None, None, None, self_agent);
             let receipt = daemon

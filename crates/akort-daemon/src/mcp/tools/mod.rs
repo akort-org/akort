@@ -243,6 +243,9 @@ pub async fn list_configured_tools_for_actor(
             let (role, surface) = read_agent_surface(daemon, role_key).await?;
             Ok(project_tools_for_role(role, &surface))
         }
+        ActorKind::Bridge { .. } => Err(McpError::PermissionDenied(
+            "bridge credential cannot access MCP tools".into(),
+        )),
     }
 }
 
@@ -356,6 +359,7 @@ fn spill_author_id(actor: &Actor) -> String {
     match &actor.kind {
         ActorKind::Agent { agent_id, .. } => agent_id.clone(),
         ActorKind::Owner | ActorKind::Device => actor.principal.clone(),
+        ActorKind::Bridge { .. } => actor.principal.clone(),
     }
 }
 
@@ -575,6 +579,7 @@ fn default_target(
             ..
         } => (Some(mission_id.clone()), *owner_epoch),
         ActorKind::Owner | ActorKind::Device => (None, 0),
+        ActorKind::Bridge { .. } => (None, 0),
     };
     let mission_id = mission_override
         .filter(|m| !m.is_empty())
@@ -1045,6 +1050,11 @@ pub async fn dispatch_builtin_tool(
     let agent = match &actor.kind {
         ActorKind::Agent { role_key, .. } => Some(read_agent_surface(daemon, role_key).await?),
         ActorKind::Owner | ActorKind::Device => None,
+        ActorKind::Bridge { .. } => {
+            return Err(McpError::PermissionDenied(
+                "bridge credential cannot access MCP tools".into(),
+            ));
+        }
     };
     let agent = agent.as_ref().map(|(role, surface)| (*role, surface));
 

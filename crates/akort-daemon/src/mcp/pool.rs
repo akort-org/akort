@@ -879,6 +879,7 @@ impl ExternalMcpServerSpec {
             ActorKind::Agent { .. } => class.is_some_and(|role| {
                 role_admits(self.allowed_roles.as_ref(), role, None, &self.server_key)
             }),
+            ActorKind::Bridge { .. } => false,
         }
     }
 }
@@ -2145,6 +2146,7 @@ impl ExternalMcpPool {
         let key = match &actor.kind {
             ActorKind::Agent { agent_id, .. } => agent_id.as_str(),
             ActorKind::Owner | ActorKind::Device => actor.principal.as_str(),
+            ActorKind::Bridge { .. } => return None,
         };
         self.agent_scopes.read().get(key).cloned()
     }

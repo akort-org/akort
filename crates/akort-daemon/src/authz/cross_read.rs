@@ -102,9 +102,21 @@ pub async fn read_transcript_page(
     target: TranscriptTarget,
     bounds: v1::TranscriptReadBounds,
 ) -> Result<BoundedTranscriptPage, Status> {
+    read_transcript_page_for_window(daemon, actor, target, bounds, None).await
+}
+
+/// [`read_transcript_page`] that refuses `window`'s environment or cut against the pinned SQL cut before reading rows.
+pub async fn read_transcript_page_for_window(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    target: TranscriptTarget,
+    bounds: v1::TranscriptReadBounds,
+    window: Option<&v1::Window>,
+) -> Result<BoundedTranscriptPage, Status> {
     validate_transcript_bounds(&bounds).map_err(Status::invalid_argument)?;
     let state = daemon.store.state.clone();
     let actor = actor.clone();
+    let requested = window.cloned();
     let (cut, window) = daemon
         .store
         .read_sql(move |conn| {
@@ -114,8 +126,10 @@ pub async fn read_transcript_page(
             let pinned = {
                 let state_guard = state.read();
                 let cut = read_cut_from_sql(&tx)?;
-                authorize_cross_mission_read(&tx, &state_guard, &actor, &target)
-                    .map(|thread_id| (cut, thread_id))
+                cut.check_window(requested.as_ref()).and_then(|()| {
+                    authorize_cross_mission_read(&tx, &state_guard, &actor, &target)
+                        .map(|thread_id| (cut, thread_id))
+                })
             };
             let result = match pinned {
                 Ok((cut, thread_id)) => {
@@ -208,6 +222,9 @@ fn authorize_cross_mission_read_with_work(
 ) -> (Result<String, Status>, AuthzWork) {
     let mut work = AuthzWork::default();
     if verify_actor_active_in_tx(conn, state, actor).is_err() {
+        return (Err(denied()), work);
+    }
+    if matches!(actor.kind, ActorKind::Bridge { .. }) {
         return (Err(denied()), work);
     }
     let ActorKind::Agent {
@@ -2046,6 +2063,9 @@ fn list_thread_read_grants_with_stats(
             Some(actor.principal.as_str()),
             format!("agent:{agent_id}:{}", actor.principal),
         ),
+        ActorKind::Bridge { .. } => {
+            return Err(DaemonError::Rejected(issue(IssueCode::PermissionDenied)));
+        }
     };
 
     let filter = window.map(|w| w.filter.as_str()).unwrap_or_default();

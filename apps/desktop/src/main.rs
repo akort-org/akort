@@ -76,12 +76,15 @@ fn backend_label(mode: &BackendMode, dev: bool) -> String {
             BackendMode::Shadow => "Shadow".to_owned(),
             BackendMode::Grpc { endpoint } => format!("gRPC · {endpoint}"),
             BackendMode::Unix { path } => format!("Unix · {}", path.display()),
+            BackendMode::NamedPipe { name } => format!("Pipe · {name}"),
             BackendMode::GrpcTls { authority, .. } => format!("gRPC TLS · {authority}"),
             BackendMode::Coord { tunnel_url, .. } => format!("Coord · {tunnel_url}"),
         };
     }
     match mode {
-        BackendMode::Shadow | BackendMode::Unix { .. } => "Local".to_owned(),
+        BackendMode::Shadow | BackendMode::Unix { .. } | BackendMode::NamedPipe { .. } => {
+            "Local".to_owned()
+        }
         BackendMode::Grpc { endpoint } => host_label(endpoint),
         BackendMode::GrpcTls { authority, .. } => host_label(authority),
         BackendMode::Coord { tunnel_url, .. } => format!("Relay · {}", host_label(tunnel_url)),
