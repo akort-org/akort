@@ -384,8 +384,6 @@ struct PlanUiState {
     fetched_gates: HashMap<String, u64>,
     pr_checks_cache: HashMap<String, (u64, Vec<v1::PrCheck>)>,
     pr_checks_fetching: HashSet<(String, u64)>,
-    file_locks_cache: HashMap<String, (u64, Vec<v1::FileLock>)>,
-    file_locks_fetching: HashSet<(String, u64)>,
     milestones_cache: HashMap<String, (u64, Vec<v1::MilestoneSummary>)>,
     milestones_fetching: HashSet<(String, u64)>,
 }
@@ -428,15 +426,6 @@ fn plan_revision(snapshot: &StoreSnapshot) -> u64 {
         .unwrap_or(0)
 }
 
-fn cached_file_locks_for_session(session: &DesktopSession) -> Option<Vec<v1::FileLock>> {
-    let env_id = &session.snapshot.environment_id;
-    plan_ui_state()
-        .lock()
-        .file_locks_cache
-        .get(env_id)
-        .map(|(_, rows)| rows.clone())
-}
-
 fn cached_milestones_for_session(session: &DesktopSession) -> Vec<v1::MilestoneSummary> {
     let env_id = &session.snapshot.environment_id;
     plan_ui_state()
@@ -445,59 +434,6 @@ fn cached_milestones_for_session(session: &DesktopSession) -> Vec<v1::MilestoneS
         .get(env_id)
         .map(|(_, rows)| rows.clone())
         .unwrap_or_default()
-}
-
-fn ensure_file_locks_fetched(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
-    let env_id = session.snapshot.environment_id.clone();
-    let rev = session.snapshot.revision;
-    let key = (env_id.clone(), rev);
-    {
-        let mut st = plan_ui_state().lock();
-        if st
-            .file_locks_cache
-            .get(&env_id)
-            .is_some_and(|(r, _)| *r == rev)
-            || !st.file_locks_fetching.insert(key.clone())
-        {
-            return;
-        }
-    }
-    let client = session.store.client();
-    let window = Some(v1::Window {
-        target: Some(v1::Target {
-            environment_id: env_id.clone(),
-            ..Default::default()
-        }),
-        page: Some(v1::PageRequest {
-            page_size: 200,
-            page_token: String::new(),
-        }),
-        ..Default::default()
-    });
-    let handle = session.rt.spawn(async move {
-        client
-            .list_file_locks(v1::ListFileLocksRequest {
-                window,
-                repo_id: String::new(),
-            })
-            .await
-    });
-    cx.spawn(async move |this, cx| {
-        let result = handle.await;
-        let mut updated = false;
-        {
-            let mut st = plan_ui_state().lock();
-            st.file_locks_fetching.remove(&key);
-            if let Ok(Ok(resp)) = result {
-                st.file_locks_cache.insert(env_id, (rev, resp.rows));
-                updated = true;
-            }
-        }
-        if updated {
-            let _ = this.update(cx, |_, cx| cx.notify());
-        }
-    })
-    .detach();
 }
 
 fn ensure_milestones_fetched(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
@@ -550,18 +486,9 @@ fn ensure_milestones_fetched(session: &DesktopSession, cx: &mut Context<DesktopS
     .detach();
 }
 
-fn effective_file_locks(
-    snapshot: &StoreSnapshot,
-    fetched: Option<&[v1::FileLock]>,
-) -> Vec<v1::FileLock> {
-    if !snapshot.file_locks.is_empty() {
-        snapshot.file_locks.values().cloned().collect()
-    } else {
-        fetched.unwrap_or(&[]).to_vec()
-    }
-}
-
-fn file_lock_conflicts(locks: &[v1::FileLock]) -> Vec<FileLockConflict> {
+fn file_lock_conflicts<'a>(
+    locks: impl IntoIterator<Item = &'a v1::FileLock>,
+) -> Vec<FileLockConflict> {
     let mut holders_by_path: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
     for lock in locks {
         if lock.canonical_path.trim().is_empty() || lock.holder_lane_id.trim().is_empty() {
@@ -583,31 +510,22 @@ fn file_lock_conflicts(locks: &[v1::FileLock]) -> Vec<FileLockConflict> {
         .collect()
 }
 
-fn node_has_file_conflict(
-    snapshot: &StoreSnapshot,
-    fetched: Option<&[v1::FileLock]>,
-    node_id: &str,
-) -> bool {
-    if node_id.is_empty() {
+fn node_has_file_conflict(snapshot: &StoreSnapshot, node_id: &str) -> bool {
+    if node_id.is_empty() || snapshot.file_locks.is_empty() {
         return false;
     }
-    let locks = effective_file_locks(snapshot, fetched);
-    file_lock_conflicts(&locks)
+    file_lock_conflicts(snapshot.file_locks.values())
         .iter()
         .any(|conflict| conflict.holders.iter().any(|holder| holder == node_id))
 }
 
-fn collect_ownership_locks(
-    snapshot: &StoreSnapshot,
-    fetched: Option<&[v1::FileLock]>,
-) -> Vec<OwnershipLockRow> {
-    let locks = effective_file_locks(snapshot, fetched);
-    let conflicts: HashSet<(String, String)> = file_lock_conflicts(&locks)
+fn collect_ownership_locks(snapshot: &StoreSnapshot) -> Vec<OwnershipLockRow> {
+    let conflicts: HashSet<(String, String)> = file_lock_conflicts(snapshot.file_locks.values())
         .into_iter()
         .map(|c| (c.repo_id, c.path))
         .collect();
     let mut grouped: BTreeMap<(String, String), (BTreeSet<String>, u64)> = BTreeMap::new();
-    for lock in locks {
+    for lock in snapshot.file_locks.values() {
         if lock.canonical_path.trim().is_empty() {
             continue;
         }
@@ -654,12 +572,8 @@ fn collect_ownership_locks(
         .collect()
 }
 
-fn collect_worktree_rows(
-    snapshot: &StoreSnapshot,
-    fetched: Option<&[v1::FileLock]>,
-) -> Vec<WorktreeRow> {
-    let locks = effective_file_locks(snapshot, fetched);
-    let conflicts = file_lock_conflicts(&locks);
+fn collect_worktree_rows(snapshot: &StoreSnapshot) -> Vec<WorktreeRow> {
+    let conflicts = file_lock_conflicts(snapshot.file_locks.values());
     let mut rows = Vec::new();
     for node in snapshot.plan_nodes.values() {
         let linked_pr = associated_pr_for_lane(snapshot, &node.id);
@@ -1811,9 +1725,7 @@ fn render_canvas(
     let zoom_controls = render_plan_camera_controls(world, vp_w, vp_h, camera, bump, cx);
     graph_layer = graph_layer.child(legend).child(zoom_controls);
 
-    let fetched_locks = cached_file_locks_for_session(session);
-    let active_locks = effective_file_locks(&session.snapshot, fetched_locks.as_deref());
-    let conflicts = file_lock_conflicts(&active_locks);
+    let conflicts = file_lock_conflicts(session.snapshot.file_locks.values());
     let primary_conflict = conflicts.first();
 
     let footer_left = if let Some(conflict) = primary_conflict {
@@ -1868,7 +1780,7 @@ fn render_canvas(
                     "{} nodes · {} verified · {} file locks",
                     summary.total_nodes,
                     summary.completed_nodes,
-                    active_locks.len()
+                    session.snapshot.file_locks.len()
                 ),
             ))
     };
@@ -2106,9 +2018,8 @@ fn render_dag_card(
 ) -> AnyElement {
     let kind_label = plan_kind_label(node.kind);
     let title = plan_node_title(node);
-    let fetched_locks = cached_file_locks_for_session(session);
     let meta = dag_card_meta(session, node);
-    let is_conflict = node_has_file_conflict(&session.snapshot, fetched_locks.as_deref(), &node.id);
+    let is_conflict = node_has_file_conflict(&session.snapshot, &node.id);
     let has_design_block = session.design_gate(&node.id).is_some_and(|gate| {
         matches!(
             gate.state
@@ -3462,12 +3373,10 @@ fn render_land_lane_bar(
 fn render_ownership_view(
     session: &DesktopSession,
     bump: f32,
-    cx: &mut Context<DesktopSession>,
+    _cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    ensure_file_locks_fetched(session, cx);
-    let fetched_locks = cached_file_locks_for_session(session);
-    let locks = collect_ownership_locks(&session.snapshot, fetched_locks.as_deref());
-    let worktrees = collect_worktree_rows(&session.snapshot, fetched_locks.as_deref());
+    let locks = collect_ownership_locks(&session.snapshot);
+    let worktrees = collect_worktree_rows(&session.snapshot);
 
     let header_row = div()
         .flex()
@@ -4008,8 +3917,7 @@ fn dag_card_meta(session: &DesktopSession, node: &v1::PlanNode) -> DagCardMeta {
         .and_then(DesktopSession::agent_state);
     let approved = node.verdict == Some(v1::Verdict::Approve as i32);
 
-    let fetched_locks = cached_file_locks_for_session(session);
-    if node_has_file_conflict(&session.snapshot, fetched_locks.as_deref(), &node.id) {
+    if node_has_file_conflict(&session.snapshot, &node.id) {
         return DagCardMeta {
             state: AgentState::Failed,
             badge_text: "File conflict".to_owned(),
@@ -4142,8 +4050,7 @@ fn plan_kind_label(kind: Option<i32>) -> &'static str {
 
 fn node_status_badge(session: &DesktopSession, node: &v1::PlanNode) -> (String, Token, Token) {
     let kind = node.kind.and_then(|k| v1::PlanNodeKind::try_from(k).ok());
-    let fetched_locks = cached_file_locks_for_session(session);
-    if node_has_file_conflict(&session.snapshot, fetched_locks.as_deref(), &node.id) {
+    if node_has_file_conflict(&session.snapshot, &node.id) {
         return (
             "File conflict".to_owned(),
             theme::STATUS_RED,
@@ -5328,7 +5235,7 @@ mod tests {
             assert_eq!(plan_revision(&s.snapshot), 4);
             let alpha = s.snapshot.plan_nodes.get("lane-alpha").expect("alpha");
             assert_eq!(dag_card_meta(s, alpha).badge_text, "File conflict");
-            let rows = collect_ownership_locks(&s.snapshot, None);
+            let rows = collect_ownership_locks(&s.snapshot);
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].file, "src/engine.rs");
             assert_eq!(rows[0].repo, "repo-core");
@@ -5336,21 +5243,24 @@ mod tests {
             assert!(rows[0].owner.contains("Alpha worker"));
             assert!(rows[0].owner.contains("Beta worker"));
 
-            let worktrees = collect_worktree_rows(&s.snapshot, None);
+            let worktrees = collect_worktree_rows(&s.snapshot);
             assert_eq!(worktrees.len(), 1);
             assert_eq!(worktrees[0].branch, "feat/alpha");
             assert_eq!(worktrees[0].status, "Conflict on src/engine.rs");
 
+            // Clearing snapshot.file_locks immediately clears conflicts (F929: no stale view cache).
+            let mut cleared = (*s.snapshot).clone();
+            cleared.file_locks = Arc::new(BTreeMap::new());
+            assert!(file_lock_conflicts(cleared.file_locks.values()).is_empty());
+            assert!(!node_has_file_conflict(&cleared, "lane-alpha"));
+            assert!(collect_ownership_locks(&cleared).is_empty());
+
             // Empty snapshot has zero locks, zero worktrees, revision 0, and zero Atlas strings.
             let empty = StoreSnapshot::default();
             assert_eq!(plan_revision(&empty), 0);
-            assert!(collect_ownership_locks(&empty, None).is_empty());
-            assert!(collect_worktree_rows(&empty, None).is_empty());
-            assert!(!node_has_file_conflict(
-                &empty,
-                None,
-                "node-location-stream"
-            ));
+            assert!(collect_ownership_locks(&empty).is_empty());
+            assert!(collect_worktree_rows(&empty).is_empty());
+            assert!(!node_has_file_conflict(&empty, "node-location-stream"));
         });
     }
 

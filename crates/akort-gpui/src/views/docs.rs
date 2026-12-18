@@ -96,9 +96,13 @@ enum DocsLoadState<T> {
 #[derive(Debug, Clone, Default)]
 struct ProjectDocsCache {
     index_state: DocsLoadState<Vec<v1::DocMeta>>,
-    index_fetched_rev: Option<(u64, u64)>,
+    index_completed_rev: Option<(u64, u64)>,
+    index_in_flight: bool,
+    index_dirty: bool,
     stale_state: DocsLoadState<Vec<v1::DocMeta>>,
-    stale_fetched_rev: Option<(u64, u64)>,
+    stale_completed_rev: Option<(u64, u64)>,
+    stale_in_flight: bool,
+    stale_dirty: bool,
     search_query: String,
     search_state: DocsLoadState<Vec<v1::DocSectionHit>>,
     files_paths: Vec<String>,
@@ -238,8 +242,14 @@ fn bump_project_refresh_epoch(session: &DesktopSession, project_id: &str) {
     let mut state = docs_ui_state().lock();
     let entry = state.caches.entry(key).or_default();
     entry.refresh_epoch = entry.refresh_epoch.saturating_add(1);
-    entry.index_fetched_rev = None;
-    entry.stale_fetched_rev = None;
+    entry.index_completed_rev = None;
+    entry.stale_completed_rev = None;
+    if entry.index_in_flight {
+        entry.index_dirty = true;
+    }
+    if entry.stale_in_flight {
+        entry.stale_dirty = true;
+    }
 }
 
 fn fetch_docs_index(
@@ -253,24 +263,34 @@ fn fetch_docs_index(
     }
     let key = cache_key(session, project_id);
     let rev = session.snapshot.revision;
-    let token = {
+    let started_target = {
         let mut state = docs_ui_state().lock();
         let entry = state.caches.entry(key.clone()).or_default();
         if force {
             entry.refresh_epoch = entry.refresh_epoch.saturating_add(1);
-            entry.index_fetched_rev = None;
+            entry.index_completed_rev = None;
         }
         let target = (rev, entry.refresh_epoch);
-        if entry.index_fetched_rev == Some(target) {
+        if entry.index_in_flight {
+            if force || entry.index_completed_rev != Some(target) {
+                entry.index_dirty = true;
+            }
             return;
         }
-        entry.index_fetched_rev = Some(target);
-        if !matches!(entry.index_state, DocsLoadState::Ready(_)) {
+        if !force && entry.index_completed_rev == Some(target) {
+            return;
+        }
+        entry.index_in_flight = true;
+        entry.index_dirty = false;
+        if matches!(entry.index_state, DocsLoadState::Idle)
+            || (force && matches!(entry.index_state, DocsLoadState::Error(_)))
+        {
             entry.index_state = DocsLoadState::Loading;
         }
         target
     };
 
+    let project_id_owned = project_id.to_owned();
     let rpc = session.docs_index(
         project_id,
         None,
@@ -282,18 +302,26 @@ fn fetch_docs_index(
     let handle = session.rt.spawn(rpc);
     cx.spawn(async move |this, cx| {
         let outcome = handle.await;
-        {
+        let should_follow_up = {
             let mut state = docs_ui_state().lock();
             let entry = state.caches.entry(key).or_default();
-            if entry.index_fetched_rev == Some(token) {
-                entry.index_state = match outcome {
-                    Ok(Ok(resp)) => DocsLoadState::Ready(resp.rows),
-                    Ok(Err(err)) => DocsLoadState::Error(err.to_string()),
-                    Err(join) => DocsLoadState::Error(join.to_string()),
-                };
+            entry.index_in_flight = false;
+            entry.index_completed_rev = Some(started_target);
+            entry.index_state = match outcome {
+                Ok(Ok(resp)) => DocsLoadState::Ready(resp.rows),
+                Ok(Err(err)) => DocsLoadState::Error(err.to_string()),
+                Err(join) => DocsLoadState::Error(join.to_string()),
+            };
+            let dirty = entry.index_dirty;
+            entry.index_dirty = false;
+            dirty
+        };
+        let _ = this.update(cx, |session, cx| {
+            if should_follow_up {
+                fetch_docs_index(session, &project_id_owned, false, cx);
             }
-        }
-        let _ = this.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        });
     })
     .detach();
 }
@@ -309,23 +337,33 @@ fn fetch_docs_stale(
     }
     let key = cache_key(session, project_id);
     let rev = session.snapshot.revision;
-    let token = {
+    let started_target = {
         let mut state = docs_ui_state().lock();
         let entry = state.caches.entry(key.clone()).or_default();
         if force {
-            entry.stale_fetched_rev = None;
+            entry.stale_completed_rev = None;
         }
         let target = (rev, entry.refresh_epoch);
-        if entry.stale_fetched_rev == Some(target) {
+        if entry.stale_in_flight {
+            if force || entry.stale_completed_rev != Some(target) {
+                entry.stale_dirty = true;
+            }
             return;
         }
-        entry.stale_fetched_rev = Some(target);
-        if !matches!(entry.stale_state, DocsLoadState::Ready(_)) {
+        if !force && entry.stale_completed_rev == Some(target) {
+            return;
+        }
+        entry.stale_in_flight = true;
+        entry.stale_dirty = false;
+        if matches!(entry.stale_state, DocsLoadState::Idle)
+            || (force && matches!(entry.stale_state, DocsLoadState::Error(_)))
+        {
             entry.stale_state = DocsLoadState::Loading;
         }
         target
     };
 
+    let project_id_owned = project_id.to_owned();
     let rpc = session.docs_list_stale(
         project_id,
         v1::PageRequest {
@@ -336,18 +374,26 @@ fn fetch_docs_stale(
     let handle = session.rt.spawn(rpc);
     cx.spawn(async move |this, cx| {
         let outcome = handle.await;
-        {
+        let should_follow_up = {
             let mut state = docs_ui_state().lock();
             let entry = state.caches.entry(key).or_default();
-            if entry.stale_fetched_rev == Some(token) {
-                entry.stale_state = match outcome {
-                    Ok(Ok(resp)) => DocsLoadState::Ready(resp.rows),
-                    Ok(Err(err)) => DocsLoadState::Error(err.to_string()),
-                    Err(join) => DocsLoadState::Error(join.to_string()),
-                };
+            entry.stale_in_flight = false;
+            entry.stale_completed_rev = Some(started_target);
+            entry.stale_state = match outcome {
+                Ok(Ok(resp)) => DocsLoadState::Ready(resp.rows),
+                Ok(Err(err)) => DocsLoadState::Error(err.to_string()),
+                Err(join) => DocsLoadState::Error(join.to_string()),
+            };
+            let dirty = entry.stale_dirty;
+            entry.stale_dirty = false;
+            dirty
+        };
+        let _ = this.update(cx, |session, cx| {
+            if should_follow_up {
+                fetch_docs_stale(session, &project_id_owned, false, cx);
             }
-        }
-        let _ = this.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        });
     })
     .detach();
 }
@@ -702,12 +748,18 @@ pub fn render_docs_with_meta(
 
     let initialize_control: AnyElement = match project_id.clone() {
         Some(pid) => {
-            let label = if model.subsystems.is_empty() {
+            let is_empty = match docs_override {
+                Some(docs) => docs.is_empty(),
+                None => live_cache.as_ref().is_none_or(|c| match &c.index_state {
+                    DocsLoadState::Ready(rows) => rows.is_empty(),
+                    _ => true,
+                }),
+            };
+            let label = if is_empty {
                 "Initialize"
             } else {
                 "Rebuild index"
             };
-            let is_empty = model.subsystems.is_empty();
             components::secondary_button("docs-initialize", label)
                 .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
                     if is_empty {
@@ -1935,6 +1987,7 @@ mod tests {
     };
     use tokio_stream::wrappers::ReceiverStream;
 
+    #[derive(Default)]
     struct LiveDocsTestState {
         docs: Vec<v1::DocMeta>,
         body_by_id: HashMap<String, String>,
@@ -1944,6 +1997,8 @@ mod tests {
         verified: Vec<(String, String)>,
         rebuilt: usize,
         repo_bindings: Vec<(String, String)>,
+        index_calls: usize,
+        index_gate: Option<Arc<tokio::sync::Notify>>,
     }
 
     struct LiveDocsTestClient {
@@ -1969,8 +2024,15 @@ mod tests {
                 }
 
                 fn docs_index(&self, _request: v1::DocsIndexRequest) -> Rpc<v1::DocsIndexResponse> {
-                    let rows = self.state.lock().docs.clone();
+                    let (rows, gate) = {
+                        let mut guard = self.state.lock();
+                        guard.index_calls += 1;
+                        (guard.docs.clone(), guard.index_gate.take())
+                    };
                     Box::pin(async move {
+                        if let Some(notify) = gate {
+                            notify.notified().await;
+                        }
                         Ok(v1::DocsIndexResponse {
                             rows,
                             ..Default::default()
@@ -2489,6 +2551,8 @@ mod tests {
             verified: Vec::new(),
             rebuilt: 0,
             repo_bindings: Vec::new(),
+            index_calls: 0,
+            index_gate: None,
         }));
         let (store, shadow) = rt.block_on(async {
             let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
@@ -2633,5 +2697,101 @@ mod tests {
             recorded.repo_bindings,
             vec![("proj-engine".to_owned(), "/tmp/engine-repo".to_owned())]
         );
+    }
+
+    #[gpui::test]
+    fn docs_index_single_flight_applies_first_reply_even_while_snapshot_revision_advances(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let state = Arc::new(Mutex::new(LiveDocsTestState {
+            docs: vec![v1::DocMeta {
+                id: "doc-stream".to_owned(),
+                kind: Some(v1::DocKind::Overview as i32),
+                title: "Streaming Docs".to_owned(),
+                rel_path: ".akort/docs/overview.md".to_owned(),
+                ..Default::default()
+            }],
+            index_gate: Some(gate.clone()),
+            ..Default::default()
+        }));
+        let (store, shadow) = rt.block_on(async {
+            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
+            let client: Arc<dyn AkortClient> = Arc::new(LiveDocsTestClient {
+                inner: connected.client,
+                state: state.clone(),
+            });
+            let scope = DeviceScope {
+                environment_id: "env-docs-f928".to_owned(),
+                principal_id: "owner-test".to_owned(),
+                device_id: "desktop-test".to_owned(),
+            };
+            let store =
+                AkortStore::with_storage(client, scope, Arc::new(MemoryDeviceStorage::new()));
+            (store, connected.shadow)
+        });
+        let session = cx.new(|cx| {
+            DesktopSession::new(rt.clone(), store, shadow, "live", String::new(), false, cx)
+        });
+
+        // First fetch starts at rev 1 and blocks on gate; two newer snapshot revisions
+        // arrive while it is still in flight (F928).
+        session.update(cx, |s, cx| {
+            let mut snap = (*s.snapshot).clone();
+            snap.environment_id = "env-docs-f928".to_owned();
+            snap.revision = 1;
+            s.snapshot = Arc::new(snap);
+            fetch_docs_index(s, "proj-f928", false, cx);
+
+            let mut snap2 = (*s.snapshot).clone();
+            snap2.revision = 2;
+            s.snapshot = Arc::new(snap2);
+            fetch_docs_index(s, "proj-f928", false, cx);
+
+            let mut snap3 = (*s.snapshot).clone();
+            snap3.revision = 3;
+            s.snapshot = Arc::new(snap3);
+            fetch_docs_index(s, "proj-f928", false, cx);
+        });
+
+        for _ in 0..5 {
+            rt.block_on(async {
+                tokio::task::yield_now().await;
+            });
+            cx.run_until_parked();
+        }
+        // Single-flight: only 1 RPC was dispatched while in flight, not 3.
+        assert_eq!(state.lock().index_calls, 1);
+
+        // Release first reply: it MUST apply immediately (not starved on Loading)
+        // and trigger exactly one dirty follow-up fetch for rev 3.
+        gate.notify_one();
+        for _ in 0..20 {
+            rt.block_on(async {
+                tokio::task::yield_now().await;
+            });
+            cx.run_until_parked();
+        }
+
+        session.read_with(cx, |s, _| {
+            let key = cache_key(s, "proj-f928");
+            let guard = docs_ui_state().lock();
+            let cache = guard.caches.get(&key).expect("project docs cache");
+            assert!(matches!(
+                &cache.index_state,
+                DocsLoadState::Ready(rows) if rows.len() == 1 && rows[0].id == "doc-stream"
+            ));
+            assert!(!cache.index_in_flight);
+            assert!(!cache.index_dirty);
+        });
+        assert_eq!(state.lock().index_calls, 2);
     }
 }
