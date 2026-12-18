@@ -16,7 +16,7 @@ use akort_daemon::mcp::{
 };
 use akort_daemon::mission::control::STAGE_CHECK_UNMET;
 use akort_daemon::plan_engine::scope;
-use akort_daemon::state::{AgentMeta, NodeMeta, ResourceMeta, ReviewBinding};
+use akort_daemon::state::{AgentMeta, NodeDesignAdoption, NodeMeta, ResourceMeta, ReviewBinding};
 use akort_daemon::storage::Tx;
 use akort_daemon::{AkortDaemon, Io, v1};
 use axum::extract::{Request, State};
@@ -225,6 +225,7 @@ pub const CASE_NODE: &str = "node-retry-backoff";
 pub const CASE_IMPLEMENTER: &str = "impl-1";
 pub const CASE_REVIEW_SLOT: &str = "slot-1";
 pub const CASE_REVIEWED_SHA: &str = "4f2a9c1";
+const CASE_LANE_BASELINE_SHA: &str = "1111111111111111111111111111111111111111";
 pub const CASE_MONOLITH_LANE: &str = "lane-monolith-bundle";
 pub const CASE_SERIAL_PEER_A: &str = "lane-disjoint-a";
 pub const CASE_SERIAL_PEER_B: &str = "lane-disjoint-b";
@@ -573,6 +574,14 @@ async fn seed_case(
                 CASE_LEAD,
                 lane_revision,
                 Some(CASE_REVIEW_SLOT),
+            );
+            tx.internal().node_design_adoption.insert(
+                CASE_LANE.to_owned(),
+                NodeDesignAdoption {
+                    adopted_at_sha: Some(CASE_LANE_BASELINE_SHA.to_owned()),
+                    adopted_by: Some(CASE_LEAD.to_owned()),
+                    ..Default::default()
+                },
             );
             put_lane(tx, CASE_NODE, CASE_IMPLEMENTER, 1, None);
             tx.internal().resources.insert(

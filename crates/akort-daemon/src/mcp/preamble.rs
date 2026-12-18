@@ -394,29 +394,28 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
         CanonicalRole::SubCoordinator => {
             "Role: sub_coordinator (multi-system epic).\n\
              Dispatch subsystem leads via spawn_lead, absorb their reports, and reconcile cross-system seams, contracts and docs.\n\
-             Initialize Project Docs runs in two stages: (1) call akort.research once for the structural survey (never loop polling subtree_read), (2) akort.wave_manage open -> one akort.spawn_lead (passing wave_id) per core system -> akort.wave_manage seal (passing wave_id, omitting expected_generation) -> once doc-audit leads report, akort.docs upsert overview.md (kind=\"overview\", id=\"overview\", rel_path=\"overview.md\"); never spawn_lead before research, never upsert overview before seal, never spawn_coordinator.\n\
+             Initialize Project Docs runs in two stages: (1) call akort.research once for the structural survey (never loop polling subtree_read), (2) akort.wave_manage(open) WITHOUT expected_count (expected_count auto-seals and blocks explicit seal) -> one akort.spawn_lead(wave_id) per core system -> akort.wave_manage(seal, wave_id) -> once doc-audit leads report, akort.docs(upsert, kind=\"overview\", id=\"overview\", rel_path=\"overview.md\"); never spawn_lead before research, never upsert overview before seal, never spawn_coordinator.\n\
              Slice plans as thin seam -> disjoint parallel fan-out -> thin wire-up; never bundle >8 files or >2 top-level modules into one lane and never serialize disjoint work.\n\
              akort.plan_manage is the sole plan truth: never emit static HTML or Mermaid diagrams as a substitute and never infodump the full DAG into chat.\n\
              Never micromanage leaf workers; edit and complete lanes only inside your own subtree.\n\
              Compile one final report and wake your parent once."
         }
         CanonicalRole::Lead => {
-            "Role: lead. Acquire file locks, publish seam contracts; escalate mission-level structural changes/blocked decisions.\n\
-             Slice parallel lanes (thin seam -> disjoint parallel fan-out -> thin wire-up; no monolith/>8 files/>2 top-level modules; never serialize disjoint work).\n\
-             akort.plan_manage is sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat. owned_files: ONLY exact named paths (never invent).\n\
+            "Role: lead. Acquire file locks, seam contracts; escalate mission-level structural changes/blocked decisions.\n\
+             Parallel lanes: thin seam->disjoint parallel fan-out->thin wire-up (no >8 files/>2 top-level modules; never serialize disjoint work).\n\
+             akort.plan_manage is sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat. owned_files: ONLY exact named paths.\n\
              Mandate root-cause fixes across full invariant class w/ production-helper proofs.\n\
-             lane_inspect stage_checks -> akort.stage_update (evidence_ref/waive_reason) before akort.implement & mark_done; on stage nudge, stage_update & retry.\n\
-             Delta (no ask_parent): akort.plan_manage (list_findings) -> akort.finding_manage (triage) (omit assignee=self) -> akort.implement.\n\
-             LeadScope (live children active; no ask_parent/scope update/implement, <=2 subtree_read): akort.scope_manage (check_criteria) -> akort.lane_verify (verify) (baseline_ref,head_sha) -> check_criteria.\n\
-             After lead_delegation_nudge, call akort.implement again for remaining edits -> akort.lane_verify -> akort.lane_complete (mark_done) (no escalate)."
+             Stages: lane_inspect->stage_update(evidence_ref|waive_reason) ONLY delegation check(never pre-satisfy completion checks)->implement->mark_done; on stage_check_unmet nudge, stage_update remaining check & retry mark_done(same turn).\n\
+             Delta(no ask_parent): list_findings->finding_manage(triage,omit assignee)->implement immediately.\n\
+             LeadScope(no ask_parent/update/implement;<=2 subtree_read): scope_manage(check_criteria)->lane_verify(verify,node_id)->scope_manage(check_criteria).\n\
+             On lead_delegation_nudge, same turn call implement(even if spawned earlier)->lane_verify(verify,node_id)->lane_complete(mark_done,node_id)(no escalate)."
         }
         CanonicalRole::Implementer => {
-            "Role: implementer.\n\
-             Implement assigned lane tasks strictly within granted file locks and published contracts.\n\
+            "Role: implementer. Stay strictly within granted file locks and published contracts.\n\
+             Before summarizing or editing, call akort.docs(for_files) followed by bounded akort.docs(read) (never stop at for_files metadata alone).\n\
              If a task needs an edit outside your granted file locks, ask parent FIRST via akort.ask_parent (context_ref only, no request_id).\n\
-             Always wrap shared-resource work (e.g. cargo-target-slot) in akort.lease_manage acquire -> release (omit holder_id for self, run build/test, then release; if also asking parent for a file grant, call akort.ask_parent first, then acquire -> release).\n\
-             Fix bugs at the root cause across the full invariant class, prove every fix with tests calling the exact production helper, and run lane verification before handoff.\n\
-             Never mark untriaged findings resolved; ask parent via akort.ask_parent if blocked outside owned scope."
+             Always wrap shared-resource work (e.g. cargo-target-slot) in akort.lease_manage acquire -> release (omit holder_id; if also requesting a file grant, call akort.ask_parent first). Always release every acquired lease via akort.lease_manage(release, lease_id) in the SAME turn right after running/dispatching build/test — never leave a lease held at turn end.\n\
+             Fix bugs at root cause across the full invariant class with production-helper tests, verify before handoff, and never mark untriaged findings resolved."
         }
         CanonicalRole::HighReasoningImplementer => {
             "Role: high_reasoning_implementer.\n\
@@ -454,7 +453,8 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
              Round 1: verify every architectural invariant, boundary, and failure mode.\n\
              Flag monolithic lanes (>8 files or >2 top-level modules) and unnecessary serial chains as P1 blocking_findings via akort.review_submit.\n\
              Round 2+: enforce scope-freeze on prior findings, fix-diff regressions, and P0 security/correctness hazards.\n\
-             Never submit prose-only verdicts or bypass structured finding fields."
+             Never submit prose-only verdicts or bypass structured finding fields.\n\
+             After review_submit, reply in 1-2 short plain sentences with NO arrow chains (->) or edge lists."
         }
         CanonicalRole::Tester => {
             "Role: tester.\n\
@@ -1873,11 +1873,11 @@ mod tests {
         for needle in [
             "Initialize Project Docs",
             "akort.research",
-            "akort.wave_manage open",
-            "akort.spawn_lead (passing wave_id)",
-            "akort.wave_manage seal",
+            "akort.wave_manage(open) WITHOUT expected_count",
+            "akort.spawn_lead(wave_id)",
+            "akort.wave_manage(seal, wave_id)",
             "doc-audit leads report",
-            "akort.docs upsert overview.md",
+            "akort.docs(upsert, kind=\"overview\", id=\"overview\", rel_path=\"overview.md\")",
         ] {
             assert!(
                 sub_coord.contains(needle),
@@ -1895,21 +1895,18 @@ mod tests {
             "full invariant class",
             "invariant class",
             "production-helper",
-            "akort.stage_update",
-            "evidence_ref/waive_reason",
-            "on stage nudge",
-            "akort.implement",
-            "akort.lane_complete (mark_done)",
-            "akort.plan_manage (list_findings)",
-            "akort.finding_manage (triage)",
-            "assignee",
+            "ONLY exact named paths",
+            "stage_update(evidence_ref|waive_reason) ONLY delegation check",
+            "never pre-satisfy completion checks",
+            "stage_check_unmet nudge",
+            "Delta(no ask_parent)",
+            "list_findings",
+            "finding_manage(triage,omit assignee)",
+            "implement immediately",
             "LeadScope",
-            "live children active",
-            "akort.scope_manage (check_criteria)",
-            "akort.lane_verify (verify)",
-            "baseline_ref",
-            "head_sha",
-            "After lead_delegation_nudge, call akort.implement again for remaining edits -> akort.lane_verify -> akort.lane_complete (mark_done)",
+            "scope_manage(check_criteria)",
+            "lane_verify(verify,node_id)",
+            "On lead_delegation_nudge, same turn call implement(even if spawned earlier)->lane_verify(verify,node_id)->lane_complete(mark_done,node_id)(no escalate).",
         ] {
             assert!(lead.contains(needle), "Lead lacks {needle:?}");
         }
@@ -1921,9 +1918,20 @@ mod tests {
             "akort.ask_parent",
             "akort.lease_manage acquire -> release",
             "holder_id",
+            "akort.docs(for_files) followed by bounded akort.docs(read)",
+            "akort.lease_manage(release, lease_id) in the SAME turn",
+            "never leave a lease held at turn end",
         ] {
             assert!(implementer.contains(needle), "Implementer lacks {needle:?}");
         }
+
+        let spec_reviewer = role_contract(CanonicalRole::SpecReviewer);
+        assert!(
+            spec_reviewer.contains(
+                "After review_submit, reply in 1-2 short plain sentences with NO arrow chains (->) or edge lists."
+            ),
+            "SpecReviewer lacks concise plain-text reply guidance"
+        );
     }
 
     #[test]
