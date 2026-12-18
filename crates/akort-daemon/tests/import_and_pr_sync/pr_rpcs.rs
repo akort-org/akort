@@ -1,11 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! `UnlinkPr`, `WithdrawMerge` and `GenerateGuide`: the reverse states of PR linking and landing, and the deterministic review guide.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use akort_daemon::fixture::ids;
+use akort_daemon::mesh::SecretVault;
+use akort_daemon::mesh::vault::MemoryVault;
+use akort_daemon::pr_sync::github::GithubClient;
+use akort_daemon::pr_sync::{self, PrSync};
 use akort_daemon::storage::{LaneCompletionWitness, Tx, record_lane_completion_witness};
 use akort_daemon::v1;
+use akort_daemon::v1::artifact_service_client::ArtifactServiceClient;
+use akort_daemon::v1::mission_service_client::MissionServiceClient;
 use akort_daemon::v1::pr_service_client::PrServiceClient;
 use akort_daemon::{Actor, AkortDaemon, mission};
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use tokio_stream::StreamExt;
 
 use crate::common::*;
 
@@ -1293,5 +1306,1846 @@ async fn unlink_pr_agent_retry_replays_idempotently_while_other_agents_stay_deni
         .expect_err("stripped PrManage must deny replay");
     assert_eq!(narrowed_denied.code(), tonic::Code::PermissionDenied);
 
+    shutdown(daemon);
+}
+
+// ---- Local mock GitHub, real forge client, real outbox worker ----
+
+const SLUG: &str = "acme/atlas-app";
+const FPR: &str = "pr-acme/atlas-app-9";
+const FORGE_TOKEN: &str = "ghp_PRRPCSforgeTOKEN0123456789";
+const SHA1: &str = "1111111111111111111111111111111111111111";
+const SHA2: &str = "2222222222222222222222222222222222222222";
+const BOUND: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug)]
+struct Seen {
+    method: Method,
+    target: String,
+    auth: Option<String>,
+    body: serde_json::Value,
+}
+
+struct Route {
+    method: Method,
+    path: String,
+    replies: VecDeque<(u16, String)>,
+}
+
+#[derive(Default)]
+struct MockState {
+    seen: Mutex<Vec<Seen>>,
+    routes: Mutex<Vec<Route>>,
+}
+
+async fn mock_handler(
+    State(state): State<Arc<MockState>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    state.seen.lock().expect("seen").push(Seen {
+        method: method.clone(),
+        target: uri
+            .path_and_query()
+            .map(|p| p.as_str().to_owned())
+            .unwrap_or_default(),
+        auth: headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
+        body: serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+    });
+    let (status, text) = {
+        let mut routes = state.routes.lock().expect("routes");
+        match routes
+            .iter_mut()
+            .find(|r| r.method == method && r.path == uri.path())
+        {
+            Some(route) if route.replies.len() > 1 => route.replies.pop_front().expect("reply"),
+            Some(route) => route.replies[0].clone(),
+            None => (404, "{}".to_owned()),
+        }
+    };
+    axum::response::Response::builder()
+        .status(StatusCode::from_u16(status).expect("status"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(text))
+        .expect("response")
+}
+
+struct MockGithub {
+    state: Arc<MockState>,
+    base: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockGithub {
+    async fn start() -> Self {
+        let state = Arc::new(MockState::default());
+        let app = axum::Router::new()
+            .fallback(mock_handler)
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock github");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self { state, base, task }
+    }
+
+    /// Scripts `method path`; replies pop in order and the last one repeats.
+    fn on(&self, method: Method, path: &str, replies: &[(u16, &str)]) {
+        let mut routes = self.state.routes.lock().expect("routes");
+        routes.retain(|r| !(r.method == method && r.path == path));
+        routes.push(Route {
+            method,
+            path: path.to_owned(),
+            replies: replies.iter().map(|(s, b)| (*s, (*b).to_owned())).collect(),
+        });
+    }
+
+    fn client(&self) -> Arc<GithubClient> {
+        Arc::new(GithubClient::with_base_url(self.base.clone()))
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.state.seen.lock().expect("seen").clone()
+    }
+
+    fn hits(&self, method: Method, path: &str) -> Vec<Seen> {
+        self.seen()
+            .into_iter()
+            .filter(|s| s.method == method && s.target.split('?').next().is_some_and(|p| p == path))
+            .collect()
+    }
+
+    fn stop(self) {
+        self.task.abort();
+    }
+}
+
+fn pull_json(head: &str, merged: bool) -> String {
+    serde_json::json!({
+        "state": if merged { "closed" } else { "open" },
+        "merged": merged,
+        "head": { "sha": head },
+    })
+    .to_string()
+}
+
+fn checks_json() -> String {
+    serde_json::json!({
+        "total_count": 1,
+        "check_runs": [{
+            "id": 1, "name": "ci", "app": { "slug": "gha" }, "check_suite": { "id": 7 },
+            "status": "completed", "conclusion": "success",
+        }],
+    })
+    .to_string()
+}
+
+async fn vault_with_forge_token() -> Arc<MemoryVault> {
+    let vault = Arc::new(MemoryVault::new());
+    vault
+        .put(&pr_sync::token_key("github"), FORGE_TOKEN.as_bytes())
+        .await
+        .expect("provision token");
+    vault
+}
+
+struct IdleRunner;
+
+impl akort_daemon::AgentRunner for IdleRunner {
+    fn dispatch(
+        &self,
+        intent: akort_daemon::mission::AgentDispatch,
+    ) -> akort_daemon::Io<'_, Result<akort_daemon::DispatchAck, akort_daemon::mission::DispatchError>>
+    {
+        Box::pin(async move {
+            Ok(akort_daemon::DispatchAck::new(format!(
+                "ack:{}",
+                intent.intent_key
+            )))
+        })
+    }
+}
+
+struct Worker {
+    stop: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Worker {
+    fn spawn(
+        daemon: &Arc<AkortDaemon>,
+        mock: &MockGithub,
+        vault: Arc<MemoryVault>,
+        retry: Duration,
+    ) -> Self {
+        let (stop, handle) = daemon
+            .spawn_stoppable_outbox_worker_with_forge(
+                Arc::new(IdleRunner),
+                mock.client(),
+                vault,
+                mission::OutboxRetry {
+                    initial: retry,
+                    max: retry,
+                },
+            )
+            .expect("outbox worker");
+        Self { stop, handle }
+    }
+
+    async fn stop(self) {
+        let _ = self.stop.send(true);
+        tokio::time::timeout(BOUND, self.handle)
+            .await
+            .expect("worker stops in time")
+            .expect("worker joins");
+    }
+}
+
+/// Re-checks `done` each time the worker parks; fails if it never holds within [`BOUND`].
+async fn settled(daemon: &AkortDaemon, what: &str, mut done: impl FnMut() -> bool) {
+    let waited = tokio::time::timeout(BOUND, async {
+        loop {
+            if done() {
+                return;
+            }
+            daemon.outbox_worker_parked().await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "worker never settled: {what}");
+}
+
+fn fpr_row(daemon: &AkortDaemon) -> Option<v1::PullRequest> {
+    daemon.read(|s| s.get::<v1::PullRequest>(FPR).cloned())
+}
+
+fn fpr_queue(daemon: &AkortDaemon) -> Option<v1::MergeQueueState> {
+    fpr_row(daemon)
+        .and_then(|pr| pr.queue_state)
+        .and_then(|raw| v1::MergeQueueState::try_from(raw).ok())
+}
+
+async fn forge_linked(name: &str) -> (TestDir, Arc<AkortDaemon>) {
+    let (dir, daemon) = seeded(name).await;
+    assert_accepted(&link_as(&daemon, LANE, SLUG, NUMBER).await);
+    host(&daemon, |tx| {
+        let mut pr = tx.get::<v1::PullRequest>(FPR).cloned().expect("pr");
+        pr.head_sha = HEAD.into();
+        if let Some(r) = pr.r#ref.as_mut() {
+            r.revision += 1;
+        }
+        tx.put(pr);
+    })
+    .await;
+    (dir, daemon)
+}
+
+async fn stage_for(daemon: &AkortDaemon, target: v1::Target, text: &str) -> v1::Ref {
+    daemon
+        .submit(
+            &owner(),
+            v1::StageBatchRequest {
+                meta: meta(target, 0),
+                batch_id: rid(),
+                purpose: Some(v1::StagePurpose::MessageBody as i32),
+                ordinal: 0,
+                digest: akort_daemon::staging::digest(text.as_bytes()),
+                chunk: text.as_bytes().to_vec(),
+                final_chunk: true,
+            },
+        )
+        .await
+        .expect("stage")
+        .result
+        .expect("staged ref")
+}
+
+#[derive(Clone)]
+struct Caller {
+    actor: Option<String>,
+    device: String,
+    credential: String,
+}
+
+impl tonic::service::Interceptor for Caller {
+    fn call(
+        &mut self,
+        mut request: tonic::Request<()>,
+    ) -> Result<tonic::Request<()>, tonic::Status> {
+        let metadata = request.metadata_mut();
+        if let Some(actor) = &self.actor {
+            metadata.insert(
+                akort_daemon::server::ACTOR_HEADER,
+                actor.parse().expect("actor header"),
+            );
+        }
+        metadata.insert(
+            akort_daemon::server::DEVICE_HEADER,
+            self.device.parse().expect("device header"),
+        );
+        metadata.insert(
+            akort_daemon::server::CREDENTIAL_HEADER,
+            self.credential.parse().expect("credential header"),
+        );
+        Ok(request)
+    }
+}
+
+impl Caller {
+    fn owner(daemon: &AkortDaemon) -> Self {
+        Self {
+            actor: Some("owner".into()),
+            device: "desktop-local".into(),
+            credential: daemon.owner_session_token().to_string(),
+        }
+    }
+
+    fn phone() -> Self {
+        Self {
+            actor: None,
+            device: ids::DEVICE_PHONE.into(),
+            credential: ids::DEVICE_PHONE_CREDENTIAL.into(),
+        }
+    }
+
+    async fn agent(daemon: &AkortDaemon, agent_id: &str, role: &str) -> Self {
+        let mission_id = daemon
+            .read(|s| {
+                s.internal
+                    .agents
+                    .get(agent_id)
+                    .map(|m| m.mission_id.clone())
+            })
+            .expect("seeded agent");
+        let pinned = agent_id.to_owned();
+        let pin = daemon.read(|s| s.get::<v1::Pin>(&pinned).map(|p| p.generation));
+        let pin = match pin {
+            Some(generation) => generation,
+            None => {
+                let aid = agent_id.to_owned();
+                host(daemon, move |tx| {
+                    tx.put(v1::Pin {
+                        agent_id: aid,
+                        generation: 1,
+                        ..Default::default()
+                    });
+                })
+                .await;
+                1
+            }
+        };
+        let owner_epoch = daemon.read(|s| {
+            s.internal
+                .missions
+                .get(&mission_id)
+                .map_or(1, |m| m.owner_epoch)
+        });
+        let minted = akort_daemon::mcp::McpTokenAuthority::new()
+            .expect("authority")
+            .mint_agent_token(
+                daemon,
+                akort_daemon::mcp::MintTokenSpec {
+                    agent_id: agent_id.into(),
+                    role_key: role.into(),
+                    mission_id,
+                    owner_epoch,
+                    pin_generation: pin,
+                },
+            )
+            .await
+            .expect("mint agent token");
+        Self {
+            actor: Some(agent_id.into()),
+            device: akort_daemon::authz::agent_device_id(agent_id),
+            credential: minted.bearer.to_string(),
+        }
+    }
+}
+
+type Wire = tonic::service::interceptor::InterceptedService<tonic::transport::Channel, Caller>;
+
+struct Grpc {
+    channel: tonic::transport::Channel,
+    stop: tokio::sync::oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<Result<(), akort_daemon::DaemonError>>,
+}
+
+impl Grpc {
+    async fn start(daemon: &Arc<AkortDaemon>) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+            listener,
+            daemon.clone(),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .expect("endpoint")
+            .connect()
+            .await
+            .expect("connect");
+        Self {
+            channel,
+            stop,
+            server,
+        }
+    }
+
+    fn pr(&self, caller: &Caller) -> PrServiceClient<Wire> {
+        PrServiceClient::with_interceptor(self.channel.clone(), caller.clone())
+    }
+
+    fn missions(&self, caller: &Caller) -> MissionServiceClient<Wire> {
+        MissionServiceClient::with_interceptor(self.channel.clone(), caller.clone())
+    }
+
+    fn artifacts(&self, caller: &Caller) -> ArtifactServiceClient<Wire> {
+        ArtifactServiceClient::with_interceptor(self.channel.clone(), caller.clone())
+    }
+
+    async fn fetch(&self, caller: &Caller, artifact_id: &str) -> Result<Vec<u8>, tonic::Status> {
+        let mut stream = self
+            .artifacts(caller)
+            .fetch_artifact(v1::FetchArtifactRequest {
+                target: Some(local()),
+                artifact_id: artifact_id.into(),
+                expected_sha256: String::new(),
+                offset: 0,
+            })
+            .await?
+            .into_inner();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(BOUND, stream.next())
+            .await
+            .expect("chunk within bound")
+        {
+            bytes.extend_from_slice(&chunk?.data);
+        }
+        Ok(bytes)
+    }
+
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        self.server.await.expect("join").expect("serve");
+    }
+}
+
+async fn list_changes_of(grpc: &Grpc, caller: &Caller) -> Vec<v1::ChangedFile> {
+    grpc.pr(caller)
+        .list_changes(v1::ListChangesRequest {
+            window: list_window(),
+            pr_id: FPR.into(),
+        })
+        .await
+        .expect("list changes")
+        .into_inner()
+        .rows
+}
+
+async fn list_hunks_all(grpc: &Grpc, caller: &Caller) -> Vec<v1::Hunk> {
+    grpc.pr(caller)
+        .list_hunks(v1::ListHunksRequest {
+            window: list_window(),
+            file_id: String::new(),
+        })
+        .await
+        .expect("list hunks")
+        .into_inner()
+        .rows
+}
+
+fn file_json(
+    name: &str,
+    old: Option<&str>,
+    status: &str,
+    (additions, deletions): (u64, u64),
+    patch: Option<&str>,
+) -> serde_json::Value {
+    let mut file = serde_json::json!({
+        "filename": name, "status": status, "additions": additions, "deletions": deletions,
+    });
+    if let Some(old) = old {
+        file["previous_filename"] = old.into();
+    }
+    if let Some(patch) = patch {
+        file["patch"] = patch.into();
+    }
+    file
+}
+
+const LIB_PATCH: &str = "@@ -1,3 +1,4 @@\n ctx\n+add\n ctx\n ctx\n@@ -5 +5 @@\n-old\n+new\n";
+const NEW_PATCH: &str = "@@ -0,0 +1,3 @@\n+a\n+b\n+c\n";
+const GONE_PATCH: &str = "@@ -1,2 +0,0 @@\n-x\n-y\n";
+
+fn forge_files_v1() -> String {
+    serde_json::Value::Array(vec![
+        file_json("src/new.rs", None, "added", (3, 0), Some(NEW_PATCH)),
+        file_json("src/lib.rs", None, "modified", (2, 1), Some(LIB_PATCH)),
+        file_json("src/b.rs", Some("src/a.rs"), "renamed", (0, 0), None),
+        file_json("src/gone.rs", None, "removed", (0, 2), Some(GONE_PATCH)),
+    ])
+    .to_string()
+}
+
+fn forge_files_v2() -> String {
+    serde_json::Value::Array(vec![
+        file_json(
+            "src/lib.rs",
+            None,
+            "modified",
+            (1, 1),
+            Some("@@ -9 +9 @@\n-q\n+r\n"),
+        ),
+        file_json(
+            "docs/readme.md",
+            None,
+            "added",
+            (1, 0),
+            Some("@@ -0,0 +1 @@\n+hi\n"),
+        ),
+    ])
+    .to_string()
+}
+
+fn script_head(mock: &MockGithub, head: &str, files: &str) {
+    mock.on(
+        Method::GET,
+        &format!("/repos/{SLUG}/pulls/{NUMBER}"),
+        &[(200, &pull_json(head, false))],
+    );
+    mock.on(
+        Method::GET,
+        &format!("/repos/{SLUG}/commits/{head}/check-runs"),
+        &[(200, &checks_json())],
+    );
+    mock.on(
+        Method::GET,
+        &format!("/repos/{SLUG}/pulls/{NUMBER}/files"),
+        &[(200, files)],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_hunks_and_markers_follow_the_forge_head_and_unlink_cleans_up() {
+    let (_dir, daemon) = seeded("forge-changes").await;
+    assert_accepted(&link_as(&daemon, LANE, SLUG, NUMBER).await);
+    assert_accepted(
+        &daemon
+            .submit(
+                &owner(),
+                v1::WatchPrRequest {
+                    meta: meta(entity(FPR), 0),
+                    enabled: true,
+                },
+            )
+            .await
+            .expect("watch"),
+    );
+    let mock = MockGithub::start().await;
+    script_head(&mock, SHA1, &forge_files_v1());
+    let sync = PrSync::new(mock.client(), vault_with_forge_token().await);
+    let grpc = Grpc::start(&daemon).await;
+    let owner_caller = Caller::owner(&daemon);
+
+    let report = sync.run_once(&daemon).await.expect("run once");
+    assert_eq!(report.polled, 1, "{report:?}");
+    assert_eq!(
+        fpr_row(&daemon).map(|pr| pr.head_sha).as_deref(),
+        Some(SHA1)
+    );
+    for seen in mock.seen() {
+        assert_eq!(
+            seen.auth.as_deref(),
+            Some(format!("Bearer {FORGE_TOKEN}").as_str())
+        );
+    }
+
+    let files = list_changes_of(&grpc, &owner_caller).await;
+    let by_path = |path: &str| {
+        files
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap_or_else(|| panic!("{path} missing: {files:?}"))
+            .clone()
+    };
+    assert_eq!(files.len(), 4, "{files:?}");
+    let added = by_path("src/new.rs");
+    assert_eq!(
+        (
+            added.change,
+            added.additions,
+            added.deletions,
+            added.hunk_count
+        ),
+        (Some(v1::FileChangeKind::Added as i32), 3, 0, 1)
+    );
+    assert_eq!(added.old_path, None);
+    assert_eq!(added.pr_id, FPR);
+    let lib = by_path("src/lib.rs");
+    assert_eq!(
+        (lib.change, lib.additions, lib.deletions, lib.hunk_count),
+        (Some(v1::FileChangeKind::Modified as i32), 2, 1, 2)
+    );
+    let renamed = by_path("src/b.rs");
+    assert_eq!(renamed.change, Some(v1::FileChangeKind::Renamed as i32));
+    assert_eq!(renamed.old_path.as_deref(), Some("src/a.rs"));
+    assert_eq!(renamed.hunk_count, 0);
+    let gone = by_path("src/gone.rs");
+    assert_eq!(
+        (gone.change, gone.additions, gone.deletions, gone.hunk_count),
+        (Some(v1::FileChangeKind::Deleted as i32), 0, 2, 1)
+    );
+
+    let hunks = list_hunks_all(&grpc, &owner_caller).await;
+    assert_eq!(hunks.len(), 4, "{hunks:?}");
+    let lib_id = lib.r#ref.as_ref().expect("ref").id.clone();
+    let mut lib_hunks: Vec<&v1::Hunk> = hunks.iter().filter(|h| h.file_id == lib_id).collect();
+    lib_hunks.sort_by_key(|h| h.ordinal);
+    assert_eq!(lib_hunks.len(), 2);
+    let shape = |h: &v1::Hunk| {
+        (
+            h.ordinal,
+            h.old_start,
+            h.old_lines,
+            h.new_start,
+            h.new_lines,
+        )
+    };
+    assert_eq!(shape(lib_hunks[0]), (0, 1, 3, 1, 4));
+    assert_eq!(
+        shape(lib_hunks[1]),
+        (1, 5, 1, 5, 1),
+        "omitted count means 1"
+    );
+    let bodies = [
+        "@@ -1,3 +1,4 @@\n ctx\n+add\n ctx\n ctx\n",
+        "@@ -5 +5 @@\n-old\n+new\n",
+    ];
+    let mut old_body_refs = Vec::new();
+    for (hunk, expected) in lib_hunks.iter().zip(bodies) {
+        let body_ref = hunk.body_ref.as_ref().expect("body ref");
+        assert_eq!(body_ref.kind, "artifacts");
+        let bytes = grpc
+            .fetch(&owner_caller, &body_ref.id)
+            .await
+            .expect("fetch body");
+        assert_eq!(bytes, expected.as_bytes());
+        old_body_refs.push(body_ref.id.clone());
+    }
+    let gone_hunk = hunks
+        .iter()
+        .find(|h| Some(&h.file_id) == gone.r#ref.as_ref().map(|r| &r.id))
+        .expect("gone hunk");
+    assert_eq!(shape(gone_hunk), (0, 1, 2, 0, 0));
+    assert!(hunks.iter().all(|h| {
+        h.file_id
+            != renamed
+                .r#ref
+                .as_ref()
+                .map(|r| r.id.clone())
+                .unwrap_or_default()
+    }));
+
+    script_head(&mock, SHA2, &forge_files_v2());
+    let report = sync.run_once(&daemon).await.expect("run once at sha2");
+    assert_eq!(report.polled, 1, "{report:?}");
+    assert_eq!(
+        fpr_row(&daemon).map(|pr| pr.head_sha).as_deref(),
+        Some(SHA2)
+    );
+    let files = list_changes_of(&grpc, &owner_caller).await;
+    let mut paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        ["docs/readme.md", "src/lib.rs"],
+        "sha1 rows replaced"
+    );
+    let hunks = list_hunks_all(&grpc, &owner_caller).await;
+    assert_eq!(hunks.len(), 2, "{hunks:?}");
+    let replaced = grpc
+        .fetch(
+            &owner_caller,
+            &hunks
+                .iter()
+                .find(|h| h.old_start == 9)
+                .and_then(|h| h.body_ref.clone())
+                .expect("sha2 hunk body")
+                .id,
+        )
+        .await
+        .expect("fetch sha2 body");
+    assert_eq!(replaced, b"@@ -9 +9 @@\n-q\n+r\n");
+    for stale in &old_body_refs {
+        assert!(
+            grpc.fetch(&owner_caller, stale).await.is_err(),
+            "sha1 body {stale} is gone"
+        );
+    }
+
+    host(&daemon, |tx| {
+        tx.put(v1::TranscriptItem {
+            r#ref: Some(tx.make_ref("transcript", "transcript-marker-pr", 1)),
+            thread_id: ids::THREAD_MAP_VIEW.into(),
+            turn_id: "turn-marker-pr".into(),
+            ordinal: 9_100,
+            body: Some(v1::transcript_item::Body::Marker(v1::MarkerNotice {
+                marker_id: "marker-pr".into(),
+                label: "PR head moved".into(),
+            })),
+            ..Default::default()
+        });
+    })
+    .await;
+    let markers = grpc
+        .missions(&owner_caller)
+        .list_markers(v1::ListMarkersRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    thread_id: Some(ids::THREAD_MAP_VIEW.into()),
+                    ..local()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: 50,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("list markers")
+        .into_inner()
+        .rows;
+    assert_eq!(markers.len(), 1, "{markers:?}");
+    assert_eq!(markers[0].label, "PR head moved");
+    assert_eq!(markers[0].ordinal, 9_100);
+
+    assert_accepted(&approve_pr_id(&daemon, SHA2).await);
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM outbox WHERE target_kind = 'prs' AND state = 'pending'"
+        ),
+        1
+    );
+    assert_accepted(&unlink_at(&daemon, entity(FPR), pr_revision_of(&daemon)).await);
+    assert_eq!(
+        count(
+            &daemon,
+            &format!("SELECT COUNT(*) FROM pr_changes WHERE pr_id = '{FPR}'")
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &daemon,
+            &format!("SELECT COUNT(*) FROM pr_hunks WHERE pr_id = '{FPR}'")
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM outbox WHERE target_kind = 'prs' AND state = 'pending'"
+        ),
+        0,
+        "unlink cancels the undelivered forge write"
+    );
+    assert!(list_changes_of(&grpc, &owner_caller).await.is_empty());
+    assert!(list_hunks_all(&grpc, &owner_caller).await.is_empty());
+
+    grpc.stop().await;
+    mock.stop();
+    shutdown(daemon);
+}
+
+async fn approve_pr_id(daemon: &AkortDaemon, head: &str) -> v1::Receipt {
+    daemon
+        .submit(
+            &owner(),
+            v1::ApprovePrRequest {
+                meta: meta(entity(FPR), 0),
+                head_sha: head.into(),
+            },
+        )
+        .await
+        .expect("approve pr")
+}
+
+fn forge_outbox_done(daemon: &AkortDaemon) -> i64 {
+    count(
+        daemon,
+        "SELECT COUNT(*) FROM outbox WHERE kind LIKE 'forge_%' AND state = 'done'",
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reply_resolve_and_approve_reach_github_through_the_outbox_worker() {
+    let (_dir, daemon) = forge_linked("forge-writes").await;
+    put_thread_of(&daemon, "501", false).await;
+    put_thread_of(&daemon, "PRRT_kwDOthread", false).await;
+    let mock = MockGithub::start().await;
+    mock.on(
+        Method::POST,
+        &format!("/repos/{SLUG}/pulls/{NUMBER}/comments/501/replies"),
+        &[(201, "{}")],
+    );
+    mock.on(Method::POST, "/graphql", &[(200, r#"{"data":{}}"#)]);
+    mock.on(
+        Method::POST,
+        &format!("/repos/{SLUG}/pulls/{NUMBER}/reviews"),
+        &[(200, "{}")],
+    );
+
+    for (thread, text) in [
+        ("501", "numeric reply"),
+        ("PRRT_kwDOthread", "graphql reply"),
+    ] {
+        let body = stage_for(&daemon, entity(thread), text).await;
+        let receipt = daemon
+            .submit(
+                &owner(),
+                v1::ReplyRequest {
+                    meta: meta(entity(thread), 0),
+                    thread_id: thread.into(),
+                    head_sha: HEAD.into(),
+                    message_ref: Some(body),
+                },
+            )
+            .await
+            .expect("reply");
+        assert_accepted(&receipt);
+    }
+    for resolved in [true, false] {
+        let receipt = daemon
+            .submit(
+                &owner(),
+                v1::ResolveThreadRequest {
+                    meta: meta(entity("PRRT_kwDOthread"), 0),
+                    thread_id: "PRRT_kwDOthread".into(),
+                    resolved,
+                },
+            )
+            .await
+            .expect("resolve");
+        assert_accepted(&receipt);
+    }
+    assert_accepted(&approve_pr_id(&daemon, HEAD).await);
+    assert!(
+        mock.seen().is_empty(),
+        "nothing is sent before the worker runs"
+    );
+
+    let worker = Worker::spawn(
+        &daemon,
+        &mock,
+        vault_with_forge_token().await,
+        Duration::from_millis(10),
+    );
+    settled(&daemon, "five forge writes delivered", || {
+        forge_outbox_done(&daemon) == 5
+    })
+    .await;
+    worker.stop().await;
+
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 5, "{seen:?}");
+    let bearer = format!("Bearer {FORGE_TOKEN}");
+    assert!(
+        seen.iter()
+            .all(|s| s.auth.as_deref() == Some(bearer.as_str()))
+    );
+    assert!(seen.iter().all(|s| s.method == Method::POST));
+    assert_eq!(
+        seen[0].target,
+        format!("/repos/{SLUG}/pulls/{NUMBER}/comments/501/replies")
+    );
+    assert_eq!(seen[0].body, serde_json::json!({ "body": "numeric reply" }));
+    assert_eq!(seen[1].target, "/graphql");
+    assert!(
+        seen[1].body["query"]
+            .as_str()
+            .is_some_and(|q| q.contains("addPullRequestReviewThreadReply"))
+    );
+    assert_eq!(
+        seen[1].body["variables"],
+        serde_json::json!({ "thread": "PRRT_kwDOthread", "body": "graphql reply" })
+    );
+    let query = |s: &Seen| s.body["query"].as_str().unwrap_or_default().to_owned();
+    assert!(query(&seen[2]).contains("{ resolveReviewThread("));
+    assert!(query(&seen[3]).contains("{ unresolveReviewThread("));
+    for resolve in &seen[2..4] {
+        assert_eq!(resolve.target, "/graphql");
+        assert_eq!(
+            resolve.body["variables"],
+            serde_json::json!({ "thread": "PRRT_kwDOthread" })
+        );
+    }
+    assert_eq!(
+        seen[4].target,
+        format!("/repos/{SLUG}/pulls/{NUMBER}/reviews")
+    );
+    assert_eq!(
+        seen[4].body,
+        serde_json::json!({ "commit_id": HEAD, "event": "APPROVE" })
+    );
+    shutdown(daemon);
+    mock.stop();
+}
+
+async fn put_thread_of(daemon: &AkortDaemon, id: &str, resolved: bool) {
+    let id = id.to_owned();
+    host(daemon, move |tx| {
+        let r#ref = Some(tx.make_ref("review_threads", &id, 1));
+        tx.put(v1::ReviewThread {
+            r#ref,
+            pr_id: FPR.into(),
+            resolved,
+            comment_count: 1,
+            ..Default::default()
+        });
+        let mut pr = tx.get::<v1::PullRequest>(FPR).cloned().expect("pr");
+        if !resolved {
+            pr.unresolved_count += 1;
+        }
+        tx.put(pr);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdraw_merge_cancels_a_pending_approval_so_github_never_sees_it() {
+    let (_dir, daemon) = forge_linked("forge-withdraw-approve").await;
+    let mock = MockGithub::start().await;
+    mock.on(
+        Method::POST,
+        &format!("/repos/{SLUG}/pulls/{NUMBER}/reviews"),
+        &[(200, "{}")],
+    );
+    assert_accepted(&approve_pr_id(&daemon, HEAD).await);
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM outbox WHERE kind = 'forge_approve' AND state = 'pending'"
+        ),
+        1
+    );
+    let revision = pr_revision_of(&daemon);
+    let withdrawn = daemon
+        .submit(
+            &owner(),
+            v1::WithdrawMergeRequest {
+                meta: meta(entity(FPR), revision),
+                head_sha: HEAD.into(),
+            },
+        )
+        .await
+        .expect("withdraw");
+    assert_accepted(&withdrawn);
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM outbox WHERE kind = 'forge_approve'"
+        ),
+        0,
+        "the unclaimed approval is cancelled"
+    );
+
+    let worker = Worker::spawn(
+        &daemon,
+        &mock,
+        vault_with_forge_token().await,
+        Duration::from_millis(10),
+    );
+    tokio::time::timeout(BOUND, daemon.outbox_worker_parked())
+        .await
+        .expect("worker parks on an empty outbox");
+    assert!(
+        mock.hits(
+            Method::POST,
+            &format!("/repos/{SLUG}/pulls/{NUMBER}/reviews")
+        )
+        .is_empty(),
+        "no approval request reached GitHub"
+    );
+
+    assert_accepted(&approve_pr_id(&daemon, HEAD).await);
+    settled(&daemon, "the later approval is delivered", || {
+        forge_outbox_done(&daemon) == 1
+    })
+    .await;
+    worker.stop().await;
+    assert_eq!(
+        mock.hits(
+            Method::POST,
+            &format!("/repos/{SLUG}/pulls/{NUMBER}/reviews")
+        )
+        .len(),
+        1,
+        "only the approval made after the withdrawal is sent"
+    );
+    shutdown(daemon);
+    mock.stop();
+}
+
+fn pr_revision_of(daemon: &AkortDaemon) -> u64 {
+    fpr_row(daemon).map_or(0, |pr| pr.r#ref.map_or(0, |r| r.revision))
+}
+
+// ---- LandLane: Verify -> Merge -> Cleanup against the mock forge ----
+
+fn land_key() -> String {
+    format!("land:{SLUG}:{NUMBER}:{HEAD}")
+}
+
+fn land_state(daemon: &AkortDaemon) -> Option<String> {
+    use rusqlite::OptionalExtension;
+    let conn = rusqlite::Connection::open_with_flags(
+        daemon.database_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open ledger");
+    conn.query_row(
+        "SELECT state FROM outbox WHERE intent_key = ?1",
+        [land_key()],
+        |row| row.get(0),
+    )
+    .optional()
+    .expect("landing intent")
+}
+
+fn stage_states_of(daemon: &AkortDaemon) -> Vec<Option<v1::LandingStageState>> {
+    daemon.read(|s| {
+        (0..3)
+            .map(|i| {
+                s.get::<v1::LandingStage>(&format!("{}:{i}", land_key()))
+                    .and_then(|stage| stage.state)
+                    .and_then(|raw| v1::LandingStageState::try_from(raw).ok())
+            })
+            .collect()
+    })
+}
+
+fn lane_done(daemon: &AkortDaemon) -> bool {
+    daemon.read(|s| s.internal.nodes.get(LANE).is_some_and(|meta| meta.done))
+}
+
+fn lane_locks(daemon: &AkortDaemon) -> usize {
+    daemon.read(|s| {
+        s.rows::<v1::FileLock>()
+            .values()
+            .filter(|lock| lock.holder_lane_id == LANE)
+            .count()
+    })
+}
+
+async fn landable(name: &str) -> (TestDir, Arc<AkortDaemon>) {
+    let (dir, daemon) = forge_linked(name).await;
+    put_witness(&daemon, HEAD).await;
+    host(&daemon, |tx| {
+        let id = format!("check-{FPR}-ci");
+        let r#ref = Some(tx.make_ref("pr_checks", &id, 1));
+        tx.put(v1::PrCheck {
+            r#ref,
+            pr_id: FPR.into(),
+            name: "ci".into(),
+            status: Some(v1::CheckStatus::Success as i32),
+            head_sha: HEAD.into(),
+            ..Default::default()
+        });
+        let mut node = tx.get::<v1::PlanNode>(LANE).cloned().expect("lane");
+        node.verdict = Some(v1::Verdict::Approve as i32);
+        node.reviewed_sha = Some(HEAD.into());
+        node.revision += 1;
+        let evidence_revision = node.evidence_revision;
+        tx.put(node);
+        tx.internal()
+            .nodes
+            .entry(LANE.to_owned())
+            .or_default()
+            .attestation = Some(akort_daemon::state::Attestation {
+            head_sha: HEAD.into(),
+            passed: Some(true),
+            evidence_revision,
+            ..Default::default()
+        });
+        tx.put(v1::FileLock {
+            r#ref: Some(tx.make_ref("file_locks", "acme/atlas-app:src/lib.rs", 1)),
+            repo_id: SLUG.into(),
+            canonical_path: "src/lib.rs".into(),
+            holder_lane_id: LANE.into(),
+            ownership_version: 1,
+            ..Default::default()
+        });
+    })
+    .await;
+    (dir, daemon)
+}
+
+async fn land(daemon: &AkortDaemon) -> v1::Receipt {
+    daemon
+        .submit(
+            &owner(),
+            v1::LandLaneRequest {
+                meta: meta(node(LANE), node_revision(daemon, LANE)),
+                head_sha: HEAD.into(),
+                attestation_ref: None,
+            },
+        )
+        .await
+        .expect("land lane")
+}
+
+fn merge_path() -> String {
+    format!("/repos/{SLUG}/pulls/{NUMBER}/merge")
+}
+
+fn assert_merge_request(seen: &Seen) {
+    assert_eq!(
+        seen.auth.as_deref(),
+        Some(format!("Bearer {FORGE_TOKEN}").as_str())
+    );
+    assert_eq!(seen.body["sha"], HEAD, "the merge is bound to the head");
+    assert_eq!(seen.body["merge_method"], "squash");
+}
+
+fn assert_landed(daemon: &AkortDaemon) {
+    assert_eq!(fpr_queue(daemon), Some(v1::MergeQueueState::Merged));
+    assert_eq!(
+        stage_states_of(daemon),
+        vec![Some(v1::LandingStageState::Succeeded); 3]
+    );
+    assert_eq!(lane_locks(daemon), 0, "cleanup releases the lane's locks");
+    assert!(lane_done(daemon), "cleanup completes the plan node");
+    assert_eq!(land_state(daemon).as_deref(), Some("done"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn land_lane_verifies_merges_and_cleans_up_through_the_worker() {
+    let (_dir, daemon) = landable("land-happy").await;
+    assert_eq!(lane_locks(&daemon), 1);
+    let mock = MockGithub::start().await;
+    mock.on(Method::PUT, &merge_path(), &[(200, r#"{"merged":true}"#)]);
+    assert_accepted(&land(&daemon).await);
+    assert_eq!(land_state(&daemon).as_deref(), Some("pending"));
+
+    let worker = Worker::spawn(
+        &daemon,
+        &mock,
+        vault_with_forge_token().await,
+        Duration::from_millis(10),
+    );
+    settled(&daemon, "landing done", || {
+        land_state(&daemon).as_deref() == Some("done")
+    })
+    .await;
+    worker.stop().await;
+
+    let puts = mock.hits(Method::PUT, &merge_path());
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    assert_merge_request(&puts[0]);
+    assert_landed(&daemon);
+    shutdown(daemon);
+    mock.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_head_409_fails_the_merge_stage_and_never_completes_the_lane() {
+    let (_dir, daemon) = landable("land-stale").await;
+    let mock = MockGithub::start().await;
+    mock.on(
+        Method::PUT,
+        &merge_path(),
+        &[(409, r#"{"message":"Head branch was modified"}"#)],
+    );
+    assert_accepted(&land(&daemon).await);
+    let worker = Worker::spawn(
+        &daemon,
+        &mock,
+        vault_with_forge_token().await,
+        Duration::from_millis(10),
+    );
+    settled(&daemon, "landing settles as failed", || {
+        land_state(&daemon).as_deref() == Some("done")
+    })
+    .await;
+    assert_eq!(
+        stage_states_of(&daemon),
+        vec![
+            Some(v1::LandingStageState::Succeeded),
+            Some(v1::LandingStageState::Failed),
+            Some(v1::LandingStageState::Pending),
+        ]
+    );
+    assert_eq!(fpr_queue(&daemon), Some(v1::MergeQueueState::Failed));
+    assert!(!lane_done(&daemon));
+    assert_eq!(
+        lane_locks(&daemon),
+        1,
+        "a failed landing keeps the lane's locks"
+    );
+    assert_eq!(mock.hits(Method::PUT, &merge_path()).len(), 1);
+
+    mock.on(Method::PUT, &merge_path(), &[(200, r#"{"merged":true}"#)]);
+    let retry = daemon
+        .submit(
+            &owner(),
+            v1::RetryLandingRequest {
+                meta: meta(node(LANE), 0),
+                stage_receipt: Some(v1::Ref {
+                    kind: "landing_stages".into(),
+                    id: format!("{}:1", land_key()),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("retry landing");
+    assert_accepted(&retry);
+    settled(&daemon, "retried landing completes", || lane_done(&daemon)).await;
+    worker.stop().await;
+    let puts = mock.hits(Method::PUT, &merge_path());
+    assert_eq!(puts.len(), 2, "{puts:?}");
+    assert_merge_request(&puts[1]);
+    assert_landed(&daemon);
+    shutdown(daemon);
+    mock.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_405_for_an_already_merged_head_settles_idempotently() {
+    let (_dir, daemon) = landable("land-405").await;
+    let mock = MockGithub::start().await;
+    mock.on(
+        Method::PUT,
+        &merge_path(),
+        &[(405, r#"{"message":"already merged"}"#)],
+    );
+    mock.on(
+        Method::GET,
+        &format!("/repos/{SLUG}/pulls/{NUMBER}"),
+        &[(200, &pull_json(HEAD, true))],
+    );
+    assert_accepted(&land(&daemon).await);
+    let worker = Worker::spawn(
+        &daemon,
+        &mock,
+        vault_with_forge_token().await,
+        Duration::from_millis(10),
+    );
+    settled(&daemon, "landing done", || lane_done(&daemon)).await;
+    worker.stop().await;
+    assert_eq!(mock.hits(Method::PUT, &merge_path()).len(), 1);
+    assert!(
+        !mock
+            .hits(Method::GET, &format!("/repos/{SLUG}/pulls/{NUMBER}"))
+            .is_empty(),
+        "the forge was asked whether the head already merged"
+    );
+    assert_landed(&daemon);
+    shutdown(daemon);
+    mock.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transient_503_is_retried_until_the_merge_lands() {
+    let (_dir, daemon) = landable("land-503").await;
+    let mock = MockGithub::start().await;
+    mock.on(
+        Method::PUT,
+        &merge_path(),
+        &[(503, "{}"), (200, r#"{"merged":true}"#)],
+    );
+    assert_accepted(&land(&daemon).await);
+    let worker = Worker::spawn(
+        &daemon,
+        &mock,
+        vault_with_forge_token().await,
+        Duration::from_millis(10),
+    );
+    settled(&daemon, "landing done after the retry", || {
+        lane_done(&daemon)
+    })
+    .await;
+    worker.stop().await;
+    let puts = mock.hits(Method::PUT, &merge_path());
+    assert_eq!(puts.len(), 2, "{puts:?}");
+    puts.iter().for_each(assert_merge_request);
+    assert_landed(&daemon);
+    shutdown(daemon);
+    mock.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_202_merge_is_observed_merged_on_the_next_drain() {
+    let (_dir, daemon) = landable("land-202").await;
+    let mock = MockGithub::start().await;
+    mock.on(
+        Method::PUT,
+        &merge_path(),
+        &[(202, r#"{"message":"queued"}"#)],
+    );
+    mock.on(
+        Method::GET,
+        &format!("/repos/{SLUG}/pulls/{NUMBER}"),
+        &[(200, &pull_json(HEAD, false))],
+    );
+    assert_accepted(&land(&daemon).await);
+    let vault = vault_with_forge_token().await;
+    let worker = Worker::spawn(&daemon, &mock, vault.clone(), Duration::from_secs(3600));
+    settled(&daemon, "merge queued", || {
+        fpr_queue(&daemon) == Some(v1::MergeQueueState::Queued)
+    })
+    .await;
+    assert_eq!(
+        stage_states_of(&daemon),
+        vec![
+            Some(v1::LandingStageState::Succeeded),
+            Some(v1::LandingStageState::Running),
+            Some(v1::LandingStageState::Pending),
+        ]
+    );
+    assert!(!lane_done(&daemon));
+    assert_eq!(land_state(&daemon).as_deref(), Some("pending"));
+
+    mock.on(
+        Method::GET,
+        &format!("/repos/{SLUG}/pulls/{NUMBER}"),
+        &[(200, &pull_json(HEAD, true))],
+    );
+    let sync = PrSync::new(mock.client(), vault);
+    let report = sync.drain_outbox(&daemon).await.expect("next drain");
+    assert_eq!(report.completed, 1, "{report:?}");
+    worker.stop().await;
+    assert_eq!(
+        mock.hits(Method::PUT, &merge_path()).len(),
+        1,
+        "the queued merge is observed, never re-sent"
+    );
+    assert_landed(&daemon);
+    shutdown(daemon);
+    mock.stop();
+}
+
+// ---- Attachments from the owner and a paired device ----
+
+async fn idle_coordinator(daemon: &AkortDaemon) {
+    host(daemon, |tx| {
+        let backlog: Vec<String> = tx
+            .rows::<v1::QueueItem>()
+            .iter()
+            .filter(|(_, item)| item.thread_id == ids::THREAD_COORDINATOR)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in backlog {
+            tx.remove::<v1::QueueItem>(&id);
+        }
+        let waves: Vec<String> = tx
+            .rows::<v1::Wave>()
+            .iter()
+            .filter(|(_, wave)| wave.parent_id == ids::AGENT_COORDINATOR)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in waves {
+            tx.remove::<v1::Wave>(&id);
+        }
+    })
+    .await;
+}
+
+fn coordinator_target() -> v1::Target {
+    v1::Target {
+        mission_id: Some(ids::MISSION_LIVE.into()),
+        thread_id: Some(ids::THREAD_COORDINATOR.into()),
+        entity_id: Some(ids::AGENT_COORDINATOR.into()),
+        ..local()
+    }
+}
+
+fn meta_for(caller: &Caller, target: v1::Target) -> Option<v1::CommandMeta> {
+    meta(target, 0).map(|mut m| {
+        m.device_id = caller.device.clone();
+        m
+    })
+}
+
+async fn send_with_attachment(
+    grpc: &Grpc,
+    caller: &Caller,
+    text: &str,
+    filename: &str,
+    data: &[u8],
+) -> (String, v1::UploadArtifactResponse) {
+    let uploaded = grpc
+        .artifacts(caller)
+        .upload_artifact(v1::UploadArtifactRequest {
+            target: Some(local()),
+            media_type: "text/plain".into(),
+            filename: filename.into(),
+            data: data.to_vec(),
+            thread_id: None,
+            mission_id: None,
+        })
+        .await
+        .expect("upload")
+        .into_inner();
+    let mut missions = grpc.missions(caller);
+    let staged = missions
+        .stage_batch(v1::StageBatchRequest {
+            meta: meta_for(caller, coordinator_target()),
+            batch_id: rid(),
+            purpose: Some(v1::StagePurpose::MessageBody as i32),
+            ordinal: 0,
+            digest: akort_daemon::staging::digest(text.as_bytes()),
+            chunk: text.as_bytes().to_vec(),
+            final_chunk: true,
+        })
+        .await
+        .expect("stage")
+        .into_inner()
+        .result
+        .expect("staged ref");
+    let receipt = missions
+        .send_with_attachments(v1::SendWithAttachmentsRequest {
+            meta: meta_for(caller, coordinator_target()),
+            send: Some(v1::SendRequest {
+                meta: None,
+                message_ref: Some(staged),
+            }),
+            attachment_refs: vec![uploaded.artifact_ref.clone().expect("artifact ref")],
+        })
+        .await
+        .expect("send with attachments")
+        .into_inner();
+    assert!(
+        matches!(
+            phase(&receipt),
+            v1::ReceiptPhase::Accepted | v1::ReceiptPhase::Completed
+        ),
+        "send by {} refused: {receipt:?}",
+        caller.device
+    );
+    (receipt.result.expect("transcript ref").id, uploaded)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_and_device_attachments_are_readable_by_the_mission_only_and_emit_one_event() {
+    let (_dir, daemon) = seeded("attachments-owner-device").await;
+    idle_coordinator(&daemon).await;
+    let grpc = Grpc::start(&daemon).await;
+    let owner_caller = Caller::owner(&daemon);
+    let phone = Caller::phone();
+    assert!(
+        daemon.read(|s| s.get::<v1::Device>(ids::DEVICE_PHONE).is_some()),
+        "the phone is a paired device row"
+    );
+
+    let (owner_item, owner_art) = send_with_attachment(
+        &grpc,
+        &owner_caller,
+        "from the owner",
+        "owner.txt",
+        b"owner bytes",
+    )
+    .await;
+    daemon.drain_agent_outbox(&IdleRunner).await.expect("drain");
+    host(&daemon, |tx| {
+        let mut agent = tx
+            .get::<v1::Agent>(ids::AGENT_COORDINATOR)
+            .cloned()
+            .expect("coordinator");
+        agent.state = Some(v1::AgentState::Waiting as i32);
+        if let Some(r) = agent.r#ref.as_mut() {
+            r.revision += 1;
+        }
+        tx.put(agent);
+    })
+    .await;
+    let (device_item, device_art) = send_with_attachment(
+        &grpc,
+        &phone,
+        "from the phone",
+        "phone.txt",
+        b"device bytes",
+    )
+    .await;
+    let owner_id = owner_art.artifact_ref.as_ref().expect("ref").id.clone();
+    let device_id = device_art.artifact_ref.as_ref().expect("ref").id.clone();
+
+    let member = Caller::agent(&daemon, ids::AGENT_COORDINATOR, "coordinator").await;
+    assert_eq!(
+        grpc.fetch(&member, &owner_id)
+            .await
+            .expect("mission agent reads owner file"),
+        b"owner bytes"
+    );
+    assert_eq!(
+        grpc.fetch(&member, &device_id)
+            .await
+            .expect("mission agent reads device file"),
+        b"device bytes"
+    );
+    let foreign = Caller::agent(&daemon, "agent-sr-root", "coordinator").await;
+    for id in [&owner_id, &device_id] {
+        let denied = grpc.fetch(&foreign, id).await.expect_err("foreign mission");
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied:?}");
+    }
+
+    let env = ids::ENV_LOCAL.to_owned();
+    let epoch = daemon.stream_epoch().to_owned();
+    let events = daemon
+        .query_ledger(move |conn| {
+            akort_daemon::storage::read_events(conn, &env, &epoch, 0, u64::MAX >> 1, 100_000)
+        })
+        .await
+        .expect("read events");
+    for (item_id, artifact_id, size) in
+        [(&owner_item, &owner_id, 11), (&device_item, &device_id, 12)]
+    {
+        let emitted: Vec<&v1::TranscriptItem> = events
+            .iter()
+            .filter_map(|(_, event, _)| match &event.change {
+                Some(v1::event::Change::TranscriptItem(item))
+                    if item.r#ref.as_ref().is_some_and(|r| &r.id == item_id) =>
+                {
+                    Some(item)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emitted.len(), 1, "one event for {item_id}: {emitted:?}");
+        assert_eq!(emitted[0].attachments.len(), 1, "{:?}", emitted[0]);
+        assert_eq!(&emitted[0].attachments[0].id, artifact_id);
+        assert_eq!(emitted[0].attachments[0].byte_size, size);
+    }
+
+    grpc.stop().await;
+    shutdown(daemon);
+}
+
+// ---- Round 1 review regressions ----
+
+/// Normalises an agent submit outcome: a transport status or a rejected receipt both become the refusing code.
+fn refusal(outcome: Result<v1::Receipt, tonic::Status>) -> v1::IssueCode {
+    match outcome {
+        Err(status) => match status.code() {
+            tonic::Code::PermissionDenied => v1::IssueCode::PermissionDenied,
+            tonic::Code::InvalidArgument => v1::IssueCode::InvalidArgument,
+            other => panic!("unexpected status {other:?}: {status:?}"),
+        },
+        Ok(receipt) => {
+            assert_eq!(phase(&receipt), v1::ReceiptPhase::Rejected, "{receipt:?}");
+            issue(&receipt).expect("rejection carries an issue")
+        }
+    }
+}
+
+async fn seed_chunked_artifact(daemon: &AkortDaemon, id: &str, author: Option<&str>, text: &str) {
+    let (id, author, data) = (
+        id.to_owned(),
+        author.map(str::to_owned),
+        text.as_bytes().to_vec(),
+    );
+    host(daemon, move |tx| {
+        if let Some(author_id) = author {
+            tx.put(v1::Artifact {
+                r#ref: Some(tx.make_ref("artifacts", &id, 1)),
+                media_type: "text/plain".into(),
+                size_bytes: data.len() as u64,
+                author_id,
+                ..Default::default()
+            });
+        }
+        let chunk_id = format!("{id}/0");
+        tx.put(v1::Chunk {
+            r#ref: Some(tx.make_ref("chunks", &chunk_id, 1)),
+            ordinal: 0,
+            data,
+            ..Default::default()
+        });
+    })
+    .await;
+}
+
+async fn stage_as(daemon: &AkortDaemon, agent: &Actor, target: v1::Target, text: &str) -> v1::Ref {
+    let mut m = meta(target, 0);
+    if let Some(m) = m.as_mut() {
+        m.device_id = agent.device.clone();
+    }
+    daemon
+        .submit(
+            agent,
+            v1::StageBatchRequest {
+                meta: m,
+                batch_id: rid(),
+                purpose: Some(v1::StagePurpose::MessageBody as i32),
+                ordinal: 0,
+                digest: akort_daemon::staging::digest(text.as_bytes()),
+                chunk: text.as_bytes().to_vec(),
+                final_chunk: true,
+            },
+        )
+        .await
+        .expect("agent stage")
+        .result
+        .expect("staged ref")
+}
+
+fn artifact_ref(id: &str, environment_id: &str) -> v1::Ref {
+    v1::Ref {
+        kind: "artifacts".into(),
+        id: id.into(),
+        environment_id: environment_id.into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reply_never_exfiltrates_foreign_orphan_off_env_or_oversized_bodies_but_sends_a_readable_one()
+ {
+    let (_dir, daemon) = forge_linked("reply-exfil").await;
+    put_thread_of(&daemon, "501", false).await;
+    seed_chunked_artifact(
+        &daemon,
+        "foreign-art",
+        Some("agent-sr-root"),
+        "foreign mission secret",
+    )
+    .await;
+    seed_chunked_artifact(&daemon, "orphan-art", None, "orphan chunk secret").await;
+    seed_chunked_artifact(
+        &daemon,
+        "same-art",
+        Some(ids::AGENT_EVENTS),
+        "same mission body",
+    )
+    .await;
+    let big = "x".repeat(64 * 1024 + 1);
+    seed_chunked_artifact(&daemon, "big-art", Some(ids::AGENT_EVENTS), &big).await;
+
+    let agent = mint_pr_agent(
+        &daemon,
+        ids::AGENT_COORDINATOR,
+        "coordinator",
+        ids::MISSION_LIVE,
+    )
+    .await;
+    let mock = MockGithub::start().await;
+    mock.on(
+        Method::POST,
+        &format!("/repos/{SLUG}/pulls/{NUMBER}/comments/501/replies"),
+        &[(201, "{}")],
+    );
+    let reply_with = |message_ref: v1::Ref| {
+        let mut m = meta(entity("501"), 0);
+        if let Some(m) = m.as_mut() {
+            m.device_id = agent.device.clone();
+        }
+        daemon.submit(
+            &agent,
+            v1::ReplyRequest {
+                meta: m,
+                thread_id: "501".into(),
+                head_sha: HEAD.into(),
+                message_ref: Some(message_ref),
+            },
+        )
+    };
+    let reply_outbox = || {
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM outbox WHERE kind = 'forge_reply'",
+        )
+    };
+
+    assert_eq!(
+        refusal(reply_with(artifact_ref("foreign-art", "")).await),
+        v1::IssueCode::PermissionDenied
+    );
+    assert_eq!(
+        refusal(reply_with(artifact_ref("orphan-art", "")).await),
+        v1::IssueCode::PermissionDenied
+    );
+    assert_eq!(
+        refusal(reply_with(artifact_ref("same-art", "other-env")).await),
+        v1::IssueCode::InvalidArgument
+    );
+    assert_eq!(
+        refusal(reply_with(artifact_ref("big-art", "")).await),
+        v1::IssueCode::InvalidArgument
+    );
+    let staged_big = stage_as(&daemon, &agent, entity("501"), &big).await;
+    assert_eq!(
+        refusal(reply_with(staged_big).await),
+        v1::IssueCode::InvalidArgument
+    );
+    assert_eq!(reply_outbox(), 0, "no refused reply was enqueued");
+    assert!(mock.seen().is_empty(), "GitHub saw nothing");
+
+    assert_accepted(
+        &reply_with(artifact_ref("same-art", ""))
+            .await
+            .expect("readable artifact reply"),
+    );
+    let staged = stage_as(&daemon, &agent, entity("501"), "same mission staged").await;
+    assert_accepted(&reply_with(staged).await.expect("staged reply"));
+    assert_eq!(reply_outbox(), 2);
+
+    let worker = Worker::spawn(
+        &daemon,
+        &mock,
+        vault_with_forge_token().await,
+        Duration::from_millis(10),
+    );
+    settled(&daemon, "both readable replies delivered", || {
+        forge_outbox_done(&daemon) == 2
+    })
+    .await;
+    worker.stop().await;
+    let bodies: Vec<_> = mock.seen().iter().map(|s| s.body["body"].clone()).collect();
+    assert_eq!(
+        bodies,
+        vec![
+            serde_json::json!("same mission body"),
+            serde_json::json!("same mission staged")
+        ]
+    );
+    shutdown(daemon);
+    mock.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdraw_merge_is_refused_once_a_202_merge_is_dispatched_and_the_landing_still_completes()
+{
+    let (_dir, daemon) = landable("land-202-withdraw").await;
+    let mock = MockGithub::start().await;
+    let pull = format!("/repos/{SLUG}/pulls/{NUMBER}");
+    mock.on(
+        Method::PUT,
+        &merge_path(),
+        &[(202, r#"{"message":"queued"}"#)],
+    );
+    mock.on(Method::GET, &pull, &[(200, &pull_json(HEAD, false))]);
+    assert_accepted(&land(&daemon).await);
+    let vault = vault_with_forge_token().await;
+    let worker = Worker::spawn(&daemon, &mock, vault.clone(), Duration::from_secs(3600));
+    settled(&daemon, "merge queued", || {
+        fpr_queue(&daemon) == Some(v1::MergeQueueState::Queued)
+    })
+    .await;
+    let before = stage_states_of(&daemon);
+    assert_eq!(
+        before,
+        vec![
+            Some(v1::LandingStageState::Succeeded),
+            Some(v1::LandingStageState::Running),
+            Some(v1::LandingStageState::Pending),
+        ]
+    );
+    assert_eq!(land_state(&daemon).as_deref(), Some("pending"));
+
+    let withdrawn = daemon
+        .submit(
+            &owner(),
+            v1::WithdrawMergeRequest {
+                meta: meta(entity(FPR), pr_revision_of(&daemon)),
+                head_sha: HEAD.into(),
+            },
+        )
+        .await
+        .expect("withdraw");
+    assert_rejected(&withdrawn, v1::IssueCode::GateBlocked);
+    assert_eq!(stage_states_of(&daemon), before, "stages are untouched");
+    assert_eq!(land_state(&daemon).as_deref(), Some("pending"));
+    assert_eq!(fpr_queue(&daemon), Some(v1::MergeQueueState::Queued));
+
+    mock.on(Method::GET, &pull, &[(200, &pull_json(HEAD, true))]);
+    let report = PrSync::new(mock.client(), vault)
+        .drain_outbox(&daemon)
+        .await
+        .expect("next drain");
+    assert_eq!(report.completed, 1, "{report:?}");
+    worker.stop().await;
+    assert_eq!(mock.hits(Method::PUT, &merge_path()).len(), 1);
+    assert_landed(&daemon);
+    shutdown(daemon);
+    mock.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unlinking_one_pr_keeps_a_pr_hunk_artifact_another_pr_still_references() {
+    let (_dir, daemon) = seeded("unlink-shared-hunk").await;
+    add_lane(&daemon, OTHER_LANE).await;
+    assert_accepted(&link_as(&daemon, LANE, SLUG, NUMBER).await);
+    assert_accepted(&link_as(&daemon, OTHER_LANE, SLUG, NUMBER + 1).await);
+    let second = format!("pr-{SLUG}-{}", NUMBER + 1);
+    let shared = "pr-hunk-shared";
+    seed_chunked_artifact(&daemon, shared, Some("host"), "@@ -1 +1 @@\n-a\n+b\n").await;
+    host(&daemon, move |tx| {
+        let mut artifact = tx.get::<v1::Artifact>(shared).cloned().expect("artifact");
+        artifact.media_type = "text/x-diff".into();
+        tx.put(artifact);
+        for (pr_id, n) in [(FPR.to_owned(), 1), (second, 2)] {
+            tx.sql()
+                .execute(
+                    "INSERT INTO pr_changes (file_id, pr_id, path, change_kind, hunk_count, updated_at_ms)
+                     VALUES (?1, ?2, 'src/lib.rs', 'modified', 1, 1)",
+                    rusqlite::params![format!("file-{n}"), pr_id],
+                )
+                .expect("change");
+            tx.sql()
+                .execute(
+                    "INSERT INTO pr_hunks (hunk_id, file_id, pr_id, ordinal, old_start, old_lines, new_start, new_lines, body_ref_kind, body_ref_id, updated_at_ms)
+                     VALUES (?1, ?2, ?3, 0, 1, 1, 1, 1, 'artifacts', ?4, 1)",
+                    rusqlite::params![format!("hunk-{n}"), format!("file-{n}"), pr_id, shared],
+                )
+                .expect("hunk");
+        }
+    })
+    .await;
+
+    assert_accepted(&unlink_at(&daemon, entity(FPR), pr_revision_of(&daemon)).await);
+    assert!(fpr_row(&daemon).is_none());
+    assert_eq!(
+        count(
+            &daemon,
+            &format!("SELECT COUNT(*) FROM pr_hunks WHERE pr_id = '{FPR}'")
+        ),
+        0
+    );
+    daemon.read(|s| {
+        assert!(s.get::<v1::Artifact>(shared).is_some(), "artifact survives");
+        assert!(
+            s.get::<v1::Chunk>(&format!("{shared}/0")).is_some(),
+            "chunk survives"
+        );
+    });
+    assert_eq!(
+        count(
+            &daemon,
+            &format!("SELECT COUNT(*) FROM pr_hunks WHERE body_ref_id = '{shared}'")
+        ),
+        1
+    );
+    let grpc = Grpc::start(&daemon).await;
+    let body = grpc
+        .fetch(&Caller::owner(&daemon), shared)
+        .await
+        .expect("second PR's hunk body stays readable");
+    assert_eq!(body, b"@@ -1 +1 @@\n-a\n+b\n");
+    grpc.stop().await;
     shutdown(daemon);
 }

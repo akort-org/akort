@@ -13,6 +13,7 @@ use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
 use rand::Rng;
 use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use tonic::Status;
 use zeroize::Zeroizing;
 
@@ -229,9 +230,43 @@ pub enum ForgeError {
     NotFound,
     #[error("forge request failed: {0}")]
     Transient(String),
+    /// The forge refused this write for this PR (stale head, merge conflict, validation); retrying unchanged cannot succeed.
+    #[error("forge refused the request: {0}")]
+    Conflict(String),
 }
 
-/// The adapter boundary to a forge's PR API.
+/// One unified-diff hunk; `body` runs from its `@@` header through its last line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeHunk {
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeChangedFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub change_kind: v1::FileChangeKind,
+    pub additions: u64,
+    pub deletions: u64,
+    pub hunks: Vec<ForgeHunk>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgeMergeOutcome {
+    Merged,
+    /// The forge accepted the merge into its own queue; it settles later.
+    Queued,
+}
+
+fn write_unsupported<'a, T: Send + 'a>() -> Io<'a, Result<T, ForgeError>> {
+    Box::pin(async { Err(ForgeError::Transient("forge write unsupported".into())) })
+}
+
+/// The adapter boundary to a forge's PR API; every method past `pull_request` defaults to a no-op read or a retryable write failure.
 pub trait ForgeClient: Send + Sync {
     fn pull_request<'a>(
         &'a self,
@@ -239,6 +274,58 @@ pub trait ForgeClient: Send + Sync {
         repo_id: &'a str,
         number: u64,
     ) -> Io<'a, Result<ForgePr, ForgeError>>;
+
+    /// `Ok(None)` means the client cannot list files, so the stored projection is kept.
+    fn pull_request_files<'a>(
+        &'a self,
+        _token: &'a ForgeToken,
+        _repo_id: &'a str,
+        _number: u64,
+    ) -> Io<'a, Result<Option<Vec<ForgeChangedFile>>, ForgeError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn reply_to_review_thread<'a>(
+        &'a self,
+        _token: &'a ForgeToken,
+        _repo_id: &'a str,
+        _number: u64,
+        _thread_id: &'a str,
+        _body: &'a str,
+    ) -> Io<'a, Result<(), ForgeError>> {
+        write_unsupported()
+    }
+
+    fn resolve_review_thread<'a>(
+        &'a self,
+        _token: &'a ForgeToken,
+        _repo_id: &'a str,
+        _number: u64,
+        _thread_id: &'a str,
+        _resolved: bool,
+    ) -> Io<'a, Result<(), ForgeError>> {
+        write_unsupported()
+    }
+
+    fn approve_pr<'a>(
+        &'a self,
+        _token: &'a ForgeToken,
+        _repo_id: &'a str,
+        _number: u64,
+        _head_sha: &'a str,
+    ) -> Io<'a, Result<(), ForgeError>> {
+        write_unsupported()
+    }
+
+    fn merge_pr<'a>(
+        &'a self,
+        _token: &'a ForgeToken,
+        _repo_id: &'a str,
+        _number: u64,
+        _head_sha: &'a str,
+    ) -> Io<'a, Result<ForgeMergeOutcome, ForgeError>> {
+        write_unsupported()
+    }
 }
 
 /// The rate limit a response signals, with every hint it carries: `Retry-After` (seconds or a date) and an exhausted `X-RateLimit-Reset`.
@@ -287,6 +374,16 @@ pub enum Observed {
 
 /// Applies one observation against the PR row as it stands now; `run_once` instead fences against the row and repo root it polled for.
 pub async fn observe(daemon: &AkortDaemon, pr_id: &str, pr: &ForgePr) -> Result<Observed, Status> {
+    observe_with_files(daemon, pr_id, pr, None).await
+}
+
+/// [`observe`] that also replaces the PR's changed-file projection with `files` in the same transaction.
+pub async fn observe_with_files(
+    daemon: &AkortDaemon,
+    pr_id: &str,
+    pr: &ForgePr,
+    files: Option<&[ForgeChangedFile]>,
+) -> Result<Observed, Status> {
     let id = pr_id.to_owned();
     let target = daemon
         .host(move |tx| {
@@ -304,7 +401,7 @@ pub async fn observe(daemon: &AkortDaemon, pr_id: &str, pr: &ForgePr) -> Result<
         .await?
         .map_err(crate::error::issue_status)?;
     match target {
-        Some(target) => observe_target(daemon, target, pr).await,
+        Some(target) => observe_target(daemon, target, pr, files.map(<[_]>::to_vec)).await,
         None => Ok(Observed::Gone),
     }
 }
@@ -313,12 +410,335 @@ async fn observe_target(
     daemon: &AkortDaemon,
     target: Target,
     pr: &ForgePr,
+    files: Option<Vec<ForgeChangedFile>>,
 ) -> Result<Observed, Status> {
     let pr = pr.clone();
     daemon
-        .host(move |tx| apply(tx, &target, &pr))
+        .host(move |tx| {
+            let observed = apply(tx, &target, &pr)?;
+            if let (Some(files), false) = (files, observed == Observed::Gone) {
+                let head = if pr.head_sha.is_empty() {
+                    target.pr.head_sha.as_str()
+                } else {
+                    pr.head_sha.as_str()
+                };
+                sync_pr_files(tx, &target.pr_id, head, &files)?;
+            }
+            Ok(observed)
+        })
         .await?
         .map_err(crate::error::issue_status)
+}
+
+/// `pr_changes` key: a bounded prefix of `pr_id` plus a digest of the full `(pr_id, path)`, so it fits 256 bytes for any path.
+fn file_id(pr_id: &str, path: &str) -> String {
+    let mut end = pr_id.len().min(64);
+    while !pr_id.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("file:{}:{}", &pr_id[..end], digest_hex(&[pr_id, path], 16))
+}
+
+fn digest_hex(parts: &[&str], len: usize) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let mut hex = hex::encode(hasher.finalize());
+    hex.truncate(len);
+    hex
+}
+
+fn sha256_prefixed(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
+}
+
+fn hunk_artifact_id(hunk_id: &str, head_sha: &str) -> String {
+    format!("pr-hunk-{}", digest_hex(&[hunk_id, head_sha], 24))
+}
+
+fn change_kind_name(kind: v1::FileChangeKind) -> &'static str {
+    match kind {
+        v1::FileChangeKind::Added => "added",
+        v1::FileChangeKind::Modified => "modified",
+        v1::FileChangeKind::Deleted => "deleted",
+        v1::FileChangeKind::Renamed => "renamed",
+    }
+}
+
+fn sql_error(_: rusqlite::Error) -> Rejection {
+    issue(IssueCode::Unsupported)
+}
+
+/// A projection row the stored `pr_changes`/`pr_hunks` would hold, compared before rewriting so an unchanged poll writes nothing.
+#[derive(Debug, PartialEq, Eq)]
+enum ProjectedRow {
+    File(String, String, Option<String>, String, i64, i64, i64),
+    Hunk(String, String, i64, i64, i64, i64, i64, String),
+}
+
+fn stored_projection(tx: &Tx, pr_id: &str) -> Result<Vec<ProjectedRow>, Rejection> {
+    let mut out = Vec::new();
+    let mut files = tx
+        .sql
+        .prepare(
+            "SELECT file_id, path, old_path, change_kind, additions, deletions, hunk_count
+             FROM pr_changes WHERE pr_id = ?1 ORDER BY path, file_id",
+        )
+        .map_err(sql_error)?;
+    let rows = files
+        .query_map(params![pr_id], |r| {
+            Ok(ProjectedRow::File(
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(sql_error)?;
+    out.extend(rows);
+    let mut hunks = tx
+        .sql
+        .prepare(
+            "SELECT hunk_id, file_id, ordinal, old_start, old_lines, new_start, new_lines, body_ref_id
+             FROM pr_hunks WHERE pr_id = ?1 ORDER BY file_id, ordinal",
+        )
+        .map_err(sql_error)?;
+    let rows = hunks
+        .query_map(params![pr_id], |r| {
+            Ok(ProjectedRow::Hunk(
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(sql_error)?;
+    out.extend(rows);
+    Ok(out)
+}
+
+fn hunk_artifact_ids(tx: &Tx, pr_id: &str) -> Result<Vec<String>, Rejection> {
+    let mut stmt = tx
+        .sql
+        .prepare(
+            "SELECT DISTINCT body_ref_id FROM pr_hunks WHERE pr_id = ?1 AND body_ref_kind = 'artifacts'",
+        )
+        .map_err(sql_error)?;
+    stmt.query_map(params![pr_id], |row| row.get(0))
+        .and_then(|rows| rows.collect())
+        .map_err(sql_error)
+}
+
+/// A hunk-body artifact is ours to delete only if pr_sync minted it and no hunk or transcript still references it.
+fn orphaned_hunk_artifact(tx: &Tx, artifact_id: &str) -> Result<bool, Rejection> {
+    if !artifact_id.starts_with("pr-hunk-")
+        || !tx
+            .get::<v1::Artifact>(artifact_id)
+            .is_some_and(|a| a.media_type == "text/x-diff")
+    {
+        return Ok(false);
+    }
+    let referenced: bool = tx
+        .sql
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pr_hunks WHERE body_ref_kind = 'artifacts' AND body_ref_id = ?1)
+                 OR EXISTS(SELECT 1 FROM transcript_attachments WHERE artifact_id = ?1)",
+            params![artifact_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    Ok(!referenced)
+}
+
+/// Drops the PR's changed-file projection and the hunk bodies only it owned; returns each removed artifact's last revision.
+fn drop_pr_files(tx: &mut Tx, pr_id: &str) -> Result<BTreeMap<String, u64>, Rejection> {
+    let artifact_ids = hunk_artifact_ids(tx, pr_id)?;
+    tx.sql
+        .execute("DELETE FROM pr_hunks WHERE pr_id = ?1", params![pr_id])
+        .map_err(sql_error)?;
+    tx.sql
+        .execute("DELETE FROM pr_changes WHERE pr_id = ?1", params![pr_id])
+        .map_err(sql_error)?;
+    let mut revisions = BTreeMap::new();
+    for artifact_id in artifact_ids {
+        if !orphaned_hunk_artifact(tx, &artifact_id)? {
+            continue;
+        }
+        if let Some(artifact) = tx.remove::<v1::Artifact>(&artifact_id) {
+            revisions.insert(
+                artifact_id.clone(),
+                crate::mission::revision(&artifact.r#ref),
+            );
+        }
+        tx.remove::<v1::Chunk>(&format!("{artifact_id}/0"));
+    }
+    Ok(revisions)
+}
+
+/// Removes the PR's changed-file and hunk projection with its hunk-body artifacts, as an unlink must.
+pub fn clear_pr_files(tx: &mut Tx, pr_id: &str) -> Result<(), Rejection> {
+    drop_pr_files(tx, pr_id).map(|_| ())
+}
+
+/// A path the projection can hold (1..=4096 bytes).
+fn storable_path(path: &str) -> bool {
+    (1..=4096).contains(&path.len())
+}
+
+/// Replaces the PR's changed-file projection with `files` at `head_sha`; an identical projection writes nothing.
+pub(crate) fn sync_pr_files(
+    tx: &mut Tx,
+    pr_id: &str,
+    head_sha: &str,
+    files: &[ForgeChangedFile],
+) -> Result<(), Rejection> {
+    let mut files: Vec<&ForgeChangedFile> =
+        files.iter().filter(|f| storable_path(&f.path)).collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.dedup_by(|a, b| a.path == b.path);
+    let mut wanted = Vec::new();
+    let mut hunk_rows = Vec::new();
+    let mut bodies_current = true;
+    for file in &files {
+        let id = file_id(pr_id, &file.path);
+        wanted.push(ProjectedRow::File(
+            id.clone(),
+            file.path.clone(),
+            file.old_path.clone().filter(|old| storable_path(old)),
+            change_kind_name(file.change_kind).to_owned(),
+            i64::try_from(file.additions).unwrap_or(i64::MAX),
+            i64::try_from(file.deletions).unwrap_or(i64::MAX),
+            file.hunks.len() as i64,
+        ));
+        for (ordinal, hunk) in file.hunks.iter().enumerate() {
+            let hunk_id = format!("{id}:h:{ordinal}");
+            let artifact_id = if hunk.body.is_empty() {
+                String::new()
+            } else {
+                let artifact_id = hunk_artifact_id(&hunk_id, head_sha);
+                let digest = sha256_prefixed(hunk.body.as_bytes());
+                bodies_current &= tx
+                    .get::<v1::Artifact>(&artifact_id)
+                    .is_some_and(|a| a.digest == digest);
+                artifact_id
+            };
+            hunk_rows.push(ProjectedRow::Hunk(
+                hunk_id,
+                id.clone(),
+                ordinal as i64,
+                i64::from(hunk.old_start),
+                i64::from(hunk.old_lines),
+                i64::from(hunk.new_start),
+                i64::from(hunk.new_lines),
+                artifact_id,
+            ));
+        }
+    }
+    hunk_rows.sort_by(|a, b| match (a, b) {
+        (ProjectedRow::Hunk(_, fa, oa, ..), ProjectedRow::Hunk(_, fb, ob, ..)) => {
+            (fa, oa).cmp(&(fb, ob))
+        }
+        _ => std::cmp::Ordering::Equal,
+    });
+    wanted.append(&mut hunk_rows);
+    if bodies_current && stored_projection(tx, pr_id)? == wanted {
+        return Ok(());
+    }
+    let prior = drop_pr_files(tx, pr_id)?;
+    let author = tx
+        .get::<v1::PullRequest>(pr_id)
+        .and_then(|pr| tx.internal_ref().nodes.get(&pr.lane_id))
+        .map(|meta| meta.mission_id.clone())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| "host".to_owned());
+    let now_ms = tx.now.timestamp_millis().max(0);
+    for file in files {
+        let id = file_id(pr_id, &file.path);
+        tx.sql
+            .execute(
+                "INSERT INTO pr_changes (file_id, pr_id, path, old_path, change_kind, additions, deletions, hunk_count, revision, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)",
+                params![
+                    id,
+                    pr_id,
+                    file.path,
+                    file.old_path.as_deref().filter(|old| storable_path(old)),
+                    change_kind_name(file.change_kind),
+                    i64::try_from(file.additions).unwrap_or(i64::MAX),
+                    i64::try_from(file.deletions).unwrap_or(i64::MAX),
+                    file.hunks.len() as i64,
+                    now_ms,
+                ],
+            )
+            .map_err(sql_error)?;
+        for (ordinal, hunk) in file.hunks.iter().enumerate() {
+            let hunk_id = format!("{id}:h:{ordinal}");
+            let (ref_kind, ref_id) = if hunk.body.is_empty() {
+                ("", String::new())
+            } else {
+                let artifact_id = hunk_artifact_id(&hunk_id, head_sha);
+                let revision = prior
+                    .get(&artifact_id)
+                    .copied()
+                    .or_else(|| {
+                        tx.get::<v1::Artifact>(&artifact_id)
+                            .map(|a| crate::mission::revision(&a.r#ref))
+                    })
+                    .map_or(1, |rev| rev + 1);
+                let bytes = hunk.body.as_bytes();
+                let digest = sha256_prefixed(bytes);
+                tx.put(v1::Artifact {
+                    r#ref: Some(tx.make_ref("artifacts", &artifact_id, revision)),
+                    source_revision: format!("{}@{head_sha}#{ordinal}", file.path),
+                    digest: digest.clone(),
+                    media_type: "text/x-diff".to_owned(),
+                    size_bytes: bytes.len() as u64,
+                    author_id: author.clone(),
+                });
+                let chunk_id = format!("{artifact_id}/0");
+                tx.put(v1::Chunk {
+                    r#ref: Some(tx.make_ref("chunks", &chunk_id, revision)),
+                    ordinal: 0,
+                    data: bytes.to_vec(),
+                    digest,
+                });
+                ("artifacts", artifact_id)
+            };
+            tx.sql
+                .execute(
+                    "INSERT INTO pr_hunks (hunk_id, file_id, pr_id, ordinal, old_start, old_lines, new_start, new_lines, body_ref_kind, body_ref_id, revision, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11)",
+                    params![
+                        hunk_id,
+                        id,
+                        pr_id,
+                        ordinal as i64,
+                        i64::from(hunk.old_start),
+                        i64::from(hunk.old_lines),
+                        i64::from(hunk.new_start),
+                        i64::from(hunk.new_lines),
+                        ref_kind,
+                        ref_id,
+                        now_ms,
+                    ],
+                )
+                .map_err(sql_error)?;
+        }
+    }
+    Ok(())
 }
 
 /// The ledger cursor of the PR row's last write; every put, including an unlink then relink that restores an identical row, advances it.
@@ -703,7 +1123,7 @@ enum Scope {
 
 fn scope_of(error: &ForgeError, repo: &str, pr_id: &str) -> Scope {
     match error {
-        ForgeError::NotFound => Scope::Pr(pr_id.to_owned()),
+        ForgeError::NotFound | ForgeError::Conflict(_) => Scope::Pr(pr_id.to_owned()),
         ForgeError::RateLimited { .. } | ForgeError::Unauthorized => Scope::Credential,
         ForgeError::Transient(_) => Scope::Repo(repo.to_owned()),
     }
@@ -799,26 +1219,12 @@ impl PrSync {
     }
 
     async fn token(&self) -> Option<ForgeToken> {
-        match self.vault.get(&token_key(GITHUB)).await {
-            Ok(Some(bytes)) => {
-                let token = parse_vault_record(&bytes).map(|(token, _)| token);
-                if token.is_none() {
-                    tracing::warn!(
-                        forge = GITHUB,
-                        "stored forge credential is malformed; ignoring it"
-                    );
-                }
-                token
-            }
-            Ok(None) => None,
-            Err(_) => {
-                tracing::warn!(
-                    forge = GITHUB,
-                    "forge credential unavailable: vault read failed"
-                );
-                None
-            }
-        }
+        load_token(self.vault.as_ref()).await
+    }
+
+    /// Executes queued forge writes and landings through this sync's client and vault.
+    pub async fn drain_outbox(&self, daemon: &AkortDaemon) -> Result<ForgeOutboxReport, Status> {
+        drain_forge_outbox(daemon, self.client.as_ref(), self.vault.as_ref()).await
     }
 
     /// One poll round over every due repo at the daemon clock's `now`.
@@ -904,9 +1310,32 @@ impl PrSync {
                 if let Ok(observed) = answer {
                     self.succeeded(&repo, &pr_id);
                     report.polled += 1;
-                    let outcome = observe_target(daemon, target, &observed).await?;
+                    let mut credential_limit = None;
+                    let files = match self
+                        .client
+                        .pull_request_files(&token, &repo, target.pr.number)
+                        .await
+                    {
+                        Ok(files) => files,
+                        Err(
+                            error @ (ForgeError::RateLimited { .. } | ForgeError::Unauthorized),
+                        ) => {
+                            credential_limit = Some((daemon.now(), error));
+                            None
+                        }
+                        Err(error) => {
+                            tracing::warn!(forge = GITHUB, %repo, pr = %pr_id, %error, "forge file listing failed; keeping the stored changes");
+                            None
+                        }
+                    };
+                    let outcome = observe_target(daemon, target, &observed, files).await?;
                     if outcome == (Observed::Merged { newly: true }) {
                         report.merged.push(pr_id.clone());
+                    }
+                    if let Some((at, error)) = credential_limit {
+                        tracing::warn!(forge = GITHUB, %repo, pr = %pr_id, %error, "forge file listing hit a credential limit; backing off");
+                        self.failed(Scope::Credential, at, &error);
+                        break 'round;
                     }
                 } else {
                     report.failed += 1;
@@ -980,6 +1409,778 @@ async fn resolve_slugs(
     .map_err(|_| Status::internal("PR repo resolution task failed"))
 }
 
+pub const OUTBOX_KIND_LAND_LANE: &str = "land_lane";
+pub const OUTBOX_KIND_RETRY_LANDING: &str = "retry_landing";
+pub const OUTBOX_KIND_FORGE_REPLY: &str = "forge_reply";
+pub const OUTBOX_KIND_FORGE_RESOLVE: &str = "forge_resolve";
+pub const OUTBOX_KIND_FORGE_APPROVE: &str = "forge_approve";
+
+const FORGE_OUTBOX_KINDS: [&str; 5] = [
+    OUTBOX_KIND_LAND_LANE,
+    OUTBOX_KIND_RETRY_LANDING,
+    OUTBOX_KIND_FORGE_REPLY,
+    OUTBOX_KIND_FORGE_RESOLVE,
+    OUTBOX_KIND_FORGE_APPROVE,
+];
+
+pub fn is_forge_outbox_kind(kind: &str) -> bool {
+    FORGE_OUTBOX_KINDS.contains(&kind)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForgeReplyPayload {
+    pub pr_id: String,
+    pub thread_id: String,
+    pub head_sha: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForgeResolvePayload {
+    pub pr_id: String,
+    pub thread_id: String,
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForgeApprovePayload {
+    pub pr_id: String,
+    pub head_sha: String,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ForgeOutboxReport {
+    pub completed: usize,
+    pub failed: usize,
+    pub retryable: usize,
+}
+
+/// Process-wide so it needs no daemon field; `notify_waiters` wakes every daemon's drain loop and never leaves a stray permit.
+static FORGE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+type DrainLocks = BTreeMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>;
+
+/// Per-daemon drain locks keyed by state dir, so one outbox row is never sent twice while other daemons drain freely.
+static DRAINS: Mutex<DrainLocks> = Mutex::new(BTreeMap::new());
+
+/// Live [`spawn`] pollers per daemon state dir.
+static POLLERS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+fn drain_lock(daemon: &AkortDaemon) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = DRAINS.lock();
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let key = daemon.state_dir().to_path_buf();
+    if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+struct PollerGuard(PathBuf);
+
+impl PollerGuard {
+    fn new(daemon: &AkortDaemon) -> Self {
+        let key = daemon.state_dir().to_path_buf();
+        *POLLERS.lock().entry(key.clone()).or_default() += 1;
+        Self(key)
+    }
+}
+
+impl Drop for PollerGuard {
+    fn drop(&mut self) {
+        let mut pollers = POLLERS.lock();
+        if let Some(count) = pollers.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                pollers.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Whether a [`spawn`] poller is running for `daemon`, so other workers wake it instead of draining themselves.
+pub fn has_active_poller(daemon: &AkortDaemon) -> bool {
+    POLLERS.lock().contains_key(daemon.state_dir())
+}
+
+/// Wakes forge outbox drains now; call after committing a forge or landing intent.
+pub fn wake_forge_outbox() {
+    FORGE_WAKE.notify_waiters();
+}
+
+/// The GitHub token stored in `vault`; read failures and malformed records log without detail.
+async fn load_token(vault: &dyn SecretVault) -> Option<ForgeToken> {
+    match vault.get(&token_key(GITHUB)).await {
+        Ok(Some(bytes)) => {
+            let token = parse_vault_record(&bytes).map(|(token, _)| token);
+            if token.is_none() {
+                tracing::warn!(
+                    forge = GITHUB,
+                    "stored forge credential is malformed; ignoring it"
+                );
+            }
+            token
+        }
+        Ok(None) => None,
+        Err(_) => {
+            tracing::warn!(
+                forge = GITHUB,
+                "forge credential unavailable: vault read failed"
+            );
+            None
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OutboxRow {
+    intent_key: String,
+    kind: String,
+    target_id: String,
+    payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Completed,
+    Failed,
+    Retryable,
+    Skipped,
+}
+
+impl ForgeOutboxReport {
+    fn count(&mut self, step: Step) {
+        match step {
+            Step::Completed => self.completed += 1,
+            Step::Failed => self.failed += 1,
+            Step::Retryable => self.retryable += 1,
+            Step::Skipped => {}
+        }
+    }
+}
+
+enum Prep<T> {
+    Done(Step),
+    Run(T),
+}
+
+fn open_forge_rows(sql: &rusqlite::Connection) -> Result<Vec<OutboxRow>, rusqlite::Error> {
+    let mut stmt = sql.prepare(
+        "SELECT intent_key, kind, target_id, payload FROM outbox
+         WHERE kind IN (?1, ?2, ?3, ?4, ?5) AND state IN ('pending', 'claimed')
+         ORDER BY rowid ASC",
+    )?;
+    stmt.query_map(rusqlite::params_from_iter(FORGE_OUTBOX_KINDS), |row| {
+        Ok(OutboxRow {
+            intent_key: row.get(0)?,
+            kind: row.get(1)?,
+            target_id: row.get(2)?,
+            payload: row.get(3)?,
+        })
+    })?
+    .collect()
+}
+
+/// Claims a live row; the returned generation fences the settle that follows the forge call.
+fn claim(tx: &Tx, intent_key: &str) -> Result<Option<i64>, Rejection> {
+    let claimed = tx
+        .sql
+        .execute(
+            "UPDATE outbox SET state = 'claimed', claim_generation = claim_generation + 1
+             WHERE intent_key = ?1 AND state != 'done'",
+            params![intent_key],
+        )
+        .map_err(sql_error)?;
+    if claimed == 0 {
+        return Ok(None);
+    }
+    tx.sql
+        .query_row(
+            "SELECT claim_generation FROM outbox WHERE intent_key = ?1",
+            params![intent_key],
+            |row| row.get(0),
+        )
+        .map(Some)
+        .map_err(sql_error)
+}
+
+fn holds_claim(tx: &Tx, intent_key: &str, generation: i64) -> Result<bool, Rejection> {
+    tx.sql
+        .query_row(
+            "SELECT 1 FROM outbox WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2",
+            params![intent_key, generation],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|row| row.is_some())
+        .map_err(sql_error)
+}
+
+/// Moves our claimed row to `done` (terminal) or back to `pending` (retry later).
+fn release(tx: &Tx, intent_key: &str, generation: i64, done: bool) -> Result<(), Rejection> {
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = ?3 WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2",
+            params![intent_key, generation, if done { "done" } else { "pending" }],
+        )
+        .map(|_| ())
+        .map_err(sql_error)
+}
+
+/// Where a PR's slug must be read from: `None` when `repo_id` is already a slug or its project has no bound root.
+fn pr_root(tx: &Tx, pr: &v1::PullRequest) -> Result<Option<PathBuf>, Rejection> {
+    if repo::valid_repo(&pr.repo_id) {
+        return Ok(None);
+    }
+    let project = tx
+        .internal_ref()
+        .nodes
+        .get(&pr.lane_id)
+        .and_then(|meta| tx.get::<v1::Mission>(&meta.mission_id))
+        .map(|mission| mission.project_id.clone())
+        .filter(|id| !id.is_empty());
+    match project {
+        Some(project) => crate::docs::bound_root(tx.sql, &project).map_err(sql_error),
+        None => Ok(None),
+    }
+}
+
+async fn resolve_slug(repo_id: &str, root: Option<PathBuf>) -> Option<String> {
+    if repo::valid_repo(repo_id) {
+        return Some(repo_id.to_owned());
+    }
+    let root = root?;
+    let repo_id = repo_id.to_owned();
+    tokio::task::spawn_blocking(move || repo::remote_slug(&root, &repo_id))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn no_remote() -> ForgeError {
+    ForgeError::Conflict("repository has no GitHub remote".into())
+}
+
+/// A retry is worth it only for failures that can clear on their own.
+fn retryable(error: &ForgeError) -> bool {
+    matches!(
+        error,
+        ForgeError::Transient(_) | ForgeError::RateLimited { .. } | ForgeError::Unauthorized
+    )
+}
+
+#[derive(Debug, Clone)]
+struct Landing {
+    key: String,
+    lane_id: String,
+    head: String,
+}
+
+impl Landing {
+    fn stage(&self, ordinal: usize) -> String {
+        format!("{}:{ordinal}", self.key)
+    }
+}
+
+/// The landing a row drives: a `land_lane` row is keyed by its landing, a `retry_landing` row by `{stage_id}#retry{rev}`.
+fn landing_of(tx: &Tx, row: &OutboxRow) -> Option<Landing> {
+    if row.kind == OUTBOX_KIND_LAND_LANE {
+        let payload = String::from_utf8(row.payload.clone())
+            .ok()
+            .filter(|h| !h.is_empty());
+        let head = payload.or_else(|| {
+            tx.get::<v1::LandingStage>(&format!("{}:0", row.intent_key))
+                .map(|stage| stage.head_sha.clone())
+        })?;
+        return Some(Landing {
+            key: row.intent_key.clone(),
+            lane_id: row.target_id.clone(),
+            head,
+        });
+    }
+    let stage_id = row.intent_key.split("#retry").next()?;
+    let stage = tx.get::<v1::LandingStage>(stage_id)?;
+    let (key, ordinal) = stage_id.rsplit_once(':')?;
+    if !matches!(ordinal, "0" | "1" | "2") {
+        return None;
+    }
+    Some(Landing {
+        key: key.to_owned(),
+        lane_id: stage.lane_id.clone(),
+        head: stage.head_sha.clone(),
+    })
+}
+
+fn stage_state(tx: &Tx, id: &str) -> Option<v1::LandingStageState> {
+    tx.get::<v1::LandingStage>(id)
+        .and_then(|stage| stage.state)
+        .and_then(|raw| v1::LandingStageState::try_from(raw).ok())
+}
+
+fn set_stage(tx: &mut Tx, id: &str, state: v1::LandingStageState) {
+    let Some(mut stage) = tx.get::<v1::LandingStage>(id).cloned() else {
+        return;
+    };
+    if stage.state != Some(state as i32) {
+        stage.state = Some(state as i32);
+        bump(&mut stage.r#ref);
+        tx.put(stage);
+    }
+}
+
+fn set_queue(tx: &mut Tx, pr_id: &str, state: v1::MergeQueueState) {
+    update_pr(tx, pr_id, |pr| {
+        let changed = pr.queue_state != Some(state as i32);
+        pr.queue_state = Some(state as i32);
+        changed
+    });
+}
+
+/// A failed landing leaves a withdrawn or merged PR as it is.
+fn fail_queue(tx: &mut Tx, pr_id: &str) {
+    update_pr(tx, pr_id, |pr| {
+        let keep = [
+            Some(v1::MergeQueueState::Withdrawn as i32),
+            Some(v1::MergeQueueState::Merged as i32),
+            Some(v1::MergeQueueState::Failed as i32),
+        ];
+        if keep.contains(&pr.queue_state) {
+            return false;
+        }
+        pr.queue_state = Some(v1::MergeQueueState::Failed as i32);
+        true
+    });
+}
+
+/// Releases the lane's locks, completes its node, succeeds cleanup and retires every intent of this landing.
+fn cleanup_landing(tx: &mut Tx, landing: &Landing) -> Result<(), Rejection> {
+    let locks: Vec<String> = tx
+        .rows::<v1::FileLock>()
+        .iter()
+        .filter(|(_, lock)| lock.holder_lane_id == landing.lane_id)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in locks {
+        tx.remove::<v1::FileLock>(&key);
+    }
+    if let Some(mut node) = tx.get::<v1::PlanNode>(&landing.lane_id).cloned() {
+        {
+            let mut meta = tx
+                .internal()
+                .nodes
+                .entry(landing.lane_id.clone())
+                .or_default();
+            meta.done = true;
+            meta.running = false;
+        }
+        node.revision += 1;
+        tx.put(node);
+    }
+    set_stage(tx, &landing.stage(2), v1::LandingStageState::Succeeded);
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'done'
+             WHERE kind IN (?2, ?3) AND state != 'done'
+               AND (intent_key = ?1 OR substr(intent_key, 1, length(?1) + 1) = ?1 || ':')",
+            params![
+                landing.key,
+                OUTBOX_KIND_LAND_LANE,
+                OUTBOX_KIND_RETRY_LANDING
+            ],
+        )
+        .map_err(sql_error)?;
+    Ok(())
+}
+
+#[derive(Debug)]
+struct MergeJob {
+    intent_key: String,
+    generation: i64,
+    landing: Landing,
+    pr_id: String,
+    repo_id: String,
+    number: u64,
+    root: Option<PathBuf>,
+    /// The forge already queued this merge, so the drain only checks whether it landed.
+    queued: bool,
+}
+
+/// Whether an unresolved review thread, failing check or other lane blocker at the landing head forbids merging.
+fn landing_blocked(tx: &Tx, landing: &Landing, pr: &v1::PullRequest) -> Result<bool, Rejection> {
+    let blockers = crate::plan_engine::review_gates::lane_blockers(
+        tx.state(),
+        tx.sql,
+        tx.env,
+        &landing.lane_id,
+        Some(&landing.head),
+    )
+    .map_err(|_| issue(IssueCode::Unsupported))?;
+    Ok(pr.unresolved_count > 0 || !blockers.is_empty())
+}
+
+/// Claims a landing row and advances it as far as it can go without the forge: verify, idempotent merge, cleanup.
+fn prepare_landing(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<MergeJob>, Rejection> {
+    use v1::LandingStageState as S;
+    let Some(generation) = claim(tx, &row.intent_key)? else {
+        return Ok(Prep::Done(Step::Skipped));
+    };
+    let finish = |tx: &mut Tx| release(tx, &row.intent_key, generation, true);
+    let Some(landing) = landing_of(tx, row) else {
+        finish(tx)?;
+        return Ok(Prep::Done(Step::Failed));
+    };
+    let ids: Vec<String> = (0..3).map(|i| landing.stage(i)).collect();
+    if ids
+        .iter()
+        .any(|id| tx.get::<v1::LandingStage>(id).is_none())
+    {
+        finish(tx)?;
+        return Ok(Prep::Done(Step::Failed));
+    }
+    let pr = crate::plan_engine::review_gates::lane_pr(tx.state(), &landing.lane_id)
+        .cloned()
+        .filter(|pr| {
+            pr.head_sha == landing.head
+                && pr.queue_state != Some(v1::MergeQueueState::Withdrawn as i32)
+        });
+    let Some(pr) = pr else {
+        for id in &ids {
+            if stage_state(tx, id) != Some(S::Succeeded) {
+                set_stage(tx, id, S::Failed);
+            }
+        }
+        finish(tx)?;
+        return Ok(Prep::Done(Step::Failed));
+    };
+    let pr_id = crate::state::ref_id(&pr.r#ref);
+    let states: Vec<Option<S>> = ids.iter().map(|id| stage_state(tx, id)).collect();
+    if states
+        .iter()
+        .any(|s| matches!(s, Some(S::Failed | S::Ambiguous)))
+    {
+        finish(tx)?;
+        return Ok(Prep::Done(Step::Failed));
+    }
+    let merged = pr.queue_state == Some(v1::MergeQueueState::Merged as i32);
+    if states[0] != Some(S::Succeeded) {
+        if !merged && landing_blocked(tx, &landing, &pr)? {
+            set_stage(tx, &ids[0], S::Failed);
+            fail_queue(tx, &pr_id);
+            finish(tx)?;
+            return Ok(Prep::Done(Step::Failed));
+        }
+        set_stage(tx, &ids[0], S::Succeeded);
+    }
+    if states[1] != Some(S::Succeeded) {
+        if merged {
+            set_stage(tx, &ids[1], S::Succeeded);
+        } else {
+            let queued = states[1] == Some(S::Running)
+                && pr.queue_state == Some(v1::MergeQueueState::Queued as i32);
+            if !queued && states[0] == Some(S::Succeeded) && landing_blocked(tx, &landing, &pr)? {
+                set_stage(tx, &ids[1], S::Failed);
+                fail_queue(tx, &pr_id);
+                finish(tx)?;
+                return Ok(Prep::Done(Step::Failed));
+            }
+            if !queued {
+                set_stage(tx, &ids[1], S::Running);
+                set_queue(tx, &pr_id, v1::MergeQueueState::Merging);
+            }
+            return Ok(Prep::Run(MergeJob {
+                intent_key: row.intent_key.clone(),
+                generation,
+                root: pr_root(tx, &pr)?,
+                landing,
+                pr_id,
+                repo_id: pr.repo_id,
+                number: pr.number,
+                queued,
+            }));
+        }
+    }
+    cleanup_landing(tx, &landing)?;
+    finish(tx)?;
+    Ok(Prep::Done(Step::Completed))
+}
+
+async fn run_merge(
+    client: &dyn ForgeClient,
+    token: &ForgeToken,
+    job: &MergeJob,
+) -> Result<ForgeMergeOutcome, ForgeError> {
+    let slug = resolve_slug(&job.repo_id, job.root.clone())
+        .await
+        .ok_or_else(no_remote)?;
+    if !job.queued {
+        return client
+            .merge_pr(token, &slug, job.number, &job.landing.head)
+            .await;
+    }
+    let observed = client.pull_request(token, &slug, job.number).await?;
+    match observed.state {
+        ForgePrState::Merged if observed.head_sha == job.landing.head => {
+            Ok(ForgeMergeOutcome::Merged)
+        }
+        ForgePrState::Open if observed.head_sha == job.landing.head => {
+            Ok(ForgeMergeOutcome::Queued)
+        }
+        ForgePrState::Open => Err(ForgeError::Conflict("head sha changed while queued".into())),
+        _ => Err(ForgeError::Conflict("queued merge did not land".into())),
+    }
+}
+
+fn settle_merge(
+    tx: &mut Tx,
+    job: &MergeJob,
+    outcome: Result<ForgeMergeOutcome, ForgeError>,
+) -> Result<Step, Rejection> {
+    use v1::LandingStageState as S;
+    if !holds_claim(tx, &job.intent_key, job.generation)? {
+        return Ok(Step::Skipped);
+    }
+    let at_head = tx
+        .get::<v1::PullRequest>(&job.pr_id)
+        .is_some_and(|pr| pr.head_sha == job.landing.head);
+    match outcome {
+        Ok(ForgeMergeOutcome::Merged) => {
+            set_stage(tx, &job.landing.stage(1), S::Succeeded);
+            if at_head {
+                set_queue(tx, &job.pr_id, v1::MergeQueueState::Merged);
+            }
+            cleanup_landing(tx, &job.landing)?;
+            release(tx, &job.intent_key, job.generation, true)?;
+            Ok(Step::Completed)
+        }
+        Ok(ForgeMergeOutcome::Queued) => {
+            if at_head {
+                set_queue(tx, &job.pr_id, v1::MergeQueueState::Queued);
+            }
+            release(tx, &job.intent_key, job.generation, false)?;
+            Ok(Step::Retryable)
+        }
+        Err(error) if retryable(&error) => {
+            release(tx, &job.intent_key, job.generation, false)?;
+            Ok(Step::Retryable)
+        }
+        Err(_) => {
+            set_stage(tx, &job.landing.stage(1), S::Failed);
+            if at_head {
+                fail_queue(tx, &job.pr_id);
+            }
+            release(tx, &job.intent_key, job.generation, true)?;
+            Ok(Step::Failed)
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ForgeWrite {
+    Reply(ForgeReplyPayload),
+    Resolve(ForgeResolvePayload),
+    Approve(ForgeApprovePayload),
+}
+
+impl ForgeWrite {
+    fn parse(kind: &str, payload: &[u8]) -> Option<Self> {
+        match kind {
+            OUTBOX_KIND_FORGE_REPLY => serde_json::from_slice(payload).ok().map(Self::Reply),
+            OUTBOX_KIND_FORGE_RESOLVE => serde_json::from_slice(payload).ok().map(Self::Resolve),
+            OUTBOX_KIND_FORGE_APPROVE => serde_json::from_slice(payload).ok().map(Self::Approve),
+            _ => None,
+        }
+    }
+
+    fn pr_id(&self) -> &str {
+        match self {
+            Self::Reply(p) => &p.pr_id,
+            Self::Resolve(p) => &p.pr_id,
+            Self::Approve(p) => &p.pr_id,
+        }
+    }
+
+    /// The head a write is bound to; a moved head makes it stale.
+    fn head(&self) -> Option<&str> {
+        match self {
+            Self::Reply(p) => Some(&p.head_sha),
+            Self::Approve(p) => Some(&p.head_sha),
+            Self::Resolve(_) => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct WriteJob {
+    intent_key: String,
+    generation: i64,
+    write: ForgeWrite,
+    repo_id: String,
+    number: u64,
+    root: Option<PathBuf>,
+}
+
+fn prepare_write(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<WriteJob>, Rejection> {
+    let Some(generation) = claim(tx, &row.intent_key)? else {
+        return Ok(Prep::Done(Step::Skipped));
+    };
+    let pr = ForgeWrite::parse(&row.kind, &row.payload).and_then(|write| {
+        let pr = tx.get::<v1::PullRequest>(write.pr_id())?.clone();
+        let current = write.head().is_none_or(|head| head == pr.head_sha);
+        let approved = match &write {
+            ForgeWrite::Approve(p) => pr.approved_head_sha.as_deref() == Some(p.head_sha.as_str()),
+            _ => true,
+        };
+        (current && approved).then_some((write, pr))
+    });
+    let Some((write, pr)) = pr else {
+        release(tx, &row.intent_key, generation, true)?;
+        return Ok(Prep::Done(Step::Failed));
+    };
+    Ok(Prep::Run(WriteJob {
+        intent_key: row.intent_key.clone(),
+        generation,
+        root: pr_root(tx, &pr)?,
+        write,
+        repo_id: pr.repo_id,
+        number: pr.number,
+    }))
+}
+
+async fn run_write(
+    client: &dyn ForgeClient,
+    token: &ForgeToken,
+    job: &WriteJob,
+) -> Result<(), ForgeError> {
+    let slug = resolve_slug(&job.repo_id, job.root.clone())
+        .await
+        .ok_or_else(no_remote)?;
+    match &job.write {
+        ForgeWrite::Reply(p) => {
+            client
+                .reply_to_review_thread(token, &slug, job.number, &p.thread_id, &p.body)
+                .await
+        }
+        ForgeWrite::Resolve(p) => {
+            client
+                .resolve_review_thread(token, &slug, job.number, &p.thread_id, p.resolved)
+                .await
+        }
+        ForgeWrite::Approve(p) => {
+            client
+                .approve_pr(token, &slug, job.number, &p.head_sha)
+                .await
+        }
+    }
+}
+
+fn settle_write(
+    tx: &mut Tx,
+    job: &WriteJob,
+    outcome: Result<(), ForgeError>,
+) -> Result<Step, Rejection> {
+    if !holds_claim(tx, &job.intent_key, job.generation)? {
+        return Ok(Step::Skipped);
+    }
+    let (done, step) = match outcome {
+        Ok(()) => (true, Step::Completed),
+        Err(error) if retryable(&error) => (false, Step::Retryable),
+        Err(_) => (true, Step::Failed),
+    };
+    release(tx, &job.intent_key, job.generation, done)?;
+    Ok(step)
+}
+
+async fn drive_row(
+    daemon: &AkortDaemon,
+    client: &dyn ForgeClient,
+    token: &ForgeToken,
+    row: OutboxRow,
+) -> Result<Step, Status> {
+    let row = Arc::new(row);
+    let landing = matches!(
+        row.kind.as_str(),
+        OUTBOX_KIND_LAND_LANE | OUTBOX_KIND_RETRY_LANDING
+    );
+    if landing {
+        let prep_row = row.clone();
+        let prep = daemon
+            .host(move |tx| prepare_landing(tx, &prep_row))
+            .await?
+            .map_err(crate::error::issue_status)?;
+        let job = match prep {
+            Prep::Done(step) => return Ok(step),
+            Prep::Run(job) => job,
+        };
+        let outcome = run_merge(client, token, &job).await;
+        if let Err(error) = &outcome {
+            tracing::warn!(forge = GITHUB, landing = %job.landing.key, %error, "forge merge did not complete");
+        }
+        return daemon
+            .host(move |tx| settle_merge(tx, &job, outcome))
+            .await?
+            .map_err(crate::error::issue_status);
+    }
+    let prep_row = row.clone();
+    let prep = daemon
+        .host(move |tx| prepare_write(tx, &prep_row))
+        .await?
+        .map_err(crate::error::issue_status)?;
+    let job = match prep {
+        Prep::Done(step) => return Ok(step),
+        Prep::Run(job) => job,
+    };
+    let outcome = run_write(client, token, &job).await;
+    if let Err(error) = &outcome {
+        tracing::warn!(forge = GITHUB, intent = %job.intent_key, %error, "forge write did not complete");
+    }
+    daemon
+        .host(move |tx| settle_write(tx, &job, outcome))
+        .await?
+        .map_err(crate::error::issue_status)
+}
+
+/// Executes every open landing and forge-write intent in outbox order; each row is fenced by its claim generation so a restart or retry never double-applies.
+pub async fn drain_forge_outbox(
+    daemon: &AkortDaemon,
+    client: &dyn ForgeClient,
+    vault: &dyn SecretVault,
+) -> Result<ForgeOutboxReport, Status> {
+    let lock = drain_lock(daemon);
+    let _serial = lock.lock().await;
+    let rows = daemon
+        .query_ledger(|sql| open_forge_rows(sql).map_err(Into::into))
+        .await?;
+    let mut report = ForgeOutboxReport::default();
+    if rows.is_empty() {
+        return Ok(report);
+    }
+    let Some(token) = load_token(vault).await else {
+        report.retryable = rows.len();
+        return Ok(report);
+    };
+    for row in rows {
+        report.count(drive_row(daemon, client, &token, row).await?);
+    }
+    Ok(report)
+}
+
+/// Drains through GitHub with the daemon's vault; without a vault or a provisioned token it makes no call.
+pub async fn drain_default_github_outbox(
+    daemon: &AkortDaemon,
+) -> Result<ForgeOutboxReport, Status> {
+    static CLIENT: std::sync::OnceLock<github::GithubClient> = std::sync::OnceLock::new();
+    let Some(vault) = host_vault(daemon) else {
+        return Ok(ForgeOutboxReport::default());
+    };
+    if load_token(vault.as_ref()).await.is_none() {
+        return Ok(ForgeOutboxReport::default());
+    }
+    let client = CLIENT.get_or_init(github::GithubClient::new);
+    drain_forge_outbox(daemon, client, vault.as_ref()).await
+}
+
 /// The daemon's credential vault, when the host configured one.
 pub fn host_vault(daemon: &AkortDaemon) -> Option<Arc<dyn SecretVault>> {
     daemon.mesh().credentials()?.vault().ok().cloned()
@@ -1002,7 +2203,7 @@ pub fn spawn_github(
     }
 }
 
-/// Runs [`PrSync::run_once`] every `interval` (floored to [`MIN_POLL_INTERVAL`]) until daemon shutdown.
+/// Polls with [`PrSync::run_once`] then drains the forge outbox every `interval` (floored to [`MIN_POLL_INTERVAL`]), and drains alone on [`wake_forge_outbox`], until daemon shutdown.
 pub fn spawn(
     daemon: Arc<AkortDaemon>,
     sync: Arc<PrSync>,
@@ -1010,16 +2211,27 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     let interval = interval.max(MIN_POLL_INTERVAL);
     let mut shutdown = daemon.shutdown_tx.subscribe();
+    let poller = PollerGuard::new(&daemon);
     tokio::spawn(async move {
+        let _poller = poller;
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut woken = Box::pin(FORGE_WAKE.notified());
+        woken.as_mut().enable();
         loop {
-            tokio::select! {
+            let poll = tokio::select! {
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
-                _ = ticker.tick() => {}
-            }
-            if let Err(status) = sync.run_once(&daemon).await {
+                _ = ticker.tick() => true,
+                _ = woken.as_mut() => false,
+            };
+            // Re-arm before working so a wake committed mid-round is never lost.
+            woken = Box::pin(FORGE_WAKE.notified());
+            woken.as_mut().enable();
+            if poll && let Err(status) = sync.run_once(&daemon).await {
                 tracing::warn!(%status, "PR forge sync round failed; retrying next tick");
+            }
+            if let Err(status) = sync.drain_outbox(&daemon).await {
+                tracing::warn!(%status, "forge outbox drain failed; retrying next tick");
             }
         }
     })
@@ -1316,6 +2528,795 @@ mod tests {
             "{logs}"
         );
         assert!(!logs.contains(BACKEND_DETAIL), "{logs}");
+    }
+
+    #[test]
+    fn a_conflict_backs_off_only_its_pr() {
+        assert_eq!(
+            scope_of(&ForgeError::Conflict("stale".into()), "o/r", "pr-1"),
+            Scope::Pr("pr-1".into())
+        );
+        assert!(!retryable(&ForgeError::Conflict("stale".into())));
+        assert!(retryable(&ForgeError::Unauthorized));
+    }
+
+    #[test]
+    fn file_ids_stay_bounded_and_distinct() {
+        let long_pr = "p".repeat(300);
+        let long_path = "d/".repeat(2000);
+        let id = file_id(&long_pr, &long_path);
+        assert!(
+            id.len() <= 256 && format!("{id}:h:99999").len() <= 256,
+            "{id}"
+        );
+        assert_ne!(file_id("pr-a", "x"), file_id("pr-a", "y"));
+        assert_ne!(file_id(&long_pr, "x"), file_id(&format!("{long_pr}q"), "x"));
+        assert_eq!(file_id("pr-a", "x"), file_id("pr-a", "x"));
+    }
+
+    const LANE: &str = crate::fixture::ids::NODE_MAP_VIEW;
+    const PR: &str = crate::fixture::ids::PR_248;
+    const HEAD: &str = crate::fixture::ids::HEAD_248;
+    const SLUG: &str = "acme/atlas-app";
+
+    #[derive(Default)]
+    struct Recorder {
+        merges: std::sync::Mutex<Vec<(String, u64, String)>>,
+        approvals: std::sync::Mutex<Vec<String>>,
+        merge_answers: std::sync::Mutex<Vec<Result<ForgeMergeOutcome, ForgeError>>>,
+        approve_answer: std::sync::Mutex<Option<ForgeError>>,
+        pull_answer: std::sync::Mutex<Option<ForgePr>>,
+    }
+
+    impl ForgeClient for Recorder {
+        fn pull_request<'a>(
+            &'a self,
+            _: &'a ForgeToken,
+            _: &'a str,
+            _: u64,
+        ) -> crate::Io<'a, Result<ForgePr, ForgeError>> {
+            let answer = self
+                .pull_answer
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or(ForgeError::NotFound);
+            Box::pin(async move { answer })
+        }
+
+        fn merge_pr<'a>(
+            &'a self,
+            _: &'a ForgeToken,
+            repo_id: &'a str,
+            number: u64,
+            head_sha: &'a str,
+        ) -> crate::Io<'a, Result<ForgeMergeOutcome, ForgeError>> {
+            self.merges
+                .lock()
+                .unwrap()
+                .push((repo_id.to_owned(), number, head_sha.to_owned()));
+            let answer = self.merge_answers.lock().unwrap().remove(0);
+            Box::pin(async move { answer })
+        }
+
+        fn approve_pr<'a>(
+            &'a self,
+            _: &'a ForgeToken,
+            _: &'a str,
+            _: u64,
+            head_sha: &'a str,
+        ) -> crate::Io<'a, Result<(), ForgeError>> {
+            self.approvals.lock().unwrap().push(head_sha.to_owned());
+            let answer = self.approve_answer.lock().unwrap().clone();
+            Box::pin(async move { answer.map_or(Ok(()), Err) })
+        }
+    }
+
+    async fn seeded(label: &str) -> (Scratch, Arc<AkortDaemon>, Arc<MemoryVault>) {
+        let scratch = Scratch::new(label);
+        let daemon =
+            AkortDaemon::open(DaemonConfig::new(scratch.0.join("state")).with_atlas_seed())
+                .unwrap();
+        let vault = Arc::new(MemoryVault::new());
+        vault
+            .put(&token_key(GITHUB), TOKEN.as_bytes())
+            .await
+            .unwrap();
+        (scratch, daemon, vault)
+    }
+
+    async fn edit(daemon: &AkortDaemon, f: impl FnOnce(&mut Tx) + Send + 'static) {
+        daemon
+            .host(move |tx| {
+                f(tx);
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    fn landing_key(head: &str) -> String {
+        format!("land:{SLUG}:248:{head}")
+    }
+
+    /// Triages the seed's follow-up findings and passes its checks, so the lane has no landing blocker.
+    fn clear_lane_blockers(tx: &mut Tx) {
+        let findings: Vec<String> = tx.rows::<v1::Finding>().keys().cloned().collect();
+        for id in findings {
+            tx.remove::<v1::Finding>(&id);
+        }
+        let checks: Vec<v1::PrCheck> = tx.rows::<v1::PrCheck>().values().cloned().collect();
+        for mut check in checks {
+            check.status = Some(CheckStatus::Success as i32);
+            bump(&mut check.r#ref);
+            tx.put(check);
+        }
+    }
+
+    /// Points the PR at a GitHub slug, clears the lane's blockers and stages a landing at `head` with the given stage states.
+    async fn stage(daemon: &AkortDaemon, head: &str, states: [v1::LandingStageState; 3]) {
+        let key = landing_key(head);
+        let head = head.to_owned();
+        edit(daemon, move |tx| {
+            clear_lane_blockers(tx);
+            let mut pr = tx.get::<v1::PullRequest>(PR).cloned().unwrap();
+            pr.repo_id = SLUG.to_owned();
+            tx.put(pr);
+            let kinds = [
+                v1::LandingStageKind::Verify,
+                v1::LandingStageKind::Merge,
+                v1::LandingStageKind::Cleanup,
+            ];
+            for (ordinal, (kind, state)) in kinds.into_iter().zip(states).enumerate() {
+                let id = format!("{key}:{ordinal}");
+                tx.put(v1::LandingStage {
+                    r#ref: Some(tx.make_ref("landing_stages", &id, 1)),
+                    lane_id: LANE.to_owned(),
+                    repo_id: SLUG.to_owned(),
+                    kind: Some(kind as i32),
+                    state: Some(state as i32),
+                    head_sha: head.clone(),
+                    receipt_ref: None,
+                });
+            }
+            tx.enqueue(
+                key.clone(),
+                OUTBOX_KIND_LAND_LANE,
+                ("plan_nodes", LANE),
+                head.as_bytes().to_vec(),
+            );
+        })
+        .await;
+    }
+
+    fn stage_states(daemon: &AkortDaemon, head: &str) -> Vec<Option<i32>> {
+        let key = landing_key(head);
+        daemon.read(move |s| {
+            (0..3)
+                .map(|i| {
+                    s.get::<v1::LandingStage>(&format!("{key}:{i}"))
+                        .and_then(|stage| stage.state)
+                })
+                .collect()
+        })
+    }
+
+    async fn outbox_state(daemon: &AkortDaemon, key: &str) -> Option<String> {
+        let key = key.to_owned();
+        daemon
+            .query_ledger(move |sql| {
+                sql.query_row(
+                    "SELECT state FROM outbox WHERE intent_key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(Into::into)
+            })
+            .await
+            .unwrap()
+    }
+
+    fn queue_state(daemon: &AkortDaemon) -> Option<i32> {
+        daemon.read(|s| s.get::<v1::PullRequest>(PR).and_then(|pr| pr.queue_state))
+    }
+
+    const P: v1::LandingStageState = v1::LandingStageState::Pending;
+    const OK: i32 = v1::LandingStageState::Succeeded as i32;
+    const FAILED: i32 = v1::LandingStageState::Failed as i32;
+
+    #[tokio::test]
+    async fn a_verified_landing_merges_at_its_head_and_cleans_up() {
+        let (_s, daemon, vault) = seeded("land-merge").await;
+        stage(&daemon, HEAD, [v1::LandingStageState::Succeeded, P, P]).await;
+        let forge = Recorder::default();
+        forge.merge_answers.lock().unwrap().extend([
+            Err(ForgeError::Transient("HTTP 502".into())),
+            Ok(ForgeMergeOutcome::Merged),
+        ]);
+
+        let report = drain_forge_outbox(&daemon, &forge, vault.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            ForgeOutboxReport {
+                retryable: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            outbox_state(&daemon, &landing_key(HEAD)).await.as_deref(),
+            Some("pending")
+        );
+        assert_eq!(
+            queue_state(&daemon),
+            Some(v1::MergeQueueState::Merging as i32)
+        );
+
+        let report = drain_forge_outbox(&daemon, &forge, vault.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            ForgeOutboxReport {
+                completed: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            *forge.merges.lock().unwrap(),
+            vec![(SLUG.to_owned(), 248, HEAD.to_owned()); 2],
+            "every attempt is bound to the landing head"
+        );
+        assert_eq!(stage_states(&daemon, HEAD), vec![Some(OK); 3]);
+        assert_eq!(
+            queue_state(&daemon),
+            Some(v1::MergeQueueState::Merged as i32)
+        );
+        assert_eq!(
+            outbox_state(&daemon, &landing_key(HEAD)).await.as_deref(),
+            Some("done")
+        );
+        let (done, locks) = daemon.read(|s| {
+            (
+                s.internal
+                    .nodes
+                    .get(LANE)
+                    .is_some_and(|m| m.done && !m.running),
+                s.tables
+                    .file_locks
+                    .values()
+                    .filter(|l| l.holder_lane_id == LANE)
+                    .count(),
+            )
+        });
+        assert!(done, "cleanup completes the lane");
+        assert_eq!(locks, 0, "cleanup releases the lane's locks");
+
+        let again = drain_forge_outbox(&daemon, &forge, vault.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(again, ForgeOutboxReport::default());
+        assert_eq!(
+            forge.merges.lock().unwrap().len(),
+            2,
+            "a settled landing never merges again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_merge_fails_the_stage_and_the_queue() {
+        let (_s, daemon, vault) = seeded("land-conflict").await;
+        stage(&daemon, HEAD, [v1::LandingStageState::Succeeded, P, P]).await;
+        let forge = Recorder::default();
+        forge
+            .merge_answers
+            .lock()
+            .unwrap()
+            .push(Err(ForgeError::Conflict("head sha mismatch".into())));
+
+        let report = drain_forge_outbox(&daemon, &forge, vault.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            ForgeOutboxReport {
+                failed: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            stage_states(&daemon, HEAD),
+            vec![Some(OK), Some(FAILED), Some(P as i32)]
+        );
+        assert_eq!(
+            queue_state(&daemon),
+            Some(v1::MergeQueueState::Failed as i32)
+        );
+        assert_eq!(
+            outbox_state(&daemon, &landing_key(HEAD)).await.as_deref(),
+            Some("done")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unverified_landing_never_reaches_the_forge() {
+        let (_s, daemon, vault) = seeded("land-blocked").await;
+        stage(&daemon, HEAD, [P, P, P]).await;
+        edit(&daemon, |tx| {
+            let mut pr = tx.get::<v1::PullRequest>(PR).cloned().unwrap();
+            pr.unresolved_count = 1;
+            tx.put(pr);
+        })
+        .await;
+        let forge = Recorder::default();
+
+        let report = drain_forge_outbox(&daemon, &forge, vault.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            ForgeOutboxReport {
+                failed: 1,
+                ..Default::default()
+            }
+        );
+        assert!(forge.merges.lock().unwrap().is_empty());
+        assert_eq!(stage_states(&daemon, HEAD)[0], Some(FAILED));
+        assert_eq!(
+            queue_state(&daemon),
+            Some(v1::MergeQueueState::Failed as i32)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_moved_head_fails_the_landing_and_a_merged_pr_settles_without_a_call() {
+        let (_s, daemon, vault) = seeded("land-stale").await;
+        stage(&daemon, "c0ffee9", [P, P, P]).await;
+        let forge = Recorder::default();
+        let report = drain_forge_outbox(&daemon, &forge, vault.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            ForgeOutboxReport {
+                failed: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(stage_states(&daemon, "c0ffee9"), vec![Some(FAILED); 3]);
+
+        let (_s2, daemon, vault) = seeded("land-merged").await;
+        stage(&daemon, HEAD, [P, P, P]).await;
+        edit(&daemon, |tx| set_queue(tx, PR, v1::MergeQueueState::Merged)).await;
+        let report = drain_forge_outbox(&daemon, &forge, vault.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            ForgeOutboxReport {
+                completed: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(stage_states(&daemon, HEAD), vec![Some(OK); 3]);
+        assert!(forge.merges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn forge_writes_send_only_at_the_current_head_and_retry_transients() {
+        let (_s, daemon, vault) = seeded("forge-approve").await;
+        edit(&daemon, |tx| {
+            let mut pr = tx.get::<v1::PullRequest>(PR).cloned().unwrap();
+            pr.repo_id = SLUG.to_owned();
+            pr.approved_head_sha = Some(HEAD.to_owned());
+            tx.put(pr);
+            for (key, head) in [("approve-current", HEAD), ("approve-stale", "c0ffee9")] {
+                let payload = ForgeApprovePayload {
+                    pr_id: PR.to_owned(),
+                    head_sha: head.to_owned(),
+                };
+                tx.enqueue(
+                    key,
+                    OUTBOX_KIND_FORGE_APPROVE,
+                    ("prs", PR),
+                    serde_json::to_vec(&payload).unwrap(),
+                );
+            }
+        })
+        .await;
+        let forge = Recorder::default();
+        *forge.approve_answer.lock().unwrap() = Some(ForgeError::RateLimited {
+            after: None,
+            until: None,
+        });
+
+        let report = drain_forge_outbox(&daemon, &forge, vault.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            ForgeOutboxReport {
+                failed: 1,
+                retryable: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            outbox_state(&daemon, "approve-stale").await.as_deref(),
+            Some("done")
+        );
+        assert_eq!(
+            outbox_state(&daemon, "approve-current").await.as_deref(),
+            Some("pending")
+        );
+
+        *forge.approve_answer.lock().unwrap() = None;
+        let report = drain_forge_outbox(&daemon, &forge, vault.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            ForgeOutboxReport {
+                completed: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(*forge.approvals.lock().unwrap(), vec![HEAD.to_owned(); 2]);
+    }
+
+    #[tokio::test]
+    async fn without_a_token_the_drain_touches_nothing() {
+        let (_s, daemon, _vault) = seeded("forge-no-token").await;
+        stage(&daemon, HEAD, [v1::LandingStageState::Succeeded, P, P]).await;
+        let forge = Recorder::default();
+        let report = drain_forge_outbox(&daemon, &forge, &MemoryVault::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            ForgeOutboxReport {
+                retryable: 1,
+                ..Default::default()
+            }
+        );
+        assert!(forge.merges.lock().unwrap().is_empty());
+        assert_eq!(
+            outbox_state(&daemon, &landing_key(HEAD)).await.as_deref(),
+            Some("pending")
+        );
+        assert_eq!(stage_states(&daemon, HEAD)[1], Some(P as i32));
+        assert_eq!(
+            drain_default_github_outbox(&daemon).await.unwrap(),
+            ForgeOutboxReport::default()
+        );
+    }
+
+    fn changed(path: &str, bodies: &[&str]) -> ForgeChangedFile {
+        ForgeChangedFile {
+            path: path.to_owned(),
+            old_path: None,
+            change_kind: v1::FileChangeKind::Modified,
+            additions: 1,
+            deletions: 0,
+            hunks: bodies
+                .iter()
+                .map(|body| ForgeHunk {
+                    old_start: 1,
+                    old_lines: 1,
+                    new_start: 1,
+                    new_lines: 2,
+                    body: (*body).to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    async fn projection(daemon: &AkortDaemon) -> (i64, i64, Vec<String>) {
+        daemon
+            .query_ledger(|sql| {
+                let files: i64 =
+                    sql.query_row("SELECT COUNT(*) FROM pr_changes WHERE pr_id = ?1", [PR], |r| r.get(0))?;
+                let hunks: i64 =
+                    sql.query_row("SELECT COUNT(*) FROM pr_hunks WHERE pr_id = ?1", [PR], |r| r.get(0))?;
+                let mut stmt = sql.prepare(
+                    "SELECT body_ref_id FROM pr_hunks WHERE pr_id = ?1 AND body_ref_id != '' ORDER BY hunk_id",
+                )?;
+                let refs = stmt
+                    .query_map([PR], |r| r.get(0))?
+                    .collect::<Result<Vec<String>, _>>()?;
+                Ok((files, hunks, refs))
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pr_files_project_once_and_clear_with_their_bodies() {
+        let (_s, daemon, _vault) = seeded("pr-files").await;
+        edit(&daemon, |tx| {
+            let mut pr = tx.get::<v1::PullRequest>(PR).cloned().unwrap();
+            pr.watched = true;
+            tx.put(pr);
+        })
+        .await;
+        let files = vec![
+            changed("src/b.rs", &["@@ -1 +1,2 @@\n x\n+y\n", ""]),
+            changed("src/a.rs", &[]),
+        ];
+        let observed = ForgePr {
+            state: ForgePrState::Open,
+            head_sha: HEAD.to_owned(),
+            checks: Ok(Vec::new()),
+        };
+        observe_with_files(&daemon, PR, &observed, Some(&files))
+            .await
+            .unwrap();
+        let (count, hunks, refs) = projection(&daemon).await;
+        assert_eq!((count, hunks, refs.len()), (2, 2, 1));
+        let artifact = refs[0].clone();
+        let revision = |daemon: &AkortDaemon, id: String| {
+            daemon.read(move |s| {
+                s.get::<v1::Artifact>(&id)
+                    .and_then(|a| a.r#ref.clone())
+                    .map(|r| r.revision)
+            })
+        };
+        assert_eq!(revision(&daemon, artifact.clone()), Some(1));
+
+        observe_with_files(&daemon, PR, &observed, Some(&files))
+            .await
+            .unwrap();
+        assert_eq!(
+            revision(&daemon, artifact.clone()),
+            Some(1),
+            "an unchanged listing writes nothing"
+        );
+
+        let edited = vec![changed("src/b.rs", &["@@ -1 +1,2 @@\n x\n+z\n"])];
+        observe_with_files(&daemon, PR, &observed, Some(&edited))
+            .await
+            .unwrap();
+        assert_eq!(projection(&daemon).await, (1, 1, vec![artifact.clone()]));
+        assert_eq!(
+            revision(&daemon, artifact.clone()),
+            Some(2),
+            "a changed body is rewritten"
+        );
+
+        edit(&daemon, |tx| clear_pr_files(tx, PR).unwrap()).await;
+        assert_eq!(projection(&daemon).await, (0, 0, Vec::new()));
+        assert_eq!(revision(&daemon, artifact.clone()), None);
+        let chunk = format!("{artifact}/0");
+        assert!(daemon.read(move |s| s.get::<v1::Chunk>(&chunk).is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_retried_merge_reverifies_blockers_at_the_same_head() {
+        let (_s, daemon, vault) = seeded("land-reverify").await;
+        stage(&daemon, HEAD, [v1::LandingStageState::Succeeded, P, P]).await;
+        edit(&daemon, |tx| {
+            let mut pr = tx.get::<v1::PullRequest>(PR).cloned().unwrap();
+            pr.unresolved_count = 1;
+            tx.put(pr);
+        })
+        .await;
+        let forge = Recorder::default();
+        let report = drain_forge_outbox(&daemon, &forge, vault.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            ForgeOutboxReport {
+                failed: 1,
+                ..Default::default()
+            }
+        );
+        assert!(forge.merges.lock().unwrap().is_empty());
+        assert_eq!(
+            stage_states(&daemon, HEAD),
+            vec![Some(OK), Some(FAILED), Some(P as i32)]
+        );
+        assert_eq!(
+            queue_state(&daemon),
+            Some(v1::MergeQueueState::Failed as i32)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_merge_whose_head_moved_fails_instead_of_waiting() {
+        let (_s, daemon, vault) = seeded("land-queued-drift").await;
+        stage(
+            &daemon,
+            HEAD,
+            [
+                v1::LandingStageState::Succeeded,
+                v1::LandingStageState::Running,
+                P,
+            ],
+        )
+        .await;
+        edit(&daemon, |tx| set_queue(tx, PR, v1::MergeQueueState::Queued)).await;
+        let forge = Recorder::default();
+        *forge.pull_answer.lock().unwrap() = Some(ForgePr {
+            state: ForgePrState::Open,
+            head_sha: "c0ffee9".to_owned(),
+            checks: Ok(Vec::new()),
+        });
+        let report = drain_forge_outbox(&daemon, &forge, vault.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            ForgeOutboxReport {
+                failed: 1,
+                ..Default::default()
+            }
+        );
+        assert!(forge.merges.lock().unwrap().is_empty());
+        assert_eq!(stage_states(&daemon, HEAD)[1], Some(FAILED));
+    }
+
+    #[tokio::test]
+    async fn a_stale_merge_failure_leaves_the_new_heads_queue_alone() {
+        let (_s, daemon, _vault) = seeded("land-stale-fail").await;
+        stage(&daemon, HEAD, [v1::LandingStageState::Succeeded, P, P]).await;
+        let row = daemon
+            .query_ledger(|sql| open_forge_rows(sql).map_err(Into::into))
+            .await
+            .unwrap()
+            .remove(0);
+        let job = daemon
+            .host(move |tx| prepare_landing(tx, &row))
+            .await
+            .unwrap()
+            .unwrap();
+        let Prep::Run(job) = job else {
+            panic!("the landing should reach the forge");
+        };
+        edit(&daemon, |tx| {
+            update_pr(tx, PR, |pr| {
+                pr.head_sha = "c0ffee9".to_owned();
+                true
+            });
+            set_queue(tx, PR, v1::MergeQueueState::Queued);
+        })
+        .await;
+        let step = daemon
+            .host(move |tx| {
+                settle_merge(
+                    tx,
+                    &job,
+                    Err(ForgeError::Conflict("head sha mismatch".into())),
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(step, Step::Failed));
+        assert_eq!(
+            queue_state(&daemon),
+            Some(v1::MergeQueueState::Queued as i32)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_approval_is_retired_without_reaching_the_forge() {
+        let (_s, daemon, vault) = seeded("forge-approve-withdrawn").await;
+        edit(&daemon, |tx| {
+            let mut pr = tx.get::<v1::PullRequest>(PR).cloned().unwrap();
+            pr.repo_id = SLUG.to_owned();
+            pr.approved_head_sha = None;
+            tx.put(pr);
+            let payload = ForgeApprovePayload {
+                pr_id: PR.to_owned(),
+                head_sha: HEAD.to_owned(),
+            };
+            tx.enqueue(
+                "approve-withdrawn",
+                OUTBOX_KIND_FORGE_APPROVE,
+                ("prs", PR),
+                serde_json::to_vec(&payload).unwrap(),
+            );
+        })
+        .await;
+        let forge = Recorder::default();
+        let report = drain_forge_outbox(&daemon, &forge, vault.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            ForgeOutboxReport {
+                failed: 1,
+                ..Default::default()
+            }
+        );
+        assert!(forge.approvals.lock().unwrap().is_empty());
+        assert_eq!(
+            outbox_state(&daemon, "approve-withdrawn").await.as_deref(),
+            Some("done")
+        );
+    }
+
+    #[tokio::test]
+    async fn clearing_pr_files_keeps_referenced_and_foreign_artifacts() {
+        let (_s, daemon, _vault) = seeded("pr-files-shared").await;
+        edit(&daemon, |tx| {
+            let mut pr = tx.get::<v1::PullRequest>(PR).cloned().unwrap();
+            pr.watched = true;
+            tx.put(pr);
+        })
+        .await;
+        let files = vec![changed("src/b.rs", &["@@ -1 +1,2 @@\n x\n+y\n"])];
+        let observed = ForgePr {
+            state: ForgePrState::Open,
+            head_sha: HEAD.to_owned(),
+            checks: Ok(Vec::new()),
+        };
+        observe_with_files(&daemon, PR, &observed, Some(&files))
+            .await
+            .unwrap();
+        let artifact = projection(&daemon).await.2[0].clone();
+        let attached = artifact.clone();
+        edit(&daemon, move |tx| {
+            tx.sql
+                .execute(
+                    "INSERT INTO transcript_attachments (item_id, ordinal, artifact_id, media_type, size_bytes, sha256, created_at_ms)
+                     VALUES ('item-1', 0, ?1, 'text/x-diff', 1, ?2, 0)",
+                    params![attached, "0".repeat(64)],
+                )
+                .unwrap();
+            clear_pr_files(tx, PR).unwrap();
+        })
+        .await;
+        let kept = artifact.clone();
+        assert!(
+            daemon.read(move |s| s.get::<v1::Artifact>(&kept).is_some()),
+            "a transcript-attached hunk body survives the clear"
+        );
+        observe_with_files(&daemon, PR, &observed, Some(&files))
+            .await
+            .unwrap();
+        let rev = artifact.clone();
+        assert_eq!(
+            daemon.read(move |s| s
+                .get::<v1::Artifact>(&rev)
+                .and_then(|a| a.r#ref.clone())
+                .map(|r| r.revision)),
+            Some(2),
+            "re-projecting a kept body advances its revision"
+        );
+
+        let foreign = "foreign-diff".to_owned();
+        let minted = foreign.clone();
+        edit(&daemon, move |tx| {
+            tx.put(v1::Artifact {
+                r#ref: Some(tx.make_ref("artifacts", &minted, 1)),
+                source_revision: String::new(),
+                digest: sha256_prefixed(b"x"),
+                media_type: "text/x-diff".to_owned(),
+                size_bytes: 1,
+                author_id: "host".to_owned(),
+            });
+        })
+        .await;
+        let pointed = foreign.clone();
+        edit(&daemon, move |tx| {
+            tx.sql
+                .execute(
+                    "UPDATE pr_hunks SET body_ref_id = ?2 WHERE pr_id = ?1",
+                    params![PR, pointed],
+                )
+                .unwrap();
+            clear_pr_files(tx, PR).unwrap();
+        })
+        .await;
+        assert!(
+            daemon.read(move |s| s.get::<v1::Artifact>(&foreign).is_some()),
+            "an artifact pr_sync did not mint is never deleted"
+        );
     }
 
     #[tokio::test]

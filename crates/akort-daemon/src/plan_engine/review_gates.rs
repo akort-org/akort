@@ -1134,6 +1134,7 @@ pub(crate) fn land_lane(tx: &mut Tx, request: &v1::LandLaneRequest) -> Decision 
         ("plan_nodes", &lane_id),
         request.head_sha.clone().into_bytes(),
     );
+    tx.wake_outbox();
     Ok(Accepted::intent(
         node.revision,
         Some(tx.make_ref("landings", &landing_key, 1)),

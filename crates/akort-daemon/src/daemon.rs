@@ -697,42 +697,7 @@ mod remediation {
             meta: request.meta.clone(),
             message_ref: send.message_ref.clone(),
         };
-        let accepted = crate::mission::send(tx, &effective)?;
-        if attachments.is_empty() {
-            return Ok(accepted);
-        }
-        let item_id = accepted
-            .result
-            .as_ref()
-            .map(|r| r.id.clone())
-            .ok_or_else(invalid)?;
-        let created_at_ms = tx.now.timestamp_millis().max(0);
-        for (ordinal, attachment) in attachments.iter().enumerate() {
-            tx.sql()
-                .execute(
-                    "INSERT INTO transcript_attachments
-                     (item_id, ordinal, artifact_id, media_type, filename, size_bytes, sha256, created_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![
-                        item_id,
-                        ordinal as i64,
-                        attachment.id,
-                        attachment.media_type,
-                        attachment.name,
-                        i64::try_from(attachment.byte_size).unwrap_or(i64::MAX),
-                        attachment.sha256,
-                        created_at_ms,
-                    ],
-                )
-                .map_err(sql_failed)?;
-        }
-        let mut item = tx
-            .get::<v1::TranscriptItem>(&item_id)
-            .cloned()
-            .ok_or_else(not_found)?;
-        item.attachments = attachments;
-        tx.put(item);
-        Ok(accepted)
+        crate::mission::send_with_attachments(tx, &effective, attachments)
     }
 
     /// The owner may register any device's slot; a paired device only its own authenticated `device_id`.

@@ -733,6 +733,14 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
 }
 
 pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
+    send_with_attachments(tx, request, Vec::new())
+}
+
+pub(crate) fn send_with_attachments(
+    tx: &mut Tx,
+    request: &v1::SendRequest,
+    attachments: Vec<v1::Attachment>,
+) -> Decision {
     let message = request.message_ref.clone().ok_or_else(invalid)?;
     let (agent, stored_target) = thread_agent(tx, target(&request.meta)?)?;
     let agent_id = ref_id(&agent.r#ref);
@@ -773,6 +781,26 @@ pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
         .unwrap_or(0)
         + 1;
     let turn_id = format!("turn-{agent_id}-{ordinal}");
+    let created_at_ms = tx.now.timestamp_millis().max(0);
+    for (position, attachment) in attachments.iter().enumerate() {
+        tx.sql
+            .execute(
+                "INSERT INTO transcript_attachments
+                 (item_id, ordinal, artifact_id, media_type, filename, size_bytes, sha256, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    id,
+                    position as i64,
+                    attachment.id,
+                    attachment.media_type,
+                    attachment.name,
+                    i64::try_from(attachment.byte_size).unwrap_or(i64::MAX),
+                    attachment.sha256,
+                    created_at_ms,
+                ],
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+    }
     let item = v1::TranscriptItem {
         r#ref: Some(tx.make_ref("transcript", &id, 1)),
         thread_id: agent.thread_id.clone(),
@@ -786,6 +814,7 @@ pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
             author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
             author_label: Some("Owner".to_owned()),
         })),
+        attachments,
         ..Default::default()
     };
     let result = item.r#ref.clone();
@@ -3984,6 +4013,7 @@ impl AkortDaemon {
             Arc::new(OpenGate),
             OutboxRetry::default(),
             None,
+            None,
         ))
     }
 
@@ -3998,7 +4028,29 @@ impl AkortDaemon {
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
         let (stop_tx, stop_rx) = watch::channel(false);
-        let handle = self.spawn_agent_outbox_worker_inner(runner, gate, retry, Some(stop_rx));
+        let handle = self.spawn_agent_outbox_worker_inner(runner, gate, retry, Some(stop_rx), None);
+        Some((stop_tx, handle))
+    }
+
+    /// The stoppable worker that also drains forge and landing intents through `forge_client`, reading its token from `vault`.
+    pub fn spawn_stoppable_outbox_worker_with_forge(
+        self: &Arc<Self>,
+        runner: Arc<dyn AgentRunner>,
+        forge_client: Arc<dyn crate::pr_sync::ForgeClient>,
+        vault: Arc<dyn crate::mesh::SecretVault>,
+        retry: OutboxRetry,
+    ) -> Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> {
+        self.active_outbox_workers
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = self.spawn_agent_outbox_worker_inner(
+            runner,
+            Arc::new(OpenGate),
+            retry,
+            Some(stop_rx),
+            Some((forge_client, vault)),
+        );
         Some((stop_tx, handle))
     }
 
@@ -4012,7 +4064,7 @@ impl AkortDaemon {
         self.active_outbox_workers
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
-        Some(self.spawn_agent_outbox_worker_inner(runner, gate, retry, None))
+        Some(self.spawn_agent_outbox_worker_inner(runner, gate, retry, None, None))
     }
 
     pub(crate) fn try_spawn_configured_outbox_worker(
@@ -4036,6 +4088,7 @@ impl AkortDaemon {
             gate,
             OutboxRetry::default(),
             Some(stop_rx),
+            None,
         );
         Some((stop_tx, handle))
     }
@@ -4046,6 +4099,10 @@ impl AkortDaemon {
         gate: Arc<dyn DispatchGate>,
         retry: OutboxRetry,
         mut local_stop: Option<watch::Receiver<bool>>,
+        forge: Option<(
+            Arc<dyn crate::pr_sync::ForgeClient>,
+            Arc<dyn crate::mesh::SecretVault>,
+        )>,
     ) -> tokio::task::JoinHandle<()> {
         let daemon = Arc::clone(self);
         let mut daemon_shutdown = self.shutdown_tx.subscribe();
@@ -4072,22 +4129,49 @@ impl AkortDaemon {
                     _ = wait_worker_stop(&mut daemon_shutdown, &mut local_stop) => break,
                     result = daemon.drain_agent_outbox_owned(runner.as_ref(), &gate) => result,
                 };
-                match drained {
-                    Ok(report) => {
-                        if report.retryable > 0 {
-                            retry_delay = Some(retry.next(retry_delay));
-                        } else {
-                            retry_delay = None;
-                        }
-                    }
+                let mut retryable = match drained {
+                    Ok(report) => report.retryable > 0,
                     Err(status) => {
                         if worker_stopped(&daemon_shutdown, &local_stop) {
                             break;
                         }
                         tracing::warn!(%status, "agent outbox drain failed; retrying");
-                        retry_delay = Some(retry.next(retry_delay));
+                        true
+                    }
+                };
+                if worker_stopped(&daemon_shutdown, &local_stop) {
+                    break;
+                }
+                let forge_drained = tokio::select! {
+                    biased;
+                    _ = wait_worker_stop(&mut daemon_shutdown, &mut local_stop) => break,
+                    result = async {
+                        match &forge {
+                            Some((client, vault)) => {
+                                crate::pr_sync::drain_forge_outbox(&daemon, client.as_ref(), vault.as_ref()).await
+                            }
+                            None => {
+                                crate::pr_sync::wake_forge_outbox();
+                                if crate::pr_sync::has_active_poller(&daemon) {
+                                    Ok(Default::default())
+                                } else {
+                                    crate::pr_sync::drain_default_github_outbox(&daemon).await
+                                }
+                            }
+                        }
+                    } => result,
+                };
+                match forge_drained {
+                    Ok(report) => retryable |= report.retryable > 0,
+                    Err(status) => {
+                        if worker_stopped(&daemon_shutdown, &local_stop) {
+                            break;
+                        }
+                        tracing::warn!(%status, "forge outbox drain failed; retrying");
+                        retryable = true;
                     }
                 }
+                retry_delay = retryable.then(|| retry.next(retry_delay));
                 if worker_stopped(&daemon_shutdown, &local_stop) {
                     break;
                 }
@@ -4635,6 +4719,22 @@ pub(crate) fn link_pr(tx: &mut Tx, request: &v1::LinkPrRequest) -> Decision {
     Ok(accepted)
 }
 
+/// Cancels undelivered forge writes for the PR, optionally only of one kind.
+fn delete_pending_pr_outbox(
+    tx: &mut Tx,
+    pr_id: &str,
+    kind: Option<&str>,
+) -> Result<(), crate::error::Rejection> {
+    tx.sql
+        .execute(
+            "DELETE FROM outbox WHERE target_kind = 'prs' AND target_id = ?1 AND state = 'pending'
+             AND (?2 IS NULL OR kind = ?2)",
+            params![pr_id, kind],
+        )
+        .map(|_| ())
+        .map_err(|_| issue(IssueCode::Unsupported))
+}
+
 /// Detaches a PR from its lane; its review threads and guide are archived for a relink to that lane; its checks are dropped for the next sync to re-observe. Refused once a merge is queued, in flight or settled.
 pub(crate) fn unlink_pr(tx: &mut Tx, request: &v1::UnlinkPrRequest) -> Decision {
     let mut pr = pr_target(tx, &request.meta)?;
@@ -4667,6 +4767,8 @@ pub(crate) fn unlink_pr(tx: &mut Tx, request: &v1::UnlinkPrRequest) -> Decision 
     for key in checks {
         tx.remove::<v1::PrCheck>(&key);
     }
+    crate::pr_sync::clear_pr_files(tx, &pr_id)?;
+    delete_pending_pr_outbox(tx, &pr_id, None)?;
     archive_history(tx, &pr_id, &pr.lane_id);
     tx.remove::<v1::PullRequest>(&pr_id);
     let rev = bump(&mut pr.r#ref);
@@ -4698,6 +4800,21 @@ pub(crate) fn withdraw_merge(tx: &mut Tx, request: &v1::WithdrawMergeRequest) ->
     if intents.iter().any(|(_, state)| state != "pending") {
         return Err(issue(IssueCode::GateBlocked));
     }
+    let stage_prefix = format!("{}:", landing_prefix(&pr, Some(&request.head_sha)));
+    let dispatched = tx
+        .rows::<v1::LandingStage>()
+        .range(stage_prefix.clone()..)
+        .take_while(|(id, _)| id.starts_with(&stage_prefix))
+        .any(|(_, stage)| {
+            stage.lane_id == pr.lane_id
+                && stage.state.is_some_and(|s| {
+                    s == v1::LandingStageState::Running as i32
+                        || s == v1::LandingStageState::Succeeded as i32
+                })
+        });
+    if dispatched {
+        return Err(issue(IssueCode::GateBlocked));
+    }
     let queued = matches!(
         state,
         Some(v1::MergeQueueState::Queued | v1::MergeQueueState::Merging)
@@ -4716,7 +4833,6 @@ pub(crate) fn withdraw_merge(tx: &mut Tx, request: &v1::WithdrawMergeRequest) ->
             )
             .map_err(|_| issue(IssueCode::Unsupported))?;
     }
-    let stage_prefix = format!("{}:", landing_prefix(&pr, Some(&request.head_sha)));
     let pending_stages: Vec<String> = tx
         .rows::<v1::LandingStage>()
         .range(stage_prefix.clone()..)
@@ -4730,6 +4846,11 @@ pub(crate) fn withdraw_merge(tx: &mut Tx, request: &v1::WithdrawMergeRequest) ->
     for id in pending_stages {
         tx.remove::<v1::LandingStage>(&id);
     }
+    delete_pending_pr_outbox(
+        tx,
+        &ref_id(&pr.r#ref),
+        Some(crate::pr_sync::OUTBOX_KIND_FORGE_APPROVE),
+    )?;
     pr.approved_head_sha = None;
     if queued || !intents.is_empty() {
         pr.queue_state = Some(v1::MergeQueueState::Withdrawn as i32);
