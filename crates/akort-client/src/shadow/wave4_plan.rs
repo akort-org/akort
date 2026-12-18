@@ -47,13 +47,207 @@ pub(crate) struct ImportSource {
 }
 
 /// One session turn as the daemon's `parse_session` keeps it.
+#[derive(Clone)]
 struct SessionTurn {
     assistant: bool,
     text: String,
 }
 
+/// One scanned snapshot item as the daemon's `ScannedItem`.
+#[derive(Clone)]
+struct ScanItem {
+    source_path: String,
+    skipped: bool,
+    turns: Vec<SessionTurn>,
+}
+
 const MAX_SESSION_TURNS: usize = 5_000;
 const MAX_TURN_BYTES: usize = 64 * 1024;
+const MAX_IMPORT_ITEMS: usize = 500;
+const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SNAPSHOT_TURNS: usize = MAX_SESSION_TURNS;
+const MAX_ITEM_SOURCE_PATH_BYTES: usize = 1536;
+
+/// The daemon's `snapshots::bounded`: `prefix` clipped so `prefix + suffix` fits the item path budget.
+fn bounded(prefix: &str, suffix: &str) -> String {
+    let mut end = prefix
+        .len()
+        .min(MAX_ITEM_SOURCE_PATH_BYTES.saturating_sub(suffix.len()));
+    while !prefix.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &prefix[..end])
+}
+
+fn clip_turn(text: &str) -> String {
+    let mut end = text.len().min(MAX_TURN_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// The daemon's `snapshots::is_denylisted_name`: credential-bearing names are never opened.
+fn is_denylisted_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "secrets" | ".credentials.json" | "auth.json" | ".env"
+    ) || lower.starts_with(".env.")
+        || std::path::Path::new(&lower)
+            .extension()
+            .is_some_and(|ext| ext == "key" || ext == "pem")
+}
+
+fn is_denylisted_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(name) if name.to_str().is_none_or(is_denylisted_name)))
+}
+
+/// One structured seed entry: `{"source_path", "skipped"?, "turns"?: [{"assistant", "text"}]}`.
+fn structured_item(entry: &str) -> Option<ScanItem> {
+    let value: serde_json::Value = serde_json::from_str(entry.trim()).ok()?;
+    let source_path = value.get("source_path")?.as_str()?.to_owned();
+    let turns: Vec<SessionTurn> = value
+        .get("turns")
+        .and_then(serde_json::Value::as_array)
+        .map(|turns| {
+            turns
+                .iter()
+                .map(|t| SessionTurn {
+                    assistant: t
+                        .get("assistant")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                    text: clip_turn(
+                        t.get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default(),
+                    ),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let skipped = value
+        .get("skipped")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(turns.is_empty());
+    Some(ScanItem {
+        source_path,
+        skipped,
+        turns,
+    })
+}
+
+/// The daemon's snapshot `Collector`: item and preview-byte caps in discovery order, one explicit summary per cap hit.
+fn snapshot_items(path: &str, source: &ImportSource) -> Result<Vec<ScanItem>, Rejection> {
+    let structured: Vec<Option<ScanItem>> = source
+        .item_ids
+        .iter()
+        .map(|entry| structured_item(entry))
+        .collect();
+    let scanned = if !structured.is_empty() && structured.iter().all(Option::is_some) {
+        structured.into_iter().flatten().collect()
+    } else if structured.iter().any(Option::is_some) {
+        return Err(issue(v1::IssueCode::InvalidArgument));
+    } else {
+        vec![ScanItem {
+            source_path: path.to_owned(),
+            skipped: false,
+            turns: parse_session(&source.item_ids)?,
+        }]
+    };
+    let mut items = Vec::new();
+    let (mut preview_bytes, mut bytes_closed, mut over_limit, mut over_bytes) =
+        (0usize, false, 0usize, 0usize);
+    let (mut total_turns, mut turns_closed, mut over_turns) = (0usize, false, 0usize);
+    for mut item in scanned {
+        if items.len() >= MAX_IMPORT_ITEMS {
+            over_limit += 1;
+            continue;
+        }
+        if bytes_closed {
+            over_bytes += 1;
+            continue;
+        }
+        if turns_closed {
+            over_turns += 1;
+            continue;
+        }
+        if item.source_path.len() > MAX_ITEM_SOURCE_PATH_BYTES {
+            item = ScanItem {
+                source_path: bounded(&item.source_path, "#skipped:path_too_long"),
+                skipped: true,
+                turns: Vec::new(),
+            };
+        }
+        if !item.skipped {
+            let bytes: usize = item.turns.iter().map(|t| t.text.len()).sum();
+            if preview_bytes + bytes > MAX_PREVIEW_BYTES {
+                bytes_closed = true;
+                over_bytes += 1;
+                continue;
+            }
+            if total_turns + item.turns.len() > MAX_SNAPSHOT_TURNS {
+                turns_closed = true;
+                over_turns += 1;
+                continue;
+            }
+            preview_bytes += bytes;
+            total_turns += item.turns.len();
+        }
+        items.push(item);
+    }
+    for (reason, excess) in [
+        ("over_limit", over_limit),
+        ("preview_bytes_limit", over_bytes),
+        ("turn_limit", over_turns),
+    ] {
+        if excess > 0 {
+            items.push(ScanItem {
+                source_path: bounded(path, &format!("#skipped:{reason}:{excess}")),
+                skipped: true,
+                turns: Vec::new(),
+            });
+        }
+    }
+    if items.is_empty() {
+        return Err(issue(v1::IssueCode::InvalidArgument));
+    }
+    Ok(items)
+}
+
+fn snapshot_disposition(item: &ScanItem, copied: &BTreeSet<String>) -> v1::ImportItemDisposition {
+    if item.skipped {
+        v1::ImportItemDisposition::Skipped
+    } else if copied.contains(&item.source_path) {
+        v1::ImportItemDisposition::Duplicate
+    } else {
+        v1::ImportItemDisposition::New
+    }
+}
+
+fn duplicate_items(items: &[v1::ImportItem]) -> u64 {
+    items
+        .iter()
+        .filter(|item| item.disposition == Some(v1::ImportItemDisposition::Duplicate as i32))
+        .count() as u64
+}
+
+/// The scan behind a fenced snapshot row must list exactly the previewed items, in order.
+fn paired<'a>(row: &ImportRow, items: &'a [ScanItem]) -> Result<&'a [ScanItem], Rejection> {
+    let same = row.items.len() == items.len()
+        && row
+            .items
+            .iter()
+            .zip(items)
+            .all(|(item, scanned)| item.source_path == scanned.source_path);
+    if !same {
+        return Err(revision_conflict(row.revision().saturating_sub(1)));
+    }
+    Ok(items)
+}
 
 /// The daemon's `parse_session`: every non-blank line must be a JSON object, only user/assistant text is kept,
 /// and a session with no text is refused.
@@ -96,13 +290,9 @@ fn parse_session(lines: &[String]) -> Result<Vec<SessionTurn>, Rejection> {
         if turns.len() == MAX_SESSION_TURNS {
             return Err(issue(v1::IssueCode::SliceTooLarge));
         }
-        let mut end = text.len().min(MAX_TURN_BYTES);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
         turns.push(SessionTurn {
             assistant,
-            text: text[..end].to_owned(),
+            text: clip_turn(&text),
         });
     }
     if turns.is_empty() {
@@ -196,6 +386,9 @@ struct NodeDesign {
 enum SourceKind {
     Repo,
     Session,
+    T3Code,
+    ClaudeCode,
+    Codex,
 }
 
 impl SourceKind {
@@ -203,6 +396,9 @@ impl SourceKind {
         match kind {
             "repo" => Some(Self::Repo),
             "session" => Some(Self::Session),
+            "t3_code" | "umcode" | "t3" => Some(Self::T3Code),
+            "claude_code" | "claude" => Some(Self::ClaudeCode),
+            "codex" | "codex_cli" => Some(Self::Codex),
             _ => None,
         }
     }
@@ -211,7 +407,14 @@ impl SourceKind {
         match self {
             Self::Repo => "repo",
             Self::Session => "session",
+            Self::T3Code => "t3_code",
+            Self::ClaudeCode => "claude_code",
+            Self::Codex => "codex",
         }
+    }
+
+    fn is_snapshot(self) -> bool {
+        matches!(self, Self::T3Code | Self::ClaudeCode | Self::Codex)
     }
 }
 
@@ -1024,7 +1227,22 @@ impl World {
                     && row.path == path
                     && row.items.iter().any(|item| item.copy_ref.is_some())
             }),
+            SourceKind::T3Code | SourceKind::ClaudeCode | SourceKind::Codex => {
+                self.copied_item_paths(kind).contains(path)
+            }
         }
+    }
+
+    /// Item paths already copied by a committed import of this exact flavor; flavors never collide.
+    fn copied_item_paths(&self, kind: SourceKind) -> BTreeSet<String> {
+        self.plan_w4
+            .imports
+            .values()
+            .filter(|row| row.state == ImportState::Committed && row.kind == kind)
+            .flat_map(|row| row.items.iter())
+            .filter(|item| item.copy_ref.is_some())
+            .map(|item| item.source_path.clone())
+            .collect()
     }
 
     fn save_import(&mut self, id: &str, row: ImportRow) -> Committed {
@@ -1064,9 +1282,18 @@ impl World {
         mission_id: Option<&str>,
         source: &ImportSource,
     ) -> Result<(v1::Ref, Vec<v1::Ref>), Rejection> {
+        let turns = parse_session(&source.item_ids)?;
+        Ok(self.create_import_transcript_turns(import_id, mission_id, turns))
+    }
+
+    fn create_import_transcript_turns(
+        &mut self,
+        import_id: &str,
+        mission_id: Option<&str>,
+        turns: Vec<SessionTurn>,
+    ) -> (v1::Ref, Vec<v1::Ref>) {
         let thread_id = format!("{IMPORT_THREAD_PREFIX}{import_id}");
         let turn_id = format!("turn-{thread_id}");
-        let turns = parse_session(&source.item_ids)?;
         let quoted = |value: &str| serde_json::Value::from(value).to_string();
         let mission =
             mission_id.map_or_else(String::new, |m| format!(",\"mission_id\":{}", quoted(m)));
@@ -1110,7 +1337,7 @@ impl World {
             self.emit(Change::TranscriptItem(item));
             created.push(item_ref);
         }
-        Ok((self.r(THREADS, &thread_id, 0), created))
+        (self.r(THREADS, &thread_id, 0), created)
     }
 
     fn remove_import_copy(&mut self, row: &ImportRow, copy: &v1::Ref) -> Result<(), Rejection> {
@@ -1139,7 +1366,10 @@ impl World {
                 self.projects.remove(&copy.id);
                 self.emit(Change::Deleted(self.r(PROJECTS, &copy.id, 0)));
             }
-            SourceKind::Session => {
+            SourceKind::Session
+            | SourceKind::T3Code
+            | SourceKind::ClaudeCode
+            | SourceKind::Codex => {
                 let present = self
                     .transcript
                     .values()
@@ -1308,7 +1538,7 @@ impl Shared {
                 .and_then(|s| SourceKind::parse(&s.kind))
                 .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
             let path = source_ref.map(|s| s.id.clone()).unwrap_or_default();
-            if !contained_source_path(&path) {
+            if !contained_source_path(&path) || (kind.is_snapshot() && is_denylisted_path(&path)) {
                 return Err(issue(v1::IssueCode::InvalidArgument));
             }
             let source = w
@@ -1320,6 +1550,11 @@ impl Shared {
             if kind == SourceKind::Session {
                 parse_session(&source.item_ids)?;
             }
+            let scanned = if kind.is_snapshot() {
+                Some(snapshot_items(&path, &source)?)
+            } else {
+                None
+            };
             let mission_id = requested_mission(ctx);
             if mission_id
                 .as_ref()
@@ -1328,6 +1563,39 @@ impl Shared {
                 return Err(issue(v1::IssueCode::NotFound));
             }
             let id = w.next_id("import");
+            if let Some(scanned) = scanned {
+                let copied = w.copied_item_paths(kind);
+                let items: Vec<v1::ImportItem> = scanned
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| v1::ImportItem {
+                        r#ref: Some(w.r(ITEMS, &format!("{id}:{index:06}"), 1)),
+                        manifest_id: id.clone(),
+                        source_path: item.source_path.clone(),
+                        disposition: Some(snapshot_disposition(item, &copied) as i32),
+                        copy_ref: None,
+                    })
+                    .collect();
+                let row = ImportRow {
+                    kind,
+                    path: path.clone(),
+                    state: ImportState::Previewed,
+                    manifest: v1::ImportManifest {
+                        r#ref: Some(w.r(MANIFESTS, &id, 1)),
+                        source_ref: Some(w.r(kind.as_str(), &path, 0)),
+                        status: Some(ImportState::Previewed.status() as i32),
+                        item_count: items.len() as u64,
+                        duplicate_count: duplicate_items(&items),
+                        created_at: ts(w.now),
+                    },
+                    items,
+                    duplicate_policy: None,
+                    fingerprint: source.fingerprint,
+                    created: Vec::new(),
+                    mission_id,
+                };
+                return Ok(w.save_import(&id, row));
+            }
             let duplicate = w.import_has_copy(kind, &path);
             let disposition = if duplicate {
                 v1::ImportItemDisposition::Duplicate
@@ -1374,8 +1642,19 @@ impl Shared {
             }
             let mut row = w.load_import(req.manifest_ref.as_ref())?;
             row.advance(ctx.expected_revision, ImportState::Staged)?;
-            w.fence_import(&row)?;
+            let source = w.fence_import(&row)?;
             row.duplicate_policy = Some(policy);
+            if row.kind.is_snapshot() {
+                let copied = w.copied_item_paths(row.kind);
+                let scanned = snapshot_items(&row.path, &source)?;
+                let scanned = paired(&row, &scanned)?;
+                for (item, scanned) in row.items.iter_mut().zip(scanned) {
+                    item.disposition = Some(snapshot_disposition(scanned, &copied) as i32);
+                }
+                row.manifest.duplicate_count = duplicate_items(&row.items);
+                let id = ref_id(&row.manifest.r#ref).to_owned();
+                return Ok(w.save_import(&id, row));
+            }
             let duplicate = w.import_has_copy(row.kind, &row.path);
             let disposition = if duplicate {
                 v1::ImportItemDisposition::Duplicate
@@ -1414,6 +1693,40 @@ impl Shared {
             }
             let id = ref_id(&row.manifest.r#ref).to_owned();
             let keep_both = row.duplicate_policy == Some(v1::DuplicatePolicy::KeepBoth);
+            if row.kind.is_snapshot() {
+                let copied = w.copied_item_paths(row.kind);
+                let scanned = snapshot_items(&row.path, &source)?;
+                let scanned = paired(&row, &scanned)?;
+                let mut imported = Vec::new();
+                let mut turns = Vec::new();
+                for (index, (item, scanned)) in row.items.iter_mut().zip(scanned).enumerate() {
+                    item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
+                    item.copy_ref = None;
+                    if !scanned.skipped && (keep_both || !copied.contains(&item.source_path)) {
+                        imported.push(index);
+                        turns.extend(scanned.turns.iter().cloned());
+                    }
+                }
+                if turns.is_empty() {
+                    row.created = Vec::new();
+                    return Ok(w.save_import(&id, row));
+                }
+                let mission_id = row.mission_id.clone();
+                let (copy, created) =
+                    w.create_import_transcript_turns(&id, mission_id.as_deref(), turns);
+                row.created = created;
+                for index in imported {
+                    let item = &mut row.items[index];
+                    item.disposition = Some(v1::ImportItemDisposition::Imported as i32);
+                    item.copy_ref = Some(copy.clone());
+                }
+                let committed = w.save_import(&id, row);
+                return Ok(Committed {
+                    phase: v1::ReceiptPhase::Completed,
+                    revision: committed.revision,
+                    result: Some(copy),
+                });
+            }
             if w.import_has_copy(row.kind, &row.path) && !keep_both {
                 for item in &mut row.items {
                     item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
@@ -1425,6 +1738,9 @@ impl Shared {
                 SourceKind::Session => {
                     let mission_id = row.mission_id.clone();
                     w.create_import_transcript(&id, mission_id.as_deref(), &source)?
+                }
+                SourceKind::T3Code | SourceKind::ClaudeCode | SourceKind::Codex => {
+                    return Err(issue(v1::IssueCode::InvalidArgument));
                 }
             };
             row.created = created;
@@ -1550,11 +1866,10 @@ pub(crate) fn inject_seed_import_source(
     _title: String,
     item_ids: Vec<String>,
 ) -> Result<(), ClientError> {
-    if SourceKind::parse(&kind).is_none() {
-        return Err(ClientError::InvalidArgument(format!(
-            "import source kind {kind}"
-        )));
-    }
+    let kind = SourceKind::parse(&kind)
+        .ok_or_else(|| ClientError::InvalidArgument(format!("import source kind {kind}")))?
+        .as_str()
+        .to_owned();
     w.plan_w4.import_sources.insert(
         (kind, path),
         ImportSource {
@@ -1851,5 +2166,227 @@ mod tests {
             .unwrap();
         assert_eq!(outcome(&removed), (COMPLETED, None, 4));
         assert!(!shared.world.lock().projects.contains_key(&copy.id));
+    }
+
+    fn snapshot_entry(path: &str, text: &str) -> String {
+        serde_json::json!({
+            "source_path": path,
+            "turns": [{"assistant": false, "text": text}],
+        })
+        .to_string()
+    }
+
+    fn preview_kind(shared: &Shared, kind: &str, path: &str) -> v1::Receipt {
+        shared
+            .preview_import(v1::PreviewImportRequest {
+                meta: meta(v1::Target::default(), 0),
+                source_ref: Some(v1::Ref {
+                    kind: kind.into(),
+                    id: path.into(),
+                    ..Default::default()
+                }),
+            })
+            .unwrap()
+    }
+
+    fn import_items(shared: &Shared, manifest: &v1::Receipt) -> Vec<v1::ImportItem> {
+        let id = ref_id(&manifest.result);
+        shared
+            .world
+            .lock()
+            .import_item_rows(id)
+            .into_iter()
+            .map(|row| row.item)
+            .collect()
+    }
+
+    #[test]
+    fn snapshot_previews_cap_items_and_isolate_duplicates_per_flavor() {
+        let (backend, _controls) = ShadowBackend::atlas();
+        let shared = &backend.shared;
+        let many: Vec<String> = (0..505)
+            .map(|i| snapshot_entry(&format!("/snap/many#t{i}"), "hello"))
+            .collect();
+        let seed = |kind: &str, path: &str, entries: Vec<String>| {
+            inject_seed_import_source(
+                &mut shared.world.lock(),
+                kind.into(),
+                path.into(),
+                "fp".into(),
+                String::new(),
+                entries,
+            )
+            .unwrap();
+        };
+        seed("umcode", "/snap/many", many);
+        let preview = preview_kind(shared, "t3", "/snap/many");
+        let items = import_items(shared, &preview);
+        assert_eq!(items.len(), MAX_IMPORT_ITEMS + 1);
+        let summary = items.last().unwrap();
+        assert_eq!(summary.source_path, "/snap/many#skipped:over_limit:5");
+        assert_eq!(
+            summary.disposition,
+            Some(v1::ImportItemDisposition::Skipped as i32)
+        );
+        let manifest = shared
+            .world
+            .lock()
+            .plan_w4
+            .imports
+            .values()
+            .next()
+            .unwrap()
+            .manifest
+            .clone();
+        assert_eq!(manifest.source_ref.unwrap().kind, "t3_code");
+
+        let one = vec![snapshot_entry("/snap/one#t", "hi")];
+        seed("t3_code", "/snap/one", one.clone());
+        seed("claude", "/snap/one", one);
+        let commit = |kind: &str| {
+            let preview = preview_kind(shared, kind, "/snap/one");
+            let stage = shared
+                .stage_import(v1::StageImportRequest {
+                    meta: meta(v1::Target::default(), 1),
+                    manifest_ref: preview.result.clone(),
+                    duplicate_policy: None,
+                })
+                .unwrap();
+            assert_eq!(stage.phase, COMPLETED);
+            shared
+                .commit_import(v1::CommitImportRequest {
+                    meta: meta(v1::Target::default(), 2),
+                    manifest_ref: preview.result,
+                })
+                .unwrap()
+        };
+        let t3 = commit("t3_code");
+        let claude = commit("claude_code");
+        assert_ne!(t3.result, claude.result);
+        let again = preview_kind(shared, "umcode", "/snap/one");
+        assert_eq!(
+            import_items(shared, &again)[0].disposition,
+            Some(v1::ImportItemDisposition::Duplicate as i32)
+        );
+        let codex = {
+            seed(
+                "codex",
+                "/snap/one",
+                vec![snapshot_entry("/snap/one#t", "hi")],
+            );
+            preview_kind(shared, "codex_cli", "/snap/one")
+        };
+        assert_eq!(
+            import_items(shared, &codex)[0].disposition,
+            Some(v1::ImportItemDisposition::New as i32)
+        );
+    }
+
+    #[test]
+    fn snapshot_previews_reject_denylisted_and_empty_sources() {
+        let (backend, _controls) = ShadowBackend::atlas();
+        let shared = &backend.shared;
+        inject_seed_import_source(
+            &mut shared.world.lock(),
+            "codex".into(),
+            "/snap/auth.json".into(),
+            "fp".into(),
+            String::new(),
+            vec![snapshot_entry("/snap/auth.json", "x")],
+        )
+        .unwrap();
+        let denied = preview_kind(&backend.shared, "codex", "/snap/auth.json");
+        assert_eq!(
+            outcome(&denied).1,
+            Some(v1::IssueCode::InvalidArgument as i32)
+        );
+        inject_seed_import_source(
+            &mut shared.world.lock(),
+            "codex".into(),
+            "/snap/empty".into(),
+            "fp".into(),
+            String::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let empty = preview_kind(&backend.shared, "codex", "/snap/empty");
+        assert_eq!(
+            outcome(&empty).1,
+            Some(v1::IssueCode::InvalidArgument as i32)
+        );
+    }
+
+    fn turns_entry(path: &str, turns: usize, text: &str) -> String {
+        let turns: Vec<_> = (0..turns)
+            .map(|_| serde_json::json!({"assistant": false, "text": text}))
+            .collect();
+        serde_json::json!({"source_path": path, "turns": turns}).to_string()
+    }
+
+    fn previewed_paths(
+        shared: &Shared,
+        kind: &str,
+        path: &str,
+        entries: Vec<String>,
+    ) -> Vec<String> {
+        inject_seed_import_source(
+            &mut shared.world.lock(),
+            kind.into(),
+            path.into(),
+            "fp".into(),
+            String::new(),
+            entries,
+        )
+        .unwrap();
+        let preview = preview_kind(shared, kind, path);
+        import_items(shared, &preview)
+            .into_iter()
+            .map(|item| item.source_path)
+            .collect()
+    }
+
+    #[test]
+    fn snapshot_previews_mirror_turn_byte_and_path_caps() {
+        let (backend, _controls) = ShadowBackend::atlas();
+        let shared = &backend.shared;
+        let turns = (0..3)
+            .map(|i| turns_entry(&format!("/snap/turns#t{i}"), 2_000, "hi"))
+            .collect();
+        assert_eq!(
+            previewed_paths(shared, "codex", "/snap/turns", turns),
+            vec![
+                "/snap/turns#t0",
+                "/snap/turns#t1",
+                "/snap/turns#skipped:turn_limit:1"
+            ]
+        );
+
+        let chunk = "x".repeat(MAX_TURN_BYTES);
+        let mut wide: Vec<String> = (0..3)
+            .map(|i| turns_entry(&format!("/snap/wide#w{i}"), 15, &chunk))
+            .collect();
+        wide.push(
+            serde_json::json!({"source_path": "/snap/wide#late", "skipped": true}).to_string(),
+        );
+        assert_eq!(
+            previewed_paths(shared, "claude", "/snap/wide", wide),
+            vec![
+                "/snap/wide#w0",
+                "/snap/wide#w1",
+                "/snap/wide#skipped:preview_bytes_limit:2"
+            ],
+            "items after the byte cap closes are counted, never kept"
+        );
+
+        let long = format!("/snap/long#{}", "p".repeat(2_000));
+        let paths = previewed_paths(
+            shared,
+            "t3",
+            "/snap/long",
+            vec![snapshot_entry(&long, "hi")],
+        );
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].ends_with("#skipped:path_too_long"));
+        assert_eq!(paths[0].len(), MAX_ITEM_SOURCE_PATH_BYTES);
     }
 }

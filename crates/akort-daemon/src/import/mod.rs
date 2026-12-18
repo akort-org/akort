@@ -2,6 +2,7 @@
 //! Import pipeline: PreviewImport -> StageImport -> CommitImport, with CancelImport and RemoveImport.
 //! Source IO runs at admission (`admit_*`, off the writer); decisions only re-fence the scanned identity.
 
+mod snapshots;
 mod source;
 mod store;
 
@@ -17,10 +18,28 @@ use crate::mission::expect_revision;
 use crate::storage::{Accepted, Decision, Tx};
 #[cfg(test)]
 pub(crate) use source::hooks;
-use source::{Scan, SourceKind};
+use source::{Scan, ScannedItem, SourceKind};
 pub use source::{Uncontained, contained_path, contained_repo};
 use store::{ImportRecord, ImportRow, State};
 pub use store::{list_items, list_items_with_cut, list_manifests, list_manifests_with_cut};
+
+/// Writes a quiesced rollback-mode SQLite database at `path` for cross-crate parity fixtures.
+#[doc(hidden)]
+pub fn seed_t3_snapshot_db(path: &std::path::Path, sql: &str) -> Result<(), String> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(format!("{} already exists", path.display()));
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let conn = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
+    conn.execute_batch("PRAGMA journal_mode = DELETE;")
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch(sql).map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 pub const IMPORT_THREAD_PREFIX: &str = "import-";
 const IMPORT_AUTHOR_PREFIX: &str = "import:v1:";
@@ -147,6 +166,9 @@ pub(crate) fn preview_import(
         return Err(not_found());
     }
     let id = tx.next_id("import");
+    if kind.is_snapshot() {
+        return preview_snapshot(tx, kind, id, scan, mission_id);
+    }
     let duplicate = has_copy(tx, kind, &scan.path)?;
     let record = ImportRecord {
         manifest: Some(v1::ImportManifest {
@@ -168,17 +190,101 @@ pub(crate) fn preview_import(
         fingerprint: Some(scan.fingerprint),
         created: Vec::new(),
         mission_id,
+        snapshot_flavor: None,
     };
+    insert_previewed(tx, id, kind, scan.path, record)
+}
+
+fn insert_previewed(
+    tx: &mut Tx,
+    id: String,
+    kind: SourceKind,
+    path: String,
+    record: ImportRecord,
+) -> Decision {
     let row = ImportRow {
         id,
         actor: tx.actor.to_owned(),
         kind,
-        path: scan.path,
+        path,
         state: State::Previewed,
         record,
     };
     store::insert(tx.sql(), &row, tx.now.timestamp_millis())?;
     Ok(Accepted::completed(1, manifest_ref(&row)))
+}
+
+/// One `ImportItem` per scanned item: `Skipped`, `Duplicate` (copied by this exact flavor) or `New`.
+fn preview_snapshot(
+    tx: &mut Tx,
+    kind: SourceKind,
+    id: String,
+    scan: Scan,
+    mission_id: Option<String>,
+) -> Decision {
+    let copied = store::copied_item_paths(tx.sql(), kind)?;
+    let items: Vec<v1::ImportItem> = scan
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| v1::ImportItem {
+            r#ref: Some(tx.make_ref(ITEMS, &format!("{id}:{index:06}"), 1)),
+            manifest_id: id.clone(),
+            source_path: item.source_path.clone(),
+            disposition: Some(snapshot_disposition(item, &copied) as i32),
+            copy_ref: None,
+        })
+        .collect();
+    let record = ImportRecord {
+        manifest: Some(v1::ImportManifest {
+            r#ref: Some(tx.make_ref(MANIFESTS, &id, 1)),
+            source_ref: Some(tx.make_ref(kind.as_str(), &scan.path, 0)),
+            status: Some(State::Previewed.status() as i32),
+            item_count: items.len() as u64,
+            duplicate_count: duplicates(&items),
+            created_at: Some(ts(tx.now)),
+        }),
+        items,
+        duplicate_policy: None,
+        fingerprint: Some(scan.fingerprint),
+        created: Vec::new(),
+        mission_id,
+        snapshot_flavor: kind.snapshot_flavor().map(str::to_owned),
+    };
+    insert_previewed(tx, id, kind, scan.path, record)
+}
+
+fn snapshot_disposition(
+    item: &ScannedItem,
+    copied: &std::collections::HashSet<String>,
+) -> v1::ImportItemDisposition {
+    if item.skipped {
+        v1::ImportItemDisposition::Skipped
+    } else {
+        disposition(copied.contains(&item.source_path))
+    }
+}
+
+fn duplicates(items: &[v1::ImportItem]) -> u64 {
+    items
+        .iter()
+        .filter(|item| item.disposition == Some(v1::ImportItemDisposition::Duplicate as i32))
+        .count() as u64
+}
+
+/// The scan behind a fenced snapshot row must list exactly the previewed items, in order.
+fn paired<'a>(row: &ImportRow, scan: &'a Scan) -> Result<&'a [ScannedItem], Rejection> {
+    let same = row.record.items.len() == scan.items.len()
+        && row
+            .record
+            .items
+            .iter()
+            .zip(&scan.items)
+            .all(|(item, scanned)| item.source_path == scanned.source_path);
+    if !same {
+        return Err(revision_conflict(row.record.revision().saturating_sub(1)));
+    }
+    Ok(&scan.items)
 }
 
 pub(crate) fn stage_import(
@@ -195,8 +301,20 @@ pub(crate) fn stage_import(
     }
     let mut row = load_manifest(tx, request.manifest_ref.as_ref())?;
     let from = advance(&mut row, &request.meta, State::Staged)?;
-    fence(&row, scan)?;
+    let scan = fence(&row, scan)?;
     row.record.duplicate_policy = Some(policy as i32);
+    if row.kind.is_snapshot() {
+        let copied = store::copied_item_paths(tx.sql(), row.kind)?;
+        let scanned = paired(&row, &scan)?;
+        for (item, scanned) in row.record.items.iter_mut().zip(scanned) {
+            item.disposition = Some(snapshot_disposition(scanned, &copied) as i32);
+        }
+        let duplicate_count = duplicates(&row.record.items);
+        if let Some(manifest) = row.record.manifest.as_mut() {
+            manifest.duplicate_count = duplicate_count;
+        }
+        return save(tx, &row, from);
+    }
     let duplicate = has_copy(tx, row.kind, &row.path)?;
     for item in &mut row.record.items {
         item.disposition = Some(disposition(duplicate) as i32);
@@ -230,6 +348,9 @@ pub(crate) fn commit_import(
         return Err(not_found());
     }
     let keep_both = row.record.duplicate_policy == Some(v1::DuplicatePolicy::KeepBoth as i32);
+    if row.kind.is_snapshot() {
+        return commit_snapshot(tx, row, from, &scan, keep_both);
+    }
     if has_copy(tx, row.kind, &row.path)? && !keep_both {
         for item in &mut row.record.items {
             item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
@@ -238,7 +359,7 @@ pub(crate) fn commit_import(
     }
     let (copy, created) = match row.kind {
         SourceKind::Repo => create_project(tx, &row.path)?,
-        SourceKind::Session => create_transcript(
+        _ => create_transcript(
             tx,
             &row.id,
             &row.actor,
@@ -248,6 +369,49 @@ pub(crate) fn commit_import(
     };
     row.record.created = created;
     for item in &mut row.record.items {
+        item.disposition = Some(v1::ImportItemDisposition::Imported as i32);
+        item.copy_ref = Some(copy.clone());
+    }
+    let accepted = save(tx, &row, from)?;
+    Ok(Accepted::completed(accepted.revision, Some(copy)))
+}
+
+/// Copies every eligible item into one inert thread; nothing eligible means no thread at all.
+fn commit_snapshot(
+    tx: &mut Tx,
+    mut row: ImportRow,
+    from: State,
+    scan: &Scan,
+    keep_both: bool,
+) -> Decision {
+    let copied = store::copied_item_paths(tx.sql(), row.kind)?;
+    let scanned = paired(&row, scan)?;
+    let mut imported = Vec::with_capacity(scanned.len());
+    let mut turns = Vec::new();
+    for (index, scanned) in scanned.iter().enumerate() {
+        let eligible = !scanned.skipped && (keep_both || !copied.contains(&scanned.source_path));
+        if eligible {
+            imported.push(index);
+            turns.extend(scanned.turns.iter().cloned());
+        }
+    }
+    for item in &mut row.record.items {
+        item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
+        item.copy_ref = None;
+    }
+    if turns.is_empty() {
+        return save(tx, &row, from);
+    }
+    let (copy, created) = create_transcript(
+        tx,
+        &row.id,
+        &row.actor,
+        row.record.mission_id.as_deref(),
+        &turns,
+    );
+    row.record.created = created;
+    for index in imported {
+        let item = &mut row.record.items[index];
         item.disposition = Some(v1::ImportItemDisposition::Imported as i32);
         item.copy_ref = Some(copy.clone());
     }
@@ -287,7 +451,7 @@ pub(crate) fn remove_import(tx: &mut Tx, request: &v1::RemoveImportRequest) -> D
     }
     match row.kind {
         SourceKind::Repo => remove_project(tx, &row, copy)?,
-        SourceKind::Session => remove_transcript(tx, &row, copy)?,
+        _ => remove_transcript(tx, &row, copy)?,
     }
     save(tx, &row, from)
 }
@@ -389,7 +553,7 @@ fn disposition(duplicate: bool) -> v1::ImportItemDisposition {
 fn has_copy(tx: &Tx, kind: SourceKind, path: &str) -> Result<bool, Rejection> {
     match kind {
         SourceKind::Repo => Ok(project_bound_to(tx.sql(), path)?.is_some()),
-        SourceKind::Session => store::session_copied(tx.sql(), path),
+        _ => Ok(store::copied_item_paths(tx.sql(), kind)?.contains(path)),
     }
 }
 

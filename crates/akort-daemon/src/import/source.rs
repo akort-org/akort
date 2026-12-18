@@ -22,16 +22,19 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Rejection, invalid, issue, not_found};
 
-const MAX_DEPTH: usize = 32;
-const MAX_ENTRIES: usize = 20_000;
+pub(super) const MAX_DEPTH: usize = 32;
+pub(super) const MAX_ENTRIES: usize = 20_000;
 const MAX_SESSION_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_SESSION_TURNS: usize = 5_000;
+pub(super) const MAX_SESSION_TURNS: usize = 5_000;
 const MAX_TURN_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SourceKind {
     Repo,
     Session,
+    T3Code,
+    ClaudeCode,
+    Codex,
 }
 
 impl SourceKind {
@@ -39,6 +42,9 @@ impl SourceKind {
         match kind {
             "repo" => Some(Self::Repo),
             "session" => Some(Self::Session),
+            "t3_code" | "umcode" | "t3" => Some(Self::T3Code),
+            "claude_code" | "claude" => Some(Self::ClaudeCode),
+            "codex" | "codex_cli" => Some(Self::Codex),
             _ => None,
         }
     }
@@ -47,6 +53,39 @@ impl SourceKind {
         match self {
             Self::Repo => "repo",
             Self::Session => "session",
+            Self::T3Code => "t3_code",
+            Self::ClaudeCode => "claude_code",
+            Self::Codex => "codex",
+        }
+    }
+
+    /// The `import_sessions.source_kind` column value; the 0012 CHECK admits only `repo` and `session`.
+    pub(super) fn sql_kind(self) -> &'static str {
+        match self {
+            Self::Repo => "repo",
+            Self::Session | Self::T3Code | Self::ClaudeCode | Self::Codex => "session",
+        }
+    }
+
+    pub(super) fn snapshot_flavor(self) -> Option<&'static str> {
+        self.is_snapshot().then(|| self.as_str())
+    }
+
+    pub(super) fn is_snapshot(self) -> bool {
+        matches!(self, Self::T3Code | Self::ClaudeCode | Self::Codex)
+    }
+
+    /// Recovers the exact kind from the stored column and record flavor, failing closed on any mismatch.
+    pub(super) fn from_stored(sql_kind: &str, flavor: Option<&str>) -> Option<Self> {
+        match flavor {
+            Some(flavor) => Self::parse(flavor).filter(|kind| {
+                sql_kind == "session" && kind.is_snapshot() && kind.as_str() == flavor
+            }),
+            None => match sql_kind {
+                "repo" => Some(Self::Repo),
+                "session" => Some(Self::Session),
+                _ => None,
+            },
         }
     }
 }
@@ -73,10 +112,19 @@ pub(super) struct SessionTurn {
     pub scrubbed: bool,
 }
 
+/// One importable (or explicitly skipped) unit of a snapshot: a thread, a session file or an MCP definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ScannedItem {
+    pub source_path: String,
+    pub skipped: bool,
+    pub turns: Vec<SessionTurn>,
+}
+
 pub(super) struct Scan {
     pub path: String,
     pub fingerprint: Fingerprint,
     pub turns: Vec<SessionTurn>,
+    pub items: Vec<ScannedItem>,
 }
 
 /// Why a path failed containment.
@@ -122,7 +170,7 @@ pub fn contained_repo(given: &Path, state_dir: &Path) -> Result<PathBuf, Unconta
     Ok(root)
 }
 
-fn rejected(reason: Uncontained) -> Rejection {
+pub(super) fn rejected(reason: Uncontained) -> Rejection {
     match reason {
         Uncontained::Invalid => invalid(),
         Uncontained::Missing => not_found(),
@@ -135,13 +183,16 @@ fn contained_source(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Pat
     let given = Path::new(raw);
     match kind {
         SourceKind::Repo => contained_repo(given, state_dir),
-        SourceKind::Session => contained_path(given, state_dir),
+        _ => contained_path(given, state_dir),
     }
     .map_err(rejected)
 }
 
 #[cfg(unix)]
 pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
+    if kind.is_snapshot() {
+        return super::snapshots::scan(kind, raw, state_dir);
+    }
     let path = contained_source(kind, raw, state_dir)?;
     let checked = fs::symlink_metadata(&path).map_err(|_| invalid())?;
     #[cfg(test)]
@@ -152,18 +203,22 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
     }
     let (digest, turns) = match kind {
         SourceKind::Repo => (walk(source, &path)?, Vec::new()),
-        SourceKind::Session => read_session(source, stat.st_size as u64)?,
+        _ => read_session(source, stat.st_size as u64)?,
     };
     Ok(Scan {
         path: path.to_str().ok_or_else(invalid)?.to_owned(),
         fingerprint: fingerprint(&stat, digest),
         turns,
+        items: Vec::new(),
     })
 }
 
-/// O(1) re-check inside the writer that the root is still the inode the admission scan fingerprinted.
+/// O(1) writer re-check of the fingerprinted root inode; snapshots defer to their content fingerprint.
 #[cfg(unix)]
 pub(super) fn unchanged(kind: SourceKind, path: &str, expected: &Fingerprint) -> bool {
+    if kind.is_snapshot() {
+        return super::snapshots::unchanged(kind, Path::new(path));
+    }
     open_source(kind, Path::new(path))
         .is_ok_and(|(_, stat)| fingerprint(&stat, expected.digest.clone()) == *expected)
 }
@@ -173,7 +228,7 @@ pub(super) fn unchanged(kind: SourceKind, path: &str, expected: &Fingerprint) ->
 fn open_source(kind: SourceKind, path: &Path) -> Result<(OwnedFd, Stat), Rejection> {
     let fd = match kind {
         SourceKind::Repo => crate::docs::open_root(path).map_err(|_| invalid())?,
-        SourceKind::Session => {
+        _ => {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                 return Err(invalid());
             };
@@ -185,7 +240,7 @@ fn open_source(kind: SourceKind, path: &Path) -> Result<(OwnedFd, Stat), Rejecti
     let stat = rustix::fs::fstat(&fd).map_err(|_| invalid())?;
     let expected = match kind {
         SourceKind::Repo => FileType::Directory,
-        SourceKind::Session => FileType::RegularFile,
+        _ => FileType::RegularFile,
     };
     if FileType::from_raw_mode(stat.st_mode) != expected {
         return Err(invalid());
@@ -275,6 +330,9 @@ fn tree_digest(mut entries: Vec<(String, char)>) -> String {
 /// Portable scan without fd anchoring: links and reparse points are refused outright on open.
 #[cfg(not(unix))]
 pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
+    if kind.is_snapshot() {
+        return super::snapshots::scan(kind, raw, state_dir);
+    }
     let path = contained_source(kind, raw, state_dir)?;
     #[cfg(test)]
     hooks::before_open();
@@ -284,7 +342,7 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
     let (metadata, (dev, ino)) = (source_metadata(kind, &path)?, (0u64, 0u64));
     let (digest, turns) = match kind {
         SourceKind::Repo => (walk_portable(&path)?, Vec::new()),
-        SourceKind::Session => {
+        _ => {
             #[cfg(not(windows))]
             let file = fs::File::open(&path).map_err(|_| invalid())?;
             read_session_file(file, metadata.len())?
@@ -294,11 +352,15 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
         path: path.to_str().ok_or_else(invalid)?.to_owned(),
         fingerprint: portable_fingerprint(&metadata, dev, ino, digest),
         turns,
+        items: Vec::new(),
     })
 }
 
 #[cfg(not(unix))]
 pub(super) fn unchanged(kind: SourceKind, path: &str, expected: &Fingerprint) -> bool {
+    if kind.is_snapshot() {
+        return super::snapshots::unchanged(kind, Path::new(path));
+    }
     #[cfg(windows)]
     {
         open_source_windows(kind, Path::new(path)).is_ok_and(|(_, meta, (dev, ino))| {
@@ -323,31 +385,42 @@ fn open_source_windows(
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     };
 
-    let mut opts = fs::OpenOptions::new();
-    match kind {
-        SourceKind::Repo => {
-            opts.access_mode(0)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        SourceKind::Session => {
-            opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
+    let file = match kind {
+        SourceKind::Repo => fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path),
+        _ => open_no_reparse(path),
     }
-    let file = opts.open(path).map_err(|_| invalid())?;
+    .map_err(|_| invalid())?;
     let metadata = file.metadata().map_err(|_| invalid())?;
     let matches = match kind {
         SourceKind::Repo => metadata.is_dir(),
-        SourceKind::Session => metadata.is_file(),
+        _ => metadata.is_file(),
     };
     if is_link(&metadata) || !matches {
         return Err(invalid());
     }
-    let info = winapi_util::file::information(&file).map_err(|_| invalid())?;
-    Ok((
-        file,
-        metadata,
-        (info.volume_serial_number(), info.file_index()),
-    ))
+    let identity = file_identity(&file).ok_or_else(invalid)?;
+    Ok((file, metadata, identity))
+}
+
+/// Opens a file for reading without traversing a final reparse point (symlink or junction).
+#[cfg(windows)]
+pub(super) fn open_no_reparse(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// `(volume serial, file index)`: the Windows equivalent of `(st_dev, st_ino)`.
+#[cfg(windows)]
+pub(super) fn file_identity(file: &fs::File) -> Option<(u64, u64)> {
+    let info = winapi_util::file::information(file).ok()?;
+    Some((info.volume_serial_number(), info.file_index()))
 }
 
 #[cfg(all(not(unix), not(windows)))]
@@ -355,7 +428,7 @@ fn source_metadata(kind: SourceKind, path: &Path) -> Result<fs::Metadata, Reject
     let metadata = fs::symlink_metadata(path).map_err(|_| invalid())?;
     let matches = match kind {
         SourceKind::Repo => metadata.is_dir(),
-        SourceKind::Session => metadata.is_file(),
+        _ => metadata.is_file(),
     };
     if is_link(&metadata) || !matches {
         return Err(invalid());
@@ -364,7 +437,7 @@ fn source_metadata(kind: SourceKind, path: &Path) -> Result<fs::Metadata, Reject
 }
 
 #[cfg(not(unix))]
-fn is_link(metadata: &fs::Metadata) -> bool {
+pub(super) fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -498,19 +571,13 @@ fn parse_session(bytes: &[u8]) -> Result<Vec<SessionTurn>, Rejection> {
             Some("assistant") => true,
             _ => continue,
         };
-        let text = content_text(message.get("content"));
-        if text.trim().is_empty() {
+        let Some(turn) = session_turn(assistant, &content_text(message.get("content"))) else {
             continue;
-        }
-        let scrubbed = scrub_session_text(&text);
+        };
         if turns.len() == MAX_SESSION_TURNS {
             return Err(issue(IssueCode::SliceTooLarge));
         }
-        turns.push(SessionTurn {
-            assistant,
-            text: clip(scrubbed.text, MAX_TURN_BYTES),
-            scrubbed: scrubbed.fully_scrubbed,
-        });
+        turns.push(turn);
     }
     if turns.is_empty() {
         return Err(invalid());
@@ -518,7 +585,20 @@ fn parse_session(bytes: &[u8]) -> Result<Vec<SessionTurn>, Rejection> {
     Ok(turns)
 }
 
-fn content_text(content: Option<&serde_json::Value>) -> String {
+/// A scrubbed, clipped transcript turn, or `None` for blank text.
+pub(super) fn session_turn(assistant: bool, text: &str) -> Option<SessionTurn> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let scrubbed = scrub_session_text(text);
+    Some(SessionTurn {
+        assistant,
+        text: clip(scrubbed.text, MAX_TURN_BYTES),
+        scrubbed: scrubbed.fully_scrubbed,
+    })
+}
+
+pub(super) fn content_text(content: Option<&serde_json::Value>) -> String {
     match content {
         Some(serde_json::Value::String(text)) => text.clone(),
         Some(serde_json::Value::Array(blocks)) => blocks
@@ -663,7 +743,7 @@ const SENSITIVE_EXACT_NAMES: [&str; 7] = [
     "X-API-KEY",
 ];
 
-fn is_sensitive_key_name(name: &str) -> bool {
+pub(super) fn is_sensitive_key_name(name: &str) -> bool {
     let trimmed = name.trim_start_matches('-');
     if trimmed.is_empty() {
         return false;
@@ -1430,15 +1510,36 @@ fn scrub_credential_shapes(text: &str) -> String {
 #[cfg(test)]
 pub(crate) mod hooks {
     use std::cell::RefCell;
+    use std::path::Path;
+    #[cfg(unix)]
+    use std::path::PathBuf;
     use std::sync::Mutex;
 
     static SCANNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    #[cfg(unix)]
+    static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
     thread_local! {
         static BEFORE_OPEN: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     }
 
-    pub(super) fn record_scan(raw: &str) {
+    /// Every path a snapshot scan opened (file, directory or database), so tests can prove what it never opened.
+    pub(crate) fn record_opened_path(path: &Path) {
+        #[cfg(unix)]
+        OPENED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(path.to_path_buf());
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn opened_paths() -> Vec<PathBuf> {
+        OPENED.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub(crate) fn record_scan(raw: &str) {
         SCANNED
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1459,7 +1560,7 @@ pub(crate) mod hooks {
         BEFORE_OPEN.with(|hook| *hook.borrow_mut() = Some(Box::new(swap)));
     }
 
-    pub(super) fn before_open() {
+    pub(crate) fn before_open() {
         if let Some(swap) = BEFORE_OPEN.with(|hook| hook.borrow_mut().take()) {
             swap();
         }

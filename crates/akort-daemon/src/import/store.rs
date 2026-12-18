@@ -78,6 +78,9 @@ pub(super) struct ImportRecord {
     pub created: Vec<v1::Ref>,
     #[prost(string, optional, tag = "6")]
     pub mission_id: Option<String>,
+    /// The snapshot migrator flavor behind a `session` row; absent for plain `repo` and `session` imports.
+    #[prost(string, optional, tag = "7")]
+    pub snapshot_flavor: Option<String>,
 }
 
 impl ImportRecord {
@@ -110,7 +113,7 @@ pub(super) fn insert(sql: &Connection, row: &ImportRow, now_ms: i64) -> Result<(
         params![
             row.id,
             row.actor,
-            row.kind.as_str(),
+            row.kind.sql_kind(),
             row.path,
             row.state.as_str(),
             row.record.encode_to_vec(),
@@ -137,13 +140,14 @@ fn raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<Raw> {
 }
 
 fn decode((id, actor, kind, path, state, preview): Raw) -> Option<ImportRow> {
+    let record = ImportRecord::decode(preview.unwrap_or_default().as_slice()).ok()?;
     Some(ImportRow {
         id,
         actor,
-        kind: SourceKind::parse(&kind)?,
+        kind: SourceKind::from_stored(&kind, record.snapshot_flavor.as_deref())?,
         path,
         state: State::parse(&state)?,
-        record: ImportRecord::decode(preview.unwrap_or_default().as_slice()).ok()?,
+        record,
     })
 }
 
@@ -165,19 +169,27 @@ pub(super) fn load(sql: &Connection, id: &str, actor: &str) -> Result<ImportRow,
         .ok_or_else(not_found)
 }
 
-/// Kind and canonical path of `actor`'s import, read at admission before the source is rescanned.
+/// Exact kind (flavor included) and path of `actor`'s import; an undecodable row yields "" and fails closed.
 pub(super) fn source_of(
     sql: &Connection,
     id: &str,
     actor: &str,
 ) -> Result<Option<(String, String)>, DaemonError> {
-    Ok(sql
+    let row: Option<(String, String, Option<Vec<u8>>)> = sql
         .query_row(
-            "SELECT source_kind, source_path FROM import_sessions WHERE import_id = ?1 AND actor = ?2",
+            "SELECT source_kind, source_path, preview FROM import_sessions
+             WHERE import_id = ?1 AND actor = ?2",
             [id, actor],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .optional()?)
+        .optional()?;
+    Ok(row.map(|(kind, path, preview)| {
+        let kind = ImportRecord::decode(preview.unwrap_or_default().as_slice())
+            .ok()
+            .and_then(|record| SourceKind::from_stored(&kind, record.snapshot_flavor.as_deref()))
+            .map_or("", SourceKind::as_str);
+        (kind.to_owned(), path)
+    }))
 }
 
 /// `actor`'s committed import whose items copied into `copy`.
@@ -199,16 +211,23 @@ pub(super) fn find_by_copy(
         .ok_or_else(not_found)
 }
 
-/// True when another committed import of this session file still holds a copy.
-pub(super) fn session_copied(sql: &Connection, path: &str) -> Result<bool, Rejection> {
+/// Item source paths that committed imports of exactly `kind` still hold a copy of; flavors never collide.
+pub(super) fn copied_item_paths(
+    sql: &Connection,
+    kind: SourceKind,
+) -> Result<std::collections::HashSet<String>, Rejection> {
     Ok(query(
         sql,
-        "WHERE state = 'committed' AND source_kind = 'session' AND source_path = ?1",
-        [path],
+        "WHERE state = 'committed' AND source_kind = ?1",
+        [kind.sql_kind()],
     )
     .map_err(storage_failed)?
-    .iter()
-    .any(|row| row.record.items.iter().any(|item| item.copy_ref.is_some())))
+    .into_iter()
+    .filter(|row| row.kind == kind)
+    .flat_map(|row| row.record.items)
+    .filter(|item| item.copy_ref.is_some())
+    .map(|item| item.source_path)
+    .collect())
 }
 
 /// Reads the SQLite `ReadCut` (`environment_id`, `stream_epoch`, `MAX(cursor)`) inside the active snapshot.
@@ -346,4 +365,57 @@ pub(super) fn update(
         return Err(revision_conflict(row.record.revision()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_records_without_a_flavor_decode_as_repo_or_session() {
+        let legacy = ImportRecord {
+            mission_id: Some("m".into()),
+            ..Default::default()
+        };
+        let bytes = legacy.encode_to_vec();
+        let decoded = ImportRecord::decode(bytes.as_slice()).expect("decode legacy");
+        assert_eq!(decoded.snapshot_flavor, None);
+        let raw = |kind: &str, preview: &[u8]| {
+            decode((
+                "i".into(),
+                "a".into(),
+                kind.into(),
+                "/p".into(),
+                "previewed".into(),
+                Some(preview.to_vec()),
+            ))
+            .map(|row| row.kind)
+        };
+        assert_eq!(raw("repo", &bytes), Some(SourceKind::Repo));
+        assert_eq!(raw("session", &bytes), Some(SourceKind::Session));
+        for flavor in ["t3_code", "claude_code", "codex"] {
+            let record = ImportRecord {
+                snapshot_flavor: Some(flavor.into()),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            assert_eq!(
+                raw("session", &record).map(SourceKind::as_str),
+                Some(flavor)
+            );
+            assert_eq!(
+                raw("repo", &record),
+                None,
+                "a flavor only rides a session row"
+            );
+        }
+        for bogus in ["session", "repo", "claude", "nope"] {
+            let record = ImportRecord {
+                snapshot_flavor: Some(bogus.into()),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            assert_eq!(raw("session", &record), None, "{bogus} fails closed");
+        }
+    }
 }
