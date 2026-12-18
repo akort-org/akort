@@ -50,7 +50,6 @@ const SINGLE_NEGATORS: &[&str] = &[
     "not",
     "never",
     "no",
-    "nor",
     "neither",
     "without",
     "avoid",
@@ -78,6 +77,10 @@ const SINGLE_NEGATORS: &[&str] = &[
 ];
 
 const CLAUSE_BREAK_WORDS: &[&str] = &[
+    "and",
+    "also",
+    "just",
+    "plus",
     "but",
     "however",
     "yet",
@@ -90,13 +93,11 @@ const CLAUSE_BREAK_WORDS: &[&str] = &[
     "then",
 ];
 
-const CLAUSE_SUBJECTS: &[&str] = &["i", "we", "you", "they", "it", "this", "that", "here"];
+const PERSONAL_SUBJECTS: &[&str] = &["i", "we", "you", "they"];
+const CLAUSE_SUBJECTS: &[&str] = &["it", "this", "that", "here"];
 
 fn is_negated_occurrence(lower: &str, idx: usize) -> bool {
     let before = &lower[..idx];
-    if before.ends_with("non-") {
-        return true;
-    }
     let start = before
         .rfind(['.', '!', '?', ';', ')', '\n'])
         .map_or(0, |pos| pos + 1);
@@ -121,14 +122,17 @@ fn is_negated_occurrence(lower: &str, idx: usize) -> bool {
                 negated = false;
             }
             if CLAUSE_BREAK_WORDS.contains(&word)
+                || PERSONAL_SUBJECTS.contains(&word)
                 || (after_soft_break && CLAUSE_SUBJECTS.contains(&word))
             {
                 negated = false;
+            } else if word == "nor" {
+                negated = true;
             } else if SINGLE_NEGATORS.contains(&word)
                 || (prev_word == "rather" && word == "than")
                 || (prev_word == "instead" && word == "of")
             {
-                negated = true;
+                negated = !negated;
             }
             prev_word = word;
             after_soft_break = false;
@@ -143,6 +147,9 @@ fn is_negated_occurrence(lower: &str, idx: usize) -> bool {
     }
     if prev_word == "instead" {
         negated = false;
+    }
+    if before.ends_with("non-") {
+        negated = !negated;
     }
     negated
 }

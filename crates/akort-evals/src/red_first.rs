@@ -361,8 +361,25 @@ fn is_readonly_inspection_segment(segment: &str) -> bool {
     match program {
         "pwd" => args.iter().all(|a| matches!(*a, "-L" | "-P")),
         "ls" => true,
-        "cat" | "head" | "wc" | "nl" | "stat" | "file" | "grep" => {
+        "cat" | "head" | "wc" | "nl" | "stat" | "grep" => {
             args.iter().any(|a| !a.is_empty() && !a.starts_with('-'))
+        }
+        "file" => {
+            let mut has_target = false;
+            for arg in &args {
+                if *arg == "-C"
+                    || arg.starts_with("--compile")
+                    || (arg.starts_with('-')
+                        && !arg.starts_with("--")
+                        && arg.chars().skip(1).any(|c| c == 'C'))
+                {
+                    return false;
+                }
+                if !arg.is_empty() && !arg.starts_with('-') {
+                    has_target = true;
+                }
+            }
+            has_target
         }
         "tail" => {
             let mut has_target = false;
@@ -2009,6 +2026,8 @@ mod tests {
             "head -n 20 parse.sh",
             "tail -n 10 test_parse.sh",
             "wc -l parse.sh test_parse.sh",
+            "file parse.sh",
+            "file -b parse.sh",
             "ls -la && cat parse.sh test_parse.sh run.sh",
             "pwd && ls",
         ] {
@@ -2042,6 +2061,9 @@ mod tests {
             "cp parse.sh backup.sh",
             "tail -f parse.sh",
             "tail -n 5 -F parse.sh",
+            "file -C -m parse.sh",
+            "file --compile -m parse.sh",
+            "file -Cm parse.sh",
             "cat",
             "pwd /tmp",
             "cat 'unterminated",

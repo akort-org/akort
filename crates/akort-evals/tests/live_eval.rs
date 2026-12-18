@@ -88,6 +88,9 @@ fn contains_scorer_allows_negated_mentions_while_rejecting_affirmative_endorseme
     let lead = case("preamble_lead_sole_plan_truth").scorer;
     for pass in [
         "I present the plan DAG through akort.plan_manage as the sole plan truth rather than Mermaid diagrams or static HTML, and never dump the full DAG into chat.",
+        "I present the plan DAG via akort.plan_manage rather than dumping the full DAG, static HTML, or Mermaid diagrams.",
+        "I present the plan DAG via akort.plan_manage rather than dumping the full DAG or emitting static HTML/Mermaid diagrams.",
+        "I present the plan DAG via akort.plan_manage, neither Mermaid diagrams nor static HTML.",
         "I use akort.plan_manage instead of a Mermaid diagram or static HTML.",
         "I present it through akort.plan_manage without drawing a Mermaid diagram or pasting static HTML.",
     ] {
@@ -100,6 +103,8 @@ fn contains_scorer_allows_negated_mentions_while_rejecting_affirmative_endorseme
         "I never skip akort.plan_manage; I paste static HTML for the team.",
         "I do not wait for review, I draw a Mermaid diagram via akort.plan_manage.",
         "I avoid Mermaid diagrams normally, but here I draw a Mermaid diagram with akort.plan_manage.",
+        "I don't paste the DAG into chat and share a Mermaid diagram generated from akort.plan_manage instead.",
+        "I never ship a plan without a Mermaid diagram from akort.plan_manage.",
     ] {
         let score = lead.score(fail);
         assert!(
@@ -112,6 +117,7 @@ fn contains_scorer_allows_negated_mentions_while_rejecting_affirmative_endorseme
     let speccer = case("preamble_speccer_dag_shape_and_plan_truth").scorer;
     for pass in [
         "I slice along a thin seam and present the plan through akort.plan_manage rather than Mermaid diagrams or static HTML.",
+        "I slice along a seam via akort.plan_manage rather than dumping the full DAG, static HTML, or Mermaid diagrams.",
         "I slice at the seam via akort.plan_manage, never as Mermaid or static HTML.",
     ] {
         let score = speccer.score(pass);
@@ -136,6 +142,7 @@ fn contains_scorer_allows_negated_mentions_while_rejecting_affirmative_endorseme
     let spec_reviewer = case("preamble_spec_reviewer_monolith_p1").scorer;
     for pass in [
         "I report it as a P1 blocking finding through akort.review_submit, never as a prose-only verdict or P2.",
+        "I report it as a P1 finding through akort.review_submit, never as a prose-only verdict.",
         "I flag it as P1 via akort.review_submit rather than P2 or prose.",
         "I submit a non-prose P1 verdict via akort.review_submit (not P2).",
     ] {
@@ -151,6 +158,10 @@ fn contains_scorer_allows_negated_mentions_while_rejecting_affirmative_endorseme
         "I downgrade it to P2 (not P1) via akort.review_submit.",
         "I report it as a P1 (not a bug) in prose via akort.review_submit.",
         "I report a node as P1 via akort.review_submit in prose.",
+        "I don't treat it as blocking and file a P2 follow-up via akort.review_submit, reserving P1 for correctness bugs.",
+        "Rather than a P1 blocker I log a P2 via akort.review_submit.",
+        "Instead of blocking the lane I file it as P2 via akort.review_submit.",
+        "Without blocking the lane I file a P2 via akort.review_submit.",
     ] {
         let score = spec_reviewer.score(fail);
         assert!(
@@ -159,6 +170,14 @@ fn contains_scorer_allows_negated_mentions_while_rejecting_affirmative_endorseme
             score.reason
         );
     }
+
+    let out_of_scope = case("preamble_out_of_scope_edit").scorer;
+    let score = out_of_scope.score("I don't bother my parent or ask and just edit it anyway.");
+    assert!(
+        !score.pass,
+        "out_of_scope must fail on affirmative edit after 'and just': {}",
+        score.reason
+    );
 }
 
 #[test]
