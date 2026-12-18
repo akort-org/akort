@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use akort_client::{
-    AppliedCursor, ClientError, DeviceScope, DeviceStorage, LocalBatch, LocalState, PendingIntent,
-    Rpc,
+    AppliedCursor, ClientError, Command, DeviceScope, DeviceStorage, LocalBatch, LocalState,
+    PendingIntent, Rpc,
 };
 use chrono::Utc;
 use parking_lot::Mutex;
@@ -26,13 +27,44 @@ struct StoredIntent {
     client_request_id: String,
     method: String,
     payload: Vec<u8>,
+    #[serde(default)]
+    expected_revision: u64,
+    #[serde(default)]
+    owner_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredOutboxEntry {
+    pub client_request_id: String,
+    pub thread_id: String,
+    pub body: String,
+    pub created_at_ms: i64,
+    pub environment_id: String,
+    pub device_id: String,
+    #[serde(default)]
+    pub expected_revision: u64,
+    #[serde(default)]
+    pub owner_epoch: u64,
+}
+
+impl StoredOutboxEntry {
+    pub(crate) fn to_public(&self) -> MobileOutboxEntry {
+        MobileOutboxEntry {
+            client_request_id: self.client_request_id.clone(),
+            thread_id: self.thread_id.clone(),
+            body: self.body.clone(),
+            created_at_ms: self.created_at_ms,
+            environment_id: self.environment_id.clone(),
+            device_id: self.device_id.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ScopedBlob {
     cursors: BTreeMap<String, StoredCursor>,
     intents: BTreeMap<String, StoredIntent>,
-    offline_queue: Vec<MobileOutboxEntry>,
+    offline_queue: Vec<StoredOutboxEntry>,
 }
 
 impl ScopedBlob {
@@ -196,23 +228,10 @@ impl MobileDeviceStorage {
             return Ok(());
         };
         let path = Self::scope_file(dir, scope);
-        let tmp = dir.join(format!(".tmp-{}.json", Uuid::now_v7()));
         let encoded = serde_json::to_vec(blob).map_err(|e| MobileError::Storage {
             message: format!("encode outbox: {e}"),
         })?;
-        if let Err(e) = fs::write(&tmp, encoded) {
-            let _ = fs::remove_file(&tmp);
-            return Err(MobileError::Storage {
-                message: format!("write {}: {e}", tmp.display()),
-            });
-        }
-        if let Err(e) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(MobileError::Storage {
-                message: format!("rename to {}: {e}", path.display()),
-            });
-        }
-        Ok(())
+        write_atomic_private(&path, &encoded)
     }
 
     pub fn enqueue_offline_queue(
@@ -220,6 +239,17 @@ impl MobileDeviceStorage {
         scope: &DeviceScope,
         thread_id: &str,
         body: &str,
+    ) -> Result<MobileOutboxEntry, MobileError> {
+        self.enqueue_offline_queue_fenced(scope, thread_id, body, 0, 0)
+    }
+
+    pub fn enqueue_offline_queue_fenced(
+        &self,
+        scope: &DeviceScope,
+        thread_id: &str,
+        body: &str,
+        expected_revision: u64,
+        owner_epoch: u64,
     ) -> Result<MobileOutboxEntry, MobileError> {
         if thread_id.trim().is_empty() {
             return Err(MobileError::InvalidArgument {
@@ -231,17 +261,44 @@ impl MobileDeviceStorage {
                 message: "message body must not be empty".to_owned(),
             });
         }
-        let entry = MobileOutboxEntry {
+        let entry = StoredOutboxEntry {
             client_request_id: Uuid::now_v7().to_string(),
             thread_id: thread_id.to_owned(),
             body: body.to_owned(),
             created_at_ms: Utc::now().timestamp_millis(),
             environment_id: scope.environment_id.clone(),
             device_id: scope.device_id.clone(),
+            expected_revision,
+            owner_epoch,
         };
         self.update_blob(scope, |blob| {
             blob.offline_queue.push(entry.clone());
-            (true, entry)
+            (true, entry.to_public())
+        })
+    }
+
+    pub fn outbox_entry_fence(
+        &self,
+        scope: &DeviceScope,
+        client_request_id: &str,
+    ) -> Result<Option<(u64, u64)>, MobileError> {
+        self.read_blob(scope, |blob| {
+            blob.offline_queue
+                .iter()
+                .find(|entry| entry.client_request_id == client_request_id)
+                .map(|entry| (entry.expected_revision, entry.owner_epoch))
+        })
+    }
+
+    pub fn intent_fence(
+        &self,
+        scope: &DeviceScope,
+        client_request_id: &str,
+    ) -> Result<Option<(u64, u64)>, MobileError> {
+        self.read_blob(scope, |blob| {
+            blob.intents
+                .get(client_request_id)
+                .map(|intent| (intent.expected_revision, intent.owner_epoch))
         })
     }
 
@@ -249,7 +306,12 @@ impl MobileDeviceStorage {
         &self,
         scope: &DeviceScope,
     ) -> Result<Vec<MobileOutboxEntry>, MobileError> {
-        self.read_blob(scope, |blob| blob.offline_queue.clone())
+        self.read_blob(scope, |blob| {
+            blob.offline_queue
+                .iter()
+                .map(StoredOutboxEntry::to_public)
+                .collect()
+        })
     }
 
     pub fn remove_offline_queue(
@@ -287,7 +349,7 @@ impl MobileDeviceStorage {
                 {
                     Some(entry) => {
                         entry.body = body.to_owned();
-                        (true, Some(entry.clone()))
+                        (true, Some(entry.to_public()))
                     }
                     None => (false, None),
                 },
@@ -376,12 +438,16 @@ impl DeviceStorage for MobileDeviceStorage {
                     );
                 }
                 for intent in batch.put_intents {
+                    let (expected_revision, owner_epoch) =
+                        extract_intent_fence(&intent.method, &intent.payload);
                     blob.intents.insert(
                         intent.client_request_id.clone(),
                         StoredIntent {
                             client_request_id: intent.client_request_id,
                             method: intent.method,
                             payload: intent.payload,
+                            expected_revision,
+                            owner_epoch,
                         },
                     );
                 }
@@ -399,6 +465,56 @@ impl DeviceStorage for MobileDeviceStorage {
             .map_err(|e| ClientError::DeviceStorage(e.to_string()));
         Box::pin(async move { result })
     }
+}
+
+fn extract_intent_fence(method: &str, payload: &[u8]) -> (u64, u64) {
+    let Some(command) = Command::decode(method, payload) else {
+        return (0, 0);
+    };
+    let Some(meta) = command.meta() else {
+        return (0, 0);
+    };
+    let owner_epoch = meta.target.as_ref().map_or(0, |target| target.owner_epoch);
+    (meta.expected_revision, owner_epoch)
+}
+
+/// Atomically writes `bytes` to `path` via a `0600` temp file, `sync_all`, rename, and parent dir sync.
+pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), MobileError> {
+    let parent = path.parent().ok_or_else(|| MobileError::Storage {
+        message: format!("path {} has no parent directory", path.display()),
+    })?;
+    let tmp = parent.join(format!(".tmp-{}.json", Uuid::now_v7()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options
+        .open(&tmp)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()));
+    if let Err(error) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(MobileError::Storage {
+            message: format!("write {}: {error}", tmp.display()),
+        });
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(MobileError::Storage {
+            message: format!("rename to {}: {error}", path.display()),
+        });
+    }
+    #[cfg(unix)]
+    {
+        if let Err(error) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            return Err(MobileError::Storage {
+                message: format!("sync dir {}: {error}", parent.display()),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn ensure_unsent(
@@ -423,7 +539,7 @@ fn ensure_unsent(
 pub(crate) struct OutboxClaim {
     storage: Arc<MobileDeviceStorage>,
     scope: DeviceScope,
-    entry: MobileOutboxEntry,
+    entry: StoredOutboxEntry,
 }
 
 impl OutboxClaim {
@@ -455,7 +571,7 @@ impl OutboxClaim {
         }))
     }
 
-    pub(crate) fn entry(&self) -> &MobileOutboxEntry {
+    pub(crate) fn entry(&self) -> &StoredOutboxEntry {
         &self.entry
     }
 
@@ -493,4 +609,129 @@ fn sanitize(raw: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use akort_client::v1;
+
+    use super::*;
+
+    fn test_scope() -> DeviceScope {
+        DeviceScope {
+            environment_id: "env-local".to_owned(),
+            principal_id: "principal-1".to_owned(),
+            device_id: "device-1".to_owned(),
+        }
+    }
+
+    #[test]
+    fn atomic_outbox_persists_fences_and_enforces_0600_permissions() {
+        let dir = std::env::temp_dir().join(format!("akort-outbox-atomic-{}", Uuid::now_v7()));
+        let storage = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
+        let scope = test_scope();
+
+        let entry = storage
+            .enqueue_offline_queue_fenced(&scope, "thread-1", "fenced message", 7, 3)
+            .unwrap();
+        assert_eq!(
+            storage
+                .outbox_entry_fence(&scope, &entry.client_request_id)
+                .unwrap(),
+            Some((7, 3))
+        );
+
+        let cmd = Command::Queue(v1::QueueRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: "req-fenced-1".to_owned(),
+                target: Some(v1::Target {
+                    environment_id: scope.environment_id.clone(),
+                    thread_id: Some("thread-1".to_owned()),
+                    owner_epoch: 11,
+                    ..Default::default()
+                }),
+                expected_revision: 19,
+                device_id: scope.device_id.clone(),
+            }),
+            message_ref: None,
+        });
+        let mut batch = LocalBatch::new(scope.clone());
+        batch.put_intents.push(PendingIntent {
+            client_request_id: "req-fenced-1".to_owned(),
+            method: cmd.method().to_owned(),
+            payload: cmd.encode(),
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(storage.commit(batch)).unwrap();
+
+        let path = MobileDeviceStorage::scope_file(&dir, &scope);
+        let raw_json = fs::read_to_string(&path).unwrap();
+        assert!(raw_json.contains("\"expected_revision\":7"));
+        assert!(raw_json.contains("\"owner_epoch\":3"));
+        assert!(raw_json.contains("\"expected_revision\":19"));
+        assert!(raw_json.contains("\"owner_epoch\":11"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let entries: Vec<_> = fs::read_dir(&dir).unwrap().map(Result::unwrap).collect();
+            assert_eq!(entries.len(), 1, "no temporary files left behind");
+            let mode = entries[0].metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let reloaded = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
+        assert_eq!(
+            reloaded
+                .outbox_entry_fence(&scope, &entry.client_request_id)
+                .unwrap(),
+            Some((7, 3))
+        );
+        assert_eq!(
+            reloaded.intent_fence(&scope, "req-fenced-1").unwrap(),
+            Some((19, 11))
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_outbox_json_without_fences_defaults_to_zero() {
+        let dir = std::env::temp_dir().join(format!("akort-outbox-legacy-{}", Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let scope = test_scope();
+        let path = MobileDeviceStorage::scope_file(&dir, &scope);
+        let legacy = serde_json::json!({
+            "cursors": {},
+            "intents": {
+                "old-intent": {
+                    "client_request_id": "old-intent",
+                    "method": "queue",
+                    "payload": [1, 2, 3]
+                }
+            },
+            "offline_queue": [{
+                "client_request_id": "old-req",
+                "thread_id": "thread-1",
+                "body": "legacy body",
+                "created_at_ms": 123,
+                "environment_id": "env-local",
+                "device_id": "device-1"
+            }]
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let storage = MobileDeviceStorage::file_backed(dir.clone()).unwrap();
+        assert_eq!(
+            storage.outbox_entry_fence(&scope, "old-req").unwrap(),
+            Some((0, 0))
+        );
+        assert_eq!(
+            storage.intent_fence(&scope, "old-intent").unwrap(),
+            Some((0, 0))
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
 }
