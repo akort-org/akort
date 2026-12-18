@@ -207,24 +207,32 @@ pub fn redact_url(raw: &str) -> String {
     };
     if let Some(query) = query {
         out.push('?');
-        let pairs: Vec<String> = query
-            .split('&')
-            .map(|pair| {
-                let key = pair.split_once('=').map_or(pair, |(key, _)| key);
-                if SENSITIVE_QUERY_PARAMS.contains(&query_key(key).as_str()) {
-                    format!("{key}={REDACTED_QUERY_VALUE}")
-                } else {
-                    pair.to_owned()
-                }
-            })
-            .collect();
-        out.push_str(&pairs.join("&"));
+        out.push_str(&redact_kv_pairs(query));
     }
     if let Some(fragment) = fragment {
         out.push('#');
-        out.push_str(fragment);
+        if fragment.contains('=') {
+            out.push_str(&redact_kv_pairs(fragment));
+        } else {
+            out.push_str(fragment);
+        }
     }
     redact_bearers(&out).into_owned()
+}
+
+fn redact_kv_pairs(segment: &str) -> String {
+    segment
+        .split('&')
+        .map(|pair| {
+            let key = pair.split_once('=').map_or(pair, |(key, _)| key);
+            if SENSITIVE_QUERY_PARAMS.contains(&query_key(key).as_str()) {
+                format!("{key}={REDACTED_QUERY_VALUE}")
+            } else {
+                pair.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 #[cfg(test)]
@@ -295,6 +303,10 @@ mod tests {
             "//cdn.test/p?sig=%5BREDACTED%5D"
         );
         assert_eq!(redact_url("https://u:p@h.test\\x"), "https://h.test\\x");
+        assert_eq!(
+            redact_url("https://api.test/cb#access_token=secret_frag&section=top"),
+            "https://api.test/cb#access_token=%5BREDACTED%5D&section=top"
+        );
         let mut result = json!({ "requests": [{ "url": "//u:pw@h.test/?to%6Ben=s3cr3t" }] });
         redact_network_result(&mut result);
         let text = result.to_string();

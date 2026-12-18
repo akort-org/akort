@@ -1149,10 +1149,8 @@ fn gate_origin(tx: &mut Tx, row: PolicyRow, call: &ToolRequest) -> Result<Gate, 
                 crate::storage::set_meta(tx.sql, &consumed_key(request_id), "1")
                     .map_err(store_failure)?;
             }
-            if !external {
-                if matches!(verdict, OriginVerdict::Scope) {
-                    settle_binding_approval(tx, &row, "approved")?;
-                }
+            if !external && matches!(verdict, OriginVerdict::Scope) {
+                settle_binding_approval(tx, &row, "approved")?;
                 clear_origin_changed(tx.sql, &row)?;
             }
             let row = PolicyRow::load(tx.sql, &row.binding_id)
