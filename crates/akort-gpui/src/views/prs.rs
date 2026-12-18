@@ -1,15 +1,14 @@
 //! PRs: linked pull requests, AI review guide, checks, follow-ups triage and Change Drawer.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::OnceLock;
 
 use akort_client::Command;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, Context, Entity, FontWeight, Global, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
-use parking_lot::Mutex;
 use tokio_stream::StreamExt as _;
 
 use crate::components;
@@ -209,6 +208,82 @@ impl CollectionRefreshCache {
         }
     }
 
+    fn claim(
+        &mut self,
+        env_id: &str,
+        kind: PrCollectionKind,
+        scope_id: &str,
+        fingerprint: &str,
+    ) -> bool {
+        if scope_id.is_empty() {
+            return false;
+        }
+        let key = (env_id.to_owned(), kind, scope_id.to_owned());
+        let entry = self.entries.entry(key.clone()).or_default();
+        if entry.in_flight {
+            if entry.in_flight_fingerprint.as_deref() != Some(fingerprint) {
+                entry.dirty = true;
+            }
+            return false;
+        }
+        if !entry.dirty
+            && (entry.completed_fingerprint.as_deref() == Some(fingerprint)
+                || entry.failed_fingerprint.as_deref() == Some(fingerprint))
+        {
+            return false;
+        }
+        entry.in_flight = true;
+        entry.dirty = false;
+        entry.in_flight_fingerprint = Some(fingerprint.to_owned());
+        self.touch(&key);
+        true
+    }
+
+    fn mark_dirty(&mut self, env_id: &str, kind: PrCollectionKind, scope_id: &str) {
+        if scope_id.is_empty() {
+            return;
+        }
+        let key = (env_id.to_owned(), kind, scope_id.to_owned());
+        let entry = self.entries.entry(key.clone()).or_default();
+        entry.dirty = true;
+        entry.failed_fingerprint = None;
+        self.touch(&key);
+    }
+
+    fn complete(
+        &mut self,
+        env_id: &str,
+        kind: PrCollectionKind,
+        scope_id: &str,
+        fingerprint: &str,
+        succeeded: bool,
+    ) -> bool {
+        let key = (env_id.to_owned(), kind, scope_id.to_owned());
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        entry.in_flight = false;
+        entry.in_flight_fingerprint = None;
+        if succeeded {
+            entry.has_loaded = true;
+            entry.completed_fingerprint = Some(fingerprint.to_owned());
+            entry.failed_fingerprint = None;
+        } else {
+            entry.failed_fingerprint = Some(fingerprint.to_owned());
+        }
+        entry.dirty
+    }
+
+    fn is_loading(&self, env_id: &str, kind: PrCollectionKind, scope_id: &str) -> bool {
+        if scope_id.is_empty() {
+            return false;
+        }
+        let key = (env_id.to_owned(), kind, scope_id.to_owned());
+        self.entries
+            .get(&key)
+            .is_some_and(|e| e.in_flight && !e.has_loaded)
+    }
+
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
@@ -271,6 +346,16 @@ impl HunkBodyCache {
         }
     }
 
+    fn cached_state(&self, env_id: &str, hunk: &v1::Hunk) -> Option<HunkBodyState> {
+        let key = hunk_body_key(env_id, hunk)?;
+        if let Some(state) = self.entries.get(&key) {
+            return Some(state.clone());
+        }
+        self.in_flight
+            .contains(&key)
+            .then_some(HunkBodyState::Loading)
+    }
+
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
@@ -306,39 +391,153 @@ type LaneInspectionCache = HashMap<(String, String), (String, u64, u64)>;
 type LaneGateCache = HashMap<(String, String), (String, u64)>;
 type LaneAttestationCache = HashMap<(String, String), Option<v1::LaneAttestation>>;
 
-fn pr_collection_refreshes() -> &'static Mutex<CollectionRefreshCache> {
-    static STATE: OnceLock<Mutex<CollectionRefreshCache>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(CollectionRefreshCache::default()))
+#[derive(Default)]
+struct PrFetchState {
+    collections: CollectionRefreshCache,
+    hunk_bodies: HunkBodyCache,
+    ui_local: PrUiLocalState,
+    fetched_lane_gates: LaneGateCache,
+    fetched_pr_guides: PrGuideCache,
+    lane_inspections: LaneAttestationCache,
+    fetched_lane_inspections: LaneInspectionCache,
 }
 
-fn hunk_body_cache() -> &'static Mutex<HunkBodyCache> {
-    static STATE: OnceLock<Mutex<HunkBodyCache>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(HunkBodyCache::default()))
+impl Global for PrFetchState {}
+
+impl PrFetchState {
+    fn should_fetch_pr_guide(
+        &self,
+        env_id: &str,
+        pr_id: &str,
+        head_sha: &str,
+        has_guide: bool,
+        is_stale: bool,
+    ) -> bool {
+        if pr_id.is_empty() || (has_guide && !is_stale) {
+            return false;
+        }
+        let key = (env_id.to_owned(), pr_id.to_owned());
+        self.fetched_pr_guides
+            .get(&key)
+            .is_none_or(|cached| cached != &(head_sha.to_owned(), is_stale))
+    }
+
+    fn claim_pr_guide_fetch(
+        &mut self,
+        env_id: &str,
+        pr_id: &str,
+        head_sha: &str,
+        is_stale: bool,
+    ) -> bool {
+        if pr_id.is_empty() {
+            return false;
+        }
+        let key = (env_id.to_owned(), pr_id.to_owned());
+        let value = (head_sha.to_owned(), is_stale);
+        if self.fetched_pr_guides.get(&key) == Some(&value) {
+            return false;
+        }
+        self.fetched_pr_guides.insert(key, value);
+        true
+    }
+
+    fn release_pr_guide_fetch(
+        &mut self,
+        env_id: &str,
+        pr_id: &str,
+        head_sha: &str,
+        is_stale: bool,
+    ) {
+        let key = (env_id.to_owned(), pr_id.to_owned());
+        let value = (head_sha.to_owned(), is_stale);
+        if self.fetched_pr_guides.get(&key) == Some(&value) {
+            self.fetched_pr_guides.remove(&key);
+        }
+    }
+
+    fn should_fetch_lane_inspection(
+        &self,
+        env_id: &str,
+        lane_id: &str,
+        head_sha: &str,
+        node_revision: u64,
+        evidence_revision: u64,
+    ) -> bool {
+        if lane_id.is_empty() {
+            return false;
+        }
+        let key = (env_id.to_owned(), lane_id.to_owned());
+        let value = (head_sha.to_owned(), node_revision, evidence_revision);
+        self.fetched_lane_inspections
+            .get(&key)
+            .is_none_or(|cached| cached != &value)
+    }
+
+    fn claim_lane_inspection_fetch(
+        &mut self,
+        env_id: &str,
+        lane_id: &str,
+        head_sha: &str,
+        node_revision: u64,
+        evidence_revision: u64,
+    ) -> bool {
+        if lane_id.is_empty() {
+            return false;
+        }
+        let key = (env_id.to_owned(), lane_id.to_owned());
+        let value = (head_sha.to_owned(), node_revision, evidence_revision);
+        if self.fetched_lane_inspections.get(&key) == Some(&value) {
+            return false;
+        }
+        self.fetched_lane_inspections.insert(key, value);
+        true
+    }
+
+    fn release_lane_inspection_fetch(
+        &mut self,
+        env_id: &str,
+        lane_id: &str,
+        head_sha: &str,
+        node_revision: u64,
+        evidence_revision: u64,
+    ) {
+        let key = (env_id.to_owned(), lane_id.to_owned());
+        let value = (head_sha.to_owned(), node_revision, evidence_revision);
+        if self.fetched_lane_inspections.get(&key) == Some(&value) {
+            self.fetched_lane_inspections.remove(&key);
+        }
+    }
+
+    fn cached_lane_attestation(&self, env_id: &str, lane_id: &str) -> Option<v1::LaneAttestation> {
+        self.lane_inspections
+            .get(&(env_id.to_owned(), lane_id.to_owned()))
+            .cloned()
+            .flatten()
+    }
+
+    fn record_lane_attestation(
+        &mut self,
+        env_id: &str,
+        lane_id: &str,
+        attestation: Option<v1::LaneAttestation>,
+    ) {
+        self.lane_inspections
+            .insert((env_id.to_owned(), lane_id.to_owned()), attestation);
+    }
+
+    fn clear(&mut self) {
+        self.fetched_pr_guides.clear();
+        self.fetched_lane_inspections.clear();
+        self.fetched_lane_gates.clear();
+        self.lane_inspections.clear();
+        self.collections.clear();
+        self.hunk_bodies.clear();
+        self.ui_local.clear();
+    }
 }
 
-fn pr_ui_local_state() -> &'static Mutex<PrUiLocalState> {
-    static STATE: OnceLock<Mutex<PrUiLocalState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(PrUiLocalState::default()))
-}
-
-fn fetched_lane_gates() -> &'static Mutex<LaneGateCache> {
-    static STATE: OnceLock<Mutex<LaneGateCache>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn fetched_pr_guides() -> &'static Mutex<PrGuideCache> {
-    static STATE: OnceLock<Mutex<PrGuideCache>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn lane_inspections() -> &'static Mutex<LaneAttestationCache> {
-    static STATE: OnceLock<Mutex<LaneAttestationCache>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn fetched_lane_inspections() -> &'static Mutex<LaneInspectionCache> {
-    static STATE: OnceLock<Mutex<LaneInspectionCache>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+thread_local! {
+    static STANDALONE_PR_FETCH_STATE: RefCell<PrFetchState> = RefCell::new(PrFetchState::default());
 }
 
 pub fn claim_pr_collection_refresh(
@@ -347,41 +546,13 @@ pub fn claim_pr_collection_refresh(
     scope_id: &str,
     fingerprint: &str,
 ) -> bool {
-    if scope_id.is_empty() {
-        return false;
-    }
-    let key = (env_id.to_owned(), kind, scope_id.to_owned());
-    let mut cache = pr_collection_refreshes().lock();
-    let entry = cache.entries.entry(key.clone()).or_default();
-    if entry.in_flight {
-        if entry.in_flight_fingerprint.as_deref() != Some(fingerprint) {
-            entry.dirty = true;
-        }
-        return false;
-    }
-    if !entry.dirty
-        && (entry.completed_fingerprint.as_deref() == Some(fingerprint)
-            || entry.failed_fingerprint.as_deref() == Some(fingerprint))
-    {
-        return false;
-    }
-    entry.in_flight = true;
-    entry.dirty = false;
-    entry.in_flight_fingerprint = Some(fingerprint.to_owned());
-    cache.touch(&key);
-    true
+    STANDALONE_PR_FETCH_STATE
+        .with_borrow_mut(|state| state.collections.claim(env_id, kind, scope_id, fingerprint))
 }
 
 pub fn mark_pr_collection_dirty(env_id: &str, kind: PrCollectionKind, scope_id: &str) {
-    if scope_id.is_empty() {
-        return;
-    }
-    let key = (env_id.to_owned(), kind, scope_id.to_owned());
-    let mut cache = pr_collection_refreshes().lock();
-    let entry = cache.entries.entry(key.clone()).or_default();
-    entry.dirty = true;
-    entry.failed_fingerprint = None;
-    cache.touch(&key);
+    STANDALONE_PR_FETCH_STATE
+        .with_borrow_mut(|state| state.collections.mark_dirty(env_id, kind, scope_id));
 }
 
 pub fn complete_pr_collection_refresh(
@@ -391,33 +562,16 @@ pub fn complete_pr_collection_refresh(
     fingerprint: &str,
     succeeded: bool,
 ) -> bool {
-    let key = (env_id.to_owned(), kind, scope_id.to_owned());
-    let mut cache = pr_collection_refreshes().lock();
-    let Some(entry) = cache.entries.get_mut(&key) else {
-        return false;
-    };
-    entry.in_flight = false;
-    entry.in_flight_fingerprint = None;
-    if succeeded {
-        entry.has_loaded = true;
-        entry.completed_fingerprint = Some(fingerprint.to_owned());
-        entry.failed_fingerprint = None;
-    } else {
-        entry.failed_fingerprint = Some(fingerprint.to_owned());
-    }
-    entry.dirty
+    STANDALONE_PR_FETCH_STATE.with_borrow_mut(|state| {
+        state
+            .collections
+            .complete(env_id, kind, scope_id, fingerprint, succeeded)
+    })
 }
 
 pub fn is_pr_collection_loading(env_id: &str, kind: PrCollectionKind, scope_id: &str) -> bool {
-    if scope_id.is_empty() {
-        return false;
-    }
-    let key = (env_id.to_owned(), kind, scope_id.to_owned());
-    pr_collection_refreshes()
-        .lock()
-        .entries
-        .get(&key)
-        .is_some_and(|e| e.in_flight && !e.has_loaded)
+    STANDALONE_PR_FETCH_STATE
+        .with_borrow(|state| state.collections.is_loading(env_id, kind, scope_id))
 }
 
 fn hunk_body_key(env_id: &str, hunk: &v1::Hunk) -> Option<HunkBodyKey> {
@@ -441,26 +595,20 @@ fn hunk_body_key(env_id: &str, hunk: &v1::Hunk) -> Option<HunkBodyKey> {
     ))
 }
 
-pub fn cached_hunk_body_state(env_id: &str, hunk: &v1::Hunk) -> Option<HunkBodyState> {
-    let key = hunk_body_key(env_id, hunk)?;
-    let cache = hunk_body_cache().lock();
-    if let Some(state) = cache.entries.get(&key) {
-        return Some(state.clone());
-    }
-    cache
-        .in_flight
-        .contains(&key)
-        .then_some(HunkBodyState::Loading)
+pub fn cached_hunk_body_state(cx: &App, env_id: &str, hunk: &v1::Hunk) -> Option<HunkBodyState> {
+    cx.try_global::<PrFetchState>()
+        .and_then(|state| state.hunk_bodies.cached_state(env_id, hunk))
 }
 
 pub fn set_drawer_selection_for_tests(
+    cx: &mut App,
     env_id: &str,
     pr_id: &str,
     file_id: Option<String>,
     hunk_id: Option<String>,
     line_range: Option<(u32, u32)>,
 ) {
-    pr_ui_local_state().lock().drawer.insert(
+    cx.default_global::<PrFetchState>().ui_local.drawer.insert(
         (env_id.to_owned(), pr_id.to_owned()),
         PrDrawerSelection {
             file_id,
@@ -477,37 +625,19 @@ pub fn should_fetch_pr_guide(
     has_guide: bool,
     is_stale: bool,
 ) -> bool {
-    if pr_id.is_empty() || (has_guide && !is_stale) {
-        return false;
-    }
-    let key = (env_id.to_owned(), pr_id.to_owned());
-    fetched_pr_guides()
-        .lock()
-        .get(&key)
-        .is_none_or(|cached| cached != &(head_sha.to_owned(), is_stale))
+    STANDALONE_PR_FETCH_STATE.with_borrow(|state| {
+        state.should_fetch_pr_guide(env_id, pr_id, head_sha, has_guide, is_stale)
+    })
 }
 
 pub fn claim_pr_guide_fetch(env_id: &str, pr_id: &str, head_sha: &str, is_stale: bool) -> bool {
-    if pr_id.is_empty() {
-        return false;
-    }
-    let key = (env_id.to_owned(), pr_id.to_owned());
-    let value = (head_sha.to_owned(), is_stale);
-    let mut cache = fetched_pr_guides().lock();
-    if cache.get(&key) == Some(&value) {
-        return false;
-    }
-    cache.insert(key, value);
-    true
+    STANDALONE_PR_FETCH_STATE
+        .with_borrow_mut(|state| state.claim_pr_guide_fetch(env_id, pr_id, head_sha, is_stale))
 }
 
 pub fn release_pr_guide_fetch(env_id: &str, pr_id: &str, head_sha: &str, is_stale: bool) {
-    let key = (env_id.to_owned(), pr_id.to_owned());
-    let value = (head_sha.to_owned(), is_stale);
-    let mut cache = fetched_pr_guides().lock();
-    if cache.get(&key) == Some(&value) {
-        cache.remove(&key);
-    }
+    STANDALONE_PR_FETCH_STATE
+        .with_borrow_mut(|state| state.release_pr_guide_fetch(env_id, pr_id, head_sha, is_stale));
 }
 
 pub fn should_fetch_lane_inspection(
@@ -517,15 +647,15 @@ pub fn should_fetch_lane_inspection(
     node_revision: u64,
     evidence_revision: u64,
 ) -> bool {
-    if lane_id.is_empty() {
-        return false;
-    }
-    let key = (env_id.to_owned(), lane_id.to_owned());
-    let value = (head_sha.to_owned(), node_revision, evidence_revision);
-    fetched_lane_inspections()
-        .lock()
-        .get(&key)
-        .is_none_or(|cached| cached != &value)
+    STANDALONE_PR_FETCH_STATE.with_borrow(|state| {
+        state.should_fetch_lane_inspection(
+            env_id,
+            lane_id,
+            head_sha,
+            node_revision,
+            evidence_revision,
+        )
+    })
 }
 
 pub fn claim_lane_inspection_fetch(
@@ -535,17 +665,15 @@ pub fn claim_lane_inspection_fetch(
     node_revision: u64,
     evidence_revision: u64,
 ) -> bool {
-    if lane_id.is_empty() {
-        return false;
-    }
-    let key = (env_id.to_owned(), lane_id.to_owned());
-    let value = (head_sha.to_owned(), node_revision, evidence_revision);
-    let mut fetched = fetched_lane_inspections().lock();
-    if fetched.get(&key) == Some(&value) {
-        return false;
-    }
-    fetched.insert(key, value);
-    true
+    STANDALONE_PR_FETCH_STATE.with_borrow_mut(|state| {
+        state.claim_lane_inspection_fetch(
+            env_id,
+            lane_id,
+            head_sha,
+            node_revision,
+            evidence_revision,
+        )
+    })
 }
 
 pub fn release_lane_inspection_fetch(
@@ -555,20 +683,19 @@ pub fn release_lane_inspection_fetch(
     node_revision: u64,
     evidence_revision: u64,
 ) {
-    let key = (env_id.to_owned(), lane_id.to_owned());
-    let value = (head_sha.to_owned(), node_revision, evidence_revision);
-    let mut fetched = fetched_lane_inspections().lock();
-    if fetched.get(&key) == Some(&value) {
-        fetched.remove(&key);
-    }
+    STANDALONE_PR_FETCH_STATE.with_borrow_mut(|state| {
+        state.release_lane_inspection_fetch(
+            env_id,
+            lane_id,
+            head_sha,
+            node_revision,
+            evidence_revision,
+        );
+    });
 }
 
 pub fn cached_lane_attestation_for_env(env_id: &str, lane_id: &str) -> Option<v1::LaneAttestation> {
-    lane_inspections()
-        .lock()
-        .get(&(env_id.to_owned(), lane_id.to_owned()))
-        .cloned()
-        .flatten()
+    STANDALONE_PR_FETCH_STATE.with_borrow(|state| state.cached_lane_attestation(env_id, lane_id))
 }
 
 pub fn record_lane_inspection_cache_for_tests(
@@ -576,19 +703,12 @@ pub fn record_lane_inspection_cache_for_tests(
     lane_id: &str,
     attestation: Option<v1::LaneAttestation>,
 ) {
-    lane_inspections()
-        .lock()
-        .insert((env_id.to_owned(), lane_id.to_owned()), attestation);
+    STANDALONE_PR_FETCH_STATE
+        .with_borrow_mut(|state| state.record_lane_attestation(env_id, lane_id, attestation));
 }
 
 pub fn reset_prs_fetch_caches_for_tests() {
-    fetched_pr_guides().lock().clear();
-    fetched_lane_inspections().lock().clear();
-    fetched_lane_gates().lock().clear();
-    lane_inspections().lock().clear();
-    pr_collection_refreshes().lock().clear();
-    hunk_body_cache().lock().clear();
-    pr_ui_local_state().lock().clear();
+    STANDALONE_PR_FETCH_STATE.with_borrow_mut(PrFetchState::clear);
 }
 
 fn pr_checks_fingerprint(pr: &v1::PullRequest) -> String {
@@ -620,7 +740,11 @@ fn spawn_pr_collection_refresh(
     cx: &mut Context<DesktopSession>,
 ) {
     let env_id = session.snapshot.environment_id.clone();
-    if !claim_pr_collection_refresh(&env_id, kind, scope_id, fingerprint) {
+    if !cx
+        .default_global::<PrFetchState>()
+        .collections
+        .claim(&env_id, kind, scope_id, fingerprint)
+    {
         return;
     }
     let scope_key = scope_id.to_owned();
@@ -637,7 +761,15 @@ fn spawn_pr_collection_refresh(
     let scope_after = scope_id.to_owned();
     cx.spawn(async move |this, cx| {
         let succeeded = matches!(handle.await, Ok(Ok(())));
-        let rerun = complete_pr_collection_refresh(&env_id, kind, &scope_after, &fp, succeeded);
+        let rerun = cx.update(|cx| {
+            cx.default_global::<PrFetchState>().collections.complete(
+                &env_id,
+                kind,
+                &scope_after,
+                &fp,
+                succeeded,
+            )
+        });
         let _ = this.update(cx, |session, cx| {
             if rerun {
                 let next_fp = match kind {
@@ -684,7 +816,11 @@ fn request_manual_pr_collection_refresh(
     if scope_id.is_empty() {
         return;
     }
-    mark_pr_collection_dirty(&session.snapshot.environment_id, kind, scope_id);
+    cx.default_global::<PrFetchState>().collections.mark_dirty(
+        &session.snapshot.environment_id,
+        kind,
+        scope_id,
+    );
     spawn_pr_collection_refresh(session, kind, scope_id, fingerprint, cx);
 }
 
@@ -821,7 +957,7 @@ pub fn ensure_hunk_body_fetched(
         return HunkBodyState::Unavailable("No patch body attached to this hunk.".to_owned());
     };
     {
-        let mut cache = hunk_body_cache().lock();
+        let cache = &mut cx.default_global::<PrFetchState>().hunk_bodies;
         if let Some(state) = cache.entries.get(&key) {
             return state.clone();
         }
@@ -898,11 +1034,11 @@ pub fn ensure_hunk_body_fetched(
             },
             Err(err) => HunkBodyState::Unavailable(format!("Hunk lookup task failed: {err}")),
         };
-        {
-            let mut cache = hunk_body_cache().lock();
+        cx.update(|cx| {
+            let cache = &mut cx.default_global::<PrFetchState>().hunk_bodies;
             cache.in_flight.remove(&key);
             cache.insert(key, state);
-        }
+        });
         let _ = this.update(cx, |_, cx| cx.notify());
     })
     .detach();
@@ -960,8 +1096,9 @@ pub fn resolve_pr_thread(
     let pr_id = thread.pr_id.clone();
     let env_id = session.snapshot.environment_id.clone();
     let op_key = (env_id.clone(), thread_id);
-    if !pr_ui_local_state()
-        .lock()
+    if !cx
+        .default_global::<PrFetchState>()
+        .ui_local
         .pending_thread_ops
         .insert(op_key.clone())
     {
@@ -976,10 +1113,12 @@ pub fn resolve_pr_thread(
     };
     cx.spawn(async move |this, cx| {
         let outcome = handle.await;
-        pr_ui_local_state()
-            .lock()
-            .pending_thread_ops
-            .remove(&op_key);
+        cx.update(|cx| {
+            cx.default_global::<PrFetchState>()
+                .ui_local
+                .pending_thread_ops
+                .remove(&op_key);
+        });
         let _ = this.update(cx, |session, cx| {
             match outcome {
                 Ok(Ok(receipt)) => match classify_receipt("resolve review thread", &receipt) {
@@ -1054,8 +1193,9 @@ pub fn reply_to_pr_thread(
     let pr_id = thread.pr_id.clone();
     let env_id = session.snapshot.environment_id.clone();
     let op_key = (env_id.clone(), thread_id.clone());
-    if !pr_ui_local_state()
-        .lock()
+    if !cx
+        .default_global::<PrFetchState>()
+        .ui_local
         .pending_thread_ops
         .insert(op_key.clone())
     {
@@ -1094,10 +1234,12 @@ pub fn reply_to_pr_thread(
     let pr_for_state = pr_id.clone();
     cx.spawn(async move |this, cx| {
         let outcome = handle.await;
-        pr_ui_local_state()
-            .lock()
-            .pending_thread_ops
-            .remove(&op_key);
+        cx.update(|cx| {
+            cx.default_global::<PrFetchState>()
+                .ui_local
+                .pending_thread_ops
+                .remove(&op_key);
+        });
         let _ = this.update(cx, |session, cx| {
             match outcome {
                 Ok(Ok(receipt)) => match classify_receipt("reply to review thread", &receipt) {
@@ -1110,7 +1252,7 @@ pub fn reply_to_pr_thread(
                         );
                         input.update(cx, |ti, cx| ti.sync_external("", cx));
                         {
-                            let mut ui = pr_ui_local_state().lock();
+                            let ui = &mut cx.default_global::<PrFetchState>().ui_local;
                             let reply_key = (env_id.clone(), pr_for_state.clone());
                             if ui.replying_thread.get(&reply_key).map(String::as_str)
                                 == Some(thread_id.as_str())
@@ -1430,10 +1572,13 @@ fn ensure_pr_guide_fetched(
         .unwrap_or_default();
     let has_guide = !session.snapshot.pr_guide(pr_id).is_empty();
     let is_stale = session.is_pr_guide_stale(pr_id);
-    if !should_fetch_pr_guide(&env_id, pr_id, &pr_head, has_guide, is_stale)
-        || !claim_pr_guide_fetch(&env_id, pr_id, &pr_head, is_stale)
     {
-        return;
+        let state = cx.default_global::<PrFetchState>();
+        if !state.should_fetch_pr_guide(&env_id, pr_id, &pr_head, has_guide, is_stale)
+            || !state.claim_pr_guide_fetch(&env_id, pr_id, &pr_head, is_stale)
+        {
+            return;
+        }
     }
     let rpc = session.store.review_guide(pr_id);
     let handle = session.rt.spawn(rpc);
@@ -1443,7 +1588,10 @@ fn ensure_pr_guide_fetched(
             let _ = this.update(cx, |_, cx| cx.notify());
         }
         _ => {
-            release_pr_guide_fetch(&env_id, &pr_key, &pr_head, is_stale);
+            cx.update(|cx| {
+                cx.default_global::<PrFetchState>()
+                    .release_pr_guide_fetch(&env_id, &pr_key, &pr_head, is_stale);
+            });
         }
     })
     .detach();
@@ -1465,16 +1613,23 @@ fn ensure_lane_inspection_fetched(
         .get(lane_id)
         .map(|node| (node.revision, node.evidence_revision))
         .unwrap_or((0, 0));
-    if !should_fetch_lane_inspection(&env_id, lane_id, head_sha, node_revision, evidence_revision)
-        || !claim_lane_inspection_fetch(
+    {
+        let state = cx.default_global::<PrFetchState>();
+        if !state.should_fetch_lane_inspection(
             &env_id,
             lane_id,
             head_sha,
             node_revision,
             evidence_revision,
-        )
-    {
-        return;
+        ) || !state.claim_lane_inspection_fetch(
+            &env_id,
+            lane_id,
+            head_sha,
+            node_revision,
+            evidence_revision,
+        ) {
+            return;
+        }
     }
     let rpc = session.store.lane_inspection(lane_id);
     let handle = session.rt.spawn(rpc);
@@ -1482,19 +1637,26 @@ fn ensure_lane_inspection_fetched(
     let head_key = head_sha.to_owned();
     cx.spawn(async move |this, cx| match handle.await {
         Ok(Ok(inspection)) => {
-            lane_inspections()
-                .lock()
-                .insert((env_id.clone(), lane_key.clone()), inspection.attestation);
+            cx.update(|cx| {
+                cx.default_global::<PrFetchState>().record_lane_attestation(
+                    &env_id,
+                    &lane_key,
+                    inspection.attestation,
+                );
+            });
             let _ = this.update(cx, |_, cx| cx.notify());
         }
         _ => {
-            release_lane_inspection_fetch(
-                &env_id,
-                &lane_key,
-                &head_key,
-                node_revision,
-                evidence_revision,
-            );
+            cx.update(|cx| {
+                cx.default_global::<PrFetchState>()
+                    .release_lane_inspection_fetch(
+                        &env_id,
+                        &lane_key,
+                        &head_key,
+                        node_revision,
+                        evidence_revision,
+                    );
+            });
         }
     })
     .detach();
@@ -1667,7 +1829,7 @@ fn ensure_lane_gate_fetched(
     let key = (env_id.clone(), lane_id.to_owned());
     let value = (head_sha.to_owned(), node_revision);
     {
-        let mut cache = fetched_lane_gates().lock();
+        let cache = &mut cx.default_global::<PrFetchState>().fetched_lane_gates;
         if cache.get(&key) == Some(&value) {
             return;
         }
@@ -1681,11 +1843,13 @@ fn ensure_lane_gate_fetched(
             let _ = this.update(cx, |_, cx| cx.notify());
         }
         _ => {
-            let mut cache = fetched_lane_gates().lock();
-            let key = (env_id, lane_key);
-            if cache.get(&key) == Some(&value) {
-                cache.remove(&key);
-            }
+            cx.update(|cx| {
+                let cache = &mut cx.default_global::<PrFetchState>().fetched_lane_gates;
+                let key = (env_id, lane_key);
+                if cache.get(&key) == Some(&value) {
+                    cache.remove(&key);
+                }
+            });
         }
     })
     .detach();
@@ -2208,8 +2372,10 @@ fn render_ai_review_guide(
         .filter(|b| !b.is_empty())
         .unwrap_or("no branch");
     let untriaged = pr_untriaged_count(session, lane_id);
-    let attestation = lane_id
-        .and_then(|id| cached_lane_attestation_for_env(&session.snapshot.environment_id, id));
+    let attestation = lane_id.and_then(|id| {
+        cx.try_global::<PrFetchState>()
+            .and_then(|state| state.cached_lane_attestation(&session.snapshot.environment_id, id))
+    });
     let narrative = project_pr_review_narrative(&session.snapshot, pr, pr_id, attestation.as_ref());
 
     let mut section_rows = div().flex().flex_col().gap(px(8.0));
@@ -2902,7 +3068,11 @@ fn render_checks(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let env_id = &session.snapshot.environment_id;
-    let loading = is_pr_collection_loading(env_id, PrCollectionKind::Checks, pr_id);
+    let loading = cx.try_global::<PrFetchState>().is_some_and(|state| {
+        state
+            .collections
+            .is_loading(env_id, PrCollectionKind::Checks, pr_id)
+    });
     let summary = summarize_pr_checks(checks);
     let owner_agent = resolve_pr_owner_agent(&session.snapshot, lane_id);
     let owner_label = owner_agent
@@ -3144,14 +3314,20 @@ fn render_threads(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let env_id = session.snapshot.environment_id.clone();
-    let loading = is_pr_collection_loading(&env_id, PrCollectionKind::Threads, pr_id);
+    let loading = cx.try_global::<PrFetchState>().is_some_and(|state| {
+        state
+            .collections
+            .is_loading(&env_id, PrCollectionKind::Threads, pr_id)
+    });
     let summary = summarize_pr_threads(threads);
     let pr_head = pr.map(|p| p.head_sha.clone()).unwrap_or_default();
-    let active_reply_thread = pr_ui_local_state()
-        .lock()
-        .replying_thread
-        .get(&(env_id.clone(), pr_id.to_owned()))
-        .cloned();
+    let active_reply_thread = cx.try_global::<PrFetchState>().and_then(|state| {
+        state
+            .ui_local
+            .replying_thread
+            .get(&(env_id.clone(), pr_id.to_owned()))
+            .cloned()
+    });
 
     let refresh_btn: AnyElement = if pr_id.is_empty() {
         components::disabled_cta(
@@ -3240,10 +3416,12 @@ fn render_threads(
             let quote_chip = format_thread_quote(thread, &pr_head);
             let is_replying =
                 !thread_id.is_empty() && active_reply_thread.as_deref() == Some(thread_id.as_str());
-            let is_pending = pr_ui_local_state()
-                .lock()
-                .pending_thread_ops
-                .contains(&(env_id.clone(), thread_id.clone()));
+            let is_pending = cx.try_global::<PrFetchState>().is_some_and(|state| {
+                state
+                    .ui_local
+                    .pending_thread_ops
+                    .contains(&(env_id.clone(), thread_id.clone()))
+            });
 
             let thread_for_resolve = (*thread).clone();
             let next_resolved = !thread.resolved;
@@ -3295,7 +3473,7 @@ fn render_threads(
                 .h(px(24.0))
                 .px(px(8.0))
                 .on_click(cx.listener(move |_, _, _, cx| {
-                    let mut ui = pr_ui_local_state().lock();
+                    let ui = &mut cx.default_global::<PrFetchState>().ui_local;
                     let key = (env_toggle.clone(), pr_toggle.clone());
                     if ui.replying_thread.get(&key).map(String::as_str) == Some(tid_toggle.as_str())
                     {
@@ -3427,8 +3605,8 @@ fn render_threads(
                                 .h(px(26.0))
                                 .px(px(8.0))
                                 .on_click(cx.listener(move |_, _, _, cx| {
-                                    pr_ui_local_state()
-                                        .lock()
+                                    cx.default_global::<PrFetchState>()
+                                        .ui_local
                                         .replying_thread
                                         .remove(&(env_cancel.clone(), pr_cancel.clone()));
                                     cx.notify();
@@ -3514,7 +3692,11 @@ fn render_changes_list(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let env_id = session.snapshot.environment_id.clone();
-    let loading = is_pr_collection_loading(&env_id, PrCollectionKind::Changes, pr_id);
+    let loading = cx.try_global::<PrFetchState>().is_some_and(|state| {
+        state
+            .collections
+            .is_loading(&env_id, PrCollectionKind::Changes, pr_id)
+    });
     let diffstat = compute_pr_diffstat(changes);
 
     let refresh_btn: AnyElement = if pr_id.is_empty() {
@@ -3533,8 +3715,8 @@ fn render_changes_list(
             .h(px(24.0))
             .px(px(8.0))
             .on_click(cx.listener(move |session, _, _, cx| {
-                hunk_body_cache()
-                    .lock()
+                cx.default_global::<PrFetchState>()
+                    .hunk_bodies
                     .clear_unavailable_for_env(&session.snapshot.environment_id);
                 request_manual_pr_collection_refresh(
                     session,
@@ -3600,17 +3782,14 @@ fn render_changes_list(
                     .on_click(cx.listener({
                         let diff_target = target.clone();
                         move |session, _, _, cx| {
-                            {
-                                let mut ui = pr_ui_local_state().lock();
-                                ui.drawer.insert(
-                                    (env_click.clone(), pr_click.clone()),
-                                    PrDrawerSelection {
-                                        file_id: Some(fid_click.clone()),
-                                        hunk_id: None,
-                                        line_range: None,
-                                    },
-                                );
-                            }
+                            cx.default_global::<PrFetchState>().ui_local.drawer.insert(
+                                (env_click.clone(), pr_click.clone()),
+                                PrDrawerSelection {
+                                    file_id: Some(fid_click.clone()),
+                                    hunk_id: None,
+                                    line_range: None,
+                                },
+                            );
                             spawn_pr_collection_refresh(
                                 session,
                                 PrCollectionKind::Hunks,
@@ -3831,15 +4010,18 @@ fn render_pr_follow_ups(
 }
 
 fn resolve_active_changed_file<'a>(
+    cx: &App,
     env_id: &str,
     pr_id: &str,
     changes: &[&'a v1::ChangedFile],
 ) -> Option<&'a v1::ChangedFile> {
-    let selected_id = pr_ui_local_state()
-        .lock()
-        .drawer
-        .get(&(env_id.to_owned(), pr_id.to_owned()))
-        .and_then(|s| s.file_id.clone());
+    let selected_id = cx.try_global::<PrFetchState>().and_then(|state| {
+        state
+            .ui_local
+            .drawer
+            .get(&(env_id.to_owned(), pr_id.to_owned()))
+            .and_then(|s| s.file_id.clone())
+    });
     selected_id
         .as_deref()
         .and_then(|fid| changes.iter().copied().find(|f| changed_file_id(f) == fid))
@@ -3847,15 +4029,18 @@ fn resolve_active_changed_file<'a>(
 }
 
 fn resolve_active_hunk<'a>(
+    cx: &App,
     env_id: &str,
     pr_id: &str,
     hunks: &[&'a v1::Hunk],
 ) -> Option<&'a v1::Hunk> {
-    let selected_id = pr_ui_local_state()
-        .lock()
-        .drawer
-        .get(&(env_id.to_owned(), pr_id.to_owned()))
-        .and_then(|s| s.hunk_id.clone());
+    let selected_id = cx.try_global::<PrFetchState>().and_then(|state| {
+        state
+            .ui_local
+            .drawer
+            .get(&(env_id.to_owned(), pr_id.to_owned()))
+            .and_then(|s| s.hunk_id.clone())
+    });
     selected_id
         .as_deref()
         .and_then(|hid| hunks.iter().copied().find(|h| hunk_id_of(h) == hid))
@@ -3870,6 +4055,7 @@ fn format_hunk_range_header(hunk: &v1::Hunk) -> String {
 }
 
 pub fn resolve_drawer_quote_chip(
+    cx: &App,
     env_id: &str,
     pr_id: &str,
     file: &v1::ChangedFile,
@@ -3877,11 +4063,13 @@ pub fn resolve_drawer_quote_chip(
     parsed_lines: &[ParsedDiffLine],
     head_sha: &str,
 ) -> Option<(u32, u32, String)> {
-    let custom_range = pr_ui_local_state()
-        .lock()
-        .drawer
-        .get(&(env_id.to_owned(), pr_id.to_owned()))
-        .and_then(|s| s.line_range);
+    let custom_range = cx.try_global::<PrFetchState>().and_then(|state| {
+        state
+            .ui_local
+            .drawer
+            .get(&(env_id.to_owned(), pr_id.to_owned()))
+            .and_then(|s| s.line_range)
+    });
     let (start, end) = custom_range.unwrap_or_else(|| {
         hunk.map(|h| default_hunk_quote_range(h, parsed_lines))
             .unwrap_or((0, 0))
@@ -3902,7 +4090,7 @@ fn render_change_drawer(
 ) -> AnyElement {
     let env_id = session.snapshot.environment_id.clone();
     let head = pr.map(|p| p.head_sha.clone()).unwrap_or_default();
-    let active_file = resolve_active_changed_file(&env_id, pr_id, changes);
+    let active_file = resolve_active_changed_file(cx, &env_id, pr_id, changes);
     let active_file_id = active_file.map(changed_file_id).unwrap_or_default();
     if let Some(file) = active_file
         && !active_file_id.is_empty()
@@ -3920,8 +4108,12 @@ fn render_change_drawer(
     } else {
         session.pr_hunks(&active_file_id)
     };
-    let hunks_loading = is_pr_collection_loading(&env_id, PrCollectionKind::Hunks, &active_file_id);
-    let active_hunk = resolve_active_hunk(&env_id, pr_id, &hunks);
+    let hunks_loading = cx.try_global::<PrFetchState>().is_some_and(|state| {
+        state
+            .collections
+            .is_loading(&env_id, PrCollectionKind::Hunks, &active_file_id)
+    });
+    let active_hunk = resolve_active_hunk(cx, &env_id, pr_id, &hunks);
     let active_hunk_id = active_hunk.map(hunk_id_of).unwrap_or_default();
     let hunk_body_state = active_hunk.map(|hunk| ensure_hunk_body_fetched(session, hunk, cx));
     let parsed_lines = match (active_hunk, &hunk_body_state) {
@@ -3929,7 +4121,7 @@ fn render_change_drawer(
         _ => Vec::new(),
     };
     let quote_resolution = active_file.and_then(|file| {
-        resolve_drawer_quote_chip(&env_id, pr_id, file, active_hunk, &parsed_lines, &head)
+        resolve_drawer_quote_chip(cx, &env_id, pr_id, file, active_hunk, &parsed_lines, &head)
     });
     let selected_range = quote_resolution.as_ref().map(|(s, e, _)| (*s, *e));
 
@@ -3937,7 +4129,11 @@ fn render_change_drawer(
     if active_file.is_none() {
         let msg = if pr.is_none() {
             "Select a PR to inspect diffs."
-        } else if is_pr_collection_loading(&env_id, PrCollectionKind::Changes, pr_id) {
+        } else if cx.try_global::<PrFetchState>().is_some_and(|state| {
+            state
+                .collections
+                .is_loading(&env_id, PrCollectionKind::Changes, pr_id)
+        }) {
             "Loading changed files…"
         } else {
             "No changed files projected for this PR."
@@ -4022,7 +4218,7 @@ fn render_change_drawer(
                             .when_some(line_number, |row, clicked_line| {
                                 row.cursor_pointer().on_click(cx.listener(
                                     move |_, event: &gpui::ClickEvent, _, cx| {
-                                        let mut ui = pr_ui_local_state().lock();
+                                        let ui = &mut cx.default_global::<PrFetchState>().ui_local;
                                         let entry = ui
                                             .drawer
                                             .entry((env_line.clone(), pr_line.clone()))
@@ -4114,7 +4310,7 @@ fn render_change_drawer(
                 .id(("pr-drawer-file-pill", idx))
                 .cursor_pointer()
                 .on_click(cx.listener(move |session, _, _, cx| {
-                    pr_ui_local_state().lock().drawer.insert(
+                    cx.default_global::<PrFetchState>().ui_local.drawer.insert(
                         (env_f.clone(), pr_f.clone()),
                         PrDrawerSelection {
                             file_id: Some(fid.clone()),
@@ -4154,7 +4350,7 @@ fn render_change_drawer(
                 .id(("pr-drawer-hunk-pill", idx))
                 .cursor_pointer()
                 .on_click(cx.listener(move |_, _, _, cx| {
-                    pr_ui_local_state().lock().drawer.insert(
+                    cx.default_global::<PrFetchState>().ui_local.drawer.insert(
                         (env_h.clone(), pr_h.clone()),
                         PrDrawerSelection {
                             file_id: Some(fid_h.clone()),
