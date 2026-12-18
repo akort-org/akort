@@ -1,0 +1,22 @@
+[package]
+name = "akort-shim"
+description = "Detached stdio-holding process shim protocol, client, and binary for restart-surviving Akort agent sessions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["rt", "net", "io-util", "process", "signal", "time", "macros", "sync"] }
+thiserror.workspace = true
+rand.workspace = true
+hex.workspace = true
+subtle.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process", "net"] }
+nix = { version = "0.29", default-features = false, features = ["fs", "signal", "process"] }

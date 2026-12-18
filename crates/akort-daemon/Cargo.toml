@@ -26,6 +26,7 @@ path = "src/bin/akortd.rs"
 [dependencies]
 akort-proto.workspace = true
 akort-mesh.workspace = true
+akort-shim.workspace = true
 tonic.workspace = true
 prost.workspace = true
 prost-types.workspace = true

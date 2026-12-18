@@ -12,6 +12,7 @@ members = [
     "apps/desktop",
     "crates/akort-evals",
     "crates/akort-browser-host",
+    "crates/akort-shim",
 ]
 
 [workspace.package]
@@ -28,6 +29,7 @@ akort-proto = { path = "crates/akort-proto" }
 akort-mesh = { path = "crates/akort-mesh" }
 akort-client = { path = "crates/akort-client" }
 akort-daemon = { path = "crates/akort-daemon" }
+akort-shim = { path = "crates/akort-shim" }
 akort-gpui = { path = "crates/akort-gpui" }
 
 tonic = "0.14.10"
