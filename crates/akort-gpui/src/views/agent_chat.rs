@@ -1,8 +1,18 @@
 //! Single-agent chat surface shared by inline Control Panel drill-in and detached agent pop-outs.
 
+pub mod decode;
 mod input;
+pub mod links;
+pub mod media;
+pub mod overlays;
+pub mod rich_text;
+pub mod sanitize;
 pub(crate) use input::render_staged_handoff_pill;
-pub use input::{is_any_composer_focused, prune_unmounted_composers};
+pub use input::{
+    StagedComposerAttachment, clear_staged_attachments, is_any_composer_focused,
+    prune_unmounted_composers, remove_staged_attachment, stage_clipboard_item, stage_dropped_paths,
+    stage_pasted_image, staged_attachments,
+};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -28,8 +38,6 @@ use crate::views::shortcuts;
 
 const CONTENT_MAX_W: f32 = 760.0;
 const MESSAGE_AVATAR_SIZE: f32 = 28.0;
-const MESSAGE_TEXT_SIZE: f32 = 14.0;
-const MESSAGE_LINE_HEIGHT: f32 = 21.7;
 const DEFAULT_VISIBLE_ITEMS: usize = 60;
 const VISIBLE_ITEMS_STEP: usize = 60;
 
@@ -413,6 +421,10 @@ pub fn render_agent_chat_for_window(
 ) -> AnyElement {
     let bump = layout.type_bump;
     let compact = layout.panel.h < 500.0;
+    if presentation == AgentPresentation::Detached {
+        media::begin_media_frame(cx);
+        rich_text::begin_rich_text_frame(cx);
+    }
     let agent = session.agent(&target.agent_id);
     let title = agent
         .map_or(target.agent_id.as_str(), |a| a.title.as_str())
@@ -448,7 +460,9 @@ pub fn render_agent_chat_for_window(
     );
 
     let item_keys = cached_thread_transcript_keys(&session.snapshot, &target.thread_id, cx);
-    let transcript = render_transcript(session, target, agent, &item_keys, compact, bump, cx);
+    let transcript = render_transcript(
+        session, target, agent, &item_keys, compact, bump, window_id, cx,
+    );
 
     let queue_entries = session.snapshot.queue_view(&target.thread_id);
     let pad_x = if compact { 12.0 } else { 18.0 };
@@ -497,7 +511,14 @@ pub fn render_agent_chat_for_window(
 
     footer_stack = footer_stack.child(footer_inner);
 
+    let overlay = if presentation == AgentPresentation::Detached {
+        overlays::render_active_media_overlay_for_window(window_id, bump, cx)
+    } else {
+        None
+    };
+
     div()
+        .relative()
         .flex()
         .flex_col()
         .size_full()
@@ -509,6 +530,7 @@ pub fn render_agent_chat_for_window(
         .child(header)
         .child(transcript)
         .child(footer_stack)
+        .children(overlay)
         .into_any_element()
 }
 
@@ -732,6 +754,7 @@ fn render_header(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_transcript(
     session: &DesktopSession,
     target: &AgentTarget,
@@ -739,6 +762,7 @@ fn render_transcript(
     item_keys: &[String],
     compact: bool,
     bump: f32,
+    window_id: Option<WindowId>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let pad_x = if compact { 12.0 } else { 18.0 };
@@ -818,7 +842,9 @@ fn render_transcript(
                 continue;
             };
             let idx = window.start_index + offset;
-            if let Some(el) = render_transcript_item(session, target, agent, item, idx, bump, cx) {
+            if let Some(el) =
+                render_transcript_item(session, target, agent, item, idx, bump, window_id, cx)
+            {
                 column = column.child(el);
             }
         }
@@ -870,6 +896,38 @@ fn render_transcript(
     wrapper.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn attach_transcript_attachments(
+    session: &DesktopSession,
+    target: &AgentTarget,
+    item: &v1::TranscriptItem,
+    item_key: &str,
+    bump: f32,
+    window_id: Option<WindowId>,
+    cx: &mut Context<DesktopSession>,
+    body: Option<AnyElement>,
+) -> Option<AnyElement> {
+    let attachments = media::render_item_attachments_for_window(
+        session, target, item, item_key, bump, window_id, cx,
+    );
+    match (body, attachments) {
+        (Some(body), Some(attachments)) => Some(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(px(6.0))
+                .child(body)
+                .child(attachments)
+                .into_any_element(),
+        ),
+        (Some(body), None) => Some(body),
+        (None, attachments) => attachments,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_transcript_item(
     session: &DesktopSession,
     target: &AgentTarget,
@@ -877,6 +935,7 @@ fn render_transcript_item(
     item: &v1::TranscriptItem,
     idx: usize,
     bump: f32,
+    window_id: Option<WindowId>,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
     let time = format_timestamp(item.occurred_at.as_ref().map(|t| (t.seconds, t.nanos)));
@@ -886,22 +945,22 @@ fn render_transcript_item(
         .map(|r| r.id.as_str())
         .filter(|s| !s.is_empty())
         .map_or_else(|| format!("{}-{idx}", target.thread_id), str::to_owned);
-    match item.body.as_ref()? {
-        v1::transcript_item::Body::Text(seg) => {
-            Some(render_text_item(session, target, agent, seg, &time, bump))
-        }
-        v1::transcript_item::Body::Tool(tool) => Some(render_tool_item(tool, &time, bump)),
-        v1::transcript_item::Body::Spawn(notice) => {
+    let body = match item.body.as_ref() {
+        Some(v1::transcript_item::Body::Text(seg)) => Some(render_text_item(
+            session, target, agent, seg, &item_key, &time, bump, window_id, cx,
+        )),
+        Some(v1::transcript_item::Body::Tool(tool)) => Some(render_tool_item(tool, &time, bump)),
+        Some(v1::transcript_item::Body::Spawn(notice)) => {
             Some(render_spawn_item(session, notice, idx, bump, cx))
         }
-        v1::transcript_item::Body::Approval(notice) => {
+        Some(v1::transcript_item::Body::Approval(notice)) => {
             Some(render_approval_item(session, notice, &time, idx, bump, cx))
         }
-        v1::transcript_item::Body::Marker(notice) => Some(render_marker_item(notice, bump)),
-        v1::transcript_item::Body::Evidence(evidence_ref) => {
+        Some(v1::transcript_item::Body::Marker(notice)) => Some(render_marker_item(notice, bump)),
+        Some(v1::transcript_item::Body::Evidence(evidence_ref)) => {
             Some(render_evidence_item(evidence_ref, &time, bump))
         }
-        v1::transcript_item::Body::Handoff(notice) => Some(render_handoff_divider(
+        Some(v1::transcript_item::Body::Handoff(notice)) => Some(render_handoff_divider(
             session,
             &target.agent_id,
             &item_key,
@@ -910,7 +969,9 @@ fn render_transcript_item(
             bump,
             cx,
         )),
-    }
+        None => None,
+    };
+    attach_transcript_attachments(session, target, item, &item_key, bump, window_id, cx, body)
 }
 
 pub(crate) enum AuthorIdentity<'a> {
@@ -1001,13 +1062,17 @@ fn classify_author<'a>(
     AuthorIdentity::Owner
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_text_item(
     session: &DesktopSession,
     target: &AgentTarget,
     current_agent: Option<&v1::Agent>,
     seg: &v1::TextSegment,
+    item_key: &str,
     time: &str,
     bump: f32,
+    window_id: Option<WindowId>,
+    cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let identity = resolve_text_author(session, Some(target), current_agent, seg);
     let (avatar, author_name, author_color, body_color) = match identity {
@@ -1108,6 +1173,17 @@ fn render_text_item(
         );
     }
 
+    let message_key = format!("{}:{}:{}", target.thread_id, seg.author_id, item_key);
+    let body_element = rich_text::render_rich_message_body_for_window(
+        session,
+        &message_key,
+        &seg.text,
+        body_color,
+        bump,
+        window_id,
+        cx,
+    );
+
     div()
         .flex()
         .flex_row()
@@ -1126,16 +1202,7 @@ fn render_text_item(
                 .overflow_hidden()
                 .gap(px(4.0))
                 .child(header)
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_size(px(MESSAGE_TEXT_SIZE + bump))
-                        .line_height(px(MESSAGE_LINE_HEIGHT + bump))
-                        .text_color(body_color)
-                        .child(seg.text.clone()),
-                ),
+                .child(body_element),
         )
         .into_any_element()
 }

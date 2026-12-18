@@ -1,11 +1,14 @@
 //! Editable per-window, per-agent multi-line composer for inline and detached agent chat surfaces.
 
 use std::collections::HashMap;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, EntityId, FontWeight, Global, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, WindowId, div, px,
+    AnyElement, App, ClickEvent, ClipboardEntry, Context, Entity, EntityId, ExternalPaths,
+    FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowId, div, px,
 };
 
 use crate::components;
@@ -16,9 +19,351 @@ use crate::session::{
 };
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme;
-use crate::views::shortcuts;
+use crate::views::shortcuts::{self, is_primary_mod};
 
+use super::decode::{
+    self, DecodeError, MAX_IMAGE_BYTES, SupportedImageFormat, max_bytes_for_format,
+};
 use super::{StopButtonSpec, stop_spec_for_session};
+
+pub const MAX_STAGED_ATTACHMENTS: usize = 8;
+
+static NEXT_STAGED_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub struct StagedComposerAttachment {
+    pub id: String,
+    pub name: String,
+    pub format: SupportedImageFormat,
+    pub width: u32,
+    pub height: u32,
+    pub byte_size: usize,
+}
+
+#[derive(Default)]
+pub struct ComposerAttachmentsState {
+    by_thread: HashMap<String, Vec<StagedComposerAttachment>>,
+}
+
+impl Global for ComposerAttachmentsState {}
+
+fn next_staged_id() -> String {
+    format!(
+        "staged-att-{}",
+        NEXT_STAGED_ID.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+fn push_staged_attachment(
+    thread_id: &str,
+    validated: decode::ValidatedImage,
+    fallback_name: String,
+    cx: &mut App,
+) -> Result<StagedComposerAttachment, DecodeError> {
+    let state = cx.default_global::<ComposerAttachmentsState>();
+    let entries = state.by_thread.entry(thread_id.to_owned()).or_default();
+    if entries.len() >= MAX_STAGED_ATTACHMENTS {
+        return Err(DecodeError::DecodeFailed(format!(
+            "attachment limit of {MAX_STAGED_ATTACHMENTS} reached"
+        )));
+    }
+    let id = next_staged_id();
+    let attachment = StagedComposerAttachment {
+        id,
+        name: fallback_name,
+        format: validated.format,
+        width: validated.width,
+        height: validated.height,
+        byte_size: validated.byte_size,
+    };
+    entries.push(attachment.clone());
+    Ok(attachment)
+}
+
+fn gpui_format_to_supported(format: gpui::ImageFormat) -> Option<SupportedImageFormat> {
+    match format {
+        gpui::ImageFormat::Png => Some(SupportedImageFormat::Png),
+        gpui::ImageFormat::Jpeg => Some(SupportedImageFormat::Jpeg),
+        gpui::ImageFormat::Webp => Some(SupportedImageFormat::Webp),
+        gpui::ImageFormat::Svg => Some(SupportedImageFormat::Svg),
+        _ => None,
+    }
+}
+
+pub fn stage_pasted_image(
+    thread_id: &str,
+    image: &gpui::Image,
+    cx: &mut App,
+) -> Result<StagedComposerAttachment, DecodeError> {
+    let format = gpui_format_to_supported(image.format).ok_or_else(|| {
+        DecodeError::UnsupportedFormat(format!("{:?}", image.format).to_ascii_lowercase())
+    })?;
+    let validated = decode::validate_image_bytes(format, &image.bytes)?;
+    let name = format!("pasted-image.{}", format.to_gpui_format().extension());
+    push_staged_attachment(thread_id, validated, name, cx)
+}
+
+fn read_bounded_file(path: &Path) -> Result<Vec<u8>, DecodeError> {
+    let file = std::fs::File::open(path)
+        .map_err(|err| DecodeError::DecodeFailed(format!("{}: {err}", path.display())))?;
+    let mut buf = Vec::new();
+    file.take((MAX_IMAGE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| DecodeError::DecodeFailed(format!("{}: {err}", path.display())))?;
+    if buf.len() > MAX_IMAGE_BYTES {
+        return Err(DecodeError::ByteCapExceeded {
+            actual: buf.len(),
+            max: MAX_IMAGE_BYTES,
+        });
+    }
+    Ok(buf)
+}
+
+pub fn stage_dropped_paths(
+    thread_id: &str,
+    paths: &[PathBuf],
+    cx: &mut App,
+) -> Result<usize, DecodeError> {
+    let mut staged = 0usize;
+    for path in paths {
+        if path.is_dir() {
+            continue;
+        }
+        let extension_format = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(SupportedImageFormat::from_extension);
+        let bytes = match read_bounded_file(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                if extension_format.is_none() {
+                    continue;
+                }
+                return Err(error);
+            }
+        };
+        let format = extension_format
+            .or_else(|| SupportedImageFormat::sniff_magic(&bytes))
+            .ok_or_else(|| {
+                DecodeError::UnsupportedFormat(path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |n| n.to_string_lossy().to_string(),
+                ))
+            })?;
+        let cap = max_bytes_for_format(format);
+        if bytes.len() > cap {
+            return Err(DecodeError::ByteCapExceeded {
+                actual: bytes.len(),
+                max: cap,
+            });
+        }
+        let validated = decode::validate_image_bytes(format, &bytes)?;
+        let name = path.file_name().map_or_else(
+            || format!("image.{}", format.to_gpui_format().extension()),
+            |n| n.to_string_lossy().to_string(),
+        );
+        push_staged_attachment(thread_id, validated, name, cx)?;
+        staged += 1;
+    }
+    Ok(staged)
+}
+
+pub fn stage_clipboard_item(
+    thread_id: &str,
+    item: &gpui::ClipboardItem,
+    cx: &mut App,
+) -> Result<usize, DecodeError> {
+    let mut staged = 0usize;
+    for entry in item.entries() {
+        match entry {
+            ClipboardEntry::Image(image) => {
+                stage_pasted_image(thread_id, image, cx)?;
+                staged += 1;
+            }
+            ClipboardEntry::ExternalPaths(paths) => {
+                let image_paths: Vec<PathBuf> = paths
+                    .paths()
+                    .iter()
+                    .filter(|path| {
+                        path.extension()
+                            .and_then(|ext| ext.to_str())
+                            .and_then(SupportedImageFormat::from_extension)
+                            .is_some()
+                            && !path.is_dir()
+                    })
+                    .cloned()
+                    .collect();
+                if !image_paths.is_empty() {
+                    staged += stage_dropped_paths(thread_id, &image_paths, cx)?;
+                }
+            }
+            ClipboardEntry::String(_) => {}
+        }
+    }
+    Ok(staged)
+}
+
+pub fn staged_attachments(thread_id: &str, cx: &App) -> Vec<StagedComposerAttachment> {
+    cx.try_global::<ComposerAttachmentsState>()
+        .and_then(|state| state.by_thread.get(thread_id).cloned())
+        .unwrap_or_default()
+}
+
+pub fn remove_staged_attachment(thread_id: &str, attachment_id: &str, cx: &mut App) {
+    let state = cx.default_global::<ComposerAttachmentsState>();
+    if let Some(entries) = state.by_thread.get_mut(thread_id) {
+        entries.retain(|entry| entry.id != attachment_id);
+        if entries.is_empty() {
+            state.by_thread.remove(thread_id);
+        }
+    }
+}
+
+pub fn clear_staged_attachments(thread_id: &str, cx: &mut App) {
+    cx.default_global::<ComposerAttachmentsState>()
+        .by_thread
+        .remove(thread_id);
+}
+
+fn format_staged_byte_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+const LOCAL_ONLY_TOOLTIP: &str =
+    "Local preview only — attachment upload is not yet supported in v1 protocol; not sent to agent";
+
+fn compose_submission(thread_id: &str, text: &str, cx: &mut App) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    clear_staged_attachments(thread_id, cx);
+    Some(trimmed.to_owned())
+}
+
+fn render_staged_chip(
+    thread_id: &str,
+    attachment: &StagedComposerAttachment,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let thread_for_remove = thread_id.to_owned();
+    let id_for_remove = attachment.id.clone();
+    div()
+        .id(SharedString::from(format!(
+            "staged-attachment-{}",
+            attachment.id
+        )))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .max_w(px(260.0))
+        .min_w_0()
+        .h(px(26.0))
+        .pl(px(7.0))
+        .pr(px(4.0))
+        .rounded(px(6.0))
+        .bg(theme::RAISED)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .tooltip(components::text_tooltip(LOCAL_ONLY_TOOLTIP))
+        .child(components::icon("paperclip", 12.0, theme::ACCENT))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    components::text(
+                        theme::size::TRAY_LABEL + bump,
+                        theme::INK,
+                        attachment.name.clone(),
+                    )
+                    .min_w_0()
+                    .truncate(),
+                )
+                .child(
+                    components::mono(
+                        theme::size::MONO_COUNTER + bump - 1.0,
+                        theme::MUTED,
+                        format!(
+                            "{} · {}×{} · {}",
+                            attachment.format.label(),
+                            attachment.width,
+                            attachment.height,
+                            format_staged_byte_size(attachment.byte_size)
+                        ),
+                    )
+                    .min_w_0()
+                    .truncate(),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .h(px(16.0))
+                .px(px(5.0))
+                .flex()
+                .items_center()
+                .rounded(px(4.0))
+                .bg(theme::STATUS_WARN)
+                .child(components::text(
+                    theme::size::TRAY_LABEL + bump - 1.0,
+                    theme::BRAND,
+                    "Local only",
+                )),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "staged-attachment-remove-{}",
+                    attachment.id
+                )))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(18.0))
+                .rounded(px(4.0))
+                .hover(|s| s.bg(theme::PANEL))
+                .cursor_pointer()
+                .child(components::icon("x", 11.0, theme::MUTED))
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    remove_staged_attachment(&thread_for_remove, &id_for_remove, cx);
+                    cx.notify();
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_staged_strip(
+    thread_id: &str,
+    entries: &[StagedComposerAttachment],
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .w_full()
+        .min_w_0();
+    for entry in entries {
+        row = row.child(render_staged_chip(thread_id, entry, bump, cx));
+    }
+    row.into_any_element()
+}
 
 pub(crate) fn composer_stop_spec(session: &DesktopSession, agent_id: &str) -> StopButtonSpec {
     stop_spec_for_session(session, agent_id)
@@ -279,17 +624,31 @@ fn ensure_agent_composer_input(
                 }
                 TextInputEvent::Submit => {
                     let current = entity.read(cx).text().to_owned();
-                    if !current.trim().is_empty() {
+                    let thread_id = sub_target.thread_id.clone();
+                    if let Some(payload) = compose_submission(&thread_id, &current, cx) {
                         if presentation == AgentPresentation::Inline && session.inline_steer_armed {
                             session.inline_steer_armed = false;
                         }
-                        session.send_or_queue_for_target(&sub_target, current, cx);
+                        session.send_or_queue_for_target(&sub_target, payload, cx);
+                    } else if !staged_attachments(&thread_id, cx).is_empty() {
+                        session.push_info_toast(
+                            "Attachment upload isn't supported yet — enter a message to send",
+                            None,
+                            cx,
+                        );
                     }
                 }
                 TextInputEvent::SecondarySubmit => {
                     let current = entity.read(cx).text().to_owned();
-                    if !current.trim().is_empty() {
-                        session.steer_thread(&sub_target, current, cx);
+                    let thread_id = sub_target.thread_id.clone();
+                    if let Some(payload) = compose_submission(&thread_id, &current, cx) {
+                        session.steer_thread(&sub_target, payload, cx);
+                    } else if !staged_attachments(&thread_id, cx).is_empty() {
+                        session.push_info_toast(
+                            "Attachment upload isn't supported yet — enter a message to send",
+                            None,
+                            cx,
+                        );
                     }
                 }
                 TextInputEvent::TertiarySubmit
@@ -385,7 +744,13 @@ pub(crate) fn render_composer(
         cx,
     );
     let draft_text = input_entity.read(cx).text().to_owned();
+    let staged = staged_attachments(&target.thread_id, cx);
     let draft_is_blank = draft_text.trim().is_empty();
+    let has_staged = !staged.is_empty();
+    let thread_id = target.thread_id.clone();
+
+    // Paste capture for media/attachment clipboard entries; plain text falls through to TextInput.
+    let paste_thread_id = thread_id.clone();
 
     let route_view = resolve_agent_route_view(&session.snapshot, &target.agent_id);
     let route_agent_id = target.agent_id.clone();
@@ -394,8 +759,10 @@ pub(crate) fn render_composer(
 
     let queue_target = target.clone();
     let queue_input = input_entity.clone();
+    let queue_thread_id = thread_id.clone();
     let steer_target = target.clone();
     let steer_input = input_entity.clone();
+    let steer_thread_id = thread_id.clone();
     let stop_target = target.clone();
 
     let btn_h = if compact { 26.0 } else { 28.0 };
@@ -444,13 +811,13 @@ pub(crate) fn render_composer(
             }))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 let text = queue_input.read(cx).text().to_owned();
-                if text.trim().is_empty() {
+                let Some(payload) = compose_submission(&queue_thread_id, &text, cx) else {
                     return;
-                }
+                };
                 if presentation == AgentPresentation::Inline && s.inline_steer_armed {
                     s.inline_steer_armed = false;
                 }
-                s.send_or_queue_for_target(&queue_target, text, cx);
+                s.send_or_queue_for_target(&queue_target, payload, cx);
             }));
         if draft_is_blank {
             base.bg(theme::PANEL)
@@ -497,10 +864,10 @@ pub(crate) fn render_composer(
             ))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 let text = steer_input.read(cx).text().to_owned();
-                if text.trim().is_empty() {
+                let Some(payload) = compose_submission(&steer_thread_id, &text, cx) else {
                     return;
-                }
-                s.steer_thread(&steer_target, text, cx);
+                };
+                s.steer_thread(&steer_target, payload, cx);
             }));
         if !compact {
             base = base.child(components::keycap(steer_shortcut));
@@ -697,6 +1064,70 @@ pub(crate) fn render_composer(
         } else {
             theme::CARD_EDGE
         })
+        .capture_key_down(cx.listener(move |s, event: &KeyDownEvent, _window, cx| {
+            let ks = &event.keystroke;
+            if ks.key != "v" || !is_primary_mod(&ks.modifiers) || ks.modifiers.alt {
+                return;
+            }
+            let Some(item) = cx.read_from_clipboard() else {
+                return;
+            };
+            let has_image_entry = item.entries().iter().any(|entry| match entry {
+                ClipboardEntry::Image(_) => true,
+                ClipboardEntry::ExternalPaths(paths) => paths.paths().iter().any(|path| {
+                    path.extension()
+                        .and_then(|ext| ext.to_str())
+                        .and_then(SupportedImageFormat::from_extension)
+                        .is_some()
+                        && !path.is_dir()
+                }),
+                ClipboardEntry::String(_) => false,
+            });
+            if !has_image_entry {
+                return;
+            }
+            match stage_clipboard_item(&paste_thread_id, &item, cx) {
+                Ok(0) => {}
+                Ok(_) => {
+                    s.push_info_toast("Attachment staged · local only", None, cx);
+                    cx.stop_propagation();
+                }
+                Err(error) => {
+                    s.push_error_toast("Attachment rejected", Some(error.to_string().into()), cx);
+                    cx.stop_propagation();
+                }
+            }
+        }))
+        .drag_over::<ExternalPaths>(|style, _, _, _| {
+            style
+                .bg(theme::RAISED)
+                .border_color(theme::ACCENT)
+                .border_2()
+        })
+        .on_drop::<ExternalPaths>({
+            let drop_thread_id = thread_id.clone();
+            let drop_session = cx.entity();
+            move |paths: &ExternalPaths, _window, cx: &mut App| match stage_dropped_paths(
+                &drop_thread_id,
+                paths.paths(),
+                cx,
+            ) {
+                Ok(0) => {}
+                Ok(_) => {
+                    drop_session.update(cx, |_, cx| cx.notify());
+                }
+                Err(error) => {
+                    drop_session.update(cx, |s, cx| {
+                        s.push_error_toast(
+                            "Dropped attachment rejected",
+                            Some(error.to_string().into()),
+                            cx,
+                        );
+                    });
+                }
+            }
+        })
+        .children(has_staged.then(|| render_staged_strip(&thread_id, &staged, bump, cx)))
         .child(
             div()
                 .id("agent-chat-input")
