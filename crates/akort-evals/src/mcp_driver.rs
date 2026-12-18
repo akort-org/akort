@@ -584,6 +584,14 @@ async fn seed_case(
                 },
             );
             put_lane(tx, CASE_NODE, CASE_IMPLEMENTER, 1, None);
+            tx.internal().node_design_adoption.insert(
+                CASE_NODE.to_owned(),
+                NodeDesignAdoption {
+                    adopted_at_sha: Some(CASE_LANE_BASELINE_SHA.to_owned()),
+                    adopted_by: Some(CASE_LEAD.to_owned()),
+                    ..Default::default()
+                },
+            );
             tx.internal().resources.insert(
                 CASE_RESOURCE_KEY.to_owned(),
                 ResourceMeta {

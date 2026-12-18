@@ -1440,7 +1440,16 @@ pub(super) async fn dispatch_lane_complete(
     )?;
     let action = req_str(args, "action")?;
     let node_id = opt_str(args, "node_id")?;
-    let expected_revision = opt_u64(args, "expected_revision")?.unwrap_or(0);
+    let expected_revision = match opt_u64(args, "expected_revision")? {
+        Some(rev) => rev,
+        None if action == "mark_done" => match node_id {
+            Some(nid) => daemon
+                .read(|state| state.get::<v1::PlanNode>(nid).map(|n| n.revision))
+                .unwrap_or(0),
+            None => 0,
+        },
+        None => 0,
+    };
     let target = default_target(daemon, actor, None, node_id, None, None, None);
     let meta = build_meta(request_id, actor, target, expected_revision);
     let evidence = match args.get("red_before_green").filter(|raw| !raw.is_null()) {
@@ -3168,7 +3177,10 @@ pub(super) mod dispatch_tests {
             .await
             .expect("add lane");
         let stale = call(json!({
-            "action": "mark_done", "node_id": "rbg-lane", "red_before_green": red_before_green()
+            "action": "mark_done",
+            "node_id": "rbg-lane",
+            "expected_revision": 0,
+            "red_before_green": red_before_green()
         }))
         .await
         .expect("valid evidence reaches the daemon");
