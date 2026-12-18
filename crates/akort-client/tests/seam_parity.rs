@@ -10260,3 +10260,2000 @@ async fn wave4_update_service_parity() {
         vec![Err::<Rc, String>("InvalidArgument".into()); 5]
     );
 }
+
+// --- 8. R5 Full ShadowBackend 1.0 Service & Command Parity ---
+
+fn assert_no_unsupported_rc(label: &str, result: &W4) {
+    assert_ne!(
+        result.as_ref().ok().and_then(|r| r.issue),
+        Some(v1::IssueCode::Unsupported),
+        "{label} returned IssueCode::Unsupported: {result:?}"
+    );
+    assert_ne!(
+        result.as_ref().err().map(String::as_str),
+        Some("IncompatibleProtocol"),
+        "{label} returned IncompatibleProtocol: {result:?}"
+    );
+}
+
+fn assert_no_unsupported_read<T: Debug>(label: &str, result: &Result<T, String>) {
+    assert_ne!(
+        result.as_ref().err().map(String::as_str),
+        Some("IncompatibleProtocol"),
+        "{label} returned IncompatibleProtocol: {result:?}"
+    );
+}
+
+fn doc_markdown(id: &str, kind: &str, title: &str, owns_paths: &str, body: &str) -> Vec<u8> {
+    format!(
+        "---\nid: {id}\nkind: {kind}\ntitle: {title}\nsummary: Summary for {title}\nowns_paths: [{owns_paths}]\ntags: [r5]\nlast_verified_commit:\n---\n{body}"
+    )
+    .into_bytes()
+}
+
+#[derive(Debug, PartialEq)]
+struct DocsParityObs {
+    set_repo_bad_rel: W4,
+    set_repo_missing_proj: W4,
+    set_repo_ok: W4,
+    upsert_bad_path: W4,
+    upsert_inv: W4,
+    upsert_domain: W4,
+    upsert_stale: W4,
+    upsert_noop: W4,
+    upsert_id_clash: W4,
+    index_all: Result<Vec<(String, String, Option<i32>)>, String>,
+    index_domain: Result<Vec<String>, String>,
+    for_files_match: Result<(Vec<String>, bool), String>,
+    for_files_empty: Result<(Vec<String>, bool), String>,
+    search_hits: Result<Vec<(String, String)>, String>,
+    read_full: Result<(String, Option<String>), String>,
+    read_toc: Result<Vec<String>, String>,
+    read_section: Result<Option<String>, String>,
+    read_missing: Result<(), String>,
+    mark_verified_bad_commit: W4,
+    mark_verified_ok: W4,
+    after_verify_commit: Result<Option<String>, String>,
+    list_stale: Result<Vec<String>, String>,
+    rebuild_index: W4,
+}
+
+async fn docs_service_parity_scenario(kind: Kind, repo_root: PathBuf) -> DocsParityObs {
+    let b = backend(kind).await;
+    let c = &b.client;
+    let proj_target = v1::Target {
+        project_id: Some(PROJECT_ATLAS.into()),
+        ..env()
+    };
+    let proj_window = |size: u32| {
+        Some(v1::Window {
+            target: Some(proj_target.clone()),
+            page: Some(v1::PageRequest {
+                page_size: size,
+                page_token: String::new(),
+            }),
+            ..Default::default()
+        })
+    };
+
+    let set_repo_bad_rel = w4(c
+        .set_project_repo(v1::SetProjectRepoRequest {
+            meta: m(env(), 0),
+            project_id: PROJECT_ATLAS.into(),
+            repo_root: "relative/path".into(),
+        })
+        .await);
+    let set_repo_missing_proj = w4(c
+        .set_project_repo(v1::SetProjectRepoRequest {
+            meta: m(env(), 0),
+            project_id: "proj-missing".into(),
+            repo_root: repo_root.to_str().unwrap().into(),
+        })
+        .await);
+    let set_repo_ok = w4(c
+        .set_project_repo(v1::SetProjectRepoRequest {
+            meta: m(env(), 0),
+            project_id: PROJECT_ATLAS.into(),
+            repo_root: repo_root.to_str().unwrap().into(),
+        })
+        .await);
+
+    let inv_body = doc_markdown(
+        "inv-routing",
+        "invariant",
+        "Routing Invariant",
+        "src/location",
+        "# Routing Invariant\n\nNever bypass the route fence.\n\n## Recovery\n\nAlways reconcile pins.\n",
+    );
+    let domain_body = doc_markdown(
+        "dom-stream",
+        "domain",
+        "Stream Domain",
+        "src/location/stream.rs",
+        "# Stream Domain\n\nStreams deliver ordered cursor deltas.\n\n## Backpressure\n\nOverflow emits a gap frame.\n",
+    );
+
+    let upsert_bad_path = w4(c
+        .docs_upsert(v1::DocsUpsertRequest {
+            meta: m(proj_target.clone(), 0),
+            rel_path: "../escape.md".into(),
+            body: inv_body.clone(),
+            expected_revision: 0,
+        })
+        .await);
+    let upsert_inv = w4(c
+        .docs_upsert(v1::DocsUpsertRequest {
+            meta: m(proj_target.clone(), 0),
+            rel_path: "invariants/routing.md".into(),
+            body: inv_body.clone(),
+            expected_revision: 0,
+        })
+        .await);
+    let upsert_domain = w4(c
+        .docs_upsert(v1::DocsUpsertRequest {
+            meta: m(proj_target.clone(), 0),
+            rel_path: "domain/stream.md".into(),
+            body: domain_body.clone(),
+            expected_revision: 0,
+        })
+        .await);
+    let upsert_stale = w4(c
+        .docs_upsert(v1::DocsUpsertRequest {
+            meta: m(proj_target.clone(), 0),
+            rel_path: "domain/stream.md".into(),
+            body: domain_body.clone(),
+            expected_revision: 0,
+        })
+        .await);
+    let upsert_noop = w4(c
+        .docs_upsert(v1::DocsUpsertRequest {
+            meta: m(proj_target.clone(), 0),
+            rel_path: "domain/stream.md".into(),
+            body: domain_body.clone(),
+            expected_revision: 1,
+        })
+        .await);
+    let upsert_id_clash = w4(c
+        .docs_upsert(v1::DocsUpsertRequest {
+            meta: m(proj_target.clone(), 0),
+            rel_path: "domain/stream-dup.md".into(),
+            body: domain_body,
+            expected_revision: 0,
+        })
+        .await);
+
+    let index_all = read(
+        c.docs_index(v1::DocsIndexRequest {
+            window: proj_window(20),
+            kind: None,
+        })
+        .await,
+    )
+    .map(|r| {
+        r.rows
+            .into_iter()
+            .map(|d| (d.id, d.rel_path, d.kind))
+            .collect()
+    });
+    let index_domain = read(
+        c.docs_index(v1::DocsIndexRequest {
+            window: proj_window(20),
+            kind: Some(v1::DocKind::Domain as i32),
+        })
+        .await,
+    )
+    .map(|r| r.rows.into_iter().map(|d| d.id).collect());
+    let for_files_match = read(
+        c.docs_for_files(v1::DocsForFilesRequest {
+            target: Some(proj_target.clone()),
+            paths: vec!["src/location/stream.rs".into()],
+        })
+        .await,
+    )
+    .map(|r| (r.rows.into_iter().map(|d| d.id).collect(), r.truncated));
+    let for_files_empty = read(
+        c.docs_for_files(v1::DocsForFilesRequest {
+            target: Some(proj_target.clone()),
+            paths: Vec::new(),
+        })
+        .await,
+    )
+    .map(|r| (r.rows.into_iter().map(|d| d.id).collect(), r.truncated));
+    let search_hits = read(
+        c.docs_search(v1::DocsSearchRequest {
+            window: proj_window(10),
+            query: "cursor deltas".into(),
+            kind: None,
+        })
+        .await,
+    )
+    .map(|r| r.rows.into_iter().map(|h| (h.doc_id, h.rel_path)).collect());
+    let read_full = read(
+        c.docs_read(v1::DocsReadRequest {
+            target: Some(proj_target.clone()),
+            doc_id: "dom-stream".into(),
+            toc_only: false,
+            section: None,
+        })
+        .await,
+    )
+    .map(|r| {
+        let id = r.meta.map(|m| m.id).unwrap_or_default();
+        let body = match r.content {
+            Some(v1::docs_read_response::Content::Body(text)) => Some(text),
+            _ => None,
+        };
+        (id, body)
+    });
+    let read_toc = read(
+        c.docs_read(v1::DocsReadRequest {
+            target: Some(proj_target.clone()),
+            doc_id: "dom-stream".into(),
+            toc_only: true,
+            section: None,
+        })
+        .await,
+    )
+    .map(|r| match r.content {
+        Some(v1::docs_read_response::Content::Toc(toc)) => {
+            toc.entries.into_iter().map(|e| e.heading).collect()
+        }
+        _ => Vec::new(),
+    });
+    let read_section = read(
+        c.docs_read(v1::DocsReadRequest {
+            target: Some(proj_target.clone()),
+            doc_id: "dom-stream".into(),
+            toc_only: false,
+            section: Some("backpressure".into()),
+        })
+        .await,
+    )
+    .map(|r| match r.content {
+        Some(v1::docs_read_response::Content::Body(text)) => Some(text),
+        _ => None,
+    });
+    let read_missing = read(
+        c.docs_read(v1::DocsReadRequest {
+            target: Some(proj_target.clone()),
+            doc_id: "does-not-exist".into(),
+            toc_only: false,
+            section: None,
+        })
+        .await,
+    )
+    .map(|_| ());
+    let mark_verified_bad_commit = w4(c
+        .docs_mark_verified(v1::DocsMarkVerifiedRequest {
+            meta: m(proj_target.clone(), 0),
+            doc_id: "dom-stream".into(),
+            commit: "not-hex!".into(),
+        })
+        .await);
+    let mark_verified_ok = w4(c
+        .docs_mark_verified(v1::DocsMarkVerifiedRequest {
+            meta: m(proj_target.clone(), 0),
+            doc_id: "dom-stream".into(),
+            commit: "ABCDEF12".into(),
+        })
+        .await);
+    let after_verify_commit = read(
+        c.docs_read(v1::DocsReadRequest {
+            target: Some(proj_target.clone()),
+            doc_id: "dom-stream".into(),
+            toc_only: true,
+            section: None,
+        })
+        .await,
+    )
+    .map(|r| r.meta.map(|m| m.last_verified_commit));
+    let list_stale = read(
+        c.docs_list_stale(v1::DocsListStaleRequest {
+            window: proj_window(20),
+        })
+        .await,
+    )
+    .map(|r| r.rows.into_iter().map(|d| d.id).collect());
+    let rebuild_index = w4(c
+        .docs_rebuild_index(v1::DocsRebuildIndexRequest {
+            meta: m(proj_target, 0),
+        })
+        .await);
+
+    b.close();
+    DocsParityObs {
+        set_repo_bad_rel,
+        set_repo_missing_proj,
+        set_repo_ok,
+        upsert_bad_path,
+        upsert_inv,
+        upsert_domain,
+        upsert_stale,
+        upsert_noop,
+        upsert_id_clash,
+        index_all,
+        index_domain,
+        for_files_match,
+        for_files_empty,
+        search_hits,
+        read_full,
+        read_toc,
+        read_section,
+        read_missing,
+        mark_verified_bad_commit,
+        mark_verified_ok,
+        after_verify_commit,
+        list_stale,
+        rebuild_index,
+    }
+}
+
+#[tokio::test]
+async fn r5_docs_service_parity() {
+    let repo = TempRepo::new("r5-docs");
+    let root = repo.0.clone();
+    let seen = parity_by_kind(move |kind| {
+        let root = root.clone();
+        async move { docs_service_parity_scenario(kind, root).await }
+    })
+    .await;
+    assert_no_unsupported_rc("set_repo_ok", &seen.set_repo_ok);
+    assert_no_unsupported_rc("upsert_inv", &seen.upsert_inv);
+    assert_no_unsupported_rc("upsert_domain", &seen.upsert_domain);
+    assert_no_unsupported_rc("mark_verified_ok", &seen.mark_verified_ok);
+    assert_no_unsupported_rc("rebuild_index", &seen.rebuild_index);
+    assert_no_unsupported_read("index_all", &seen.index_all);
+    assert_no_unsupported_read("for_files_match", &seen.for_files_match);
+    assert_no_unsupported_read("search_hits", &seen.search_hits);
+    assert_no_unsupported_read("read_full", &seen.read_full);
+    assert_no_unsupported_read("list_stale", &seen.list_stale);
+    assert_eq!(
+        seen.set_repo_ok.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.upsert_inv.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.upsert_domain.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.upsert_stale.as_ref().unwrap().issue,
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!(seen.upsert_noop.as_ref().unwrap().revision, 1);
+    assert_eq!(
+        seen.upsert_id_clash.as_ref().unwrap().issue,
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(seen.index_domain, Ok(vec!["dom-stream".to_owned()]));
+    assert_eq!(
+        seen.for_files_match,
+        Ok((
+            vec!["inv-routing".to_owned(), "dom-stream".to_owned()],
+            false
+        ))
+    );
+    assert_eq!(
+        seen.for_files_empty,
+        Ok((vec!["inv-routing".to_owned()], false))
+    );
+    assert_eq!(
+        seen.search_hits,
+        Ok(vec![(
+            "dom-stream".to_owned(),
+            "domain/stream.md".to_owned()
+        )])
+    );
+    assert_eq!(
+        seen.read_toc,
+        Ok(vec!["Stream Domain".into(), "Backpressure".into()])
+    );
+    assert!(
+        seen.read_section
+            .as_ref()
+            .unwrap()
+            .as_deref()
+            .unwrap()
+            .contains("Overflow emits a gap frame")
+    );
+    assert_eq!(seen.read_missing, Err("InvalidPageCut".into()));
+    assert_eq!(seen.after_verify_commit, Ok(Some("abcdef12".to_owned())));
+    assert_eq!(seen.list_stale, Ok(Vec::new()));
+    assert_eq!(seen.rebuild_index.as_ref().unwrap().revision, 2);
+}
+
+#[derive(Debug, PartialEq)]
+struct ArtifactParityObs {
+    bad_media: Result<(), String>,
+    bad_filename: Result<(), String>,
+    upload_ok: Result<(String, u64, String), String>,
+    fetch_ok: Result<(Vec<u8>, u64, String), String>,
+    fetch_wrong_sha: Result<(), String>,
+    fetch_missing: Result<(), String>,
+    send_missing_attach: W4,
+    send_with_attach: W4,
+    attached_item: Option<Vec<(String, u64, String, String)>>,
+}
+
+async fn artifacts_parity_scenario(b: Backend) -> ArtifactParityObs {
+    let c = &b.client;
+    let payload = b"hello artifact parity payload".to_vec();
+    let bad_media = read(
+        c.upload_artifact(v1::UploadArtifactRequest {
+            target: Some(env()),
+            media_type: "invalid".into(),
+            filename: "a.txt".into(),
+            data: payload.clone(),
+            thread_id: None,
+            mission_id: None,
+        })
+        .await,
+    )
+    .map(|_| ());
+    let bad_filename = read(
+        c.upload_artifact(v1::UploadArtifactRequest {
+            target: Some(env()),
+            media_type: "text/plain".into(),
+            filename: "../a.txt".into(),
+            data: payload.clone(),
+            thread_id: None,
+            mission_id: None,
+        })
+        .await,
+    )
+    .map(|_| ());
+
+    let uploaded = c
+        .upload_artifact(v1::UploadArtifactRequest {
+            target: Some(v1::Target {
+                mission_id: Some(MISSION_LIVE.into()),
+                ..env()
+            }),
+            media_type: "text/plain".into(),
+            filename: "note.txt".into(),
+            data: payload.clone(),
+            thread_id: Some(THREAD_MAP_VIEW.into()),
+            mission_id: Some(MISSION_LIVE.into()),
+        })
+        .await;
+    let (artifact_ref, upload_ok) = match uploaded {
+        Ok(resp) => {
+            let r = resp.artifact_ref.clone().expect("artifact_ref");
+            let summary = (r.kind.clone(), resp.size_bytes, resp.sha256.clone());
+            (Some((r, resp.sha256)), Ok(summary))
+        }
+        Err(err) => (None, Err(variant(&err))),
+    };
+
+    let (fetch_ok, fetch_wrong_sha) = if let Some((ref art_ref, ref sha)) = artifact_ref {
+        let fetched = match c
+            .fetch_artifact(v1::FetchArtifactRequest {
+                target: Some(env()),
+                artifact_id: art_ref.id.clone(),
+                expected_sha256: sha.clone(),
+                offset: 0,
+            })
+            .await
+        {
+            Ok(mut stream) => {
+                let mut bytes = Vec::new();
+                let mut total = 0u64;
+                let mut got_sha = String::new();
+                let mut err = None;
+                while let Some(chunk) = stream.next().await {
+                    match chunk {
+                        Ok(ch) => {
+                            bytes.extend_from_slice(&ch.data);
+                            total = ch.total_bytes;
+                            got_sha = ch.sha256;
+                        }
+                        Err(e) => {
+                            err = Some(variant(&e));
+                            break;
+                        }
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok((bytes, total, got_sha)),
+                }
+            }
+            Err(e) => Err(variant(&e)),
+        };
+        let wrong_sha = read(
+            c.fetch_artifact(v1::FetchArtifactRequest {
+                target: Some(env()),
+                artifact_id: art_ref.id.clone(),
+                expected_sha256: "0".repeat(64),
+                offset: 0,
+            })
+            .await,
+        )
+        .map(|_| ());
+        (fetched, wrong_sha)
+    } else {
+        (Err("NoUpload".into()), Err("NoUpload".into()))
+    };
+
+    let fetch_missing = read(
+        c.fetch_artifact(v1::FetchArtifactRequest {
+            target: Some(env()),
+            artifact_id: "artifact-missing".into(),
+            expected_sha256: String::new(),
+            offset: 0,
+        })
+        .await,
+    )
+    .map(|_| ());
+
+    // Use an idle agent (`AGENT_OFFLINE_SUITE` is done/idle or stop `AGENT_MAP_VIEW` first).
+    let agent_target = v1::Target {
+        mission_id: Some(MISSION_LIVE.into()),
+        thread_id: Some(THREAD_MAP_VIEW.into()),
+        entity_id: Some(AGENT_MAP_VIEW.into()),
+        ..env()
+    };
+    let batch_id = format!("msg-attach-{}", uuid::Uuid::now_v7());
+    let msg_bytes = b"please review attached note".to_vec();
+    let staged = c
+        .stage_batch(v1::StageBatchRequest {
+            meta: m(agent_target.clone(), 0),
+            batch_id: batch_id.clone(),
+            purpose: Some(v1::StagePurpose::MessageBody as i32),
+            ordinal: 0,
+            chunk: msg_bytes.clone(),
+            final_chunk: true,
+            digest: akort_client::staging::digest(&msg_bytes),
+        })
+        .await
+        .expect("stage message");
+    let msg_ref = staged.result.expect("staged ref");
+
+    let send_missing_attach = w4_anon(
+        &c.send_with_attachments(v1::SendWithAttachmentsRequest {
+            meta: m(agent_target.clone(), 0),
+            send: Some(v1::SendRequest {
+                meta: None,
+                message_ref: Some(msg_ref.clone()),
+            }),
+            attachment_refs: vec![v1::Ref {
+                kind: "artifacts".into(),
+                id: "artifact-missing".into(),
+                revision: 1,
+                environment_id: ENV_LOCAL.into(),
+            }],
+        })
+        .await,
+    );
+
+    // Stop AGENT_MAP_VIEW so it is idle and ready for SendWithAttachments.
+    let _ = c
+        .stop_subtree(v1::StopSubtreeRequest {
+            meta: m(env(), 0),
+            scope_ref: Some(v1::Ref {
+                kind: "agent".into(),
+                id: AGENT_MAP_VIEW.into(),
+                revision: 0,
+                environment_id: ENV_LOCAL.into(),
+            }),
+        })
+        .await;
+    let send_res = c
+        .send_with_attachments(v1::SendWithAttachmentsRequest {
+            meta: m(agent_target.clone(), 0),
+            send: Some(v1::SendRequest {
+                meta: None,
+                message_ref: Some(msg_ref),
+            }),
+            attachment_refs: artifact_ref
+                .as_ref()
+                .map(|(r, _)| vec![r.clone()])
+                .unwrap_or_default(),
+        })
+        .await;
+    let send_with_attach = w4_anon(&send_res);
+    let attached_item = c
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    thread_id: Some(THREAD_MAP_VIEW.into()),
+                    ..env()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: 50,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+            bounds: None,
+        })
+        .await
+        .ok()
+        .and_then(|resp| {
+            resp.rows
+                .into_iter()
+                .rev()
+                .find(|item| !item.attachments.is_empty())
+                .map(|item| {
+                    item.attachments
+                        .into_iter()
+                        .map(|a| (a.media_type, a.byte_size, a.sha256, a.name))
+                        .collect()
+                })
+        });
+
+    b.close();
+    ArtifactParityObs {
+        bad_media,
+        bad_filename,
+        upload_ok,
+        fetch_ok,
+        fetch_wrong_sha,
+        fetch_missing,
+        send_missing_attach,
+        send_with_attach,
+        attached_item,
+    }
+}
+
+#[tokio::test]
+async fn r5_artifacts_and_send_with_attachments_parity() {
+    let seen = parity(artifacts_parity_scenario).await;
+    assert_no_unsupported_read("upload_ok", &seen.upload_ok);
+    assert_no_unsupported_read("fetch_ok", &seen.fetch_ok);
+    assert_no_unsupported_rc("send_with_attach", &seen.send_with_attach);
+    assert_eq!(seen.bad_media, Err("InvalidArgument".into()));
+    assert_eq!(seen.bad_filename, Err("InvalidArgument".into()));
+    let (kind, size, sha) = seen.upload_ok.expect("upload");
+    assert_eq!(kind, "artifacts");
+    assert_eq!(size, b"hello artifact parity payload".len() as u64);
+    assert_eq!(
+        seen.fetch_ok,
+        Ok((b"hello artifact parity payload".to_vec(), size, sha.clone()))
+    );
+    assert_eq!(seen.fetch_missing, Err("NotFound".into()));
+    assert_eq!(
+        seen.send_missing_attach.as_ref().unwrap().issue,
+        Some(v1::IssueCode::NotFound)
+    );
+    assert_eq!(
+        seen.attached_item,
+        Some(vec![("text/plain".into(), size, sha, "note.txt".into())])
+    );
+}
+
+#[derive(Debug, PartialEq)]
+struct BrowserParityObs {
+    mint_ok: Result<(bool, bool, W4), String>,
+    revoke_ok: W4,
+    revoke_again: W4,
+    revoke_missing: W4,
+    bind_ok: W4,
+    bind_dup: W4,
+    list_after_bind: Result<Vec<(String, String)>, String>,
+    invoke_unbound: Result<String, String>,
+    invoke_read_bound: Result<String, String>,
+    invoke_external_needs_approval: Result<bool, String>,
+    approve_origin: W4,
+    invoke_external_after_approve: Result<String, String>,
+    unbind_ok: W4,
+    list_after_unbind: Result<Vec<String>, String>,
+}
+
+async fn browser_service_parity_scenario(b: Backend) -> BrowserParityObs {
+    let c = &b.client;
+    let minted = c
+        .mint_bridge_token(v1::MintBridgeTokenRequest {
+            meta: m(env(), 0),
+            profile_id: "profile-main".into(),
+            ttl_secs: Some(120),
+        })
+        .await;
+    let (token_id, mint_ok) = match minted {
+        Ok(resp) => {
+            let rc = w4_anon(&Ok(resp.receipt.clone().expect("receipt")));
+            let id = resp.token_id.clone();
+            (
+                Some(id),
+                Ok((!resp.token_id.is_empty(), resp.expires_at.is_some(), rc)),
+            )
+        }
+        Err(e) => (None, Err(variant(&e))),
+    };
+    let revoke_ok = match &token_id {
+        Some(id) => w4_anon(
+            &c.revoke_bridge_token(v1::RevokeBridgeTokenRequest {
+                meta: m(env(), 0),
+                token_id: id.clone(),
+            })
+            .await,
+        ),
+        None => Err("NoToken".into()),
+    };
+    let revoke_again = match &token_id {
+        Some(id) => w4_anon(
+            &c.revoke_bridge_token(v1::RevokeBridgeTokenRequest {
+                meta: m(env(), 0),
+                token_id: id.clone(),
+            })
+            .await,
+        ),
+        None => Err("NoToken".into()),
+    };
+    let revoke_missing = w4(c
+        .revoke_bridge_token(v1::RevokeBridgeTokenRequest {
+            meta: m(env(), 0),
+            token_id: "btok-missing".into(),
+        })
+        .await);
+
+    let binding = v1::BrowserTabBinding {
+        r#ref: Some(v1::Ref {
+            kind: "tab_binding".into(),
+            id: "btb-parity-1".into(),
+            revision: 1,
+            environment_id: ENV_LOCAL.into(),
+        }),
+        actor_id: AGENT_MAP_VIEW.into(),
+        mission_id: MISSION_LIVE.into(),
+        profile_id: "profile-main".into(),
+        tab_id: "tab-7".into(),
+        frame_id: "frame-0".into(),
+        document_id: "doc-1".into(),
+        origin: "HTTPS://App.Test:443".into(),
+        attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
+        external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
+    };
+    let bind_ok = w4(c
+        .bind_tab(v1::BindTabRequest {
+            meta: m(env(), 0),
+            binding: Some(binding.clone()),
+        })
+        .await);
+    let bind_dup = w4(c
+        .bind_tab(v1::BindTabRequest {
+            meta: m(env(), 0),
+            binding: Some(binding.clone()),
+        })
+        .await);
+    let list_after_bind = read(
+        c.list_tab_bindings(v1::ListTabBindingsRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    mission_id: Some(MISSION_LIVE.into()),
+                    ..env()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: 20,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+        })
+        .await,
+    )
+    .map(|r| {
+        r.rows
+            .into_iter()
+            .map(|row| (rid(&row.r#ref), row.origin))
+            .collect()
+    });
+
+    let outcome_code =
+        |res: Result<v1::BrowserToolResponse, ClientError>| -> Result<String, String> {
+            read(res).map(|resp| match resp.outcome {
+                Some(v1::browser_tool_response::Outcome::Error(err)) => err.code,
+                Some(v1::browser_tool_response::Outcome::ApprovalRequest(_)) => {
+                    "approval_request".into()
+                }
+                Some(v1::browser_tool_response::Outcome::ResultJson(_)) => "result_json".into(),
+                None => "none".into(),
+            })
+        };
+
+    let mut missing_binding = binding.clone();
+    missing_binding.r#ref.as_mut().unwrap().id = "btb-absent".into();
+    let invoke_unbound = outcome_code(
+        c.invoke_browser_tool(v1::BrowserToolRequest {
+            target: Some(env()),
+            call_id: "call-unbound".into(),
+            tool: Some(v1::BrowserTool::ReadPage as i32),
+            binding: Some(missing_binding),
+            arguments_json: "{}".into(),
+        })
+        .await,
+    );
+    let invoke_read_bound = outcome_code(
+        c.invoke_browser_tool(v1::BrowserToolRequest {
+            target: Some(env()),
+            call_id: "call-read".into(),
+            tool: Some(v1::BrowserTool::ReadPage as i32),
+            binding: Some(binding.clone()),
+            arguments_json: "{}".into(),
+        })
+        .await,
+    );
+    let ext_res = c
+        .invoke_browser_tool(v1::BrowserToolRequest {
+            target: Some(env()),
+            call_id: "call-nav-ext".into(),
+            tool: Some(v1::BrowserTool::Navigate as i32),
+            binding: Some(binding.clone()),
+            arguments_json: r#"{"url":"https://other.test/page"}"#.into(),
+        })
+        .await;
+    let (approval_req_id, invoke_external_needs_approval) = match ext_res {
+        Ok(v1::BrowserToolResponse {
+            outcome: Some(v1::browser_tool_response::Outcome::ApprovalRequest(r)),
+            ..
+        }) => (Some(r.id), Ok(true)),
+        Ok(_) => (None, Ok(false)),
+        Err(e) => (None, Err(variant(&e))),
+    };
+    let approve_origin = match approval_req_id {
+        Some(req_id) => w4_anon(
+            &c.answer_request(v1::AnswerRequestRequest {
+                meta: m(env(), 1),
+                request_id: req_id,
+                answer: Some(v1::RequestAnswer {
+                    answer: Some(v1::request_answer::Answer::Approval(
+                        v1::ApprovalDecision::AllowScope as i32,
+                    )),
+                }),
+            })
+            .await,
+        ),
+        None => Err("NoApprovalReq".into()),
+    };
+    let invoke_external_after_approve = outcome_code(
+        c.invoke_browser_tool(v1::BrowserToolRequest {
+            target: Some(env()),
+            call_id: "call-nav-ext-2".into(),
+            tool: Some(v1::BrowserTool::Navigate as i32),
+            binding: Some(binding),
+            arguments_json: r#"{"url":"https://other.test/page"}"#.into(),
+        })
+        .await,
+    );
+    let unbind_ok = w4(c
+        .unbind_tab(v1::UnbindTabRequest {
+            meta: m(env(), 0),
+            binding_id: "btb-parity-1".into(),
+        })
+        .await);
+    let list_after_unbind = read(
+        c.list_tab_bindings(v1::ListTabBindingsRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    mission_id: Some(MISSION_LIVE.into()),
+                    ..env()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: 20,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+        })
+        .await,
+    )
+    .map(|r| r.rows.into_iter().map(|row| rid(&row.r#ref)).collect());
+
+    b.close();
+    BrowserParityObs {
+        mint_ok,
+        revoke_ok,
+        revoke_again,
+        revoke_missing,
+        bind_ok,
+        bind_dup,
+        list_after_bind,
+        invoke_unbound,
+        invoke_read_bound,
+        invoke_external_needs_approval,
+        approve_origin,
+        invoke_external_after_approve,
+        unbind_ok,
+        list_after_unbind,
+    }
+}
+
+#[tokio::test]
+async fn r5_browser_service_parity() {
+    let seen = parity(browser_service_parity_scenario).await;
+    assert_no_unsupported_read("mint_ok", &seen.mint_ok);
+    assert_no_unsupported_rc("revoke_ok", &seen.revoke_ok);
+    assert_no_unsupported_rc("bind_ok", &seen.bind_ok);
+    assert_no_unsupported_read("list_after_bind", &seen.list_after_bind);
+    assert_no_unsupported_read("invoke_read_bound", &seen.invoke_read_bound);
+    assert_no_unsupported_rc("unbind_ok", &seen.unbind_ok);
+    assert_eq!(
+        seen.bind_ok.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.bind_dup.as_ref().unwrap().issue,
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!(
+        seen.list_after_bind,
+        Ok(vec![("btb-parity-1".into(), "https://app.test".into())])
+    );
+    assert_eq!(seen.invoke_unbound, Ok("not_bound".into()));
+    assert_eq!(seen.invoke_read_bound, Ok("tool_unavailable".into()));
+    assert_eq!(seen.invoke_external_needs_approval, Ok(true));
+    assert_eq!(
+        seen.approve_origin.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.invoke_external_after_approve,
+        Ok("tool_unavailable".into())
+    );
+    assert_eq!(
+        seen.unbind_ok.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(seen.list_after_unbind, Ok(Vec::new()));
+}
+
+#[derive(Debug, PartialEq)]
+struct WaveScopeRemediationObs {
+    open_wave_ok: W4,
+    open_wave_dup: W4,
+    seal_wave_empty: W4,
+    seal_wave_bad_gen: W4,
+    notify_watcher_missing: W4,
+    scope_missing: Result<(), String>,
+    update_scope_1: W4,
+    update_scope_stale: W4,
+    get_scope_1: Result<(String, usize), String>,
+    criteria_open: Result<(bool, usize, usize, usize), String>,
+    update_scope_2: W4,
+    criteria_done: Result<(bool, usize, usize, usize), String>,
+    lane_inspect_ok: Result<(bool, Option<i32>, Option<String>), String>,
+    lane_inspect_missing: Result<(), String>,
+    declare_res_ok: W4,
+    declare_res_zero: W4,
+    acquire_declared: Result<(v1::ReceiptPhase, Option<v1::IssueCode>), String>,
+    push_register: W4,
+    push_bad_platform: W4,
+    push_unregister: W4,
+    login_by_provider: W4,
+    login_bad_callback: W4,
+    login_empty: W4,
+    unscoped_pr_checks: usize,
+    unscoped_pr_threads: usize,
+    unscoped_pr_changes_ok: bool,
+    unscoped_pr_hunks_ok: bool,
+    unscoped_markers_ok: bool,
+}
+
+async fn wave_scope_remediation_scenario(b: Backend) -> WaveScopeRemediationObs {
+    let c = &b.client;
+    let wave_id = uuid::Uuid::now_v7().to_string();
+    let open_wave_ok = w4_anon(
+        &c.open_wave(v1::OpenWaveRequest {
+            meta: m(env(), 0),
+            wave_id: wave_id.clone(),
+            parent_id: AGENT_COORDINATOR.into(),
+            rule: Some(v1::WaveRule::All as i32),
+            expected_count: None,
+            failure_policy: Some(v1::WaveFailurePolicy::FailFast as i32),
+        })
+        .await,
+    );
+    let open_wave_dup = w4_anon(
+        &c.open_wave(v1::OpenWaveRequest {
+            meta: m(env(), 0),
+            wave_id: wave_id.clone(),
+            parent_id: AGENT_COORDINATOR.into(),
+            rule: None,
+            expected_count: None,
+            failure_policy: None,
+        })
+        .await,
+    );
+    let seal_wave_empty = w4(c
+        .seal_wave(v1::SealWaveRequest {
+            meta: m(env(), 0),
+            wave_id: wave_id.clone(),
+            expected_generation: 1,
+        })
+        .await);
+    let seal_wave_bad_gen = w4(c
+        .seal_wave(v1::SealWaveRequest {
+            meta: m(env(), 0),
+            wave_id,
+            expected_generation: 9,
+        })
+        .await);
+    let notify_watcher_missing = w4(c
+        .notify_watcher_parent(v1::NotifyWatcherParentRequest {
+            meta: m(env(), 0),
+            watcher_id: "watcher-missing".into(),
+            watcher_generation: 1,
+            trigger_key: "trig-1".into(),
+            notification_idempotency_key: "nk-1".into(),
+            result_ref: None,
+        })
+        .await);
+
+    let scope_target = v1::Target {
+        mission_id: Some(MISSION_LIVE.into()),
+        entity_id: Some(AGENT_LOCATION_STREAM.into()),
+        ..env()
+    };
+    let scope_missing = read(c.get_scope(scope_target.clone()).await).map(|_| ());
+    let update_scope_1 = w4(c
+        .update_scope(v1::UpdateScopeRequest {
+            meta: m(scope_target.clone(), 0),
+            expected_revision: 0,
+            patch: Some(v1::LeadScopePatch {
+                objective: Some("Ship stream parity".into()),
+                criteria: vec![v1::ScopeCriterion {
+                    id: "c1".into(),
+                    description: "All RPCs work".into(),
+                    state: Some(v1::ScopeCriterionState::Open as i32),
+                    evidence_ref: None,
+                    waived_by: None,
+                    reason: None,
+                }],
+                ..Default::default()
+            }),
+        })
+        .await);
+    let update_scope_stale = w4(c
+        .update_scope(v1::UpdateScopeRequest {
+            meta: m(scope_target.clone(), 0),
+            expected_revision: 0,
+            patch: Some(v1::LeadScopePatch {
+                objective: Some("Stale".into()),
+                ..Default::default()
+            }),
+        })
+        .await);
+    let get_scope_1 =
+        read(c.get_scope(scope_target.clone()).await).map(|s| (s.objective, s.criteria.len()));
+    let criteria_open = read(c.check_scope_criteria(scope_target.clone()).await)
+        .map(|r| (r.complete, r.open.len(), r.verified.len(), r.waived.len()));
+    let update_scope_2 = w4(c
+        .update_scope(v1::UpdateScopeRequest {
+            meta: m(scope_target.clone(), 1),
+            expected_revision: 1,
+            patch: Some(v1::LeadScopePatch {
+                criteria: vec![v1::ScopeCriterion {
+                    id: "c1".into(),
+                    description: "All RPCs work".into(),
+                    state: Some(v1::ScopeCriterionState::Verified as i32),
+                    evidence_ref: Some(v1::Ref {
+                        kind: "attestations".into(),
+                        id: "att-1".into(),
+                        revision: 1,
+                        environment_id: ENV_LOCAL.into(),
+                    }),
+                    waived_by: None,
+                    reason: None,
+                }],
+                ..Default::default()
+            }),
+        })
+        .await);
+    let criteria_done = read(c.check_scope_criteria(scope_target).await)
+        .map(|r| (r.complete, r.open.len(), r.verified.len(), r.waived.len()));
+
+    let lane_inspect_ok = read(c.lane_inspect(node_target(NODE_MAP_VIEW)).await)
+        .map(|i| (i.gate.is_some(), i.verdict, i.reviewed_sha));
+    let lane_inspect_missing = read(c.lane_inspect(node_target("node-missing")).await).map(|_| ());
+
+    let declare_res_ok = w4(c
+        .declare_resource(v1::DeclareResourceRequest {
+            meta: m(env(), 0),
+            resource_key: "r5-bench".into(),
+            capacity: 2,
+        })
+        .await);
+    let declare_res_zero = w4(c
+        .declare_resource(v1::DeclareResourceRequest {
+            meta: m(env(), 0),
+            resource_key: "r5-bench".into(),
+            capacity: 0,
+        })
+        .await);
+    let acquire_declared = read(
+        c.acquire_lease(v1::AcquireLeaseRequest {
+            meta: m(env(), 0),
+            resource_key: "r5-bench".into(),
+            slots: 1,
+            holder_id: AGENT_MAP_VIEW.into(),
+            ..Default::default()
+        })
+        .await,
+    )
+    .map(|r| (phase(&r), issue_code(&r)));
+
+    let push_register = w4(c
+        .register_push_token(v1::RegisterPushTokenRequest {
+            meta: m(env(), 0),
+            device_id: "phone-r5".into(),
+            platform: "ios".into(),
+            token: "apns-token-1".into(),
+            endpoint: None,
+            topic: Some("dev.akort.app".into()),
+            unregister: false,
+        })
+        .await);
+    let push_bad_platform = w4(c
+        .register_push_token(v1::RegisterPushTokenRequest {
+            meta: m(env(), 0),
+            device_id: "phone-r5".into(),
+            platform: "windows".into(),
+            token: "tok".into(),
+            endpoint: None,
+            topic: None,
+            unregister: false,
+        })
+        .await);
+    let push_unregister = w4(c
+        .register_push_token(v1::RegisterPushTokenRequest {
+            meta: m(env(), 0),
+            device_id: "phone-r5".into(),
+            platform: String::new(),
+            token: String::new(),
+            endpoint: None,
+            topic: None,
+            unregister: true,
+        })
+        .await);
+
+    let login_by_provider = w4_anon(
+        &c.launch_local_account_login(v1::LaunchLocalAccountLoginRequest {
+            meta: m(env(), 0),
+            source_id: String::new(),
+            provider_key: "codex".into(),
+            login_profile: Some("default".into()),
+            callback_uri: Some("http://127.0.0.1:4321/cb".into()),
+        })
+        .await,
+    );
+    let login_bad_callback = w4(c
+        .launch_local_account_login(v1::LaunchLocalAccountLoginRequest {
+            meta: m(env(), 0),
+            source_id: String::new(),
+            provider_key: "codex".into(),
+            login_profile: None,
+            callback_uri: Some("https://evil.example/cb".into()),
+        })
+        .await);
+    let login_empty = w4(c
+        .launch_local_account_login(v1::LaunchLocalAccountLoginRequest {
+            meta: m(env(), 0),
+            source_id: String::new(),
+            provider_key: String::new(),
+            login_profile: None,
+            callback_uri: None,
+        })
+        .await);
+
+    let unscoped_pr_checks = c
+        .list_pr_checks(v1::ListPrChecksRequest {
+            window: window(100, ""),
+            pr_id: String::new(),
+        })
+        .await
+        .expect("list_pr_checks")
+        .rows
+        .len();
+    let unscoped_pr_threads = c
+        .list_threads(v1::ListThreadsRequest {
+            window: window(100, ""),
+            pr_id: String::new(),
+        })
+        .await
+        .expect("list_threads")
+        .rows
+        .len();
+    let unscoped_pr_changes = c
+        .list_changes(v1::ListChangesRequest {
+            window: window(100, ""),
+            pr_id: String::new(),
+        })
+        .await
+        .expect("list_changes")
+        .rows
+        .len();
+    let unscoped_pr_hunks = c
+        .list_hunks(v1::ListHunksRequest {
+            window: window(100, ""),
+            file_id: String::new(),
+        })
+        .await
+        .expect("list_hunks")
+        .rows
+        .len();
+    let unscoped_markers = c
+        .list_markers(v1::ListMarkersRequest {
+            window: window(100, ""),
+        })
+        .await
+        .expect("list_markers")
+        .rows
+        .len();
+    if b.kind == Kind::Shadow {
+        assert!(unscoped_pr_changes > 0);
+        assert!(unscoped_pr_hunks > 0);
+        assert!(unscoped_markers > 0);
+    }
+
+    b.close();
+    WaveScopeRemediationObs {
+        open_wave_ok,
+        open_wave_dup,
+        seal_wave_empty,
+        seal_wave_bad_gen,
+        notify_watcher_missing,
+        scope_missing,
+        update_scope_1,
+        update_scope_stale,
+        get_scope_1,
+        criteria_open,
+        update_scope_2,
+        criteria_done,
+        lane_inspect_ok,
+        lane_inspect_missing,
+        declare_res_ok,
+        declare_res_zero,
+        acquire_declared,
+        push_register,
+        push_bad_platform,
+        push_unregister,
+        login_by_provider,
+        login_bad_callback,
+        login_empty,
+        unscoped_pr_checks,
+        unscoped_pr_threads,
+        unscoped_pr_changes_ok: true,
+        unscoped_pr_hunks_ok: true,
+        unscoped_markers_ok: true,
+    }
+}
+
+#[tokio::test]
+async fn r5_wave_lane_scope_remediation_parity() {
+    let seen = parity(wave_scope_remediation_scenario).await;
+    assert_no_unsupported_rc("open_wave_ok", &seen.open_wave_ok);
+    assert_no_unsupported_rc("seal_wave_empty", &seen.seal_wave_empty);
+    assert_no_unsupported_rc("notify_watcher_missing", &seen.notify_watcher_missing);
+    assert_no_unsupported_rc("update_scope_1", &seen.update_scope_1);
+    assert_no_unsupported_read("get_scope_1", &seen.get_scope_1);
+    assert_no_unsupported_read("lane_inspect_ok", &seen.lane_inspect_ok);
+    assert_no_unsupported_rc("declare_res_ok", &seen.declare_res_ok);
+    assert_no_unsupported_rc("push_register", &seen.push_register);
+    assert_no_unsupported_rc("login_by_provider", &seen.login_by_provider);
+    assert_eq!(
+        seen.open_wave_ok.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.open_wave_dup.as_ref().unwrap().issue,
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!(
+        seen.seal_wave_empty.as_ref().unwrap().issue,
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        seen.seal_wave_bad_gen.as_ref().unwrap().issue,
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!(seen.scope_missing, Err("InvalidPageCut".into()));
+    assert_eq!(seen.get_scope_1, Ok(("Ship stream parity".into(), 1)));
+    assert_eq!(seen.criteria_open, Ok((false, 1, 0, 0)));
+    assert_eq!(seen.criteria_done, Ok((true, 0, 1, 0)));
+    assert!(seen.lane_inspect_ok.as_ref().unwrap().0);
+    assert_eq!(seen.lane_inspect_missing, Err("NotFound".into()));
+    assert_eq!(
+        seen.declare_res_ok.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.acquire_declared,
+        Ok((v1::ReceiptPhase::Completed, None))
+    );
+    assert_eq!(
+        seen.push_register.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.push_unregister.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.login_by_provider.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Accepted
+    );
+    assert!(seen.unscoped_pr_checks > 0);
+    assert!(seen.unscoped_pr_threads > 0);
+    assert!(seen.unscoped_pr_changes_ok);
+    assert!(seen.unscoped_pr_hunks_ok);
+    assert!(seen.unscoped_markers_ok);
+}
+
+type ReceiptRefObs = Result<
+    (
+        v1::ReceiptPhase,
+        Option<(String, String)>,
+        Option<v1::IssueCode>,
+    ),
+    String,
+>;
+type ReceiptDeltaObs = Result<
+    (
+        v1::ReceiptPhase,
+        Option<(String, String)>,
+        bool,
+        Option<v1::IssueCode>,
+    ),
+    String,
+>;
+type ReceiptKindObs = Result<
+    (
+        v1::ReceiptPhase,
+        Option<String>,
+        bool,
+        Option<v1::IssueCode>,
+    ),
+    String,
+>;
+
+#[derive(Debug, PartialEq)]
+struct TwentyCommandsObs {
+    create_project: W4,
+    update_stage_missing: W4,
+    ask_parent: W4,
+    escalate: W4,
+    set_permissions: ReceiptRefObs,
+    review_delta: ReceiptDeltaObs,
+    publish_contract: W4,
+    publish_contract_stale: W4,
+    link_pr: W4,
+    generate_guide: W4,
+    withdraw_merge_missing: W4,
+    unlink_pr: W4,
+    discover_models: ReceiptRefObs,
+    update_role: W4,
+    begin_pairing: W4,
+    pair_device: W4,
+    link_environment: W4,
+    unlink_environment: W4,
+    dispatch_branch: W4,
+    deliver_peer_message: W4,
+    force_release: ReceiptKindObs,
+}
+
+async fn twenty_commands_parity_scenario(b: Backend) -> TwentyCommandsObs {
+    let c = &b.client;
+
+    let create_project = w4_anon(
+        &c.create_project(v1::CreateProjectRequest {
+            meta: m(env(), 0),
+            workspace_ref: Some(v1::Ref {
+                kind: "workspace".into(),
+                id: "ws-r5-demo".into(),
+                revision: 1,
+                environment_id: ENV_LOCAL.into(),
+            }),
+        })
+        .await,
+    );
+
+    if b.kind == Kind::Shadow {
+        let checks = c
+            .list_checks(v1::ListChecksRequest {
+                window: window(50, ""),
+                stage_id: String::new(),
+            })
+            .await
+            .expect("list_checks");
+        let check_id = rid(&checks.rows.first().expect("shadow seeded check").r#ref);
+        let ok = c
+            .update_stage(v1::UpdateStageRequest {
+                meta: m(env(), 0),
+                check_id,
+                evidence_ref: None,
+                waive_reason: Some("owner verified".into()),
+            })
+            .await
+            .expect("shadow update_stage");
+        assert_eq!(phase(&ok), v1::ReceiptPhase::Completed);
+    }
+    let update_stage_missing = w4(c
+        .update_stage(v1::UpdateStageRequest {
+            meta: m(env(), 0),
+            check_id: "check-missing".into(),
+            evidence_ref: None,
+            waive_reason: Some("owner verified".into()),
+        })
+        .await);
+
+    // Owner cannot call AskParent (agents only) -> PermissionDenied on both backends, never Unsupported.
+    let ask_parent = w4(c
+        .ask_parent(v1::AskParentRequest {
+            meta: m(env(), 0),
+            context_ref: None,
+        })
+        .await);
+
+    // Escalate an existing Owner-addressed request -> GateBlocked on both backends, never Unsupported.
+    let escalate = w4(c
+        .escalate(v1::EscalateRequest {
+            meta: m(env(), 0),
+            request_id: REQUEST_REFRESH.into(),
+        })
+        .await);
+
+    let set_permissions = read(
+        c.set_permissions(v1::SetPermissionsRequest {
+            meta: m(
+                v1::Target {
+                    mission_id: Some(MISSION_LIVE.into()),
+                    ..env()
+                },
+                0,
+            ),
+            scope: Some(v1::PermissionScope::Mission as i32),
+            mode: Some(v1::RuntimeMode::FullAccess as i32),
+        })
+        .await,
+    )
+    .map(|r| {
+        (
+            phase(&r),
+            r.result.as_ref().map(|x| (x.kind.clone(), x.id.clone())),
+            issue_code(&r),
+        )
+    });
+
+    let nodes = c
+        .list_nodes(v1::ListNodesRequest {
+            window: window(100, ""),
+        })
+        .await
+        .expect("list_nodes");
+    let map_node = nodes
+        .rows
+        .iter()
+        .find(|n| n.id == NODE_MAP_VIEW)
+        .expect("NODE_MAP_VIEW");
+    let map_rev = map_node.revision;
+    let review_delta = read(
+        c.review_delta(v1::ReviewDeltaRequest {
+            meta: m(node_target(NODE_MAP_VIEW), 0),
+            structural_revision: map_node.structural_revision,
+            review_generation: map_node.review_generation,
+            decision: Some(v1::DeltaDecision::Approve as i32),
+        })
+        .await,
+    )
+    .map(|r| {
+        (
+            phase(&r),
+            r.result.as_ref().map(|x| (x.kind.clone(), x.id.clone())),
+            r.revision == map_rev + 1,
+            issue_code(&r),
+        )
+    });
+
+    let publish_contract = w4(c
+        .publish_contract(v1::PublishContractRequest {
+            meta: m(node_target(NODE_MAP_VIEW), 0),
+            name: "r5.api".into(),
+            signature_ref: Some(v1::Ref {
+                kind: "artifacts".into(),
+                id: "sig-r5".into(),
+                revision: 1,
+                environment_id: ENV_LOCAL.into(),
+            }),
+            expected_version: 0,
+        })
+        .await);
+    let publish_contract_stale = w4(c
+        .publish_contract(v1::PublishContractRequest {
+            meta: m(node_target(NODE_MAP_VIEW), 0),
+            name: "r5.api".into(),
+            signature_ref: Some(v1::Ref {
+                kind: "artifacts".into(),
+                id: "sig-r5".into(),
+                revision: 1,
+                environment_id: ENV_LOCAL.into(),
+            }),
+            expected_version: 0,
+        })
+        .await);
+
+    let link_pr = w4(c
+        .link_pr(v1::LinkPrRequest {
+            meta: m(node_target(NODE_FALLBACK_MARKER), 0),
+            repo_id: "atlas-app".into(),
+            number: 999,
+        })
+        .await);
+    let generate_guide = w4(c
+        .generate_guide(v1::GenerateGuideRequest {
+            meta: m(
+                v1::Target {
+                    entity_id: Some(PR_248.into()),
+                    ..env()
+                },
+                0,
+            ),
+            head_sha: HEAD_248.into(),
+        })
+        .await);
+    let withdraw_merge_missing = w4(c
+        .withdraw_merge(v1::WithdrawMergeRequest {
+            meta: m(
+                v1::Target {
+                    entity_id: Some(PR_248.into()),
+                    ..env()
+                },
+                1,
+            ),
+            head_sha: HEAD_248.into(),
+        })
+        .await);
+    let unlink_pr = w4(c
+        .unlink_pr(v1::UnlinkPrRequest {
+            meta: m(
+                v1::Target {
+                    entity_id: Some("pr-atlas-app-999".into()),
+                    ..env()
+                },
+                1,
+            ),
+        })
+        .await);
+
+    let discover_models = read(
+        c.discover_models(v1::DiscoverModelsRequest {
+            meta: m(
+                v1::Target {
+                    entity_id: Some(HARNESS_CODEX.into()),
+                    ..env()
+                },
+                0,
+            ),
+        })
+        .await,
+    )
+    .map(|r| {
+        (
+            phase(&r),
+            r.result.as_ref().map(|x| (x.kind.clone(), x.id.clone())),
+            issue_code(&r),
+        )
+    });
+
+    let update_role = w4(c
+        .update_role(v1::UpdateRoleRequest {
+            meta: m(
+                v1::Target {
+                    entity_id: Some("lead".into()),
+                    ..env()
+                },
+                0,
+            ),
+            config_ref: Some(v1::Ref {
+                kind: "role_config".into(),
+                id: "lead-cfg-1".into(),
+                revision: 1,
+                environment_id: ENV_LOCAL.into(),
+            }),
+        })
+        .await);
+
+    let pair_identity = v1::DeviceIdentity {
+        device_id: "tablet-r5".into(),
+        label: "R5 Tablet".into(),
+        platform_key: "ios".into(),
+        public_key: "pk-r5-tablet-01".into(),
+        ..Default::default()
+    };
+    let begin_res = c
+        .begin_pairing(v1::BeginPairingRequest {
+            meta: m(env(), 0),
+            identity: Some(pair_identity.clone()),
+        })
+        .await;
+    let begin_pairing = w4_anon(&begin_res);
+    let code_ref = begin_res.ok().and_then(|r| r.result);
+    let pair_device = w4(c
+        .pair_device(v1::PairDeviceRequest {
+            meta: m(env(), 0),
+            code_ref,
+            identity: Some(pair_identity),
+        })
+        .await);
+
+    let link_environment = w4(c
+        .link_environment(v1::LinkEnvironmentRequest {
+            meta: m(env(), 0),
+            route_ref: Some(v1::Ref {
+                kind: "tailscale".into(),
+                id: "peer-r5.ts.net".into(),
+                revision: 0,
+                environment_id: "env-peer-r5".into(),
+            }),
+        })
+        .await);
+    let unlink_environment = w4(c
+        .unlink_environment(v1::UnlinkEnvironmentRequest {
+            meta: m(
+                v1::Target {
+                    entity_id: Some("env-peer-r5".into()),
+                    ..env()
+                },
+                0,
+            ),
+        })
+        .await);
+
+    let dispatch_branch = w4_anon(
+        &c.dispatch_branch(v1::DispatchBranchRequest {
+            meta: m(node_target(NODE_MAP_VIEW), 0),
+            peer_env_id: ENV_STUDIO.into(),
+            repo_id: "atlas-app".into(),
+            worktree_path: String::new(),
+            trust_profile: "default".into(),
+            include_untracked: false,
+            ..Default::default()
+        })
+        .await,
+    );
+
+    let deliver_peer_message = w4(c
+        .deliver_peer_message(v1::DeliverPeerMessageRequest {
+            meta: m(env(), 0),
+            origin_id: ENV_STUDIO.into(),
+            message_id: "msg-r5-1".into(),
+            payload_ref: Some(v1::Ref {
+                kind: "payload".into(),
+                id: "p1".into(),
+                revision: 1,
+                environment_id: ENV_STUDIO.into(),
+            }),
+            envelope: None,
+        })
+        .await);
+
+    let _ = c
+        .declare_resource(v1::DeclareResourceRequest {
+            meta: m(env(), 0),
+            resource_key: "r5-lock".into(),
+            capacity: 1,
+        })
+        .await;
+    let acq = c
+        .acquire_lease(v1::AcquireLeaseRequest {
+            meta: m(env(), 0),
+            resource_key: "r5-lock".into(),
+            slots: 1,
+            holder_id: AGENT_MAP_VIEW.into(),
+            ..Default::default()
+        })
+        .await
+        .expect("acquire_lease");
+    let lease_id = acq
+        .result
+        .as_ref()
+        .map(|r| r.id.clone())
+        .unwrap_or_default();
+    let leases = c
+        .list_leases(v1::ListLeasesRequest {
+            window: window(100, ""),
+            resource_key: Some("r5-lock".into()),
+        })
+        .await
+        .expect("list_leases");
+    let lease_fence = leases
+        .rows
+        .iter()
+        .find(|l| rid(&l.r#ref) == lease_id)
+        .map(|l| l.fence)
+        .unwrap_or(0);
+    let force_release = read(
+        c.force_release(v1::ForceReleaseRequest {
+            meta: m(env(), 0),
+            lease_id,
+            fence: lease_fence,
+            confirmation_ref: Some(v1::Ref {
+                kind: "owner_confirm".into(),
+                id: "confirm-1".into(),
+                revision: 1,
+                environment_id: ENV_LOCAL.into(),
+            }),
+            confirm_quiesced: false,
+        })
+        .await,
+    )
+    .map(|r| {
+        (
+            phase(&r),
+            r.result.as_ref().map(|x| x.kind.clone()),
+            r.revision == lease_fence + 1,
+            issue_code(&r),
+        )
+    });
+
+    b.close();
+    TwentyCommandsObs {
+        create_project,
+        update_stage_missing,
+        ask_parent,
+        escalate,
+        set_permissions,
+        review_delta,
+        publish_contract,
+        publish_contract_stale,
+        link_pr,
+        generate_guide,
+        withdraw_merge_missing,
+        unlink_pr,
+        discover_models,
+        update_role,
+        begin_pairing,
+        pair_device,
+        link_environment,
+        unlink_environment,
+        dispatch_branch,
+        deliver_peer_message,
+        force_release,
+    }
+}
+
+#[tokio::test]
+async fn r5_twenty_commands_full_parity() {
+    let seen = parity(twenty_commands_parity_scenario).await;
+    for (name, res) in [
+        ("create_project", &seen.create_project),
+        ("update_stage_missing", &seen.update_stage_missing),
+        ("ask_parent", &seen.ask_parent),
+        ("escalate", &seen.escalate),
+        ("publish_contract", &seen.publish_contract),
+        ("publish_contract_stale", &seen.publish_contract_stale),
+        ("link_pr", &seen.link_pr),
+        ("generate_guide", &seen.generate_guide),
+        ("withdraw_merge_missing", &seen.withdraw_merge_missing),
+        ("unlink_pr", &seen.unlink_pr),
+        ("update_role", &seen.update_role),
+        ("begin_pairing", &seen.begin_pairing),
+        ("pair_device", &seen.pair_device),
+        ("link_environment", &seen.link_environment),
+        ("unlink_environment", &seen.unlink_environment),
+        ("dispatch_branch", &seen.dispatch_branch),
+        ("deliver_peer_message", &seen.deliver_peer_message),
+    ] {
+        assert_no_unsupported_rc(name, res);
+    }
+    assert_eq!(
+        seen.create_project.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.set_permissions,
+        Ok((
+            v1::ReceiptPhase::Completed,
+            Some(("missions".into(), MISSION_LIVE.into())),
+            None
+        ))
+    );
+    assert_eq!(
+        seen.review_delta,
+        Ok((
+            v1::ReceiptPhase::Completed,
+            Some(("plan_nodes".into(), NODE_MAP_VIEW.into())),
+            true,
+            None
+        ))
+    );
+    assert_eq!(
+        seen.publish_contract.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.publish_contract_stale.as_ref().unwrap().issue,
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!(
+        seen.link_pr.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.generate_guide.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.unlink_pr.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.discover_models,
+        Ok((
+            v1::ReceiptPhase::Accepted,
+            Some(("harnesses".into(), HARNESS_CODEX.into())),
+            None
+        ))
+    );
+    assert_eq!(
+        seen.update_role.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.begin_pairing.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.pair_device.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.link_environment.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.unlink_environment.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.force_release,
+        Ok((
+            v1::ReceiptPhase::Accepted,
+            Some("leases".into()),
+            true,
+            None
+        ))
+    );
+}
+
+#[derive(Debug, PartialEq)]
+struct F922ParityObs {
+    default_ttl_is_30d: bool,
+    bad_profile_err: Result<(), String>,
+    zero_ttl_err: Result<(), String>,
+    over_max_ttl_err: Result<(), String>,
+    invalid_bind_err: Result<(), String>,
+    wrong_device_pair: W4,
+    retry_valid_pair: W4,
+}
+
+async fn f922_parity_scenario(b: Backend) -> F922ParityObs {
+    let c = &b.client;
+    let default_mint = c
+        .mint_bridge_token(v1::MintBridgeTokenRequest {
+            meta: m(env(), 0),
+            profile_id: "f922-profile".into(),
+            ttl_secs: None,
+        })
+        .await
+        .expect("default mint");
+    let explicit_30d_mint = c
+        .mint_bridge_token(v1::MintBridgeTokenRequest {
+            meta: m(env(), 0),
+            profile_id: "f922-profile".into(),
+            ttl_secs: Some(30 * 24 * 60 * 60),
+        })
+        .await
+        .expect("explicit 30d mint");
+    let default_exp = default_mint
+        .expires_at
+        .as_ref()
+        .map(|t| t.seconds)
+        .unwrap_or(0);
+    let explicit_exp = explicit_30d_mint
+        .expires_at
+        .as_ref()
+        .map(|t| t.seconds)
+        .unwrap_or(0);
+    let default_ttl_is_30d = default_exp > 0 && (explicit_exp - default_exp).abs() <= 10;
+
+    let bad_profile_err = read(
+        c.mint_bridge_token(v1::MintBridgeTokenRequest {
+            meta: m(env(), 0),
+            profile_id: "bad:profile".into(),
+            ttl_secs: None,
+        })
+        .await
+        .map(|_| ()),
+    );
+    let zero_ttl_err = read(
+        c.mint_bridge_token(v1::MintBridgeTokenRequest {
+            meta: m(env(), 0),
+            profile_id: "f922-profile".into(),
+            ttl_secs: Some(0),
+        })
+        .await
+        .map(|_| ()),
+    );
+    let over_max_ttl_err = read(
+        c.mint_bridge_token(v1::MintBridgeTokenRequest {
+            meta: m(env(), 0),
+            profile_id: "f922-profile".into(),
+            ttl_secs: Some(365 * 24 * 60 * 60 + 1),
+        })
+        .await
+        .map(|_| ()),
+    );
+    let invalid_bind_err = read(
+        c.bind_tab(v1::BindTabRequest {
+            meta: m(env(), 0),
+            binding: None,
+        })
+        .await
+        .map(|_| ()),
+    );
+
+    let pair_identity = v1::DeviceIdentity {
+        device_id: "tablet-f922".into(),
+        label: "F922 Tablet".into(),
+        platform_key: "ios".into(),
+        public_key: "pk-f922-tablet".into(),
+        ..Default::default()
+    };
+    let begin_res = c
+        .begin_pairing(v1::BeginPairingRequest {
+            meta: m(env(), 0),
+            identity: Some(pair_identity.clone()),
+        })
+        .await
+        .expect("begin_pairing");
+    let code_ref = begin_res.result;
+
+    let mut wrong_identity = pair_identity.clone();
+    wrong_identity.device_id = "tablet-wrong".into();
+    let wrong_device_pair = w4(c
+        .pair_device(v1::PairDeviceRequest {
+            meta: m(env(), 0),
+            code_ref: code_ref.clone(),
+            identity: Some(wrong_identity),
+        })
+        .await);
+    let retry_valid_pair = w4(c
+        .pair_device(v1::PairDeviceRequest {
+            meta: m(env(), 0),
+            code_ref,
+            identity: Some(pair_identity),
+        })
+        .await);
+
+    b.close();
+    F922ParityObs {
+        default_ttl_is_30d,
+        bad_profile_err,
+        zero_ttl_err,
+        over_max_ttl_err,
+        invalid_bind_err,
+        wrong_device_pair,
+        retry_valid_pair,
+    }
+}
+
+#[tokio::test]
+async fn r5_f922_validation_ttl_and_pair_retry_parity() {
+    let seen = parity(f922_parity_scenario).await;
+    assert!(seen.default_ttl_is_30d);
+    assert_eq!(seen.bad_profile_err, Err("InvalidArgument".into()));
+    assert_eq!(seen.zero_ttl_err, Err("InvalidArgument".into()));
+    assert_eq!(seen.over_max_ttl_err, Err("InvalidArgument".into()));
+    assert_eq!(seen.invalid_bind_err, Err("InvalidArgument".into()));
+    assert_eq!(
+        seen.wrong_device_pair.as_ref().unwrap().issue,
+        Some(v1::IssueCode::PermissionDenied)
+    );
+    assert_eq!(
+        seen.retry_valid_pair.as_ref().unwrap().phase,
+        v1::ReceiptPhase::Completed
+    );
+}

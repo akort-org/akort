@@ -25,7 +25,10 @@ use tokio_stream::wrappers::ReceiverStream;
 pub use faults::ScenarioInput;
 
 use self::world::{Session, StoredReceipt, World};
-use crate::client::{AkortClient, Inbound, PairingInput, RemoteRoute, Rpc, for_each_unary_rpc};
+use crate::client::{
+    AkortClient, ArtifactStream, Inbound, PairingInput, RemoteRoute, Rpc,
+    for_each_extended_unary_rpc, for_each_unary_rpc,
+};
 use crate::v1::client_frame::Frame as ClientFrameKind;
 use crate::v1::event::Change;
 use crate::{ClientError, staging, v1};
@@ -526,39 +529,18 @@ impl Shared {
     }
 }
 
-pub(super) fn shadow_stub<T>(method: &'static str) -> Result<T, ClientError> {
-    Err(ClientError::IncompatibleProtocol(format!(
-        "{method} unsupported by shadow"
-    )))
-}
-
-macro_rules! impl_shadow_stubs {
-    ($( $method:ident ( $req:ident ) -> $resp:ident ; )*) => {
-        impl Shared {
-            $(
-                pub(crate) fn $method(&self, _request: v1::$req) -> Result<v1::$resp, ClientError> {
-                    shadow_stub(stringify!($method))
-                }
-            )*
-        }
+macro_rules! impl_shadow_extended_methods {
+    ($( $module:ident :: $client:ident { $( $method:ident => $rpc:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+        $($(
+            fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
+                let shared = self.shared.clone();
+                let caller_device_id = self.caller_device_id.clone();
+                Box::pin(async move {
+                    with_caller_device(&caller_device_id, || shared.$method(request))
+                })
+            }
+        )*)*
     };
-}
-
-impl_shadow_stubs! {
-    open_wave(OpenWaveRequest) -> Receipt;
-    seal_wave(SealWaveRequest) -> Receipt;
-    notify_watcher_parent(NotifyWatcherParentRequest) -> Receipt;
-    lane_inspect(Target) -> LaneInspection;
-    get_scope(Target) -> LeadScope;
-    check_scope_criteria(Target) -> ScopeCriteriaReport;
-    update_scope(UpdateScopeRequest) -> Receipt;
-    declare_resource(DeclareResourceRequest) -> Receipt;
-    list_tab_bindings(ListTabBindingsRequest) -> ListTabBindingsResponse;
-    bind_tab(BindTabRequest) -> Receipt;
-    unbind_tab(UnbindTabRequest) -> Receipt;
-    invoke_browser_tool(BrowserToolRequest) -> BrowserToolResponse;
-    mint_bridge_token(MintBridgeTokenRequest) -> MintBridgeTokenResponse;
-    revoke_bridge_token(RevokeBridgeTokenRequest) -> Receipt;
 }
 
 macro_rules! impl_shadow_client {
@@ -574,9 +556,19 @@ macro_rules! impl_shadow_client {
                 }
             )*)*
 
+            for_each_extended_unary_rpc!(impl_shadow_extended_methods);
+
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
                 let shared = self.shared.clone();
                 Box::pin(async move { Ok(shared.open_session(outbound)) })
+            }
+
+            fn fetch_artifact(&self, request: v1::FetchArtifactRequest) -> Rpc<ArtifactStream> {
+                let shared = self.shared.clone();
+                let caller_device_id = self.caller_device_id.clone();
+                Box::pin(async move {
+                    with_caller_device(&caller_device_id, || shared.fetch_artifact(request))
+                })
             }
 
             fn create_pairing_offer(

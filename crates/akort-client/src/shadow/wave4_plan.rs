@@ -1,9 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 
-use super::world::{Row, World, ref_id, ref_rev, ts};
+use super::world::{Row, World, bump, ref_id, ref_rev, ts};
 use super::{Committed, Ctx, Rejection, Shared, issue, revision_conflict};
+use crate::client::{ArtifactStream, MAX_UPLOAD_ARTIFACT_BYTES};
 use crate::v1::event::Change;
 use crate::{ClientError, v1};
 
@@ -481,6 +483,82 @@ impl ImportRow {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DocSection {
+    pub slug: String,
+    pub heading: String,
+    pub level: u8,
+    pub byte_start: usize,
+    pub byte_len: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredDoc {
+    pub id: String,
+    pub rel_path: String,
+    pub kind: v1::DocKind,
+    pub title: String,
+    pub summary: String,
+    pub owns_paths: Vec<String>,
+    pub tags: Vec<String>,
+    pub last_verified_commit: Option<String>,
+    pub body: String,
+    pub sections: Vec<DocSection>,
+    pub sha256: String,
+    pub revision: u64,
+    pub stale: bool,
+    pub stale_files: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredTabBinding {
+    pub binding_id: String,
+    pub actor_id: String,
+    pub mission_id: String,
+    pub profile_id: String,
+    pub tab_id: String,
+    pub frame_id: String,
+    pub document_id: String,
+    pub origin: String,
+    pub attachment: v1::BrowserTabAttachment,
+    pub approval: v1::ExternalOriginApproval,
+    pub created_at_ms: i64,
+    pub revoked_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredBridgeToken {
+    pub expires_at_ms: i64,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredScope {
+    pub revision: u64,
+    pub scope: v1::LeadScope,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StoredWaveMeta {
+    pub armed: bool,
+    pub member_count: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredPairingCode {
+    pub device_id: String,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredLaneWitness {
+    pub head_sha: String,
+    pub diffstat: String,
+    pub tests_passed: u64,
+    pub tests_failed: u64,
+    pub record: v1::RedBeforeGreen,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PlanWave4State {
     /// Keyed by `root/normalized_path`; a relative key is a legacy seed visible under every root.
@@ -494,6 +572,26 @@ pub(crate) struct PlanWave4State {
     adoptions: BTreeMap<String, AdoptionRecord>,
     /// Agent → owner-declared `SpawnRequest.owned_files`, as the daemon's `AgentMeta::owned_files`.
     agent_owned_files: BTreeMap<String, Vec<String>>,
+    pub(crate) docs: BTreeMap<(String, String), StoredDoc>,
+    pub(crate) doc_tombstones: BTreeMap<(String, String), u64>,
+    pub(crate) artifact_blobs: BTreeMap<String, Vec<u8>>,
+    pub(crate) tab_bindings: BTreeMap<String, StoredTabBinding>,
+    pub(crate) origin_changed: BTreeMap<(String, String, String, String), String>,
+    pub(crate) consumed_browser_approvals: BTreeSet<String>,
+    pub(crate) bridge_tokens: BTreeMap<String, StoredBridgeToken>,
+    pub(crate) scopes: BTreeMap<(String, String), StoredScope>,
+    pub(crate) wave_meta: BTreeMap<String, StoredWaveMeta>,
+    pub(crate) removed_watchers: BTreeMap<String, String>,
+    pub(crate) push_tokens: BTreeSet<String>,
+    pub(crate) pairing_codes: BTreeMap<String, StoredPairingCode>,
+    pub(crate) resource_fences: BTreeMap<String, u64>,
+    pub(crate) lane_witnesses: BTreeMap<String, Vec<StoredLaneWitness>>,
+    pub(crate) archived_pr_threads: BTreeMap<(String, String), Vec<v1::ReviewThread>>,
+    pub(crate) archived_pr_guide: BTreeMap<(String, String), Vec<v1::GuideEntry>>,
+    pub(crate) mission_runtime_modes: BTreeMap<String, i32>,
+    pub(crate) agent_runtime_modes: BTreeMap<String, (i32, i32)>,
+    pub(crate) role_configs: BTreeMap<String, String>,
+    pub(crate) review_approved_version: BTreeMap<String, u64>,
 }
 
 /// The daemon's adoption record plus its `adopt.owner_epoch.*` stamp.
@@ -1890,6 +1988,1787 @@ pub(crate) fn inject_set_project_root(
     }
     w.plan_w4.project_roots.insert(project_id, root_path);
     Ok(())
+}
+
+// --- DocsService, ArtifactService, BrowserService ---
+
+const DOCS_MAX_BODY_BYTES: usize = 64 * 1024;
+const DOCS_LEAF_TOKEN_CAP: u64 = 1_500;
+const DOCS_READ_BODY_TOKEN_CAP: u64 = 1_200;
+const DOCS_FOR_FILES_CAP: usize = 32;
+const DOCS_SEARCH_LIMIT: u32 = 10;
+const DOCS_DEFAULT_PAGE: u32 = 50;
+const DOCS_MAX_PAGE: u32 = 200;
+const DOCS_MAX_PATH_DEPTH: usize = 16;
+const DOCS_MAX_QUERY_TERMS: usize = 16;
+const VERIFY_MANIFEST_MEDIA_TYPE: &str = "application/vnd.akort.verify-manifest+json";
+const MAX_UPLOAD_MEDIA_TYPE_BYTES: usize = 256;
+const MAX_UPLOAD_FILENAME_BYTES: usize = 512;
+const MAX_UPLOAD_SCOPE_ID_BYTES: usize = 256;
+const MAX_ARTIFACT_ID_BYTES: usize = 256;
+const DEFAULT_BRIDGE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+const MAX_BRIDGE_TTL_SECS: u64 = 365 * 24 * 60 * 60;
+const BINDING_REF_KIND: &str = "tab_binding";
+const BINDING_REVISION: u64 = 1;
+const UNBOUND_REVISION: u64 = 2;
+
+fn doc_token_estimate(bytes: usize) -> u64 {
+    (bytes / 4) as u64
+}
+
+fn doc_kind_from_str(raw: &str) -> Option<v1::DocKind> {
+    Some(match raw {
+        "overview" => v1::DocKind::Overview,
+        "domain" => v1::DocKind::Domain,
+        "invariant" => v1::DocKind::Invariant,
+        "decision" => v1::DocKind::Decision,
+        "runbook" => v1::DocKind::Runbook,
+        "external" => v1::DocKind::External,
+        _ => return None,
+    })
+}
+
+fn valid_doc_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn valid_doc_commit(commit: &str) -> bool {
+    (4..=64).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_doc_rel_path(raw: &str) -> Result<String, Rejection> {
+    if raw.is_empty() || raw.len() > 512 {
+        return Err(issue(v1::IssueCode::InvalidArgument));
+    }
+    let parts: Vec<&str> = raw.split('/').collect();
+    if parts.len() > DOCS_MAX_PATH_DEPTH
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.starts_with('.') || p.contains(['\0', '\\', ':']))
+    {
+        return Err(issue(v1::IssueCode::InvalidArgument));
+    }
+    let name = parts.last().copied().unwrap_or_default();
+    if name.len() <= 3 || !name.ends_with(".md") {
+        return Err(issue(v1::IssueCode::InvalidArgument));
+    }
+    Ok(raw.to_owned())
+}
+
+fn normalize_doc_owned_path(raw: &str) -> Result<String, Rejection> {
+    let trimmed = raw.strip_suffix("/**").unwrap_or(raw).trim_end_matches('/');
+    let ok = !trimmed.is_empty()
+        && !trimmed.starts_with('/')
+        && !trimmed.contains(['*', '?', '[', '\0', '\\'])
+        && trimmed
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..");
+    if ok {
+        Ok(trimmed.to_owned())
+    } else {
+        Err(issue(v1::IssueCode::InvalidArgument))
+    }
+}
+
+fn parse_frontmatter_list(raw: &str) -> Result<Vec<String>, Rejection> {
+    let inner = raw
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+    if inner.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    inner
+        .split(',')
+        .map(|item| {
+            let item = item.trim();
+            if item.is_empty() || item.contains(['[', ']', '"', '\'']) {
+                Err(issue(v1::IssueCode::InvalidArgument))
+            } else {
+                Ok(item.to_owned())
+            }
+        })
+        .collect()
+}
+
+fn slugify_heading(heading: &str) -> String {
+    let mut slug = String::new();
+    for ch in heading.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            slug.push(ch);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 64 {
+            break;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        "section".into()
+    } else {
+        slug.into()
+    }
+}
+
+fn parse_atx_heading(line: &str) -> Option<(u8, &str)> {
+    let hashes = line.bytes().take_while(|b| *b == b'#').count();
+    if !(1..=3).contains(&hashes) {
+        return None;
+    }
+    let rest = &line[hashes..];
+    if !(rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t')) {
+        return None;
+    }
+    let text = rest.trim().trim_end_matches('#').trim();
+    (!text.is_empty()).then_some((hashes as u8, text))
+}
+
+fn parse_doc_sections(body: &str, title: &str) -> Vec<DocSection> {
+    let mut starts: Vec<(usize, u8, String)> = Vec::new();
+    let mut fence: Option<&str> = None;
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\n', '\r']);
+        let indented = trimmed.len() - trimmed.trim_start_matches(' ').len();
+        let lead = trimmed.trim_start_matches(' ');
+        if indented <= 3 {
+            let marker = ["```", "~~~"].into_iter().find(|m| lead.starts_with(m));
+            match (fence, marker) {
+                (None, Some(m)) => fence = Some(m),
+                (Some(open), Some(m)) if open == m => fence = None,
+                (None, None) if indented == 0 => {
+                    if let Some((level, text)) = parse_atx_heading(trimmed) {
+                        starts.push((offset, level, text.to_owned()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        offset += line.len();
+    }
+    let first = starts.first().map_or(body.len(), |s| s.0);
+    let has_intro = !body[..first].trim().is_empty();
+    if has_intro {
+        starts.insert(0, (0, 1, title.to_owned()));
+    }
+    let mut emitted: HashSet<String> = HashSet::new();
+    let mut sections = Vec::with_capacity(starts.len());
+    for (i, (start, level, heading)) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).map_or(body.len(), |next| next.0);
+        let base = if i == 0 && has_intro {
+            "intro".to_owned()
+        } else {
+            slugify_heading(heading)
+        };
+        let slug = (1..)
+            .map(|n| {
+                if n == 1 {
+                    base.clone()
+                } else {
+                    format!("{base}-{n}")
+                }
+            })
+            .find(|candidate| !emitted.contains(candidate))
+            .unwrap_or_default();
+        emitted.insert(slug.clone());
+        sections.push(DocSection {
+            slug,
+            heading: heading.clone(),
+            level: *level,
+            byte_start: *start,
+            byte_len: end - start,
+        });
+    }
+    sections
+}
+
+fn validate_doc_bytes(bytes: &[u8], rel_path: String) -> Result<StoredDoc, Rejection> {
+    const KEYS: [&str; 7] = [
+        "id",
+        "kind",
+        "title",
+        "summary",
+        "owns_paths",
+        "tags",
+        "last_verified_commit",
+    ];
+    if bytes.len() > DOCS_MAX_BODY_BYTES {
+        return Err(issue(v1::IssueCode::SliceTooLarge));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
+    let rest = text
+        .strip_prefix("---\n")
+        .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+    let close = rest
+        .find("\n---\n")
+        .map(|at| (at, at + 5))
+        .or_else(|| {
+            rest.strip_suffix("\n---")
+                .map(|head| (head.len(), rest.len()))
+        })
+        .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+    let (front, body) = (&rest[..close.0], &rest[close.1..]);
+    let mut fields: HashMap<&str, &str> = HashMap::new();
+    for line in front.split('\n') {
+        if line.contains('\r') {
+            return Err(issue(v1::IssueCode::InvalidArgument));
+        }
+        let (key, value) = line
+            .split_once(':')
+            .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+        let key = key.trim();
+        if !KEYS.contains(&key) || fields.insert(key, value.trim()).is_some() {
+            return Err(issue(v1::IssueCode::InvalidArgument));
+        }
+    }
+    if KEYS.iter().any(|k| !fields.contains_key(*k)) {
+        return Err(issue(v1::IssueCode::InvalidArgument));
+    }
+    let id = fields["id"];
+    if !valid_doc_id(id) {
+        return Err(issue(v1::IssueCode::InvalidArgument));
+    }
+    let kind =
+        doc_kind_from_str(fields["kind"]).ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+    if kind == v1::DocKind::External {
+        return Err(issue(v1::IssueCode::InvalidArgument));
+    }
+    let (title, summary) = (fields["title"], fields["summary"]);
+    if title.is_empty() || summary.is_empty() {
+        return Err(issue(v1::IssueCode::InvalidArgument));
+    }
+    let mut owns_paths = parse_frontmatter_list(fields["owns_paths"])?
+        .iter()
+        .map(|p| normalize_doc_owned_path(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    owns_paths.sort();
+    owns_paths.dedup();
+    let tags = parse_frontmatter_list(fields["tags"])?;
+    let last_verified_commit = match fields["last_verified_commit"] {
+        "" => None,
+        commit if valid_doc_commit(commit) => Some(commit.to_ascii_lowercase()),
+        _ => return Err(issue(v1::IssueCode::InvalidArgument)),
+    };
+    if kind != v1::DocKind::Overview && doc_token_estimate(body.len()) > DOCS_LEAF_TOKEN_CAP {
+        return Err(issue(v1::IssueCode::SliceTooLarge));
+    }
+    Ok(StoredDoc {
+        id: id.to_owned(),
+        rel_path,
+        kind,
+        title: title.to_owned(),
+        summary: summary.to_owned(),
+        owns_paths,
+        tags,
+        last_verified_commit,
+        sections: parse_doc_sections(body, title),
+        body: body.to_owned(),
+        sha256: sha256_hex(bytes),
+        revision: 0,
+        stale: false,
+        stale_files: Vec::new(),
+    })
+}
+
+impl StoredDoc {
+    fn to_meta(&self) -> v1::DocMeta {
+        v1::DocMeta {
+            id: self.id.clone(),
+            kind: Some(self.kind as i32),
+            title: self.title.clone(),
+            summary: self.summary.clone(),
+            owns_paths: self.owns_paths.clone(),
+            tags: self.tags.clone(),
+            last_verified_commit: self.last_verified_commit.clone().unwrap_or_default(),
+            stale: self.stale,
+            stale_files: self.stale_files.clone(),
+            token_estimate: doc_token_estimate(self.body.len()),
+            revision: self.revision,
+            rel_path: self.rel_path.clone(),
+        }
+    }
+}
+
+fn docs_page(window: Option<&v1::Window>, max: u32, default: u32) -> R<(u32, u64)> {
+    let request = window.and_then(|w| w.page.as_ref());
+    let size = request.map_or(0, |p| p.page_size);
+    let limit = if size == 0 { default } else { size.min(max) };
+    let offset = match request.map(|p| p.page_token.as_str()).unwrap_or_default() {
+        "" => 0,
+        token => token
+            .parse()
+            .map_err(|_| ClientError::InvalidPageCut("ISSUE_CODE_INVALID_ARGUMENT".into()))?,
+    };
+    Ok((limit, offset))
+}
+
+fn docs_page_info(offset: u64, returned: usize, has_more: bool) -> v1::PageInfo {
+    v1::PageInfo {
+        next_page_token: if has_more {
+            (offset + returned as u64).to_string()
+        } else {
+            String::new()
+        },
+        has_more,
+        total_count_hint: None,
+    }
+}
+
+fn doc_kind_filter(kind: Option<i32>) -> R<Option<v1::DocKind>> {
+    kind.map(|raw| {
+        v1::DocKind::try_from(raw)
+            .map_err(|_| ClientError::InvalidPageCut("ISSUE_CODE_INVALID_ARGUMENT".into()))
+    })
+    .transpose()
+}
+
+fn docs_target_project(w: &World, target: Option<&v1::Target>) -> R<String> {
+    let target =
+        target.ok_or_else(|| ClientError::InvalidPageCut("ISSUE_CODE_INVALID_ARGUMENT".into()))?;
+    if !target.environment_id.is_empty() && target.environment_id != w.env_id {
+        return Err(ClientError::NotFound(format!(
+            "environment {}",
+            target.environment_id
+        )));
+    }
+    if let Some(p) = target.project_id.as_deref().filter(|p| !p.is_empty()) {
+        return Ok(p.to_owned());
+    }
+    if let Some(mission_id) = target.mission_id.as_deref().filter(|m| !m.is_empty())
+        && let Some(project) = w
+            .missions
+            .get(mission_id)
+            .map(|m| m.mission.project_id.as_str())
+            .filter(|p| !p.is_empty())
+    {
+        return Ok(project.to_owned());
+    }
+    Err(ClientError::InvalidPageCut(
+        "ISSUE_CODE_INVALID_ARGUMENT".into(),
+    ))
+}
+
+fn docs_command_project(w: &World, target: &v1::Target) -> Result<String, Rejection> {
+    if let Some(p) = target.project_id.as_deref().filter(|p| !p.is_empty()) {
+        return Ok(p.to_owned());
+    }
+    if let Some(mission_id) = target.mission_id.as_deref().filter(|m| !m.is_empty())
+        && let Some(project) = w
+            .missions
+            .get(mission_id)
+            .map(|m| m.mission.project_id.as_str())
+            .filter(|p| !p.is_empty())
+    {
+        return Ok(project.to_owned());
+    }
+    Err(issue(v1::IssueCode::InvalidArgument))
+}
+
+fn require_docs_root(w: &World, project_id: &str) -> Result<String, Rejection> {
+    w.plan_w4
+        .project_roots
+        .get(project_id)
+        .cloned()
+        .ok_or_else(|| {
+            Box::new(v1::Issue {
+                code: Some(v1::IssueCode::GateBlocked as i32),
+                blockers: Some(v1::Ref {
+                    kind: "next_step".into(),
+                    id: "owner must bind repo".into(),
+                    ..Default::default()
+                }),
+                blocker_count: Some(1),
+                ..Default::default()
+            })
+        })
+}
+
+fn candidate_doc_prefixes(paths: &[String]) -> R<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for raw in paths {
+        let norm = normalize_doc_owned_path(raw)
+            .map_err(|_| ClientError::InvalidPageCut("ISSUE_CODE_INVALID_ARGUMENT".into()))?;
+        let mut cur = norm.as_str();
+        loop {
+            out.insert(cur.to_owned());
+            match cur.rsplit_once('/') {
+                Some((parent, _)) => cur = parent,
+                None => break,
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn bounded_text(value: &str, max: usize) -> bool {
+    value.len() <= max && !value.chars().any(char::is_control)
+}
+
+fn validate_upload_req(request: &v1::UploadArtifactRequest) -> R<()> {
+    if request.data.len() > MAX_UPLOAD_ARTIFACT_BYTES {
+        return Err(ClientError::Transport(
+            "ResourceExhausted: artifact exceeds the 16 MiB upload cap".into(),
+        ));
+    }
+    let media_type = &request.media_type;
+    let token =
+        |part: &str| !part.is_empty() && !part.chars().any(|c| c.is_whitespace() || c.is_control());
+    let well_formed = media_type.len() <= MAX_UPLOAD_MEDIA_TYPE_BYTES
+        && media_type
+            .split_once('/')
+            .is_some_and(|(ty, sub)| token(ty) && token(sub) && !sub.contains('/'));
+    if !well_formed || media_type == VERIFY_MANIFEST_MEDIA_TYPE {
+        return Err(ClientError::InvalidArgument(
+            "media_type must be a 1..=256 byte type/subtype".into(),
+        ));
+    }
+    let filename = &request.filename;
+    if !bounded_text(filename, MAX_UPLOAD_FILENAME_BYTES)
+        || filename.contains(['/', '\\'])
+        || filename.contains("..")
+    {
+        return Err(ClientError::InvalidArgument(
+            "filename must be a <=512 byte bare name".into(),
+        ));
+    }
+    for scope in [&request.thread_id, &request.mission_id] {
+        if scope
+            .as_deref()
+            .is_some_and(|id| !bounded_text(id, MAX_UPLOAD_SCOPE_ID_BYTES))
+        {
+            return Err(ClientError::InvalidArgument(
+                "thread_id and mission_id must be <=256 non-control bytes".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// --- BrowserService helpers ---
+
+fn canonical_browser_origin(origin: &str) -> String {
+    let lower = origin.to_ascii_lowercase();
+    if let Some(host) = lower.strip_prefix("https://") {
+        return format!("https://{}", host.strip_suffix(":443").unwrap_or(host));
+    }
+    if let Some(host) = lower.strip_prefix("http://") {
+        return format!("http://{}", host.strip_suffix(":80").unwrap_or(host));
+    }
+    lower
+}
+
+fn bare_browser_origin(raw: &str) -> Option<String> {
+    akort_proto::validate_browser_origin("origin", raw).ok()?;
+    Some(canonical_browser_origin(raw))
+}
+
+fn canonical_browser_destination(raw: &str) -> Option<(String, String)> {
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\' || !c.is_ascii())
+    {
+        return None;
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let origin = bare_browser_origin(&format!("{scheme}://{authority}"))?;
+    let path = if tail.starts_with('/') { "" } else { "/" };
+    Some((format!("{origin}{path}{tail}"), origin))
+}
+
+fn resolved_browser_origin(raw: &str, binding_origin: &str) -> Option<String> {
+    let relative = raw.is_empty() || (raw.starts_with(['/', '?', '#']) && !raw.starts_with("//"));
+    if relative && !raw.contains('\\') && !raw.chars().any(char::is_control) {
+        return Some(binding_origin.to_owned());
+    }
+    canonical_browser_destination(raw)
+        .map(|(_, origin)| origin)
+        .or_else(|| bare_browser_origin(raw))
+}
+
+fn browser_tool_is_mutating(tool: v1::BrowserTool) -> bool {
+    matches!(
+        tool,
+        v1::BrowserTool::Navigate
+            | v1::BrowserTool::JavascriptTool
+            | v1::BrowserTool::FormInput
+            | v1::BrowserTool::Computer
+            | v1::BrowserTool::UploadImage
+            | v1::BrowserTool::TabsCreate
+            | v1::BrowserTool::ResizeWindow
+    )
+}
+
+fn browser_tool_wire_name(tool: v1::BrowserTool) -> &'static str {
+    tool.as_str_name()
+}
+
+fn browser_string_arg(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<String>> {
+    match arguments.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) => Ok(Some(text.trim().to_owned())),
+        Some(_) => Err(ClientError::InvalidArgument(format!(
+            "arguments.{key} must be a string"
+        ))),
+    }
+}
+
+fn browser_reject_conflicts(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+    expected: &str,
+    binding_origin: &str,
+) -> R<()> {
+    for key in keys {
+        if let Some(raw) = browser_string_arg(arguments, key)?
+            && resolved_browser_origin(&raw, binding_origin).as_deref() != Some(expected)
+        {
+            return Err(ClientError::InvalidArgument(format!(
+                "arguments.{key} conflicts with the call's destination origin"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_browser_destination(
+    tool: v1::BrowserTool,
+    binding_origin: &str,
+    arguments: &mut serde_json::Map<String, serde_json::Value>,
+) -> R<Option<String>> {
+    use v1::BrowserTool as T;
+    let bare_target = |args: &serde_json::Map<String, serde_json::Value>| -> R<Option<String>> {
+        browser_string_arg(args, "target_origin")?
+            .map(|raw| {
+                bare_browser_origin(&raw).ok_or_else(|| {
+                    ClientError::InvalidArgument(
+                        "arguments.target_origin must be a bare http(s) origin".into(),
+                    )
+                })
+            })
+            .transpose()
+    };
+    match tool {
+        T::Navigate | T::TabsCreate => {
+            const EXTRA: [&str; 3] = ["target_origin", "origin", "href"];
+            let Some(raw) = browser_string_arg(arguments, "url")? else {
+                if tool == T::Navigate {
+                    return Err(ClientError::InvalidArgument(
+                        "arguments.url is required for navigate".into(),
+                    ));
+                }
+                if EXTRA.iter().any(|key| arguments.contains_key(*key)) {
+                    return Err(ClientError::InvalidArgument(
+                        "tabs_create takes its destination only from arguments.url".into(),
+                    ));
+                }
+                return Ok(None);
+            };
+            let (url, target) = canonical_browser_destination(&raw).ok_or_else(|| {
+                ClientError::InvalidArgument(
+                    "arguments.url must be an absolute http(s) URL without credentials".into(),
+                )
+            })?;
+            browser_reject_conflicts(arguments, &EXTRA, &target, binding_origin)?;
+            for key in EXTRA {
+                arguments.remove(key);
+            }
+            arguments.insert("url".into(), url.into());
+            Ok(Some(target))
+        }
+        T::JavascriptTool => {
+            const EXTRA: [&str; 3] = ["url", "origin", "href"];
+            let target = bare_target(arguments)?;
+            let expected = target.as_deref().unwrap_or(binding_origin);
+            browser_reject_conflicts(arguments, &EXTRA, expected, binding_origin)?;
+            for key in EXTRA {
+                arguments.remove(key);
+            }
+            if let Some(target) = &target {
+                arguments.insert("target_origin".into(), target.clone().into());
+            }
+            Ok(target)
+        }
+        T::FormInput | T::Computer | T::UploadImage | T::ResizeWindow => {
+            let target = bare_target(arguments)?;
+            let expected = target.as_deref().unwrap_or(binding_origin);
+            browser_reject_conflicts(
+                arguments,
+                &["url", "origin", "href"],
+                expected,
+                binding_origin,
+            )?;
+            if let Some(target) = &target {
+                arguments.insert("target_origin".into(), target.clone().into());
+            }
+            Ok(target)
+        }
+        _ => Ok(None),
+    }
+}
+
+impl StoredTabBinding {
+    fn to_wire(&self, env_id: &str) -> v1::BrowserTabBinding {
+        let rev = if self.revoked_at_ms.is_some() {
+            UNBOUND_REVISION
+        } else {
+            BINDING_REVISION
+        };
+        v1::BrowserTabBinding {
+            r#ref: Some(v1::Ref {
+                kind: BINDING_REF_KIND.to_owned(),
+                id: self.binding_id.clone(),
+                revision: rev,
+                environment_id: env_id.to_owned(),
+            }),
+            actor_id: self.actor_id.clone(),
+            mission_id: self.mission_id.clone(),
+            profile_id: self.profile_id.clone(),
+            tab_id: self.tab_id.clone(),
+            frame_id: self.frame_id.clone(),
+            document_id: self.document_id.clone(),
+            origin: self.origin.clone(),
+            attachment: Some(self.attachment as i32),
+            external_origin_approval: Some(self.approval as i32),
+        }
+    }
+
+    fn identity_mismatch(&self, other: &v1::BrowserTabBinding) -> Option<&'static str> {
+        [
+            ("actor_id", &self.actor_id, &other.actor_id),
+            ("mission_id", &self.mission_id, &other.mission_id),
+            ("profile_id", &self.profile_id, &other.profile_id),
+            ("tab_id", &self.tab_id, &other.tab_id),
+            ("frame_id", &self.frame_id, &other.frame_id),
+            ("document_id", &self.document_id, &other.document_id),
+        ]
+        .into_iter()
+        .find(|(_, a, b)| a != b)
+        .map(|(field, _, _)| field)
+    }
+}
+
+fn browser_tool_error(
+    code: &str,
+    message: impl Into<String>,
+) -> v1::browser_tool_response::Outcome {
+    v1::browser_tool_response::Outcome::Error(v1::BrowserToolError {
+        code: code.to_owned(),
+        message: message.into(),
+    })
+}
+
+fn browser_body_binding(
+    request: &v1::OwnerRequest,
+) -> Option<(&v1::BrowserOriginApprovalBody, &str)> {
+    let Some(v1::owner_request::Body::BrowserOrigin(body)) = &request.body else {
+        return None;
+    };
+    let id = body.binding.as_ref()?.r#ref.as_ref()?.id.as_str();
+    Some((body, id))
+}
+
+impl World {
+    pub(crate) fn live_plan_adoption(&self, node_id: &str) -> Option<v1::PlanAdoption> {
+        let mission_id = &self.nodes.get(node_id)?.mission_id;
+        let record = self.live_adoption(node_id, mission_id)?;
+        Some(v1::PlanAdoption {
+            agent_id: record.agent_id.clone(),
+            node_id: node_id.to_owned(),
+            adopted_at_sha: String::new(),
+            dirty_snapshot_ref: None,
+            adopted_at: None,
+        })
+    }
+
+    fn retire_tab_binding(&mut self, binding_id: &str) {
+        let now_ms = self.now.timestamp_millis();
+        if let Some(row) = self.plan_w4.tab_bindings.get_mut(binding_id)
+            && row.revoked_at_ms.is_none()
+        {
+            row.revoked_at_ms = Some(now_ms);
+        }
+        let open_ids: Vec<String> = self
+            .requests
+            .iter()
+            .filter(|(_, req)| {
+                req.resolution.is_none()
+                    && browser_body_binding(req).is_some_and(|(_, id)| id == binding_id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let now = self.now;
+        for req_id in open_ids {
+            let source = if let Some(req) = self.requests.get_mut(&req_id) {
+                bump(&mut req.r#ref);
+                req.resolution = Some(v1::RequestResolution {
+                    actor_id: OWNER_PRINCIPAL.to_owned(),
+                    device_id: crate::grpc::DEFAULT_DESKTOP_DEVICE_ID.to_owned(),
+                    resolved_at: ts(now),
+                    answer: Some(v1::RequestAnswer {
+                        answer: Some(v1::request_answer::Answer::Approval(
+                            v1::ApprovalDecision::Deny as i32,
+                        )),
+                    }),
+                });
+                let cloned = req.clone();
+                let source = req.source_id.clone();
+                self.emit(Change::OwnerRequest(cloned));
+                Some(source)
+            } else {
+                None
+            };
+            if let Some(source) = source {
+                let still_open = self
+                    .requests
+                    .values()
+                    .any(|r| r.source_id == source && r.resolution.is_none());
+                let needs_you = self
+                    .agents
+                    .get(&source)
+                    .is_some_and(|a| a.agent.state == Some(v1::AgentState::NeedsYou as i32));
+                if needs_you && !still_open {
+                    self.update_agent(&source, |rec| {
+                        rec.agent.state = Some(v1::AgentState::Running as i32);
+                    });
+                } else if let Some(mission) = self.agent_mission(&source) {
+                    self.refresh_mission(&mission);
+                }
+            }
+        }
+    }
+}
+
+impl Shared {
+    pub(crate) fn set_project_repo(&self, req: v1::SetProjectRepoRequest) -> R<v1::Receipt> {
+        self.command("set_project_repo", &req, req.meta.as_ref(), |w, _| {
+            if req.project_id.is_empty() {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            if !w.projects.contains_key(&req.project_id) {
+                return Err(issue(v1::IssueCode::NotFound));
+            }
+            let requested = Path::new(&req.repo_root);
+            if !requested.is_absolute() {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            let root = std::fs::canonicalize(requested)
+                .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
+            if !root.join(".git").exists() {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            let canonical = root
+                .to_str()
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?
+                .to_owned();
+            w.plan_w4
+                .project_roots
+                .insert(req.project_id.clone(), canonical.clone());
+            if let Some(project) = w.projects.get_mut(&req.project_id)
+                && let Some(ws) = project
+                    .workspace_ref
+                    .as_mut()
+                    .filter(|ws| ws.kind == REPO_BINDING_KIND && ws.id != canonical)
+            {
+                ws.id = canonical;
+                bump(&mut project.r#ref);
+                let r = project.r#ref.clone().unwrap_or_default();
+                w.emit(Change::Invalidated(r));
+            }
+            Ok(Committed::completed(w.r(
+                "project_repo_binding",
+                &req.project_id,
+                0,
+            )))
+        })
+    }
+
+    pub(crate) fn docs_upsert(&self, req: v1::DocsUpsertRequest) -> R<v1::Receipt> {
+        self.command("docs_upsert", &req, req.meta.as_ref(), |w, ctx| {
+            let project = docs_command_project(w, &ctx.target)?;
+            let _root = require_docs_root(w, &project)?;
+            let rel = parse_doc_rel_path(&req.rel_path)?;
+            let mut doc = validate_doc_bytes(&req.body, rel.clone())?;
+            let key = (project.clone(), rel.clone());
+            let existing = w.plan_w4.docs.get(&key).cloned();
+            let tombstone = w.plan_w4.doc_tombstones.get(&key).copied().unwrap_or(0);
+            let current = existing.as_ref().map_or(tombstone, |d| d.revision);
+            if req.expected_revision != current {
+                return Err(revision_conflict(current));
+            }
+            let clash = w
+                .plan_w4
+                .docs
+                .iter()
+                .find(|((p, r), d)| p == &project && d.id == doc.id && r != &rel)
+                .is_some();
+            if clash {
+                let mut rej = issue(v1::IssueCode::InvalidArgument);
+                rej.winner = Some(w.r("project_doc", &doc.id, 0));
+                return Err(rej);
+            }
+            if let Some(prev) = &existing
+                && prev.sha256 == doc.sha256
+                && prev.id == doc.id
+            {
+                return Ok(Committed::completed(w.r("project_doc", &doc.id, current)));
+            }
+            let revision = current + 1;
+            doc.revision = revision;
+            let doc_id = doc.id.clone();
+            w.plan_w4.docs.insert(key.clone(), doc);
+            w.plan_w4.doc_tombstones.remove(&key);
+            Ok(Committed::completed(w.r("project_doc", &doc_id, revision)))
+        })
+    }
+
+    pub(crate) fn docs_mark_verified(&self, req: v1::DocsMarkVerifiedRequest) -> R<v1::Receipt> {
+        self.command("docs_mark_verified", &req, req.meta.as_ref(), |w, ctx| {
+            let project = docs_command_project(w, &ctx.target)?;
+            if !valid_doc_id(&req.doc_id) || !valid_doc_commit(&req.commit) {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            let _root = require_docs_root(w, &project)?;
+            let key = w
+                .plan_w4
+                .docs
+                .iter()
+                .find(|((p, _), d)| p == &project && d.id == req.doc_id)
+                .map(|(k, _)| k.clone())
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+            let doc = w
+                .plan_w4
+                .docs
+                .get_mut(&key)
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+            doc.last_verified_commit = Some(req.commit.to_ascii_lowercase());
+            doc.stale = false;
+            doc.stale_files.clear();
+            let rev = doc.revision;
+            Ok(Committed::completed(w.r("project_doc", &req.doc_id, rev)))
+        })
+    }
+
+    pub(crate) fn docs_rebuild_index(&self, req: v1::DocsRebuildIndexRequest) -> R<v1::Receipt> {
+        self.command("docs_rebuild_index", &req, req.meta.as_ref(), |w, ctx| {
+            let project = docs_command_project(w, &ctx.target)?;
+            let _root = require_docs_root(w, &project)?;
+            let indexed = w.plan_w4.docs.keys().filter(|(p, _)| p == &project).count() as u64;
+            Ok(Committed::completed(w.r("docs_index", &project, indexed)))
+        })
+    }
+
+    pub(crate) fn docs_index(&self, req: v1::DocsIndexRequest) -> R<v1::DocsIndexResponse> {
+        let w = self.world.lock();
+        let window = req.window.as_ref();
+        let project = docs_target_project(&w, window.and_then(|win| win.target.as_ref()))?;
+        let (limit, offset) = docs_page(window, DOCS_MAX_PAGE, DOCS_DEFAULT_PAGE)?;
+        let kind = doc_kind_filter(req.kind)?;
+        let mut rows: Vec<v1::DocMeta> = w
+            .plan_w4
+            .docs
+            .iter()
+            .filter(|((p, _), d)| p == &project && kind.is_none_or(|k| d.kind == k))
+            .map(|(_, d)| d.to_meta())
+            .collect();
+        rows.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let start = (offset as usize).min(rows.len());
+        let remaining = &rows[start..];
+        let has_more = remaining.len() > limit as usize;
+        let page_rows = remaining
+            .iter()
+            .take(limit as usize)
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok(v1::DocsIndexResponse {
+            page: Some(docs_page_info(offset, page_rows.len(), has_more)),
+            rows: page_rows,
+            at: None,
+        })
+    }
+
+    pub(crate) fn docs_for_files(
+        &self,
+        req: v1::DocsForFilesRequest,
+    ) -> R<v1::DocsForFilesResponse> {
+        let w = self.world.lock();
+        let project = docs_target_project(&w, req.target.as_ref())?;
+        let mut matched: Vec<&StoredDoc> = if req.paths.is_empty() {
+            w.plan_w4
+                .docs
+                .iter()
+                .filter(|((p, _), d)| p == &project && d.kind == v1::DocKind::Invariant)
+                .map(|(_, d)| d)
+                .collect()
+        } else {
+            let prefixes = candidate_doc_prefixes(&req.paths)?;
+            w.plan_w4
+                .docs
+                .iter()
+                .filter(|((p, _), d)| {
+                    p == &project && d.owns_paths.iter().any(|own| prefixes.contains(own))
+                })
+                .map(|(_, d)| d)
+                .collect()
+        };
+        matched.sort_by(|a, b| {
+            (a.kind != v1::DocKind::Invariant)
+                .cmp(&(b.kind != v1::DocKind::Invariant))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let truncated = matched.len() > DOCS_FOR_FILES_CAP;
+        let rows = matched
+            .into_iter()
+            .take(DOCS_FOR_FILES_CAP)
+            .map(StoredDoc::to_meta)
+            .collect();
+        Ok(v1::DocsForFilesResponse { rows, truncated })
+    }
+
+    pub(crate) fn docs_search(&self, req: v1::DocsSearchRequest) -> R<v1::DocsSearchResponse> {
+        let w = self.world.lock();
+        let window = req.window.as_ref();
+        let project = docs_target_project(&w, window.and_then(|win| win.target.as_ref()))?;
+        let (limit, offset) = docs_page(window, DOCS_SEARCH_LIMIT, DOCS_SEARCH_LIMIT)?;
+        let kind = doc_kind_filter(req.kind)?;
+        let terms: Vec<String> = req
+            .query
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|t| !t.is_empty())
+            .take(DOCS_MAX_QUERY_TERMS)
+            .map(|t| t.chars().take(64).collect::<String>().to_ascii_lowercase())
+            .collect();
+        if terms.is_empty() {
+            return Ok(v1::DocsSearchResponse {
+                rows: Vec::new(),
+                page: Some(docs_page_info(offset, 0, false)),
+                at: None,
+            });
+        }
+        let mut hits: Vec<(f64, v1::DocSectionHit)> = Vec::new();
+        for ((p, _), doc) in &w.plan_w4.docs {
+            if p != &project || kind.is_some_and(|k| doc.kind != k) {
+                continue;
+            }
+            for section in &doc.sections {
+                let text = &doc.body[section.byte_start..section.byte_start + section.byte_len];
+                let heading_lc = section.heading.to_ascii_lowercase();
+                let text_lc = text.to_ascii_lowercase();
+                if !terms
+                    .iter()
+                    .all(|term| heading_lc.contains(term) || text_lc.contains(term))
+                {
+                    continue;
+                }
+                let mut score = 0.0f64;
+                for term in &terms {
+                    score += heading_lc.matches(term).count() as f64 * 4.0;
+                    score += text_lc.matches(term).count() as f64;
+                }
+                let snippet = text.trim().chars().take(120).collect::<String>();
+                hits.push((
+                    score,
+                    v1::DocSectionHit {
+                        doc_id: doc.id.clone(),
+                        rel_path: doc.rel_path.clone(),
+                        heading: section.heading.clone(),
+                        snippet,
+                        score,
+                        section_slug: section.slug.clone(),
+                        token_estimate: doc_token_estimate(section.byte_len),
+                    },
+                ));
+            }
+        }
+        hits.sort_by(|(sa, a), (sb, b)| {
+            sb.total_cmp(sa)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+                .then_with(|| a.section_slug.cmp(&b.section_slug))
+        });
+        let start = (offset as usize).min(hits.len());
+        let remaining = &hits[start..];
+        let has_more = remaining.len() > limit as usize;
+        let rows = remaining
+            .iter()
+            .take(limit as usize)
+            .map(|(_, h)| h.clone())
+            .collect::<Vec<_>>();
+        Ok(v1::DocsSearchResponse {
+            page: Some(docs_page_info(offset, rows.len(), has_more)),
+            rows,
+            at: None,
+        })
+    }
+
+    pub(crate) fn docs_read(&self, req: v1::DocsReadRequest) -> R<v1::DocsReadResponse> {
+        let w = self.world.lock();
+        let project = docs_target_project(&w, req.target.as_ref())?;
+        let doc = w
+            .plan_w4
+            .docs
+            .iter()
+            .find(|((p, _), d)| p == &project && d.id == req.doc_id)
+            .map(|(_, d)| d)
+            .ok_or_else(|| ClientError::InvalidPageCut("ISSUE_CODE_NOT_FOUND".into()))?;
+        let meta = doc.to_meta();
+        let toc = || v1::DocToc {
+            entries: doc
+                .sections
+                .iter()
+                .map(|s| v1::DocTocEntry {
+                    heading: s.heading.clone(),
+                    level: u32::from(s.level),
+                    token_estimate: doc_token_estimate(s.byte_len),
+                })
+                .collect(),
+        };
+        if req.toc_only {
+            return Ok(v1::DocsReadResponse {
+                meta: Some(meta),
+                content: Some(v1::docs_read_response::Content::Toc(toc())),
+            });
+        }
+        let range = match req.section.as_deref() {
+            None => 0..doc.body.len(),
+            Some(wanted) => {
+                let at = doc
+                    .sections
+                    .iter()
+                    .position(|s| s.slug == wanted || s.heading.eq_ignore_ascii_case(wanted))
+                    .ok_or_else(|| ClientError::InvalidPageCut("ISSUE_CODE_NOT_FOUND".into()))?;
+                let end = doc.sections[at + 1..]
+                    .iter()
+                    .find(|s| s.level <= doc.sections[at].level)
+                    .map_or(doc.body.len(), |s| s.byte_start);
+                doc.sections[at].byte_start..end
+            }
+        };
+        if doc_token_estimate(range.len()) > DOCS_READ_BODY_TOKEN_CAP {
+            return Ok(v1::DocsReadResponse {
+                meta: Some(meta),
+                content: Some(v1::docs_read_response::Content::Toc(toc())),
+            });
+        }
+        Ok(v1::DocsReadResponse {
+            meta: Some(meta),
+            content: Some(v1::docs_read_response::Content::Body(
+                doc.body[range].to_owned(),
+            )),
+        })
+    }
+
+    pub(crate) fn docs_list_stale(
+        &self,
+        req: v1::DocsListStaleRequest,
+    ) -> R<v1::DocsListStaleResponse> {
+        let w = self.world.lock();
+        let window = req.window.as_ref();
+        let project = docs_target_project(&w, window.and_then(|win| win.target.as_ref()))?;
+        let (limit, offset) = docs_page(window, DOCS_MAX_PAGE, DOCS_DEFAULT_PAGE)?;
+        let mut rows: Vec<v1::DocMeta> = w
+            .plan_w4
+            .docs
+            .iter()
+            .filter(|((p, _), d)| p == &project && d.stale)
+            .map(|(_, d)| d.to_meta())
+            .collect();
+        rows.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let start = (offset as usize).min(rows.len());
+        let remaining = &rows[start..];
+        let has_more = remaining.len() > limit as usize;
+        let page_rows = remaining
+            .iter()
+            .take(limit as usize)
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok(v1::DocsListStaleResponse {
+            page: Some(docs_page_info(offset, page_rows.len(), has_more)),
+            rows: page_rows,
+            at: None,
+        })
+    }
+
+    pub(crate) fn upload_artifact(
+        &self,
+        req: v1::UploadArtifactRequest,
+    ) -> R<v1::UploadArtifactResponse> {
+        let mut w = self.world.lock();
+        if let Some(target) = req.target.as_ref()
+            && !target.environment_id.is_empty()
+            && target.environment_id != w.env_id
+        {
+            return Err(ClientError::NotFound(format!(
+                "environment {}",
+                target.environment_id
+            )));
+        }
+        let target = req.target.as_ref();
+        if let (Some(a), Some(b)) = (
+            non_empty(&req.mission_id),
+            target.and_then(|t| non_empty(&t.mission_id)),
+        ) && a != b
+        {
+            return Err(ClientError::InvalidArgument(
+                "mission_id disagrees with target.mission_id".into(),
+            ));
+        }
+        if let (Some(a), Some(b)) = (
+            non_empty(&req.thread_id),
+            target.and_then(|t| non_empty(&t.thread_id)),
+        ) && a != b
+        {
+            return Err(ClientError::InvalidArgument(
+                "thread_id disagrees with target.thread_id".into(),
+            ));
+        }
+        validate_upload_req(&req)?;
+        let sha256 = sha256_hex(&req.data);
+        let size_bytes = req.data.len() as u64;
+        let artifact_id = w.next_id("artifact");
+        let artifact_ref = w.r("artifacts", &artifact_id, 1);
+        let artifact = v1::Artifact {
+            r#ref: Some(artifact_ref.clone()),
+            source_revision: req.filename,
+            digest: format!("sha256:{sha256}"),
+            media_type: req.media_type,
+            size_bytes,
+            author_id: OWNER_PRINCIPAL.to_owned(),
+        };
+        w.artifacts.insert(artifact_id.clone(), artifact);
+        w.plan_w4.artifact_blobs.insert(artifact_id, req.data);
+        w.emit(Change::Invalidated(artifact_ref.clone()));
+        Ok(v1::UploadArtifactResponse {
+            artifact_ref: Some(artifact_ref),
+            sha256,
+            size_bytes,
+        })
+    }
+
+    pub(crate) fn fetch_artifact(&self, req: v1::FetchArtifactRequest) -> R<ArtifactStream> {
+        if req.artifact_id.is_empty()
+            || req.artifact_id.len() > MAX_ARTIFACT_ID_BYTES
+            || req.artifact_id.chars().any(char::is_control)
+        {
+            return Err(ClientError::InvalidArgument(
+                "artifact_id must be 1..=256 non-control bytes".into(),
+            ));
+        }
+        if !req.expected_sha256.is_empty() {
+            akort_proto::validate_sha256("expected_sha256", &req.expected_sha256)?;
+        }
+        let w = self.world.lock();
+        if let Some(target) = req.target.as_ref()
+            && !target.environment_id.is_empty()
+            && target.environment_id != w.env_id
+        {
+            return Err(ClientError::NotFound(format!(
+                "environment {}",
+                target.environment_id
+            )));
+        }
+        let artifact = w
+            .artifacts
+            .get(&req.artifact_id)
+            .ok_or_else(|| ClientError::NotFound(format!("artifact {}", req.artifact_id)))?;
+        if artifact.size_bytes > MAX_UPLOAD_ARTIFACT_BYTES as u64 {
+            return Err(ClientError::Transport(
+                "ResourceExhausted: artifact exceeds maximum fetch size".into(),
+            ));
+        }
+        let bytes = w
+            .plan_w4
+            .artifact_blobs
+            .get(&req.artifact_id)
+            .or_else(|| w.bodies.get(&req.artifact_id))
+            .cloned()
+            .ok_or_else(|| ClientError::NotFound(format!("artifact bytes {}", req.artifact_id)))?;
+        let total_bytes = bytes.len() as u64;
+        if artifact.size_bytes != 0 && artifact.size_bytes != total_bytes {
+            return Err(ClientError::Transport(
+                "DataLoss: artifact size mismatch".into(),
+            ));
+        }
+        let sha256 = sha256_hex(&bytes);
+        let stored_hex = artifact
+            .digest
+            .strip_prefix("sha256:")
+            .unwrap_or(&artifact.digest);
+        if !stored_hex.is_empty()
+            && akort_proto::validate_sha256("digest", stored_hex).is_ok()
+            && stored_hex != sha256
+        {
+            return Err(ClientError::Transport(
+                "DataLoss: artifact digest mismatch".into(),
+            ));
+        }
+        if !req.expected_sha256.is_empty() && req.expected_sha256 != sha256 {
+            return Err(ClientError::InvalidPageCut(
+                "artifact sha256 mismatch".into(),
+            ));
+        }
+        if req.offset > total_bytes {
+            return Err(ClientError::InvalidArgument(
+                "offset exceeds artifact size".into(),
+            ));
+        }
+        let mut cursor = req.offset as usize;
+        let mut done = false;
+        let stream = tokio_stream::iter(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            if cursor == bytes.len() {
+                done = true;
+                return Some(Ok(v1::ArtifactChunk {
+                    offset: total_bytes,
+                    data: Vec::new(),
+                    final_chunk: true,
+                    total_bytes,
+                    sha256: sha256.clone(),
+                }));
+            }
+            let end = (cursor + akort_proto::MAX_ARTIFACT_CHUNK_BYTES).min(bytes.len());
+            let chunk_offset = cursor as u64;
+            let data = bytes[cursor..end].to_vec();
+            cursor = end;
+            let final_chunk = cursor == bytes.len();
+            if final_chunk {
+                done = true;
+            }
+            Some(Ok(v1::ArtifactChunk {
+                offset: chunk_offset,
+                data,
+                final_chunk,
+                total_bytes,
+                sha256: sha256.clone(),
+            }))
+        }));
+        Ok(Box::pin(stream))
+    }
+
+    pub(crate) fn mint_bridge_token(
+        &self,
+        req: v1::MintBridgeTokenRequest,
+    ) -> R<v1::MintBridgeTokenResponse> {
+        let profile = req.profile_id.as_str();
+        if profile.trim().is_empty() || profile.contains([':', '\0']) {
+            return Err(ClientError::InvalidArgument(
+                "profile_id must be non-empty without ':' or NUL".into(),
+            ));
+        }
+        if req
+            .ttl_secs
+            .is_some_and(|ttl| ttl == 0 || u64::from(ttl) > MAX_BRIDGE_TTL_SECS)
+        {
+            return Err(ClientError::InvalidArgument(format!(
+                "ttl_secs must be within 1..={MAX_BRIDGE_TTL_SECS}"
+            )));
+        }
+        let receipt = self.command("mint_bridge_token", &req, req.meta.as_ref(), |w, _| {
+            for token in w.plan_w4.bridge_tokens.values_mut() {
+                token.revoked = true;
+            }
+            let ttl = req.ttl_secs.map_or(DEFAULT_BRIDGE_TTL_SECS, u64::from);
+            let token_id = w.next_id("btok");
+            let expires_at_ms = w.now.timestamp_millis() + (ttl as i64) * 1000;
+            w.plan_w4.bridge_tokens.insert(
+                token_id.clone(),
+                StoredBridgeToken {
+                    expires_at_ms,
+                    revoked: false,
+                },
+            );
+            Ok(Committed::completed(w.r("bridge_token", &token_id, 1)))
+        })?;
+        let accepted_id = (receipt.phase == Some(v1::ReceiptPhase::Completed as i32))
+            .then(|| receipt.result.as_ref().map(|r| r.id.clone()))
+            .flatten();
+        let Some(token_id) = accepted_id else {
+            return Ok(v1::MintBridgeTokenResponse {
+                token_id: String::new(),
+                token_path: String::new(),
+                expires_at: None,
+                receipt: Some(receipt),
+            });
+        };
+        let expires_at = {
+            let w = self.world.lock();
+            w.plan_w4
+                .bridge_tokens
+                .get(&token_id)
+                .and_then(|rec| DateTime::from_timestamp_millis(rec.expires_at_ms))
+                .and_then(ts)
+        };
+        Ok(v1::MintBridgeTokenResponse {
+            token_id,
+            token_path: "/state/bridge.token".to_owned(),
+            expires_at,
+            receipt: Some(receipt),
+        })
+    }
+
+    pub(crate) fn revoke_bridge_token(&self, req: v1::RevokeBridgeTokenRequest) -> R<v1::Receipt> {
+        self.command("revoke_bridge_token", &req, req.meta.as_ref(), |w, _| {
+            let token_id = req.token_id.trim();
+            if token_id.is_empty() {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            let record = w
+                .plan_w4
+                .bridge_tokens
+                .get_mut(token_id)
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+            record.revoked = true;
+            Ok(Committed::completed(w.r("bridge_token", token_id, 2)))
+        })
+    }
+
+    pub(crate) fn bind_tab(&self, req: v1::BindTabRequest) -> R<v1::Receipt> {
+        akort_proto::validate_bind_tab(&req)
+            .map_err(|e| ClientError::InvalidArgument(e.to_string()))?;
+        self.command("bind_tab", &req, req.meta.as_ref(), |w, _| {
+            let binding = req
+                .binding
+                .as_ref()
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            if [
+                &binding.actor_id,
+                &binding.mission_id,
+                &binding.profile_id,
+                &binding.tab_id,
+                &binding.frame_id,
+                &binding.document_id,
+                &binding.origin,
+            ]
+            .iter()
+            .any(|v| v.trim().is_empty())
+                || crate::store::estimate_tab_binding_row_bytes(binding)
+                    > crate::store::MAX_TAB_BINDING_ROW_BYTES
+            {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            let attachment = akort_proto::require_enum::<v1::BrowserTabAttachment>(
+                "binding.attachment",
+                binding.attachment,
+            )
+            .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
+            let requested_approval = akort_proto::require_enum::<v1::ExternalOriginApproval>(
+                "binding.external_origin_approval",
+                binding.external_origin_approval,
+            )
+            .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
+            if matches!(
+                requested_approval,
+                v1::ExternalOriginApproval::Approved | v1::ExternalOriginApproval::Denied
+            ) {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            let origin = canonical_browser_origin(&binding.origin);
+            let origin_key = (
+                binding.actor_id.clone(),
+                binding.mission_id.clone(),
+                binding.profile_id.clone(),
+                binding.tab_id.clone(),
+            );
+            let approval = match w.plan_w4.origin_changed.get(&origin_key) {
+                Some(prior) if prior != &origin => v1::ExternalOriginApproval::Pending,
+                _ => requested_approval,
+            };
+            let binding_id = binding
+                .r#ref
+                .as_ref()
+                .map(|r| r.id.trim())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| w.next_id("btb"));
+            let dup = w.plan_w4.tab_bindings.values().find(|row| {
+                row.binding_id == binding_id
+                    || (row.revoked_at_ms.is_none()
+                        && row.actor_id == binding.actor_id
+                        && row.mission_id == binding.mission_id
+                        && row.profile_id == binding.profile_id
+                        && row.tab_id == binding.tab_id
+                        && row.frame_id == binding.frame_id
+                        && row.document_id == binding.document_id
+                        && row.origin == origin)
+            });
+            if let Some(existing) = dup {
+                let mut rej = issue(v1::IssueCode::RevisionConflict);
+                rej.winner = Some(w.r(BINDING_REF_KIND, &existing.binding_id, BINDING_REVISION));
+                return Err(rej);
+            }
+            w.plan_w4.tab_bindings.insert(
+                binding_id.clone(),
+                StoredTabBinding {
+                    binding_id: binding_id.clone(),
+                    actor_id: binding.actor_id.clone(),
+                    mission_id: binding.mission_id.clone(),
+                    profile_id: binding.profile_id.clone(),
+                    tab_id: binding.tab_id.clone(),
+                    frame_id: binding.frame_id.clone(),
+                    document_id: binding.document_id.clone(),
+                    origin,
+                    attachment,
+                    approval,
+                    created_at_ms: w.now.timestamp_millis(),
+                    revoked_at_ms: None,
+                },
+            );
+            let r = w.r(BINDING_REF_KIND, &binding_id, BINDING_REVISION);
+            w.emit(Change::Invalidated(r.clone()));
+            Ok(Committed::completed(r))
+        })
+    }
+
+    pub(crate) fn unbind_tab(&self, req: v1::UnbindTabRequest) -> R<v1::Receipt> {
+        self.command("unbind_tab", &req, req.meta.as_ref(), |w, _| {
+            let binding_id = req.binding_id.trim();
+            if binding_id.is_empty() {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            if !w.plan_w4.tab_bindings.contains_key(binding_id) {
+                return Err(issue(v1::IssueCode::NotFound));
+            }
+            w.retire_tab_binding(binding_id);
+            let r = w.r(BINDING_REF_KIND, binding_id, UNBOUND_REVISION);
+            w.emit(Change::Invalidated(r.clone()));
+            Ok(Committed::completed(r))
+        })
+    }
+
+    pub(crate) fn list_tab_bindings(
+        &self,
+        req: v1::ListTabBindingsRequest,
+    ) -> R<v1::ListTabBindingsResponse> {
+        let w = self.world.lock();
+        let window = req.window.as_ref();
+        if let Some(target) = window.and_then(|win| win.target.as_ref())
+            && !target.environment_id.is_empty()
+            && target.environment_id != w.env_id
+        {
+            return Err(ClientError::NotFound(format!(
+                "environment {}",
+                target.environment_id
+            )));
+        }
+        let mission = window
+            .and_then(|win| win.target.as_ref())
+            .and_then(|t| t.mission_id.as_deref())
+            .filter(|id| !id.is_empty());
+        let rows: Vec<Row<v1::BrowserTabBinding>> = w
+            .plan_w4
+            .tab_bindings
+            .values()
+            .filter(|row| row.revoked_at_ms.is_none())
+            .filter(|row| mission.is_none_or(|m| row.mission_id == m))
+            .map(|row| {
+                Row::new(
+                    format!("{:020}:{}", row.created_at_ms, row.binding_id),
+                    row.binding_id.clone(),
+                    row.to_wire(&w.env_id),
+                )
+            })
+            .collect();
+        let paged = w.page(&format!("tab_bindings|{mission:?}"), window, rows)?;
+        Ok(v1::ListTabBindingsResponse {
+            rows: paged.rows,
+            page: Some(paged.page),
+            at: Some(v1::Cursor {
+                environment_id: w.env_id.clone(),
+                ..Default::default()
+            }),
+        })
+    }
+
+    pub(crate) fn invoke_browser_tool(
+        &self,
+        req: v1::BrowserToolRequest,
+    ) -> R<v1::BrowserToolResponse> {
+        if req.call_id.trim().is_empty() {
+            return Err(ClientError::InvalidArgument("call_id is required".into()));
+        }
+        let tool = akort_proto::require_enum::<v1::BrowserTool>("tool", req.tool)?;
+        let mut binding = req
+            .binding
+            .ok_or_else(|| ClientError::InvalidArgument("binding is required".into()))?;
+        if [
+            &binding.actor_id,
+            &binding.mission_id,
+            &binding.profile_id,
+            &binding.tab_id,
+            &binding.frame_id,
+            &binding.document_id,
+            &binding.origin,
+        ]
+        .iter()
+        .any(|v| v.trim().is_empty())
+        {
+            return Err(ClientError::InvalidArgument(
+                "binding identity fields are required".into(),
+            ));
+        }
+        akort_proto::validate_browser_origin("binding.origin", &binding.origin)?;
+        akort_proto::optional_enum::<v1::BrowserTabAttachment>(
+            "binding.attachment",
+            binding.attachment,
+        )?;
+        akort_proto::optional_enum::<v1::ExternalOriginApproval>(
+            "binding.external_origin_approval",
+            binding.external_origin_approval,
+        )?;
+        let binding_id = binding
+            .r#ref
+            .as_ref()
+            .map(|r| r.id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ClientError::InvalidArgument("binding.ref.id is required".into()))?;
+        binding.origin = canonical_browser_origin(&binding.origin);
+        let mut arguments = match req.arguments_json.trim() {
+            "" => serde_json::Map::new(),
+            raw => match serde_json::from_str::<serde_json::Value>(raw) {
+                Ok(serde_json::Value::Object(map)) => map,
+                _ => {
+                    return Err(ClientError::InvalidArgument(
+                        "arguments_json must be a JSON object".into(),
+                    ));
+                }
+            },
+        };
+        let target_origin = normalize_browser_destination(tool, &binding.origin, &mut arguments)?;
+
+        let mut w = self.world.lock();
+        if let Some(target) = req.target.as_ref()
+            && !target.environment_id.is_empty()
+            && target.environment_id != w.env_id
+        {
+            return Err(ClientError::NotFound(format!(
+                "environment {}",
+                target.environment_id
+            )));
+        }
+        let Some(row) = w
+            .plan_w4
+            .tab_bindings
+            .get(&binding_id)
+            .filter(|r| r.revoked_at_ms.is_none())
+            .cloned()
+        else {
+            return Ok(v1::BrowserToolResponse {
+                call_id: req.call_id,
+                outcome: Some(browser_tool_error(
+                    "not_bound",
+                    "browser binding is not live; bind the tab again",
+                )),
+                attachments: Vec::new(),
+            });
+        };
+        if let Some(field) = row.identity_mismatch(&binding) {
+            return Ok(v1::BrowserToolResponse {
+                call_id: req.call_id,
+                outcome: Some(browser_tool_error(
+                    "identity_mismatch",
+                    format!("binding {field} does not match the bound tab"),
+                )),
+                attachments: Vec::new(),
+            });
+        }
+        if binding.origin != row.origin {
+            w.retire_tab_binding(&row.binding_id);
+            w.plan_w4.origin_changed.insert(
+                (
+                    row.actor_id.clone(),
+                    row.mission_id.clone(),
+                    row.profile_id.clone(),
+                    row.tab_id.clone(),
+                ),
+                row.origin.clone(),
+            );
+            return Ok(v1::BrowserToolResponse {
+                call_id: req.call_id,
+                outcome: Some(browser_tool_error(
+                    "identity_mismatch",
+                    "binding origin changed; prior binding invalidated and fresh approval is required",
+                )),
+                attachments: Vec::new(),
+            });
+        }
+
+        let execute_outcome = || {
+            browser_tool_error(
+                "tool_unavailable",
+                format!(
+                    "no connected browser extension host for profile {}",
+                    row.profile_id
+                ),
+            )
+        };
+        if !browser_tool_is_mutating(tool) {
+            return Ok(v1::BrowserToolResponse {
+                call_id: req.call_id,
+                outcome: Some(execute_outcome()),
+                attachments: Vec::new(),
+            });
+        }
+        if row.approval == v1::ExternalOriginApproval::Denied {
+            return Ok(v1::BrowserToolResponse {
+                call_id: req.call_id,
+                outcome: Some(browser_tool_error(
+                    "approval_denied",
+                    "the owner denied this binding's origin",
+                )),
+                attachments: Vec::new(),
+            });
+        }
+        let target = target_origin.unwrap_or_else(|| row.origin.clone());
+        let external = target != row.origin;
+        if !external && row.approval != v1::ExternalOriginApproval::Pending {
+            return Ok(v1::BrowserToolResponse {
+                call_id: req.call_id,
+                outcome: Some(execute_outcome()),
+                attachments: Vec::new(),
+            });
+        }
+
+        let (mut denied, mut scope_allowed, mut once_id, mut waiting_ref) =
+            (false, false, None::<String>, None::<v1::Ref>);
+        for owner_req in w.requests.values() {
+            let Some((body, id)) = browser_body_binding(owner_req) else {
+                continue;
+            };
+            if id != row.binding_id || body.target_origin != target {
+                continue;
+            }
+            let Some(resolution) = &owner_req.resolution else {
+                waiting_ref.get_or_insert_with(|| owner_req.r#ref.clone().unwrap_or_default());
+                continue;
+            };
+            let decision = match resolution.answer.as_ref().and_then(|a| a.answer.as_ref()) {
+                Some(v1::request_answer::Answer::Approval(raw)) => {
+                    v1::ApprovalDecision::try_from(*raw).ok()
+                }
+                _ => None,
+            };
+            match decision {
+                Some(v1::ApprovalDecision::AllowScope) => scope_allowed = true,
+                Some(v1::ApprovalDecision::AllowOnce) => {
+                    let req_id = ref_id(&owner_req.r#ref).to_owned();
+                    if body.tool == Some(tool as i32)
+                        && !w.plan_w4.consumed_browser_approvals.contains(&req_id)
+                        && once_id.is_none()
+                    {
+                        once_id = Some(req_id);
+                    }
+                }
+                _ => denied = true,
+            }
+        }
+        let outcome = if denied {
+            if !external
+                && let Some(stored) = w.plan_w4.tab_bindings.get_mut(&row.binding_id)
+                && stored.approval == v1::ExternalOriginApproval::Pending
+            {
+                stored.approval = v1::ExternalOriginApproval::Denied;
+            }
+            browser_tool_error(
+                "approval_denied",
+                format!(
+                    "the owner denied {} against {target}",
+                    browser_tool_wire_name(tool)
+                ),
+            )
+        } else if scope_allowed || once_id.is_some() {
+            if let Some(req_id) = once_id {
+                w.plan_w4.consumed_browser_approvals.insert(req_id);
+            }
+            if !external && scope_allowed {
+                if let Some(stored) = w.plan_w4.tab_bindings.get_mut(&row.binding_id)
+                    && stored.approval == v1::ExternalOriginApproval::Pending
+                {
+                    stored.approval = v1::ExternalOriginApproval::Approved;
+                }
+                w.plan_w4.origin_changed.remove(&(
+                    row.actor_id.clone(),
+                    row.mission_id.clone(),
+                    row.profile_id.clone(),
+                    row.tab_id.clone(),
+                ));
+            }
+            execute_outcome()
+        } else if let Some(reference) = waiting_ref {
+            v1::browser_tool_response::Outcome::ApprovalRequest(reference)
+        } else {
+            let req_id = w.next_id("browser-origin");
+            let reference = w.r("requests", &req_id, 1);
+            let role = w
+                .agents
+                .get(&row.actor_id)
+                .map(|a| a.agent.role_key.clone());
+            let owner_req = v1::OwnerRequest {
+                r#ref: Some(reference.clone()),
+                source_id: row.actor_id.clone(),
+                origin: Some(v1::RequestOrigin::OwnerEscalation as i32),
+                route_ref: Some(w.r(BINDING_REF_KIND, &row.binding_id, BINDING_REVISION)),
+                blocking: true,
+                created_at: ts(w.now),
+                body: Some(v1::owner_request::Body::BrowserOrigin(
+                    v1::BrowserOriginApprovalBody {
+                        binding: Some(row.to_wire(&w.env_id)),
+                        tool: Some(tool as i32),
+                        target_origin: target.clone(),
+                        summary: format!(
+                            "{} wants to run {} against {target} from tab {} ({})",
+                            row.actor_id,
+                            browser_tool_wire_name(tool),
+                            row.tab_id,
+                            row.origin
+                        ),
+                    },
+                )),
+                resolution: None,
+                source_mission_id: Some(row.mission_id.clone()),
+                source_mission_title: None,
+                source_agent_title: None,
+                source_agent_role: role,
+            };
+            w.requests.insert(req_id, owner_req.clone());
+            w.emit(Change::OwnerRequest(owner_req));
+            let live = w.agents.get(&row.actor_id).is_some_and(|a| {
+                !matches!(
+                    a.agent.state.and_then(|s| v1::AgentState::try_from(s).ok()),
+                    Some(v1::AgentState::Done | v1::AgentState::Failed | v1::AgentState::Stopped)
+                )
+            });
+            if live {
+                w.update_agent(&row.actor_id, |rec| {
+                    rec.agent.state = Some(v1::AgentState::NeedsYou as i32);
+                });
+            }
+            if let Some(mission_id) = w.agent_mission(&row.actor_id) {
+                w.refresh_mission(&mission_id);
+            }
+            v1::browser_tool_response::Outcome::ApprovalRequest(reference)
+        };
+        Ok(v1::BrowserToolResponse {
+            call_id: req.call_id,
+            outcome: Some(outcome),
+            attachments: Vec::new(),
+        })
+    }
 }
 
 #[cfg(test)]
