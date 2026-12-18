@@ -2018,13 +2018,14 @@ fn wave4_update_status_import_pipeline_and_pr_guides() {
     assert_eq!(imports.import_items_for_manifest("im-2").len(), 1);
     imports.apply_change(deleted("import_manifest", "im-1"));
     assert!(!imports.import_manifests.contains_key("im-1"));
-    assert_eq!(
-        imports.import_items_for_manifest("im-1").len(),
-        1,
-        "manifest delete only removes the manifest row and never scans import_items"
+    assert!(
+        imports.import_items_for_manifest("im-1").is_empty(),
+        "manifest delete cascades to its own indexed child items"
     );
+    assert!(!imports.import_items.contains_key("ii-2"));
     assert_eq!(imports.import_items_for_manifest("im-2").len(), 1);
-    assert_eq!(imports.import_items.len(), 2);
+    assert!(imports.import_items.contains_key("ii-3"));
+    assert_eq!(imports.import_items.len(), 1);
 
     let mut guides = StoreSnapshot::default();
     assert!(guides.pr_guide("pr-1").is_empty());
@@ -3333,13 +3334,25 @@ fn fix_f718_identical_deltas_and_stale_rows_leave_arcs_and_lane_gates() {
 
     let mut imports = StoreSnapshot::default();
     imports
-        .apply_import_manifest(import_manifest("im"))
+        .apply_import_manifest(import_manifest("im-1"))
         .unwrap();
-    imports.apply_import_item(import_item("ii", "im")).unwrap();
+    imports
+        .apply_import_manifest(import_manifest("im-2"))
+        .unwrap();
+    imports
+        .apply_import_item(import_item("ii-1", "im-1"))
+        .unwrap();
+    imports
+        .apply_import_item(import_item("ii-2", "im-2"))
+        .unwrap();
     let items = imports.import_items.clone();
-    imports.apply_change(deleted("import_manifest", "im"));
-    assert!(Arc::ptr_eq(&items, &imports.import_items));
-    assert!(imports.import_manifests.is_empty());
+    imports.apply_change(deleted("import_manifest", "im-1"));
+    assert!(!Arc::ptr_eq(&items, &imports.import_items));
+    assert!(imports.import_manifests.contains_key("im-2"));
+    assert!(!imports.import_manifests.contains_key("im-1"));
+    assert!(imports.import_items.contains_key("ii-2"));
+    assert!(!imports.import_items.contains_key("ii-1"));
+    assert_eq!(imports.import_items.len(), 1);
 }
 
 #[test]
@@ -3479,4 +3492,225 @@ fn fix_f723_account_source_status_joins_only_exact_harness_and_id() {
     let status = scoped.account_source_status("b").unwrap();
     assert!(status.account.is_some());
     assert_eq!(status.in_cooldown, Some(true));
+}
+
+#[test]
+fn fix_f727_decision_only_design_artifact_is_admitted_with_gate_revision() {
+    use akort_client::{ClientError, StoreSnapshot};
+
+    for state in [v1::DesignGateState::Waived, v1::DesignGateState::Revise] {
+        let mut view = StoreSnapshot::default();
+        let carrier = v1::DesignArtifact {
+            r#ref: r("design_artifact", "n@3", 3),
+            node_id: "n".into(),
+            source: None,
+            content_digest: String::new(),
+            revision: 3,
+            ..Default::default()
+        };
+        let mut gate = design_gate("n", Some(carrier.clone()));
+        gate.state = Some(state as i32);
+        view.apply_design_gate(gate.clone()).unwrap();
+        let stored = view.design_gate("n").expect("gate admitted");
+        assert_eq!(stored, &gate);
+        assert_eq!(stored.artifact.as_ref().unwrap().revision, 3);
+        assert!(
+            view.design_artifacts.is_empty(),
+            "sourceless carrier never caches as a design artifact"
+        );
+        assert!(matches!(
+            view.apply_design_artifact(carrier),
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(view.design_artifacts.is_empty());
+    }
+
+    let mut pending = StoreSnapshot::default();
+    let pending_carrier = v1::DesignArtifact {
+        r#ref: r("design_artifact", "n@3", 3),
+        node_id: "n".into(),
+        source: None,
+        content_digest: String::new(),
+        revision: 3,
+        ..Default::default()
+    };
+    assert!(matches!(
+        pending.apply_design_gate(design_gate("n", Some(pending_carrier))),
+        Err(ClientError::InvalidArgument(_))
+    ));
+    assert!(pending.design_gates.is_empty() && pending.design_artifacts.is_empty());
+}
+
+#[test]
+fn fix_f728_model_approval_without_primary_model_is_admitted_and_opened() {
+    use akort_client::StoreSnapshot;
+    use akort_client::v1::event::Change;
+
+    let valid = v1::ModelApprovalBinding {
+        route_spec: "claude/opus".into(),
+        selected_model: "opus".into(),
+        reasoning_effort: "high".into(),
+        account_id: "acct".into(),
+        account_generation: 1,
+        policy_revision: 1,
+        role_key: "implementer".into(),
+    };
+    let request = v1::OwnerRequest {
+        r#ref: r("owner_request", "req-model", 1),
+        source_id: "src-impl".into(),
+        body: Some(v1::owner_request::Body::ModelApproval(
+            v1::ModelApprovalBody {
+                role_key: "implementer".into(),
+                primary_model: String::new(),
+                binding: Some(valid),
+            },
+        )),
+        ..Default::default()
+    };
+    let mut view = StoreSnapshot::default();
+    view.try_apply_change(Change::OwnerRequest(request))
+        .unwrap();
+    let open = view.open_model_approvals();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].0.r#ref.as_ref().unwrap().id, "req-model");
+    assert_eq!(open[0].1.role_key, "implementer");
+    assert!(open[0].1.primary_model.is_empty());
+    assert_eq!(view.rejected_malformed_events, 0);
+}
+
+#[test]
+fn fix_f716_reserved_test_id_capacity_is_budgeted_and_rejected() {
+    use akort_client::{
+        ClientError, MAX_PR_GUIDE_ENTRY_ROW_BYTES, StoreSnapshot, estimate_pr_guide_entry_row_bytes,
+    };
+
+    let witness = |ids: Vec<String>| v1::RedBeforeGreen {
+        test_command: "cargo test".into(),
+        test_ids: ids,
+        red_at_sha: "a".repeat(40),
+        red_exit_code: 1,
+        red_output_digest: "d".repeat(64),
+        red_excerpt: String::new(),
+        green_at_sha: "b".repeat(40),
+        green_exit_code: 0,
+        green_output_digest: "d".repeat(64),
+        green_excerpt: String::new(),
+    };
+    for ids in [Vec::with_capacity(5_000), {
+        let mut ids = Vec::with_capacity(5_000);
+        ids.push("t".into());
+        ids
+    }] {
+        let entry = v1::GuideEntry {
+            r#ref: r("guide_entry", "e", 1),
+            pr_id: "pr".into(),
+            title: "Witness".into(),
+            red_before_green: Some(witness(ids)),
+            ..Default::default()
+        };
+        assert!(
+            estimate_pr_guide_entry_row_bytes(&entry) > MAX_PR_GUIDE_ENTRY_ROW_BYTES,
+            "reserved Vec<String> capacity alone exceeds the row budget"
+        );
+        let mut view = StoreSnapshot::default();
+        assert!(matches!(
+            view.apply_pr_guide_entry(entry),
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert!(view.pr_guides.is_empty());
+    }
+}
+
+#[test]
+fn fix_f717_missing_grantee_kind_is_refused_without_touching_grants() {
+    use akort_client::{ClientError, StoreSnapshot};
+
+    let mut view = StoreSnapshot::default();
+    view.apply_thread_read_grant(read_grant("g-ok", "th", "agent", 1))
+        .unwrap();
+    let before = arc_fingerprint(&view);
+    let mut missing = read_grant("g-missing", "th", "agent", 1);
+    missing.grantee_kind = None;
+    assert!(matches!(
+        view.apply_thread_read_grant(missing),
+        Err(ClientError::InvalidArgument(_))
+    ));
+    assert_untouched(&before, &arc_fingerprint(&view), &[]);
+    assert_eq!(view.thread_read_grants.len(), 1);
+    assert!(view.thread_read_grants.contains_key("g-ok"));
+}
+
+#[test]
+fn fix_f718_manifest_cascade_and_request_eviction_keep_siblings_and_resolved_order() {
+    use akort_client::v1::event::Change;
+    use akort_client::{MAX_REQUESTS_RESIDENCY, StoreSnapshot};
+
+    let mut imports = StoreSnapshot::default();
+    for manifest in ["m1", "m2"] {
+        imports
+            .apply_import_manifest(import_manifest(manifest))
+            .unwrap();
+    }
+    for (item, manifest) in [
+        ("m1-a", "m1"),
+        ("m1-b", "m1"),
+        ("m2-a", "m2"),
+        ("m2-b", "m2"),
+    ] {
+        imports
+            .apply_import_item(import_item(item, manifest))
+            .unwrap();
+    }
+    let manifests = imports.import_manifests.clone();
+    let m2_before = imports
+        .import_items_for_manifest("m2")
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    imports.apply_change(deleted("import_manifest", "m1"));
+    assert!(!Arc::ptr_eq(&manifests, &imports.import_manifests));
+    assert!(imports.import_manifests.contains_key("m2"));
+    assert!(!imports.import_manifests.contains_key("m1"));
+    assert_eq!(
+        imports.import_items_for_manifest("m1").len(),
+        0,
+        "m1's indexed children are removed"
+    );
+    let m2_after = imports
+        .import_items_for_manifest("m2")
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(m2_after, m2_before, "m2's items survive intact");
+    assert_eq!(imports.import_items.len(), 2);
+    assert!(imports.import_items.contains_key("m2-a"));
+    assert!(imports.import_items.contains_key("m2-b"));
+    assert!(!imports.import_items.contains_key("m1-a"));
+    assert!(!imports.import_items.contains_key("m1-b"));
+
+    let mut requests = StoreSnapshot::default();
+    let request = |id: &str, resolved: bool| v1::OwnerRequest {
+        r#ref: r("owner_request", id, 1),
+        resolution: resolved.then(Default::default),
+        ..Default::default()
+    };
+    for i in 0..MAX_REQUESTS_RESIDENCY {
+        requests.apply_change(Change::OwnerRequest(request(
+            &format!("r{i:05}"),
+            i % 100 == 50,
+        )));
+    }
+    requests.apply_change(Change::OwnerRequest(request("z0", true)));
+    assert_eq!(requests.requests.len(), MAX_REQUESTS_RESIDENCY);
+    assert!(
+        !requests.requests.contains_key("r00050"),
+        "lowest resolved request is evicted before open ones"
+    );
+    assert!(requests.requests.contains_key("r00000"));
+    assert!(requests.requests.contains_key("z0"));
+    requests.apply_change(Change::OwnerRequest(request("z1", false)));
+    assert_eq!(requests.requests.len(), MAX_REQUESTS_RESIDENCY);
+    assert!(!requests.requests.contains_key("r00150"));
+    assert!(requests.requests.contains_key("z0"));
+    assert!(requests.requests.contains_key("z1"));
 }

@@ -679,6 +679,16 @@ impl Command {
         })
     }
 
+    pub fn create_project(
+        meta: Option<v1::CommandMeta>,
+        workspace_ref: v1::Ref,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::CreateProject(v1::CreateProjectRequest {
+            meta,
+            workspace_ref: Some(require_ref_id("workspace_ref", workspace_ref)?),
+        }))
+    }
+
     pub fn preview_import(
         meta: Option<v1::CommandMeta>,
         source_ref: v1::Ref,
@@ -767,10 +777,8 @@ impl Command {
         meta: Option<v1::CommandMeta>,
         head_sha: impl Into<String>,
     ) -> Result<Self, ClientError> {
-        let head_sha = head_sha.into();
-        if !head_sha.is_empty() {
-            akort_proto::validate_git_sha("head_sha", &head_sha)?;
-        }
+        let head_sha = require_nonempty("head_sha", head_sha)?;
+        akort_proto::validate_git_sha("head_sha", &head_sha)?;
         Ok(Self::GenerateGuide(v1::GenerateGuideRequest {
             meta,
             head_sha,
@@ -934,6 +942,14 @@ mod tests {
         }
     }
 
+    fn workspace_ref() -> v1::Ref {
+        v1::Ref {
+            kind: "workspace".into(),
+            id: "workspace-1".into(),
+            ..Default::default()
+        }
+    }
+
     fn import_ref() -> v1::Ref {
         v1::Ref {
             kind: "imports".into(),
@@ -1076,8 +1092,10 @@ mod tests {
         assert_round_trip(Command::remove_import(meta(), copy_ref("threads")).unwrap());
         assert_round_trip(Command::unlink_pr(entity_meta("pr-1")).unwrap());
         assert_round_trip(Command::withdraw_merge(entity_meta("pr-1"), git_sha()).unwrap());
+        assert_round_trip(Command::create_project(meta(), workspace_ref()).unwrap());
         assert_round_trip(Command::generate_guide(meta(), git_sha()).unwrap());
-        assert_round_trip(Command::generate_guide(meta(), "").unwrap());
+        assert!(Command::generate_guide(meta(), "").is_err());
+        assert!(Command::generate_guide(meta(), "   ").is_err());
         let answer =
             Command::answer_browser_origin_approval(meta(), "req-1", v1::ApprovalDecision::Deny)
                 .unwrap();
@@ -1206,6 +1224,32 @@ mod tests {
         assert!(Command::withdraw_merge(meta(), git_sha()).is_err());
         assert!(Command::withdraw_merge(None, git_sha()).is_err());
         assert!(Command::generate_guide(meta(), "not-a-sha").is_err());
+        assert!(Command::generate_guide(meta(), "").is_err());
+        assert!(Command::generate_guide(meta(), "   ").is_err());
+        assert!(Command::generate_guide(meta(), git_sha().to_uppercase()).is_err());
+        assert!(Command::create_project(meta(), workspace_ref()).is_ok());
+        assert!(
+            Command::create_project(
+                meta(),
+                v1::Ref {
+                    kind: "workspace".into(),
+                    id: String::new(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            Command::create_project(
+                meta(),
+                v1::Ref {
+                    kind: "workspace".into(),
+                    id: "   ".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
         let mut patch = v1::LeadScopePatch {
             clear_plan_node_id: true,
             plan_node_id: Some("node-1".into()),

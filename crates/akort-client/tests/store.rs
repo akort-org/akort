@@ -652,7 +652,7 @@ async fn store_fetches_and_caches_the_mission_roi_summary() {
 
 mod wave4 {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     use akort_client::shadow::atlas::*;
     use akort_client::{
@@ -702,6 +702,8 @@ mod wave4 {
         call_seq: watch::Sender<usize>,
         read_holds: Mutex<Vec<(String, oneshot::Receiver<()>)>>,
         page_size: AtomicUsize,
+        events: Mutex<Option<mpsc::Sender<Result<v1::ServerFrame, ClientError>>>>,
+        cursor: AtomicU64,
     }
 
     impl Default for MockState {
@@ -720,6 +722,8 @@ mod wave4 {
                 call_seq,
                 read_holds: Mutex::new(Vec::new()),
                 page_size: AtomicUsize::new(0),
+                events: Mutex::new(None),
+                cursor: AtomicU64::new(0),
             }
         }
     }
@@ -741,25 +745,55 @@ mod wave4 {
             tx
         }
 
-        async fn wait_held(&self, method: &str) {
-            let held = {
-                let mut holds = self.read_holds.lock();
-                holds
-                    .iter()
-                    .position(|(name, _)| name == method)
-                    .map(|i| holds.remove(i).1)
-            };
-            if let Some(rx) = held {
-                let _ = rx.await;
-            }
+        /// Claims the hold for this `method` call at call time, so concurrent callers never race for it.
+        fn take_hold(&self, method: &str) -> Option<oneshot::Receiver<()>> {
+            let mut holds = self.read_holds.lock();
+            holds
+                .iter()
+                .position(|(name, _)| name == method)
+                .map(|i| holds.remove(i).1)
         }
 
-        /// Serves `rows` one `page_size` slice at a time, keyed by a numeric offset token.
-        fn page<T>(&self, mut rows: Vec<T>, token: &str) -> (Vec<T>, Option<v1::PageInfo>) {
-            let size = self.page_size.load(Ordering::SeqCst);
-            if size == 0 {
-                return (rows, None);
-            }
+        /// Pushes one live delta on the `environment` interest's current generation.
+        async fn emit(&self, change: v1::event::Change) {
+            let generation = self
+                .subscribes
+                .lock()
+                .iter()
+                .rev()
+                .find(|s| s.interest_id == "environment")
+                .expect("environment subscribed")
+                .generation;
+            let cursor = self.cursor.fetch_add(1, Ordering::SeqCst) + 1;
+            let tx = self.events.lock().clone().expect("sync stream open");
+            tx.send(Ok(v1::ServerFrame {
+                frame: Some(v1::server_frame::Frame::Delta(v1::DeltaFrame {
+                    cursor,
+                    interest_id: "environment".into(),
+                    generation,
+                    event: Some(v1::Event {
+                        event_id: format!("evt-{cursor}"),
+                        client_request_id: None,
+                        change: Some(change),
+                    }),
+                })),
+            }))
+            .await
+            .expect("deliver delta");
+        }
+
+        /// Serves `rows` one page at a time, keyed by a numeric offset token; a page honors the smaller of the mock's and the caller's size.
+        fn page<T>(
+            &self,
+            mut rows: Vec<T>,
+            token: &str,
+            requested: u32,
+        ) -> (Vec<T>, Option<v1::PageInfo>) {
+            let size = match (self.page_size.load(Ordering::SeqCst), requested as usize) {
+                (0, _) => return (rows, None),
+                (size, 0) => size,
+                (size, asked) => size.min(asked),
+            };
             let start = token.parse::<usize>().unwrap_or(0).min(rows.len());
             let end = (start + size).min(rows.len());
             let has_more = end < rows.len();
@@ -1074,9 +1108,13 @@ mod wave4 {
                 fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
                     let state = self.state.clone();
                     let payload = request.encode_to_vec();
+                    let response = state.responses.lock().$method.clone();
+                    let held = state.take_hold(stringify!($method));
                     Box::pin(async move {
                         state.record(stringify!($method), &payload);
-                        let response = state.responses.lock().$method.clone();
+                        if let Some(rx) = held {
+                            let _ = rx.await;
+                        }
                         match response {
                             Some(result) => result,
                             None => $default,
@@ -1093,19 +1131,21 @@ mod wave4 {
                 fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
                     let state = self.state.clone();
                     let payload = request.encode_to_vec();
-                    let token = request
-                        .window
-                        .as_ref()
-                        .and_then(|w| w.page.as_ref())
-                        .map(|p| p.page_token.clone())
-                        .unwrap_or_default();
+                    let page = request.window.as_ref().and_then(|w| w.page.clone()).unwrap_or_default();
                     let response = state.responses.lock().$method.clone();
+                    let held = state.take_hold(stringify!($method));
                     state.record(stringify!($method), &payload);
                     Box::pin(async move {
-                        state.wait_held(stringify!($method)).await;
+                        if let Some(rx) = held {
+                            let _ = rx.await;
+                        }
                         match response {
                             Some(Ok(mut full)) => {
-                                let (rows, page) = state.page(std::mem::take(&mut full.rows), &token);
+                                let (rows, page) = state.page(
+                                    std::mem::take(&mut full.rows),
+                                    &page.page_token,
+                                    page.page_size,
+                                );
                                 full.rows = rows;
                                 if page.is_some() {
                                     full.page = page;
@@ -1218,6 +1258,7 @@ mod wave4 {
             let state = self.state.clone();
             Box::pin(async move {
                 let (tx, rx) = mpsc::channel(64);
+                *state.events.lock() = Some(tx.clone());
                 tokio::spawn(async move {
                     while let Some(frame) = outbound.next().await {
                         match frame.frame {
@@ -1431,6 +1472,7 @@ mod wave4 {
             r#ref: ref_of("thread_read_grant", "bad-grant", 1),
             thread_id: String::new(),
             grantee_id: "agent-a".into(),
+            grantee_kind: Some(v1::ThreadReadGranteeKind::Agent as i32),
             ..Default::default()
         };
         let mut bad_binding = tab_binding("bad-tab", MISSION_LIVE);
@@ -1502,8 +1544,10 @@ mod wave4 {
         }));
         let store = AkortStore::new(client, scope());
 
-        let rows = store.refresh_account_sources().await.unwrap();
-        assert_eq!(rows.len(), 2);
+        let listed = store.refresh_account_sources().await.unwrap();
+        assert_eq!(listed.rows.len(), 2);
+        assert!(listed.complete);
+        assert_eq!(listed.next_page_token, None);
         let s = store.snapshot();
         assert_eq!(s.account_sources.len(), 2);
         let order: Vec<&str> = s
@@ -1653,8 +1697,10 @@ mod wave4 {
             last_decoded(&state, "revoke_thread_read_grant");
         assert_eq!(request.grant_id, "g-1");
 
-        let rows = store.refresh_thread_read_grants().await.unwrap();
-        assert_eq!(rows.len(), 2);
+        let listed = store.refresh_thread_read_grants().await.unwrap();
+        assert_eq!(listed.rows.len(), 2);
+        assert!(listed.complete);
+        assert_eq!(listed.next_page_token, None);
         let s = store.snapshot();
         assert_eq!(s.thread_read_grants.len(), 2);
         assert_eq!(s.active_thread_read_grants(THREAD_COORDINATOR).len(), 2);
@@ -1843,23 +1889,24 @@ mod wave4 {
         assert_eq!(request.node_id.as_deref(), Some(NODE_MAP_VIEW));
         assert_eq!(request.entity_id.as_deref(), Some(NODE_MAP_VIEW));
 
-        done(store.approve_design(NODE_MAP_VIEW, 2, &digest())).await;
+        done(store.approve_design(NODE_MAP_VIEW, 7, 2, &digest())).await;
         let request: v1::ApproveDesignRequest = last_decoded(&state, "approve_design");
         assert_eq!(request.artifact_revision, 2);
         assert_eq!(request.content_digest, digest());
+        assert_eq!(request.meta.unwrap().expected_revision, 7);
 
-        done(store.revise_design(NODE_MAP_VIEW, 2, "tighten spacing")).await;
+        done(store.revise_design(NODE_MAP_VIEW, 7, 2, "tighten spacing")).await;
         let request: v1::ReviseDesignRequest = last_decoded(&state, "revise_design");
         assert_eq!(request.artifact_revision, 2);
         assert_eq!(request.feedback, "tighten spacing");
+        assert_eq!(request.meta.unwrap().expected_revision, 7);
 
-        done(store.waive_design_gate(NODE_MAP_VIEW, "owner approved")).await;
+        done(store.waive_design_gate(NODE_MAP_VIEW, 7, "owner approved")).await;
         let request: v1::WaiveDesignGateRequest = last_decoded(&state, "waive_design_gate");
         assert_eq!(request.reason, "owner approved");
-        assert_eq!(
-            request.meta.unwrap().target.unwrap().node_id.as_deref(),
-            Some(NODE_MAP_VIEW)
-        );
+        let meta = request.meta.unwrap();
+        assert_eq!(meta.expected_revision, 7);
+        assert_eq!(meta.target.unwrap().node_id.as_deref(), Some(NODE_MAP_VIEW));
         assert!(store.snapshot().pending.is_empty());
         store.close();
     }
@@ -1952,14 +1999,18 @@ mod wave4 {
         assert_eq!(request.policy.unwrap(), policy);
 
         let manifests = store.refresh_imports().await.unwrap();
-        assert_eq!(manifests.len(), 2);
+        assert_eq!(manifests.rows.len(), 2);
+        assert!(manifests.complete);
+        assert_eq!(manifests.next_page_token, None);
         assert_eq!(store.snapshot().import_manifests.len(), 2);
 
         let manifest_ref = ref_of("imports", "imp-1", 1).unwrap();
         let rejected_before = store.snapshot().rejected_malformed_events;
         let items = store.import_items(manifest_ref.clone()).await.unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].r#ref.as_ref().unwrap().id, "ii-1");
+        assert!(items.complete);
+        assert_eq!(items.next_page_token, None);
+        assert_eq!(items.rows.len(), 1);
+        assert_eq!(items.rows[0].r#ref.as_ref().unwrap().id, "ii-1");
         let s = store.snapshot();
         assert_eq!(s.import_items_for_manifest("imp-1").len(), 1);
         assert!(s.import_items_for_manifest("imp-2").is_empty());
@@ -2007,8 +2058,11 @@ mod wave4 {
 
         let rejected_before = store.snapshot().rejected_malformed_events;
         let entries = store.review_guide(PR_248).await.unwrap();
+        assert!(entries.complete);
+        assert_eq!(entries.next_page_token, None);
         assert_eq!(
             entries
+                .rows
                 .iter()
                 .map(|entry| entry.r#ref.as_ref().unwrap().id.as_str())
                 .collect::<Vec<_>>(),
@@ -2034,8 +2088,10 @@ mod wave4 {
         let request: v1::UnbindTabRequest = last_decoded(&state, "unbind_tab");
         assert_eq!(request.binding_id, "tab-3");
 
-        let rows = store.refresh_tab_bindings().await.unwrap();
-        assert_eq!(rows.len(), 2);
+        let listed = store.refresh_tab_bindings().await.unwrap();
+        assert_eq!(listed.rows.len(), 2);
+        assert!(listed.complete);
+        assert_eq!(listed.next_page_token, None);
         let s = store.snapshot();
         assert_eq!(s.tab_bindings.len(), 2);
         assert_eq!(s.tab_bindings_for_mission(MISSION_LIVE).len(), 1);
@@ -2513,16 +2569,16 @@ mod wave4 {
             Err(ClientError::InvalidArgument(_))
         ));
         assert!(matches!(
-            store.approve_design(NODE_MAP_VIEW, 0, &digest()).await,
+            store.approve_design(NODE_MAP_VIEW, 1, 0, &digest()).await,
             Err(ClientError::InvalidArgument(_))
         ));
         assert!(matches!(
-            store.revise_design(NODE_MAP_VIEW, 0, "fix").await,
+            store.revise_design(NODE_MAP_VIEW, 1, 0, "fix").await,
             Err(ClientError::InvalidArgument(_))
         ));
         assert!(matches!(
             store
-                .waive_design_gate(NODE_MAP_VIEW, &"r".repeat(1_025))
+                .waive_design_gate(NODE_MAP_VIEW, 1, &"r".repeat(1_025))
                 .await,
             Err(ClientError::InvalidArgument(_))
         ));
@@ -2821,35 +2877,47 @@ mod wave4 {
     }
 
     #[tokio::test]
-    async fn f709_design_decisions_guard_the_node_structural_revision() {
+    async fn f709_design_decisions_carry_the_reviewed_revision_after_the_cache_moves() {
         let (client, state) = mock_with_state();
         let store = started(client).await;
-        let node = store.snapshot().plan_nodes[NODE_MAP_VIEW].clone();
-        assert_ne!(
-            node.revision, node.structural_revision,
-            "the fixture separates the two revisions"
-        );
-        assert!(node.structural_revision > 0);
+        let reviewed = store.snapshot().plan_nodes[NODE_MAP_VIEW].clone();
+        assert!(reviewed.structural_revision > 0);
+        let reviewed_revision = reviewed.structural_revision;
 
-        done(store.approve_design(NODE_MAP_VIEW, 2, &digest())).await;
+        let moved = v1::PlanNode {
+            revision: reviewed.revision + 1,
+            structural_revision: reviewed_revision + 5,
+            ..reviewed.clone()
+        };
+        state.emit(v1::event::Change::PlanNode(moved)).await;
+        until(&store, move |s| {
+            s.plan_nodes
+                .get(NODE_MAP_VIEW)
+                .is_some_and(|n| n.structural_revision == reviewed_revision + 5)
+        })
+        .await;
+
+        done(store.approve_design(NODE_MAP_VIEW, reviewed_revision, 2, &digest())).await;
         assert_eq!(
             expected_revision(&state, "approve_design"),
-            node.structural_revision
+            reviewed_revision,
+            "the owner's reviewed revision, never the newer cached one"
         );
-        done(store.revise_design(NODE_MAP_VIEW, 2, "tighten spacing")).await;
+        done(store.revise_design(NODE_MAP_VIEW, reviewed_revision, 2, "tighten spacing")).await;
         assert_eq!(
             expected_revision(&state, "revise_design"),
-            node.structural_revision
+            reviewed_revision
         );
-        done(store.waive_design_gate(NODE_MAP_VIEW, "owner approved")).await;
+        done(store.waive_design_gate(NODE_MAP_VIEW, reviewed_revision, "owner approved")).await;
         assert_eq!(
             expected_revision(&state, "waive_design_gate"),
-            node.structural_revision
+            reviewed_revision
         );
         done(store.attach_design_external(NODE_MAP_VIEW, ".figma/flow", &digest())).await;
         assert_eq!(
             expected_revision(&state, "attach_design"),
-            node.structural_revision
+            reviewed_revision + 5,
+            "an attach is not an owner review and guards the cached structural revision"
         );
         store.close();
     }
@@ -2969,8 +3037,10 @@ mod wave4 {
         let mut remaining = grants;
         remaining.truncate(51);
         state.responses.lock().list_thread_read_grants = grants_response(remaining);
-        let rows = store.refresh_thread_read_grants().await.unwrap();
-        assert_eq!(rows.len(), 51);
+        let listed = store.refresh_thread_read_grants().await.unwrap();
+        assert_eq!(listed.rows.len(), 51);
+        assert!(listed.complete);
+        assert_eq!(listed.next_page_token, None);
         let s = store.snapshot();
         assert_eq!(
             s.thread_read_grants.len(),
@@ -2980,9 +3050,12 @@ mod wave4 {
         assert!(!s.thread_read_grants.contains_key("g-054"));
         assert_eq!(tokens(&state)[3..], ["", "20", "40"]);
 
-        assert_eq!(store.refresh_account_sources().await.unwrap().len(), ROWS);
-        assert_eq!(store.refresh_imports().await.unwrap().len(), ROWS);
-        assert_eq!(store.refresh_tab_bindings().await.unwrap().len(), ROWS);
+        let sources = store.refresh_account_sources().await.unwrap();
+        assert_eq!((sources.rows.len(), sources.complete), (ROWS, true));
+        let imports = store.refresh_imports().await.unwrap();
+        assert_eq!((imports.rows.len(), imports.complete), (ROWS, true));
+        let tabs = store.refresh_tab_bindings().await.unwrap();
+        assert_eq!((tabs.rows.len(), tabs.complete), (ROWS, true));
         for method in ["list_account_sources", "list_imports", "list_tab_bindings"] {
             assert_eq!(state.call_count(method), 6, "{method} refresh pages");
         }
@@ -3006,7 +3079,7 @@ mod wave4 {
 
         state.responses.lock().list_thread_read_grants = grants_response(vec![revoked.clone()]);
         let newer = store.refresh_thread_read_grants().await.unwrap();
-        assert_eq!(newer, vec![revoked.clone()]);
+        assert_eq!(newer.rows, vec![revoked.clone()]);
         assert!(
             store
                 .snapshot()
@@ -3017,7 +3090,7 @@ mod wave4 {
         release.send(()).unwrap();
         let older_rows = older.await.unwrap().unwrap();
         assert_eq!(
-            older_rows,
+            older_rows.rows,
             vec![active],
             "the late caller still sees its own rows"
         );
@@ -3174,6 +3247,324 @@ mod wave4 {
         );
         store.close();
     }
+
+    fn many_grants(count: usize) -> Vec<v1::ThreadReadGrant> {
+        (0..count)
+            .map(|i| {
+                grant(
+                    &format!("g-{i:05}"),
+                    THREAD_COORDINATOR,
+                    &format!("agent-{i}"),
+                )
+            })
+            .collect()
+    }
+
+    fn grant_page_tokens(state: &MockState) -> Vec<String> {
+        state
+            .recorded("list_thread_read_grants")
+            .iter()
+            .map(|payload| {
+                decode::<v1::ListThreadReadGrantsRequest>(payload)
+                    .window
+                    .and_then(|w| w.page)
+                    .map(|p| p.page_token)
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn f712_grant_refresh_stops_at_the_row_cap_and_resumes_from_its_token() {
+        const MAX: usize = akort_client::MAX_THREAD_READ_GRANTS;
+        let grants = many_grants(MAX + 76);
+        let (client, state) = mock_with_state();
+        state.page_size.store(64, Ordering::SeqCst);
+        state.responses.lock().list_thread_read_grants = grants_response(grants.clone());
+        let store = AkortStore::new(client, scope());
+
+        let first = store.refresh_thread_read_grants().await.unwrap();
+        assert_eq!(first.rows.len(), MAX, "never more than the row cap");
+        assert_eq!(first.rows[..], grants[..MAX]);
+        assert!(!first.complete);
+        let token = first.next_page_token.clone().expect("a resumable token");
+        assert_eq!(token, MAX.to_string());
+        let first_calls = state.call_count("list_thread_read_grants");
+        assert!(store.snapshot().thread_read_grants.len() <= MAX);
+
+        let rest = store.refresh_thread_read_grants_from(&token).await.unwrap();
+        assert_eq!(
+            rest.rows[..],
+            grants[MAX..],
+            "the resumed read fetches the rest"
+        );
+        assert!(rest.complete);
+        assert_eq!(rest.next_page_token, None);
+        assert_eq!(grant_page_tokens(&state)[first_calls], token);
+        assert!(store.snapshot().thread_read_grants.len() <= MAX);
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f712_an_overfull_grant_page_is_truncated_to_the_row_cap() {
+        const MAX: usize = akort_client::MAX_THREAD_READ_GRANTS;
+        let grants = many_grants(MAX + 76);
+        let (client, state) = mock_with_state();
+        state.responses.lock().list_thread_read_grants = grants_response(grants.clone());
+        let store = AkortStore::new(client, scope());
+
+        let listed = store.refresh_thread_read_grants().await.unwrap();
+        assert_eq!(state.call_count("list_thread_read_grants"), 1);
+        assert_eq!(listed.rows[..], grants[..MAX], "the peer ignored page_size");
+        assert!(!listed.complete);
+        assert_eq!(
+            listed.next_page_token, None,
+            "no token resumes after rows the peer sent past the cap"
+        );
+        assert_eq!(store.snapshot().thread_read_grants.len(), MAX);
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f713_a_scoped_read_never_suppresses_the_in_flight_initial_global_snapshot() {
+        let (client, state) = mock_with_state();
+        let newer = v1::ThreadReadGrant {
+            r#ref: ref_of("thread_read_grant", "g-1", 2),
+            granted_by: "principal-newer".into(),
+            ..grant("g-1", THREAD_COORDINATOR, "agent-a")
+        };
+        state.responses.lock().list_thread_read_grants = grants_response(vec![
+            grant("g-1", THREAD_COORDINATOR, "agent-a"),
+            grant("g-2", THREAD_COORDINATOR, "agent-b"),
+            grant("g-3", "thread-other", "agent-c"),
+        ]);
+        let release = state.hold_read("list_thread_read_grants");
+        let store = AkortStore::new(client, scope());
+        store.open_environment_interest();
+        store.start();
+        state.wait_for_calls("list_thread_read_grants", 1).await;
+
+        state.responses.lock().list_thread_read_grants = grants_response(vec![newer.clone()]);
+        store.open_interest(InterestSpec {
+            interest_id: "scoped-mission".into(),
+            collection: Collection::Missions,
+            target: v1::Target {
+                mission_id: Some(MISSION_LIVE.into()),
+                ..Default::default()
+            },
+            filter: String::new(),
+            page_size: 0,
+        });
+        let s = until(&store, |s| live(s, "scoped-mission")).await;
+        assert!(
+            !live(&s, "environment"),
+            "the global snapshot is still held"
+        );
+        assert_eq!(keys(&s.thread_read_grants), ["g-1"]);
+
+        release.send(()).unwrap();
+        let s = until(&store, |s| live(s, "environment")).await;
+        assert_eq!(
+            keys(&s.thread_read_grants),
+            ["g-1", "g-2", "g-3"],
+            "the initial global snapshot still lands after a scoped read"
+        );
+        assert_eq!(
+            s.thread_read_grants["g-1"], newer,
+            "the newer scoped revision survives the older global snapshot"
+        );
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f728_a_model_approval_without_a_primary_model_reaches_needs_you() {
+        let (client, state) = mock_with_state();
+        let store = started(client).await;
+        let rejected = store.snapshot().rejected_malformed_events;
+        let body = v1::ModelApprovalBody {
+            role_key: "reviewer".into(),
+            primary_model: String::new(),
+            binding: Some(model_binding()),
+        };
+        state
+            .emit(v1::event::Change::OwnerRequest(v1::OwnerRequest {
+                r#ref: ref_of("owner_request", "req-f728", 1),
+                blocking: true,
+                body: Some(v1::owner_request::Body::ModelApproval(body.clone())),
+                ..Default::default()
+            }))
+            .await;
+        let s = until(&store, move |s| {
+            s.requests.contains_key("req-f728") || s.rejected_malformed_events > rejected
+        })
+        .await;
+        assert_eq!(
+            s.rejected_malformed_events, rejected,
+            "the request is admitted"
+        );
+        let approvals = s.open_model_approvals();
+        let (_, found) = approvals
+            .iter()
+            .find(|(req, _)| req.r#ref.as_ref().is_some_and(|r| r.id == "req-f728"))
+            .expect("listed in open model approvals");
+        assert_eq!(*found, &body);
+        store.close();
+    }
+
+    async fn superseded_malformed_read_fails<T: Send + 'static>(
+        store: &AkortStore,
+        state: &MockState,
+        method: &str,
+        read: impl Fn(&AkortStore) -> Rpc<T>,
+        respond: impl Fn(&mut MockResponses, bool),
+    ) -> T {
+        respond(&mut state.responses.lock(), false);
+        let release = state.hold_read(method);
+        let calls = state.call_count(method);
+        let older = tokio::spawn(read(store));
+        state.wait_for_calls(method, calls + 1).await;
+
+        respond(&mut state.responses.lock(), true);
+        let newer = read(store)
+            .await
+            .unwrap_or_else(|e| panic!("{method}: {e:?}"));
+        let rejected = store.snapshot().rejected_malformed_events;
+        release.send(()).unwrap();
+        let older = older.await.unwrap();
+        assert!(
+            matches!(older, Err(ClientError::InvalidArgument(_))),
+            "{method}: a superseded malformed read still fails"
+        );
+        assert_eq!(
+            store.snapshot().rejected_malformed_events,
+            rejected + 1,
+            "{method}: and is still counted"
+        );
+        newer
+    }
+
+    #[tokio::test]
+    async fn f729_superseded_malformed_reads_still_fail_and_count() {
+        let (client, state) = mock_with_state();
+        let store = AkortStore::new(client, scope());
+
+        let gate = design_gate(NODE_MAP_VIEW, &design_artifact(NODE_MAP_VIEW, "art-1", 2));
+        let valid = gate.clone();
+        let newer = superseded_malformed_read_fails(
+            &store,
+            &state,
+            "get_design_gate",
+            |store| store.design_gate(NODE_MAP_VIEW),
+            move |r, ok| {
+                r.get_design_gate = Some(Ok(v1::DesignGate {
+                    state: if ok { gate.state } else { Some(999) },
+                    ..gate.clone()
+                }));
+            },
+        )
+        .await;
+        assert_eq!(newer, valid);
+        assert_eq!(store.snapshot().design_gate(NODE_MAP_VIEW), Some(&valid));
+
+        let policy = model_policy("reviewer", MODEL_GPT5);
+        let valid = policy.clone();
+        let newer = superseded_malformed_read_fails(
+            &store,
+            &state,
+            "get_model_approval_policy",
+            |store| store.model_approval_policy("reviewer", MODEL_GPT5),
+            move |r, ok| {
+                r.get_model_approval_policy = Some(Ok(v1::ModelApprovalPolicy {
+                    role_key: if ok {
+                        policy.role_key.clone()
+                    } else {
+                        "r".repeat(2 * akort_client::MAX_MODEL_APPROVAL_POLICY_ROW_BYTES)
+                    },
+                    ..policy.clone()
+                }));
+            },
+        )
+        .await;
+        assert_eq!(newer, valid);
+        assert_eq!(
+            store.snapshot().model_approval_policies[&("reviewer".into(), MODEL_GPT5.into())],
+            valid
+        );
+
+        let newer = superseded_malformed_read_fails(
+            &store,
+            &state,
+            "get_update_status",
+            |store| store.refresh_update_status(),
+            |r, ok| {
+                let mut status = update_status();
+                if !ok {
+                    status.last_error = Some("e".repeat(20_000));
+                }
+                r.get_update_status = Some(Ok(status));
+            },
+        )
+        .await;
+        assert_eq!(newer, update_status());
+        assert_eq!(store.snapshot().update_status(), Some(&update_status()));
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f730_an_in_flight_guide_read_never_clears_a_later_invalidation() {
+        let (client, state) = mock_with_state();
+        let store = started(client).await;
+        let guide = |id: &str| {
+            Some(Ok(v1::ListReviewGuideResponse {
+                rows: vec![guide_entry(id, PR_248, 1)],
+                ..Default::default()
+            }))
+        };
+        state.responses.lock().list_review_guide = guide("g-stale");
+        let release = state.hold_read("list_review_guide");
+        let calls = state.call_count("list_review_guide");
+        let in_flight = tokio::spawn({
+            let store = store.clone();
+            async move { store.review_guide(PR_248).await }
+        });
+        state.wait_for_calls("list_review_guide", calls + 1).await;
+
+        state
+            .emit(v1::event::Change::Invalidated(v1::Ref {
+                kind: "guides".into(),
+                id: format!("guide-{PR_248}-0000"),
+                revision: 1,
+                environment_id: String::new(),
+            }))
+            .await;
+        until(&store, |s| s.is_pr_guide_stale(PR_248)).await;
+        release.send(()).unwrap();
+        let listed = in_flight.await.unwrap().unwrap();
+        assert_eq!(listed.rows.len(), 1, "the caller still sees its own rows");
+        let s = store.snapshot();
+        assert!(s.pr_guide(PR_248).is_empty(), "stale rows never land");
+        assert!(
+            s.is_pr_guide_stale(PR_248),
+            "the read issued before the invalidation keeps the stale mark"
+        );
+
+        state.responses.lock().list_review_guide = guide("g-fresh");
+        let fresh = store.review_guide(PR_248).await.unwrap();
+        assert!(fresh.complete);
+        let s = store.snapshot();
+        assert!(
+            !s.is_pr_guide_stale(PR_248),
+            "a read issued after it clears the mark"
+        );
+        assert_eq!(
+            s.pr_guide(PR_248)
+                .iter()
+                .map(|e| e.r#ref.as_ref().unwrap().id.as_str())
+                .collect::<Vec<_>>(),
+            ["g-fresh"]
+        );
+        store.close();
+    }
 }
 
 /// Wave 4 review fixes against an in-process `akortd` over loopback gRPC (`GrpcTransport` + `AkortStore`).
@@ -3181,7 +3572,7 @@ mod real_daemon {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use akort_client::shadow::atlas::{ENV_LOCAL, NODE_MAP_VIEW};
+    use akort_client::shadow::atlas::{ENV_LOCAL, NODE_MAP_VIEW, NODE_POSITION_EVENT};
     use akort_client::{
         AkortClient, AkortStore, BackendMode, ClientError, ConnectionState, DeviceScope, GrpcAuth,
         InterestPhase, StoreSnapshot, connect_with_auth, v1,
@@ -3518,7 +3909,7 @@ mod real_daemon {
         revision_conflict(wrong_guard, "approve guarded by node.revision");
         completed(
             store
-                .approve_design(NODE_MAP_VIEW, artifact_revision, &digest)
+                .approve_design(NODE_MAP_VIEW, structural, artifact_revision, &digest)
                 .await,
             "approve design",
         );
@@ -3544,13 +3935,18 @@ mod real_daemon {
         .await;
         completed(
             store
-                .revise_design(NODE_MAP_VIEW, revised_revision, "tighten spacing")
+                .revise_design(
+                    NODE_MAP_VIEW,
+                    structural,
+                    revised_revision,
+                    "tighten spacing",
+                )
                 .await,
             "revise design",
         );
         completed(
             store
-                .waive_design_gate(NODE_MAP_VIEW, "owner accepts the current map")
+                .waive_design_gate(NODE_MAP_VIEW, structural, "owner accepts the current map")
                 .await,
             "waive design gate",
         );
@@ -3623,6 +4019,105 @@ mod real_daemon {
                 })
                 .await,
             "cancel import (cached revision)",
+        );
+        assert!(store.snapshot().pending.is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn f727_f709_pre_attach_waiver_reads_back_and_stale_reviews_conflict_against_a_real_daemon()
+     {
+        let live_daemon = Live::start().await;
+        let owner = GrpcAuth::owner(DEVICE, live_daemon.daemon.owner_session_token());
+        let client = live_daemon.client(owner).await;
+        let store = environment_store(client.clone(), scope()).await;
+        let node_id = NODE_POSITION_EVENT;
+        let waived_state = Some(v1::DesignGateState::Waived as i32);
+        let reviewed = live_daemon.node(node_id).structural_revision;
+
+        // F727: a waiver recorded before any artifact reads back as a sourceless gate.
+        let waived = completed(
+            store
+                .waive_design_gate(node_id, reviewed, "pre-attach waiver")
+                .await,
+            "pre-attach waiver",
+        );
+        let gate = store
+            .design_gate(node_id)
+            .await
+            .expect("a sourceless waived gate reads back");
+        assert_eq!(gate.state, waived_state);
+        let artifact = gate.artifact.as_ref().expect("the gate revision carrier");
+        assert!(artifact.source.is_none());
+        assert_eq!(artifact.revision, waived.revision);
+        let s = store.snapshot();
+        assert_eq!(s.design_gate(node_id), Some(&gate));
+        assert!(
+            s.design_artifacts.values().all(|a| a.source.is_some()),
+            "no sourceless artifact is cached"
+        );
+        assert!(s.design_artifacts_for_node(node_id).is_empty());
+        completed(
+            store
+                .revise_design(node_id, reviewed, artifact.revision, "revoke waiver")
+                .await,
+            "revoke the pre-attach waiver",
+        );
+        assert_ne!(
+            store.design_gate(node_id).await.unwrap().state,
+            waived_state
+        );
+
+        // F709: once the node's structure moves, the old reviewed revision conflicts instead of waiving the newer node.
+        let node = live_daemon.node(node_id);
+        completed(
+            client
+                .edit_node(v1::EditNodeRequest {
+                    meta: crate::common::meta(
+                        v1::Target {
+                            node_id: Some(node_id.into()),
+                            entity_id: Some(node_id.into()),
+                            ..target()
+                        },
+                        node.revision,
+                    ),
+                    patch_ref: Some(v1::Ref {
+                        kind: "exclusive_resource".into(),
+                        id: "gpu-f709".into(),
+                        ..Default::default()
+                    }),
+                })
+                .await,
+            "move the node's structure",
+        );
+        let moved = live_daemon.node(node_id).structural_revision;
+        assert!(moved > reviewed);
+        until(&store, move |s| {
+            s.plan_nodes
+                .get(node_id)
+                .is_some_and(|n| n.structural_revision == moved)
+        })
+        .await;
+        revision_conflict(
+            store
+                .waive_design_gate(node_id, reviewed, "stale review")
+                .await,
+            "waive at the stale reviewed revision",
+        );
+        assert_ne!(
+            store.design_gate(node_id).await.unwrap().state,
+            waived_state,
+            "the stale waiver changed nothing"
+        );
+        completed(
+            store
+                .waive_design_gate(node_id, moved, "fresh review")
+                .await,
+            "waive at the current structural revision",
+        );
+        assert_eq!(
+            store.design_gate(node_id).await.unwrap().state,
+            waived_state
         );
         assert!(store.snapshot().pending.is_empty());
         store.close();

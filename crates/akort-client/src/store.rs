@@ -217,6 +217,23 @@ pub struct StoreSnapshot {
     pub stale_pr_guides: Arc<BTreeSet<String>>,
     /// Peer rows refused by a Wave 4 validator or byte budget; the stream keeps flowing.
     pub rejected_malformed_events: u64,
+    pub indexes: StoreIndexes,
+}
+
+/// Opaque secondary indexes the reducer keeps beside `requests` and `import_items` for `O(log N)` eviction and cascades.
+#[derive(Debug, Clone, Default)]
+pub struct StoreIndexes {
+    resolved_request_ids: Arc<BTreeSet<String>>,
+    import_items_by_manifest: Arc<BTreeMap<String, BTreeSet<String>>>,
+}
+
+/// One bounded listing: `complete` is false when a page or row cap, a broken continuation or an overfull page stopped it early.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PagedList<T> {
+    pub rows: Vec<T>,
+    pub complete: bool,
+    /// Resumes the listing via the matching `*_from` call; `None` when complete or not safely resumable.
+    pub next_page_token: Option<String>,
 }
 
 /// Join of one account source with its runtime account, cooldown state and quota windows.
@@ -270,6 +287,7 @@ pub const MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES: usize = 4 * 1024;
 pub const MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES: usize = 4 * 1024;
 pub const MAX_REQUESTS_RESIDENCY: usize = 1024;
 const MAX_LIST_PAGES: usize = 128;
+const DEFAULT_PAGE_SIZE: usize = 50;
 const MAX_USAGE_PAGES: usize = 256;
 
 fn ref_bytes(r: &Option<v1::Ref>) -> usize {
@@ -407,9 +425,9 @@ pub fn estimate_pr_guide_entry_row_bytes(entry: &v1::GuideEntry) -> usize {
     });
     let witness = entry.red_before_green.as_ref().map_or(0, |w| {
         w.test_command.len()
-            + w.test_ids.iter().map(String::len).sum::<usize>()
+            + w.test_ids.iter().map(String::capacity).sum::<usize>()
             + w.test_ids
-                .len()
+                .capacity()
                 .saturating_mul(std::mem::size_of::<String>())
             + w.red_at_sha.len()
             + w.red_output_digest.len()
@@ -469,7 +487,6 @@ fn check_owner_request(req: &v1::OwnerRequest) -> Result<(), ClientError> {
     let max = match &req.body {
         Some(Body::ModelApproval(body)) => {
             require_text("model_approval.role_key", &body.role_key)?;
-            require_text("model_approval.primary_model", &body.primary_model)?;
             let binding = body.binding.as_ref().ok_or_else(|| {
                 ClientError::InvalidArgument("model_approval.binding is required".into())
             })?;
@@ -617,6 +634,11 @@ impl BoundedRow for v1::ThreadReadGrant {
     fn validate_row(&self) -> Result<(), ClientError> {
         require_text("thread_id", &self.thread_id)?;
         require_text("grantee_id", &self.grantee_id)?;
+        if self.grantee_kind.is_none() {
+            return Err(ClientError::InvalidArgument(
+                "thread_read_grant.grantee_kind is required".into(),
+            ));
+        }
         akort_proto::optional_enum::<v1::ThreadReadGranteeKind>("grantee_kind", self.grantee_kind)?;
         Ok(())
     }
@@ -714,10 +736,30 @@ impl BoundedRow for v1::DesignGate {
                 akort_proto::MAX_DESIGN_WAIVER_REASON_BYTES
             )));
         }
-        self.artifact
-            .as_ref()
-            .map_or(Ok(()), BoundedRow::validate_row)
+        let Some(artifact) = &self.artifact else {
+            return Ok(());
+        };
+        if is_decision_only_artifact(self, artifact) {
+            require_text("node_id", &artifact.node_id)?;
+        } else {
+            artifact.validate_row()?;
+        }
+        let bytes = artifact.row_bytes();
+        if bytes > MAX_DESIGN_ARTIFACT_ROW_BYTES {
+            return Err(ClientError::InvalidArgument(format!(
+                "design_artifact row is {bytes} bytes; maximum is {MAX_DESIGN_ARTIFACT_ROW_BYTES}"
+            )));
+        }
+        Ok(())
     }
+}
+
+/// A gate waived or sent back before any attach carries a sourceless artifact only to expose the gate revision.
+fn is_decision_only_artifact(gate: &v1::DesignGate, artifact: &v1::DesignArtifact) -> bool {
+    let decided = gate.state.is_some_and(|state| {
+        state == v1::DesignGateState::Waived as i32 || state == v1::DesignGateState::Revise as i32
+    });
+    decided && artifact.source.is_none() && artifact.content_digest.is_empty()
 }
 
 impl BoundedRow for v1::ImportManifest {
@@ -914,38 +956,62 @@ fn admit_rows<T: BoundedRow>(rows: Vec<T>, rejected: &mut u64) -> Vec<T> {
     admitted
 }
 
-fn with_page_token(window: Option<v1::Window>, page_token: String) -> Option<v1::Window> {
+/// Sets the continuation token and caps the page size at `page_size`, keeping any smaller size the caller asked for.
+fn with_page(window: Option<v1::Window>, page_token: String, page_size: u32) -> Option<v1::Window> {
     let mut window = window.unwrap_or_default();
-    window.page.get_or_insert_with(Default::default).page_token = page_token;
+    let page = window.page.get_or_insert_with(Default::default);
+    page.page_token = page_token;
+    page.page_size = match page.page_size {
+        0 => page_size,
+        asked => asked.min(page_size),
+    };
     Some(window)
 }
 
-/// Follows continuation tokens until the listing ends, a token repeats or a page/row cap hits; returns `(rows, complete)`.
+/// Follows continuation tokens from `start_token`, asking for at most the rows still allowed, so `rows.len() <= max_rows` always holds.
 async fn collect_pages<T, Fut>(
     max_pages: usize,
     max_rows: usize,
-    mut fetch: impl FnMut(String) -> Fut,
-) -> Result<(Vec<T>, bool), ClientError>
+    start_token: Option<&str>,
+    mut fetch: impl FnMut(String, u32) -> Fut,
+) -> Result<PagedList<T>, ClientError>
 where
     Fut: std::future::Future<Output = Result<(Vec<T>, Option<v1::PageInfo>), ClientError>>,
 {
     let mut rows = Vec::new();
-    let mut token = String::new();
+    let mut token = start_token.unwrap_or_default().to_owned();
+    let partial = |rows, token: String| PagedList {
+        rows,
+        complete: false,
+        next_page_token: non_empty(&token).map(str::to_owned),
+    };
     for _ in 0..max_pages {
-        let (page_rows, page) = fetch(token.clone()).await?;
+        let remaining = max_rows.saturating_sub(rows.len());
+        if remaining == 0 {
+            return Ok(partial(rows, token));
+        }
+        let page_size = u32::try_from(remaining.min(DEFAULT_PAGE_SIZE)).unwrap_or(u32::MAX);
+        let (mut page_rows, page) = fetch(token.clone(), page_size).await?;
+        if page_rows.len() > remaining {
+            page_rows.truncate(remaining);
+            rows.extend(page_rows);
+            // The peer ignored `page_size`; no token resumes after the dropped rows.
+            return Ok(partial(rows, String::new()));
+        }
         rows.extend(page_rows);
         let Some(info) = page.filter(|p| p.has_more) else {
-            return Ok((rows, true));
+            return Ok(PagedList {
+                rows,
+                complete: true,
+                next_page_token: None,
+            });
         };
-        if info.next_page_token.is_empty()
-            || info.next_page_token == token
-            || rows.len() >= max_rows
-        {
-            return Ok((rows, false));
+        if info.next_page_token.is_empty() || info.next_page_token == token {
+            return Ok(partial(rows, String::new()));
         }
         token = info.next_page_token;
     }
-    Ok((rows, false))
+    Ok(partial(rows, token))
 }
 
 /// An optional Wave 4 read the peer does not serve, or keeps owner-only for this viewer, hydrates nothing.
@@ -975,6 +1041,15 @@ fn remove_row<K: Ord + Clone + std::borrow::Borrow<Q>, Q: Ord + ?Sized, T: Clone
 ) {
     if map.contains_key(id) {
         Arc::make_mut(map).remove(id);
+    }
+}
+
+fn unindex_item(index: &mut BTreeMap<String, BTreeSet<String>>, manifest_id: &str, id: &str) {
+    if let Some(children) = index.get_mut(manifest_id) {
+        children.remove(id);
+        if children.is_empty() {
+            index.remove(manifest_id);
+        }
     }
 }
 
@@ -1854,22 +1929,7 @@ impl StoreSnapshot {
                     self.mark_stale("requests");
                 }
                 self.note_rejection(checked)?;
-                let (id, rev) = (rid(&r.r#ref).to_owned(), rrev(&r.r#ref));
-                let inserting = !id.is_empty() && !self.requests.contains_key(&id);
-                upsert(&mut self.requests, &id, rev, r, |x| rrev(&x.r#ref));
-                if inserting && self.requests.len() > MAX_REQUESTS_RESIDENCY {
-                    let requests = Arc::make_mut(&mut self.requests);
-                    while requests.len() > MAX_REQUESTS_RESIDENCY {
-                        let resolved = requests
-                            .iter()
-                            .find(|(key, req)| req.resolution.is_some() && **key != id)
-                            .map(|(key, _)| key.clone());
-                        match resolved {
-                            Some(key) => requests.remove(&key),
-                            None => requests.pop_first().map(|(_, req)| req),
-                        };
-                    }
-                }
+                self.upsert_request(r);
             }
             Change::PlanNode(n) => {
                 let (id, rev) = (n.id.clone(), n.revision);
@@ -1968,6 +2028,136 @@ impl StoreSnapshot {
         Ok(())
     }
 
+    /// Upserts a request and keeps `resolved_request_ids` in step; at the residency cap it evicts resolved rows first.
+    fn upsert_request(&mut self, r: v1::OwnerRequest) {
+        let (id, rev) = (rid(&r.r#ref).to_owned(), rrev(&r.r#ref));
+        let inserting = !id.is_empty() && !self.requests.contains_key(&id);
+        upsert(&mut self.requests, &id, rev, r, |x| rrev(&x.r#ref));
+        let resolved = self
+            .requests
+            .get(&id)
+            .is_some_and(|req| req.resolution.is_some());
+        self.index_request(&id, resolved);
+        if !inserting || self.requests.len() <= MAX_REQUESTS_RESIDENCY {
+            return;
+        }
+        let requests = Arc::make_mut(&mut self.requests);
+        let index = Arc::make_mut(&mut self.indexes.resolved_request_ids);
+        let mut held = None;
+        while requests.len() > MAX_REQUESTS_RESIDENCY {
+            let victim = loop {
+                match index.pop_first() {
+                    Some(key) if key == id => held = Some(key),
+                    Some(key) if requests.contains_key(&key) => break Some(key),
+                    Some(_) => {}
+                    None => break None,
+                }
+            };
+            match victim {
+                Some(key) => {
+                    requests.remove(&key);
+                }
+                None => {
+                    if let Some((key, _)) = requests.pop_first() {
+                        index.remove(&key);
+                    }
+                }
+            }
+        }
+        if let Some(key) = held.filter(|key| requests.contains_key(key)) {
+            index.insert(key);
+        }
+    }
+
+    fn index_request(&mut self, id: &str, resolved: bool) {
+        if id.is_empty() || self.indexes.resolved_request_ids.contains(id) == resolved {
+            return;
+        }
+        let index = Arc::make_mut(&mut self.indexes.resolved_request_ids);
+        if resolved {
+            index.insert(id.to_owned());
+        } else {
+            index.remove(id);
+        }
+    }
+
+    /// Inserts an admitted import item, keeping `import_items_by_manifest` in step through moves and cap evictions.
+    fn upsert_import_item(&mut self, item: v1::ImportItem) {
+        let Some(key) = item.row_key() else { return };
+        let previous = match self.import_items.get(&key) {
+            Some(current) if current.row_revision() > item.row_revision() || *current == item => {
+                return;
+            }
+            current => current.map(|c| c.manifest_id.clone()),
+        };
+        let items = Arc::make_mut(&mut self.import_items);
+        let index = Arc::make_mut(&mut self.indexes.import_items_by_manifest);
+        match previous {
+            Some(manifest_id) => unindex_item(index, &manifest_id, &key),
+            None => {
+                while items.len() >= MAX_IMPORT_ITEMS {
+                    let Some((evicted, row)) = items.pop_first() else {
+                        break;
+                    };
+                    unindex_item(index, &row.manifest_id, &evicted);
+                }
+            }
+        }
+        index
+            .entry(item.manifest_id.clone())
+            .or_default()
+            .insert(key.clone());
+        items.insert(key, item);
+    }
+
+    fn remove_import_item(&mut self, id: &str) {
+        let Some(manifest_id) = self.import_items.get(id).map(|i| i.manifest_id.clone()) else {
+            return;
+        };
+        Arc::make_mut(&mut self.import_items).remove(id);
+        unindex_item(
+            Arc::make_mut(&mut self.indexes.import_items_by_manifest),
+            &manifest_id,
+            id,
+        );
+    }
+
+    /// Drops one manifest's indexed items in `O(k log N)`, never scanning other manifests' items.
+    fn remove_manifest_items(&mut self, manifest_id: &str) {
+        if !self
+            .indexes
+            .import_items_by_manifest
+            .contains_key(manifest_id)
+        {
+            return;
+        }
+        let children = Arc::make_mut(&mut self.indexes.import_items_by_manifest)
+            .remove(manifest_id)
+            .unwrap_or_default();
+        let items = Arc::make_mut(&mut self.import_items);
+        for id in children {
+            items.remove(&id);
+        }
+    }
+
+    /// Replaces one manifest's admitted items via the index; a newer cached row survives the listing.
+    fn replace_manifest_items(&mut self, manifest_id: &str, rows: Vec<v1::ImportItem>) {
+        let mut next = collect_rows(rows);
+        keep_newer(&self.import_items, &mut next);
+        let current = self.indexes.import_items_by_manifest.get(manifest_id);
+        let unchanged = current.map_or(0, BTreeSet::len) == next.len()
+            && next
+                .iter()
+                .all(|(key, row)| self.import_items.get(key) == Some(row));
+        if unchanged {
+            return;
+        }
+        self.remove_manifest_items(manifest_id);
+        for row in next.into_values() {
+            self.upsert_import_item(row);
+        }
+    }
+
     /// Accepts a batch only when its revision does not go backwards.
     fn apply_recovery_batch(&mut self, batch: v1::RecoveryBatch) {
         if self
@@ -1990,7 +2180,10 @@ impl StoreSnapshot {
             "wave" | "waves" => remove(&mut self.waves, &r.id),
             "queue_item" | "queue" => remove(&mut self.queue, &r.id),
             "transcript_item" | "transcript" => remove(&mut self.transcript, &r.id),
-            "owner_request" | "requests" => remove(&mut self.requests, &r.id),
+            "owner_request" | "requests" => {
+                remove(&mut self.requests, &r.id);
+                self.index_request(&r.id, false);
+            }
             "plan_node" | "plan_nodes" => {
                 remove(&mut self.plan_nodes, &r.id);
                 remove(&mut self.lane_gates, &r.id);
@@ -2055,9 +2248,10 @@ impl StoreSnapshot {
             "design_gate" | "design_gates" => remove(&mut self.design_gates, &r.id),
             "design_artifact" | "design_artifacts" => remove(&mut self.design_artifacts, &r.id),
             "import_manifest" | "import_manifests" | "import" | "imports" => {
-                remove(&mut self.import_manifests, &r.id)
+                remove(&mut self.import_manifests, &r.id);
+                self.remove_manifest_items(&r.id);
             }
-            "import_item" | "import_items" => remove(&mut self.import_items, &r.id),
+            "import_item" | "import_items" => self.remove_import_item(&r.id),
             "guide" | "guides" | "guide_entry" | "guide_entries" => {
                 remove(&mut self.pr_guides, &r.id)
             }
@@ -2252,10 +2446,14 @@ impl StoreSnapshot {
         upsert_bounded(&mut self.design_artifacts, artifact)
     }
 
-    /// Caches the gate by node and its embedded artifact metadata by artifact id.
+    /// Caches the gate by node and, when it names a source, its embedded artifact metadata by artifact id.
     pub fn apply_design_gate(&mut self, gate: v1::DesignGate) -> Result<(), ClientError> {
         check_row(&gate)?;
-        if let Some(artifact) = gate.artifact.clone().filter(|a| a.row_key().is_some()) {
+        if let Some(artifact) = gate
+            .artifact
+            .clone()
+            .filter(|a| a.source.is_some() && a.row_key().is_some())
+        {
             upsert_admitted(&mut self.design_artifacts, artifact);
         }
         upsert_admitted(&mut self.design_gates, gate);
@@ -2287,7 +2485,9 @@ impl StoreSnapshot {
     }
 
     pub fn apply_import_item(&mut self, item: v1::ImportItem) -> Result<(), ClientError> {
-        upsert_bounded(&mut self.import_items, item)
+        check_row(&item)?;
+        self.upsert_import_item(item);
+        Ok(())
     }
 
     pub fn replace_import_items_for_manifest(
@@ -2305,11 +2505,7 @@ impl StoreSnapshot {
                 )));
             }
         }
-        replace_subset_admitted(
-            &mut self.import_items,
-            |item| item.manifest_id == manifest_id,
-            rows,
-        );
+        self.replace_manifest_items(manifest_id, rows);
         Ok(())
     }
 
@@ -2507,8 +2703,12 @@ impl StoreSnapshot {
     }
 
     pub fn import_items_for_manifest(&self, manifest_id: &str) -> Vec<&v1::ImportItem> {
-        self.import_items
-            .values()
+        self.indexes
+            .import_items_by_manifest
+            .get(manifest_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.import_items.get(id))
             .filter(|i| i.manifest_id == manifest_id)
             .collect()
     }
@@ -2572,6 +2772,8 @@ struct State {
     seen_order: VecDeque<String>,
     refresh_requests: u64,
     refresh_applied: BTreeMap<String, u64>,
+    /// Refresh generation issued when an id-less guide invalidation arrived; older in-flight guide reads cannot land.
+    global_guide_invalidated_gen: u64,
 }
 
 impl State {
@@ -2579,6 +2781,21 @@ impl State {
     fn begin_refresh(&mut self) -> u64 {
         self.refresh_requests += 1;
         self.refresh_requests
+    }
+
+    /// Only an unscoped snapshot advances the global replacement generation; a scoped one orders merges per interest.
+    fn accept_listing(
+        &mut self,
+        base: &str,
+        interest_id: &str,
+        unscoped: bool,
+        generation: u64,
+    ) -> bool {
+        if unscoped {
+            self.accept_generation(base, generation)
+        } else {
+            self.accept_generation(&format!("{base}:scope:{interest_id}"), generation)
+        }
     }
 
     /// Records `generation` for `key` unless a later-issued refresh of that key already landed; returns whether it may apply.
@@ -2592,6 +2809,23 @@ impl State {
         }
         self.refresh_applied.insert(key.to_owned(), generation);
         true
+    }
+
+    /// A guide read may land only when issued after every guide invalidation covering `pr_id`.
+    fn accept_guide_generation(&mut self, pr_id: &str, generation: u64) -> bool {
+        generation >= self.global_guide_invalidated_gen
+            && self.accept_generation(&format!("pr_guide:{pr_id}"), generation)
+    }
+
+    /// Supersedes guide reads already in flight so they cannot clear the stale mark this invalidation sets.
+    fn note_guide_invalidation(&mut self, id: &str) {
+        let generation = self.begin_refresh();
+        if id.is_empty() {
+            self.global_guide_invalidated_gen = generation;
+        } else {
+            self.refresh_applied
+                .insert(format!("pr_guide:{}", guide_pr_id(id)), generation);
+        }
     }
 
     /// Stores `summary` unless a later-issued request for the mission already landed; returns whether it did.
@@ -2628,6 +2862,11 @@ impl State {
             if self.view.pending.contains_key(id) {
                 Arc::make_mut(&mut self.view.pending).remove(id);
             }
+        }
+        if let Change::Invalidated(r) = &change
+            && matches!(r.kind.as_str(), "guides" | "guide")
+        {
+            self.note_guide_invalidation(&r.id);
         }
         // A refused row is counted and marked stale on the view; the stream keeps applying.
         let _ = self.view.apply_change_with_seen(change, &mut self.seen);
@@ -2685,6 +2924,7 @@ impl AkortStore {
                     seen_order: VecDeque::new(),
                     refresh_requests: 0,
                     refresh_applied: BTreeMap::new(),
+                    global_guide_invalidated_gen: 0,
                 }),
                 scope,
                 published: RwLock::new(Arc::new(view)),
@@ -3876,12 +4116,15 @@ impl AkortStore {
             .plan_nodes
             .get(node_id)
             .map_or(0, |n| n.structural_revision);
-        let target = v1::Target {
+        (self.design_node_target(node_id), revision)
+    }
+
+    fn design_node_target(&self, node_id: &str) -> v1::Target {
+        v1::Target {
             node_id: Some(node_id.to_owned()),
             entity_id: Some(node_id.to_owned()),
             ..self.target()
-        };
-        (target, revision)
+        }
     }
 
     /// The caller's manifest revision, else the cached one; import transitions are CAS-guarded and need it.
@@ -3902,30 +4145,50 @@ impl AkortStore {
         Ok(revision)
     }
 
-    fn list_window(&self) -> impl Fn(String) -> v1::Window + Send + 'static {
+    fn list_window(&self) -> impl Fn(String, u32) -> v1::Window + Send + 'static {
         let window = self.window();
-        move |token| with_page_token(Some(window.clone()), token).unwrap_or_default()
+        move |token, page_size| {
+            with_page(Some(window.clone()), token, page_size).unwrap_or_default()
+        }
     }
 
-    pub fn refresh_account_sources(&self) -> Rpc<Vec<v1::AccountSource>> {
+    pub fn refresh_account_sources(&self) -> Rpc<PagedList<v1::AccountSource>> {
+        self.list_account_sources_page(None)
+    }
+
+    pub fn refresh_account_sources_from(
+        &self,
+        page_token: &str,
+    ) -> Rpc<PagedList<v1::AccountSource>> {
+        self.list_account_sources_page(Some(page_token.to_owned()))
+    }
+
+    fn list_account_sources_page(
+        &self,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::AccountSource>> {
         let inner = self.inner.clone();
         let window = self.list_window();
         Box::pin(async move {
             let generation = inner.state.lock().begin_refresh();
             let client = inner.client.clone();
-            let (rows, complete) =
-                collect_pages(MAX_LIST_PAGES, v1::AccountSource::MAX_ROWS, |token| {
-                    let call =
-                        client.list_account_sources(list_account_sources_request(window(token)));
+            let listed = collect_pages(
+                MAX_LIST_PAGES,
+                v1::AccountSource::MAX_ROWS,
+                start.as_deref(),
+                |token, size| {
+                    let call = client
+                        .list_account_sources(list_account_sources_request(window(token, size)));
                     async move { call.await.map(|r| (r.rows, r.page)) }
-                })
-                .await?;
+                },
+            )
+            .await?;
             Ok(inner.install_listed(
                 "account_sources",
                 generation,
                 |v| &mut v.account_sources,
-                rows,
-                complete,
+                listed,
+                start.is_none(),
             ))
         })
     }
@@ -3942,32 +4205,51 @@ impl AkortStore {
             let request = request?;
             let generation = inner.state.lock().begin_refresh();
             let policy = inner.client.get_model_approval_policy(request).await?;
-            inner.reduce_fresh(&key, generation, |view| {
+            inner.reduce_fresh(&key, generation, check_row(&policy), |view| {
                 view.apply_model_approval_policy(policy.clone())
             })?;
             Ok(policy)
         })
     }
 
-    pub fn refresh_thread_read_grants(&self) -> Rpc<Vec<v1::ThreadReadGrant>> {
+    pub fn refresh_thread_read_grants(&self) -> Rpc<PagedList<v1::ThreadReadGrant>> {
+        self.list_thread_read_grants_page(None)
+    }
+
+    pub fn refresh_thread_read_grants_from(
+        &self,
+        page_token: &str,
+    ) -> Rpc<PagedList<v1::ThreadReadGrant>> {
+        self.list_thread_read_grants_page(Some(page_token.to_owned()))
+    }
+
+    fn list_thread_read_grants_page(
+        &self,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::ThreadReadGrant>> {
         let inner = self.inner.clone();
         let window = self.list_window();
         Box::pin(async move {
             let generation = inner.state.lock().begin_refresh();
             let client = inner.client.clone();
-            let (rows, complete) =
-                collect_pages(MAX_LIST_PAGES, v1::ThreadReadGrant::MAX_ROWS, |token| {
-                    let call = client
-                        .list_thread_read_grants(list_thread_read_grants_request(window(token)));
+            let listed = collect_pages(
+                MAX_LIST_PAGES,
+                v1::ThreadReadGrant::MAX_ROWS,
+                start.as_deref(),
+                |token, size| {
+                    let call = client.list_thread_read_grants(list_thread_read_grants_request(
+                        window(token, size),
+                    ));
                     async move { call.await.map(|r| (r.rows, r.page)) }
-                })
-                .await?;
+                },
+            )
+            .await?;
             Ok(inner.install_listed(
                 "thread_read_grants",
                 generation,
                 |v| &mut v.thread_read_grants,
-                rows,
-                complete,
+                listed,
+                start.is_none(),
             ))
         })
     }
@@ -3980,15 +4262,21 @@ impl AkortStore {
         Box::pin(async move {
             let generation = inner.state.lock().begin_refresh();
             let inspection = inner.client.lane_inspect(target).await?;
-            inner.reduce_fresh(&format!("lane_inspection:{node_id}"), generation, |view| {
-                if let Some(adoption) = inspection.adoption.clone() {
-                    view.apply_plan_adoption(adoption)?;
-                }
-                if let Some(gate) = inspection.gate.clone() {
-                    Arc::make_mut(&mut view.lane_gates).insert(node_id, gate);
-                }
-                Ok(())
-            })?;
+            let checked = inspection.adoption.as_ref().map_or(Ok(()), check_row);
+            inner.reduce_fresh(
+                &format!("lane_inspection:{node_id}"),
+                generation,
+                checked,
+                |view| {
+                    if let Some(adoption) = inspection.adoption.clone() {
+                        view.apply_plan_adoption(adoption)?;
+                    }
+                    if let Some(gate) = inspection.gate.clone() {
+                        Arc::make_mut(&mut view.lane_gates).insert(node_id, gate);
+                    }
+                    Ok(())
+                },
+            )?;
             Ok(inspection)
         })
     }
@@ -3996,12 +4284,12 @@ impl AkortStore {
     /// Fetches a node's design gate and caches it with its lightweight artifact metadata.
     pub fn design_gate(&self, node_id: &str) -> Rpc<v1::DesignGate> {
         let inner = self.inner.clone();
-        let (target, _) = self.design_target(node_id);
+        let target = self.design_node_target(node_id);
         let key = format!("design_gate:{node_id}");
         Box::pin(async move {
             let generation = inner.state.lock().begin_refresh();
             let gate = inner.client.get_design_gate(target).await?;
-            inner.reduce_fresh(&key, generation, |view| {
+            inner.reduce_fresh(&key, generation, check_row(&gate), |view| {
                 view.apply_design_gate(gate.clone())
             })?;
             Ok(gate)
@@ -4014,86 +4302,138 @@ impl AkortStore {
         Box::pin(async move {
             let generation = inner.state.lock().begin_refresh();
             let status = inner.client.get_update_status(request).await?;
-            inner.reduce_fresh("update_status", generation, |view| {
-                view.apply_update_status(status.clone())
-            })?;
+            inner.reduce_fresh(
+                "update_status",
+                generation,
+                validate_update_status(&status),
+                |view| view.apply_update_status(status.clone()),
+            )?;
             Ok(status)
         })
     }
 
-    pub fn refresh_imports(&self) -> Rpc<Vec<v1::ImportManifest>> {
+    pub fn refresh_imports(&self) -> Rpc<PagedList<v1::ImportManifest>> {
+        self.list_imports_page(None)
+    }
+
+    pub fn refresh_imports_from(&self, page_token: &str) -> Rpc<PagedList<v1::ImportManifest>> {
+        self.list_imports_page(Some(page_token.to_owned()))
+    }
+
+    fn list_imports_page(&self, start: Option<String>) -> Rpc<PagedList<v1::ImportManifest>> {
         let inner = self.inner.clone();
         let window = self.list_window();
         Box::pin(async move {
             let generation = inner.state.lock().begin_refresh();
             let client = inner.client.clone();
-            let (rows, complete) =
-                collect_pages(MAX_LIST_PAGES, v1::ImportManifest::MAX_ROWS, |token| {
+            let listed = collect_pages(
+                MAX_LIST_PAGES,
+                v1::ImportManifest::MAX_ROWS,
+                start.as_deref(),
+                |token, size| {
                     let call = client.list_imports(v1::ListImportsRequest {
-                        window: Some(window(token)),
+                        window: Some(window(token, size)),
                     });
                     async move { call.await.map(|r| (r.rows, r.page)) }
-                })
-                .await?;
+                },
+            )
+            .await?;
             Ok(inner.install_listed(
                 "import_manifests",
                 generation,
                 |v| &mut v.import_manifests,
-                rows,
-                complete,
+                listed,
+                start.is_none(),
             ))
         })
     }
 
-    /// Lists one manifest's items; a complete listing replaces that manifest's cached items.
-    pub fn import_items(&self, manifest_ref: v1::Ref) -> Rpc<Vec<v1::ImportItem>> {
+    /// Lists one manifest's items; only a complete listing from the first page replaces that manifest's cached items.
+    pub fn import_items(&self, manifest_ref: v1::Ref) -> Rpc<PagedList<v1::ImportItem>> {
+        self.list_import_items_page(manifest_ref, None)
+    }
+
+    pub fn import_items_from(
+        &self,
+        manifest_ref: v1::Ref,
+        page_token: &str,
+    ) -> Rpc<PagedList<v1::ImportItem>> {
+        self.list_import_items_page(manifest_ref, Some(page_token.to_owned()))
+    }
+
+    fn list_import_items_page(
+        &self,
+        manifest_ref: v1::Ref,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::ImportItem>> {
         let inner = self.inner.clone();
         let manifest_id = manifest_ref.id.clone();
-        let window = self.list_window();
-        let request = list_import_items_request(window(String::new()), manifest_ref);
+        let request = list_import_items_request(self.window(), manifest_ref);
         Box::pin(async move {
             let request = request?;
             let generation = inner.state.lock().begin_refresh();
             let client = inner.client.clone();
-            let (rows, complete) =
-                collect_pages(MAX_LIST_PAGES, v1::ImportItem::MAX_ROWS, |token| {
+            let mut listed = collect_pages(
+                MAX_LIST_PAGES,
+                v1::ImportItem::MAX_ROWS,
+                start.as_deref(),
+                |token, size| {
                     let call = client.list_import_items(v1::ListImportItemsRequest {
-                        window: with_page_token(request.window.clone(), token),
+                        window: with_page(request.window.clone(), token, size),
                         ..request.clone()
                     });
                     async move { call.await.map(|r| (r.rows, r.page)) }
-                })
-                .await?;
+                },
+            )
+            .await?;
             let mut state = inner.state.lock();
             if !state.accept_generation(&format!("import_items:{manifest_id}"), generation) {
-                return Ok(rows
-                    .into_iter()
-                    .filter(|i| i.manifest_id == manifest_id)
-                    .collect());
+                listed
+                    .rows
+                    .retain(|i| i.manifest_id == manifest_id && check_row(i).is_ok());
+                return Ok(listed);
             }
             let view = &mut state.view;
-            let mut rows = admit_rows(rows, &mut view.rejected_malformed_events);
+            let mut rows = admit_rows(
+                std::mem::take(&mut listed.rows),
+                &mut view.rejected_malformed_events,
+            );
             let before = rows.len();
             rows.retain(|item| item.manifest_id == manifest_id);
             view.rejected_malformed_events = view
                 .rejected_malformed_events
                 .saturating_add((before - rows.len()) as u64);
-            if complete {
-                replace_subset_admitted(
-                    &mut view.import_items,
-                    |item| item.manifest_id == manifest_id,
-                    rows.clone(),
-                );
+            if start.is_none() && listed.complete {
+                view.replace_manifest_items(&manifest_id, rows.clone());
             } else {
-                install_rows(&mut view.import_items, rows.clone(), false);
+                for row in rows.iter().cloned() {
+                    view.upsert_import_item(row);
+                }
             }
             inner.publish(&mut state);
-            Ok(rows)
+            listed.rows = rows;
+            Ok(listed)
         })
     }
 
-    /// Lists a PR's review guide; a complete listing replaces that PR's cached entries.
-    pub fn review_guide(&self, pr_id: &str) -> Rpc<Vec<v1::GuideEntry>> {
+    /// Lists a PR's review guide; only a complete first-page listing replaces that PR's entries and clears its stale mark.
+    pub fn review_guide(&self, pr_id: &str) -> Rpc<PagedList<v1::GuideEntry>> {
+        self.list_review_guide_page(pr_id, None)
+    }
+
+    pub fn review_guide_from(
+        &self,
+        pr_id: &str,
+        page_token: &str,
+    ) -> Rpc<PagedList<v1::GuideEntry>> {
+        self.list_review_guide_page(pr_id, Some(page_token.to_owned()))
+    }
+
+    fn list_review_guide_page(
+        &self,
+        pr_id: &str,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::GuideEntry>> {
         let inner = self.inner.clone();
         let window = v1::Window {
             target: Some(v1::Target {
@@ -4108,54 +4448,84 @@ impl AkortStore {
             let request = request?;
             let generation = inner.state.lock().begin_refresh();
             let client = inner.client.clone();
-            let (rows, complete) =
-                collect_pages(MAX_LIST_PAGES, v1::GuideEntry::MAX_ROWS, |token| {
+            let mut listed = collect_pages(
+                MAX_LIST_PAGES,
+                v1::GuideEntry::MAX_ROWS,
+                start.as_deref(),
+                |token, size| {
                     let call = client.list_review_guide(v1::ListReviewGuideRequest {
-                        window: with_page_token(request.window.clone(), token),
+                        window: with_page(request.window.clone(), token, size),
                         ..request.clone()
                     });
                     async move { call.await.map(|r| (r.rows, r.page)) }
-                })
-                .await?;
+                },
+            )
+            .await?;
             let mut state = inner.state.lock();
-            if !state.accept_generation(&format!("pr_guide:{pr_id}"), generation) {
-                return Ok(rows.into_iter().filter(|e| e.pr_id == pr_id).collect());
+            if !state.accept_guide_generation(&pr_id, generation) {
+                listed
+                    .rows
+                    .retain(|e| e.pr_id == pr_id && check_row(e).is_ok());
+                return Ok(listed);
             }
             let view = &mut state.view;
-            let mut rows = admit_rows(rows, &mut view.rejected_malformed_events);
+            let mut rows = admit_rows(
+                std::mem::take(&mut listed.rows),
+                &mut view.rejected_malformed_events,
+            );
             let before = rows.len();
             rows.retain(|entry| entry.pr_id == pr_id);
             view.rejected_malformed_events = view
                 .rejected_malformed_events
                 .saturating_add((before - rows.len()) as u64);
-            if complete {
+            if start.is_none() && listed.complete {
                 view.replace_pr_guide(&pr_id, rows.clone())?;
             } else {
                 install_rows(&mut view.pr_guides, rows.clone(), false);
             }
             inner.publish(&mut state);
-            Ok(rows)
+            listed.rows = rows;
+            Ok(listed)
         })
     }
 
-    pub fn refresh_tab_bindings(&self) -> Rpc<Vec<v1::BrowserTabBinding>> {
+    pub fn refresh_tab_bindings(&self) -> Rpc<PagedList<v1::BrowserTabBinding>> {
+        self.list_tab_bindings_page(None)
+    }
+
+    pub fn refresh_tab_bindings_from(
+        &self,
+        page_token: &str,
+    ) -> Rpc<PagedList<v1::BrowserTabBinding>> {
+        self.list_tab_bindings_page(Some(page_token.to_owned()))
+    }
+
+    fn list_tab_bindings_page(
+        &self,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::BrowserTabBinding>> {
         let inner = self.inner.clone();
         let window = self.list_window();
         Box::pin(async move {
             let generation = inner.state.lock().begin_refresh();
             let client = inner.client.clone();
-            let (rows, complete) =
-                collect_pages(MAX_LIST_PAGES, v1::BrowserTabBinding::MAX_ROWS, |token| {
-                    let call = client.list_tab_bindings(list_tab_bindings_request(window(token)));
+            let listed = collect_pages(
+                MAX_LIST_PAGES,
+                v1::BrowserTabBinding::MAX_ROWS,
+                start.as_deref(),
+                |token, size| {
+                    let call =
+                        client.list_tab_bindings(list_tab_bindings_request(window(token, size)));
                     async move { call.await.map(|r| (r.rows, r.page)) }
-                })
-                .await?;
+                },
+            )
+            .await?;
             Ok(inner.install_listed(
                 "tab_bindings",
                 generation,
                 |v| &mut v.tab_bindings,
-                rows,
-                complete,
+                listed,
+                start.is_none(),
             ))
         })
     }
@@ -4429,15 +4799,17 @@ impl AkortStore {
         ))
     }
 
+    /// Owner decisions guard the structural revision the owner reviewed, never whatever the cache holds at submit time.
     pub fn approve_design(
         &self,
         node_id: &str,
+        reviewed_structural_revision: u64,
         artifact_revision: u64,
         content_digest: &str,
     ) -> Rpc<v1::Receipt> {
-        let (target, revision) = self.design_target(node_id);
+        let target = self.design_node_target(node_id);
         self.submit_built(Command::approve_design(
-            self.meta(target, revision),
+            self.meta(target, reviewed_structural_revision),
             artifact_revision,
             content_digest,
         ))
@@ -4446,21 +4818,27 @@ impl AkortStore {
     pub fn revise_design(
         &self,
         node_id: &str,
+        reviewed_structural_revision: u64,
         artifact_revision: u64,
         feedback: &str,
     ) -> Rpc<v1::Receipt> {
-        let (target, revision) = self.design_target(node_id);
+        let target = self.design_node_target(node_id);
         self.submit_built(Command::revise_design(
-            self.meta(target, revision),
+            self.meta(target, reviewed_structural_revision),
             artifact_revision,
             feedback,
         ))
     }
 
-    pub fn waive_design_gate(&self, node_id: &str, reason: &str) -> Rpc<v1::Receipt> {
-        let (target, revision) = self.design_target(node_id);
+    pub fn waive_design_gate(
+        &self,
+        node_id: &str,
+        reviewed_structural_revision: u64,
+        reason: &str,
+    ) -> Rpc<v1::Receipt> {
+        let target = self.design_node_target(node_id);
         self.submit_built(Command::waive_design_gate(
-            self.meta(target, revision),
+            self.meta(target, reviewed_structural_revision),
             reason,
         ))
     }
@@ -4621,14 +4999,20 @@ impl Inner {
         result
     }
 
-    /// Like `reduce`, but drops the result when a later-issued refresh of `key` already landed.
+    /// Like `reduce`, but refuses a malformed read even when superseded, then drops it if a later refresh of `key` landed.
     fn reduce_fresh(
         &self,
         key: &str,
         generation: u64,
+        checked: Result<(), ClientError>,
         f: impl FnOnce(&mut StoreSnapshot) -> Result<(), ClientError>,
     ) -> Result<(), ClientError> {
         let mut state = self.state.lock();
+        if checked.is_err() {
+            let result = state.view.note_rejection(checked);
+            self.publish(&mut state);
+            return result;
+        }
         if !state.accept_generation(key, generation) {
             return Ok(());
         }
@@ -4638,27 +5022,29 @@ impl Inner {
         result
     }
 
-    /// Installs one listed Wave 4 collection unless a newer refresh of `key` landed, replacing it when complete.
+    /// Installs one listed Wave 4 collection unless a newer refresh of `key` landed; only a complete listing from the first page replaces it.
     fn install_listed<T: BoundedRow>(
         &self,
         key: &str,
         generation: u64,
         select: SelectRows<T>,
-        rows: Vec<T>,
-        complete: bool,
-    ) -> Vec<T> {
+        mut listed: PagedList<T>,
+        from_start: bool,
+    ) -> PagedList<T> {
         let mut state = self.state.lock();
         if !state.accept_generation(key, generation) {
-            return rows
-                .into_iter()
-                .filter(|row| check_row(row).is_ok())
-                .collect();
+            listed.rows.retain(|row| check_row(row).is_ok());
+            return listed;
         }
         let view = &mut state.view;
-        let rows = admit_rows(rows, &mut view.rejected_malformed_events);
-        install_rows(select(view), rows.clone(), complete);
+        let rows = admit_rows(
+            std::mem::take(&mut listed.rows),
+            &mut view.rejected_malformed_events,
+        );
+        install_rows(select(view), rows.clone(), from_start && listed.complete);
         self.publish(&mut state);
-        rows
+        listed.rows = rows;
+        listed
     }
 
     /// Publishes under the state lock so revisions never go backwards.
@@ -4918,7 +5304,7 @@ impl Inner {
             )
         };
         let t = &spec.target;
-        let authoritative = spec.filter.is_empty()
+        let unscoped = spec.filter.is_empty()
             && [
                 &t.project_id,
                 &t.mission_id,
@@ -5017,43 +5403,66 @@ impl Inner {
                         state.view.usage_pages_complete = complete;
                     }
                     Loaded::AccountSources(rows, complete) => {
-                        if state.accept_generation("account_sources", generation_fetch) {
+                        if state.accept_listing(
+                            "account_sources",
+                            &interest_id,
+                            unscoped,
+                            generation_fetch,
+                        ) {
                             state.view.hydrate(
                                 |v| &mut v.account_sources,
                                 rows,
-                                complete && authoritative,
+                                complete && unscoped,
                             );
                         }
                     }
                     Loaded::ImportManifests(rows, complete) => {
-                        if state.accept_generation("import_manifests", generation_fetch) {
+                        if state.accept_listing(
+                            "import_manifests",
+                            &interest_id,
+                            unscoped,
+                            generation_fetch,
+                        ) {
                             state.view.hydrate(
                                 |v| &mut v.import_manifests,
                                 rows,
-                                complete && authoritative,
+                                complete && unscoped,
                             );
                         }
                     }
                     Loaded::ThreadReadGrants(rows, complete) => {
-                        if state.accept_generation("thread_read_grants", generation_fetch) {
+                        if state.accept_listing(
+                            "thread_read_grants",
+                            &interest_id,
+                            unscoped,
+                            generation_fetch,
+                        ) {
                             state.view.hydrate(
                                 |v| &mut v.thread_read_grants,
                                 rows,
-                                complete && authoritative,
+                                complete && unscoped,
                             );
                         }
                     }
                     Loaded::TabBindings(rows, complete) => {
-                        if state.accept_generation("tab_bindings", generation_fetch) {
-                            state.view.hydrate(
-                                |v| &mut v.tab_bindings,
-                                rows,
-                                complete && authoritative,
-                            );
+                        if state.accept_listing(
+                            "tab_bindings",
+                            &interest_id,
+                            unscoped,
+                            generation_fetch,
+                        ) {
+                            state
+                                .view
+                                .hydrate(|v| &mut v.tab_bindings, rows, complete && unscoped);
                         }
                     }
                     Loaded::UpdateStatus(status) => {
-                        if state.accept_generation("update_status", generation_fetch) {
+                        if state.accept_listing(
+                            "update_status",
+                            &interest_id,
+                            unscoped,
+                            generation_fetch,
+                        ) {
                             let applied = state.view.apply_update_status(status);
                             let _ = state.view.note_rejection(applied);
                         }
@@ -5125,28 +5534,39 @@ impl Inner {
                             .into_iter()
                             .map(|x| Loaded::Change(Change::Mission(x))),
                     );
-                    if let Some((r, complete)) = optional(
-                        collect_pages(MAX_LIST_PAGES, v1::ImportManifest::MAX_ROWS, |token| {
-                            let call = client.list_imports(v1::ListImportsRequest {
-                                window: with_page_token(fwd(), token),
-                            });
-                            async move { call.await.map(|r| (r.rows, r.page)) }
-                        })
+                    if let Some(listed) = optional(
+                        collect_pages(
+                            MAX_LIST_PAGES,
+                            v1::ImportManifest::MAX_ROWS,
+                            None,
+                            |token, size| {
+                                let call = client.list_imports(v1::ListImportsRequest {
+                                    window: with_page(fwd(), token, size),
+                                });
+                                async move { call.await.map(|r| (r.rows, r.page)) }
+                            },
+                        )
                         .await,
                     )? {
-                        rows.push(Loaded::ImportManifests(r, complete));
+                        rows.push(Loaded::ImportManifests(listed.rows, listed.complete));
                     }
-                    if let Some((r, complete)) = optional(
-                        collect_pages(MAX_LIST_PAGES, v1::ThreadReadGrant::MAX_ROWS, |token| {
-                            let call =
-                                client.list_thread_read_grants(list_thread_read_grants_request(
-                                    with_page_token(fwd(), token).unwrap_or_default(),
-                                ));
-                            async move { call.await.map(|r| (r.rows, r.page)) }
-                        })
+                    if let Some(listed) = optional(
+                        collect_pages(
+                            MAX_LIST_PAGES,
+                            v1::ThreadReadGrant::MAX_ROWS,
+                            None,
+                            |token, size| {
+                                let call = client.list_thread_read_grants(
+                                    list_thread_read_grants_request(
+                                        with_page(fwd(), token, size).unwrap_or_default(),
+                                    ),
+                                );
+                                async move { call.await.map(|r| (r.rows, r.page)) }
+                            },
+                        )
                         .await,
                     )? {
-                        rows.push(Loaded::ThreadReadGrants(r, complete));
+                        rows.push(Loaded::ThreadReadGrants(listed.rows, listed.complete));
                     }
                 }
                 Collection::Agents => {
@@ -5312,27 +5732,32 @@ impl Inner {
                         })
                         .await?;
                     rows.extend(r.rows.into_iter().map(Loaded::Pool));
-                    let (usage, usage_complete) =
-                        collect_pages(MAX_USAGE_PAGES, usize::MAX, |token| {
-                            let call = client.list_usage(v1::ListUsageRequest {
-                                window: with_page_token(fwd(), token),
-                                account_key: None,
-                            });
-                            async move { call.await.map(|r| (r.rows, r.page)) }
-                        })
-                        .await?;
-                    rows.extend(usage.into_iter().map(Loaded::UsageSample));
-                    rows.push(Loaded::UsagePagesComplete(usage_complete));
-                    if let Some((r, complete)) = optional(
-                        collect_pages(MAX_LIST_PAGES, v1::AccountSource::MAX_ROWS, |token| {
-                            let call = client.list_account_sources(list_account_sources_request(
-                                with_page_token(fwd(), token).unwrap_or_default(),
-                            ));
-                            async move { call.await.map(|r| (r.rows, r.page)) }
-                        })
+                    let usage = collect_pages(MAX_USAGE_PAGES, usize::MAX, None, |token, size| {
+                        let call = client.list_usage(v1::ListUsageRequest {
+                            window: with_page(fwd(), token, size),
+                            account_key: None,
+                        });
+                        async move { call.await.map(|r| (r.rows, r.page)) }
+                    })
+                    .await?;
+                    rows.extend(usage.rows.into_iter().map(Loaded::UsageSample));
+                    rows.push(Loaded::UsagePagesComplete(usage.complete));
+                    if let Some(listed) = optional(
+                        collect_pages(
+                            MAX_LIST_PAGES,
+                            v1::AccountSource::MAX_ROWS,
+                            None,
+                            |token, size| {
+                                let call =
+                                    client.list_account_sources(list_account_sources_request(
+                                        with_page(fwd(), token, size).unwrap_or_default(),
+                                    ));
+                                async move { call.await.map(|r| (r.rows, r.page)) }
+                            },
+                        )
                         .await,
                     )? {
-                        rows.push(Loaded::AccountSources(r, complete));
+                        rows.push(Loaded::AccountSources(listed.rows, listed.complete));
                     }
                 }
                 Collection::Environments => {
@@ -5360,16 +5785,21 @@ impl Inner {
                     )? {
                         rows.push(Loaded::UpdateStatus(status));
                     }
-                    if let Some((r, complete)) = optional(
-                        collect_pages(MAX_LIST_PAGES, v1::BrowserTabBinding::MAX_ROWS, |token| {
-                            let call = client.list_tab_bindings(list_tab_bindings_request(
-                                with_page_token(fwd(), token).unwrap_or_default(),
-                            ));
-                            async move { call.await.map(|r| (r.rows, r.page)) }
-                        })
+                    if let Some(listed) = optional(
+                        collect_pages(
+                            MAX_LIST_PAGES,
+                            v1::BrowserTabBinding::MAX_ROWS,
+                            None,
+                            |token, size| {
+                                let call = client.list_tab_bindings(list_tab_bindings_request(
+                                    with_page(fwd(), token, size).unwrap_or_default(),
+                                ));
+                                async move { call.await.map(|r| (r.rows, r.page)) }
+                            },
+                        )
                         .await,
                     )? {
-                        rows.push(Loaded::TabBindings(r, complete));
+                        rows.push(Loaded::TabBindings(listed.rows, listed.complete));
                     }
                 }
                 Collection::Recovery => {
@@ -5469,6 +5899,7 @@ mod tests {
             seen_order: VecDeque::new(),
             refresh_requests: 0,
             refresh_applied: BTreeMap::new(),
+            global_guide_invalidated_gen: 0,
         };
         let summary = |cost| v1::MissionRoiSummary {
             observed_cost_micros: cost,
@@ -6216,13 +6647,22 @@ mod tests {
         view.apply_change(del("model_approval_policy", "role:model"));
         view.apply_change(del("plan_node", "n"));
         view.apply_change(del("design_artifact", "n@1"));
-        let items = view.import_items.clone();
+        view.apply_import_item(v1::ImportItem {
+            r#ref: reference("import_item", "other", 1),
+            manifest_id: "im2".into(),
+            source_path: "b.jsonl".into(),
+            ..Default::default()
+        })
+        .unwrap();
         view.apply_change(del("imports", "im"));
-        assert!(
-            Arc::ptr_eq(&items, &view.import_items),
-            "manifest delete is O(log n) and never scans items"
+        assert_eq!(
+            view.import_items.keys().collect::<Vec<_>>(),
+            ["other"],
+            "manifest delete cascades to its own items only"
         );
-        view.apply_change(del("import_item", "ii"));
+        assert!(!view.indexes.import_items_by_manifest.contains_key("im"));
+        view.apply_change(del("import_item", "other"));
+        assert!(view.indexes.import_items_by_manifest.is_empty());
         view.apply_change(del("update_status", ""));
         assert!(view.account_sources.is_empty());
         assert!(view.model_approval_policies.is_empty());
@@ -6585,6 +7025,7 @@ mod tests {
             seen_order: VecDeque::new(),
             refresh_requests: 0,
             refresh_applied: BTreeMap::new(),
+            global_guide_invalidated_gen: 0,
         };
         let older = state.begin_refresh();
         let newer = state.begin_refresh();
@@ -6729,8 +7170,8 @@ mod tests {
                 }),
             ))
         };
-        let (rows, complete) = rt
-            .block_on(collect_pages(8, usize::MAX, |token| {
+        let listed = rt
+            .block_on(collect_pages(8, usize::MAX, None, |token, _| {
                 let result = match token.as_str() {
                     "" => page(vec![1, 2], "a", true),
                     "a" => page(vec![3], "b", true),
@@ -6739,32 +7180,563 @@ mod tests {
                 async move { result }
             }))
             .unwrap();
-        assert_eq!((rows, complete), (vec![1, 2, 3, 4], true));
-        let (rows, complete) = rt
-            .block_on(collect_pages(8, usize::MAX, |_| {
+        assert_eq!(
+            listed,
+            PagedList {
+                rows: vec![1, 2, 3, 4],
+                complete: true,
+                next_page_token: None
+            }
+        );
+        let listed = rt
+            .block_on(collect_pages(8, usize::MAX, None, |_, _| {
                 let result = page(vec![1], "a", true);
                 async move { result }
             }))
             .unwrap();
-        assert_eq!((rows.len(), complete), (2, false), "a repeated token stops");
-        let (rows, complete) = rt
-            .block_on(collect_pages(3, usize::MAX, |token| {
+        assert_eq!(
+            (listed.rows.len(), listed.complete, listed.next_page_token),
+            (2, false, None),
+            "a repeated token stops without a resumable token"
+        );
+        let listed = rt
+            .block_on(collect_pages(3, usize::MAX, None, |token, _| {
                 let result = page(vec![1], &format!("{token}x"), true);
                 async move { result }
             }))
             .unwrap();
-        assert_eq!((rows.len(), complete), (3, false), "page cap");
-        let (rows, complete) = rt
-            .block_on(collect_pages(8, 2, |token| {
+        assert_eq!((listed.rows.len(), listed.complete), (3, false), "page cap");
+        assert_eq!(listed.next_page_token.as_deref(), Some("xxx"));
+        let listed = rt
+            .block_on(collect_pages(8, 2, None, |token, _| {
                 let result = page(vec![1], &format!("{token}x"), true);
                 async move { result }
             }))
             .unwrap();
-        assert_eq!((rows.len(), complete), (2, false), "row cap");
-        let error = rt.block_on(collect_pages::<u32, _>(8, 8, |_| async {
+        assert_eq!((listed.rows.len(), listed.complete), (2, false), "row cap");
+        assert_eq!(listed.next_page_token.as_deref(), Some("xx"));
+        let error = rt.block_on(collect_pages::<u32, _>(8, 8, None, |_, _| async {
             Err(ClientError::Transport("down".into()))
         }));
         assert!(matches!(error, Err(ClientError::Transport(_))));
+    }
+
+    #[test]
+    fn collect_pages_bounds_page_size_and_never_exceeds_the_row_cap() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let sizes = std::sync::Mutex::new(Vec::new());
+        let listed = rt
+            .block_on(collect_pages(8, 120, None, |token, size| {
+                sizes.lock().unwrap().push(size);
+                let n: u32 = token.parse().unwrap_or(0);
+                let rows: Vec<u32> = (n..n + size).collect();
+                let next = (n + size).to_string();
+                async move {
+                    Ok((
+                        rows,
+                        Some(v1::PageInfo {
+                            next_page_token: next,
+                            has_more: true,
+                            total_count_hint: None,
+                        }),
+                    ))
+                }
+            }))
+            .unwrap();
+        assert_eq!(
+            *sizes.lock().unwrap(),
+            [50, 50, 20],
+            "asks only for what fits"
+        );
+        assert_eq!(listed.rows.len(), 120);
+        assert!(!listed.complete);
+        assert_eq!(listed.next_page_token.as_deref(), Some("120"));
+
+        let starts = std::sync::Mutex::new(Vec::new());
+        let resumed = rt
+            .block_on(collect_pages(8, 120, Some("120"), |token, _| {
+                starts.lock().unwrap().push(token);
+                async move { Ok((vec![7u32], None)) }
+            }))
+            .unwrap();
+        assert_eq!(*starts.lock().unwrap(), ["120"]);
+        assert!(resumed.complete && resumed.next_page_token.is_none());
+
+        let overfull = rt
+            .block_on(collect_pages(8, 3, None, |_, _| async {
+                Ok((
+                    (0..10u32).collect(),
+                    Some(v1::PageInfo {
+                        next_page_token: "n".into(),
+                        has_more: true,
+                        total_count_hint: None,
+                    }),
+                ))
+            }))
+            .unwrap();
+        assert_eq!(
+            overfull.rows,
+            [0, 1, 2],
+            "a peer ignoring page_size is truncated"
+        );
+        assert!(!overfull.complete);
+        assert_eq!(overfull.next_page_token, None);
+
+        let window = with_page(
+            Some(v1::Window {
+                page: Some(v1::PageRequest {
+                    page_size: 10,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+            "t".into(),
+            50,
+        )
+        .unwrap();
+        assert_eq!(
+            window.page.map(|p| (p.page_size, p.page_token)),
+            Some((10, "t".into()))
+        );
+    }
+
+    fn test_state() -> State {
+        State {
+            view: StoreSnapshot::default(),
+            table: InterestTable::new(String::from("env-local")),
+            commands: BTreeMap::new(),
+            seen: BTreeSet::new(),
+            seen_order: VecDeque::new(),
+            refresh_requests: 0,
+            refresh_applied: BTreeMap::new(),
+            global_guide_invalidated_gen: 0,
+        }
+    }
+
+    fn decision_only_gate(state: v1::DesignGateState) -> v1::DesignGate {
+        v1::DesignGate {
+            target: Some(v1::Target {
+                entity_id: Some("n".into()),
+                node_id: Some("n".into()),
+                ..Default::default()
+            }),
+            state: Some(state as i32),
+            reason: Some("owner waiver".into()),
+            artifact: Some(v1::DesignArtifact {
+                r#ref: reference("design_artifact", "n@gate", 0),
+                node_id: "n".into(),
+                source: None,
+                content_digest: String::new(),
+                revision: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn f727_artifact_free_waivers_and_revisions_are_admitted_with_their_gate_revision() {
+        let mut view = StoreSnapshot::default();
+        for state in [v1::DesignGateState::Waived, v1::DesignGateState::Revise] {
+            view.apply_design_gate(decision_only_gate(state)).unwrap();
+            let gate = view.design_gate("n").expect("gate admitted");
+            assert_eq!(gate.artifact.as_ref().map(|a| a.revision), Some(7));
+        }
+        assert!(
+            view.design_artifacts.is_empty(),
+            "sourceless artifacts never cache"
+        );
+        assert!(
+            view.apply_design_artifact(
+                decision_only_gate(v1::DesignGateState::Waived)
+                    .artifact
+                    .unwrap()
+            )
+            .is_err(),
+            "standalone sourceless artifacts stay refused"
+        );
+        let mut pending = decision_only_gate(v1::DesignGateState::Pending);
+        assert!(
+            view.apply_design_gate(pending.clone()).is_err(),
+            "only decisions skip the source"
+        );
+        pending.state = Some(v1::DesignGateState::Waived as i32);
+        if let Some(a) = pending.artifact.as_mut() {
+            a.content_digest = "b".repeat(64);
+        }
+        assert!(
+            view.apply_design_gate(pending).is_err(),
+            "a digest needs a source"
+        );
+        let mut nodeless = decision_only_gate(v1::DesignGateState::Waived);
+        if let Some(a) = nodeless.artifact.as_mut() {
+            a.node_id.clear();
+        }
+        assert!(view.apply_design_gate(nodeless).is_err());
+        let mut oversized = decision_only_gate(v1::DesignGateState::Waived);
+        if let Some(a) = oversized.artifact.as_mut() {
+            a.plan_id = "p".repeat(MAX_DESIGN_ARTIFACT_ROW_BYTES);
+        }
+        assert!(view.apply_design_gate(oversized).is_err());
+        let mut long_reason = decision_only_gate(v1::DesignGateState::Waived);
+        long_reason.reason = Some("r".repeat(akort_proto::MAX_DESIGN_WAIVER_REASON_BYTES + 1));
+        assert!(view.apply_design_gate(long_reason).is_err());
+        let mut bad_state = decision_only_gate(v1::DesignGateState::Waived);
+        bad_state.state = Some(99);
+        assert!(view.apply_design_gate(bad_state).is_err());
+    }
+
+    #[test]
+    fn f728_model_approvals_without_a_primary_model_are_admitted() {
+        let mut view = StoreSnapshot::default();
+        let mut request = model_request("m");
+        if let Some(v1::owner_request::Body::ModelApproval(body)) = request.body.as_mut() {
+            body.primary_model.clear();
+        }
+        view.try_apply_change(Change::OwnerRequest(request.clone()))
+            .unwrap();
+        assert_eq!(view.open_model_approvals().len(), 1);
+        if let Some(v1::owner_request::Body::ModelApproval(body)) = request.body.as_mut() {
+            body.role_key.clear();
+        }
+        assert!(
+            view.try_apply_change(Change::OwnerRequest(request))
+                .is_err()
+        );
+    }
+
+    #[derive(Default)]
+    struct CapturingStorage {
+        memory: MemoryDeviceStorage,
+        intents: Mutex<Vec<PendingIntent>>,
+    }
+
+    impl DeviceStorage for CapturingStorage {
+        fn load(&self, scope: DeviceScope) -> Rpc<crate::outbox::LocalState> {
+            self.memory.load(scope)
+        }
+        fn commit(&self, batch: LocalBatch) -> Rpc<()> {
+            self.intents
+                .lock()
+                .extend(batch.put_intents.iter().cloned());
+            self.memory.commit(batch)
+        }
+    }
+
+    #[tokio::test]
+    async fn f709_design_decisions_guard_the_reviewed_structural_revision() {
+        let (client, _) = crate::shadow::ShadowBackend::atlas();
+        let storage = Arc::new(CapturingStorage::default());
+        let store = AkortStore::with_storage(
+            Arc::new(client),
+            DeviceScope {
+                environment_id: "env-local".into(),
+                principal_id: "owner".into(),
+                device_id: "dev".into(),
+            },
+            storage.clone(),
+        );
+        seed(&store, |view| {
+            Arc::make_mut(&mut view.plan_nodes).insert(
+                "n".into(),
+                v1::PlanNode {
+                    id: "n".into(),
+                    structural_revision: 9,
+                    ..Default::default()
+                },
+            );
+        });
+        let _ = store.approve_design("n", 3, 1, &"b".repeat(64)).await;
+        let _ = store.revise_design("n", 4, 1, "tighten").await;
+        let _ = store.waive_design_gate("n", 5, "accepted").await;
+        let sent: Vec<(String, u64)> = storage
+            .intents
+            .lock()
+            .iter()
+            .map(|intent| {
+                let command = Command::decode(&intent.method, &intent.payload).unwrap();
+                let meta = command.meta().unwrap();
+                let target = meta.target.clone().unwrap();
+                assert_eq!(target.node_id.as_deref(), Some("n"));
+                assert_eq!(target.entity_id.as_deref(), Some("n"));
+                (intent.method.clone(), meta.expected_revision)
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("approve_design".to_owned(), 3),
+                ("revise_design".to_owned(), 4),
+                ("waive_design_gate".to_owned(), 5)
+            ],
+            "the reviewed revision, never the cached structural_revision 9"
+        );
+    }
+
+    #[test]
+    fn f713_scoped_snapshots_never_advance_the_global_replacement_generation() {
+        let mut state = test_state();
+        let global = state.begin_refresh();
+        let scoped = state.begin_refresh();
+        assert!(state.accept_listing("thread_read_grants", "mission-1", false, scoped));
+        assert!(
+            state.accept_listing("thread_read_grants", "all", true, global),
+            "an earlier global snapshot still installs after a scoped one"
+        );
+        assert!(!state.accept_listing("thread_read_grants", "mission-1", false, global));
+        assert!(state.accept_listing("thread_read_grants", "mission-2", false, global));
+
+        let mut grant = v1::ThreadReadGrant {
+            r#ref: reference("thread_read_grant", "g", 5),
+            thread_id: "th".into(),
+            grantee_id: "agent".into(),
+            grantee_kind: Some(v1::ThreadReadGranteeKind::Agent as i32),
+            ..Default::default()
+        };
+        state.view.apply_thread_read_grant(grant.clone()).unwrap();
+        grant.r#ref = reference("thread_read_grant", "g", 2);
+        grant.grantee_id = "older".into();
+        state
+            .view
+            .hydrate(|v| &mut v.thread_read_grants, vec![grant], true);
+        assert_eq!(state.view.thread_read_grants["g"].grantee_id, "agent");
+    }
+
+    #[test]
+    fn f716_guide_budget_counts_allocated_capacity() {
+        let mut tight = guide("g", "pr", 0);
+        tight.red_before_green = Some(guide_witness());
+        let baseline = estimate_pr_guide_entry_row_bytes(&tight);
+        let mut ids = Vec::with_capacity(4096);
+        let mut id = String::with_capacity(32 * 1024);
+        id.push('t');
+        ids.push(id);
+        let mut padded = tight.clone();
+        if let Some(w) = padded.red_before_green.as_mut() {
+            w.test_ids = ids;
+        }
+        let padded_bytes = estimate_pr_guide_entry_row_bytes(&padded);
+        assert!(padded_bytes >= baseline + (32 * 1024 - 1) + 4095 * std::mem::size_of::<String>());
+        assert!(padded_bytes > MAX_PR_GUIDE_ENTRY_ROW_BYTES);
+        assert!(
+            StoreSnapshot::default()
+                .apply_pr_guide_entry(padded)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn f717_thread_read_grants_require_a_grantee_kind() {
+        let mut view = StoreSnapshot::default();
+        let grant = v1::ThreadReadGrant {
+            r#ref: reference("thread_read_grant", "g", 1),
+            thread_id: "th".into(),
+            grantee_id: "agent".into(),
+            grantee_kind: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            view.apply_thread_read_grant(grant.clone()),
+            Err(ClientError::InvalidArgument(
+                "thread_read_grant.grantee_kind is required".into()
+            ))
+        );
+        view.apply_thread_read_grant(v1::ThreadReadGrant {
+            grantee_kind: Some(v1::ThreadReadGranteeKind::Agent as i32),
+            ..grant
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn f718_request_eviction_and_manifest_cascade_use_their_indexes() {
+        let mut view = StoreSnapshot::default();
+        let request = |id: &str, resolved: bool| v1::OwnerRequest {
+            r#ref: reference("owner_request", id, 1),
+            resolution: resolved.then(Default::default),
+            ..Default::default()
+        };
+        for i in 0..MAX_REQUESTS_RESIDENCY {
+            view.apply_change(Change::OwnerRequest(request(
+                &format!("r{i:05}"),
+                i % 100 == 50,
+            )));
+        }
+        assert_eq!(view.indexes.resolved_request_ids.len(), 10);
+        view.apply_change(Change::OwnerRequest(request("z0", true)));
+        assert_eq!(view.requests.len(), MAX_REQUESTS_RESIDENCY);
+        assert!(
+            !view.requests.contains_key("r00050"),
+            "lowest resolved goes first"
+        );
+        assert!(view.requests.contains_key("z0") && view.requests.contains_key("r00000"));
+        assert!(view.indexes.resolved_request_ids.contains("z0"));
+        assert!(!view.indexes.resolved_request_ids.contains("r00050"));
+        view.apply_change(Change::OwnerRequest(v1::OwnerRequest {
+            r#ref: reference("owner_request", "r00150", 2),
+            ..Default::default()
+        }));
+        assert!(
+            !view.indexes.resolved_request_ids.contains("r00150"),
+            "reopened"
+        );
+        view.apply_change(Change::Deleted(v1::Ref {
+            kind: "owner_request".into(),
+            id: "r00250".into(),
+            ..Default::default()
+        }));
+        assert!(!view.indexes.resolved_request_ids.contains("r00250"));
+        assert!(
+            view.indexes
+                .resolved_request_ids
+                .iter()
+                .all(|id| view.requests[id].resolution.is_some())
+        );
+
+        let item = |id: &str, manifest: &str| v1::ImportItem {
+            r#ref: reference("import_item", id, 1),
+            manifest_id: manifest.into(),
+            source_path: format!("{id}.jsonl"),
+            ..Default::default()
+        };
+        let mut view = StoreSnapshot::default();
+        for i in 0..MAX_IMPORT_ITEMS {
+            view.apply_import_item(item(&format!("i{i:05}"), if i < 3 { "a" } else { "b" }))
+                .unwrap();
+        }
+        view.apply_import_item(item("zz", "c")).unwrap();
+        assert_eq!(view.import_items.len(), MAX_IMPORT_ITEMS);
+        assert_eq!(
+            view.indexes.import_items_by_manifest["a"].len(),
+            2,
+            "eviction unindexes"
+        );
+        view.apply_import_item(v1::ImportItem {
+            r#ref: reference("import_item", "zz", 2),
+            ..item("zz", "a")
+        })
+        .unwrap();
+        assert!(
+            !view.indexes.import_items_by_manifest.contains_key("c"),
+            "moves reindex"
+        );
+        assert_eq!(view.import_items_for_manifest("a").len(), 3);
+        view.replace_import_items_for_manifest("a", vec![item("i00001", "a")])
+            .unwrap();
+        assert_eq!(view.import_items_for_manifest("a").len(), 1);
+        assert!(!view.import_items.contains_key("zz"));
+        view.apply_change(Change::Deleted(v1::Ref {
+            kind: "imports".into(),
+            id: "a".into(),
+            ..Default::default()
+        }));
+        assert!(!view.import_items.contains_key("i00001"));
+        assert_eq!(view.import_items.len(), MAX_IMPORT_ITEMS - 3);
+        let indexed: usize = view
+            .indexes
+            .import_items_by_manifest
+            .values()
+            .map(BTreeSet::len)
+            .sum();
+        assert_eq!(indexed, view.import_items.len(), "zero orphans");
+    }
+
+    #[tokio::test]
+    async fn f729_malformed_detail_reads_are_refused_even_when_superseded() {
+        let store = shadow_store();
+        let inner = store.inner.clone();
+        let (older, newer) = {
+            let mut state = inner.state.lock();
+            (state.begin_refresh(), state.begin_refresh())
+        };
+        let good = decision_only_gate(v1::DesignGateState::Waived);
+        inner
+            .reduce_fresh("design_gate:n", newer, check_row(&good), |view| {
+                view.apply_design_gate(good.clone())
+            })
+            .unwrap();
+        let mut bad = good.clone();
+        bad.state = Some(99);
+        let result = inner.reduce_fresh("design_gate:n", older, check_row(&bad), |view| {
+            view.apply_design_gate(bad.clone())
+        });
+        assert!(matches!(result, Err(ClientError::InvalidArgument(_))));
+        assert_eq!(store.snapshot().rejected_malformed_events, 1);
+        let status = v1::UpdateStatus::default();
+        let result = inner.reduce_fresh(
+            "update_status",
+            older,
+            validate_update_status(&status),
+            |view| view.apply_update_status(status.clone()),
+        );
+        assert!(result.is_err());
+        assert_eq!(store.snapshot().rejected_malformed_events, 2);
+        let fine = good.clone();
+        assert_eq!(
+            inner.reduce_fresh("design_gate:n", older, check_row(&fine), |_| {
+                panic!("superseded valid reads never apply")
+            }),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn f730_guide_invalidations_supersede_in_flight_guide_reads() {
+        let mut state = test_state();
+        let in_flight = state.begin_refresh();
+        state.apply_event(v1::Event {
+            change: Some(Change::Invalidated(v1::Ref {
+                kind: "guides".into(),
+                id: "guide-pr-1-3".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert!(state.view.is_pr_guide_stale("pr-1"));
+        assert!(!state.accept_guide_generation("pr-1", in_flight));
+        assert!(
+            state.accept_guide_generation("pr-2", in_flight),
+            "other PRs unaffected"
+        );
+        let after = state.begin_refresh();
+        assert!(state.accept_guide_generation("pr-1", after));
+
+        let in_flight = state.begin_refresh();
+        state.apply_event(v1::Event {
+            change: Some(Change::Invalidated(v1::Ref {
+                kind: "guide".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert!(
+            !state.accept_guide_generation("pr-3", in_flight),
+            "global covers every PR"
+        );
+        let after = state.begin_refresh();
+        assert!(state.accept_guide_generation("pr-3", after));
+    }
+
+    #[tokio::test]
+    async fn f730_review_guide_landing_after_invalidation_keeps_the_stale_mark() {
+        let store = shadow_store();
+        let generation = store.inner.state.lock().begin_refresh();
+        {
+            let mut state = store.inner.state.lock();
+            state.apply_event(v1::Event {
+                change: Some(Change::Invalidated(v1::Ref {
+                    kind: "guides".into(),
+                    id: "pr-1".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            assert!(!state.accept_guide_generation("pr-1", generation));
+            store.inner.publish(&mut state);
+        }
+        assert!(store.snapshot().is_pr_guide_stale("pr-1"));
     }
 
     fn shadow_store() -> AkortStore {
