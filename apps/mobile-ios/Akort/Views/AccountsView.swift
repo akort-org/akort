@@ -6,9 +6,27 @@ public struct AccountsView: View {
     @State private var searchQuery: String = ""
     @State private var stagedPolicy: FallbackPolicy?
     @State private var forceMigrateTarget: AccountRecord?
+    @State private var isAddSourceSheetPresented: Bool = false
+    @State private var editingSource: AccountSourceRecord?
+    @State private var removeSourceTarget: AccountSourceRecord?
 
     public init(store: AkortMobileStore) {
         self.store = store
+    }
+
+    private var filteredSources: [AccountSourceRecord] {
+        let sorted = store.accountSources.sorted {
+            if $0.harnessKey != $1.harnessKey { return $0.harnessKey < $1.harnessKey }
+            if $0.priority != $1.priority { return $0.priority < $1.priority }
+            return $0.id < $1.id
+        }
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return sorted }
+        return sorted.filter {
+            $0.harnessKey.localizedCaseInsensitiveContains(q)
+                || $0.label.localizedCaseInsensitiveContains(q)
+                || $0.upstreamIdentity.localizedCaseInsensitiveContains(q)
+        }
     }
 
     private var filteredAccounts: [AccountRecord] {
@@ -20,9 +38,51 @@ public struct AccountsView: View {
         }
     }
 
+    private func sourcesForHarness(_ harnessKey: String) -> [AccountSourceRecord] {
+        store.accountSources
+            .filter { $0.harnessKey == harnessKey }
+            .sorted {
+                if $0.priority != $1.priority { return $0.priority < $1.priority }
+                return $0.id < $1.id
+            }
+    }
+
+    private func moveSource(_ source: AccountSourceRecord, offset: Int) {
+        var group = sourcesForHarness(source.harnessKey)
+        guard let currentIndex = group.firstIndex(where: { $0.id == source.id }) else { return }
+        let targetIndex = currentIndex + offset
+        guard group.indices.contains(targetIndex) else { return }
+        group.swapAt(currentIndex, targetIndex)
+        let orderedIds = group.map(\.id)
+        Task {
+            await store.reorderAccountSources(harnessKey: source.harnessKey, sourceIds: orderedIds)
+        }
+    }
+
     public var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
+                if let errorMessage = store.lastBridgeError, !errorMessage.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(AkortColor.stateFailed)
+                        Text(errorMessage)
+                            .font(AkortTypography.metadata)
+                            .foregroundStyle(AkortColor.ink)
+                        Spacer()
+                        Button {
+                            store.lastBridgeError = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .foregroundStyle(AkortColor.muted)
+                                .frame(minWidth: AkortMetrics.minHitTarget, minHeight: AkortMetrics.minHitTarget)
+                        }
+                        .accessibilityLabel(String(localized: "inbox.error.dismiss", table: "Inbox"))
+                    }
+                    .padding(12)
+                    .background(AkortColor.warn, in: RoundedRectangle(cornerRadius: AkortMetrics.groupedPanelRadius, style: .continuous))
+                }
+
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(AkortColor.muted)
@@ -38,13 +98,74 @@ public struct AccountsView: View {
                         .stroke(AkortColor.line, lineWidth: 1)
                 )
 
+                HStack {
+                    Text(String(localized: "accounts.unified_pool.title", table: "Inbox"))
+                        .font(AkortTypography.sectionTitle)
+                        .foregroundStyle(AkortColor.ink)
+                    Spacer()
+                    Button {
+                        Task { await store.refreshAccountSources() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .foregroundStyle(AkortColor.muted)
+                            .frame(minWidth: AkortMetrics.minHitTarget, minHeight: AkortMetrics.minHitTarget)
+                    }
+                    .accessibilityLabel(String(localized: "accounts.unified_pool.refresh", table: "Inbox"))
+                    .accessibilityIdentifier("accounts.sources.refresh")
+
+                    Button {
+                        isAddSourceSheetPresented = true
+                    } label: {
+                        Text(String(localized: "accounts.unified_pool.add", table: "Inbox"))
+                            .font(AkortTypography.badge)
+                            .foregroundStyle(stagedPolicy == nil ? AkortColor.onPrimary : AkortColor.ink)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: AkortMetrics.minHitTarget)
+                            .background(
+                                stagedPolicy == nil ? AkortColor.primary : AkortColor.tray,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                    }
+                    .accessibilityIdentifier("accounts.sources.add")
+                }
+
+                if filteredSources.isEmpty {
+                    Text(String(localized: "accounts.unified_pool.empty", table: "Inbox"))
+                        .font(AkortTypography.metadata)
+                        .foregroundStyle(AkortColor.muted)
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(AkortColor.panel, in: RoundedRectangle(cornerRadius: AkortMetrics.groupedPanelRadius, style: .continuous))
+                } else {
+                    ForEach(filteredSources) { source in
+                        let siblings = sourcesForHarness(source.harnessKey)
+                        let idx = siblings.firstIndex(where: { $0.id == source.id }) ?? 0
+                        AccountSourcePoolCard(
+                            source: source,
+                            canMoveUp: idx > 0,
+                            canMoveDown: idx + 1 < siblings.count,
+                            onToggleEnabled: { nextEnabled in
+                                Task {
+                                    await store.setAccountSourceEnabled(sourceId: source.id, enabled: nextEnabled)
+                                }
+                            },
+                            onMoveUp: { moveSource(source, offset: -1) },
+                            onMoveDown: { moveSource(source, offset: 1) },
+                            onEdit: { editingSource = source },
+                            onRequestRemove: { removeSourceTarget = source }
+                        )
+                    }
+                }
+
                 Text("accounts.pools_title")
                     .font(AkortTypography.sectionTitle)
                     .foregroundStyle(AkortColor.ink)
 
                 ForEach(filteredAccounts) { account in
+                    let linkedSource = store.accountSources.first { $0.accountId == account.id }
                     AccountPoolCard(
                         account: account,
+                        linkedSource: linkedSource,
                         onDrain: {
                             Task {
                                 await store.updateAccountStatus(
@@ -84,8 +205,9 @@ public struct AccountsView: View {
                 if let activePolicy = stagedPolicy ?? store.fallbackPolicy {
                     FallbackPolicyEditorSection(
                         policy: activePolicy,
+                        hasUnsavedChanges: stagedPolicy != nil,
                         onUpdate: { stagedPolicy = $0 },
-                        onCancel: { stagedPolicy = store.fallbackPolicy },
+                        onCancel: { stagedPolicy = nil },
                         onSave: { updated in
                             Task {
                                 await store.saveFallbackPolicy(updated)
@@ -100,6 +222,55 @@ public struct AccountsView: View {
         }
         .background(AkortColor.bg)
         .navigationTitle("accounts.title")
+        .sheet(isPresented: $isAddSourceSheetPresented) {
+            AccountSourceEditorSheet(
+                existing: nil,
+                nextPriority: UInt32(store.accountSources.count),
+                onCancel: { isAddSourceSheetPresented = false },
+                onSubmit: { input in
+                    Task { await store.addAccountSource(input) }
+                    isAddSourceSheetPresented = false
+                }
+            )
+        }
+        .sheet(item: $editingSource) { source in
+            AccountSourceEditorSheet(
+                existing: source,
+                nextPriority: source.priority,
+                onCancel: { editingSource = nil },
+                onSubmit: { input in
+                    Task { await store.updateAccountSource(input) }
+                    editingSource = nil
+                }
+            )
+        }
+        .confirmationDialog(
+            String(localized: "accounts.source.remove_confirm_title", table: "Inbox"),
+            isPresented: Binding(
+                get: { removeSourceTarget != nil },
+                set: { if !$0 { removeSourceTarget = nil } }
+            ),
+            presenting: removeSourceTarget
+        ) { target in
+            Button(String(localized: "accounts.source.remove_confirm_action", table: "Inbox"), role: .destructive) {
+                let sourceId = target.id
+                Task { await store.removeAccountSource(sourceId: sourceId) }
+                removeSourceTarget = nil
+            }
+            Button("common.cancel", role: .cancel) {
+                removeSourceTarget = nil
+            }
+        } message: { target in
+            Text(
+                InboxFormat.render(
+                    String(localized: "accounts.source.remove_confirm_message", table: "Inbox"),
+                    [
+                        "harness": target.harnessKey,
+                        "label": target.label
+                    ]
+                )
+            )
+        }
         .confirmationDialog(
             "accounts.force_migrate_title",
             isPresented: Binding(
@@ -123,13 +294,23 @@ public struct AccountsView: View {
                 forceMigrateTarget = nil
             }
         } message: { target in
-            Text("Force-migrating \(target.harnessName) [\(target.label)] detaches \(target.activePins) active pins and may lose prompt-cache affinity.")
+            Text(
+                InboxFormat.render(
+                    String(localized: "accounts.force_migrate_message", table: "Inbox"),
+                    [
+                        "harness": target.harnessName,
+                        "label": target.label,
+                        "pins": "\(target.activePins)"
+                    ]
+                )
+            )
         }
     }
 }
 
 private struct AccountPoolCard: View {
     let account: AccountRecord
+    let linkedSource: AccountSourceRecord?
     let onDrain: () -> Void
     let onDisconnect: () -> Void
     let onRequestForceMigrate: () -> Void
@@ -147,13 +328,35 @@ private struct AccountPoolCard: View {
                     .foregroundStyle(account.status == .active ? AkortColor.stateRunning : AkortColor.reconnect)
             }
 
-            Text("\(account.activePins) pins · gen \(account.pinGeneration) · \(account.headroomSummary)")
-                .font(AkortTypography.metadata)
-                .foregroundStyle(AkortColor.body)
+            Text(
+                InboxFormat.render(
+                    String(localized: "accounts.card.pins_headroom", table: "Inbox"),
+                    [
+                        "pins": "\(account.activePins)",
+                        "gen": "\(account.pinGeneration)",
+                        "headroom": account.headroomSummary
+                    ]
+                )
+            )
+            .font(AkortTypography.metadata)
+            .foregroundStyle(AkortColor.body)
 
             Text("\(account.resetFiveHour) · \(account.resetWeekly) · \(account.sampleAge)")
                 .font(AkortTypography.metadata)
                 .foregroundStyle(AkortColor.muted)
+
+            if let linkedSource {
+                QuotaWindowBarView(
+                    windowTitle: String(localized: "accounts.quota.window_5h", table: "Inbox"),
+                    window: linkedSource.window5h,
+                    identifier: "account.card.quota5h.\(account.id)"
+                )
+                QuotaWindowBarView(
+                    windowTitle: String(localized: "accounts.quota.window_7d", table: "Inbox"),
+                    window: linkedSource.window7d,
+                    identifier: "account.card.quota7d.\(account.id)"
+                )
+            }
 
             if let slots = account.localSlotsSummary {
                 Text(slots)
@@ -201,6 +404,17 @@ private struct AccountPoolCard: View {
                         .padding(.horizontal, 12)
                         .frame(minHeight: AkortMetrics.minHitTarget)
                         .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .accessibilityIdentifier("account.reconnect.\(account.id)")
+
+                    if account.status == .draining, account.activePins > 0 {
+                        Button("accounts.force_migrate", action: onRequestForceMigrate)
+                            .font(AkortTypography.badge)
+                            .foregroundStyle(AkortColor.danger)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: AkortMetrics.minHitTarget)
+                            .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .accessibilityIdentifier("account.force_migrate.\(account.id)")
+                    }
                 }
             }
         }
@@ -216,6 +430,7 @@ private struct AccountPoolCard: View {
 
 private struct FallbackPolicyEditorSection: View {
     let policy: FallbackPolicy
+    let hasUnsavedChanges: Bool
     let onUpdate: (FallbackPolicy) -> Void
     let onCancel: () -> Void
     let onSave: (FallbackPolicy) -> Void
@@ -227,9 +442,17 @@ private struct FallbackPolicyEditorSection: View {
                     .font(AkortTypography.sectionTitle)
                     .foregroundStyle(AkortColor.ink)
                 Spacer()
-                Text("\(policy.scopeLabel) · rev \(policy.revision)")
-                    .font(AkortTypography.metadata)
-                    .foregroundStyle(AkortColor.muted)
+                Text(
+                    InboxFormat.render(
+                        String(localized: "accounts.fallback.scope_rev", table: "Inbox"),
+                        [
+                            "scope": policy.scopeLabel,
+                            "rev": "\(policy.revision)"
+                        ]
+                    )
+                )
+                .font(AkortTypography.metadata)
+                .foregroundStyle(AkortColor.muted)
             }
 
             ForEach(Array(policy.entries.enumerated()), id: \.element.id) { idx, entry in
@@ -238,9 +461,22 @@ private struct FallbackPolicyEditorSection: View {
                         Text("\(idx + 1). \(entry.harnessDisplay) · \(entry.model)")
                             .font(AkortTypography.sectionTitle)
                             .foregroundStyle(AkortColor.ink)
-                        Text("[\(entry.poolLabel)] · effort \(entry.effort)")
-                            .font(AkortTypography.metadata)
-                            .foregroundStyle(AkortColor.muted)
+                        Text(
+                            InboxFormat.render(
+                                String(localized: "accounts.fallback.entry_meta", table: "Inbox"),
+                                [
+                                    "pool": entry.poolLabel,
+                                    "effort": entry.effort
+                                ]
+                            )
+                        )
+                        .font(AkortTypography.metadata)
+                        .foregroundStyle(AkortColor.muted)
+                        if let skippedReason = entry.skippedReason, !entry.eligible {
+                            Text(skippedReason)
+                                .font(AkortTypography.badge)
+                                .foregroundStyle(AkortColor.reconnect)
+                        }
                     }
                     Spacer()
                     Button {
@@ -253,6 +489,7 @@ private struct FallbackPolicyEditorSection: View {
                             .frame(minWidth: AkortMetrics.minHitTarget, minHeight: AkortMetrics.minHitTarget)
                     }
                     .disabled(idx == 0)
+                    .accessibilityLabel(String(localized: "accounts.fallback.move_up", table: "Inbox"))
 
                     Button {
                         guard idx + 1 < policy.entries.count else { return }
@@ -264,9 +501,69 @@ private struct FallbackPolicyEditorSection: View {
                             .frame(minWidth: AkortMetrics.minHitTarget, minHeight: AkortMetrics.minHitTarget)
                     }
                     .disabled(idx + 1 >= policy.entries.count)
+                    .accessibilityLabel(String(localized: "accounts.fallback.move_down", table: "Inbox"))
                 }
                 .padding(10)
                 .background(AkortColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(String(localized: "accounts.fallback.triggers_title", table: "Inbox"))
+                    .font(AkortTypography.sectionTitle)
+                    .foregroundStyle(AkortColor.ink)
+
+                Toggle(isOn: Binding(
+                    get: { policy.onMacroQuota },
+                    set: { value in
+                        var next = policy
+                        next.onMacroQuota = value
+                        onUpdate(next)
+                    }
+                )) {
+                    Text(String(localized: "accounts.fallback.trigger_macro_quota", table: "Inbox"))
+                        .font(AkortTypography.body)
+                        .foregroundStyle(AkortColor.ink)
+                }
+                .tint(AkortColor.primary)
+
+                Toggle(isOn: Binding(
+                    get: { policy.onModelError },
+                    set: { value in
+                        var next = policy
+                        next.onModelError = value
+                        onUpdate(next)
+                    }
+                )) {
+                    Text(String(localized: "accounts.fallback.trigger_model_error", table: "Inbox"))
+                        .font(AkortTypography.body)
+                        .foregroundStyle(AkortColor.ink)
+                }
+                .tint(AkortColor.primary)
+
+                Toggle(isOn: Binding(
+                    get: { policy.onOfflineUseLocal },
+                    set: { value in
+                        var next = policy
+                        next.onOfflineUseLocal = value
+                        onUpdate(next)
+                    }
+                )) {
+                    Text(String(localized: "accounts.fallback.trigger_offline_local", table: "Inbox"))
+                        .font(AkortTypography.body)
+                        .foregroundStyle(AkortColor.ink)
+                }
+                .tint(AkortColor.primary)
+
+                if let outageSecs = policy.onProviderOutageAfterSecs {
+                    Text(
+                        InboxFormat.render(
+                            String(localized: "accounts.fallback.outage_secs", table: "Inbox"),
+                            ["secs": "\(outageSecs)"]
+                        )
+                    )
+                    .font(AkortTypography.metadata)
+                    .foregroundStyle(AkortColor.muted)
+                }
             }
 
             Text("accounts.failback_policy")
@@ -311,10 +608,14 @@ private struct FallbackPolicyEditorSection: View {
                 Button("common.save") {
                     onSave(policy)
                 }
+                .disabled(!hasUnsavedChanges)
                 .font(AkortTypography.sectionTitle)
-                .foregroundStyle(AkortColor.onPrimary)
+                .foregroundStyle(hasUnsavedChanges ? AkortColor.onPrimary : AkortColor.muted)
                 .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
-                .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(
+                    hasUnsavedChanges ? AkortColor.primary : AkortColor.tray,
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
                 .accessibilityIdentifier("fallback.save.button")
             }
         }
