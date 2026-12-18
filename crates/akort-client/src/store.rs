@@ -2772,6 +2772,8 @@ struct State {
     seen_order: VecDeque<String>,
     refresh_requests: u64,
     refresh_applied: BTreeMap<String, u64>,
+    /// Highest generation of a scoped merge per base collection, so older global listings merge instead of dropping newer scoped rows.
+    refresh_scoped_latest: BTreeMap<String, u64>,
     /// Refresh generation issued when an id-less guide invalidation arrived; older in-flight guide reads cannot land.
     global_guide_invalidated_gen: u64,
 }
@@ -2793,9 +2795,23 @@ impl State {
     ) -> bool {
         if unscoped {
             self.accept_generation(base, generation)
+        } else if self.accept_generation(&format!("{base}:scope:{interest_id}"), generation) {
+            let latest = self
+                .refresh_scoped_latest
+                .entry(base.to_owned())
+                .or_insert(0);
+            *latest = (*latest).max(generation);
+            true
         } else {
-            self.accept_generation(&format!("{base}:scope:{interest_id}"), generation)
+            false
         }
+    }
+
+    /// Whether a later-issued scoped read of `base` already landed since `generation` started.
+    fn has_newer_scoped(&self, base: &str, generation: u64) -> bool {
+        self.refresh_scoped_latest
+            .get(base)
+            .is_some_and(|&latest| latest > generation)
     }
 
     /// Records `generation` for `key` unless a later-issued refresh of that key already landed; returns whether it may apply.
@@ -2924,6 +2940,7 @@ impl AkortStore {
                     seen_order: VecDeque::new(),
                     refresh_requests: 0,
                     refresh_applied: BTreeMap::new(),
+                    refresh_scoped_latest: BTreeMap::new(),
                     global_guide_invalidated_gen: 0,
                 }),
                 scope,
@@ -5036,12 +5053,13 @@ impl Inner {
             listed.rows.retain(|row| check_row(row).is_ok());
             return listed;
         }
+        let replace = from_start && listed.complete && !state.has_newer_scoped(key, generation);
         let view = &mut state.view;
         let rows = admit_rows(
             std::mem::take(&mut listed.rows),
             &mut view.rejected_malformed_events,
         );
-        install_rows(select(view), rows.clone(), from_start && listed.complete);
+        install_rows(select(view), rows.clone(), replace);
         self.publish(&mut state);
         listed.rows = rows;
         listed
@@ -5409,11 +5427,12 @@ impl Inner {
                             unscoped,
                             generation_fetch,
                         ) {
-                            state.view.hydrate(
-                                |v| &mut v.account_sources,
-                                rows,
-                                complete && unscoped,
-                            );
+                            let replace = complete
+                                && unscoped
+                                && !state.has_newer_scoped("account_sources", generation_fetch);
+                            state
+                                .view
+                                .hydrate(|v| &mut v.account_sources, rows, replace);
                         }
                     }
                     Loaded::ImportManifests(rows, complete) => {
@@ -5423,11 +5442,12 @@ impl Inner {
                             unscoped,
                             generation_fetch,
                         ) {
-                            state.view.hydrate(
-                                |v| &mut v.import_manifests,
-                                rows,
-                                complete && unscoped,
-                            );
+                            let replace = complete
+                                && unscoped
+                                && !state.has_newer_scoped("import_manifests", generation_fetch);
+                            state
+                                .view
+                                .hydrate(|v| &mut v.import_manifests, rows, replace);
                         }
                     }
                     Loaded::ThreadReadGrants(rows, complete) => {
@@ -5437,11 +5457,12 @@ impl Inner {
                             unscoped,
                             generation_fetch,
                         ) {
-                            state.view.hydrate(
-                                |v| &mut v.thread_read_grants,
-                                rows,
-                                complete && unscoped,
-                            );
+                            let replace = complete
+                                && unscoped
+                                && !state.has_newer_scoped("thread_read_grants", generation_fetch);
+                            state
+                                .view
+                                .hydrate(|v| &mut v.thread_read_grants, rows, replace);
                         }
                     }
                     Loaded::TabBindings(rows, complete) => {
@@ -5451,9 +5472,10 @@ impl Inner {
                             unscoped,
                             generation_fetch,
                         ) {
-                            state
-                                .view
-                                .hydrate(|v| &mut v.tab_bindings, rows, complete && unscoped);
+                            let replace = complete
+                                && unscoped
+                                && !state.has_newer_scoped("tab_bindings", generation_fetch);
+                            state.view.hydrate(|v| &mut v.tab_bindings, rows, replace);
                         }
                     }
                     Loaded::UpdateStatus(status) => {
@@ -5899,6 +5921,7 @@ mod tests {
             seen_order: VecDeque::new(),
             refresh_requests: 0,
             refresh_applied: BTreeMap::new(),
+            refresh_scoped_latest: BTreeMap::new(),
             global_guide_invalidated_gen: 0,
         };
         let summary = |cost| v1::MissionRoiSummary {
@@ -7025,6 +7048,7 @@ mod tests {
             seen_order: VecDeque::new(),
             refresh_requests: 0,
             refresh_applied: BTreeMap::new(),
+            refresh_scoped_latest: BTreeMap::new(),
             global_guide_invalidated_gen: 0,
         };
         let older = state.begin_refresh();
@@ -7311,6 +7335,7 @@ mod tests {
             seen_order: VecDeque::new(),
             refresh_requests: 0,
             refresh_applied: BTreeMap::new(),
+            refresh_scoped_latest: BTreeMap::new(),
             global_guide_invalidated_gen: 0,
         }
     }

@@ -3333,6 +3333,7 @@ mod wave4 {
             granted_by: "principal-newer".into(),
             ..grant("g-1", THREAD_COORDINATOR, "agent-a")
         };
+        let scoped_only = grant("g-4", THREAD_COORDINATOR, "agent-d");
         state.responses.lock().list_thread_read_grants = grants_response(vec![
             grant("g-1", THREAD_COORDINATOR, "agent-a"),
             grant("g-2", THREAD_COORDINATOR, "agent-b"),
@@ -3344,7 +3345,8 @@ mod wave4 {
         store.start();
         state.wait_for_calls("list_thread_read_grants", 1).await;
 
-        state.responses.lock().list_thread_read_grants = grants_response(vec![newer.clone()]);
+        state.responses.lock().list_thread_read_grants =
+            grants_response(vec![newer.clone(), scoped_only.clone()]);
         store.open_interest(InterestSpec {
             interest_id: "scoped-mission".into(),
             collection: Collection::Missions,
@@ -3360,18 +3362,35 @@ mod wave4 {
             !live(&s, "environment"),
             "the global snapshot is still held"
         );
-        assert_eq!(keys(&s.thread_read_grants), ["g-1"]);
+        assert_eq!(keys(&s.thread_read_grants), ["g-1", "g-4"]);
 
         release.send(()).unwrap();
         let s = until(&store, |s| live(s, "environment")).await;
         assert_eq!(
             keys(&s.thread_read_grants),
-            ["g-1", "g-2", "g-3"],
-            "the initial global snapshot still lands after a scoped read"
+            ["g-1", "g-2", "g-3", "g-4"],
+            "the delayed global snapshot installs global grants without dropping a brand-new grant confirmed by a newer scoped read"
         );
         assert_eq!(
             s.thread_read_grants["g-1"], newer,
             "the newer scoped revision survives the older global snapshot"
+        );
+        assert_eq!(
+            s.thread_read_grants["g-4"], scoped_only,
+            "the grant present only in the newer scoped read survives the delayed global snapshot"
+        );
+
+        // A later global refresh issued after the scoped read still authoritatively replaces.
+        state.responses.lock().list_thread_read_grants = grants_response(vec![
+            newer.clone(),
+            grant("g-2", THREAD_COORDINATOR, "agent-b"),
+        ]);
+        let refreshed = store.refresh_thread_read_grants().await.unwrap();
+        assert!(refreshed.complete);
+        assert_eq!(
+            keys(&store.snapshot().thread_read_grants),
+            ["g-1", "g-2"],
+            "a newer global refresh still removes server-deleted grants"
         );
         store.close();
     }
