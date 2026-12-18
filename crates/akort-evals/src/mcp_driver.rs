@@ -588,7 +588,7 @@ async fn seed_case(
                 CASE_NODE.to_owned(),
                 NodeDesignAdoption {
                     adopted_at_sha: Some(CASE_LANE_BASELINE_SHA.to_owned()),
-                    adopted_by: Some(CASE_LEAD.to_owned()),
+                    adopted_by: Some(CASE_IMPLEMENTER.to_owned()),
                     ..Default::default()
                 },
             );

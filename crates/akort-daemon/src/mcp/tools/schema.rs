@@ -473,7 +473,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 },
                 "task": string(),
                 "hard": { "type": "boolean" },
-                "wave_id": string()
+                "wave_id": { "type": "string", "description": "wave_manage id only; never node_id" }
             }),
         ),
         M::Fanout => object(
@@ -634,7 +634,7 @@ const fn description(tool: McpTool, access: Access) -> &'static str {
         M::Escalate => "Esc",
         M::SpawnCoordinator => "Sub",
         M::SpawnLead => "Lead (wave_id if wave)",
-        M::Implement => "Impl (omit wave_id unless from wave_manage:open; never pass node_id)",
+        M::Implement => "Impl",
         M::Fanout => "Fanout",
         M::Research => "Res",
         M::Spec => "Spec",

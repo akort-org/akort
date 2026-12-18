@@ -158,7 +158,7 @@ pub(crate) fn rail(
         {
             (
                 format!(
-                    "ACTION REQUIRED (lane NOT done; stage_check_unmet nudge): call akort.stage_update with recommended_args right now to satisfy '{name}', then immediately retry akort.lane_complete(mark_done) in this same turn."
+                    "ACTION REQUIRED (lane NOT done; nudge): '{name}' is expected_kind=plan_nodes (a stage-transition check, not a test artifact). Call akort.stage_update with recommended_args now (do not wait for queued children), then retry akort.lane_complete(mark_done)."
                 ),
                 json!({
                     "check_id": check_id,
