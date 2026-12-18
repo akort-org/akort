@@ -634,7 +634,7 @@ const fn description(tool: McpTool, access: Access) -> &'static str {
         M::Escalate => "Esc",
         M::SpawnCoordinator => "Sub",
         M::SpawnLead => "Lead (wave_id if wave)",
-        M::Implement => "Impl (omit wave_id unless inside open wave_manage wave)",
+        M::Implement => "Impl (omit wave_id if not in wave)",
         M::Fanout => "Fanout",
         M::Research => "Res",
         M::Spec => "Spec",
@@ -649,21 +649,24 @@ const fn description(tool: McpTool, access: Access) -> &'static str {
         M::WatcherSet => "Watch",
         M::WatcherNotify => "Notify",
         M::PlanManage => "Plan (validate: no repo_id)",
-        M::ScopeManage => "Scope",
+        M::ScopeManage => match access {
+            Access::ReadOnly | Access::ReadOnlyGrantable => "Scope",
+            _ => "Scope (rotated: check_criteria->lane_verify)",
+        },
         M::Docs => "Docs",
         M::FileGrant => "Lock",
         M::ContractManage => "Contract",
         M::LeaseManage => "Lease (acquire->release w/ lease_id same turn; omit holder_id)",
         M::LaneVerify => match access {
             Access::ReadOnly => "Verify",
-            _ => "Verify (verify:{action:\"verify\",node_id}; baseline_ref/head_sha optional)",
+            _ => "Verify (verify:{action:\"verify\",node_id})",
         },
         M::ReviewSubmit => "Verdict (p0/p1->blocking; test gaps->follow_ups; anchors<=8)",
         M::FindingManage => match access {
             Access::UpdateOnly => "Find",
             _ => "Find (fix_now: omit assignee=self)",
         },
-        M::LaneComplete => "Lane",
+        M::LaneComplete => "Lane (nudge: stage_update->retry mark_done)",
         M::PrManage => "PR",
         M::Browser => {
             "list_bindings row=binding;page_token,limit;read_network_requests redacts auth/cookies"
