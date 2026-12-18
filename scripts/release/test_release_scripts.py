@@ -20,6 +20,7 @@ MANIFEST_PY = SCRIPTS / "manifest.py"
 CHECK_VERSIONS = SCRIPTS / "check-versions.sh"
 SCHEMA_VERSION = SCRIPTS / "schema-version.sh"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
+CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
 sys.path.insert(0, str(SCRIPTS))
 import manifest as m  # noqa: E402
@@ -234,7 +235,7 @@ class ManifestCryptoTests(unittest.TestCase):
             ),
             "sha256": lambda d: d["targets"]["macos-arm64"].__setitem__("sha256", "d" * 64),
             "size_bytes": lambda d: d["targets"]["windows-x86_64"].__setitem__("size_bytes", 1025),
-            "sig": lambda d: d.__setitem__("ed25519_sig", d["ed25519_sig"][:-1] + ("A" if d["ed25519_sig"][-1] != "A" else "B")),
+            "sig": lambda d: d.__setitem__("ed25519_sig", ("A" if d["ed25519_sig"][0] != "A" else "B") + d["ed25519_sig"][1:]),
         }
         for name, mutate in mutations.items():
             with self.subTest(field=name):
@@ -596,10 +597,204 @@ class WorkflowTests(unittest.TestCase):
 
     def test_actionlint_if_installed(self) -> None:
         exe = shutil.which("actionlint")
+        if not exe and Path("/tmp/opencode/bin/actionlint").is_file():
+            exe = "/tmp/opencode/bin/actionlint"
         if not exe:
             self.skipTest("actionlint not on PATH")
-        result = run([exe, str(WORKFLOW)])
+        result = run([exe, str(WORKFLOW), str(CI_WORKFLOW)])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    BUILD_SIGN_JOBS = ("build-native", "build-oci", "package-browser-extension", "release-manifest")
+    SKIP_ON_RELEASE = "github.event_name != 'workflow_dispatch' || inputs.mode != 'release'"
+
+    def publish_step_text(self) -> str:
+        steps = self.doc["jobs"]["publish-candidate"]["steps"]
+        return "\n".join(step.get("run", "") for step in steps)
+
+    def test_dispatch_inputs_for_certified_promotion(self) -> None:
+        on = self.doc.get("on") or self.doc.get(True)
+        inputs = on["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["mode"]["options"], ["candidate", "release"])
+        self.assertEqual(inputs["mode"]["default"], "candidate")
+        for name in ("candidate_run_id", "certified_source_sha", "certified_artifacts_sha256"):
+            with self.subTest(input=name):
+                self.assertIn(name, inputs)
+                self.assertEqual(inputs[name]["type"], "string")
+
+    def test_build_and_sign_jobs_skip_in_release_mode(self) -> None:
+        jobs = self.doc["jobs"]
+        for name in self.BUILD_SIGN_JOBS:
+            with self.subTest(job=name):
+                self.assertEqual(jobs[name].get("if"), self.SKIP_ON_RELEASE)
+
+    def test_publish_candidate_is_no_rebuild_promotion(self) -> None:
+        job = self.doc["jobs"]["publish-candidate"]
+        needs = job["needs"] if isinstance(job["needs"], list) else [job["needs"]]
+        self.assertEqual(needs, ["check-versions"])
+        for name in self.BUILD_SIGN_JOBS:
+            self.assertNotIn(name, needs)
+        self.assertEqual(
+            job["if"],
+            "github.event_name == 'workflow_dispatch' && inputs.mode == 'release' && startsWith(github.ref, 'refs/tags/v')",
+        )
+        self.assertEqual(
+            job["permissions"],
+            {"contents": "write", "actions": "read"},
+        )
+        run_text = self.publish_step_text()
+        self.assertNotIn("cargo build", run_text)
+        self.assertNotIn("docker build", run_text)
+        self.assertNotIn("manifest.py sign", run_text)
+        self.assertNotIn("manifest.py build", run_text)
+
+    def test_publish_candidate_never_interpolates_inputs_into_shell(self) -> None:
+        for step in self.doc["jobs"]["publish-candidate"]["steps"]:
+            self.assertNotRegex(step.get("run", ""), r"\$\{\{")
+        verify = next(s for s in self.doc["jobs"]["publish-candidate"]["steps"] if "CANDIDATE_RUN_ID" in s.get("env", {}))
+        self.assertEqual(verify["env"]["CANDIDATE_RUN_ID"], "${{ inputs.candidate_run_id }}")
+        self.assertEqual(verify["env"]["CERTIFIED_SOURCE_SHA"], "${{ inputs.certified_source_sha }}")
+        self.assertEqual(verify["env"]["CERTIFIED_ARTIFACTS_SHA256"], "${{ inputs.certified_artifacts_sha256 }}")
+
+    def test_publish_candidate_verifies_certified_candidate_fail_closed(self) -> None:
+        run_text = self.publish_step_text()
+        for needle in (
+            "^[0-9]+$",
+            "^[0-9a-f]{40}$",
+            "^[0-9a-f]{64}$",
+            'test "$tag" = "v${VERSION}"',
+            'test "${GITHUB_SHA}" = "${CERTIFIED_SOURCE_SHA}"',
+            'actions/runs/${CANDIDATE_RUN_ID}',
+            ".github/workflows/release.yml",
+            "completed success",
+            'gh run download "$CANDIDATE_RUN_ID" --name release-candidate --dir candidate',
+            "sha256sum candidate/artifacts.sha256",
+            "$CERTIFIED_ARTIFACTS_SHA256",
+            "sha256sum -c ../artifacts.sha256",
+            "one-to-one",
+            "scripts/release/manifest.py verify",
+            "--pubkey-from-rust crates/akort-daemon/src/updater/manifest.rs",
+            "--verify-files candidate/artifacts",
+            '--expect-source-sha "$CERTIFIED_SOURCE_SHA"',
+            '--min-schema-version "$MIN_SCHEMA"',
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, run_text)
+        self.assertIn("set -euo pipefail", run_text)
+
+    def test_windows_protoc_installed_in_build_native(self) -> None:
+        steps = self.doc["jobs"]["build-native"]["steps"]
+        step = next(s for s in steps if s.get("name") == "Install Windows build dependencies")
+        self.assertEqual(step["if"], "runner.os == 'Windows'")
+        self.assertIn("choco install protoc", step["run"])
+        self.assertIn("protoc --version", step["run"])
+        names = [s.get("name") for s in steps]
+        self.assertEqual(names.index(step["name"]), names.index("Install macOS build dependencies") + 1)
+
+    def test_browser_extension_bundles_are_signed_checksummed_and_promoted(self) -> None:
+        assemble = next(
+            s for s in self.doc["jobs"]["release-manifest"]["steps"] if s.get("name") == "Assemble artifacts"
+        )["run"]
+        for needle in (
+            "akort-browser-extension-chrome-mv3-${VERSION}.zip",
+            "akort-browser-extension-firefox-${VERSION}.xpi",
+            "akort-browser-extension-${VERSION}-package-manifest.json",
+            "package-manifest.json",
+            "chrome_mv3_zip",
+            "firefox_xpi",
+            "size_bytes",
+            "dist/release-changelog.txt",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, assemble)
+        manifest_text = json.dumps(self.doc["jobs"]["release-manifest"])
+        self.assertIn("--changelog-file dist/release-changelog.txt", manifest_text)
+        self.assertIn("LC_ALL=C sha256sum -- * > ../dist/artifacts.sha256", manifest_text)
+        publish_text = json.dumps(self.doc["jobs"]["publish-candidate"])
+        for needle in (
+            "akort-browser-extension-chrome-mv3-${VERSION}.zip",
+            "akort-browser-extension-firefox-${VERSION}.xpi",
+            "package-manifest.json",
+            "signed changelog",
+        ):
+            with self.subTest(publish=needle):
+                self.assertIn(needle, publish_text)
+
+    def test_release_candidate_artifact_uses_clean_layout(self) -> None:
+        steps = self.doc["jobs"]["release-manifest"]["steps"]
+        upload = next(s for s in steps if s.get("with", {}).get("name") == "release-candidate")
+        self.assertEqual(upload["with"]["path"], "release-candidate")
+        stage = next(s for s in steps if s.get("name") == "Stage release candidate directory")["run"]
+        for needle in ("release-candidate/artifacts", "GITHUB_STEP_SUMMARY", "GITHUB_RUN_ID", "SOURCE_SHA", "VERSION"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, stage)
+
+
+class CiWorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        try:
+            import yaml
+        except ImportError as exc:  # pragma: no cover
+            raise unittest.SkipTest("PyYAML required") from exc
+        cls.text = CI_WORKFLOW.read_text(encoding="utf-8")
+        cls.doc = yaml.safe_load(cls.text)
+
+    def test_all_actions_pinned_by_full_commit_sha(self) -> None:
+        uses = re.findall(r"uses:\s*([^\s#]+)", self.text)
+        self.assertTrue(uses)
+        for ref in uses:
+            with self.subTest(ref=ref):
+                self.assertRegex(ref, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^@]+)?@[0-9a-f]{40}$")
+
+    def test_browser_extension_job_runs_full_pipeline(self) -> None:
+        job = self.doc["jobs"]["browser-extension"]
+        self.assertEqual(job["defaults"]["run"]["working-directory"], "apps/browser-extension")
+        runs = [step["run"] for step in job["steps"] if "run" in step]
+        self.assertEqual(
+            runs, ["npm ci", "npm run typecheck", "npm run build", "npm test", "npm run package"]
+        )
+        node = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/setup-node@"))
+        self.assertEqual(node["with"]["cache-dependency-path"], "apps/browser-extension/package-lock.json")
+        self.assertEqual(node["with"]["node-version"], "22")
+        checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        jobs = list(self.doc["jobs"])
+        self.assertEqual(jobs.index("browser-extension"), jobs.index("landing") + 1)
+
+
+class LandingSiteTests(unittest.TestCase):
+    LANDING = REPO_ROOT / "apps" / "landing"
+
+    def read(self, rel: str) -> str:
+        return (self.LANDING / rel).read_text(encoding="utf-8")
+
+    def test_index_html_has_no_third_party_fonts_or_cdn(self) -> None:
+        html = self.read("index.html")
+        self.assertNotIn("fonts.googleapis.com", html)
+        self.assertNotIn("fonts.gstatic.com", html)
+        for tag in re.findall(r"<(?:link|script)\b[^>]*>", html, re.I):
+            for url in re.findall(r"""(?:href|src)\s*=\s*["']([^"']+)["']""", tag, re.I):
+                with self.subTest(url=url):
+                    self.assertNotRegex(url, r"^(?:https?:)?//(?!akort\.dev/)")
+
+    def test_tokens_css_is_self_contained_with_local_fonts(self) -> None:
+        css = self.read("src/tokens.css")
+        self.assertNotRegex(css, r"https?://")
+        for family in ("Inter", "JetBrains Mono"):
+            with self.subTest(family=family):
+                self.assertRegex(
+                    css, r"@font-face\s*\{[^}]*font-family:\s*[\"']?" + re.escape(family) + r"[\"']?\s*;"
+                )
+
+    def test_brand_imports_shared_mark_without_inline_svg(self) -> None:
+        tsx = self.read("src/Brand.tsx")
+        self.assertRegex(tsx, r"import\s+[^;]*brand/mark-accent\.svg")
+        self.assertNotIn("<svg", tsx)
+
+    def test_install_content_has_no_stale_platform_claims(self) -> None:
+        text = self.read("src/content/install.ts").lower()
+        self.assertNotIn("coming soon", text)
+        self.assertNotIn("linux only for now", text)
 
 
 if __name__ == "__main__":

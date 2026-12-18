@@ -13,6 +13,18 @@ on:
           - candidate
           - release
         default: candidate
+      candidate_run_id:
+        description: "Workflow run ID of the certified candidate build to promote (required when mode=release)"
+        type: string
+        required: false
+      certified_source_sha:
+        description: "Expected 40-char git commit SHA certified for promotion (required when mode=release)"
+        type: string
+        required: false
+      certified_artifacts_sha256:
+        description: "Expected 64-char SHA-256 of the certified artifacts.sha256 file (required when mode=release)"
+        type: string
+        required: false
 
 concurrency:
   group: release-${{ github.workflow }}-${{ github.ref }}
@@ -58,6 +70,7 @@ jobs:
 
   build-native:
     name: Build ${{ matrix.target }}
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'release'
     needs: check-versions
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -101,6 +114,12 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           command -v protoc >/dev/null 2>&1 || brew install protobuf
+      - name: Install Windows build dependencies
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          command -v protoc >/dev/null 2>&1 || choco install protoc -y --no-progress
+          protoc --version
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -146,6 +165,7 @@ jobs:
 
   build-oci:
     name: OCI ${{ matrix.image }} (${{ matrix.arch }})
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'release'
     needs: check-versions
     runs-on: ubuntu-latest
     permissions:
@@ -199,6 +219,7 @@ jobs:
 
   package-browser-extension:
     name: Browser extension packages and native-host installers
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'release'
     needs: check-versions
     runs-on: ubuntu-latest
     steps:
@@ -241,6 +262,7 @@ jobs:
 
   release-manifest:
     name: Sign and verify release manifest
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'release'
     needs:
       - check-versions
       - build-native
@@ -268,14 +290,24 @@ jobs:
       - name: Assemble artifacts
         env:
           VERSION: ${{ needs.check-versions.outputs.version }}
+          SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          mkdir -p artifacts
-          find downloaded -type f \( -name "akort-${VERSION}-*.tar.gz" -o -name "akort-${VERSION}-*.zip" -o -name "*.oci.tar" \) \
+          mkdir -p artifacts dist
+          find downloaded -type f \( \
+            -name "akort-${VERSION}-*.tar.gz" -o -name "akort-${VERSION}-*.zip" -o -name "*.oci.tar" \
+            -o -name "akort-browser-extension-chrome-mv3-${VERSION}.zip" \
+            -o -name "akort-browser-extension-firefox-${VERSION}.xpi" \) \
             -exec cp {} artifacts/ \;
-          python3 - "$VERSION" <<'PY'
-          import json, pathlib, sys
-          version = sys.argv[1]
+          package_manifest="$(find downloaded/browser-extension -type f -name package-manifest.json | head -n 1)"
+          if [ -z "$package_manifest" ]; then
+            echo "browser extension package-manifest.json is missing from downloaded/browser-extension" >&2
+            exit 1
+          fi
+          cp "$package_manifest" "artifacts/akort-browser-extension-${VERSION}-package-manifest.json"
+          python3 - "$VERSION" "$SOURCE_SHA" <<'PY'
+          import hashlib, json, pathlib, sys
+          version, source_sha = sys.argv[1], sys.argv[2]
           root = pathlib.Path("artifacts")
           targets = {}
           for target in ["linux-x86_64", "linux-aarch64", "macos-arm64", "macos-x86_64", "windows-x86_64"]:
@@ -289,6 +321,23 @@ jobs:
                   "url": f"https://github.com/akort-org/akort/releases/download/v{version}/{name}",
               }
           pathlib.Path("targets.json").write_text(json.dumps(targets), encoding="utf-8")
+          package_manifest = root / f"akort-browser-extension-{version}-package-manifest.json"
+          records = json.loads(package_manifest.read_text(encoding="utf-8"))["artifacts"]
+          lines = [f"Akort {version} candidate built from {source_sha}"]
+          for key, name in (
+              ("chrome_mv3_zip", f"akort-browser-extension-chrome-mv3-{version}.zip"),
+              ("firefox_xpi", f"akort-browser-extension-firefox-{version}.xpi"),
+          ):
+              path = root / name
+              if not path.is_file():
+                  raise SystemExit(f"missing browser extension artifact {path}")
+              data = path.read_bytes()
+              digest = hashlib.sha256(data).hexdigest()
+              record = records[key]
+              if record["sha256"] != digest or record["size_bytes"] != len(data):
+                  raise SystemExit(f"{name} does not match package-manifest.json {key}")
+              lines.append(f"{name} sha256={digest}")
+          pathlib.Path("dist/release-changelog.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
           PY
       - name: Build unsigned manifest
         env:
@@ -300,7 +349,7 @@ jobs:
             --version "$VERSION" \
             --source-sha "$SOURCE_SHA" \
             --min-schema-version "$MIN_SCHEMA" \
-            --changelog "Akort $VERSION candidate built from $SOURCE_SHA" \
+            --changelog-file dist/release-changelog.txt \
             --targets-config targets.json \
             --output dist/unsigned-manifest.json
       - name: Sign manifest with CI secret
@@ -317,6 +366,7 @@ jobs:
       - name: Verify manifest fail-closed against embedded key
         env:
           VERSION: ${{ needs.check-versions.outputs.version }}
+          MIN_SCHEMA: ${{ needs.check-versions.outputs.min_schema_version }}
           SOURCE_SHA: ${{ github.sha }}
         run: |
           python3 scripts/release/manifest.py verify \
@@ -324,42 +374,113 @@ jobs:
             --pubkey-from-rust crates/akort-daemon/src/updater/manifest.rs \
             --verify-files artifacts \
             --expect-version "$VERSION" \
-            --expect-source-sha "$SOURCE_SHA"
+            --expect-source-sha "$SOURCE_SHA" \
+            --min-schema-version "$MIN_SCHEMA"
       - name: Write checksums
-        run: (cd artifacts && sha256sum * > ../dist/artifacts.sha256)
+        run: (cd artifacts && LC_ALL=C sha256sum -- * > ../dist/artifacts.sha256)
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-checksums: dist/artifacts.sha256
+      - name: Stage release candidate directory
+        env:
+          VERSION: ${{ needs.check-versions.outputs.version }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-candidate/artifacts
+          cp dist/release-manifest.json dist/artifacts.sha256 release-candidate/
+          cp artifacts/* release-candidate/artifacts/
+          {
+            echo "### Release candidate ready for promotion"
+            echo
+            echo "- run_id: \`${GITHUB_RUN_ID}\`"
+            echo "- source_sha: \`${SOURCE_SHA}\`"
+            echo "- version: \`${VERSION}\`"
+            echo "- artifacts.sha256: \`$(sha256sum release-candidate/artifacts.sha256 | cut -d' ' -f1)\`"
+            echo "- release-manifest.json: \`$(sha256sum release-candidate/release-manifest.json | cut -d' ' -f1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-candidate
-          path: |
-            dist/release-manifest.json
-            dist/artifacts.sha256
-            artifacts/*
+          path: release-candidate
           if-no-files-found: error
           retention-days: 30
 
   publish-candidate:
     name: Publish certified candidate release
-    if: startsWith(github.ref, 'refs/tags/v') && inputs.mode == 'release'
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'release' && startsWith(github.ref, 'refs/tags/v')
     needs:
-      - release-manifest
       - check-versions
     runs-on: ubuntu-latest
     environment: release
     permissions:
       contents: write
-      id-token: write
-      attestations: write
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          name: release-candidate
-          path: candidate
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install release script dependencies
+        run: python3 -m pip install -r scripts/release/requirements.txt
+      - name: Verify certified candidate without rebuilding
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.check-versions.outputs.version }}
+          MIN_SCHEMA: ${{ needs.check-versions.outputs.min_schema_version }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          CERTIFIED_SOURCE_SHA: ${{ inputs.certified_source_sha }}
+          CERTIFIED_ARTIFACTS_SHA256: ${{ inputs.certified_artifacts_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_RUN_ID" =~ ^[0-9]+$ ]] || { echo "candidate_run_id must be numeric" >&2; exit 1; }
+          [[ "$CERTIFIED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "certified_source_sha must be 40 lowercase hex chars" >&2; exit 1; }
+          [[ "$CERTIFIED_ARTIFACTS_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "certified_artifacts_sha256 must be 64 lowercase hex chars" >&2; exit 1; }
+          tag="${GITHUB_REF#refs/tags/}"
+          test "$tag" = "v${VERSION}"
+          test "${GITHUB_SHA}" = "${CERTIFIED_SOURCE_SHA}"
+          run_meta="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CANDIDATE_RUN_ID}" \
+            --jq '[(.path | split("@")[0]), .head_sha, .status, .conclusion] | @tsv')"
+          expected="$(printf '%s\t%s\t%s\t%s' ".github/workflows/release.yml" "$CERTIFIED_SOURCE_SHA" completed success)"
+          test "$run_meta" = "$expected" || { echo "candidate run metadata mismatch: $run_meta" >&2; exit 1; }
+          gh run download "$CANDIDATE_RUN_ID" --name release-candidate --dir candidate
+          actual_digest="$(sha256sum candidate/artifacts.sha256 | cut -d' ' -f1)"
+          test "$actual_digest" = "$CERTIFIED_ARTIFACTS_SHA256" || { echo "artifacts.sha256 digest mismatch: $actual_digest" >&2; exit 1; }
+          (cd candidate/artifacts && sha256sum -c ../artifacts.sha256)
+          listed="$(sed 's/^[0-9a-f]\{64\}[ *]*//' candidate/artifacts.sha256 | LC_ALL=C sort)"
+          present="$(find candidate/artifacts -mindepth 1 -printf '%P\n' | LC_ALL=C sort)"
+          test "$listed" = "$present" || { echo "candidate/artifacts does not match artifacts.sha256 one-to-one" >&2; exit 1; }
+          for name in \
+            "akort-browser-extension-chrome-mv3-${VERSION}.zip" \
+            "akort-browser-extension-firefox-${VERSION}.xpi" \
+            "akort-browser-extension-${VERSION}-package-manifest.json"; do
+            test -f "candidate/artifacts/${name}"
+            grep -qF "  ${name}" candidate/artifacts.sha256
+          done
+          python3 scripts/release/manifest.py verify \
+            --manifest candidate/release-manifest.json \
+            --pubkey-from-rust crates/akort-daemon/src/updater/manifest.rs \
+            --verify-files candidate/artifacts \
+            --expect-version "$VERSION" \
+            --expect-source-sha "$CERTIFIED_SOURCE_SHA" \
+            --min-schema-version "$MIN_SCHEMA"
+          python3 - "$VERSION" <<'PY'
+          import hashlib, json, pathlib, re, sys
+          version = sys.argv[1]
+          changelog = json.loads(pathlib.Path("candidate/release-manifest.json").read_text(encoding="utf-8"))["changelog"]
+          for name in (
+              f"akort-browser-extension-chrome-mv3-{version}.zip",
+              f"akort-browser-extension-firefox-{version}.xpi",
+          ):
+              match = re.search(re.escape(name) + r" sha256=([0-9a-f]{64})", changelog)
+              if not match:
+                  raise SystemExit(f"signed changelog does not record {name}")
+              actual = hashlib.sha256(pathlib.Path("candidate/artifacts", name).read_bytes()).hexdigest()
+              if match.group(1) != actual:
+                  raise SystemExit(f"signed changelog digest mismatch for {name}")
+          PY
       - name: Publish candidate artifacts to the tag release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -367,9 +488,8 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF#refs/tags/}"
-          test "$tag" = "v${VERSION}"
           notes="candidate-notes.md"
-          printf 'Candidate release for %s\n' "${GITHUB_SHA}" > "$notes"
+          printf 'Certified candidate release for %s\n' "${GITHUB_SHA}" > "$notes"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" candidate/release-manifest.json candidate/artifacts.sha256 candidate/artifacts/* --clobber
           else
