@@ -559,10 +559,33 @@ pub fn lane_inspect_with_blockers(
         review_rounds: meta.map_or(0, |m| m.review_rounds),
         verdict: node.verdict,
         reviewed_sha: node.reviewed_sha.clone(),
-        adoption: None,
+        adoption: live_plan_adoption(state, sql, node_id)?,
         attestation: None,
     };
     Ok(Some((inspection, blockers)))
+}
+
+/// The node's `PlanAdoption` only while `has_live_adoption_with_stamp` holds; `adopted_at` and `dirty_snapshot_ref` have no persisted source yet.
+fn live_plan_adoption(
+    state: &DaemonState,
+    sql: &Connection,
+    node_id: &str,
+) -> Result<Option<v1::PlanAdoption>, DaemonError> {
+    let Some(mission_id) = state.internal.nodes.get(node_id).map(|m| &m.mission_id) else {
+        return Ok(None);
+    };
+    if !super::has_live_adoption_with_stamp(state, sql, mission_id, node_id)? {
+        return Ok(None);
+    }
+    Ok(super::current_adoption(state, node_id).and_then(|record| {
+        Some(v1::PlanAdoption {
+            agent_id: record.adopted_by.clone()?,
+            node_id: node_id.to_owned(),
+            adopted_at_sha: record.adopted_at_sha.clone()?,
+            dirty_snapshot_ref: None,
+            adopted_at: None,
+        })
+    }))
 }
 
 #[cfg(test)]

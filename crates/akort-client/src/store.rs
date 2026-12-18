@@ -2647,13 +2647,30 @@ impl StoreSnapshot {
             .collect()
     }
 
+    /// An adoption is live until the node's synced owner names someone else.
+    fn is_live_adoption(&self, adoption: &v1::PlanAdoption) -> bool {
+        self.plan_nodes
+            .get(&adoption.node_id)
+            .is_none_or(|node| node.owner.is_empty() || node.owner == adoption.agent_id)
+    }
+
     pub fn plan_adoption(&self, node_id: &str) -> Option<&v1::PlanAdoption> {
-        self.plan_adoptions.get(node_id)
+        self.plan_adoptions
+            .get(node_id)
+            .filter(|a| self.is_live_adoption(a))
+    }
+
+    /// Live adoptions in `node_id` order.
+    pub fn live_plan_adoptions(&self) -> Vec<&v1::PlanAdoption> {
+        self.plan_adoptions
+            .values()
+            .filter(|a| self.is_live_adoption(a))
+            .collect()
     }
 
     pub fn adoptions_for_agent(&self, agent_id: &str) -> Vec<&v1::PlanAdoption> {
-        self.plan_adoptions
-            .values()
+        self.live_plan_adoptions()
+            .into_iter()
             .filter(|a| a.agent_id == agent_id)
             .collect()
     }
@@ -4271,7 +4288,7 @@ impl AkortStore {
         })
     }
 
-    /// Fetches a lane inspection and caches its gate and adoption.
+    /// Fetches a lane inspection and caches its gate and adoption; an inspection without an adoption evicts the cached one.
     pub fn lane_inspection(&self, node_id: &str) -> Rpc<v1::LaneInspection> {
         let inner = self.inner.clone();
         let (target, _) = self.node_target(node_id);
@@ -4285,8 +4302,9 @@ impl AkortStore {
                 generation,
                 checked,
                 |view| {
-                    if let Some(adoption) = inspection.adoption.clone() {
-                        view.apply_plan_adoption(adoption)?;
+                    match inspection.adoption.clone() {
+                        Some(adoption) => view.apply_plan_adoption(adoption)?,
+                        None => remove_row(&mut view.plan_adoptions, node_id.as_str()),
                     }
                     if let Some(gate) = inspection.gate.clone() {
                         Arc::make_mut(&mut view.lane_gates).insert(node_id, gate);
@@ -5940,6 +5958,57 @@ mod tests {
         );
         assert!(state.apply_roi_summary("m1", other, summary(3)));
         assert_eq!(state.view.roi_summaries["m1"].observed_cost_micros, 3);
+    }
+
+    #[test]
+    fn plan_adoption_accessors_hide_adoptions_whose_node_owner_moved_on() {
+        let adoption = |node: &str, agent: &str| v1::PlanAdoption {
+            node_id: node.into(),
+            agent_id: agent.into(),
+            ..Default::default()
+        };
+        let node = |id: &str, owner: &str| v1::PlanNode {
+            id: id.into(),
+            owner: owner.into(),
+            ..Default::default()
+        };
+        let mut view = StoreSnapshot::default();
+        for row in [
+            adoption("n-kept", "agent-a"),
+            adoption("n-unowned", "agent-a"),
+            adoption("n-unsynced", "agent-a"),
+            adoption("n-moved", "agent-a"),
+        ] {
+            view.apply_plan_adoption(row).unwrap();
+        }
+        view.plan_nodes = Arc::new(
+            [
+                ("n-kept".into(), node("n-kept", "agent-a")),
+                ("n-unowned".into(), node("n-unowned", "")),
+                ("n-moved".into(), node("n-moved", "agent-b")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+
+        let live = ["n-kept", "n-unowned", "n-unsynced"];
+        let nodes = |rows: Vec<&v1::PlanAdoption>| -> Vec<String> {
+            rows.into_iter().map(|a| a.node_id.clone()).collect()
+        };
+        assert_eq!(nodes(view.live_plan_adoptions()), live);
+        assert_eq!(nodes(view.adoptions_for_agent("agent-a")), live);
+        assert!(view.adoptions_for_agent("agent-b").is_empty());
+        assert!(view.plan_adoption("n-kept").is_some());
+        assert_eq!(view.plan_adoption("n-moved"), None);
+
+        view.apply_plan_adoption(adoption("n-moved", "agent-b"))
+            .unwrap();
+        assert_eq!(
+            view.plan_adoption("n-moved").map(|a| a.agent_id.as_str()),
+            Some("agent-b"),
+            "the new owner's adoption is live again"
+        );
+        assert_eq!(nodes(view.adoptions_for_agent("agent-b")), ["n-moved"]);
     }
 
     #[test]
