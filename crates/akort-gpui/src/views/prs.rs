@@ -189,6 +189,254 @@ fn fetched_lane_gates() -> &'static Mutex<HashMap<String, u64>> {
     STATE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn fetched_pr_guides() -> &'static Mutex<HashMap<String, u64>> {
+    static STATE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lane_inspections() -> &'static Mutex<HashMap<String, (u64, v1::LaneAttestation)>> {
+    static STATE: OnceLock<Mutex<HashMap<String, (u64, v1::LaneAttestation)>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn fetched_lane_inspections() -> &'static Mutex<HashMap<String, u64>> {
+    static STATE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ensure_pr_guide_fetched(
+    session: &DesktopSession,
+    pr_id: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    if pr_id.is_empty() {
+        return;
+    }
+    let has_guide = !session.snapshot.pr_guide(pr_id).is_empty();
+    if has_guide && !session.is_pr_guide_stale(pr_id) {
+        return;
+    }
+    let rev = session.snapshot.revision;
+    {
+        let mut cache = fetched_pr_guides().lock();
+        if cache.get(pr_id).copied() == Some(rev) {
+            return;
+        }
+        cache.insert(pr_id.to_owned(), rev);
+    }
+    let rpc = session.store.review_guide(pr_id);
+    let handle = session.rt.spawn(rpc);
+    let pr_key = pr_id.to_owned();
+    cx.spawn(async move |this, cx| match handle.await {
+        Ok(Ok(_)) => {
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }
+        _ => {
+            let mut cache = fetched_pr_guides().lock();
+            if cache.get(&pr_key).copied() == Some(rev) {
+                cache.remove(&pr_key);
+            }
+        }
+    })
+    .detach();
+}
+
+fn ensure_lane_inspection_fetched(
+    session: &DesktopSession,
+    lane_id: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    if lane_id.is_empty() {
+        return;
+    }
+    let rev = session.snapshot.revision;
+    {
+        let inspections = lane_inspections().lock();
+        if inspections
+            .get(lane_id)
+            .is_some_and(|(cached_rev, _)| *cached_rev == rev)
+        {
+            return;
+        }
+        let mut fetched = fetched_lane_inspections().lock();
+        if fetched.get(lane_id).copied() == Some(rev) {
+            return;
+        }
+        fetched.insert(lane_id.to_owned(), rev);
+    }
+    let rpc = session.store.lane_inspection(lane_id);
+    let handle = session.rt.spawn(rpc);
+    let lane_key = lane_id.to_owned();
+    cx.spawn(async move |this, cx| match handle.await {
+        Ok(Ok(inspection)) => {
+            if let Some(attestation) = inspection.attestation {
+                lane_inspections()
+                    .lock()
+                    .insert(lane_key.clone(), (rev, attestation));
+            }
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }
+        _ => {
+            let mut fetched = fetched_lane_inspections().lock();
+            if fetched.get(&lane_key).copied() == Some(rev) {
+                fetched.remove(&lane_key);
+            }
+        }
+    })
+    .detach();
+}
+
+fn cached_lane_attestation(lane_id: &str) -> Option<v1::LaneAttestation> {
+    lane_inspections()
+        .lock()
+        .get(lane_id)
+        .map(|(_, attestation)| attestation.clone())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedBeforeGreenEvidenceView {
+    pub source_title: String,
+    pub test_command: String,
+    pub test_ids: Vec<String>,
+    pub red_at_sha: String,
+    pub red_exit_code: i32,
+    pub red_output_digest: String,
+    pub red_excerpt: String,
+    pub green_at_sha: String,
+    pub green_exit_code: i32,
+    pub green_output_digest: String,
+    pub green_excerpt: String,
+    pub verified: bool,
+    pub matches_pr_head: bool,
+    pub tests_passed: Option<u64>,
+    pub tests_failed: Option<u64>,
+    pub diffstat: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarrativeSectionView {
+    pub title: String,
+    pub summary: String,
+    pub quote_location: Option<String>,
+    pub has_witness: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrReviewNarrativeView {
+    pub pr_id: String,
+    pub head_sha: String,
+    pub stale: bool,
+    pub sections: Vec<NarrativeSectionView>,
+    pub witnesses: Vec<RedBeforeGreenEvidenceView>,
+}
+
+fn witness_matches_pr_head(green_at_sha: &str, pr_head_sha: &str) -> bool {
+    !pr_head_sha.is_empty()
+        && (green_at_sha == pr_head_sha
+            || green_at_sha.starts_with(pr_head_sha)
+            || pr_head_sha.starts_with(green_at_sha))
+}
+
+fn project_witness(
+    source_title: String,
+    witness: &v1::RedBeforeGreen,
+    pr_head_sha: &str,
+) -> RedBeforeGreenEvidenceView {
+    RedBeforeGreenEvidenceView {
+        source_title,
+        test_command: witness.test_command.clone(),
+        test_ids: witness.test_ids.clone(),
+        red_at_sha: witness.red_at_sha.clone(),
+        red_exit_code: witness.red_exit_code,
+        red_output_digest: witness.red_output_digest.clone(),
+        red_excerpt: witness.red_excerpt.clone(),
+        green_at_sha: witness.green_at_sha.clone(),
+        green_exit_code: witness.green_exit_code,
+        green_output_digest: witness.green_output_digest.clone(),
+        green_excerpt: witness.green_excerpt.clone(),
+        verified: witness.red_exit_code != 0
+            && witness.green_exit_code == 0
+            && !witness.test_command.trim().is_empty()
+            && !witness.red_at_sha.trim().is_empty()
+            && !witness.green_at_sha.trim().is_empty(),
+        matches_pr_head: witness_matches_pr_head(&witness.green_at_sha, pr_head_sha),
+        tests_passed: None,
+        tests_failed: None,
+        diffstat: None,
+    }
+}
+
+fn quote_location(quote: &v1::CodeQuote) -> Option<String> {
+    let path = quote.path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    if quote.start_line == 0 {
+        return Some(path.to_owned());
+    }
+    if quote.end_line > quote.start_line {
+        Some(format!("{path}:{}-{}", quote.start_line, quote.end_line))
+    } else {
+        Some(format!("{path}:{}", quote.start_line))
+    }
+}
+
+pub fn project_pr_review_narrative(
+    snapshot: &akort_client::StoreSnapshot,
+    pr: Option<&v1::PullRequest>,
+    pr_id: &str,
+    attestation: Option<&v1::LaneAttestation>,
+) -> PrReviewNarrativeView {
+    let pr_head_sha = pr.map(|p| p.head_sha.as_str()).unwrap_or("");
+    let mut sections = Vec::new();
+    let mut witnesses = Vec::new();
+
+    for entry in snapshot.pr_guide(pr_id) {
+        sections.push(NarrativeSectionView {
+            title: entry.title.clone(),
+            summary: entry.summary.clone(),
+            quote_location: entry.quote.as_ref().and_then(quote_location),
+            has_witness: entry.red_before_green.is_some(),
+        });
+        if let Some(witness) = entry.red_before_green.as_ref() {
+            witnesses.push(project_witness(entry.title.clone(), witness, pr_head_sha));
+        }
+    }
+
+    if let Some(attestation) = attestation {
+        let stats = Some((attestation.tests_passed, attestation.tests_failed));
+        let diffstat =
+            (!attestation.diffstat.trim().is_empty()).then(|| attestation.diffstat.clone());
+        if let Some(witness) = attestation.red_before_green.as_ref() {
+            let matching_idx = witnesses.iter().position(|w| {
+                w.test_command == witness.test_command
+                    && w.red_at_sha == witness.red_at_sha
+                    && w.green_at_sha == witness.green_at_sha
+            });
+            if let Some(idx) = matching_idx {
+                witnesses[idx].tests_passed = stats.map(|(passed, _)| passed);
+                witnesses[idx].tests_failed = stats.map(|(_, failed)| failed);
+                witnesses[idx].diffstat = diffstat.clone();
+            } else {
+                let mut projected =
+                    project_witness("Lane attestation".to_owned(), witness, pr_head_sha);
+                projected.tests_passed = stats.map(|(passed, _)| passed);
+                projected.tests_failed = stats.map(|(_, failed)| failed);
+                projected.diffstat = diffstat.clone();
+                witnesses.push(projected);
+            }
+        }
+    }
+
+    PrReviewNarrativeView {
+        pr_id: pr_id.to_owned(),
+        head_sha: pr_head_sha.to_owned(),
+        stale: snapshot.is_pr_guide_stale(pr_id),
+        sections,
+        witnesses,
+    }
+}
+
 fn ensure_lane_gate_fetched(
     session: &DesktopSession,
     lane_id: &str,
@@ -241,16 +489,30 @@ pub fn render_prs_for_target(
     let bump = layout.type_bump;
     let view = target.view(session, cx);
     let selected = selected_pr(session, &view.selected_pr_id);
+    let selected_pr_id = selected
+        .and_then(|p| p.r#ref.as_ref())
+        .map(|r| r.id.clone())
+        .unwrap_or_else(|| view.selected_pr_id.clone());
+    if !selected_pr_id.is_empty() {
+        ensure_pr_guide_fetched(session, &selected_pr_id, cx);
+    }
     let lane_id = selected.and_then(|pr| resolve_pr_lane_id(&session.snapshot, pr));
     if let Some(ref bound_lane) = lane_id {
         ensure_lane_gate_fetched(session, bound_lane, cx);
+        ensure_lane_inspection_fetched(session, bound_lane, cx);
     }
     let drawer_open = view.pr_diff_open || view.pr_sub_tab == PrSubTab::Changes;
 
     let body = match view.pr_sub_tab {
-        PrSubTab::Overview => {
-            render_ai_review_guide(session, selected, lane_id.as_deref(), target, bump, cx)
-        }
+        PrSubTab::Overview => render_ai_review_guide(
+            session,
+            selected,
+            &selected_pr_id,
+            lane_id.as_deref(),
+            target,
+            bump,
+            cx,
+        ),
         PrSubTab::Checks => render_checks(session, selected, lane_id.as_deref(), bump, cx),
         PrSubTab::Threads => render_threads(selected, bump),
         PrSubTab::Changes => render_changes_list(session, target, bump, cx),
@@ -323,15 +585,32 @@ fn render_toolbar(
         .len()
         .max(2);
 
-    let selector_items = [
-        (PR_248, "atlas-app #248"),
-        (PR_193, "#193 Map tiles"),
-        (PR_251, "#251 Offline banner"),
-    ];
+    let live_prs: Vec<(String, String)> = session
+        .snapshot
+        .prs
+        .iter()
+        .map(|(id, pr)| {
+            let label = if pr.number > 0 {
+                format!("#{} {}", pr.number, pr.branch)
+            } else {
+                id.clone()
+            };
+            (id.clone(), label)
+        })
+        .collect();
+    let selector_items: Vec<(String, String)> = if live_prs.is_empty() {
+        vec![
+            (PR_248.to_owned(), "atlas-app #248".to_owned()),
+            (PR_193.to_owned(), "#193 Map tiles".to_owned()),
+            (PR_251.to_owned(), "#251 Offline banner".to_owned()),
+        ]
+    } else {
+        live_prs
+    };
     let mut selectors = div().flex().flex_row().items_center().gap(px(4.0));
     for (idx, (id, label)) in selector_items.into_iter().enumerate() {
         let active = view.selected_pr_id == id;
-        let pr_id = id.to_owned();
+        let pr_id = id;
         let select_target = target.clone();
         selectors = selectors.child(
             components::pill_chip(label, active)
@@ -559,9 +838,11 @@ fn render_pr_header(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_ai_review_guide(
     session: &DesktopSession,
     pr: Option<&v1::PullRequest>,
+    pr_id: &str,
     lane_id: Option<&str>,
     target: &PrInteractionTarget,
     bump: f32,
@@ -570,6 +851,316 @@ fn render_ai_review_guide(
     let head = pr.map_or(HEAD_248, |p| p.head_sha.as_str());
     let branch = pr.map_or("feat/live-map", |p| p.branch.as_str());
     let untriaged = pr_untriaged_count(session, lane_id);
+    let attestation = lane_id.and_then(cached_lane_attestation);
+    let narrative = project_pr_review_narrative(&session.snapshot, pr, pr_id, attestation.as_ref());
+
+    let mut section_rows = div().flex().flex_col().gap(px(8.0));
+    for section in &narrative.sections {
+        section_rows = section_rows.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(components::text(
+                            theme::size::CHROME_SMALL + bump,
+                            theme::INK,
+                            section.title.clone(),
+                        ))
+                        .when(section.has_witness, |row| {
+                            row.child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme::STATUS_POSITIVE)
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                    .text_color(AgentState::Running.color())
+                                    .child("Witness"),
+                            )
+                        }),
+                )
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::BODY,
+                    section.summary.clone(),
+                ))
+                .when_some(section.quote_location.clone(), |col, loc| {
+                    col.child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::ACCENT,
+                        loc,
+                    ))
+                }),
+        );
+    }
+
+    let mut witness_section = div().flex().flex_col().gap(px(8.0));
+    if narrative.witnesses.is_empty() {
+        witness_section = witness_section.child(components::text(
+            theme::size::CHROME_SMALL + bump,
+            theme::MUTED,
+            "No red_before_green witness attached yet for this head.",
+        ));
+    } else {
+        for (idx, witness) in narrative.witnesses.iter().enumerate() {
+            let witness_badge = |label: &'static str, bg: Token, fg: Token| {
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(bg)
+                    .font_family(theme::FONT_MONO)
+                    .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                    .text_color(fg)
+                    .child(label)
+            };
+            let mut test_id_pills = div().flex().flex_row().items_center().gap(px(4.0));
+            for test_id in &witness.test_ids {
+                test_id_pills = test_id_pills.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(theme::RAISED)
+                        .font_family(theme::FONT_MONO)
+                        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                        .text_color(theme::MUTED)
+                        .child(test_id.clone()),
+                );
+            }
+
+            let red_box =
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme::STATUS_RED)
+                    .border_1()
+                    .border_color(AgentState::Failed.color())
+                    .child(div().flex().flex_row().items_center().gap(px(6.0)).child(
+                        components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            AgentState::Failed.color(),
+                            format!(
+                                "Red · {} · exit {}",
+                                witness.red_at_sha, witness.red_exit_code
+                            ),
+                        ),
+                    ))
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::TERTIARY,
+                        format!("digest {}", witness.red_output_digest),
+                    ))
+                    .child(
+                        div()
+                            .p(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(theme::BG)
+                            .font_family(theme::FONT_MONO)
+                            .text_size(theme::type_px(theme::size::MONO_LOG, bump))
+                            .text_color(AgentState::Failed.color())
+                            .child(witness.red_excerpt.clone()),
+                    );
+
+            let green_box =
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme::STATUS_POSITIVE)
+                    .border_1()
+                    .border_color(AgentState::Running.color())
+                    .child(div().flex().flex_row().items_center().gap(px(6.0)).child(
+                        components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            AgentState::Running.color(),
+                            format!(
+                                "Green · {} · exit {}",
+                                witness.green_at_sha, witness.green_exit_code
+                            ),
+                        ),
+                    ))
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::TERTIARY,
+                        format!("digest {}", witness.green_output_digest),
+                    ))
+                    .child(
+                        div()
+                            .p(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(theme::BG)
+                            .font_family(theme::FONT_MONO)
+                            .text_size(theme::type_px(theme::size::MONO_LOG, bump))
+                            .text_color(AgentState::Running.color())
+                            .child(witness.green_excerpt.clone()),
+                    );
+
+            let mut stats_row = div().flex().flex_row().items_center().gap(px(8.0));
+            if let (Some(passed), Some(failed)) = (witness.tests_passed, witness.tests_failed) {
+                stats_row = stats_row
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        AgentState::Running.color(),
+                        format!("tests {passed} passed · {failed} failed"),
+                    ))
+                    .when_some(witness.diffstat.clone(), |row, diffstat| {
+                        row.child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::MUTED,
+                            diffstat,
+                        ))
+                    });
+            }
+
+            let witness_card = div()
+                .id(("pr-witness", idx))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(theme::BG)
+                .border_1()
+                .border_color(theme::LINE)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(components::text(
+                                    theme::size::CHROME_SMALL + bump,
+                                    theme::INK,
+                                    witness.source_title.clone(),
+                                ))
+                                .child(witness_badge(
+                                    if witness.verified {
+                                        "Verified"
+                                    } else {
+                                        "Unverified"
+                                    },
+                                    if witness.verified {
+                                        theme::STATUS_POSITIVE
+                                    } else {
+                                        theme::STATUS_WARN
+                                    },
+                                    if witness.verified {
+                                        AgentState::Running.color()
+                                    } else {
+                                        AgentState::NeedsYou.color()
+                                    },
+                                ))
+                                .child(witness_badge(
+                                    if witness.matches_pr_head {
+                                        "Matches PR head"
+                                    } else {
+                                        "Different head"
+                                    },
+                                    if witness.matches_pr_head {
+                                        theme::STATUS_BLUE
+                                    } else {
+                                        theme::STATUS_WARN
+                                    },
+                                    if witness.matches_pr_head {
+                                        AgentState::Waiting.color()
+                                    } else {
+                                        AgentState::NeedsYou.color()
+                                    },
+                                )),
+                        )
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::ACCENT,
+                            witness.test_command.clone(),
+                        )),
+                )
+                .when(!witness.test_ids.is_empty(), |card| {
+                    card.child(test_id_pills)
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(red_box)
+                        .child(green_box),
+                )
+                .when(
+                    witness.tests_passed.is_some() || witness.diffstat.is_some(),
+                    |card| card.child(stats_row),
+                );
+            witness_section = witness_section.child(witness_card);
+        }
+    }
+
+    let stale_badge = div()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(theme::STATUS_WARN)
+        .font_family(theme::FONT_MONO)
+        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+        .text_color(AgentState::NeedsYou.color())
+        .child("Stale");
+
+    let refresh_pr_id = pr_id.to_owned();
+    let generate_pr_id = pr_id.to_owned();
+    let generate_head = head.to_owned();
+    let guide_actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            components::secondary_button("pr-guide-refresh", "Refresh guide")
+                .h(px(24.0))
+                .px(px(8.0))
+                .on_click(cx.listener(move |session, _, _, cx| {
+                    session.refresh_pr_guide(&refresh_pr_id, cx);
+                })),
+        )
+        .child(
+            components::secondary_button("pr-guide-generate", "Generate guide")
+                .h(px(24.0))
+                .px(px(8.0))
+                .on_click(cx.listener(move |session, _, _, cx| {
+                    session.generate_pr_guide(&generate_pr_id, &generate_head, cx);
+                })),
+        );
+
+    let mut narrative_body = div().flex().flex_col().gap(px(8.0));
+    if !narrative.sections.is_empty() {
+        narrative_body = narrative_body.child(section_rows);
+    } else {
+        narrative_body = narrative_body.child(components::text(
+            theme::size::CHROME + bump,
+            theme::BODY,
+            "Guards out-of-order GPS batches with last_seq in CourierMap::apply_batch, preserves the fallback marker across reconnects, adds stream backoff in stream.rs, and wires PositionEvent into ios/CourierMap.swift with 8 route replay fixtures.",
+        ));
+    }
 
     let narrative_card = div()
         .flex()
@@ -586,46 +1177,15 @@ fn render_ai_review_guide(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(components::section_label("AI REVIEW NARRATIVE"))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    format!("{branch} · head {head}"),
-                )),
-        )
-        .child(components::text(
-            theme::size::CHROME + bump,
-            theme::BODY,
-            "Guards out-of-order GPS batches with last_seq in CourierMap::apply_batch, preserves the fallback marker across reconnects, adds stream backoff in stream.rs, and wires PositionEvent into ios/CourierMap.swift with 8 route replay fixtures.",
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .pt(px(2.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(theme::STATUS_WARN)
-                                .font_family(theme::FONT_MONO)
-                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                                .text_color(AgentState::NeedsYou.color())
-                                .child("Risk · Stream"),
-                        )
-                        .child(components::text(
-                            theme::size::CHROME_SMALL + bump,
-                            theme::BODY,
-                            "src/location/stream.rs overlaps Fallback marker lock; confirm single reconnect timer on network flap.",
-                        )),
+                        .gap(px(6.0))
+                        .child(components::section_label("AI REVIEW NARRATIVE"))
+                        .when(narrative.stale, |row| row.child(stale_badge)),
                 )
                 .child(
                     div()
@@ -633,26 +1193,90 @@ fn render_ai_review_guide(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(theme::RAISED)
-                                .font_family(theme::FONT_MONO)
-                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                                .text_color(theme::ACCENT)
-                                .child("Gate"),
-                        )
-                        .child(components::text(
-                            theme::size::CHROME_SMALL + bump,
-                            theme::MUTED,
-                            format!(
-                                "Route replay passed 2/3 reviews; {untriaged} review follow-ups require triage before landing."
-                            ),
-                        )),
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::TERTIARY,
+                            format!("{branch} · head {head}"),
+                        ))
+                        .child(guide_actions),
                 ),
-        );
+        )
+        .child(narrative_body)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .pt(px(6.0))
+                .border_t_1()
+                .border_color(theme::HAIRLINE)
+                .child(components::section_label("Witness & Red-Before-Green Evidence"))
+                .child(witness_section),
+        )
+        .when(!narrative.witnesses.is_empty(), |card| {
+            card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme::RAISED)
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                    .text_color(theme::ACCENT)
+                                    .child("Gate"),
+                            )
+                            .child(components::text(
+                                theme::size::CHROME_SMALL + bump,
+                                theme::MUTED,
+                                format!(
+                                    "{} red-before-green witness{} attached; route replay passed 2/3 reviews; {untriaged} review follow-ups require triage before landing.",
+                                    narrative.witnesses.len(),
+                                    if narrative.witnesses.len() == 1 { "" } else { "es" }
+                                ),
+                            )),
+                    ),
+            )
+        })
+        .when(narrative.witnesses.is_empty(), |card| {
+            card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(theme::RAISED)
+                            .font_family(theme::FONT_MONO)
+                            .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                            .text_color(theme::ACCENT)
+                            .child("Gate"),
+                    )
+                    .child(components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::MUTED,
+                        format!(
+                            "Route replay passed 2/3 reviews; {untriaged} review follow-ups require triage before landing."
+                        ),
+                    )),
+            )
+        });
 
     let failed_ci_card = div()
         .flex()
@@ -1880,6 +2504,104 @@ mod tests {
             land_lane_readiness(&ready_snap, Some(&pr), Some("node-custom")),
             Ok("abc1234".to_owned())
         );
+    }
+
+    #[test]
+    fn project_pr_review_narrative_projects_guide_sections_and_red_before_green() {
+        use std::collections::BTreeMap;
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        let snapshot = akort_client::StoreSnapshot {
+            pr_guides: Arc::new(BTreeMap::from([(
+                "g1".to_owned(),
+                v1::GuideEntry {
+                    pr_id: "pr-1".to_owned(),
+                    ordinal: 0,
+                    title: "Marker".to_owned(),
+                    summary: "Keeps marker".to_owned(),
+                    quote: Some(v1::CodeQuote {
+                        path: "src/map.rs".to_owned(),
+                        start_line: 10,
+                        end_line: 12,
+                        ..Default::default()
+                    }),
+                    red_before_green: Some(v1::RedBeforeGreen {
+                        test_command: "cargo test".to_owned(),
+                        test_ids: vec!["t1".to_owned()],
+                        red_at_sha: "aaa".to_owned(),
+                        red_exit_code: 1,
+                        green_at_sha: "bbb".to_owned(),
+                        green_exit_code: 0,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )])),
+            stale_pr_guides: Arc::new(BTreeSet::from(["pr-1".to_owned()])),
+            ..Default::default()
+        };
+        let pr = v1::PullRequest {
+            head_sha: "bbb1234".to_owned(),
+            ..Default::default()
+        };
+        let view = project_pr_review_narrative(&snapshot, Some(&pr), "pr-1", None);
+        assert!(view.stale);
+        assert_eq!(view.sections.len(), 1);
+        assert_eq!(
+            view.sections[0].quote_location.as_deref(),
+            Some("src/map.rs:10-12")
+        );
+        assert!(view.sections[0].has_witness);
+        assert_eq!(view.witnesses.len(), 1);
+        assert!(view.witnesses[0].verified);
+        assert!(view.witnesses[0].matches_pr_head);
+        assert_eq!(view.witnesses[0].tests_passed, None);
+    }
+
+    #[test]
+    fn project_pr_review_narrative_enriches_matching_attestation() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let witness = v1::RedBeforeGreen {
+            test_command: "cargo test".to_owned(),
+            test_ids: vec!["t1".to_owned()],
+            red_at_sha: "aaa".to_owned(),
+            red_exit_code: 1,
+            green_at_sha: "bbb".to_owned(),
+            green_exit_code: 0,
+            ..Default::default()
+        };
+        let snapshot = akort_client::StoreSnapshot {
+            pr_guides: Arc::new(BTreeMap::from([(
+                "g1".to_owned(),
+                v1::GuideEntry {
+                    pr_id: "pr-1".to_owned(),
+                    title: "Marker".to_owned(),
+                    red_before_green: Some(witness.clone()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        let attestation = v1::LaneAttestation {
+            head_sha: "bbb".to_owned(),
+            diffstat: "1 file +2 -1".to_owned(),
+            tests_passed: 7,
+            tests_failed: 1,
+            red_before_green: Some(witness.clone()),
+            ..Default::default()
+        };
+        let view = project_pr_review_narrative(&snapshot, None, "pr-1", Some(&attestation));
+        assert_eq!(view.witnesses.len(), 1);
+        assert_eq!(view.witnesses[0].tests_passed, Some(7));
+        assert_eq!(view.witnesses[0].tests_failed, Some(1));
+
+        let snapshot_empty = akort_client::StoreSnapshot::default();
+        let view = project_pr_review_narrative(&snapshot_empty, None, "pr-1", Some(&attestation));
+        assert_eq!(view.witnesses.len(), 1);
+        assert_eq!(view.witnesses[0].tests_passed, Some(7));
     }
 
     #[test]

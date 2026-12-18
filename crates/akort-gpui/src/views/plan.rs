@@ -64,6 +64,307 @@ impl EdgeStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanPhaseGroup {
+    pub layer: usize,
+    pub label: String,
+    pub node_count: usize,
+    pub done_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanSummaryStrip {
+    pub total_nodes: usize,
+    pub completed_nodes: usize,
+    pub progress_percent: u8,
+    pub phase_count: usize,
+    pub max_parallel_width: usize,
+    pub open_findings: usize,
+    pub untriaged_followups: usize,
+    pub live_adoptions: usize,
+    pub active_cross_read_grants: usize,
+    pub design_gates_pending: usize,
+    pub phase_groups: Vec<PlanPhaseGroup>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanBadgeKind {
+    AdoptAgent,
+    CrossReadGrant,
+    DesignGate,
+    RequiresPr,
+    Evidence,
+    ExclusiveResource,
+    ReviewRound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanNodeBadge {
+    pub kind: PlanBadgeKind,
+    pub label: String,
+    pub bg: Token,
+    pub fg: Token,
+}
+
+fn plan_node_done(snapshot: &StoreSnapshot, node: &v1::PlanNode) -> bool {
+    node.verdict == Some(v1::Verdict::Approve as i32)
+        || snapshot
+            .agents
+            .get(&node.owner)
+            .and_then(|agent| AgentState::from_wire(agent.state))
+            == Some(AgentState::Done)
+}
+
+pub fn compute_plan_summary(snapshot: &StoreSnapshot) -> PlanSummaryStrip {
+    let dag = layout_plan_dag_from_snapshot(&snapshot.plan_nodes, &snapshot.plan_edges);
+    let phase_count = dag
+        .nodes
+        .iter()
+        .map(|placed| placed.layer + 1)
+        .max()
+        .unwrap_or(0);
+    let total_nodes = snapshot.plan_nodes.len();
+    let completed_nodes = snapshot
+        .plan_nodes
+        .values()
+        .filter(|node| plan_node_done(snapshot, node))
+        .count();
+    let progress_percent = if total_nodes == 0 {
+        0
+    } else {
+        ((completed_nodes as f64 * 100.0) / total_nodes as f64).round() as u8
+    };
+
+    let mut phase_groups = Vec::with_capacity(phase_count);
+    for layer in 0..phase_count {
+        let layer_nodes: Vec<&v1::PlanNode> = dag
+            .nodes
+            .iter()
+            .filter(|placed| placed.layer == layer)
+            .filter_map(|placed| snapshot.plan_nodes.get(&placed.id))
+            .collect();
+        let node_count = layer_nodes.len();
+        let done_count = layer_nodes
+            .iter()
+            .filter(|node| plan_node_done(snapshot, node))
+            .count();
+        let kinds: Vec<Option<v1::PlanNodeKind>> = layer_nodes
+            .iter()
+            .map(|node| node.kind.and_then(|k| v1::PlanNodeKind::try_from(k).ok()))
+            .collect();
+        let all_seam = !kinds.is_empty()
+            && kinds
+                .iter()
+                .all(|kind| *kind == Some(v1::PlanNodeKind::Seam));
+        let any_review = kinds.contains(&Some(v1::PlanNodeKind::Review));
+        let any_lane = kinds.contains(&Some(v1::PlanNodeKind::Lane));
+        let label = if all_seam {
+            format!("Phase {} · Seams", layer + 1)
+        } else if any_review && !any_lane {
+            format!("Phase {} · Review", layer + 1)
+        } else {
+            format!("Phase {} · Lanes", layer + 1)
+        };
+        phase_groups.push(PlanPhaseGroup {
+            layer,
+            label,
+            node_count,
+            done_count,
+        });
+    }
+
+    let max_parallel_width = phase_groups
+        .iter()
+        .map(|group| group.node_count)
+        .max()
+        .unwrap_or(0);
+    let open_findings = snapshot
+        .findings
+        .values()
+        .filter(|finding| finding.state != Some(v1::FindingState::Resolved as i32))
+        .count();
+    let untriaged_followups = snapshot
+        .findings
+        .values()
+        .filter(|finding| {
+            finding.disposition.is_none()
+                && finding.state != Some(v1::FindingState::Resolved as i32)
+        })
+        .count();
+    let live_adoptions = snapshot.live_plan_adoptions().len();
+    let active_cross_read_grants = snapshot
+        .thread_read_grants
+        .values()
+        .filter(|grant| grant.revoked_at.is_none())
+        .count();
+    let design_gates_pending = snapshot
+        .design_gates
+        .values()
+        .filter(|gate| {
+            gate.state == Some(v1::DesignGateState::Pending as i32)
+                || gate.state == Some(v1::DesignGateState::Revise as i32)
+        })
+        .count();
+
+    PlanSummaryStrip {
+        total_nodes,
+        completed_nodes,
+        progress_percent,
+        phase_count,
+        max_parallel_width,
+        open_findings,
+        untriaged_followups,
+        live_adoptions,
+        active_cross_read_grants,
+        design_gates_pending,
+        phase_groups,
+    }
+}
+
+pub fn node_wave4_badges(snapshot: &StoreSnapshot, node: &v1::PlanNode) -> Vec<PlanNodeBadge> {
+    let mut badges = Vec::new();
+
+    if let Some(adoption) = snapshot.plan_adoption(&node.id) {
+        let short_sha: String = adoption.adopted_at_sha.trim().chars().take(7).collect();
+        let short_sha = if short_sha.is_empty() {
+            "unknown".to_owned()
+        } else {
+            short_sha
+        };
+        let dirty = adoption.dirty_snapshot_ref.is_some();
+        badges.push(PlanNodeBadge {
+            kind: PlanBadgeKind::AdoptAgent,
+            label: if dirty {
+                format!("Adopted · {short_sha} · dirty")
+            } else {
+                format!("Adopted · {short_sha}")
+            },
+            bg: theme::STATUS_BLUE,
+            fg: theme::ACCENT,
+        });
+    }
+
+    let owner_thread_id = (!node.owner.is_empty())
+        .then(|| snapshot.agents.get(&node.owner))
+        .flatten()
+        .map(|agent| agent.thread_id.as_str())
+        .filter(|thread_id| !thread_id.is_empty());
+    let mut grant_refs: HashSet<&str> = HashSet::new();
+    for (key, grant) in snapshot.thread_read_grants.iter() {
+        if grant.revoked_at.is_some() {
+            continue;
+        }
+        let grants_owner = !node.owner.is_empty() && grant.grantee_id == node.owner;
+        let grants_owner_thread = owner_thread_id.is_some_and(|tid| tid == grant.thread_id);
+        if !grants_owner && !grants_owner_thread {
+            continue;
+        }
+        let ref_id = grant
+            .r#ref
+            .as_ref()
+            .map(|r| r.id.as_str())
+            .unwrap_or(key.as_str());
+        grant_refs.insert(ref_id);
+    }
+    if !grant_refs.is_empty() {
+        badges.push(PlanNodeBadge {
+            kind: PlanBadgeKind::CrossReadGrant,
+            label: format!("Cross-read · {}", grant_refs.len()),
+            bg: theme::STATUS_PURPLE,
+            fg: theme::ACCENT,
+        });
+    }
+
+    if let Some(gate) = snapshot.design_gate(&node.id) {
+        let (label, bg, fg) = match gate
+            .state
+            .and_then(|raw| v1::DesignGateState::try_from(raw).ok())
+        {
+            Some(v1::DesignGateState::Approved) => (
+                "Design · Approved",
+                theme::STATUS_POSITIVE,
+                AgentState::Running.color(),
+            ),
+            Some(v1::DesignGateState::Revise) => (
+                "Design · Revise",
+                theme::STATUS_RED,
+                AgentState::Failed.color(),
+            ),
+            Some(v1::DesignGateState::Waived) => (
+                "Design · Waived",
+                theme::STATUS_BLUE,
+                AgentState::Waiting.color(),
+            ),
+            Some(v1::DesignGateState::Pending) | None => (
+                "Design · Pending",
+                theme::STATUS_WARN,
+                AgentState::NeedsYou.color(),
+            ),
+        };
+        badges.push(PlanNodeBadge {
+            kind: PlanBadgeKind::DesignGate,
+            label: label.to_owned(),
+            bg,
+            fg,
+        });
+    }
+
+    if node.requires_pr == Some(true) {
+        badges.push(PlanNodeBadge {
+            kind: PlanBadgeKind::RequiresPr,
+            label: "PR required".to_owned(),
+            bg: theme::RAISED,
+            fg: theme::BODY,
+        });
+    }
+
+    if node.evidence_revision > 0 {
+        badges.push(PlanNodeBadge {
+            kind: PlanBadgeKind::Evidence,
+            label: format!("Evidence v{}", node.evidence_revision),
+            bg: theme::STATUS_POSITIVE,
+            fg: AgentState::Running.color(),
+        });
+    }
+
+    if let Some(res) = node
+        .exclusive_resource
+        .as_deref()
+        .filter(|res| !res.is_empty())
+    {
+        badges.push(PlanNodeBadge {
+            kind: PlanBadgeKind::ExclusiveResource,
+            label: format!("Mutex · {res}"),
+            bg: theme::STATUS_PURPLE,
+            fg: AgentState::Queued.color(),
+        });
+    }
+
+    badges
+}
+
+pub fn dag_card_border_color(
+    state: AgentState,
+    is_conflict: bool,
+    has_design_block: bool,
+) -> Token {
+    if is_conflict || state == AgentState::Failed {
+        AgentState::Failed.color()
+    } else if has_design_block || state == AgentState::NeedsYou {
+        AgentState::NeedsYou.color()
+    } else {
+        match state {
+            AgentState::Running => AgentState::Running.color(),
+            AgentState::Queued => AgentState::Queued.color(),
+            AgentState::Done => AgentState::Done.color(),
+            AgentState::Waiting => AgentState::Waiting.color(),
+            AgentState::Stopped => theme::CARD_EDGE,
+            AgentState::Failed => AgentState::Failed.color(),
+            AgentState::NeedsYou => AgentState::NeedsYou.color(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct PlanUiState {
     selected_lane_id: Option<String>,
@@ -442,7 +743,102 @@ pub fn render_plan(
         .bg(theme::BG)
         .font_family(theme::FONT_SANS)
         .child(render_toolbar(session, bump, cx))
+        .child(render_plan_summary_strip(session, bump))
         .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(body))
+        .into_any_element()
+}
+
+fn render_plan_summary_strip(session: &DesktopSession, bump: f32) -> AnyElement {
+    let summary = compute_plan_summary(&session.snapshot);
+    let progress_frac = f32::from(summary.progress_percent) / 100.0;
+    let progress_bar = div()
+        .w(px(72.0))
+        .h(px(4.0))
+        .rounded(px(2.0))
+        .bg(theme::TRACK)
+        .child(
+            div()
+                .h_full()
+                .w(relative(progress_frac.clamp(0.0, 1.0)))
+                .rounded(px(2.0))
+                .bg(AgentState::Running.color()),
+        );
+    let mut badges = div().flex().flex_row().items_center().gap(px(6.0));
+    if summary.live_adoptions > 0 {
+        badges = badges.child(toolbar_badge(
+            format!("Adopted {}", summary.live_adoptions),
+            theme::STATUS_BLUE,
+            theme::ACCENT,
+            bump,
+        ));
+    }
+    if summary.active_cross_read_grants > 0 {
+        badges = badges.child(toolbar_badge(
+            format!("Cross-read {}", summary.active_cross_read_grants),
+            theme::STATUS_PURPLE,
+            theme::ACCENT,
+            bump,
+        ));
+    }
+    if summary.design_gates_pending > 0 {
+        badges = badges.child(toolbar_badge(
+            format!("Design gates {}", summary.design_gates_pending),
+            theme::STATUS_WARN,
+            AgentState::NeedsYou.color(),
+            bump,
+        ));
+    }
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_none()
+        .h(px(30.0))
+        .px(px(10.0))
+        .gap(px(8.0))
+        .bg(theme::PANEL)
+        .border_b_1()
+        .border_color(theme::HAIRLINE)
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::INK,
+                    format!(
+                        "Progress {}/{} ({}%)",
+                        summary.completed_nodes, summary.total_nodes, summary.progress_percent
+                    ),
+                ))
+                .child(progress_bar)
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::MUTED,
+                    format!(
+                        "Width {}W · {} phases",
+                        summary.max_parallel_width, summary.phase_count
+                    ),
+                ))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    if summary.untriaged_followups > 0 {
+                        AgentState::NeedsYou.color()
+                    } else {
+                        theme::TERTIARY
+                    },
+                    format!(
+                        "Findings {} · Follow-ups {}",
+                        summary.open_findings, summary.untriaged_followups
+                    ),
+                )),
+        )
+        .child(badges)
         .into_any_element()
 }
 
@@ -954,6 +1350,42 @@ fn render_canvas(
         )
         .child(edge_layer);
 
+    let summary = compute_plan_summary(&session.snapshot);
+    for group in &summary.phase_groups {
+        let Some(top) = dag
+            .nodes
+            .iter()
+            .filter(|placed| placed.layer == group.layer)
+            .min_by(|a, b| a.rect.y.total_cmp(&b.rect.y))
+        else {
+            continue;
+        };
+        let (sx, sy) = camera.world_to_screen((top.rect.x, top.rect.y));
+        if sx + top.rect.w * camera.zoom < -120.0
+            || sx > vp_w + 120.0
+            || sy < 0.0
+            || sy > vp_h + 120.0
+        {
+            continue;
+        }
+        graph_layer = graph_layer.child(
+            div()
+                .absolute()
+                .left(px(sx))
+                .top(px((sy - 24.0).max(4.0)))
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .bg(theme::NAV)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .font_family(theme::FONT_MONO)
+                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                .text_color(theme::MUTED)
+                .child(group.label.clone()),
+        );
+    }
+
     for placed_node in &dag.nodes {
         if let Some(node) = session.snapshot.plan_nodes.get(&placed_node.id) {
             let (sx, sy) = camera.world_to_screen((placed_node.rect.x, placed_node.rect.y));
@@ -1248,6 +1680,15 @@ fn render_dag_card(
     let title = plan_node_title(node);
     let meta = dag_card_meta(session, node);
     let is_conflict = node.id == NODE_LOCATION_STREAM;
+    let has_design_block = session.design_gate(&node.id).is_some_and(|gate| {
+        matches!(
+            gate.state
+                .and_then(|raw| v1::DesignGateState::try_from(raw).ok()),
+            Some(v1::DesignGateState::Pending | v1::DesignGateState::Revise)
+        )
+    });
+    let border_color = dag_card_border_color(meta.state, is_conflict, has_design_block);
+    let wave4_badges = node_wave4_badges(&session.snapshot, node);
     let owner_id = node.owner.clone();
     let click_node_id = node.id.clone();
 
@@ -1260,11 +1701,7 @@ fn render_dag_card(
         .rounded(px(8.0))
         .bg(theme::PANEL)
         .border_1()
-        .border_color(if is_conflict {
-            AgentState::Failed.color()
-        } else {
-            theme::CARD_EDGE
-        })
+        .border_color(border_color)
         .overflow_hidden()
         .hover(|s| s.border_color(theme::HOVER_EDGE))
         .cursor_pointer()
@@ -1277,6 +1714,18 @@ fn render_dag_card(
             session.open_agent_inline_by_id(&owner_id, cx);
         }))
         .child(div().w_full().h(px(2.0)).flex_none().bg(meta.state.color()));
+
+    let badge_chip = |badge: &PlanNodeBadge| {
+        div()
+            .px(px(5.0))
+            .py(px(1.0))
+            .rounded(px(4.0))
+            .bg(badge.bg)
+            .font_family(theme::FONT_MONO)
+            .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+            .text_color(badge.fg)
+            .child(badge.label.clone())
+    };
 
     match lod {
         Lod::Micro => base
@@ -1337,7 +1786,40 @@ fn render_dag_card(
                             meta.badge_text,
                         )
                         .truncate(),
-                    ),
+                    )
+                    .when(!wave4_badges.is_empty(), |col| {
+                        let mut row = div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.0))
+                            .overflow_hidden();
+                        for badge in wave4_badges.iter().take(2) {
+                            row = row.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(badge.bg)
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                    .text_color(badge.fg)
+                                    .child(badge.label.clone()),
+                            );
+                        }
+                        if wave4_badges.len() > 2 {
+                            row = row.child(
+                                components::mono(
+                                    theme::size::MONO_COUNTER + bump,
+                                    theme::MUTED,
+                                    format!("+{}", wave4_badges.len() - 2),
+                                )
+                                .flex_none(),
+                            );
+                        }
+                        col.child(row)
+                    }),
             )
             .into_any_element(),
         Lod::Full => base
@@ -1387,26 +1869,44 @@ fn render_dag_card(
                             .child(title),
                     )
                     .child(
-                        div().flex().flex_row().items_center().gap(px(4.0)).child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(meta.badge_bg)
-                                .font_family(theme::FONT_MONO)
-                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                                .text_color(meta.badge_fg)
-                                .child(plan_state_icon(
-                                    SharedString::from(format!("plan-full-run-{}", node.id)),
-                                    meta.state,
-                                    12.0,
-                                ))
-                                .child(meta.badge_text),
-                        ),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(meta.badge_bg)
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                    .text_color(meta.badge_fg)
+                                    .child(plan_state_icon(
+                                        SharedString::from(format!("plan-full-run-{}", node.id)),
+                                        meta.state,
+                                        12.0,
+                                    ))
+                                    .child(meta.badge_text),
+                            )
+                            .when(!wave4_badges.is_empty(), |row| {
+                                let mut chips = div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .min_w(px(0.0))
+                                    .overflow_hidden();
+                                for badge in wave4_badges.iter().take(3) {
+                                    chips = chips.child(badge_chip(badge));
+                                }
+                                row.child(chips)
+                            }),
                     )
                     .child(
                         div()
@@ -1432,18 +1932,78 @@ fn render_list(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let nodes = ordered_plan_nodes(session);
+    let dag =
+        layout_plan_dag_from_snapshot(&session.snapshot.plan_nodes, &session.snapshot.plan_edges);
+    let summary = compute_plan_summary(&session.snapshot);
     let mut rows = div().flex().flex_col().gap(px(6.0));
-    for node in &nodes {
-        let (badge_text, badge_bg, badge_fg) = node_status_badge(session, node);
-        let owner_id = node.owner.clone();
-        let row_node_id = node.id.clone();
-        let owner_name = session
-            .agent(&node.owner)
-            .map_or(node.owner.as_str(), |a| a.title.as_str())
-            .to_owned();
+    for group in &summary.phase_groups {
+        let phase_nodes: Vec<&v1::PlanNode> = dag
+            .nodes
+            .iter()
+            .filter(|placed| placed.layer == group.layer)
+            .filter_map(|placed| session.snapshot.plan_nodes.get(&placed.id))
+            .collect();
+        if phase_nodes.is_empty() {
+            continue;
+        }
         rows = rows.child(
             div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .pt(px(4.0))
+                .child(components::section_label(group.label.clone()))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::TERTIARY,
+                    format!("{}/{} done", group.done_count, group.node_count),
+                )),
+        );
+        for node in phase_nodes {
+            let (badge_text, badge_bg, badge_fg) = node_status_badge(session, node);
+            let wave4_badges = node_wave4_badges(&session.snapshot, node);
+            let owner_id = node.owner.clone();
+            let row_node_id = node.id.clone();
+            let owner_name = session
+                .agent(&node.owner)
+                .map_or(node.owner.as_str(), |a| a.title.as_str())
+                .to_owned();
+            let adopt_btn = (!node.owner.is_empty() && session.plan_adoption(&node.id).is_none())
+                .then(|| {
+                    let adopt_node = node.id.clone();
+                    let adopt_owner = node.owner.clone();
+                    components::secondary_button(
+                        SharedString::from(format!("plan-list-adopt-{}", node.id)),
+                        "Adopt",
+                    )
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+                    )
+                    .on_click(cx.listener(
+                        move |session, _: &ClickEvent, _, cx| {
+                            session.adopt_agent(&adopt_node, &adopt_owner, cx);
+                        },
+                    ))
+                });
+            let mut badge_chips = div().flex().flex_row().items_center().gap(px(4.0));
+            for badge in wave4_badges.iter().take(4) {
+                badge_chips = badge_chips.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(badge.bg)
+                        .font_family(theme::FONT_MONO)
+                        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                        .text_color(badge.fg)
+                        .child(badge.label.clone()),
+                );
+            }
+            let row = div()
                 .id(SharedString::from(format!("plan-list-row-{}", node.id)))
                 .flex()
                 .flex_row()
@@ -1490,7 +2050,8 @@ fn render_list(
                             theme::size::MONO_COUNTER + bump,
                             theme::TERTIARY,
                             format!("rev {}", node.revision),
-                        )),
+                        ))
+                        .when(!wave4_badges.is_empty(), |left| left.child(badge_chips)),
                 )
                 .child(
                     div()
@@ -1503,6 +2064,7 @@ fn render_list(
                             theme::MUTED,
                             owner_name,
                         ))
+                        .when_some(adopt_btn, |right, btn| right.child(btn))
                         .child(
                             div()
                                 .px(px(7.0))
@@ -1514,8 +2076,9 @@ fn render_list(
                                 .text_color(badge_fg)
                                 .child(badge_text),
                         ),
-                ),
-        );
+                );
+            rows = rows.child(row);
+        }
     }
 
     let compaction_bar = div()
@@ -1733,6 +2296,38 @@ fn render_land_lane_view(
         (None, None) => "No linked PR".to_owned(),
     };
 
+    let active_lane_badges: Vec<PlanNodeBadge> = active_lane
+        .as_deref()
+        .and_then(|id| session.snapshot.plan_nodes.get(id))
+        .map(|node| {
+            node_wave4_badges(&session.snapshot, node)
+                .into_iter()
+                .filter(|badge| {
+                    matches!(
+                        badge.kind,
+                        PlanBadgeKind::AdoptAgent | PlanBadgeKind::CrossReadGrant
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let lane_badges = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .children(active_lane_badges.into_iter().map(|badge| {
+            div()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(badge.bg)
+                .font_family(theme::FONT_MONO)
+                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                .text_color(badge.fg)
+                .child(badge.label)
+        }));
+
     let header = div()
         .flex()
         .flex_col()
@@ -1749,12 +2344,20 @@ fn render_land_lane_view(
                 .items_center()
                 .justify_between()
                 .child(
-                    components::text(
-                        theme::size::HEADING + bump,
-                        theme::INK,
-                        format!("Land Lane · {lane_title}"),
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            components::text(
+                                theme::size::HEADING + bump,
+                                theme::INK,
+                                format!("Land Lane · {lane_title}"),
+                            )
+                            .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(lane_badges),
                 )
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
@@ -2933,18 +3536,6 @@ fn derive_edge_status(
     }
 }
 
-fn ordered_plan_nodes(session: &DesktopSession) -> Vec<&v1::PlanNode> {
-    let dag =
-        layout_plan_dag_from_snapshot(&session.snapshot.plan_nodes, &session.snapshot.plan_edges);
-    let mut out: Vec<&v1::PlanNode> = Vec::with_capacity(dag.nodes.len());
-    for placed in &dag.nodes {
-        if let Some(node) = session.snapshot.plan_nodes.get(&placed.id) {
-            out.push(node);
-        }
-    }
-    out
-}
-
 struct DagCardMeta {
     state: AgentState,
     badge_text: String,
@@ -3580,6 +4171,198 @@ mod tests {
             assert!(sx >= 0.0 && sx + card.rect.w * narrow_cam.zoom <= 520.5);
             assert!(sy >= 0.0 && sy + card.rect.h * narrow_cam.zoom <= 420.5);
         }
+    }
+
+    #[test]
+    fn compute_plan_summary_reports_progress_layers_and_wave4_counts() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "seam-1".to_owned(),
+            v1::PlanNode {
+                id: "seam-1".to_owned(),
+                kind: Some(v1::PlanNodeKind::Seam as i32),
+                verdict: Some(v1::Verdict::Approve as i32),
+                ..Default::default()
+            },
+        );
+        nodes.insert(
+            "lane-1".to_owned(),
+            v1::PlanNode {
+                id: "lane-1".to_owned(),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                owner: "agent-done".to_owned(),
+                ..Default::default()
+            },
+        );
+        nodes.insert(
+            "review-1".to_owned(),
+            v1::PlanNode {
+                id: "review-1".to_owned(),
+                kind: Some(v1::PlanNodeKind::Review as i32),
+                ..Default::default()
+            },
+        );
+        let edge = v1::Edge {
+            prerequisite_id: "seam-1".to_owned(),
+            dependent_id: "lane-1".to_owned(),
+            ..Default::default()
+        };
+        let edge2 = v1::Edge {
+            prerequisite_id: "lane-1".to_owned(),
+            dependent_id: "review-1".to_owned(),
+            ..Default::default()
+        };
+        let snapshot = StoreSnapshot {
+            plan_nodes: Arc::new(nodes),
+            plan_edges: Arc::new(BTreeMap::from([
+                ("e1".to_owned(), edge),
+                ("e2".to_owned(), edge2),
+            ])),
+            agents: Arc::new(BTreeMap::from([(
+                "agent-done".to_owned(),
+                v1::Agent {
+                    state: Some(v1::AgentState::Done as i32),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        let summary = compute_plan_summary(&snapshot);
+        assert_eq!(summary.total_nodes, 3);
+        assert_eq!(summary.completed_nodes, 2);
+        assert_eq!(summary.progress_percent, 67);
+        assert_eq!(summary.phase_count, 3);
+        assert_eq!(summary.max_parallel_width, 1);
+        assert_eq!(summary.phase_groups[0].label, "Phase 1 · Seams");
+        assert_eq!(summary.phase_groups[2].label, "Phase 3 · Review");
+    }
+
+    #[test]
+    fn node_wave4_badges_and_border_colors_are_semantic() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let node = v1::PlanNode {
+            id: "node-1".to_owned(),
+            owner: "agent-1".to_owned(),
+            requires_pr: Some(true),
+            evidence_revision: 2,
+            exclusive_resource: Some("ios".to_owned()),
+            ..Default::default()
+        };
+        let snapshot = StoreSnapshot {
+            agents: Arc::new(BTreeMap::from([(
+                "agent-1".to_owned(),
+                v1::Agent {
+                    thread_id: "thread-1".to_owned(),
+                    ..Default::default()
+                },
+            )])),
+            plan_adoptions: Arc::new(BTreeMap::from([(
+                "node-1".to_owned(),
+                v1::PlanAdoption {
+                    node_id: "node-1".to_owned(),
+                    agent_id: "agent-1".to_owned(),
+                    adopted_at_sha: "abcdef123456".to_owned(),
+                    dirty_snapshot_ref: None,
+                    ..Default::default()
+                },
+            )])),
+            thread_read_grants: Arc::new(BTreeMap::from([(
+                "g1".to_owned(),
+                v1::ThreadReadGrant {
+                    grantee_id: "agent-1".to_owned(),
+                    thread_id: "thread-1".to_owned(),
+                    ..Default::default()
+                },
+            )])),
+            design_gates: Arc::new(BTreeMap::from([(
+                "node-1".to_owned(),
+                v1::DesignGate {
+                    state: Some(v1::DesignGateState::Revise as i32),
+                    ..Default::default()
+                },
+            )])),
+            plan_nodes: Arc::new(BTreeMap::from([("node-1".to_owned(), node.clone())])),
+            ..Default::default()
+        };
+        let badges = node_wave4_badges(&snapshot, &node);
+        assert_eq!(badges[0].kind, PlanBadgeKind::AdoptAgent);
+        assert_eq!(badges[0].label, "Adopted · abcdef1");
+        assert_eq!(badges[1].kind, PlanBadgeKind::CrossReadGrant);
+        assert_eq!(badges[1].label, "Cross-read · 1");
+        assert_eq!(badges[2].label, "Design · Revise");
+        assert_eq!(
+            dag_card_border_color(AgentState::Running, false, false),
+            AgentState::Running.color()
+        );
+        assert_eq!(
+            dag_card_border_color(AgentState::Done, false, false),
+            AgentState::Done.color()
+        );
+        assert_eq!(
+            dag_card_border_color(AgentState::Stopped, false, false),
+            theme::CARD_EDGE
+        );
+        assert_eq!(
+            dag_card_border_color(AgentState::Running, true, false),
+            AgentState::Failed.color()
+        );
+        assert_eq!(
+            dag_card_border_color(AgentState::Running, false, true),
+            AgentState::NeedsYou.color()
+        );
+    }
+
+    #[test]
+    fn compute_plan_summary_counts_open_findings_and_grants() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let snapshot = StoreSnapshot {
+            findings: Arc::new(BTreeMap::from([
+                (
+                    "f1".to_owned(),
+                    v1::Finding {
+                        state: Some(v1::FindingState::Open as i32),
+                        disposition: None,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "f2".to_owned(),
+                    v1::Finding {
+                        state: Some(v1::FindingState::Resolved as i32),
+                        disposition: None,
+                        ..Default::default()
+                    },
+                ),
+            ])),
+            design_gates: Arc::new(BTreeMap::from([
+                (
+                    "n1".to_owned(),
+                    v1::DesignGate {
+                        state: Some(v1::DesignGateState::Pending as i32),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "n2".to_owned(),
+                    v1::DesignGate {
+                        state: Some(v1::DesignGateState::Approved as i32),
+                        ..Default::default()
+                    },
+                ),
+            ])),
+            ..Default::default()
+        };
+        let summary = compute_plan_summary(&snapshot);
+        assert_eq!(summary.open_findings, 1);
+        assert_eq!(summary.untriaged_followups, 1);
+        assert_eq!(summary.design_gates_pending, 1);
     }
 
     #[test]

@@ -14,15 +14,20 @@ export const INSTALL_COPY = {
     },
     {
       id: "terminal-1",
-      comment: "# Terminal 1: the daemon keeps running. Map a workspace id to your repo and point Claude at the bridge",
+      comment:
+        "# Terminal 1: start the local daemon with a state dir and point your agent at the MCP bridge",
     },
     { id: "os-note", comment: "# Linux only for now: macOS builds are coming" },
     {
       id: "daemon",
       command:
-        './target/release/akortd --state-dir "${AKORT_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/akort}" --seed-atlas --workspace beacon="$PWD" --mcp-bridge "$PWD/target/release/akort-mcp-bridge"',
+        './target/release/akortd --state-dir "${AKORT_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/akort}" --mcp-bridge "$PWD/target/release/akort-mcp-bridge"',
     },
-    { id: "terminal-2", comment: "# Terminal 2 (in the akort checkout): the desktop app, then start a thread in the Beacon project" },
+    {
+      id: "terminal-2",
+      comment:
+        "# Terminal 2 (in the akort checkout): launch the desktop app and create your first project",
+    },
     { id: "desktop", command: "./target/release/akort-desktop" },
   ],
   copy: {
