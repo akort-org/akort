@@ -14,8 +14,8 @@ use akort_proto::{
     MAX_WITNESS_DIGEST_BYTES, validate_approve_model, validate_model_approval_binding,
 };
 use akort_proto::{
-    validate_approve_design, validate_bind_tab, validate_create_thread_read_grant,
-    validate_revise_design,
+    validate_approve_design, validate_bind_tab, validate_browser_origin,
+    validate_create_thread_read_grant, validate_revise_design, validate_tab_binding,
 };
 use prost::Message;
 
@@ -1129,6 +1129,130 @@ fn wire_byte_limits_count_utf8_bytes_not_characters() {
 }
 
 #[test]
+fn bind_tab_rejects_predecided_external_origin_approvals_while_stored_bindings_allow_all_four() {
+    use v1::ExternalOriginApproval::{self, Approved, Denied, NotRequired, Pending};
+    let binding = |approval: ExternalOriginApproval| v1::BrowserTabBinding {
+        actor_id: "agent-1".into(),
+        mission_id: "m-1".into(),
+        profile_id: "default".into(),
+        tab_id: "7".into(),
+        frame_id: "0".into(),
+        document_id: "doc".into(),
+        origin: "https://example.test".into(),
+        attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
+        external_origin_approval: Some(approval as i32),
+        ..Default::default()
+    };
+    let bind = |approval: ExternalOriginApproval| v1::BindTabRequest {
+        meta: None,
+        binding: Some(binding(approval)),
+    };
+    for approval in [NotRequired, Pending, Approved, Denied] {
+        assert_eq!(
+            validate_tab_binding(&binding(approval)),
+            Ok(()),
+            "stored binding accepts {approval:?}"
+        );
+    }
+    for approval in [NotRequired, Pending] {
+        assert_eq!(
+            validate_bind_tab(&bind(approval)),
+            Ok(()),
+            "bind accepts {approval:?}"
+        );
+    }
+    for approval in [Approved, Denied] {
+        assert_eq!(
+            validate_bind_tab(&bind(approval)),
+            Err(ConversionError::Invalid {
+                field: "binding.external_origin_approval",
+                reason: "must not be pre-decided on bind (expected not_required or pending)",
+            }),
+            "bind rejects {approval:?}"
+        );
+    }
+}
+
+#[test]
+fn browser_origins_are_bare_http_origins_without_credentials_or_paths() {
+    for good in [
+        "https://example.test",
+        "http://localhost:3000",
+        "https://[::1]:8443",
+        "http://127.0.0.1:8080",
+    ] {
+        assert_eq!(
+            validate_browser_origin("binding.origin", good),
+            Ok(()),
+            "{good:?} must be accepted"
+        );
+    }
+    for bad in [
+        "https://user:pass@example.com",
+        "https://token@example.com",
+        "https://example.com/path",
+        "https://example.com?q=1",
+        "https://example.com#frag",
+        "http://example.com:0",
+        "http://example.com:99999",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "",
+        " https://example.com",
+        "https://example.com ",
+        "https://example.com\t",
+        "https://example.com\\evil",
+        "https://example.com:",
+        "https://example.com/",
+        "https://",
+    ] {
+        assert!(
+            matches!(
+                validate_browser_origin("binding.origin", bad),
+                Err(ConversionError::Invalid {
+                    field: "binding.origin",
+                    ..
+                })
+            ),
+            "{bad:?} must be rejected"
+        );
+    }
+    for bad in [
+        "https://user:pass@example.com",
+        "https://token@example.com",
+        "https://example.com/path",
+        "https://example.com?q=1",
+        "https://example.com#frag",
+        "http://example.com:0",
+        "http://example.com:99999",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "",
+        " https://example.com",
+    ] {
+        let binding = v1::BrowserTabBinding {
+            origin: bad.into(),
+            attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
+            external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                validate_bind_tab(&v1::BindTabRequest {
+                    meta: None,
+                    binding: Some(binding),
+                }),
+                Err(ConversionError::Invalid {
+                    field: "binding.origin",
+                    ..
+                })
+            ),
+            "bind_tab must reject {bad:?}"
+        );
+    }
+}
+
+#[test]
 fn grants_tab_bindings_and_design_decisions_mirror_0012() {
     let grant = |kind: Option<i32>| v1::CreateThreadReadGrantRequest {
         meta: None,
@@ -1160,28 +1284,37 @@ fn grants_tab_bindings_and_design_decisions_mirror_0012() {
         Err(ConversionError::Missing { field: "thread_id" })
     );
 
-    let binding = v1::BrowserTabBinding {
+    let binding = |origin: &str, approval: v1::ExternalOriginApproval| v1::BrowserTabBinding {
         actor_id: "agent-1".into(),
         mission_id: "m-1".into(),
         profile_id: "default".into(),
         tab_id: "7".into(),
         frame_id: "0".into(),
         document_id: "doc".into(),
-        origin: "https://example.test".into(),
+        origin: origin.into(),
         attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
-        external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
+        external_origin_approval: Some(approval as i32),
         ..Default::default()
     };
     let bind = |binding: Option<v1::BrowserTabBinding>| v1::BindTabRequest {
         meta: None,
         binding,
     };
-    assert_eq!(validate_bind_tab(&bind(Some(binding.clone()))), Ok(()));
+    assert_eq!(
+        validate_bind_tab(&bind(Some(binding(
+            "https://example.test",
+            v1::ExternalOriginApproval::NotRequired
+        )))),
+        Ok(())
+    );
     assert_eq!(
         validate_bind_tab(&bind(None)),
         Err(ConversionError::Missing { field: "binding" })
     );
-    let mut unattached = binding.clone();
+    let mut unattached = binding(
+        "https://example.test",
+        v1::ExternalOriginApproval::NotRequired,
+    );
     unattached.attachment = None;
     assert_eq!(
         validate_bind_tab(&bind(Some(unattached))),
@@ -1189,7 +1322,10 @@ fn grants_tab_bindings_and_design_decisions_mirror_0012() {
             field: "binding.attachment"
         })
     );
-    let mut unknown = binding;
+    let mut unknown = binding(
+        "https://example.test",
+        v1::ExternalOriginApproval::NotRequired,
+    );
     unknown.external_origin_approval = Some(9);
     assert_eq!(
         validate_bind_tab(&bind(Some(unknown))),

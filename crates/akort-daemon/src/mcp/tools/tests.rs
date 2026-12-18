@@ -84,24 +84,24 @@ fn enum_of(tool: &ToolDefinition, key: &str) -> Vec<String> {
 #[test]
 fn eleven_role_tool_counts_budgets_and_determinism_match_doc_07() {
     let expected = [
-        (CanonicalRole::Root, 19usize, MAX_COORDINATOR_SCHEMA_TOKENS),
+        (CanonicalRole::Root, 20usize, MAX_COORDINATOR_SCHEMA_TOKENS),
         (
             CanonicalRole::SubCoordinator,
-            18,
+            19,
             MAX_COORDINATOR_SCHEMA_TOKENS,
         ),
-        (CanonicalRole::Lead, 23, MAX_COORDINATOR_SCHEMA_TOKENS),
-        (CanonicalRole::Implementer, 10, MAX_WORKER_SCHEMA_TOKENS),
+        (CanonicalRole::Lead, 24, MAX_COORDINATOR_SCHEMA_TOKENS),
+        (CanonicalRole::Implementer, 11, MAX_WORKER_SCHEMA_TOKENS),
         (
             CanonicalRole::HighReasoningImplementer,
-            10,
+            11,
             MAX_WORKER_SCHEMA_TOKENS,
         ),
         (CanonicalRole::Fanout, 11, MAX_WORKER_SCHEMA_TOKENS),
-        (CanonicalRole::Researcher, 7, MAX_WORKER_SCHEMA_TOKENS),
-        (CanonicalRole::Reviewer, 11, MAX_WORKER_SCHEMA_TOKENS),
+        (CanonicalRole::Researcher, 8, MAX_WORKER_SCHEMA_TOKENS),
+        (CanonicalRole::Reviewer, 12, MAX_WORKER_SCHEMA_TOKENS),
         (CanonicalRole::SpecReviewer, 9, MAX_WORKER_SCHEMA_TOKENS),
-        (CanonicalRole::Tester, 10, MAX_WORKER_SCHEMA_TOKENS),
+        (CanonicalRole::Tester, 11, MAX_WORKER_SCHEMA_TOKENS),
         (CanonicalRole::Watcher, 7, MAX_WORKER_SCHEMA_TOKENS),
     ];
     assert_eq!(expected.map(|(role, ..)| role), CanonicalRole::ALL);
@@ -373,6 +373,154 @@ fn update_role_allowlist_only_narrows() {
     let lead = project_tools_for_role(CanonicalRole::Lead, &custom);
     assert!(names(&lead).contains(&DELEGATE_CUSTOM_TOOL_NAME));
     assert!(!names(&lead).contains(&"akort.stage_update"));
+}
+
+#[test]
+fn browser_tool_schema_lists_every_tool_and_mounts_on_expected_roles() {
+    let lead = list_tools_for_role(CanonicalRole::Lead);
+    let browser = find(&lead, "akort.browser");
+    let tool_names = enum_of(browser, "tool");
+    let expected = [
+        "tabs_context",
+        "tabs_create",
+        "navigate",
+        "resize_window",
+        "read_page",
+        "find",
+        "get_page_text",
+        "screenshot",
+        "computer",
+        "form_input",
+        "javascript_tool",
+        "upload_image",
+        "read_console_messages",
+        "read_network_requests",
+        "clip_capture",
+        "gif_capture",
+        "list_bindings",
+    ];
+    assert_eq!(tool_names, expected);
+    assert!(browser.description.contains("read_network_requests"));
+    assert!(browser.description.contains("auth"));
+    assert!(browser.description.contains("cookies"));
+    for role in [
+        CanonicalRole::Root,
+        CanonicalRole::SubCoordinator,
+        CanonicalRole::Lead,
+        CanonicalRole::Implementer,
+        CanonicalRole::HighReasoningImplementer,
+        CanonicalRole::Researcher,
+        CanonicalRole::Reviewer,
+        CanonicalRole::Tester,
+    ] {
+        let tools = list_tools_for_role(role);
+        assert!(
+            names(&tools).contains(&"akort.browser"),
+            "{} lacks akort.browser",
+            role.as_str()
+        );
+    }
+    for role in [
+        CanonicalRole::Fanout,
+        CanonicalRole::SpecReviewer,
+        CanonicalRole::Watcher,
+    ] {
+        let tools = list_tools_for_role(role);
+        assert!(
+            !names(&tools).contains(&"akort.browser"),
+            "{} unexpectedly lists akort.browser",
+            role.as_str()
+        );
+    }
+    assert_eq!(
+        catalog::tool_access(CanonicalRole::Root, McpTool::Browser),
+        Some(Access::Full)
+    );
+    assert_eq!(
+        catalog::tool_access(CanonicalRole::Reviewer, McpTool::Browser),
+        Some(Access::ReadOnly)
+    );
+    assert_eq!(
+        catalog::tool_access(CanonicalRole::Researcher, McpTool::Browser),
+        Some(Access::ReadOnly)
+    );
+    assert_eq!(
+        catalog::tool_access(CanonicalRole::Fanout, McpTool::Browser),
+        None
+    );
+}
+
+#[tokio::test]
+async fn browser_read_only_access_rejects_mutating_tools_only() {
+    let dir = TempDir::new("browser-ro");
+    let daemon = open_seeded(&dir);
+    let actor = Actor::owner();
+    for tool in [
+        "tabs_create",
+        "navigate",
+        "resize_window",
+        "computer",
+        "form_input",
+        "javascript_tool",
+        "upload_image",
+    ] {
+        let denied = dispatch_mcp_tool(
+            &daemon,
+            &actor,
+            McpTool::Browser,
+            Access::ReadOnly,
+            &json!({ "tool": tool, "binding": {} }),
+        )
+        .await
+        .expect_err("read-only denies mutating browser tools");
+        assert_eq!(denied.code(), "PERMISSION_DENIED", "{tool}");
+    }
+    for tool in [
+        "list_bindings",
+        "tabs_context",
+        "read_page",
+        "find",
+        "get_page_text",
+        "screenshot",
+        "read_console_messages",
+        "read_network_requests",
+        "clip_capture",
+        "gif_capture",
+    ] {
+        let outcome = dispatch_mcp_tool(
+            &daemon,
+            &actor,
+            McpTool::Browser,
+            Access::ReadOnly,
+            &json!({ "tool": tool, "binding": {} }),
+        )
+        .await;
+        if let Err(err) = outcome {
+            assert_ne!(err.code(), "PERMISSION_DENIED", "{tool}: {err}");
+        }
+    }
+    for tool in [
+        "tabs_create",
+        "navigate",
+        "resize_window",
+        "computer",
+        "form_input",
+        "javascript_tool",
+        "upload_image",
+    ] {
+        let outcome = dispatch_mcp_tool(
+            &daemon,
+            &actor,
+            McpTool::Browser,
+            Access::Full,
+            &json!({ "tool": tool, "binding": {} }),
+        )
+        .await;
+        if let Err(err) = outcome {
+            assert_ne!(err.code(), "PERMISSION_DENIED", "{tool}: {err}");
+        }
+    }
+    daemon.shutdown();
 }
 
 #[test]
@@ -780,5 +928,222 @@ async fn spill_over_32kib_persists_mission_authored_artifact_and_chunks() {
     assert!(!can_other);
     assert!(!chunk_other);
 
+    daemon.shutdown();
+}
+
+struct EchoBrowser;
+
+impl crate::browser::BrowserToolExecutor for EchoBrowser {
+    fn execute(&self, call: crate::browser::BrowserToolCall) -> crate::browser::BrowserToolFuture {
+        let tool = crate::browser::tool_wire_name(call.tool);
+        Box::pin(async move { Ok(json!({ "tool": tool, "arguments": call.arguments })) })
+    }
+}
+
+async fn insert_binding(daemon: &AkortDaemon, binding_id: &str, actor: &str, tab: &str) {
+    let (binding_id, actor, tab) = (binding_id.to_owned(), actor.to_owned(), tab.to_owned());
+    daemon
+        .host(move |tx| {
+            tx.sql
+                .execute(
+                    "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id, frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms)
+                     VALUES (?1, ?2, ?3, 'default', ?4, '0', 'doc', 'https://app.test', 'akort_tab_group', 'not_required', ?5)",
+                    rusqlite::params![binding_id, actor, ids::MISSION_LIVE, tab, tx.now.timestamp_millis()],
+                )
+                .expect("insert binding");
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("binding");
+}
+
+async fn agent_actor(
+    daemon: &AkortDaemon,
+    authority: &McpTokenAuthority,
+    agent_id: &str,
+    role_key: &str,
+) -> Actor {
+    install_live_pin(daemon, agent_id).await;
+    let (id, role) = (agent_id.to_owned(), role_key.to_owned());
+    daemon
+        .host(move |tx| {
+            let mut agent = tx.get::<v1::Agent>(&id).cloned().expect("seeded agent");
+            agent.role_key = role;
+            tx.put(agent);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("set canonical role");
+    let token = authority
+        .mint_agent_token(
+            daemon,
+            MintTokenSpec {
+                agent_id: agent_id.into(),
+                role_key: role_key.into(),
+                mission_id: ids::MISSION_LIVE.into(),
+                owner_epoch: 1,
+                pin_generation: daemon.read(|state| {
+                    state
+                        .get::<v1::Pin>(agent_id)
+                        .map_or(0, |pin| pin.generation)
+                }),
+            },
+        )
+        .await
+        .expect("mint agent");
+    authority
+        .verify_agent_token(daemon, token.bearer())
+        .await
+        .expect("verify agent")
+}
+
+fn browser_call(tool: &str, binding_id: &str, agent: &str, tab: &str) -> Value {
+    json!({
+        "tool": tool,
+        "binding": {
+            "binding_id": binding_id, "actor_id": agent, "mission_id": ids::MISSION_LIVE,
+            "profile_id": "default", "tab_id": tab, "frame_id": "0", "document_id": "doc",
+            "origin": "https://app.test"
+        },
+        "arguments": { "url": "https://app.test/next", "ref": "q", "text": "1" }
+    })
+}
+
+#[test]
+fn browser_schema_projects_read_only_tools_for_read_only_roles() {
+    for role in [CanonicalRole::Researcher, CanonicalRole::Reviewer] {
+        let tools = list_tools_for_role(role);
+        assert_eq!(
+            enum_of(find(&tools, "akort.browser"), "tool"),
+            catalog::BROWSER_READ_ONLY_TOOLS,
+            "{}",
+            role.as_str()
+        );
+    }
+    let lead = list_tools_for_role(CanonicalRole::Lead);
+    let browser = find(&lead, "akort.browser");
+    assert_eq!(enum_of(browser, "tool").len(), catalog::BROWSER_TOOLS.len());
+    for documented in ["list_bindings", "binding", "page_token", "limit"] {
+        assert!(browser.description.contains(documented), "{documented}");
+    }
+}
+
+/// P1 #4: the service boundary enforces role access even when the MCP projection is bypassed.
+#[tokio::test]
+async fn browser_service_enforces_role_access_for_real_agent_credentials() {
+    let dir = TempDir::new("browser-roles");
+    let daemon = open_seeded(&dir);
+    let _executor = crate::browser::register_browser_executor(&daemon, Arc::new(EchoBrowser));
+    let authority = McpTokenAuthority::new().expect("authority");
+    let researcher_id = ids::AGENT_ROUTE_REPLAY;
+    let watcher_id = ids::AGENT_OFFLINE_SUITE;
+    insert_binding(&daemon, "btb-r", researcher_id, "1").await;
+    insert_binding(&daemon, "btb-w", watcher_id, "2").await;
+    let researcher = agent_actor(&daemon, &authority, researcher_id, "researcher").await;
+    let watcher = agent_actor(&daemon, &authority, watcher_id, "watcher").await;
+
+    for tool in [
+        "navigate",
+        "javascript_tool",
+        "form_input",
+        "computer",
+        "tabs_create",
+    ] {
+        let denied = dispatch_mcp_tool(
+            &daemon,
+            &researcher,
+            McpTool::Browser,
+            Access::Full,
+            &browser_call(tool, "btb-r", researcher_id, "1"),
+        )
+        .await
+        .expect_err("read-only role refused at the service");
+        assert_eq!(denied.code(), "PERMISSION_DENIED", "{tool}: {denied}");
+        let projected = dispatch_builtin_tool(
+            &daemon,
+            &researcher,
+            "akort.browser",
+            browser_call(tool, "btb-r", researcher_id, "1"),
+        )
+        .await
+        .expect_err("read-only role refused on its own surface");
+        assert_eq!(projected.code(), "PERMISSION_DENIED", "{tool}: {projected}");
+    }
+    let read = dispatch_builtin_tool(
+        &daemon,
+        &researcher,
+        "akort.browser",
+        browser_call("get_page_text", "btb-r", researcher_id, "1"),
+    )
+    .await
+    .expect("researcher reads its own tab");
+    assert_eq!(read.payload["outcome"], "ok", "{}", read.payload);
+
+    for tool in ["get_page_text", "navigate"] {
+        let denied = dispatch_mcp_tool(
+            &daemon,
+            &watcher,
+            McpTool::Browser,
+            Access::Full,
+            &browser_call(tool, "btb-w", watcher_id, "2"),
+        )
+        .await
+        .expect_err("watcher has no browser access");
+        assert_eq!(denied.code(), "PERMISSION_DENIED", "{tool}: {denied}");
+    }
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn browser_list_bindings_is_agent_scoped_and_paginated() {
+    let dir = TempDir::new("browser-list");
+    let daemon = open_seeded(&dir);
+    let authority = McpTokenAuthority::new().expect("authority");
+    let me = ids::AGENT_ROUTE_REPLAY;
+    for (id, tab) in [("btb-1", "1"), ("btb-2", "2"), ("btb-3", "3")] {
+        insert_binding(&daemon, id, me, tab).await;
+    }
+    insert_binding(&daemon, "btb-foreign", ids::AGENT_OFFLINE_SUITE, "9").await;
+    let actor = agent_actor(&daemon, &authority, me, "researcher").await;
+    let page = |token: Option<&str>| {
+        let mut args = json!({ "tool": "list_bindings", "limit": 2 });
+        if let Some(token) = token {
+            args["page_token"] = token.into();
+        }
+        args
+    };
+    let first = dispatch_builtin_tool(&daemon, &actor, "akort.browser", page(None))
+        .await
+        .expect("page 1")
+        .payload;
+    assert_eq!(
+        first["bindings"].as_array().expect("rows").len(),
+        2,
+        "{first}"
+    );
+    assert_eq!(first["page"]["has_more"], true);
+    let token = first["page"]["next_page_token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let second = dispatch_builtin_tool(&daemon, &actor, "akort.browser", page(Some(&token)))
+        .await
+        .expect("page 2")
+        .payload;
+    let seen: Vec<_> = first["bindings"]
+        .as_array()
+        .into_iter()
+        .chain(second["bindings"].as_array())
+        .flatten()
+        .map(|row| row["binding_id"].as_str().expect("id").to_owned())
+        .collect();
+    assert_eq!(
+        seen,
+        ["btb-1", "btb-2", "btb-3"],
+        "never another agent's binding"
+    );
+    assert_eq!(second["page"]["has_more"], false);
     daemon.shutdown();
 }

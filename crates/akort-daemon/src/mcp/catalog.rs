@@ -10,6 +10,39 @@ use crate::mcp::McpError;
 pub const SLICE_CAP_MAX_FILES: usize = 4;
 pub const DELEGATE_CUSTOM_TOOL_NAME: &str = "akort.delegate_custom";
 
+pub(crate) const BROWSER_TOOLS: [&str; 17] = [
+    "tabs_context",
+    "tabs_create",
+    "navigate",
+    "resize_window",
+    "read_page",
+    "find",
+    "get_page_text",
+    "screenshot",
+    "computer",
+    "form_input",
+    "javascript_tool",
+    "upload_image",
+    "read_console_messages",
+    "read_network_requests",
+    "clip_capture",
+    "gif_capture",
+    "list_bindings",
+];
+
+pub(crate) const BROWSER_READ_ONLY_TOOLS: [&str; 10] = [
+    "list_bindings",
+    "tabs_context",
+    "read_page",
+    "find",
+    "get_page_text",
+    "screenshot",
+    "read_console_messages",
+    "read_network_requests",
+    "clip_capture",
+    "gif_capture",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum McpTool {
     StageUpdate,
@@ -41,10 +74,11 @@ pub enum McpTool {
     FindingManage,
     LaneComplete,
     PrManage,
+    Browser,
 }
 
 impl McpTool {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::StageUpdate,
         Self::TodoUpdate,
         Self::AskParent,
@@ -74,6 +108,7 @@ impl McpTool {
         Self::FindingManage,
         Self::LaneComplete,
         Self::PrManage,
+        Self::Browser,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -107,6 +142,7 @@ impl McpTool {
             Self::FindingManage => "akort.finding_manage",
             Self::LaneComplete => "akort.lane_complete",
             Self::PrManage => "akort.pr_manage",
+            Self::Browser => "akort.browser",
         }
     }
 
@@ -178,6 +214,7 @@ const ROOT: &[(McpTool, Access)] = &[
     (M::FindingManage, F),
     (M::LaneComplete, F),
     (M::PrManage, F),
+    (M::Browser, F),
 ];
 
 const SUB_COORDINATOR: &[(McpTool, Access)] = &[
@@ -199,6 +236,7 @@ const SUB_COORDINATOR: &[(McpTool, Access)] = &[
     (M::FindingManage, F),
     (M::LaneComplete, T5),
     (M::PrManage, F),
+    (M::Browser, F),
 ];
 
 const LEAD: &[(McpTool, Access)] = &[
@@ -225,6 +263,7 @@ const LEAD: &[(McpTool, Access)] = &[
     (M::FindingManage, F),
     (M::LaneComplete, T5),
     (M::PrManage, F),
+    (M::Browser, F),
 ];
 
 const IMPLEMENTER: &[(McpTool, Access)] = &[
@@ -238,6 +277,7 @@ const IMPLEMENTER: &[(McpTool, Access)] = &[
     (M::LeaseManage, F),
     (M::LaneVerify, F),
     (M::FindingManage, U8),
+    (M::Browser, F),
 ];
 
 const HIGH_REASONING_IMPLEMENTER: &[(McpTool, Access)] = &[
@@ -251,6 +291,7 @@ const HIGH_REASONING_IMPLEMENTER: &[(McpTool, Access)] = &[
     (M::LeaseManage, F),
     (M::LaneVerify, F),
     (M::FindingManage, U8),
+    (M::Browser, F),
 ];
 
 const FANOUT: &[(McpTool, Access)] = &[
@@ -275,6 +316,7 @@ const RESEARCHER: &[(McpTool, Access)] = &[
     (M::Docs, R3),
     (M::ContractManage, R3),
     (M::PrManage, R3),
+    (M::Browser, R3),
 ];
 
 const REVIEWER: &[(McpTool, Access)] = &[
@@ -289,6 +331,7 @@ const REVIEWER: &[(McpTool, Access)] = &[
     (M::ReviewSubmit, F),
     (M::FindingManage, U8),
     (M::PrManage, R3),
+    (M::Browser, R3),
 ];
 
 const SPEC_REVIEWER: &[(McpTool, Access)] = &[
@@ -314,6 +357,7 @@ const TESTER: &[(McpTool, Access)] = &[
     (M::LaneVerify, F),
     (M::FindingManage, U8),
     (M::PrManage, R3),
+    (M::Browser, F),
 ];
 
 const WATCHER: &[(McpTool, Access)] = &[
@@ -435,6 +479,7 @@ pub const fn capabilities(tool: McpTool, access: Access) -> &'static [BuiltInToo
         (M::PlanManage | M::ScopeManage, _) => &[C::PlanRead],
         // DocsService has no internal capability yet; its lane owns that gate.
         (M::Docs, _) => &[],
+        (M::Browser, _) => &[],
         (M::FileGrant, _) => &[C::FileGrant],
         (M::ContractManage, R3) => &[C::ContractRead],
         (M::ContractManage, _) => &[C::ContractRead, C::ContractPublish],
@@ -534,16 +579,16 @@ mod tests {
     #[test]
     fn per_role_tool_counts_match_doc_07() {
         let expected: [(CanonicalRole, usize); 11] = [
-            (CanonicalRole::Root, 19),
-            (CanonicalRole::SubCoordinator, 18),
-            (CanonicalRole::Lead, 23),
-            (CanonicalRole::Implementer, 10),
-            (CanonicalRole::HighReasoningImplementer, 10),
+            (CanonicalRole::Root, 20),
+            (CanonicalRole::SubCoordinator, 19),
+            (CanonicalRole::Lead, 24),
+            (CanonicalRole::Implementer, 11),
+            (CanonicalRole::HighReasoningImplementer, 11),
             (CanonicalRole::Fanout, 11),
-            (CanonicalRole::Researcher, 7),
-            (CanonicalRole::Reviewer, 11),
+            (CanonicalRole::Researcher, 8),
+            (CanonicalRole::Reviewer, 12),
             (CanonicalRole::SpecReviewer, 9),
-            (CanonicalRole::Tester, 10),
+            (CanonicalRole::Tester, 11),
             (CanonicalRole::Watcher, 7),
         ];
         assert_eq!(
@@ -564,7 +609,7 @@ mod tests {
                 role.as_str()
             );
         }
-        assert_eq!(McpTool::ALL.len(), 29);
+        assert_eq!(McpTool::ALL.len(), 30);
         for tool in McpTool::ALL {
             assert!(tool.name().starts_with("akort."));
             assert_eq!(McpTool::from_name(tool.name()), Some(tool));
@@ -754,7 +799,7 @@ mod tests {
             action_capability(M::SubtreeRead, Some("read_transcript")),
             Some(BuiltInTool::SubtreeRead)
         );
-        assert_eq!(McpTool::ALL.len(), 29, "zero new built-in tools");
+        assert_eq!(McpTool::ALL.len(), 30, "zero new built-in tools");
     }
 
     #[test]

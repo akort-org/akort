@@ -29,7 +29,7 @@ use common::{TestDir, clock, open_plain, open_seeded, owner};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-const COUNTS: [usize; 11] = [19, 18, 23, 10, 10, 11, 7, 11, 9, 10, 7];
+const COUNTS: [usize; 11] = [20, 19, 24, 11, 11, 11, 8, 12, 9, 11, 7];
 
 // ---------------------------------------------------------------- shared harness (patterns from mcp_gateway.rs)
 

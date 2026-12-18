@@ -1533,11 +1533,16 @@ fn shrink_to_budget(item: &mut Value, fits: impl Fn(&Value) -> bool) {
     }
 }
 
-/// The longest bearer `McpTokenAuthority` mints: prefix, hyphenated UUIDv7 token id, `:`, hex HMAC-SHA256.
-pub const MAX_AGENT_BEARER_LEN: usize = super::AGENT_TOKEN_PREFIX.len()
-    + uuid::fmt::Hyphenated::LENGTH
-    + 1
-    + 2 * <<sha2::Sha256 as sha2::digest::OutputSizeUser>::OutputSize as sha2::digest::typenum::Unsigned>::USIZE;
+/// The longest agent or bridge bearer the daemon mints: the longer prefix, hyphenated UUIDv7 token id, `:`, hex secret.
+pub const MAX_AGENT_BEARER_LEN: usize =
+    max_prefix_len(super::AGENT_TOKEN_PREFIX, super::BRIDGE_TOKEN_PREFIX)
+        + uuid::fmt::Hyphenated::LENGTH
+        + 1
+        + 2 * <<sha2::Sha256 as sha2::digest::OutputSizeUser>::OutputSize as sha2::digest::typenum::Unsigned>::USIZE;
+
+const fn max_prefix_len(a: &str, b: &str) -> usize {
+    if a.len() > b.len() { a.len() } else { b.len() }
+}
 
 fn redact_stream_ranges(stream: &str, rows: &[Range<usize>]) -> Vec<String> {
     let spans: Vec<Range<usize>> = bearer_spans(stream).collect();
@@ -2416,7 +2421,15 @@ mod tests {
             "ab".repeat(32)
         );
         assert!(crate::authz::parse_agent_bearer(&bearer).is_some());
-        assert_eq!(bearer.len(), MAX_AGENT_BEARER_LEN);
+        assert!(bearer.len() < MAX_AGENT_BEARER_LEN);
+        let bridge = format!(
+            "{}{}:{}",
+            super::super::BRIDGE_TOKEN_PREFIX,
+            uuid::Uuid::now_v7(),
+            "cd".repeat(32)
+        );
+        assert!(crate::authz::parse_bridge_bearer(&bridge).is_some());
+        assert_eq!(bridge.len(), MAX_AGENT_BEARER_LEN);
     }
 
     #[test]
@@ -2462,6 +2475,49 @@ mod tests {
             );
         }
         assert_eq!(redacted_texts(&thread, 1..2), ["[redacted]"]);
+    }
+
+    #[test]
+    fn read_transcript_masks_a_bridge_bearer_straddling_a_chunk_boundary() {
+        let secret = format!(
+            "{}{}:{}",
+            super::super::BRIDGE_TOKEN_PREFIX,
+            "0198b1c0-0000-7000-8000-000000000000",
+            "ab".repeat(32)
+        );
+        assert_eq!(secret.len(), MAX_AGENT_BEARER_LEN);
+        let (head, tail) = secret.split_at(secret.len() / 2);
+        let run = 1 << 16;
+        let items = text_rows(&[
+            format!("{} {head}", "z".repeat(run)),
+            format!("{tail} {}", "q".repeat(run)),
+        ]);
+        let thread: Vec<&v1::TranscriptItem> = items.iter().collect();
+        for page in [0..1, 1..2, 0..2] {
+            let texts = redacted_texts(&thread, page.clone());
+            assert!(
+                texts
+                    .iter()
+                    .all(|text| !text.contains("abab") && !text.contains("akort-bridge")),
+                "{page:?}: leaked {texts:?}"
+            );
+        }
+        let whole = redacted_texts(&thread, 0..2);
+        assert_eq!(
+            whole,
+            [
+                format!("{} [redacted]", "z".repeat(run)),
+                format!("[redacted] {}", "q".repeat(run)),
+            ]
+        );
+        let (stream, rows) = bearer_stream(&thread, 0..2);
+        let redacted = redact_stream_ranges(&stream, &rows);
+        assert!(
+            redacted
+                .iter()
+                .all(|text| !text.contains("abab") && !text.contains("akort-bridge")),
+            "{redacted:?}"
+        );
     }
 
     #[test]

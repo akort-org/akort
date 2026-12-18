@@ -929,6 +929,7 @@ mod tests {
 
     fn valid_tab_binding() -> v1::BrowserTabBinding {
         v1::BrowserTabBinding {
+            origin: "https://example.test".into(),
             attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
             external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
             ..Default::default()

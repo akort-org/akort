@@ -1042,6 +1042,7 @@ fn tab_binding(id: &str, mission: &str, actor: &str) -> v1::BrowserTabBinding {
         r#ref: r("tab_binding", id, 1),
         actor_id: actor.into(),
         mission_id: mission.into(),
+        origin: "https://example.test".into(),
         attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
         external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
         ..Default::default()
@@ -2350,6 +2351,13 @@ fn wave4_every_row_budget_and_residency_cap_is_enforced() {
         MAX_MODEL_APPROVAL_POLICY_ROW_BYTES
     );
 
+    let max_origin = format!(
+        "https://{}.{}.{}.{}.test",
+        "a".repeat(60),
+        "a".repeat(60),
+        "a".repeat(60),
+        "a".repeat(60)
+    );
     let mut binding = v1::BrowserTabBinding {
         r#ref: r("tab_binding", "max", 1),
         actor_id: "a".into(),
@@ -2358,12 +2366,12 @@ fn wave4_every_row_budget_and_residency_cap_is_enforced() {
         tab_id: "t".into(),
         frame_id: "f".into(),
         document_id: "d".into(),
-        origin: String::new(),
+        origin: max_origin,
         attachment: Some(v1::BrowserTabAttachment::UserAttached as i32),
         external_origin_approval: Some(v1::ExternalOriginApproval::Pending as i32),
     };
     let base = estimate_tab_binding_row_bytes(&binding);
-    binding.origin = "o".repeat(MAX_TAB_BINDING_ROW_BYTES - base);
+    binding.actor_id = format!("a{}", "a".repeat(MAX_TAB_BINDING_ROW_BYTES - base));
     assert_eq!(
         estimate_tab_binding_row_bytes(&binding),
         MAX_TAB_BINDING_ROW_BYTES

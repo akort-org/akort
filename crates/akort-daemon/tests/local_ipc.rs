@@ -279,16 +279,12 @@ mod unix {
         })
     }
 
-    /// A live bridge reaches the `ListTabBindings` stub, which is still `Unimplemented`.
+    /// A live bridge lists its tab bindings.
     fn assert_live(
         result: Result<tonic::Response<v1::ListTabBindingsResponse>, tonic::Status>,
         what: &str,
     ) {
-        assert_eq!(
-            reached(result, what).map(|_| ()),
-            Err(Code::Unimplemented),
-            "{what}"
-        );
+        assert_eq!(reached(result, what).map(|_| ()), Ok(()), "{what}");
     }
 
     fn browser(channel: &Channel) -> v1::browser_service_client::BrowserServiceClient<Channel> {
@@ -973,41 +969,35 @@ mod unix {
         let device = authz::bridge_device_id(&minted.token_id);
         let uds = &rig.uds;
 
-        assert_eq!(
-            reached(rig.list_tabs(uds, &token).await, "ListTabBindings").map(|_| ()),
-            Err(Code::Unimplemented),
-            "ListTabBindings reaches its stub"
-        );
+        assert_live(rig.list_tabs(uds, &token).await, "ListTabBindings");
+        let mut live_bind = bind_tab(&device);
+        if let Some(binding) = live_bind.binding.as_mut() {
+            binding.actor_id = AGENT_ID.into();
+            binding.frame_id = "frame-0".into();
+            binding.document_id = "doc-1".into();
+        }
         let bound = reached(
-            browser(uds)
-                .bind_tab(bearer(&token, bind_tab(&device)))
-                .await,
+            browser(uds).bind_tab(bearer(&token, live_bind)).await,
             "BindTab",
         )
         .expect("BindTab receipt");
-        assert_eq!(phase(&bound), v1::ReceiptPhase::Rejected, "{bound:?}");
-        assert_eq!(issue(&bound), Some(v1::IssueCode::Unsupported), "{bound:?}");
+        assert_eq!(phase(&bound), v1::ReceiptPhase::Completed, "{bound:?}");
         let unbind = v1::UnbindTabRequest {
             meta: command_meta(&rid(), &device),
-            binding_id: "binding-1".into(),
+            binding_id: bound.result.as_ref().expect("binding ref").id.clone(),
         };
         let unbound = reached(
             browser(uds).unbind_tab(bearer(&token, unbind)).await,
             "UnbindTab",
         )
         .expect("UnbindTab receipt");
-        assert_eq!(phase(&unbound), v1::ReceiptPhase::Rejected, "{unbound:?}");
-        assert_eq!(
-            issue(&unbound),
-            Some(v1::IssueCode::Unsupported),
-            "{unbound:?}"
-        );
+        assert_eq!(phase(&unbound), v1::ReceiptPhase::Completed, "{unbound:?}");
         let tool = browser(uds)
             .invoke_browser_tool(bearer(&token, v1::BrowserToolRequest::default()))
             .await;
         assert_eq!(
             reached(tool, "InvokeBrowserTool").map(|_| ()),
-            Err(Code::Unimplemented)
+            Err(Code::InvalidArgument)
         );
 
         let mut forged = mint(&rid(), "default", None);

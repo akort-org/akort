@@ -157,6 +157,14 @@ dependencies = [
 [[package]]
 name = "akort-browser-host"
 version = "0.1.0"
+dependencies = [
+ "akort-client",
+ "serde_json",
+ "tokio",
+ "url",
+ "uuid",
+ "zeroize",
+]
 
 [[package]]
 name = "akort-client"

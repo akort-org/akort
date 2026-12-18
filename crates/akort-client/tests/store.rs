@@ -969,6 +969,7 @@ mod wave4 {
             r#ref: ref_of("tab_binding", id, 1),
             actor_id: "actor".into(),
             mission_id: mission_id.into(),
+            origin: "https://example.test".into(),
             attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
             external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
             ..Default::default()

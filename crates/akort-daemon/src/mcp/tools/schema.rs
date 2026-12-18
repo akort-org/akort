@@ -5,6 +5,9 @@ use crate::mcp::catalog::{Access, DELEGATE_CUSTOM_TOOL_NAME, McpTool, SLICE_CAP_
 
 pub(super) const REVIEW_MAX_ANCHORS: usize = 8;
 
+const BROWSER_TOOLS: [&str; 17] = crate::mcp::catalog::BROWSER_TOOLS;
+const BROWSER_READ_ONLY_TOOLS: [&str; 10] = crate::mcp::catalog::BROWSER_READ_ONLY_TOOLS;
+
 pub(super) fn ref_schema() -> Value {
     json!({
         "type": "object",
@@ -601,6 +604,17 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "resolved": { "type": "boolean" }
             }),
         ),
+        M::Browser => object(
+            &["tool"],
+            json!({
+                "tool": choice(match access {
+                    Access::ReadOnly | Access::ReadOnlyGrantable => &BROWSER_READ_ONLY_TOOLS,
+                    _ => &BROWSER_TOOLS,
+                }),
+                "binding": {},
+                "arguments": {}
+            }),
+        ),
     };
     if action_universe(tool).is_some() {
         with_action(tool, access, schema)
@@ -612,35 +626,38 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
 const fn description(tool: McpTool) -> &'static str {
     use McpTool as M;
     match tool {
-        M::StageUpdate => "Mark or waive stage check.",
-        M::TodoUpdate => "Update todo.",
-        M::AskParent => "Ask parent.",
-        M::Escalate => "Escalate to owner.",
-        M::SpawnCoordinator => "Spawn sub-coordinator.",
-        M::SpawnLead => "Spawn lead.",
-        M::Implement => "Spawn implementer (1-4 files).",
-        M::Fanout => "Spawn fanout workers.",
-        M::Research => "Spawn researcher.",
-        M::Spec => "Spawn speccer.",
-        M::RequestSpecReview => "Spawn spec reviewer.",
-        M::RequestReview => "Spawn lane reviewer.",
-        M::RunTests => "Spawn tester.",
-        M::WaveManage => "Manage waves.",
-        M::AgentControl => "Control agents.",
-        M::SubtreeRead => "Subtree/ancestors; read_transcript max_tokens<=2000 max_items<=64.",
-        M::WatcherSet => "Manage watcher.",
-        M::WatcherNotify => "Notify watcher parent.",
-        M::PlanManage => "Plan read/edit; inspect.",
-        M::ScopeManage => "Read/update scope ledger.",
-        M::Docs => "Query/maintain docs; mark_verified updates index.",
-        M::FileGrant => "Grant/release file locks.",
-        M::ContractManage => "List/publish contracts.",
-        M::LeaseManage => "Manage leases.",
-        M::LaneVerify => "Verify/attest lane.",
-        M::ReviewSubmit => "Submit review verdict.",
-        M::FindingManage => "Triage/update findings.",
-        M::LaneComplete => "Complete/land lane.",
-        M::PrManage => "PRs, checks, threads.",
+        M::StageUpdate => "Stage",
+        M::TodoUpdate => "Todo",
+        M::AskParent => "Ask",
+        M::Escalate => "Esc",
+        M::SpawnCoordinator => "Sub",
+        M::SpawnLead => "Lead",
+        M::Implement => "Impl",
+        M::Fanout => "Fanout",
+        M::Research => "Res",
+        M::Spec => "Spec",
+        M::RequestSpecReview => "Rev",
+        M::RequestReview => "Rev",
+        M::RunTests => "Test",
+        M::WaveManage => "Wave",
+        M::AgentControl => "Agent",
+        M::SubtreeRead => "read_transcript max_tokens<=2000 max_items<=64",
+        M::WatcherSet => "Watch",
+        M::WatcherNotify => "Notify",
+        M::PlanManage => "Plan",
+        M::ScopeManage => "Scope",
+        M::Docs => "Docs",
+        M::FileGrant => "Lock",
+        M::ContractManage => "Contract",
+        M::LeaseManage => "Lease",
+        M::LaneVerify => "Verify",
+        M::ReviewSubmit => "Verdict",
+        M::FindingManage => "Find",
+        M::LaneComplete => "Lane",
+        M::PrManage => "PR",
+        M::Browser => {
+            "list_bindings row=binding;page_token,limit;read_network_requests redacts auth/cookies"
+        }
     }
 }
 

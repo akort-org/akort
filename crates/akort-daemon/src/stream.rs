@@ -671,6 +671,14 @@ async fn run<S>(
 ) where
     S: Stream<Item = Result<v1::ClientFrame, Status>> + Send + Unpin + 'static,
 {
+    if matches!(actor.kind, ActorKind::Bridge { .. }) {
+        fail(
+            &out,
+            Status::permission_denied("bridge credentials cannot stream events"),
+        )
+        .await;
+        return;
+    }
     // Subscribe before checking revocation so no commit between the two is missed.
     let mut revocations = daemon.store.events.subscribe();
     if daemon.is_device_revoked(&actor.device) {
@@ -1311,6 +1319,25 @@ mod tests {
                 ended: false,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn bridge_actor_stream_is_refused_before_subscribing_or_delivering_events() {
+        let (dir, clock) = (TempDir::new(), Arc::new(FakeBootClock::new(T0)));
+        let daemon = open(&dir, &clock).await;
+        let (_tx, mut frames) = open_stream(
+            &daemon,
+            Actor::bridge("tok-1", "default"),
+            direct(),
+            subscribe("env-a", 1),
+        );
+        let denied = next(&mut frames)
+            .await
+            .expect("stream item")
+            .expect_err("bridge denied");
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        assert_eq!(denied.message(), "bridge credentials cannot stream events");
+        assert!(next(&mut frames).await.is_none(), "no events are delivered");
     }
 
     #[tokio::test]
