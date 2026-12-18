@@ -4,8 +4,9 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
+use chrono::DateTime;
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, Div, Entity, EntityId, FontWeight, Global,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, EntityId, FontWeight, Global,
     InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
     Styled, div, px,
 };
@@ -14,8 +15,8 @@ use parking_lot::Mutex;
 use crate::components;
 use crate::layout::{LayoutRects, PORTRAIT_TOP_FRACTION};
 use crate::session::{
-    CoordinationAccountState, DesktopSession, EnvTab, ManagementView, RemoteConnectMode,
-    RoutingTab, SettingsTab, resolve_agent_route_view,
+    CoordinationAccountState, DesktopSession, EnvTab, ManagementView, ReceiptOutcome,
+    RemoteConnectMode, RoutingTab, SettingsTab, classify_receipt, resolve_agent_route_view,
 };
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, Token};
@@ -24,12 +25,20 @@ use crate::views::shortcuts;
 
 const SETTINGS_COORD_URL_KEY: &str = "settings-coord-url";
 const SETTINGS_FORGE_REF_KEY: &str = "settings-forge-ref";
+const SETTINGS_BRIDGE_PROFILE_KEY: &str = "settings-bridge-profile";
 const SETTINGS_MODEL_ROLE_KEY: &str = "settings-model-role-key";
 const SETTINGS_MODEL_MODEL_KEY: &str = "settings-model-model-key";
 
 const DEFAULT_DRAIN_GRACE_SECS: u32 = 60;
 const QUOTA_PRESETS: [u32; 5] = [0, 10, 20, 35, 50];
 const DRAIN_GRACE_PRESETS: [u32; 3] = [30, 60, 120];
+const BRIDGE_TTL_PRESETS: [(Option<u32>, &str); 5] = [
+    (None, "Default (30d)"),
+    (Some(3_600), "1h"),
+    (Some(86_400), "24h"),
+    (Some(7 * 86_400), "7d"),
+    (Some(30 * 86_400), "30d"),
+];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdatePolicyPatch {
@@ -328,14 +337,32 @@ pub fn redact_forge_display(status: &ForgeCredentialStatusView) -> ForgeCredenti
 
 pub const FORGE_VAULT_MANAGED_BADGE: &str = "Managed by akortd vault";
 
+fn shell_quote_arg(arg: &str) -> String {
+    let is_safe = !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'/' | b'_' | b'.' | b'-' | b':' | b'=' | b'+' | b'@' | b','
+                )
+        });
+    if is_safe {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
 pub fn format_forge_cli_command(source: &ForgeCredentialSourceView) -> Option<String> {
     match source {
-        ForgeCredentialSourceView::Env(name) if is_valid_forge_env_name(name) => {
-            Some(format!("akortd --forge-token github=env:{name}"))
-        }
-        ForgeCredentialSourceView::File(path) if is_valid_forge_secret_path(path) => {
-            Some(format!("akortd --forge-token github=file:{path}"))
-        }
+        ForgeCredentialSourceView::Env(name) if is_valid_forge_env_name(name) => Some(format!(
+            "akortd --forge-token {}",
+            shell_quote_arg(&format!("github=env:{name}"))
+        )),
+        ForgeCredentialSourceView::File(path) if is_valid_forge_secret_path(path) => Some(format!(
+            "akortd --forge-token {}",
+            shell_quote_arg(&format!("github=file:{path}"))
+        )),
         ForgeCredentialSourceView::Vault => None,
         _ => None,
     }
@@ -398,15 +425,79 @@ pub fn strict_default_model_policy(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeTokenDisplay {
+    pub token_id: String,
+    pub token_path: String,
+    pub expires_at_label: String,
+    pub profile_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum BridgeTokenUiState {
+    #[default]
+    Idle,
+    Minting {
+        request_seq: u64,
+        profile_id: String,
+    },
+    Minted(BridgeTokenDisplay),
+    Revoked {
+        token_id: String,
+    },
+    Error(String),
+}
+
+fn format_utc_timestamp(seconds: i64, nanos: i32) -> String {
+    DateTime::from_timestamp(seconds, nanos.max(0) as u32)
+        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| "Unknown".to_owned())
+}
+
+pub fn format_bridge_token_response(
+    profile_id: &str,
+    response: &v1::MintBridgeTokenResponse,
+) -> Result<BridgeTokenDisplay, String> {
+    if let Some(receipt) = response.receipt.as_ref() {
+        match classify_receipt("mint bridge token", receipt) {
+            ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {}
+            ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                return Err(message);
+            }
+        }
+    }
+    let token_id = response.token_id.trim();
+    let token_path = response.token_path.trim();
+    if token_id.is_empty() || token_path.is_empty() {
+        return Err("mint bridge token: daemon returned incomplete token metadata".to_owned());
+    }
+    let expires_at_label = response
+        .expires_at
+        .as_ref()
+        .map(|ts| format_utc_timestamp(ts.seconds, ts.nanos))
+        .unwrap_or_else(|| "Unknown".to_owned());
+    Ok(BridgeTokenDisplay {
+        token_id: token_id.to_owned(),
+        token_path: token_path.to_owned(),
+        expires_at_label,
+        profile_id: profile_id.trim().to_owned(),
+    })
+}
+
 #[derive(Debug, Clone)]
 struct SettingsUiState {
     forge_ref_draft: String,
     forge_command: Option<String>,
     forge_error: Option<String>,
+    bridge_profile_draft: String,
+    bridge_ttl_secs: Option<u32>,
+    bridge_req_seq: u64,
+    bridge_state: BridgeTokenUiState,
     model_role_draft: String,
     model_model_draft: String,
     model_require_approval: bool,
     model_min_quota_pct: Option<u32>,
+    model_policy_req_seq: u64,
     model_policy_error: Option<String>,
     model_policy_notice: Option<String>,
 }
@@ -417,10 +508,15 @@ impl Default for SettingsUiState {
             forge_ref_draft: String::new(),
             forge_command: None,
             forge_error: None,
+            bridge_profile_draft: "default".to_owned(),
+            bridge_ttl_secs: None,
+            bridge_req_seq: 0,
+            bridge_state: BridgeTokenUiState::Idle,
             model_role_draft: String::new(),
             model_model_draft: String::new(),
             model_require_approval: true,
             model_min_quota_pct: None,
+            model_policy_req_seq: 0,
             model_policy_error: None,
             model_policy_notice: None,
         }
@@ -428,6 +524,277 @@ impl Default for SettingsUiState {
 }
 
 impl Global for SettingsUiState {}
+
+pub fn bridge_token_ui_state(cx: &App) -> BridgeTokenUiState {
+    cx.try_global::<SettingsUiState>()
+        .map(|ui| ui.bridge_state.clone())
+        .unwrap_or_default()
+}
+
+pub fn reset_bridge_token_ui_state(cx: &mut App) {
+    let ui = cx.default_global::<SettingsUiState>();
+    ui.bridge_req_seq = ui.bridge_req_seq.wrapping_add(1);
+    ui.bridge_state = BridgeTokenUiState::Idle;
+    ui.bridge_profile_draft = "default".to_owned();
+    ui.bridge_ttl_secs = None;
+}
+
+pub fn trigger_mint_bridge_token(
+    session: &DesktopSession,
+    profile_id: &str,
+    ttl_secs: Option<u32>,
+    cx: &mut Context<DesktopSession>,
+) {
+    let profile = profile_id.trim().to_owned();
+    let seq = {
+        let ui = cx.default_global::<SettingsUiState>();
+        ui.bridge_req_seq = ui.bridge_req_seq.wrapping_add(1);
+        let seq = ui.bridge_req_seq;
+        ui.bridge_state = BridgeTokenUiState::Minting {
+            request_seq: seq,
+            profile_id: profile.clone(),
+        };
+        seq
+    };
+    let rpc = session.mint_bridge_token(&profile, ttl_secs);
+    let handle = session.rt.spawn(rpc);
+    cx.spawn(async move |this, cx| {
+        let outcome = handle.await;
+        this.update(cx, |_, cx| {
+            let ui = cx.default_global::<SettingsUiState>();
+            if ui.bridge_req_seq != seq {
+                return;
+            }
+            match outcome {
+                Ok(Ok(response)) => match format_bridge_token_response(&profile, &response) {
+                    Ok(display) => ui.bridge_state = BridgeTokenUiState::Minted(display),
+                    Err(err) => ui.bridge_state = BridgeTokenUiState::Error(err),
+                },
+                Ok(Err(err)) => {
+                    ui.bridge_state = BridgeTokenUiState::Error(format!("mint bridge token: {err}"))
+                }
+                Err(join) => {
+                    ui.bridge_state =
+                        BridgeTokenUiState::Error(format!("mint bridge token: {join}"))
+                }
+            }
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+    cx.notify();
+}
+
+pub fn trigger_revoke_bridge_token(
+    session: &mut DesktopSession,
+    token_id: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    let token_id_owned = token_id.trim().to_owned();
+    let seq = {
+        let ui = cx.default_global::<SettingsUiState>();
+        ui.bridge_req_seq = ui.bridge_req_seq.wrapping_add(1);
+        ui.bridge_req_seq
+    };
+    let rpc = session.store.revoke_bridge_token(&token_id_owned);
+    let handle = session.rt.spawn(rpc);
+    cx.spawn(async move |this, cx| {
+        let outcome = handle.await;
+        this.update(cx, |session, cx| {
+            let stale = cx.default_global::<SettingsUiState>().bridge_req_seq != seq;
+            if stale {
+                return;
+            }
+            match outcome {
+                Ok(Ok(receipt)) => match classify_receipt("revoke bridge token", &receipt) {
+                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                        cx.default_global::<SettingsUiState>().bridge_state =
+                            BridgeTokenUiState::Revoked {
+                                token_id: token_id_owned,
+                            };
+                        session.refresh_tab_bindings(cx);
+                    }
+                    ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                        cx.default_global::<SettingsUiState>().bridge_state =
+                            BridgeTokenUiState::Error(message);
+                    }
+                },
+                Ok(Err(err)) => {
+                    cx.default_global::<SettingsUiState>().bridge_state =
+                        BridgeTokenUiState::Error(format!("revoke bridge token: {err}"));
+                }
+                Err(join) => {
+                    cx.default_global::<SettingsUiState>().bridge_state =
+                        BridgeTokenUiState::Error(format!("revoke bridge token: {join}"));
+                }
+            }
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+    cx.notify();
+}
+
+pub fn set_model_policy_editor_draft_for_test(
+    role_key: &str,
+    model_key: &str,
+    require_owner_approval: bool,
+    min_remaining_quota_pct: Option<u32>,
+    cx: &mut App,
+) {
+    let ui = cx.default_global::<SettingsUiState>();
+    ui.model_role_draft = role_key.to_owned();
+    ui.model_model_draft = model_key.to_owned();
+    ui.model_require_approval = require_owner_approval;
+    ui.model_min_quota_pct = min_remaining_quota_pct;
+    ui.model_policy_error = None;
+    ui.model_policy_notice = None;
+}
+
+pub fn model_policy_editor_feedback(cx: &App) -> (Option<String>, Option<String>) {
+    cx.try_global::<SettingsUiState>()
+        .map(|ui| {
+            (
+                ui.model_policy_notice.clone(),
+                ui.model_policy_error.clone(),
+            )
+        })
+        .unwrap_or((None, None))
+}
+
+fn dispatch_model_policy_update(
+    session: &mut DesktopSession,
+    policy: v1::ModelApprovalPolicy,
+    pending_notice: String,
+    success_notice: String,
+    cx: &mut Context<DesktopSession>,
+) {
+    let (role_key, model_key) = (policy.role_key.clone(), policy.model_key.clone());
+    let seq = {
+        let ui = cx.default_global::<SettingsUiState>();
+        ui.model_policy_req_seq = ui.model_policy_req_seq.wrapping_add(1);
+        let seq = ui.model_policy_req_seq;
+        ui.model_policy_error = None;
+        ui.model_policy_notice = Some(pending_notice);
+        seq
+    };
+    let rpc = session.store.set_model_approval_policy(policy);
+    let handle = session.rt.spawn(rpc);
+    cx.spawn(async move |this, cx| {
+        let outcome = handle.await;
+        this.update(cx, |session, cx| {
+            if cx.default_global::<SettingsUiState>().model_policy_req_seq != seq {
+                return;
+            }
+            match outcome {
+                Ok(Ok(receipt)) => match classify_receipt("model approval policy", &receipt) {
+                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                        {
+                            let ui = cx.default_global::<SettingsUiState>();
+                            ui.model_policy_error = None;
+                            ui.model_policy_notice = Some(success_notice);
+                        }
+                        session.last_error = None;
+                        session.refresh_model_approval_policy(&role_key, &model_key, cx);
+                    }
+                    ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                        let ui = cx.default_global::<SettingsUiState>();
+                        ui.model_policy_notice = None;
+                        ui.model_policy_error = Some(message);
+                    }
+                },
+                Ok(Err(error)) => {
+                    let ui = cx.default_global::<SettingsUiState>();
+                    ui.model_policy_notice = None;
+                    ui.model_policy_error = Some(format!("model approval policy: {error}"));
+                }
+                Err(join) => {
+                    let ui = cx.default_global::<SettingsUiState>();
+                    ui.model_policy_notice = None;
+                    ui.model_policy_error = Some(format!("model approval policy: {join}"));
+                }
+            }
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+    cx.notify();
+}
+
+pub fn reset_model_policy_editor_to_strict(
+    session: &mut DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> Result<v1::ModelApprovalPolicy, String> {
+    let (role, model) = {
+        let ui = cx.default_global::<SettingsUiState>();
+        ui.model_require_approval = true;
+        ui.model_min_quota_pct = None;
+        (
+            ui.model_role_draft.trim().to_owned(),
+            ui.model_model_draft.trim().to_owned(),
+        )
+    };
+    let loaded = session
+        .model_approval_policy(&role, &model)
+        .map(|p| p.policy_revision)
+        .unwrap_or(0);
+    let draft = ModelPolicyDraft {
+        role_key: role,
+        model_key: model,
+        require_owner_approval: true,
+        min_remaining_quota_pct: None,
+        policy_revision: loaded.max(1),
+    };
+    match build_model_approval_policy(&draft) {
+        Ok(policy) => {
+            let pending = format!(
+                "Resetting {} · {} to strict policy — awaiting daemon confirmation",
+                policy.role_key, policy.model_key
+            );
+            let done = format!(
+                "Reset {} · {} to strict policy",
+                policy.role_key, policy.model_key
+            );
+            dispatch_model_policy_update(session, policy.clone(), pending, done, cx);
+            Ok(policy)
+        }
+        Err(error) => {
+            let ui = cx.default_global::<SettingsUiState>();
+            ui.model_policy_notice = None;
+            ui.model_policy_error = Some(error.clone());
+            cx.notify();
+            Err(error)
+        }
+    }
+}
+
+fn bridge_profile_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
+    let mut cfg = TextInputConfig::single_line("Profile ID (e.g. default)");
+    cfg.monospace = true;
+    cfg.font_size = theme::size::MONO_LOG;
+    cfg.line_height = theme::size::MONO_LOG_LINE;
+    let input = input_for(SETTINGS_BRIDGE_PROFILE_KEY, cfg, cx);
+    let id = input.entity_id();
+    let is_new = subscribed_inputs().lock().insert(id);
+    if is_new {
+        let initial = cx
+            .try_global::<SettingsUiState>()
+            .map(|ui| ui.bridge_profile_draft.clone())
+            .unwrap_or_else(|| "default".to_owned());
+        input.update(cx, |field, cx| field.sync_external(&initial, cx));
+        cx.subscribe(&input, |_, _entity, event, cx| {
+            if let TextInputEvent::Change(next) = event {
+                cx.default_global::<SettingsUiState>().bridge_profile_draft = next.clone();
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+    input
+}
 
 fn forge_ref_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
     let mut cfg = TextInputConfig::single_line("env:GH_TOKEN or file:/abs/path");
@@ -604,7 +971,7 @@ fn active_default_route_summary(session: &DesktopSession) -> String {
             return view.display_full;
         }
     }
-    "Claude · Sonnet · Default pool".to_owned()
+    "No default route configured".to_owned()
 }
 
 pub fn render_settings(
@@ -1833,6 +2200,7 @@ fn render_remote_tab(session: &DesktopSession, bump: f32, cx: &mut Context<Deskt
         );
 
     let forge_card = render_forge_credentials_card(session, bump, cx);
+    let bridge_card = render_browser_bridge_card(session, bump, cx);
 
     div()
         .flex()
@@ -1862,6 +2230,253 @@ fn render_remote_tab(session: &DesktopSession, bump: f32, cx: &mut Context<Deskt
                 .child(components::section_label("GITHUB FORGE CREDENTIALS"))
                 .child(forge_card),
         )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(components::section_label(
+                    "BROWSER EXTENSION & NATIVE BRIDGE",
+                ))
+                .child(bridge_card),
+        )
+}
+
+fn render_browser_bridge_card(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let ui = cx.default_global::<SettingsUiState>().clone();
+    let profile_input = bridge_profile_input(cx);
+    let bound_tabs = session.snapshot.tab_bindings.len();
+    let is_minting = matches!(ui.bridge_state, BridgeTokenUiState::Minting { .. });
+    let has_minted = matches!(ui.bridge_state, BridgeTokenUiState::Minted(_));
+
+    let ttl_chips = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .children(BRIDGE_TTL_PRESETS.into_iter().map(|(ttl, label)| {
+            let active = ui.bridge_ttl_secs == ttl;
+            toggle_chip(label, active)
+                .id(SharedString::from(format!("settings-bridge-ttl-{label}")))
+                .cursor_pointer()
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.default_global::<SettingsUiState>().bridge_ttl_secs = ttl;
+                    cx.notify();
+                }))
+        }));
+
+    let mint_button: AnyElement = if is_minting {
+        components::disabled_cta(
+            "settings-bridge-mint",
+            "Minting…",
+            "Waiting for daemon to mint bridge token",
+        )
+        .into_any_element()
+    } else {
+        let label = if has_minted {
+            "Rotate Bridge Token"
+        } else {
+            "Mint Bridge Token"
+        };
+        components::primary_button("settings-bridge-mint", label)
+            .h(px(26.0))
+            .px(px(10.0))
+            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                let (profile, ttl) = {
+                    let ui = cx.default_global::<SettingsUiState>();
+                    (ui.bridge_profile_draft.clone(), ui.bridge_ttl_secs)
+                };
+                trigger_mint_bridge_token(s, &profile, ttl, cx);
+            }))
+            .into_any_element()
+    };
+
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(mint_button);
+
+    if let BridgeTokenUiState::Minted(ref display) = ui.bridge_state {
+        let revoke_id = display.token_id.clone();
+        actions = actions.child(
+            components::secondary_button("settings-bridge-revoke", "Revoke token")
+                .h(px(26.0))
+                .px(px(10.0))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    trigger_revoke_bridge_token(s, &revoke_id, cx);
+                })),
+        );
+    }
+
+    let badge_text = match &ui.bridge_state {
+        BridgeTokenUiState::Idle => "Not minted",
+        BridgeTokenUiState::Minting { .. } => "Minting…",
+        BridgeTokenUiState::Minted(_) => "Token active",
+        BridgeTokenUiState::Revoked { .. } => "Revoked",
+        BridgeTokenUiState::Error(_) => "Error",
+    };
+
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .rounded(px(10.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(14.0))
+                .py(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .min_w(px(0.0))
+                        .child(components::title(
+                            theme::size::CHROME + bump,
+                            "Browser extension pairing",
+                        ))
+                        .child(components::metadata(
+                            theme::size::CHROME_SMALL + bump,
+                            "Mint or rotate a host-stored native bridge token for browser tab pairing. Secret bearer tokens never enter desktop UI.",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_none()
+                        .gap(px(5.0))
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .rounded_full()
+                        .bg(theme::RAISED)
+                        .border_1()
+                        .border_color(theme::CARD_EDGE)
+                        .child(components::text(
+                            theme::size::TRAY_LABEL + bump,
+                            theme::MUTED,
+                            badge_text,
+                        )),
+                ),
+        )
+        .child(components::hairline_h())
+        .child(info_row(
+            "Bound browser tabs",
+            format!("{bound_tabs} active"),
+            bump,
+        ))
+        .child(components::hairline_h())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .px(px(14.0))
+                .py(px(11.0))
+                .child(components::section_label("BROWSER PROFILE ID"))
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(7.0))
+                        .bg(theme::RAISED)
+                        .border_1()
+                        .border_color(theme::CARD_EDGE)
+                        .child(profile_input),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(components::metadata(
+                            theme::size::CHROME_SMALL + bump,
+                            "Token TTL",
+                        ))
+                        .child(ttl_chips),
+                )
+                .child(actions),
+        );
+
+    match &ui.bridge_state {
+        BridgeTokenUiState::Idle => {}
+        BridgeTokenUiState::Minting { profile_id, .. } => {
+            card = card.child(components::hairline_h()).child(
+                div()
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .bg(theme::STATUS_WARN)
+                    .child(components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::RECONNECT,
+                        format!("Minting bridge token for {profile_id}…"),
+                    )),
+            );
+        }
+        BridgeTokenUiState::Minted(display) => {
+            card = card
+                .child(components::hairline_h())
+                .child(info_row("Token ID", display.token_id.clone(), bump))
+                .child(components::hairline_h())
+                .child(info_row("Token path", display.token_path.clone(), bump))
+                .child(components::hairline_h())
+                .child(info_row("Expires", display.expires_at_label.clone(), bump))
+                .child(components::hairline_h())
+                .child(info_row("Profile", display.profile_id.clone(), bump))
+                .child(components::hairline_h())
+                .child(div().px(px(14.0)).py(px(9.0)).child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    "The bearer token is stored only in the host file above (0600) and is never displayed here.",
+                )));
+        }
+        BridgeTokenUiState::Revoked { token_id } => {
+            card =
+                card.child(components::hairline_h())
+                    .child(div().px(px(14.0)).py(px(9.0)).child(components::metadata(
+                        theme::size::CHROME_SMALL + bump,
+                        format!("Revoked bridge token {token_id}. Mint a new token to re-pair."),
+                    )));
+        }
+        BridgeTokenUiState::Error(err) => {
+            card = card.child(components::hairline_h()).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .bg(theme::STATUS_RED)
+                    .child(components::icon("circle-x", 13.0, theme::DANGER))
+                    .child(components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::DANGER,
+                        err.clone(),
+                    )),
+            );
+        }
+    }
+
+    card
 }
 
 fn render_forge_credentials_card(
@@ -2409,15 +3024,15 @@ fn render_model_approval_policies_section(
             };
             match build_model_approval_policy(&draft) {
                 Ok(policy) => {
-                    {
-                        let ui = cx.default_global::<SettingsUiState>();
-                        ui.model_policy_error = None;
-                        ui.model_policy_notice = Some(format!(
-                            "Submitted policy update for {} · {} — awaiting daemon confirmation",
-                            policy.role_key, policy.model_key
-                        ));
-                    }
-                    s.set_model_approval_policy(policy, cx);
+                    let pending = format!(
+                        "Saving policy for {} · {} — awaiting daemon confirmation",
+                        policy.role_key, policy.model_key
+                    );
+                    let done = format!(
+                        "Saved policy for {} · {}",
+                        policy.role_key, policy.model_key
+                    );
+                    dispatch_model_policy_update(s, policy, pending, done, cx);
                 }
                 Err(error) => {
                     let ui = cx.default_global::<SettingsUiState>();
@@ -2430,14 +3045,8 @@ fn render_model_approval_policies_section(
     let reset_btn = components::secondary_button("model-policy-reset-form", "Reset to strict")
         .h(px(28.0))
         .px(px(12.0))
-        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-            let ui = cx.default_global::<SettingsUiState>();
-            ui.model_require_approval = true;
-            ui.model_min_quota_pct = None;
-            ui.model_policy_error = None;
-            ui.model_policy_notice =
-                Some("Submitted strict reset — awaiting daemon confirmation".to_owned());
-            cx.notify();
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+            let _ = reset_model_policy_editor_to_strict(s, cx);
         }));
     let refresh_btn = components::secondary_button("model-policy-refresh", "Refresh")
         .h(px(28.0))

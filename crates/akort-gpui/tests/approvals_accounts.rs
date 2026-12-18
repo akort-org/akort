@@ -17,17 +17,26 @@ use akort_gpui::views::needs_you::{
     resolved_model_approvals, visible_slice_len,
 };
 use akort_gpui::views::routing::{
-    AddSourceDraft, COOLDOWN_TICK_INTERVAL, build_new_account_source, build_unified_account_row,
+    AddSourceDraft, AddSourceSubmissionState, COOLDOWN_TICK_INTERVAL, LocalLoginUiState,
+    add_source_submission_state, build_mcp_server_rows, build_new_account_source,
+    build_route_history_rows, build_unified_account_row, cached_mcp_servers_for_session,
     cooldown_remaining_secs, ensure_cooldown_ticker, format_cooldown_countdown,
-    move_source_by_delta, reorder_source_ids, reset_cooldown_ticker_for_test,
+    hydrate_role_fallback_chain, move_source_by_delta, reorder_source_ids,
+    reset_add_source_submission_state, reset_cooldown_ticker_for_test,
+    reset_local_login_state_for_test, reset_mcp_cache_for_test, resolve_local_login_state,
     rows_have_active_countdown, set_add_source_panel_open, set_selected_harness,
-    should_advance_cooldown_tick, unified_account_rows_for_harness,
+    should_advance_cooldown_tick, submit_add_account_source, trigger_local_account_login,
+    unified_account_rows_for_harness,
 };
 use akort_gpui::views::settings::{
-    FORGE_VAULT_MANAGED_BADGE, ForgeCredentialSourceView, ForgeCredentialStatusView,
-    ModelPolicyDraft, UpdatePolicyPatch, build_model_approval_policy, build_updated_policy,
-    forge_ref_cli_command, format_forge_cli_command, parse_forge_credential_ref,
-    redact_forge_display, strict_default_model_policy, update_banner_summary,
+    BridgeTokenUiState, FORGE_VAULT_MANAGED_BADGE, ForgeCredentialSourceView,
+    ForgeCredentialStatusView, ModelPolicyDraft, UpdatePolicyPatch, bridge_token_ui_state,
+    build_model_approval_policy, build_updated_policy, forge_ref_cli_command,
+    format_bridge_token_response, format_forge_cli_command, model_policy_editor_feedback,
+    parse_forge_credential_ref, redact_forge_display, reset_bridge_token_ui_state,
+    reset_model_policy_editor_to_strict, set_model_policy_editor_draft_for_test,
+    strict_default_model_policy, trigger_mint_bridge_token, trigger_revoke_bridge_token,
+    update_banner_summary,
 };
 use akort_gpui::{RootView, v1 as gpui_v1};
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
@@ -1590,4 +1599,553 @@ fn needs_you_reverse_state_list_capping_bounds_default_render() {
     );
     assert_eq!(visible_slice_len(4, false, MAX_VISIBLE_REVERSE_ITEMS), 4);
     assert_eq!(visible_slice_len(0, false, MAX_VISIBLE_REVERSE_ITEMS), 0);
+}
+
+#[test]
+fn routing_purges_fake_handoffs_mcp_servers_and_default_chains_on_empty_store() {
+    let empty = StoreSnapshot::default();
+    assert!(build_route_history_rows(&empty, None).is_empty());
+    assert!(build_route_history_rows(&empty, Some("codex")).is_empty());
+    assert!(build_mcp_server_rows(&[]).is_empty());
+    assert!(hydrate_role_fallback_chain(&empty, "implementer").is_empty());
+    assert!(hydrate_role_fallback_chain(&empty, "reviewer").is_empty());
+
+    let mut accounts = BTreeMap::new();
+    accounts.insert(
+        "acct-alpha".to_owned(),
+        v1::Account {
+            r#ref: account_ref("acct-alpha"),
+            harness_key: "codex".to_owned(),
+            label: "Alpha".to_owned(),
+            ..Default::default()
+        },
+    );
+    accounts.insert(
+        "acct-beta".to_owned(),
+        v1::Account {
+            r#ref: account_ref("acct-beta"),
+            harness_key: "codex".to_owned(),
+            label: "Beta".to_owned(),
+            ..Default::default()
+        },
+    );
+    let mut agents = BTreeMap::new();
+    agents.insert(
+        "agent-worker-1".to_owned(),
+        v1::Agent {
+            r#ref: Some(v1::Ref {
+                kind: "agent".to_owned(),
+                id: "agent-worker-1".to_owned(),
+                revision: 1,
+                environment_id: ENV_LOCAL.to_owned(),
+            }),
+            title: "Worker One".to_owned(),
+            ..Default::default()
+        },
+    );
+    let mut route_events = BTreeMap::new();
+    let mut ev = v1::RouteEvent {
+        r#ref: Some(v1::Ref {
+            kind: "route_event".to_owned(),
+            id: "ev-live-1".to_owned(),
+            revision: 1,
+            environment_id: ENV_LOCAL.to_owned(),
+        }),
+        agent_id: "agent-worker-1".to_owned(),
+        kind: Some(v1::RouteEventKind::Rollover as i32),
+        from_account_key: "acct-alpha".to_owned(),
+        to_account_key: "acct-beta".to_owned(),
+        reason_code: "quota_5h".to_owned(),
+        ..Default::default()
+    };
+    ev.occurred_at.get_or_insert_default().seconds = 1_760_000_000;
+    route_events.insert("ev-live-1".to_owned(), ev);
+
+    let custom_primary = v1::RouteTarget {
+        environment_id: ENV_LOCAL.to_owned(),
+        harness_key: "opencode".to_owned(),
+        model_key: "custom-model".to_owned(),
+        pool_key: "pool-custom".to_owned(),
+        effort_key: None,
+        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+    };
+    let mut policies = BTreeMap::new();
+    policies.insert(
+        "policy-pool-default".to_owned(),
+        v1::FallbackPolicy {
+            r#ref: Some(v1::Ref {
+                kind: "policy".to_owned(),
+                id: "policy-pool-default".to_owned(),
+                revision: 2,
+                environment_id: ENV_LOCAL.to_owned(),
+            }),
+            scope: Some(v1::fallback_policy::Scope::PoolKey(
+                "pool-custom".to_owned(),
+            )),
+            primary: Some(custom_primary.clone()),
+            ..Default::default()
+        },
+    );
+    let live_snap = StoreSnapshot {
+        accounts: Arc::new(accounts),
+        agents: Arc::new(agents),
+        route_events: Arc::new(route_events),
+        policies: Arc::new(policies),
+        ..Default::default()
+    };
+
+    let history = build_route_history_rows(&live_snap, Some("codex"));
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].event_id, "ev-live-1");
+    assert_eq!(history[0].agent_id, "agent-worker-1");
+    assert!(history[0].summary.contains("Worker One"));
+    assert!(history[0].summary.contains("Alpha"));
+    assert!(history[0].summary.contains("Beta"));
+    assert!(!history[0].summary.contains("Studio hit"));
+    assert!(!history[0].timestamp_label.contains("10:42"));
+    assert!(build_route_history_rows(&live_snap, Some("claude")).is_empty());
+
+    let hydrated = hydrate_role_fallback_chain(&live_snap, "implementer");
+    assert_eq!(hydrated, vec![custom_primary]);
+
+    let mcp_rows = build_mcp_server_rows(&[
+        v1::McpServer {
+            server_key: "github".to_owned(),
+            label: "GitHub".to_owned(),
+            transport_key: "stdio".to_owned(),
+            state: Some(v1::McpServerState::Enabled as i32),
+            tool_count: 12,
+            ..Default::default()
+        },
+        v1::McpServer {
+            server_key: "linear".to_owned(),
+            label: "Linear".to_owned(),
+            transport_key: "http".to_owned(),
+            state: Some(v1::McpServerState::Disabled as i32),
+            tool_count: 4,
+            ..Default::default()
+        },
+    ]);
+    assert_eq!(mcp_rows.len(), 2);
+    assert_eq!(mcp_rows[0].server_key, "github");
+    assert_eq!(mcp_rows[0].state_label, "Enabled");
+    assert_eq!(mcp_rows[1].server_key, "linear");
+    assert_eq!(mcp_rows[1].state_label, "Disabled");
+}
+
+#[test]
+fn forge_cli_command_shell_quotes_paths_with_spaces_and_metacharacters() {
+    assert_eq!(
+        forge_ref_cli_command("file:/run/secrets/gh").as_deref(),
+        Ok("akortd --forge-token github=file:/run/secrets/gh")
+    );
+    assert_eq!(
+        forge_ref_cli_command("file:/Users/alice/My Secrets/gh token").as_deref(),
+        Ok("akortd --forge-token 'github=file:/Users/alice/My Secrets/gh token'")
+    );
+    assert_eq!(
+        forge_ref_cli_command("file:/tmp/a'b$(whoami);rm -rf /").as_deref(),
+        Ok("akortd --forge-token 'github=file:/tmp/a'\\''b$(whoami);rm -rf /'")
+    );
+    assert_eq!(
+        format_forge_cli_command(&ForgeCredentialSourceView::File(
+            "/var/run/secret$1`id`".to_owned()
+        ))
+        .as_deref(),
+        Some("akortd --forge-token 'github=file:/var/run/secret$1`id`'")
+    );
+}
+
+#[test]
+fn bridge_token_formatter_shows_non_secret_metadata_and_handles_rejected_receipts() {
+    let mut response = v1::MintBridgeTokenResponse {
+        token_id: "btok-42".to_owned(),
+        token_path: "/state/bridge.token".to_owned(),
+        expires_at: None,
+        receipt: Some(v1::Receipt {
+            phase: Some(v1::ReceiptPhase::Completed as i32),
+            ..Default::default()
+        }),
+    };
+    response.expires_at.get_or_insert_default().seconds = 1_760_000_000;
+    let display = format_bridge_token_response("profile-1", &response).expect("valid display");
+    assert_eq!(display.token_id, "btok-42");
+    assert_eq!(display.token_path, "/state/bridge.token");
+    assert_eq!(display.profile_id, "profile-1");
+    assert!(display.expires_at_label.contains("UTC"));
+
+    let rejected = v1::MintBridgeTokenResponse {
+        token_id: String::new(),
+        token_path: String::new(),
+        expires_at: None,
+        receipt: Some(v1::Receipt {
+            phase: Some(v1::ReceiptPhase::Rejected as i32),
+            issue: Some(v1::Issue {
+                code: Some(v1::IssueCode::PermissionDenied as i32),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    let err = format_bridge_token_response("profile-1", &rejected).expect_err("rejected receipt");
+    assert!(err.contains("permission denied"), "unexpected error: {err}");
+}
+
+#[gpui::test]
+fn shadow_routing_renders_live_mcp_servers_and_empty_states_without_fakes(cx: &mut TestAppContext) {
+    let mut h = open_harness(cx);
+    let session_id = h.session.entity_id();
+    reset_mcp_cache_for_test(session_id);
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.open_management(Some(ManagementView::Routing(RoutingTab::Mcp)), cx);
+    });
+    h.settle_session(cx, "live mcp servers fetched", |_| {
+        cached_mcp_servers_for_session(session_id).is_some_and(|rows| !rows.is_empty())
+    });
+    let rows = cached_mcp_servers_for_session(session_id).expect("cached mcp servers");
+    let keys: Vec<&str> = rows.iter().map(|r| r.server_key.as_str()).collect();
+    assert!(keys.contains(&"github"), "keys: {keys:?}");
+    assert!(keys.contains(&"linear"), "keys: {keys:?}");
+    for fake in [
+        "Route fixtures",
+        "Design library",
+        "Release notes",
+        "Old search",
+    ] {
+        assert!(
+            rows.iter().all(|r| r.label != fake),
+            "fake MCP server leaked: {fake}"
+        );
+    }
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.snapshot = Arc::new(StoreSnapshot::default());
+        s.open_management(Some(ManagementView::Routing(RoutingTab::Pools)), cx);
+    });
+    h.vcx.run_until_parked();
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.open_management(Some(ManagementView::Routing(RoutingTab::Roles)), cx);
+    });
+    h.vcx.run_until_parked();
+    reset_mcp_cache_for_test(session_id);
+}
+
+#[gpui::test]
+fn shadow_local_account_login_dispatches_rpc_surfaces_status_and_errors_honestly(
+    cx: &mut TestAppContext,
+) {
+    let mut h = open_harness(cx);
+    let session_id = h.session.entity_id();
+    reset_local_login_state_for_test(session_id);
+    let local = build_new_account_source(&valid_local_draft("src-cli-local", "local-up"), 0)
+        .expect("local source");
+    let proxy = build_new_account_source(&valid_cliproxy_draft("src-cli-proxy", "proxy-up"), 1)
+        .expect("proxy source");
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.add_account_source(local, cx);
+        s.add_account_source(proxy, cx);
+    });
+    h.settle_session(cx, "local and proxy sources visible", |s| {
+        s.account_sources_for_harness("claude").len() == 2
+    });
+    let accounts_before = h
+        .session
+        .read_with(&h.vcx, |s, _| s.snapshot.accounts.len());
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.last_error = Some("unbind tab: unrelated error".to_owned());
+        trigger_local_account_login(s, "src-cli-local", "claude", None, None, cx);
+    });
+    assert!(matches!(
+        h.session
+            .read_with(&h.vcx, |s, _| resolve_local_login_state(session_id, s)),
+        LocalLoginUiState::Launching { .. }
+    ));
+    h.settle_session(cx, "local login launched for existing source", |s| {
+        matches!(
+            resolve_local_login_state(session_id, s),
+            LocalLoginUiState::Launched { .. }
+        )
+    });
+    match h
+        .session
+        .read_with(&h.vcx, |s, _| resolve_local_login_state(session_id, s))
+    {
+        LocalLoginUiState::Launched {
+            session_id: login_session_id,
+            ..
+        } => {
+            assert!(
+                login_session_id.starts_with("local-login-"),
+                "unexpected session_id: {login_session_id}"
+            );
+        }
+        other => panic!("expected Launched, got {other:?}"),
+    }
+    assert_eq!(
+        h.session
+            .read_with(&h.vcx, |s, _| s.snapshot.accounts.len()),
+        accounts_before,
+        "launching CLI login must never fabricate a logged-in account"
+    );
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_local_account_login(s, "", "codex", Some("work".to_owned()), None, cx);
+    });
+    h.settle_session(cx, "new local login launched by provider", |s| {
+        matches!(
+            resolve_local_login_state(session_id, s),
+            LocalLoginUiState::Launched { .. }
+        )
+    });
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_local_account_login(s, "src-cli-proxy", "claude", None, None, cx);
+    });
+    h.settle_session(cx, "non-local source login rejected", |s| {
+        matches!(
+            resolve_local_login_state(session_id, s),
+            LocalLoginUiState::Failed { .. }
+        )
+    });
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_local_account_login(s, "", "invalid-provider", None, None, cx);
+    });
+    h.settle_session(cx, "invalid provider login rejected", |s| {
+        matches!(
+            resolve_local_login_state(session_id, s),
+            LocalLoginUiState::Failed { .. }
+        )
+    });
+    reset_local_login_state_for_test(session_id);
+}
+
+#[gpui::test]
+fn shadow_settings_bridge_token_mints_rotates_and_handles_errors_without_secrets(
+    cx: &mut TestAppContext,
+) {
+    let mut h = open_harness(cx);
+    h.vcx.update(|_, cx| reset_bridge_token_ui_state(cx));
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.set_settings_open(true, cx);
+        s.set_settings_tab(SettingsTab::Remote, cx);
+    });
+    h.vcx.run_until_parked();
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_mint_bridge_token(s, "profile-browser", Some(3600), cx);
+    });
+    assert!(matches!(
+        h.vcx.read(bridge_token_ui_state),
+        BridgeTokenUiState::Minting { .. }
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let first = loop {
+        if let BridgeTokenUiState::Minted(display) = h.vcx.read(bridge_token_ui_state) {
+            break display;
+        }
+        assert!(Instant::now() < deadline, "timed out minting bridge token");
+        h.drive_rt(cx);
+    };
+    assert!(first.token_id.starts_with("btok-"), "{}", first.token_id);
+    assert_eq!(first.token_path, "/state/bridge.token");
+    assert_eq!(first.profile_id, "profile-browser");
+    assert!(first.expires_at_label.contains("UTC"));
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_mint_bridge_token(s, "profile-browser", Some(7200), cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let rotated = loop {
+        if let BridgeTokenUiState::Minted(display) = h.vcx.read(bridge_token_ui_state)
+            && display.token_id != first.token_id
+        {
+            break display;
+        }
+        assert!(Instant::now() < deadline, "timed out rotating bridge token");
+        h.drive_rt(cx);
+    };
+    assert_ne!(rotated.token_id, first.token_id);
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_revoke_bridge_token(s, &rotated.token_id, cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let BridgeTokenUiState::Revoked { token_id } = h.vcx.read(bridge_token_ui_state) {
+            assert_eq!(token_id, rotated.token_id);
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out revoking bridge token");
+        h.drive_rt(cx);
+    }
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_mint_bridge_token(s, "bad:profile", Some(60), cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let bad_profile_err = loop {
+        if let BridgeTokenUiState::Error(err) = h.vcx.read(bridge_token_ui_state) {
+            break err;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for bad profile error"
+        );
+        h.drive_rt(cx);
+    };
+    assert!(bad_profile_err.contains("profile_id"), "{bad_profile_err}");
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_mint_bridge_token(s, "profile-browser", Some(0), cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let bad_ttl_err = loop {
+        if let BridgeTokenUiState::Error(err) = h.vcx.read(bridge_token_ui_state) {
+            break err;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for bad ttl error"
+        );
+        h.drive_rt(cx);
+    };
+    assert!(bad_ttl_err.contains("ttl_secs"), "{bad_ttl_err}");
+    h.vcx.update(|_, cx| reset_bridge_token_ui_state(cx));
+}
+
+#[gpui::test]
+fn shadow_settings_reset_to_strict_dispatches_real_policy_and_rejects_empty_draft(
+    cx: &mut TestAppContext,
+) {
+    let mut h = open_harness(cx);
+    h.vcx.update(|_, cx| {
+        set_model_policy_editor_draft_for_test("", "", false, Some(25), cx);
+    });
+    let empty_res = h.session.update(&mut h.vcx, |s, cx| {
+        reset_model_policy_editor_to_strict(s, cx)
+    });
+    assert!(empty_res.is_err());
+    let (notice, err) = h.vcx.read(model_policy_editor_feedback);
+    assert_eq!(
+        notice, None,
+        "must never claim submission when nothing was sent"
+    );
+    assert!(err.is_some());
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.set_model_approval_policy(
+            gpui_v1::ModelApprovalPolicy {
+                role_key: "builder".to_owned(),
+                model_key: "gpt-6.3-astra".to_owned(),
+                require_owner_approval: false,
+                min_remaining_quota_pct: Some(20),
+                policy_revision: 1,
+            },
+            cx,
+        );
+    });
+    h.settle_session(cx, "permissive policy stored", |s| {
+        s.model_approval_policy("builder", "gpt-6.3-astra")
+            .is_some_and(|p| !p.require_owner_approval && p.min_remaining_quota_pct == Some(20))
+    });
+
+    h.vcx.update(|_, cx| {
+        set_model_policy_editor_draft_for_test("builder", "gpt-6.3-astra", false, Some(20), cx);
+    });
+    let dispatched = h
+        .session
+        .update(&mut h.vcx, |s, cx| {
+            reset_model_policy_editor_to_strict(s, cx)
+        })
+        .expect("reset to strict dispatches policy");
+    assert!(dispatched.require_owner_approval);
+    assert_eq!(dispatched.min_remaining_quota_pct, None);
+
+    h.settle_session(cx, "strict policy confirmed by daemon", |s| {
+        s.model_approval_policy("builder", "gpt-6.3-astra")
+            .is_some_and(|p| p.require_owner_approval && p.min_remaining_quota_pct.is_none())
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (notice, err) = h.vcx.read(model_policy_editor_feedback);
+        if err.is_none()
+            && notice
+                .as_deref()
+                .is_some_and(|n| !n.contains("awaiting daemon confirmation"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out resolving strict reset notice"
+        );
+        h.drive_rt(cx);
+    }
+}
+
+#[gpui::test]
+fn shadow_add_source_notice_resolves_and_does_not_borrow_unrelated_session_error(
+    cx: &mut TestAppContext,
+) {
+    let mut h = open_harness(cx);
+    let session_id = h.session.entity_id();
+    reset_add_source_submission_state(session_id);
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.last_error = Some("unbind tab: unrelated error".to_owned());
+        submit_add_account_source(s, valid_local_draft("src-f876-ok", "f876-up"), 0, cx);
+    });
+    assert!(matches!(
+        add_source_submission_state(session_id),
+        AddSourceSubmissionState::Pending { ref source_id, .. } if source_id == "src-f876-ok"
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match add_source_submission_state(session_id) {
+            AddSourceSubmissionState::Succeeded { source_id, .. } => {
+                assert_eq!(source_id, "src-f876-ok");
+                break;
+            }
+            AddSourceSubmissionState::Failed { message } => {
+                panic!("add-source must not borrow unrelated session error: {message}");
+            }
+            _ => {
+                assert!(
+                    Instant::now() < deadline,
+                    "add-source pending notice never resolved"
+                );
+                h.drive_rt(cx);
+            }
+        }
+    }
+    h.settle_session(cx, "added source refreshed", |s| {
+        s.account_sources_for_harness("claude")
+            .iter()
+            .any(|src| src.r#ref.as_ref().is_some_and(|r| r.id == "src-f876-ok"))
+    });
+
+    h.session.update(&mut h.vcx, |s, cx| {
+        submit_add_account_source(s, valid_local_draft("src-f876-ok", "f876-up"), 1, cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let AddSourceSubmissionState::Failed { message } =
+            add_source_submission_state(session_id)
+        {
+            assert!(
+                !message.contains("unbind tab"),
+                "borrowed wrong error: {message}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "duplicate add-source failure never resolved"
+        );
+        h.drive_rt(cx);
+    }
+    reset_add_source_submission_state(session_id);
 }
