@@ -206,6 +206,13 @@ fn enforce_access(tool: McpTool, access: Access, spec: ActionSpec) -> Result<(),
     Ok(())
 }
 
+fn actor_agent_id(actor: &Actor) -> Option<&str> {
+    match &actor.kind {
+        ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
+        ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => None,
+    }
+}
+
 fn without(args: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
     let mut out = args.clone();
     for key in keys {
@@ -1141,13 +1148,8 @@ pub(super) async fn dispatch_lease_manage(
         }
         "acquire" => {
             let resource_key = req_str(args, "resource_key")?.to_owned();
-            let default_holder = match &actor.kind {
-                ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
-                ActorKind::Owner | ActorKind::Device => None,
-                ActorKind::Bridge { .. } => None,
-            };
             let holder_id = opt_str(args, "holder_id")?
-                .or(default_holder)
+                .or(actor_agent_id(actor))
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| McpError::InvalidArgument("holder_id is required".into()))?
                 .to_owned();
@@ -1310,7 +1312,13 @@ pub(super) async fn dispatch_finding_triage(
     let expected_revision = req_u64(args, "expected_revision")?;
     let disposition = parse_triage_disposition(req_str(args, "disposition")?)?;
     let node_id = opt_str(args, "node_id")?;
-    let assignee = opt_str(args, "assignee")?.map(str::to_owned);
+    let assignee = match opt_str(args, "assignee")? {
+        Some(v) => Some(v.to_owned()),
+        None if disposition == v1::TriageDisposition::FixNow => {
+            actor_agent_id(actor).map(str::to_owned)
+        }
+        None => None,
+    };
     let reason = opt_str(args, "reason")?.map(str::to_owned);
     let revisit_when = opt_str(args, "revisit_when")?.map(str::to_owned);
     let prerequisite = opt_ref(args, "prerequisite")?;
@@ -3202,6 +3210,72 @@ pub(super) mod dispatch_tests {
                 );
             }
         }
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn finding_triage_fix_now_defaults_assignee_to_self_and_denies_foreign_assignee() {
+        let (daemon, dir) = open_daemon("triage-default-assignee");
+        let lead =
+            wave3c::scope::tests::live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead").await;
+        daemon
+            .host(|tx| {
+                tx.put(v1::Finding {
+                    r#ref: Some(tx.make_ref("findings", "finding-self-1", 1)),
+                    lane_id: ids::NODE_LOCATION_STREAM.into(),
+                    severity: Some(v1::Severity::P1 as i32),
+                    state: Some(v1::FindingState::Open as i32),
+                    summary: "missing retry cap".into(),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed finding");
+
+        for bad_assignee in [ids::AGENT_CLIENT, "agent-does-not-exist", ""] {
+            let denied = dispatch_mcp_tool(
+                &daemon,
+                &lead,
+                McpTool::FindingManage,
+                Access::Full,
+                &json!({
+                    "action": "triage",
+                    "finding_id": "finding-self-1",
+                    "expected_revision": 1,
+                    "disposition": "fix_now",
+                    "assignee": bad_assignee,
+                }),
+            )
+            .await
+            .expect_err("explicit invalid/foreign assignee must be denied");
+            assert_eq!(denied.code(), "PERMISSION_DENIED", "{bad_assignee:?}");
+        }
+
+        let triaged = dispatch_mcp_tool(
+            &daemon,
+            &lead,
+            McpTool::FindingManage,
+            Access::Full,
+            &json!({
+                "action": "triage",
+                "finding_id": "finding-self-1",
+                "expected_revision": 1,
+                "disposition": "fix_now",
+            }),
+        )
+        .await
+        .expect("omitted assignee defaults to calling agent");
+        assert_eq!(triaged["phase"], "completed", "{triaged}");
+        let stored = daemon
+            .read(|state| state.get::<v1::Finding>("finding-self-1").cloned())
+            .expect("finding exists");
+        assert_eq!(
+            stored.reason.as_deref(),
+            Some(format!("assigned:{}", ids::AGENT_LOCATION_STREAM).as_str())
+        );
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -105,7 +105,9 @@ pub(in crate::mcp::tools) async fn dispatch_wave_manage(
                                 })
                             })
                             .collect();
-                        let wave = state.get::<v1::Wave>(&wid_clone).map(|w| {
+                        let wave_row = state.get::<v1::Wave>(&wid_clone);
+                        let wave_generation = wave_row.map(|w| w.generation);
+                        let wave = wave_row.map(|w| {
                             json!({
                                 "wave_id": wid_clone,
                                 "parent_id": w.parent_id,
@@ -116,7 +118,11 @@ pub(in crate::mcp::tools) async fn dispatch_wave_manage(
                                 "woken": w.wake_receipt.is_some(),
                             })
                         });
-                        json!({ "wave": wave, "members": members })
+                        json!({
+                            "wave": wave,
+                            "wave_generation": wave_generation,
+                            "members": members,
+                        })
                     },
                 )
                 .await?;
@@ -188,7 +194,12 @@ pub(in crate::mcp::tools) async fn dispatch_wave_manage(
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| McpError::InvalidArgument("wave_id is required".into()))?;
             validate_wave_write_args(args)?;
-            let expected_generation = req_u64(args, "expected_generation")?;
+            let expected_generation = match opt_u64(args, "expected_generation")? {
+                Some(generation) => generation,
+                None => daemon
+                    .read(|state| state.get::<v1::Wave>(&wave_id).map(|w| w.generation))
+                    .unwrap_or(0),
+            };
             let request_id = resolve_request_id(args)?;
             let target = default_target(daemon, actor, None, None, None, None, Some(&wave_id));
             let receipt = daemon
@@ -382,4 +393,118 @@ pub(in crate::mcp::tools) async fn dispatch_watcher_notify(
         )
         .await?;
     Ok(receipt_to_json(&receipt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::handlers::dispatch_tests::open_daemon;
+    use super::super::super::*;
+    use super::super::scope::tests::live_agent;
+    use crate::fixture::ids;
+    use crate::mcp::catalog::{Access, McpTool};
+
+    #[tokio::test]
+    async fn wave_seal_defaults_expected_generation_and_preserves_cas_and_validation() {
+        let (daemon, dir) = open_daemon("wave-seal-opt-gen");
+        let lead = live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead").await;
+        crate::mcp::tools::tests::install_live_pin(&daemon, ids::AGENT_CLIENT).await;
+        let sibling = live_agent(&daemon, ids::AGENT_CLIENT, "lead").await;
+
+        let opened = dispatch_mcp_tool(
+            &daemon,
+            &lead,
+            McpTool::WaveManage,
+            Access::Full,
+            &json!({ "action": "open" }),
+        )
+        .await
+        .expect("open wave");
+        assert_eq!(opened["phase"], "completed", "{opened}");
+        let wave_id = opened["result"]["id"].as_str().expect("wave id").to_owned();
+
+        daemon
+            .host({
+                let wave_id = wave_id.clone();
+                move |tx| {
+                    let mut member = tx
+                        .get::<v1::Agent>(ids::AGENT_EVENTS)
+                        .cloned()
+                        .expect("member");
+                    member.wave_id = Some(wave_id.clone());
+                    tx.put(member);
+                    tx.internal()
+                        .wave_meta
+                        .entry(wave_id)
+                        .or_default()
+                        .member_count = 1;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("host")
+            .expect("attach member");
+
+        let listed = dispatch_mcp_tool(
+            &daemon,
+            &lead,
+            McpTool::WaveManage,
+            Access::Full,
+            &json!({ "action": "list_members", "wave_id": wave_id }),
+        )
+        .await
+        .expect("list members");
+        assert_eq!(listed["wave_generation"], 1, "{listed}");
+        assert_eq!(listed["wave"]["generation"], 1, "{listed}");
+
+        let bad_type = dispatch_mcp_tool(
+            &daemon,
+            &lead,
+            McpTool::WaveManage,
+            Access::Full,
+            &json!({ "action": "seal", "wave_id": wave_id, "expected_generation": "one" }),
+        )
+        .await
+        .expect_err("non-integer generation");
+        assert_eq!(bad_type.code(), "INVALID_ARGUMENT");
+
+        let conflict = dispatch_mcp_tool(
+            &daemon,
+            &lead,
+            McpTool::WaveManage,
+            Access::Full,
+            &json!({ "action": "seal", "wave_id": wave_id, "expected_generation": 99 }),
+        )
+        .await
+        .expect("wrong explicit generation yields revision conflict receipt");
+        assert_eq!(conflict["phase"], "rejected", "{conflict}");
+        assert_eq!(conflict["issue"]["code"], "ISSUE_CODE_REVISION_CONFLICT");
+
+        let denied = dispatch_mcp_tool(
+            &daemon,
+            &sibling,
+            McpTool::WaveManage,
+            Access::Full,
+            &json!({ "action": "seal", "wave_id": wave_id }),
+        )
+        .await
+        .expect_err("sibling cannot seal");
+        assert_eq!(denied.code(), "PERMISSION_DENIED");
+
+        let sealed = dispatch_mcp_tool(
+            &daemon,
+            &lead,
+            McpTool::WaveManage,
+            Access::Full,
+            &json!({ "action": "seal", "wave_id": wave_id }),
+        )
+        .await
+        .expect("seal omitting expected_generation uses live generation");
+        assert_eq!(sealed["phase"], "completed", "{sealed}");
+        assert!(
+            daemon.read(|state| state.get::<v1::Wave>(&wave_id).is_some_and(|w| w.sealed)),
+            "wave should be sealed"
+        );
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
