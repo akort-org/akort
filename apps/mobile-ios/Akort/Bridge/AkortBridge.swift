@@ -1,7 +1,14 @@
 import Foundation
 import Observation
+#if canImport(Security)
+import Security
+#endif
+#if canImport(AkortMobileFFI)
+import AkortMobileFFI
+#endif
 
 public enum BackendMode: Equatable, Sendable {
+    case paired
     case shadow
     case grpc(endpoint: String)
 }
@@ -192,6 +199,35 @@ public struct MissionRow: Equatable, Identifiable, Sendable {
     public let activeAgentCount: Int
     public let updatedLabel: String
     public let rootThreadId: String
+    public let pausePhase: String
+
+    public var isPausedOrPausing: Bool {
+        pausePhase.lowercased() != "live"
+    }
+
+    public init(
+        id: String,
+        project: String,
+        title: String,
+        hostBadge: String,
+        state: AgentState,
+        overlay: ReconnectingOverlay?,
+        activeAgentCount: Int,
+        updatedLabel: String,
+        rootThreadId: String,
+        pausePhase: String = "Live"
+    ) {
+        self.id = id
+        self.project = project
+        self.title = title
+        self.hostBadge = hostBadge
+        self.state = state
+        self.overlay = overlay
+        self.activeAgentCount = activeAgentCount
+        self.updatedLabel = updatedLabel
+        self.rootThreadId = rootThreadId
+        self.pausePhase = pausePhase
+    }
 }
 
 public struct ThreadMessage: Equatable, Identifiable, Sendable {
@@ -207,6 +243,7 @@ public struct ThreadMessage: Equatable, Identifiable, Sendable {
     public let ordinal: UInt64
     public let attachments: [AttachmentRecord]
     public let handoff: HandoffNoticeRecord?
+    public let turnId: String
 
     public init(
         id: String,
@@ -220,7 +257,8 @@ public struct ThreadMessage: Equatable, Identifiable, Sendable {
         spawnLabel: String? = nil,
         ordinal: UInt64 = 0,
         attachments: [AttachmentRecord] = [],
-        handoff: HandoffNoticeRecord? = nil
+        handoff: HandoffNoticeRecord? = nil,
+        turnId: String = ""
     ) {
         self.id = id
         self.author = author
@@ -234,6 +272,7 @@ public struct ThreadMessage: Equatable, Identifiable, Sendable {
         self.ordinal = ordinal
         self.attachments = attachments
         self.handoff = handoff
+        self.turnId = turnId
     }
 }
 
@@ -1777,10 +1816,316 @@ public struct PendingPairingRecord: Equatable, Codable, Sendable, Identifiable {
     }
 }
 
+public enum SteerMethod: String, CaseIterable, Codable, Sendable {
+    case sendNow
+    case safeRestart
+}
+
+public enum PushPlatform: String, CaseIterable, Codable, Sendable {
+    case ios
+    case android
+}
+
+public enum PushPrivacy: String, CaseIterable, Codable, Sendable {
+    case generic
+    case typed
+}
+
+public enum DeepLinkTarget: Equatable, Hashable, Sendable {
+    case mission(environmentId: String?, missionId: String)
+    case thread(environmentId: String?, threadId: String, missionId: String?)
+    case needsYou(environmentId: String?, requestId: String?)
+    case pr(environmentId: String?, prId: String)
+    case doc(environmentId: String?, projectId: String, docId: String, section: String?)
+}
+
+public struct PairedDeviceRecord: Equatable, Identifiable, Codable, Sendable {
+    public let id: String
+    public let revision: UInt64
+    public let label: String
+    public let principalId: String
+    public let platformKey: String
+    public let pairedAtMs: Int64?
+    public let lastSeenMs: Int64?
+    public let revoked: Bool
+
+    public init(
+        id: String,
+        revision: UInt64,
+        label: String,
+        principalId: String,
+        platformKey: String,
+        pairedAtMs: Int64? = nil,
+        lastSeenMs: Int64? = nil,
+        revoked: Bool = false
+    ) {
+        self.id = id
+        self.revision = revision
+        self.label = label
+        self.principalId = principalId
+        self.platformKey = platformKey
+        self.pairedAtMs = pairedAtMs
+        self.lastSeenMs = lastSeenMs
+        self.revoked = revoked
+    }
+}
+
+public struct DevicesPageRecord: Equatable, Sendable {
+    public let rows: [PairedDeviceRecord]
+    public let nextPageToken: String
+    public let hasMore: Bool
+
+    public init(rows: [PairedDeviceRecord], nextPageToken: String = "", hasMore: Bool = false) {
+        self.rows = rows
+        self.nextPageToken = nextPageToken
+        self.hasMore = hasMore
+    }
+}
+
+public struct MarkerRecord: Equatable, Identifiable, Codable, Sendable {
+    public let id: String
+    public let revision: UInt64
+    public let threadId: String
+    public let turnId: String
+    public let ordinal: UInt64
+    public let label: String
+    public let occurredAtMs: Int64?
+
+    public init(
+        id: String,
+        revision: UInt64,
+        threadId: String,
+        turnId: String,
+        ordinal: UInt64,
+        label: String,
+        occurredAtMs: Int64? = nil
+    ) {
+        self.id = id
+        self.revision = revision
+        self.threadId = threadId
+        self.turnId = turnId
+        self.ordinal = ordinal
+        self.label = label
+        self.occurredAtMs = occurredAtMs
+    }
+}
+
+public struct MarkersPageRecord: Equatable, Sendable {
+    public let rows: [MarkerRecord]
+    public let complete: Bool
+    public let nextPageToken: String?
+
+    public init(rows: [MarkerRecord], complete: Bool = true, nextPageToken: String? = nil) {
+        self.rows = rows
+        self.complete = complete
+        self.nextPageToken = nextPageToken
+    }
+}
+
+public struct TranscriptPageRecord: Equatable, Sendable {
+    public let items: [ThreadMessage]
+    public let nextPageToken: String
+    public let hasMore: Bool
+    public let truncated: Bool
+    public let nextAfterOrdinal: UInt64?
+
+    public init(
+        items: [ThreadMessage],
+        nextPageToken: String = "",
+        hasMore: Bool = false,
+        truncated: Bool = false,
+        nextAfterOrdinal: UInt64? = nil
+    ) {
+        self.items = items
+        self.nextPageToken = nextPageToken
+        self.hasMore = hasMore
+        self.truncated = truncated
+        self.nextAfterOrdinal = nextAfterOrdinal
+    }
+}
+
+public struct MissionsPageRecord: Equatable, Sendable {
+    public let rows: [MissionRow]
+    public let nextPageToken: String
+    public let hasMore: Bool
+
+    public init(rows: [MissionRow], nextPageToken: String = "", hasMore: Bool = false) {
+        self.rows = rows
+        self.nextPageToken = nextPageToken
+        self.hasMore = hasMore
+    }
+}
+
+public struct RequestsPageRecord: Equatable, Sendable {
+    public let rows: [NeedsYouItem]
+    public let nextPageToken: String
+    public let hasMore: Bool
+
+    public init(rows: [NeedsYouItem], nextPageToken: String = "", hasMore: Bool = false) {
+        self.rows = rows
+        self.nextPageToken = nextPageToken
+        self.hasMore = hasMore
+    }
+}
+
+public struct DocsForFilesResultRecord: Equatable, Sendable {
+    public let rows: [DocMetaRecord]
+    public let truncated: Bool
+
+    public init(rows: [DocMetaRecord], truncated: Bool = false) {
+        self.rows = rows
+        self.truncated = truncated
+    }
+}
+
+public enum AkortDeepLinkParser {
+    private static let maxDeepLinkBytes = 2048
+    private static let maxSegmentBytes = 128
+    private static let maxQueryParams = 8
+
+    public static func parse(url: String) throws -> DeepLinkTarget {
+        #if canImport(AkortMobileFFI)
+        let target = try AkortMobileFFI.parseDeepLink(url: url)
+        switch target {
+        case .mission(let environmentId, let missionId):
+            return .mission(environmentId: environmentId, missionId: missionId)
+        case .thread(let environmentId, let threadId, let missionId):
+            return .thread(environmentId: environmentId, threadId: threadId, missionId: missionId)
+        case .needsYou(let environmentId, let requestId):
+            return .needsYou(environmentId: environmentId, requestId: requestId)
+        case .pr(let environmentId, let prId):
+            return .pr(environmentId: environmentId, prId: prId)
+        case .doc(let environmentId, let projectId, let docId, let section):
+            return .doc(environmentId: environmentId, projectId: projectId, docId: docId, section: section)
+        }
+        #else
+        return try parseFailClosedFallback(url: url)
+        #endif
+    }
+
+    private static func validateSegment(_ segment: String) throws {
+        guard !segment.isEmpty, segment.utf8.count <= maxSegmentBytes, segment != ".", segment != ".." else {
+            throw AkortBridgeError.invalidArgument(message: "deep link segment is invalid")
+        }
+        for scalar in segment.unicodeScalars {
+            let valid = (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                || scalar == "-" || scalar == "_" || scalar == "." || scalar == ":"
+            if !valid {
+                throw AkortBridgeError.invalidArgument(message: "deep link segment contains forbidden character")
+            }
+        }
+    }
+
+    private static func parseFailClosedFallback(url: String) throws -> DeepLinkTarget {
+        guard !url.isEmpty, url.utf8.count <= maxDeepLinkBytes else {
+            throw AkortBridgeError.invalidArgument(message: "deep link is empty or exceeds maximum length")
+        }
+        for scalar in url.unicodeScalars {
+            if CharacterSet.controlCharacters.contains(scalar)
+                || CharacterSet.whitespacesAndNewlines.contains(scalar)
+                || scalar == "\\" || scalar == "#" || scalar == "@" || scalar == "%" {
+                throw AkortBridgeError.invalidArgument(message: "deep link contains forbidden characters")
+            }
+        }
+        guard url.hasPrefix("akort://") else {
+            throw AkortBridgeError.invalidArgument(message: "deep link must use the akort:// scheme")
+        }
+        let rest = String(url.dropFirst("akort://".count))
+        guard !rest.isEmpty, !rest.hasPrefix("/") else {
+            throw AkortBridgeError.invalidArgument(message: "deep link target must not be empty")
+        }
+        let pathPart: String
+        let queryPart: String?
+        if let qIdx = rest.firstIndex(of: "?") {
+            pathPart = String(rest[..<qIdx])
+            let rawQuery = String(rest[rest.index(after: qIdx)...])
+            guard !rawQuery.isEmpty, !rawQuery.contains("?") else {
+                throw AkortBridgeError.invalidArgument(message: "deep link query string is malformed")
+            }
+            queryPart = rawQuery
+        } else {
+            pathPart = rest
+            queryPart = nil
+        }
+        guard !pathPart.hasSuffix("/"), !pathPart.contains("//") else {
+            throw AkortBridgeError.invalidArgument(message: "deep link path contains empty segments")
+        }
+        let segments = pathPart.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        for seg in segments {
+            try validateSegment(seg)
+        }
+        var params: [String: String] = [:]
+        if let queryPart {
+            let pairs = queryPart.split(separator: "&", omittingEmptySubsequences: false)
+            guard pairs.count <= maxQueryParams else {
+                throw AkortBridgeError.invalidArgument(message: "deep link has too many query parameters")
+            }
+            for pair in pairs {
+                let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                guard parts.count == 2 else {
+                    throw AkortBridgeError.invalidArgument(message: "deep link query parameter must be key=value")
+                }
+                let k = String(parts[0])
+                let v = String(parts[1])
+                try validateSegment(k)
+                try validateSegment(v)
+                guard params[k] == nil else {
+                    throw AkortBridgeError.invalidArgument(message: "deep link contains duplicate query parameter")
+                }
+                params[k] = v
+            }
+        }
+        let pathEnv: String?
+        let route: [String]
+        if segments.count >= 2, segments[0] == "env" {
+            let tail = Array(segments.dropFirst(2))
+            guard !tail.isEmpty else {
+                throw AkortBridgeError.invalidArgument(message: "deep link env prefix requires a target route")
+            }
+            pathEnv = segments[1]
+            route = tail
+        } else {
+            pathEnv = nil
+            route = segments
+        }
+        let queryEnv = params.removeValue(forKey: "env")
+        if pathEnv != nil && queryEnv != nil {
+            throw AkortBridgeError.invalidArgument(message: "deep link must not specify environment in both path and query")
+        }
+        let envId = pathEnv ?? queryEnv
+        let target: DeepLinkTarget
+        if route.count == 2, route[0] == "mission" {
+            target = .mission(environmentId: envId, missionId: route[1])
+        } else if route.count == 2, route[0] == "thread" {
+            let missionId = params.removeValue(forKey: "mission")
+            target = .thread(environmentId: envId, threadId: route[1], missionId: missionId)
+        } else if route.count == 1, route[0] == "needs-you" {
+            target = .needsYou(environmentId: envId, requestId: nil)
+        } else if route.count == 2, route[0] == "needs-you" {
+            target = .needsYou(environmentId: envId, requestId: route[1])
+        } else if route.count == 2, route[0] == "pr" {
+            target = .pr(environmentId: envId, prId: route[1])
+        } else if route.count == 3, route[0] == "doc" {
+            let section = params.removeValue(forKey: "section")
+            target = .doc(environmentId: envId, projectId: route[1], docId: route[2], section: section)
+        } else {
+            throw AkortBridgeError.invalidArgument(message: "unsupported deep link target")
+        }
+        guard params.isEmpty else {
+            throw AkortBridgeError.invalidArgument(message: "deep link contains unknown query parameters")
+        }
+        return target
+    }
+}
+
 public protocol AkortMobileClient: Sendable {
     var mode: BackendMode { get }
     var lastError: String? { get }
     var staleCollections: Set<String> { get }
+    var hasActiveSession: Bool { get }
+    var isOfflineSession: Bool { get }
     func setChangeHandler(_ handler: (@Sendable () -> Void)?)
     func refreshSnapshot() async
     func connectHost(envId: String) async -> Bool
@@ -1789,8 +2134,20 @@ public protocol AkortMobileClient: Sendable {
     func closeMissionTree(missionId: String) async
     func openThread(threadId: String) async
     func closeThread(threadId: String) async
+    func sendMessage(threadId: String, text: String) async throws -> ReceiptRecord
     func queueMessage(threadId: String, text: String) async throws -> ReceiptRecord
+    func steerAgent(agentId: String, turnId: String, method: SteerMethod, text: String?, promoteItemId: String?) async throws -> ReceiptRecord
+    func stopAgent(agentId: String, turnId: String) async throws -> ReceiptRecord
+    func pauseMission(missionId: String) async throws -> ReceiptRecord
+    func resumeMission(missionId: String) async throws -> ReceiptRecord
     func answerRequest(requestId: String, answer: String, optionKey: String?) async throws -> ReceiptRecord
+    func revokeDevice(deviceId: String) async throws -> ReceiptRecord
+    func suspend() async throws
+    func resume() async throws
+    func isSuspended() async -> Bool
+    func registerPushToken(platform: PushPlatform, token: String, privacy: PushPrivacy) async throws -> ReceiptRecord
+    func unregisterPushToken(platform: PushPlatform?) async throws -> ReceiptRecord
+    func parseDeepLink(url: String) throws -> DeepLinkTarget
     func fetchOutbox() async -> [PendingOutboxItem]
     func refreshHarnessCapabilities(harnessKey: String) async -> HarnessCapabilityRow?
     func fetchMissions() async -> [MissionRow]
@@ -1805,6 +2162,11 @@ public protocol AkortMobileClient: Sendable {
     func listRecoveryLeads(recoveryId: String, pageToken: String?) async -> RecoveryLeadPage
     func resumeAll(recoveryId: String, leadIds: [String], idempotencyKey: String) async -> ResumeAllResponse
     func listRecoveryOutcomes(recoveryId: String, idempotencyKey: String, pageToken: String?) async -> ResumeAllResponse
+    func listTranscriptPage(threadId: String, pageSize: UInt32, pageToken: String, afterOrdinal: UInt64?, tail: UInt32?, maxTokens: UInt32?, maxItems: UInt32?) async -> TranscriptPageRecord
+    func listMissionsPage(projectId: String?, pageSize: UInt32, pageToken: String) async -> MissionsPageRecord
+    func listRequestsPage(missionId: String?, pageSize: UInt32, pageToken: String) async -> RequestsPageRecord
+    func listDevicesPage(pageSize: UInt32, pageToken: String) async -> DevicesPageRecord
+    func listMarkersPage(threadId: String, pageToken: String?) async -> MarkersPageRecord
     func setAccountStatus(_ request: SetAccountStatusRequest) async -> AccountRecord?
     func setFallbackPolicy(_ policy: FallbackPolicy) async throws -> FallbackPolicy
 
@@ -1852,6 +2214,10 @@ public protocol AkortMobileClient: Sendable {
     func searchDocs(projectId: String, query: String, kind: DocKind?) async -> [DocSectionHitRecord]
     func readDoc(projectId: String, docId: String, tocOnly: Bool, section: String?) async -> DocReadResultRecord?
     func refreshStaleDocs(projectId: String) async -> [DocMetaRecord]
+    func docsForFiles(projectId: String, paths: [String]) async -> DocsForFilesResultRecord
+    func markDocVerified(projectId: String, docId: String, commit: String) async -> Bool
+    func upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: UInt64) async -> Bool
+    func rebuildDocsIndex(projectId: String) async -> Bool
 
     func refreshUpdateStatus() async -> UpdateStatusRecord?
     func checkForUpdate(manifestUrl: String?) async -> Bool
@@ -1997,6 +2363,22 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
     ]
     private var lastErrorValue: String? = nil
     private var staleCollectionsValue: Set<String> = []
+    private var pausedMissionIds: Set<String> = []
+    private var stoppedAgentIds: Set<String> = []
+    private var suspended: Bool = false
+    private var registeredPushTokens: [PushPlatform: (token: String, privacy: PushPrivacy)] = [:]
+    private var pairedDevices: [PairedDeviceRecord] = [
+        PairedDeviceRecord(
+            id: "ios-local",
+            revision: 1,
+            label: "Akort iOS",
+            principalId: "principal-ios",
+            platformKey: "ios",
+            pairedAtMs: 1_734_000_000_000,
+            lastSeenMs: 1_734_104_000_000,
+            revoked: false
+        )
+    ]
 
     nonisolated public var lastError: String? {
         nil
@@ -2004,6 +2386,14 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
 
     nonisolated public var staleCollections: Set<String> {
         []
+    }
+
+    nonisolated public var hasActiveSession: Bool {
+        true
+    }
+
+    nonisolated public var isOfflineSession: Bool {
+        false
     }
 
     private static let sampleHandoffNotice = HandoffNoticeRecord(
@@ -2266,33 +2656,36 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
                 project: "Atlas",
                 title: "Live courier tracking",
                 hostBadge: "studio-mbp · LAN",
-                state: .running,
+                state: pausedMissionIds.contains("mission-atlas") ? .stopped : .running,
                 overlay: ReconnectingOverlay(attempt: 2, probeFailingSecondsAgo: 18),
                 activeAgentCount: 6,
                 updatedLabel: "14s",
-                rootThreadId: "thread-atlas-root"
+                rootThreadId: "thread-atlas-root",
+                pausePhase: pausedMissionIds.contains("mission-atlas") ? "Paused" : "Live"
             ),
             MissionRow(
                 id: "mission-beacon",
                 project: "Beacon",
                 title: "Release pipeline #92",
                 hostBadge: "north-box · Tailscale",
-                state: .needsYou,
+                state: pausedMissionIds.contains("mission-beacon") ? .stopped : .needsYou,
                 overlay: nil,
                 activeAgentCount: 3,
                 updatedLabel: "2m",
-                rootThreadId: "thread-beacon-root"
+                rootThreadId: "thread-beacon-root",
+                pausePhase: pausedMissionIds.contains("mission-beacon") ? "Paused" : "Live"
             ),
             MissionRow(
                 id: "mission-cedar",
                 project: "Cedar",
                 title: "Schema migration audit",
                 hostBadge: "studio-mbp · LAN",
-                state: .waiting,
+                state: pausedMissionIds.contains("mission-cedar") ? .stopped : .waiting,
                 overlay: nil,
                 activeAgentCount: 2,
                 updatedLabel: "9m",
-                rootThreadId: "thread-cedar-root"
+                rootThreadId: "thread-cedar-root",
+                pausePhase: pausedMissionIds.contains("mission-cedar") ? "Paused" : "Live"
             )
         ]
     }
@@ -2313,7 +2706,8 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
                 isError: false,
                 spawnSubtreeNodeId: "node-location",
                 spawnLabel: "Location stream · 2 children",
-                ordinal: 1
+                ordinal: 1,
+                turnId: "turn-atlas-01"
             ),
             ThreadMessage(
                 id: "msg-2",
@@ -2337,7 +2731,8 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
                         height: nil,
                         artifactId: "art-atlas-log-92"
                     )
-                ]
+                ],
+                turnId: "turn-atlas-01"
             ),
             ThreadMessage(
                 id: "msg-3",
@@ -2350,7 +2745,8 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
                 spawnSubtreeNodeId: nil,
                 spawnLabel: nil,
                 ordinal: 3,
-                handoff: Self.sampleHandoffNotice
+                handoff: Self.sampleHandoffNotice,
+                turnId: "turn-atlas-02"
             )
         ]
     }
@@ -2532,6 +2928,29 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
         answeredRequestIds.insert(requestId)
     }
 
+    public func sendMessage(threadId: String, text: String) async throws -> ReceiptRecord {
+        guard !isOffline else {
+            throw AkortBridgeError.rejected(message: String(localized: "error.action_requires_online"))
+        }
+        let requestId = UUID().uuidString.lowercased()
+        let nextOrdinal = (queuedMessagesByThread[threadId]?.last?.ordinal ?? 3) + 1
+        recordLocalMessage(
+            ThreadMessage(
+                id: requestId,
+                author: "You",
+                roleBadge: "User",
+                body: text,
+                timestamp: "Now",
+                isDecision: false,
+                isError: false,
+                ordinal: nextOrdinal,
+                turnId: "turn-atlas-02"
+            ),
+            threadId: threadId
+        )
+        return ReceiptRecord(clientRequestId: requestId, phase: .completed, resultId: requestId)
+    }
+
     public func queueMessage(threadId: String, text: String) async throws -> ReceiptRecord {
         let requestId = UUID().uuidString.lowercased()
         if isOffline {
@@ -2543,6 +2962,190 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
             threadId: threadId
         )
         return ReceiptRecord(clientRequestId: requestId, phase: .accepted, resultId: requestId)
+    }
+
+    public func steerAgent(agentId: String, turnId: String, method: SteerMethod, text: String?, promoteItemId: String?) async throws -> ReceiptRecord {
+        guard !isOffline else {
+            throw AkortBridgeError.rejected(message: String(localized: "error.action_requires_online"))
+        }
+        let requestId = UUID().uuidString.lowercased()
+        guard !agentId.isEmpty, !turnId.isEmpty else {
+            return ReceiptRecord(clientRequestId: requestId, phase: .rejected, issueCode: "stale_turn")
+        }
+        if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let threadId = (await fetchTreeNodes(missionId: "mission-atlas")).first(where: { $0.id == agentId })?.threadId ?? "thread-atlas-root"
+            let nextOrdinal = (queuedMessagesByThread[threadId]?.last?.ordinal ?? 3) + 1
+            let badge = method == .safeRestart ? "Steer · Safe restart" : "Steer"
+            recordLocalMessage(
+                ThreadMessage(
+                    id: requestId,
+                    author: "You",
+                    roleBadge: badge,
+                    body: text,
+                    timestamp: "Now",
+                    isDecision: false,
+                    isError: false,
+                    ordinal: nextOrdinal,
+                    turnId: turnId
+                ),
+                threadId: threadId
+            )
+        }
+        _ = promoteItemId
+        return ReceiptRecord(clientRequestId: requestId, phase: .completed, resultId: agentId)
+    }
+
+    public func stopAgent(agentId: String, turnId: String) async throws -> ReceiptRecord {
+        guard !isOffline else {
+            throw AkortBridgeError.rejected(message: String(localized: "error.action_requires_online"))
+        }
+        let requestId = UUID().uuidString.lowercased()
+        guard !agentId.isEmpty, !turnId.isEmpty else {
+            return ReceiptRecord(clientRequestId: requestId, phase: .rejected, issueCode: "stale_turn")
+        }
+        stoppedAgentIds.insert(agentId)
+        return ReceiptRecord(clientRequestId: requestId, phase: .completed, resultId: agentId)
+    }
+
+    public func pauseMission(missionId: String) async throws -> ReceiptRecord {
+        guard !isOffline else {
+            throw AkortBridgeError.rejected(message: String(localized: "error.action_requires_online"))
+        }
+        let requestId = UUID().uuidString.lowercased()
+        pausedMissionIds.insert(missionId)
+        return ReceiptRecord(clientRequestId: requestId, phase: .completed, resultId: missionId)
+    }
+
+    public func resumeMission(missionId: String) async throws -> ReceiptRecord {
+        guard !isOffline else {
+            throw AkortBridgeError.rejected(message: String(localized: "error.action_requires_online"))
+        }
+        let requestId = UUID().uuidString.lowercased()
+        pausedMissionIds.remove(missionId)
+        return ReceiptRecord(clientRequestId: requestId, phase: .completed, resultId: missionId)
+    }
+
+    public func revokeDevice(deviceId: String) async throws -> ReceiptRecord {
+        guard !isOffline else {
+            throw AkortBridgeError.rejected(message: String(localized: "error.action_requires_online"))
+        }
+        let requestId = UUID().uuidString.lowercased()
+        if let idx = pairedDevices.firstIndex(where: { $0.id == deviceId }) {
+            let current = pairedDevices[idx]
+            pairedDevices[idx] = PairedDeviceRecord(
+                id: current.id,
+                revision: current.revision + 1,
+                label: current.label,
+                principalId: current.principalId,
+                platformKey: current.platformKey,
+                pairedAtMs: current.pairedAtMs,
+                lastSeenMs: current.lastSeenMs,
+                revoked: true
+            )
+            return ReceiptRecord(clientRequestId: requestId, phase: .completed, resultId: deviceId)
+        }
+        return ReceiptRecord(clientRequestId: requestId, phase: .rejected, issueCode: "not_found")
+    }
+
+    public func suspend() async throws {
+        suspended = true
+    }
+
+    public func resume() async throws {
+        suspended = false
+    }
+
+    public func isSuspended() async -> Bool {
+        suspended
+    }
+
+    public func registerPushToken(platform: PushPlatform, token: String, privacy: PushPrivacy) async throws -> ReceiptRecord {
+        let requestId = UUID().uuidString.lowercased()
+        guard !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AkortBridgeError.invalidArgument(message: "push token must not be empty")
+        }
+        registeredPushTokens[platform] = (token: token, privacy: privacy)
+        return ReceiptRecord(clientRequestId: requestId, phase: .completed, resultId: platform.rawValue)
+    }
+
+    public func unregisterPushToken(platform: PushPlatform?) async throws -> ReceiptRecord {
+        let requestId = UUID().uuidString.lowercased()
+        if let platform {
+            registeredPushTokens.removeValue(forKey: platform)
+        } else {
+            registeredPushTokens.removeAll()
+        }
+        return ReceiptRecord(clientRequestId: requestId, phase: .completed)
+    }
+
+    nonisolated public func parseDeepLink(url: String) throws -> DeepLinkTarget {
+        try AkortDeepLinkParser.parse(url: url)
+    }
+
+    public func listTranscriptPage(
+        threadId: String,
+        pageSize: UInt32,
+        pageToken: String,
+        afterOrdinal: UInt64?,
+        tail: UInt32?,
+        maxTokens: UInt32?,
+        maxItems: UInt32?
+    ) async -> TranscriptPageRecord {
+        var items = await fetchThreadMessages(threadId: threadId)
+        if let afterOrdinal {
+            items = items.filter { $0.ordinal > afterOrdinal }
+        }
+        let offset = Int(pageToken) ?? 0
+        let limit = Int(max(1, min(pageSize, maxItems ?? pageSize)))
+        let slice = Array(items.dropFirst(max(0, offset)).prefix(limit))
+        let hasMore = offset + slice.count < items.count
+        _ = tail
+        _ = maxTokens
+        return TranscriptPageRecord(
+            items: slice,
+            nextPageToken: hasMore ? String(offset + slice.count) : "",
+            hasMore: hasMore,
+            truncated: hasMore,
+            nextAfterOrdinal: slice.last?.ordinal
+        )
+    }
+
+    public func listMissionsPage(projectId: String?, pageSize: UInt32, pageToken: String) async -> MissionsPageRecord {
+        var rows = await fetchMissions()
+        if let projectId, !projectId.isEmpty {
+            rows = rows.filter { $0.project == projectId }
+        }
+        let offset = Int(pageToken) ?? 0
+        let limit = Int(max(1, pageSize))
+        let slice = Array(rows.dropFirst(max(0, offset)).prefix(limit))
+        let hasMore = offset + slice.count < rows.count
+        return MissionsPageRecord(rows: slice, nextPageToken: hasMore ? String(offset + slice.count) : "", hasMore: hasMore)
+    }
+
+    public func listRequestsPage(missionId: String?, pageSize: UInt32, pageToken: String) async -> RequestsPageRecord {
+        var rows = await fetchNeedsYou()
+        if let missionId, !missionId.isEmpty {
+            rows = rows.filter { $0.mission == missionId }
+        }
+        let offset = Int(pageToken) ?? 0
+        let limit = Int(max(1, pageSize))
+        let slice = Array(rows.dropFirst(max(0, offset)).prefix(limit))
+        let hasMore = offset + slice.count < rows.count
+        return RequestsPageRecord(rows: slice, nextPageToken: hasMore ? String(offset + slice.count) : "", hasMore: hasMore)
+    }
+
+    public func listDevicesPage(pageSize: UInt32, pageToken: String) async -> DevicesPageRecord {
+        let offset = Int(pageToken) ?? 0
+        let limit = Int(max(1, pageSize))
+        let slice = Array(pairedDevices.dropFirst(max(0, offset)).prefix(limit))
+        let hasMore = offset + slice.count < pairedDevices.count
+        return DevicesPageRecord(rows: slice, nextPageToken: hasMore ? String(offset + slice.count) : "", hasMore: hasMore)
+    }
+
+    public func listMarkersPage(threadId: String, pageToken: String?) async -> MarkersPageRecord {
+        _ = threadId
+        _ = pageToken
+        return MarkersPageRecord(rows: [], complete: true, nextPageToken: nil)
     }
 
     public func answerRequest(requestId: String, answer: String, optionKey: String?) async throws -> ReceiptRecord {
@@ -3205,6 +3808,80 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
         return docsCatalog.filter(\.stale)
     }
 
+    public func docsForFiles(projectId: String, paths: [String]) async -> DocsForFilesResultRecord {
+        _ = projectId
+        let matches = docsCatalog.filter { doc in
+            paths.contains { path in
+                doc.ownsPaths.contains { prefix in path.hasPrefix(prefix) || prefix == path }
+            }
+        }
+        return DocsForFilesResultRecord(rows: matches, truncated: false)
+    }
+
+    public func markDocVerified(projectId: String, docId: String, commit: String) async -> Bool {
+        _ = projectId
+        guard let idx = docsCatalog.firstIndex(where: { $0.id == docId }) else { return false }
+        let current = docsCatalog[idx]
+        docsCatalog[idx] = DocMetaRecord(
+            id: current.id,
+            kind: current.kind,
+            title: current.title,
+            summary: current.summary,
+            ownsPaths: current.ownsPaths,
+            tags: current.tags,
+            lastVerifiedCommit: commit,
+            stale: false,
+            staleFiles: [],
+            tokenEstimate: current.tokenEstimate,
+            revision: current.revision + 1,
+            relPath: current.relPath
+        )
+        return true
+    }
+
+    public func upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: UInt64) async -> Bool {
+        _ = projectId
+        let trimmedPath = relPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else { return false }
+        if let idx = docsCatalog.firstIndex(where: { $0.relPath == trimmedPath }) {
+            let current = docsCatalog[idx]
+            guard expectedRevision == 0 || current.revision == expectedRevision else { return false }
+            docsCatalog[idx] = DocMetaRecord(
+                id: current.id,
+                kind: current.kind,
+                title: current.title,
+                summary: String(markdown.prefix(160)),
+                ownsPaths: current.ownsPaths,
+                tags: current.tags,
+                lastVerifiedCommit: current.lastVerifiedCommit,
+                stale: false,
+                staleFiles: [],
+                tokenEstimate: UInt64(max(1, markdown.count / 4)),
+                revision: current.revision + 1,
+                relPath: trimmedPath
+            )
+            return true
+        }
+        let docId = trimmedPath.replacingOccurrences(of: "/", with: "-")
+        docsCatalog.append(
+            DocMetaRecord(
+                id: docId,
+                kind: .domain,
+                title: trimmedPath,
+                summary: String(markdown.prefix(160)),
+                tokenEstimate: UInt64(max(1, markdown.count / 4)),
+                revision: 1,
+                relPath: trimmedPath
+            )
+        )
+        return true
+    }
+
+    public func rebuildDocsIndex(projectId: String) async -> Bool {
+        _ = projectId
+        return true
+    }
+
     public func refreshUpdateStatus() async -> UpdateStatusRecord? {
         updateStatus
     }
@@ -3561,6 +4238,188 @@ public actor ShadowAkortMobileClient: AkortMobileClient {
     ]
 }
 
+public final class UnavailableAkortMobileClient: AkortMobileClient, @unchecked Sendable {
+    public let mode: BackendMode
+    public let errorMessage: String
+
+    public init(mode: BackendMode, errorMessage: String) {
+        self.mode = mode
+        self.errorMessage = errorMessage
+    }
+
+    public var lastError: String? { errorMessage }
+    public var staleCollections: Set<String> { [] }
+    public var hasActiveSession: Bool { false }
+    public var isOfflineSession: Bool { true }
+
+    public func setChangeHandler(_ handler: (@Sendable () -> Void)?) {}
+    public func refreshSnapshot() async {}
+    public func connectHost(envId: String) async -> Bool { false }
+    public func selectHost(envId: String) async -> Bool { false }
+    public func openMissionTree(missionId: String) async {}
+    public func closeMissionTree(missionId: String) async {}
+    public func openThread(threadId: String) async {}
+    public func closeThread(threadId: String) async {}
+    public func sendMessage(threadId: String, text: String) async throws -> ReceiptRecord {
+        throw AkortBridgeError.bridgeFailure(message: errorMessage)
+    }
+    public func queueMessage(threadId: String, text: String) async throws -> ReceiptRecord {
+        throw AkortBridgeError.bridgeFailure(message: errorMessage)
+    }
+    public func steerAgent(agentId: String, turnId: String, method: SteerMethod, text: String?, promoteItemId: String?) async throws -> ReceiptRecord {
+        throw AkortBridgeError.bridgeFailure(message: errorMessage)
+    }
+    public func stopAgent(agentId: String, turnId: String) async throws -> ReceiptRecord {
+        throw AkortBridgeError.bridgeFailure(message: errorMessage)
+    }
+    public func pauseMission(missionId: String) async throws -> ReceiptRecord {
+        throw AkortBridgeError.bridgeFailure(message: errorMessage)
+    }
+    public func resumeMission(missionId: String) async throws -> ReceiptRecord {
+        throw AkortBridgeError.bridgeFailure(message: errorMessage)
+    }
+    public func answerRequest(requestId: String, answer: String, optionKey: String?) async throws -> ReceiptRecord {
+        throw AkortBridgeError.bridgeFailure(message: errorMessage)
+    }
+    public func revokeDevice(deviceId: String) async throws -> ReceiptRecord {
+        throw AkortBridgeError.bridgeFailure(message: errorMessage)
+    }
+    public func suspend() async throws {}
+    public func resume() async throws {
+        throw AkortBridgeError.bridgeFailure(message: errorMessage)
+    }
+    public func isSuspended() async -> Bool { false }
+    public func registerPushToken(platform: PushPlatform, token: String, privacy: PushPrivacy) async throws -> ReceiptRecord {
+        throw AkortBridgeError.bridgeFailure(message: errorMessage)
+    }
+    public func unregisterPushToken(platform: PushPlatform?) async throws -> ReceiptRecord {
+        throw AkortBridgeError.bridgeFailure(message: errorMessage)
+    }
+    public func parseDeepLink(url: String) throws -> DeepLinkTarget {
+        try AkortDeepLinkParser.parse(url: url)
+    }
+    public func fetchOutbox() async -> [PendingOutboxItem] { [] }
+    public func refreshHarnessCapabilities(harnessKey: String) async -> HarnessCapabilityRow? { nil }
+    public func fetchMissions() async -> [MissionRow] { [] }
+    public func fetchThreadMessages(threadId: String) async -> [ThreadMessage] { [] }
+    public func fetchTreeNodes(missionId: String) async -> [TreeNodeRow] { [] }
+    public func fetchNeedsYou() async -> [NeedsYouItem] { [] }
+    public func fetchMachines() async -> [SovereignMachine] { [] }
+    public func fetchCapabilities() async -> [HarnessCapabilityRow] { [] }
+    public func fetchAccounts() async -> [AccountRecord] { [] }
+    public func fetchFallbackPolicy() async -> FallbackPolicy {
+        FallbackPolicy(
+            scopeLabel: String(localized: "Role · Coordinator"),
+            revision: 0,
+            entries: [],
+            onMacroQuota: false,
+            onProviderOutageAfterSecs: nil,
+            onModelError: false,
+            onOfflineUseLocal: false,
+            failbackPolicy: .newAgentsImmediately
+        )
+    }
+    public func fetchRecoveryBatch() async -> RecoveryBatch? { nil }
+    public func listRecoveryLeads(recoveryId: String, pageToken: String?) async -> RecoveryLeadPage {
+        RecoveryLeadPage(leads: [], pageInfo: PageInfo(nextPageToken: nil, hasMore: false))
+    }
+    public func resumeAll(recoveryId: String, leadIds: [String], idempotencyKey: String) async -> ResumeAllResponse {
+        ResumeAllResponse(recoveryId: recoveryId, outcomes: [], pageInfo: PageInfo(nextPageToken: nil, hasMore: false), remainingUnresolved: 0)
+    }
+    public func listRecoveryOutcomes(recoveryId: String, idempotencyKey: String, pageToken: String?) async -> ResumeAllResponse {
+        ResumeAllResponse(recoveryId: recoveryId, outcomes: [], pageInfo: PageInfo(nextPageToken: nil, hasMore: false), remainingUnresolved: 0)
+    }
+    public func listTranscriptPage(threadId: String, pageSize: UInt32, pageToken: String, afterOrdinal: UInt64?, tail: UInt32?, maxTokens: UInt32?, maxItems: UInt32?) async -> TranscriptPageRecord {
+        TranscriptPageRecord(items: [])
+    }
+    public func listMissionsPage(projectId: String?, pageSize: UInt32, pageToken: String) async -> MissionsPageRecord {
+        MissionsPageRecord(rows: [])
+    }
+    public func listRequestsPage(missionId: String?, pageSize: UInt32, pageToken: String) async -> RequestsPageRecord {
+        RequestsPageRecord(rows: [])
+    }
+    public func listDevicesPage(pageSize: UInt32, pageToken: String) async -> DevicesPageRecord {
+        DevicesPageRecord(rows: [])
+    }
+    public func listMarkersPage(threadId: String, pageToken: String?) async -> MarkersPageRecord {
+        MarkersPageRecord(rows: [])
+    }
+    public func setAccountStatus(_ request: SetAccountStatusRequest) async -> AccountRecord? { nil }
+    public func setFallbackPolicy(_ policy: FallbackPolicy) async throws -> FallbackPolicy {
+        throw AkortBridgeError.bridgeFailure(message: errorMessage)
+    }
+    public func refreshAccountSources() async -> [AccountSourceRecord] { [] }
+    public func addAccountSource(_ input: AccountSourceInput) async -> AccountSourceRecord? { nil }
+    public func updateAccountSource(_ input: AccountSourceInput) async -> AccountSourceRecord? { nil }
+    public func setAccountSourceEnabled(sourceId: String, enabled: Bool) async -> AccountSourceRecord? { nil }
+    public func removeAccountSource(sourceId: String) async -> Bool { false }
+    public func reorderAccountSources(harnessKey: String, sourceIds: [String]) async -> [AccountSourceRecord] { [] }
+    public func fetchModelApprovalPolicies() async -> [ModelApprovalPolicyRecord] { [] }
+    public func approveModel(requestId: String, binding: ModelApprovalBindingRecord) async -> Bool { false }
+    public func denyModel(requestId: String) async -> Bool { false }
+    public func fetchModelApprovalPolicy(roleKey: String, modelKey: String) async -> ModelApprovalPolicyRecord? { nil }
+    public func saveModelApprovalPolicy(_ policy: ModelApprovalPolicyRecord) async -> ModelApprovalPolicyRecord? { nil }
+    public func answerBrowserOriginApproval(requestId: String, decision: ApprovalDecision) async -> Bool { false }
+    public func refreshTabBindings() async -> [BrowserTabBindingRecord] { [] }
+    public func fetchArtifact(artifactId: String, expectedSha256: String, maxBytes: UInt64) async throws -> ArtifactBytesResult {
+        throw AkortBridgeError.bridgeFailure(message: errorMessage)
+    }
+    public func latestHandoff(threadId: String) -> HandoffNoticeRecord? { nil }
+    public func switchAgentRoute(agentId: String, target: RouteTargetRecord, applyTiming: ApplyTiming, contextPolicy: ContextPolicy) async -> Bool { false }
+    public func restartAgent(agentId: String, contextPolicy: ContextPolicy) async -> Bool { false }
+    public func failbackAgent(agentId: String, pinGeneration: UInt64) async -> Bool { false }
+    public func handoffMission(missionId: String, destinationEnvironmentId: String, checkpoint: EntityRefRecord?, handoffFence: UInt64) async -> Bool { false }
+    public func fetchDesignGates() async -> [DesignGateRecord] { [] }
+    public func fetchDesignArtifacts() async -> [DesignArtifactRecord] { [] }
+    public func refreshDesignGate(nodeId: String) async -> DesignGateRecord? { nil }
+    public func approveDesign(nodeId: String, reviewedStructuralRevision: UInt64, artifactRevision: UInt64, contentDigest: String) async -> Bool { false }
+    public func reviseDesign(nodeId: String, reviewedStructuralRevision: UInt64, artifactRevision: UInt64, feedback: String) async -> Bool { false }
+    public func waiveDesignGate(nodeId: String, reviewedStructuralRevision: UInt64, reason: String) async -> Bool { false }
+    public func fetchPlanAdoptions() async -> [PlanAdoptionRecord] { [] }
+    public func adoptAgent(nodeId: String, agentId: String) async -> Bool { false }
+    public func inspectLane(nodeId: String) async -> LaneInspectionRecord? { nil }
+    public func refreshThreadReadGrants() async -> [ThreadReadGrantRecord] { [] }
+    public func createThreadReadGrant(threadId: String, granteeId: String, granteeKind: ThreadReadGranteeKind) async -> Bool { false }
+    public func revokeThreadReadGrant(grantId: String) async -> Bool { false }
+    public func fetchDelegationEfficiency() async -> DelegationEfficiencyRecord? { nil }
+    public func fetchMissionRoiSummaries() async -> [MissionRoiSummaryRecord] { [] }
+    public func refreshMissionRoi(missionId: String) async -> MissionRoiSummaryRecord? { nil }
+    public func refreshDocs(projectId: String, kind: DocKind?) async -> [DocMetaRecord] { [] }
+    public func searchDocs(projectId: String, query: String, kind: DocKind?) async -> [DocSectionHitRecord] { [] }
+    public func readDoc(projectId: String, docId: String, tocOnly: Bool, section: String?) async -> DocReadResultRecord? { nil }
+    public func refreshStaleDocs(projectId: String) async -> [DocMetaRecord] { [] }
+    public func docsForFiles(projectId: String, paths: [String]) async -> DocsForFilesResultRecord {
+        DocsForFilesResultRecord(rows: [], truncated: false)
+    }
+    public func markDocVerified(projectId: String, docId: String, commit: String) async -> Bool { false }
+    public func upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: UInt64) async -> Bool { false }
+    public func rebuildDocsIndex(projectId: String) async -> Bool { false }
+    public func refreshUpdateStatus() async -> UpdateStatusRecord? { nil }
+    public func checkForUpdate(manifestUrl: String?) async -> Bool { false }
+    public func stageUpdate(version: String) async -> Bool { false }
+    public func applyUpdate(version: String, target: UpdateApplyTarget?, drainMode: UpdateDrainMode?, graceSecs: UInt32?) async -> Bool { false }
+    public func cancelUpdate(version: String?) async -> Bool { false }
+    public func saveUpdatePolicy(_ policy: UpdatePolicyRecord) async -> Bool { false }
+    public func cancelOutboxEntry(clientRequestId: String) async -> Bool { false }
+    public func editOutboxEntry(clientRequestId: String, newBody: String) async -> PendingOutboxItem? { nil }
+    public func flushOutbox() async -> [PendingOutboxItem] { [] }
+    public func listPairedHosts() async -> [PairedHostRecord] { [] }
+    public func beginPairingQr(qrText: String, address: String) async -> PendingPairingRecord? { nil }
+    public func beginPairingTyped(address: String, code: String) async -> PendingPairingRecord? { nil }
+    public func confirmPairing(pendingId: String) async -> PairedHostRecord? { nil }
+    public func rejectPairing(pendingId: String) async -> Bool { false }
+    public func forgetHost(envId: String) async -> Bool { false }
+    public func enableCoordination(envId: String, coordinationUrl: String) async -> HostModesRecord? { nil }
+    public func disableCoordination(envId: String) async -> HostModesRecord? { nil }
+    public func enableDirectPublic(envId: String, endpoint: String, allowedCidrs: [String], riskAcknowledged: Bool) async -> HostModesRecord? { nil }
+    public func disableDirectPublic(envId: String) async -> HostModesRecord? { nil }
+    public func setRouteOrder(envId: String, order: [RouteMode]) async -> HostModesRecord? { nil }
+    public func fetchRetiredIntents(envId: String) async throws -> [PendingOutboxItem] {
+        throw AkortBridgeError.bridgeFailure(message: errorMessage)
+    }
+    public func discardRetiredIntents(envId: String, clientRequestIds: [String]) async -> UInt64 { 0 }
+}
+
 private final class WeakStoreRef: @unchecked Sendable {
     weak var value: AkortMobileStore?
 
@@ -3599,7 +4458,7 @@ public final class AkortMobileStore {
     // Preserved drafts and offline queue scoped by thread ID
     public var draftsByThread: [String: String] = [:]
     public var pendingOutbox: [PendingOutboxItem] = []
-    public var selectedMissionId: String? = "mission-atlas"
+    public var selectedMissionId: String? = nil
     public var isEnvironmentDisconnected: Bool = false
 
     public var accountSources: [AccountSourceRecord] = []
@@ -3615,11 +4474,21 @@ public final class AkortMobileStore {
     public var staleDocs: [DocMetaRecord] = []
     public var updateStatus: UpdateStatusRecord?
     public var pairedHosts: [PairedHostRecord] = []
+    public var pairedDevices: [PairedDeviceRecord] = []
     public var pendingPairing: PendingPairingRecord?
     public var staleCollections: Set<String> = []
     public var lastBridgeError: String? = nil
     public var selectedNodeId: String? = nil
     public private(set) var focusedThreadId: String?
+    public private(set) var isSessionSuspended: Bool = false
+    public private(set) var hasActiveSession: Bool = false
+    public private(set) var isUsingShadowBackend: Bool = false
+    public private(set) var apnsDeviceToken: String? = nil
+    public private(set) var pushPrivacy: PushPrivacy = .generic
+    public var pushRegistrationError: String? = nil
+    public var activeDeepLinkTarget: DeepLinkTarget? = nil
+    public var focusedNeedsYouRequestId: String? = nil
+    public var focusedPrId: String? = nil
 
     public var confirmedRecoveryBannerCount: UInt32 {
         guard !isRecoveryBannerDismissed, let batch = recoveryBatch, batch.unresolvedCount > 0 else {
@@ -3631,6 +4500,13 @@ public final class AkortMobileStore {
     public init(client: any AkortMobileClient = ShadowAkortMobileClient()) {
         self.client = client
         self.backendMode = client.mode
+        self.isUsingShadowBackend = client is ShadowAkortMobileClient
+        self.hasActiveSession = client.hasActiveSession
+        self.selectedMissionId = self.isUsingShadowBackend ? "mission-atlas" : nil
+        self.lastBridgeError = client.lastError
+        if !self.isUsingShadowBackend {
+            self.isEnvironmentDisconnected = !client.hasActiveSession || client.isOfflineSession
+        }
         let ref = WeakStoreRef(self)
         client.setChangeHandler {
             Task { @MainActor in
@@ -3647,17 +4523,30 @@ public final class AkortMobileStore {
         initialEnvId: String? = nil
     ) -> AkortMobileStore {
         #if canImport(AkortMobileFFI)
-        if let client = FfiAkortMobileClient.connectPaired(
-            storageDir: storageDir,
-            deviceId: deviceId,
-            principalId: principalId,
-            deviceLabel: deviceLabel,
-            initialEnvId: initialEnvId
-        ) {
+        do {
+            let client = try FfiAkortMobileClient.connectPaired(
+                storageDir: storageDir,
+                deviceId: deviceId,
+                principalId: principalId,
+                deviceLabel: deviceLabel,
+                initialEnvId: initialEnvId
+            )
             return AkortMobileStore(client: client)
+        } catch {
+            let message = String.localizedStringWithFormat(
+                String(localized: "error.host_store_unavailable"),
+                error.localizedDescription
+            )
+            return AkortMobileStore(client: UnavailableAkortMobileClient(mode: .paired, errorMessage: message))
         }
+        #else
+        return AkortMobileStore(
+            client: UnavailableAkortMobileClient(
+                mode: .paired,
+                errorMessage: String(localized: "error.ffi_unavailable")
+            )
+        )
         #endif
-        return AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
     }
 
     public static func make(
@@ -3667,18 +4556,34 @@ public final class AkortMobileStore {
         deviceId: String = "ios-local",
         storageDir: String? = nil
     ) -> AkortMobileStore {
-        #if canImport(AkortMobileFFI)
-        if let client = FfiAkortMobileClient.connect(
-            mode: mode,
-            environmentId: environmentId,
-            principalId: principalId,
-            deviceId: deviceId,
-            storageDir: storageDir
-        ) {
-            return AkortMobileStore(client: client)
+        if mode == .shadow {
+            return AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
         }
+        #if canImport(AkortMobileFFI)
+        do {
+            let client = try FfiAkortMobileClient.connect(
+                mode: mode,
+                environmentId: environmentId,
+                principalId: principalId,
+                deviceId: deviceId,
+                storageDir: storageDir
+            )
+            return AkortMobileStore(client: client)
+        } catch {
+            let message = String.localizedStringWithFormat(
+                String(localized: "error.session_connect_failed"),
+                error.localizedDescription
+            )
+            return AkortMobileStore(client: UnavailableAkortMobileClient(mode: mode, errorMessage: message))
+        }
+        #else
+        return AkortMobileStore(
+            client: UnavailableAkortMobileClient(
+                mode: mode,
+                errorMessage: String(localized: "error.ffi_unavailable")
+            )
+        )
         #endif
-        return AkortMobileStore(client: ShadowAkortMobileClient(mode: mode))
     }
 
     public func bootstrap() async {
@@ -3725,6 +4630,12 @@ public final class AkortMobileStore {
         updateStatus = await upd
         pendingOutbox = await queued
         pairedHosts = await client.listPairedHosts()
+        if client.hasActiveSession {
+            pairedDevices = (await client.listDevicesPage(pageSize: 100, pageToken: "")).rows
+            if let token = apnsDeviceToken {
+                _ = await registerPushToken(token: token, privacy: pushPrivacy)
+            }
+        }
         if let batch = await rec {
             applyConfirmedRecoveryBatch(batch)
             recoveryLeads = await loadAllRecoveryLeads(recoveryId: batch.recoveryId)
@@ -3738,6 +4649,17 @@ public final class AkortMobileStore {
             await openThread(threadId: rootThread)
         }
         syncDiagnostics()
+    }
+
+    public func retryConnection() async {
+        pairedHosts = await client.listPairedHosts()
+        if !client.hasActiveSession,
+           let targetEnv = pairedHosts.first(where: { $0.status == .ready })?.envId ?? pairedHosts.first?.envId {
+            if await client.connectHost(envId: targetEnv) {
+                adoptHostSwitch()
+            }
+        }
+        await bootstrap()
     }
 
     public func selectMission(_ missionId: String) async {
@@ -4084,8 +5006,330 @@ public final class AkortMobileStore {
     }
 
     private func syncDiagnostics() {
+        backendMode = client.mode
+        hasActiveSession = client.hasActiveSession
+        if !isUsingShadowBackend {
+            isEnvironmentDisconnected = !client.hasActiveSession || client.isOfflineSession
+        }
         staleCollections = client.staleCollections
         lastBridgeError = client.lastError
+    }
+
+    @discardableResult
+    public func sendMessage(threadId: String, text: String) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if isEnvironmentDisconnected {
+            await queueMessageAsync(threadId: threadId, text: trimmed)
+            return false
+        }
+        if let shadow = client as? ShadowAkortMobileClient {
+            await shadow.setOffline(isEnvironmentDisconnected)
+        }
+        do {
+            let receipt = try await client.sendMessage(threadId: threadId, text: trimmed)
+            guard receipt.phase.isSuccess else {
+                syncDiagnostics()
+                lastBridgeError = receipt.failureMessage
+                return false
+            }
+            if draftsByThread[threadId]?.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
+                draftsByThread[threadId] = ""
+            }
+            messagesByThread[threadId] = await client.fetchThreadMessages(threadId: threadId)
+            syncDiagnostics()
+            return true
+        } catch {
+            syncDiagnostics()
+            lastBridgeError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func steerAgent(
+        agentId: String,
+        turnId: String,
+        method: SteerMethod = .sendNow,
+        text: String?,
+        promoteItemId: String? = nil,
+        threadId: String? = nil
+    ) async -> Bool {
+        guard !isEnvironmentDisconnected else {
+            lastBridgeError = String(localized: "error.action_requires_online")
+            return false
+        }
+        let trimmedText = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payloadText = (trimmedText?.isEmpty == false) ? trimmedText : nil
+        guard payloadText != nil || promoteItemId != nil else { return false }
+        let targetThreadId = threadId ?? focusedThreadId
+        do {
+            let receipt = try await client.steerAgent(
+                agentId: agentId,
+                turnId: turnId,
+                method: method,
+                text: payloadText,
+                promoteItemId: promoteItemId
+            )
+            guard receipt.phase.isSuccess else {
+                syncDiagnostics()
+                lastBridgeError = receipt.failureMessage
+                return false
+            }
+            if let targetThreadId,
+               let payloadText,
+               draftsByThread[targetThreadId]?.trimmingCharacters(in: .whitespacesAndNewlines) == payloadText {
+                draftsByThread[targetThreadId] = ""
+            }
+            if let targetThreadId {
+                messagesByThread[targetThreadId] = await client.fetchThreadMessages(threadId: targetThreadId)
+            }
+            if let missionId = selectedMissionId {
+                treeNodes = await client.fetchTreeNodes(missionId: missionId)
+            }
+            syncDiagnostics()
+            return true
+        } catch {
+            syncDiagnostics()
+            lastBridgeError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func stopAgent(agentId: String, turnId: String) async -> Bool {
+        guard !isEnvironmentDisconnected else {
+            lastBridgeError = String(localized: "error.action_requires_online")
+            return false
+        }
+        do {
+            let receipt = try await client.stopAgent(agentId: agentId, turnId: turnId)
+            guard receipt.phase.isSuccess else {
+                syncDiagnostics()
+                lastBridgeError = receipt.failureMessage
+                return false
+            }
+            missions = await client.fetchMissions()
+            if let missionId = selectedMissionId {
+                treeNodes = await client.fetchTreeNodes(missionId: missionId)
+            }
+            if let threadId = focusedThreadId {
+                messagesByThread[threadId] = await client.fetchThreadMessages(threadId: threadId)
+            }
+            syncDiagnostics()
+            return true
+        } catch {
+            syncDiagnostics()
+            lastBridgeError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func pauseMission(missionId: String) async -> Bool {
+        guard !isEnvironmentDisconnected else {
+            lastBridgeError = String(localized: "error.action_requires_online")
+            return false
+        }
+        do {
+            let receipt = try await client.pauseMission(missionId: missionId)
+            guard receipt.phase.isSuccess else {
+                syncDiagnostics()
+                lastBridgeError = receipt.failureMessage
+                return false
+            }
+            missions = await client.fetchMissions()
+            if selectedMissionId == missionId {
+                treeNodes = await client.fetchTreeNodes(missionId: missionId)
+            }
+            syncDiagnostics()
+            return true
+        } catch {
+            syncDiagnostics()
+            lastBridgeError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func resumeMission(missionId: String) async -> Bool {
+        guard !isEnvironmentDisconnected else {
+            lastBridgeError = String(localized: "error.action_requires_online")
+            return false
+        }
+        do {
+            let receipt = try await client.resumeMission(missionId: missionId)
+            guard receipt.phase.isSuccess else {
+                syncDiagnostics()
+                lastBridgeError = receipt.failureMessage
+                return false
+            }
+            missions = await client.fetchMissions()
+            if selectedMissionId == missionId {
+                treeNodes = await client.fetchTreeNodes(missionId: missionId)
+            }
+            syncDiagnostics()
+            return true
+        } catch {
+            syncDiagnostics()
+            lastBridgeError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func revokeDevice(deviceId: String) async -> Bool {
+        do {
+            let receipt = try await client.revokeDevice(deviceId: deviceId)
+            guard receipt.phase.isSuccess else {
+                syncDiagnostics()
+                lastBridgeError = receipt.failureMessage
+                return false
+            }
+            await refreshPairedDevices()
+            syncDiagnostics()
+            return true
+        } catch {
+            syncDiagnostics()
+            lastBridgeError = error.localizedDescription
+            return false
+        }
+    }
+
+    public func suspend() async {
+        guard client.hasActiveSession else { return }
+        do {
+            try await client.suspend()
+            isSessionSuspended = await client.isSuspended()
+        } catch {
+            lastBridgeError = error.localizedDescription
+        }
+    }
+
+    public func resume() async {
+        guard client.hasActiveSession else { return }
+        do {
+            try await client.resume()
+            isSessionSuspended = await client.isSuspended()
+            syncDiagnostics()
+        } catch {
+            lastBridgeError = error.localizedDescription
+        }
+    }
+
+    public func isSuspended() async -> Bool {
+        let suspended = await client.isSuspended()
+        isSessionSuspended = suspended
+        return suspended
+    }
+
+    @discardableResult
+    public func registerPushToken(token: String, privacy: PushPrivacy = .generic) async -> Bool {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        apnsDeviceToken = trimmed
+        pushPrivacy = privacy
+        pushRegistrationError = nil
+        guard client.hasActiveSession else { return false }
+        do {
+            let receipt = try await client.registerPushToken(platform: .ios, token: trimmed, privacy: privacy)
+            guard receipt.phase.isSuccess else {
+                pushRegistrationError = receipt.failureMessage
+                return false
+            }
+            return true
+        } catch {
+            pushRegistrationError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func unregisterPushToken(platform: PushPlatform? = .ios) async -> Bool {
+        guard client.hasActiveSession else {
+            apnsDeviceToken = nil
+            return true
+        }
+        do {
+            let receipt = try await client.unregisterPushToken(platform: platform)
+            guard receipt.phase.isSuccess else {
+                pushRegistrationError = receipt.failureMessage
+                return false
+            }
+            apnsDeviceToken = nil
+            return true
+        } catch {
+            pushRegistrationError = error.localizedDescription
+            return false
+        }
+    }
+
+    public func parseDeepLink(url: String) throws -> DeepLinkTarget {
+        try client.parseDeepLink(url: url)
+    }
+
+    public static func parseDeepLink(url: String) throws -> DeepLinkTarget {
+        try AkortDeepLinkParser.parse(url: url)
+    }
+
+    public func refreshPairedDevices() async {
+        let page = await client.listDevicesPage(pageSize: 100, pageToken: "")
+        pairedDevices = page.rows
+        syncDiagnostics()
+    }
+
+    public func listTranscriptPage(
+        threadId: String,
+        pageSize: UInt32 = 50,
+        pageToken: String = "",
+        afterOrdinal: UInt64? = nil,
+        tail: UInt32? = nil,
+        maxTokens: UInt32? = nil,
+        maxItems: UInt32? = nil
+    ) async -> TranscriptPageRecord {
+        let page = await client.listTranscriptPage(
+            threadId: threadId,
+            pageSize: pageSize,
+            pageToken: pageToken,
+            afterOrdinal: afterOrdinal,
+            tail: tail,
+            maxTokens: maxTokens,
+            maxItems: maxItems
+        )
+        syncDiagnostics()
+        return page
+    }
+
+    public func listMissionsPage(
+        projectId: String? = nil,
+        pageSize: UInt32 = 50,
+        pageToken: String = ""
+    ) async -> MissionsPageRecord {
+        let page = await client.listMissionsPage(projectId: projectId, pageSize: pageSize, pageToken: pageToken)
+        syncDiagnostics()
+        return page
+    }
+
+    public func listRequestsPage(
+        missionId: String? = nil,
+        pageSize: UInt32 = 50,
+        pageToken: String = ""
+    ) async -> RequestsPageRecord {
+        let page = await client.listRequestsPage(missionId: missionId, pageSize: pageSize, pageToken: pageToken)
+        syncDiagnostics()
+        return page
+    }
+
+    public func listDevicesPage(pageSize: UInt32 = 50, pageToken: String = "") async -> DevicesPageRecord {
+        let page = await client.listDevicesPage(pageSize: pageSize, pageToken: pageToken)
+        syncDiagnostics()
+        return page
+    }
+
+    public func listMarkersPage(threadId: String, pageToken: String? = nil) async -> MarkersPageRecord {
+        let page = await client.listMarkersPage(threadId: threadId, pageToken: pageToken)
+        syncDiagnostics()
+        return page
     }
 
     public func refreshAccountSources() async {
@@ -4343,6 +5587,45 @@ public final class AkortMobileStore {
         syncDiagnostics()
     }
 
+    public func docsForFiles(projectId: String, paths: [String]) async -> DocsForFilesResultRecord {
+        let result = await client.docsForFiles(projectId: projectId, paths: paths)
+        syncDiagnostics()
+        return result
+    }
+
+    @discardableResult
+    public func markDocVerified(projectId: String, docId: String, commit: String) async -> Bool {
+        let ok = await client.markDocVerified(projectId: projectId, docId: docId, commit: commit)
+        if ok {
+            await refreshDocs(projectId: projectId)
+            await refreshStaleDocs(projectId: projectId)
+        }
+        syncDiagnostics()
+        return ok
+    }
+
+    @discardableResult
+    public func upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: UInt64) async -> Bool {
+        let ok = await client.upsertDoc(projectId: projectId, relPath: relPath, markdown: markdown, expectedRevision: expectedRevision)
+        if ok {
+            await refreshDocs(projectId: projectId)
+            await refreshStaleDocs(projectId: projectId)
+        }
+        syncDiagnostics()
+        return ok
+    }
+
+    @discardableResult
+    public func rebuildDocsIndex(projectId: String) async -> Bool {
+        let ok = await client.rebuildDocsIndex(projectId: projectId)
+        if ok {
+            await refreshDocs(projectId: projectId)
+            await refreshStaleDocs(projectId: projectId)
+        }
+        syncDiagnostics()
+        return ok
+    }
+
     public func refreshUpdateStatus() async {
         updateStatus = await client.refreshUpdateStatus()
         syncDiagnostics()
@@ -4436,9 +5719,12 @@ public final class AkortMobileStore {
 
     public func confirmPairing(pendingId: String? = nil) async {
         guard let pendingId = pendingId ?? pendingPairing?.pendingId else { return }
-        if await client.confirmPairing(pendingId: pendingId) != nil {
+        if let pairedHost = await client.confirmPairing(pendingId: pendingId) {
             pendingPairing = nil
             pairedHosts = await client.listPairedHosts()
+            if !client.hasActiveSession {
+                await connectHost(envId: pairedHost.envId)
+            }
         }
         syncDiagnostics()
     }
@@ -4511,7 +5797,92 @@ public final class AkortMobileStore {
 }
 
 #if canImport(AkortMobileFFI)
-import AkortMobileFFI
+
+public final class KeychainSecureSecretStore: SecureSecretStore, @unchecked Sendable {
+    public let service: String
+    public let accessGroup: String?
+    private let lock = NSLock()
+
+    public init(service: String = "dev.akort.mobile.secrets", accessGroup: String? = nil) {
+        self.service = service
+        self.accessGroup = accessGroup
+    }
+
+    private func baseQuery(for key: String) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: key
+        ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return query
+    }
+
+    private func storageError(_ operation: String, status: OSStatus) -> MobileError {
+        if let detail = SecCopyErrorMessageString(status, nil) as String? {
+            return MobileError.Storage(message: "Keychain \(operation) failed (\(status)): \(detail)")
+        }
+        return MobileError.Storage(message: "Keychain \(operation) failed with OSStatus \(status)")
+    }
+
+    public func getSecret(key: String) throws -> String? {
+        try lock.withLock {
+            var query = baseQuery(for: key)
+            query[kSecReturnData as String] = kCFBooleanTrue as Any
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &item)
+            if status == errSecItemNotFound {
+                return nil
+            }
+            guard status == errSecSuccess else {
+                throw storageError("getSecret", status: status)
+            }
+            guard let data = item as? Data, let value = String(data: data, encoding: .utf8) else {
+                throw MobileError.Storage(message: "Keychain item for key '\(key)' is not valid UTF-8 data")
+            }
+            return value
+        }
+    }
+
+    public func setSecret(key: String, value: String) throws {
+        try lock.withLock {
+            let data = Data(value.utf8)
+            let query = baseQuery(for: key)
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            if addStatus == errSecSuccess {
+                return
+            }
+            if addStatus == errSecDuplicateItem {
+                let attributesToUpdate: [String: Any] = [
+                    kSecValueData as String: data,
+                    kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                ]
+                let updateStatus = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
+                if updateStatus == errSecSuccess {
+                    return
+                }
+                throw storageError("setSecret(update)", status: updateStatus)
+            }
+            throw storageError("setSecret(add)", status: addStatus)
+        }
+    }
+
+    public func deleteSecret(key: String) throws {
+        try lock.withLock {
+            let status = SecItemDelete(baseQuery(for: key) as CFDictionary)
+            if status == errSecSuccess || status == errSecItemNotFound {
+                return
+            }
+            throw storageError("deleteSecret", status: status)
+        }
+    }
+}
 
 private final class FfiSnapshotRelay: MobileObserver, @unchecked Sendable {
     weak var owner: FfiAkortMobileClient?
@@ -4567,6 +5938,15 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
         withStateLock { activeMode }
     }
 
+    public var hasActiveSession: Bool {
+        withStateLock { activeSession != nil }
+    }
+
+    public var isOfflineSession: Bool {
+        guard let session else { return true }
+        return session.isOffline()
+    }
+
     private var session: MobileSession? {
         withStateLock { activeSession }
     }
@@ -4580,18 +5960,18 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
         deviceId: String,
         principalId: String,
         deviceLabel: String,
-        initialEnvId: String?
-    ) -> FfiAkortMobileClient? {
-        guard let hosts = try? MobileHosts.open(
+        initialEnvId: String?,
+        secretStore: SecureSecretStore = KeychainSecureSecretStore()
+    ) throws -> FfiAkortMobileClient {
+        let hosts = try MobileHosts.open(
             storageDir: storageDir,
             deviceId: deviceId,
             principalId: principalId,
-            deviceLabel: deviceLabel
-        ) else {
-            return nil
-        }
+            deviceLabel: deviceLabel,
+            secretStore: secretStore
+        )
         let envId = initialEnvId ?? hosts.hosts().first(where: { $0.status == .ready })?.envId
-        let client = FfiAkortMobileClient(mode: .shadow, session: nil, hosts: hosts, environmentId: envId ?? "")
+        let client = FfiAkortMobileClient(mode: .paired, session: nil, hosts: hosts, environmentId: envId ?? "")
         if let envId {
             _ = client.connectHostNow(envId: envId)
         }
@@ -4603,38 +5983,45 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
         environmentId: String,
         principalId: String,
         deviceId: String,
-        storageDir: String?
-    ) -> FfiAkortMobileClient? {
+        storageDir: String?,
+        secretStore: SecureSecretStore = KeychainSecureSecretStore()
+    ) throws -> FfiAkortMobileClient {
         let ffiMode: MobileBackendMode
         switch mode {
         case .shadow:
             ffiMode = .shadow
         case .grpc(let endpoint):
             ffiMode = .grpc(endpoint: endpoint)
-        }
-        do {
-            let session = try MobileSession.connect(
-                mode: ffiMode,
-                environmentId: environmentId,
-                principalId: principalId,
-                deviceId: deviceId,
-                storageDir: storageDir
-            )
-            let hosts = try MobileHosts.open(
+        case .paired:
+            return try connectPaired(
                 storageDir: storageDir,
                 deviceId: deviceId,
                 principalId: principalId,
-                deviceLabel: deviceId
+                deviceLabel: deviceId,
+                initialEnvId: environmentId.isEmpty ? nil : environmentId,
+                secretStore: secretStore
             )
-            return FfiAkortMobileClient(
-                mode: mode,
-                session: session,
-                hosts: hosts,
-                environmentId: environmentId
-            )
-        } catch {
-            return nil
         }
+        let session = try MobileSession.connect(
+            mode: ffiMode,
+            environmentId: environmentId,
+            principalId: principalId,
+            deviceId: deviceId,
+            storageDir: storageDir
+        )
+        let hosts = try MobileHosts.open(
+            storageDir: storageDir,
+            deviceId: deviceId,
+            principalId: principalId,
+            deviceLabel: deviceId,
+            secretStore: secretStore
+        )
+        return FfiAkortMobileClient(
+            mode: mode,
+            session: session,
+            hosts: hosts,
+            environmentId: environmentId
+        )
     }
 
     public init(mode: BackendMode, session: MobileSession?, hosts: MobileHosts?, environmentId: String) {
@@ -4645,7 +6032,7 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
     }
 
     deinit {
-        adopt(nil, environmentId: "", mode: .shadow)
+        adopt(nil, environmentId: "", mode: .paired)
     }
 
     private func adopt(_ next: MobileSession?, environmentId: String, mode: BackendMode) {
@@ -4841,6 +6228,67 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
         )
     }
 
+    private func mobileSteerMethod(_ method: SteerMethod) -> MobileSteerMethod {
+        switch method {
+        case .sendNow: .sendNow
+        case .safeRestart: .safeRestart
+        }
+    }
+
+    private func mobilePushPlatform(_ platform: PushPlatform) -> MobilePushPlatform {
+        switch platform {
+        case .ios: .ios
+        case .android: .android
+        }
+    }
+
+    private func mobilePushPrivacy(_ privacy: PushPrivacy) -> MobilePushPrivacy {
+        switch privacy {
+        case .generic: .generic
+        case .typed: .typed
+        }
+    }
+
+    private func mapPairedDevice(_ device: MobilePairedDevice) -> PairedDeviceRecord {
+        PairedDeviceRecord(
+            id: device.id,
+            revision: device.revision,
+            label: device.label,
+            principalId: device.principalId,
+            platformKey: device.platformKey,
+            pairedAtMs: device.pairedAtMs,
+            lastSeenMs: device.lastSeenMs,
+            revoked: device.revoked
+        )
+    }
+
+    private func mapMarker(_ marker: MobileMarker) -> MarkerRecord {
+        MarkerRecord(
+            id: marker.id,
+            revision: marker.revision,
+            threadId: marker.threadId,
+            turnId: marker.turnId,
+            ordinal: marker.ordinal,
+            label: marker.label,
+            occurredAtMs: marker.occurredAtMs
+        )
+    }
+
+    public func sendMessage(threadId: String, text: String) async throws -> ReceiptRecord {
+        guard let session else {
+            throw AkortBridgeError.bridgeFailure(message: Self.sessionUnavailableMessage)
+        }
+        do {
+            let receipt = try session.sendMessage(threadId: threadId, text: text)
+            clearError()
+            _ = accepted(receipt)
+            return mapReceipt(receipt)
+        } catch {
+            record(error)
+            throw error
+        }
+    }
+
     public func queueMessage(threadId: String, text: String) async throws -> ReceiptRecord {
         guard let session else {
             throw AkortBridgeError.bridgeFailure(message: Self.sessionUnavailableMessage)
@@ -4854,6 +6302,241 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
             record(error)
             throw error
         }
+    }
+
+    public func steerAgent(agentId: String, turnId: String, method: SteerMethod, text: String?, promoteItemId: String?) async throws -> ReceiptRecord {
+        guard let session else {
+            throw AkortBridgeError.bridgeFailure(message: Self.sessionUnavailableMessage)
+        }
+        do {
+            let receipt = try session.steerAgent(
+                agentId: agentId,
+                turnId: turnId,
+                method: mobileSteerMethod(method),
+                text: text,
+                promoteItemId: promoteItemId
+            )
+            clearError()
+            _ = accepted(receipt)
+            return mapReceipt(receipt)
+        } catch {
+            record(error)
+            throw error
+        }
+    }
+
+    public func stopAgent(agentId: String, turnId: String) async throws -> ReceiptRecord {
+        guard let session else {
+            throw AkortBridgeError.bridgeFailure(message: Self.sessionUnavailableMessage)
+        }
+        do {
+            let receipt = try session.stopAgent(agentId: agentId, turnId: turnId)
+            clearError()
+            _ = accepted(receipt)
+            return mapReceipt(receipt)
+        } catch {
+            record(error)
+            throw error
+        }
+    }
+
+    public func pauseMission(missionId: String) async throws -> ReceiptRecord {
+        guard let session else {
+            throw AkortBridgeError.bridgeFailure(message: Self.sessionUnavailableMessage)
+        }
+        do {
+            let receipt = try session.pauseTree(missionId: missionId)
+            clearError()
+            _ = accepted(receipt)
+            return mapReceipt(receipt)
+        } catch {
+            record(error)
+            throw error
+        }
+    }
+
+    public func resumeMission(missionId: String) async throws -> ReceiptRecord {
+        guard let session else {
+            throw AkortBridgeError.bridgeFailure(message: Self.sessionUnavailableMessage)
+        }
+        do {
+            let receipt = try session.resumeTree(missionId: missionId)
+            clearError()
+            _ = accepted(receipt)
+            return mapReceipt(receipt)
+        } catch {
+            record(error)
+            throw error
+        }
+    }
+
+    public func revokeDevice(deviceId: String) async throws -> ReceiptRecord {
+        guard let session else {
+            throw AkortBridgeError.bridgeFailure(message: Self.sessionUnavailableMessage)
+        }
+        do {
+            let receipt = try session.revokeDevice(deviceId: deviceId)
+            clearError()
+            _ = accepted(receipt)
+            return mapReceipt(receipt)
+        } catch {
+            record(error)
+            throw error
+        }
+    }
+
+    public func suspend() async throws {
+        guard let session else { return }
+        do {
+            try session.suspend()
+            clearError()
+        } catch {
+            record(error)
+            throw error
+        }
+    }
+
+    public func resume() async throws {
+        guard let session else { return }
+        do {
+            try session.resume()
+            clearError()
+        } catch {
+            record(error)
+            throw error
+        }
+    }
+
+    public func isSuspended() async -> Bool {
+        session?.isSuspended() ?? false
+    }
+
+    public func registerPushToken(platform: PushPlatform, token: String, privacy: PushPrivacy) async throws -> ReceiptRecord {
+        guard let session else {
+            throw AkortBridgeError.bridgeFailure(message: Self.sessionUnavailableMessage)
+        }
+        do {
+            let receipt = try session.registerPushToken(
+                platform: mobilePushPlatform(platform),
+                token: token,
+                privacy: mobilePushPrivacy(privacy)
+            )
+            clearError()
+            _ = accepted(receipt)
+            return mapReceipt(receipt)
+        } catch {
+            record(error)
+            throw error
+        }
+    }
+
+    public func unregisterPushToken(platform: PushPlatform?) async throws -> ReceiptRecord {
+        guard let session else {
+            throw AkortBridgeError.bridgeFailure(message: Self.sessionUnavailableMessage)
+        }
+        do {
+            let receipt = try session.unregisterPushToken(platform: platform.map(mobilePushPlatform))
+            clearError()
+            _ = accepted(receipt)
+            return mapReceipt(receipt)
+        } catch {
+            record(error)
+            throw error
+        }
+    }
+
+    public func parseDeepLink(url: String) throws -> DeepLinkTarget {
+        try AkortDeepLinkParser.parse(url: url)
+    }
+
+    public func listTranscriptPage(
+        threadId: String,
+        pageSize: UInt32,
+        pageToken: String,
+        afterOrdinal: UInt64?,
+        tail: UInt32?,
+        maxTokens: UInt32?,
+        maxItems: UInt32?
+    ) async -> TranscriptPageRecord {
+        guard let session else { return TranscriptPageRecord(items: []) }
+        guard let page = perform({
+            try session.listTranscriptPage(
+                threadId: threadId,
+                pageSize: pageSize,
+                pageToken: pageToken,
+                afterOrdinal: afterOrdinal,
+                tail: tail,
+                maxTokens: maxTokens,
+                maxItems: maxItems
+            )
+        }) else {
+            return TranscriptPageRecord(items: [])
+        }
+        return TranscriptPageRecord(
+            items: page.items.map(mapTranscriptItem),
+            nextPageToken: page.nextPageToken,
+            hasMore: page.hasMore,
+            truncated: page.truncated,
+            nextAfterOrdinal: page.nextAfterOrdinal
+        )
+    }
+
+    public func listMissionsPage(projectId: String?, pageSize: UInt32, pageToken: String) async -> MissionsPageRecord {
+        guard let session else { return MissionsPageRecord(rows: []) }
+        guard let page = perform({
+            try session.listMissionsPage(projectId: projectId, pageSize: pageSize, pageToken: pageToken)
+        }) else {
+            return MissionsPageRecord(rows: [])
+        }
+        let snapshot = currentSnapshot()
+        return MissionsPageRecord(
+            rows: page.rows.map { mapMission($0, snapshot: snapshot) },
+            nextPageToken: page.nextPageToken,
+            hasMore: page.hasMore
+        )
+    }
+
+    public func listRequestsPage(missionId: String?, pageSize: UInt32, pageToken: String) async -> RequestsPageRecord {
+        guard let session else { return RequestsPageRecord(rows: []) }
+        guard let page = perform({
+            try session.listRequestsPage(missionId: missionId, pageSize: pageSize, pageToken: pageToken)
+        }) else {
+            return RequestsPageRecord(rows: [])
+        }
+        let envId = environmentId
+        return RequestsPageRecord(
+            rows: page.rows.map { mapNeedsYou($0, environmentId: envId) },
+            nextPageToken: page.nextPageToken,
+            hasMore: page.hasMore
+        )
+    }
+
+    public func listDevicesPage(pageSize: UInt32, pageToken: String) async -> DevicesPageRecord {
+        guard let session else { return DevicesPageRecord(rows: []) }
+        guard let page = perform({
+            try session.listDevicesPage(pageSize: pageSize, pageToken: pageToken)
+        }) else {
+            return DevicesPageRecord(rows: [])
+        }
+        return DevicesPageRecord(
+            rows: page.rows.map(mapPairedDevice),
+            nextPageToken: page.nextPageToken,
+            hasMore: page.hasMore
+        )
+    }
+
+    public func listMarkersPage(threadId: String, pageToken: String?) async -> MarkersPageRecord {
+        guard let session else { return MarkersPageRecord(rows: []) }
+        guard let page = perform({
+            try session.listMarkersPage(threadId: threadId, pageToken: pageToken)
+        }) else {
+            return MarkersPageRecord(rows: [])
+        }
+        return MarkersPageRecord(
+            rows: page.rows.map(mapMarker),
+            complete: page.complete,
+            nextPageToken: page.nextPageToken
+        )
     }
 
     public func answerRequest(requestId: String, answer: String, optionKey: String?) async throws -> ReceiptRecord {
@@ -4997,7 +6680,7 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
         )
     }
 
-    private func mapMission(_ mission: MobileMission, snapshot: MobileSnapshot) -> MissionRow {
+    private func mapMission(_ mission: MobileMission, snapshot: MobileSnapshot?) -> MissionRow {
         let state: AgentState
         if mission.needsYouCount > 0 {
             state = .needsYou
@@ -5015,17 +6698,18 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
             state = .done
         }
         let active = mission.runningCount + mission.waitingCount + mission.needsYouCount + mission.queuedCount
-        let rootThread = snapshot.agents.first(where: { $0.id == mission.rootId })?.threadId ?? mission.rootId
+        let rootThread = snapshot?.agents.first(where: { $0.id == mission.rootId })?.threadId ?? mission.rootId
         return MissionRow(
             id: mission.id,
             project: mission.projectId,
             title: mission.title,
-            hostBadge: snapshot.environmentId,
+            hostBadge: snapshot?.environmentId ?? environmentId,
             state: state,
             overlay: nil,
             activeAgentCount: Int(min(active, UInt64(Int.max))),
             updatedLabel: mission.staleSinceMs == nil ? String(localized: "now") : String(localized: "stale"),
-            rootThreadId: rootThread
+            rootThreadId: rootThread,
+            pausePhase: mission.pausePhase
         )
     }
 
@@ -5196,7 +6880,8 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
             spawnLabel: spawnLabel,
             ordinal: item.ordinal,
             attachments: item.attachments.map(mapAttachment),
-            handoff: handoff
+            handoff: handoff,
+            turnId: item.turnId
         )
     }
 
@@ -6498,6 +8183,40 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
             try session.listStaleDocs(projectId: projectId, pageSize: 100, pageToken: "")
         }
         return page?.rows.map(mapDocMeta) ?? []
+    }
+
+    public func docsForFiles(projectId: String, paths: [String]) async -> DocsForFilesResultRecord {
+        guard let session else { return DocsForFilesResultRecord(rows: [], truncated: false) }
+        guard let result = perform({
+            try session.docsForFiles(projectId: projectId, paths: paths)
+        }) else {
+            return DocsForFilesResultRecord(rows: [], truncated: false)
+        }
+        return DocsForFilesResultRecord(rows: result.rows.map(mapDocMeta), truncated: result.truncated)
+    }
+
+    public func markDocVerified(projectId: String, docId: String, commit: String) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.markDocVerified(projectId: projectId, docId: docId, commit: commit)
+        }
+        return accepted(receipt)
+    }
+
+    public func upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: UInt64) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.upsertDoc(projectId: projectId, relPath: relPath, markdown: markdown, expectedRevision: expectedRevision)
+        }
+        return accepted(receipt)
+    }
+
+    public func rebuildDocsIndex(projectId: String) async -> Bool {
+        guard let session else { return false }
+        let receipt = perform {
+            try session.rebuildDocsIndex(projectId: projectId)
+        }
+        return accepted(receipt)
     }
 
     public func refreshUpdateStatus() async -> UpdateStatusRecord? {

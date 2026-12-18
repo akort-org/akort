@@ -24,11 +24,24 @@ targets:
   Akort:
     type: application
     platform: iOS
+    info:
+      path: Akort/Info.plist
+      properties:
+        CFBundleDisplayName: Akort
+        UILaunchScreen: {}
+        UIBackgroundModes:
+          - remote-notification
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: dev.akort.mobile
+            CFBundleURLSchemes:
+              - akort
     sources:
       - path: Akort
         excludes:
           - "**/*.md"
           - "**/*.xcstrings"
+          - "Info.plist"
       - path: Akort/Localizable.xcstrings
         buildPhase: resources
       - path: Akort/Chat.xcstrings
@@ -37,6 +50,8 @@ targets:
         buildPhase: resources
     dependencies:
       - target: AkortMobileFFI
+      - sdk: Security.framework
+      - sdk: UserNotifications.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.akort.mobile
@@ -44,14 +59,15 @@ targets:
         OTHER_LDFLAGS: "$(inherited) -lc++ -lakort_mobile_ffi"
         SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift"
         HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift"
+        FRAMEWORK_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../../target/xcframework"
         OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFIFFI.modulemap"
       configs:
         Debug:
           ENABLE_TESTABILITY: true
-          "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios-sim/debug $(SRCROOT)/../../target/aarch64-apple-ios-sim/release"
+          "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios-sim/debug $(SRCROOT)/../../target/aarch64-apple-ios-sim/release $(SRCROOT)/../../target/x86_64-apple-ios/debug $(SRCROOT)/../../target/x86_64-apple-ios/release"
           "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios/debug $(SRCROOT)/../../target/aarch64-apple-ios/release"
         Release:
-          "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios-sim/release"
+          "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios-sim/release $(SRCROOT)/../../target/x86_64-apple-ios/release"
           "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios/release"
 
   AkortMobileFFI:
@@ -59,6 +75,10 @@ targets:
     platform: iOS
     sources:
       - path: ../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFI.swift
+      - path: ../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFIFFI.h
+        buildPhase: none
+      - path: ../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFIFFI.modulemap
+        buildPhase: none
     settings:
       base:
         SWIFT_VERSION: "5.9"
@@ -68,7 +88,7 @@ targets:
         OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFIFFI.modulemap"
 
   AkortUITests:
-    type: bundle.unit-test
+    type: bundle.ui-testing
     platform: iOS
     sources:
       - path: AkortUITests
@@ -77,8 +97,9 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.akort.mobile.uitests
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Akort.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Akort"
-        BUNDLE_LOADER: "$(TEST_HOST)"
+        TEST_TARGET_NAME: Akort
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
 
 schemes:
   Akort:
@@ -88,11 +109,11 @@ schemes:
         AkortUITests: [test]
     run:
       config: Debug
-      environmentVariables:
-        AKORT_BACKEND_MODE: shadow
     test:
       config: Debug
       targets:
         - AkortUITests
+      commandLineArguments:
+        --akort-shadow-dev: true
       environmentVariables:
-        AKORT_BACKEND_MODE: shadow
+        AKORT_MOBILE_SHADOW_DEV: "1"
