@@ -155,7 +155,8 @@ data class TreeNodeRow(
     val overlay: ReconnectingOverlay?,
     val foldedCount: Int,
     val hasBlockingDescendant: Boolean,
-    val threadId: String
+    val threadId: String,
+    val planNodeId: String? = null
 )
 
 data class NeedsYouOption(
@@ -937,6 +938,7 @@ interface AkortMobileClient {
     suspend fun disableDirectPublic(envId: String): HostModesRecord? = null
     suspend fun setRouteOrder(envId: String, order: List<RouteMode>): HostModesRecord? = null
     suspend fun discardRetiredIntents(envId: String, clientRequestIds: List<String>): Int = 0
+    suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> = emptyList()
 }
 
 class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shadow) : AkortMobileClient {
@@ -1405,6 +1407,27 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
         )
     )
 
+    private val retiredIntentsByEnv: MutableMap<String, MutableList<PendingOutboxItem>> = mutableMapOf(
+        "env-north" to mutableListOf(
+            PendingOutboxItem(
+                clientRequestId = "retired-north-01",
+                threadId = "thread-north-root",
+                body = "Retry the release pipeline check after re-pairing",
+                createdAtLabel = "Queued 09:14",
+                environmentId = "env-north",
+                deviceId = "android-prev"
+            ),
+            PendingOutboxItem(
+                clientRequestId = "retired-north-02",
+                threadId = "thread-north-ci",
+                body = "Re-run integration smoke on the previous pairing",
+                createdAtLabel = "Queued 09:22",
+                environmentId = "env-north",
+                deviceId = "android-prev"
+            )
+        )
+    )
+
     private var pairedHosts = mutableListOf(
         PairedHostRecord(
             envId = "env-studio",
@@ -1446,7 +1469,7 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
                 order = listOf(RouteMode.Coordination),
                 hops = listOf(RouteHopRecord(RouteKind.Coord, "https://coord.akort.example"))
             ),
-            retiredIntentCount = 1L
+            retiredIntentCount = 2L
         )
     )
 
@@ -1537,11 +1560,11 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
     )
 
     override suspend fun fetchTreeNodes(missionId: String): List<TreeNodeRow> = listOf(
-        TreeNodeRow("node-root", null, missionId, "Atlas Coordinator", "Root", 0, AgentState.Running, null, 0, true, "thread-atlas-root"),
-        TreeNodeRow("node-location", "node-root", missionId, "Location stream", "Lead", 1, AgentState.Running, null, 0, false, "thread-location"),
+        TreeNodeRow("node-root", null, missionId, "Atlas Coordinator", "Root", 0, AgentState.Running, null, 0, true, "thread-atlas-root", planNodeId = "node-root"),
+        TreeNodeRow("node-location", "node-root", missionId, "Location stream", "Lead", 1, AgentState.Running, null, 0, false, "thread-location", planNodeId = "node-location"),
         TreeNodeRow("node-socket", "node-location", missionId, "Courier frame parser", "Worker", 2, AgentState.Done, null, 0, false, "thread-socket"),
-        TreeNodeRow("node-map", "node-location", missionId, "Map view", "Worker", 2, AgentState.Waiting, ReconnectingOverlay(2, 18), 0, true, "thread-map"),
-        TreeNodeRow("node-cluster", "node-map", missionId, "Pin clustering pass", "Worker", 3, AgentState.NeedsYou, null, 0, false, "thread-cluster"),
+        TreeNodeRow("node-map", "node-location", missionId, "Map view", "Worker", 2, AgentState.Waiting, ReconnectingOverlay(2, 18), 0, true, "thread-map", planNodeId = "node-map"),
+        TreeNodeRow("node-cluster", "node-map", missionId, "Pin clustering pass", "Worker", 3, AgentState.NeedsYou, null, 0, false, "thread-cluster", planNodeId = "node-cluster"),
         TreeNodeRow("node-tile-cache", "node-cluster", missionId, "Viewport tile cache", "Worker", 4, AgentState.Queued, null, 118, false, "thread-tile-cache"),
         TreeNodeRow("node-deep-verify", "node-tile-cache", missionId, "Offline replay check", "Verifier", 5, AgentState.Running, null, 0, false, "thread-deep-verify")
     )
@@ -2253,13 +2276,21 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
         }
 
     override suspend fun discardRetiredIntents(envId: String, clientRequestIds: List<String>): Int {
+        if (clientRequestIds.isEmpty()) return 0
+        val entries = retiredIntentsByEnv[envId] ?: return 0
+        val requested = clientRequestIds.toSet()
+        val before = entries.size
+        entries.removeAll { it.clientRequestId in requested }
+        val removed = before - entries.size
         val idx = pairedHosts.indexOfFirst { it.envId == envId }
-        if (idx < 0) return 0
-        val current = pairedHosts[idx]
-        val removed = if (clientRequestIds.isEmpty()) current.retiredIntentCount else minOf(current.retiredIntentCount, clientRequestIds.size.toLong())
-        pairedHosts[idx] = current.copy(retiredIntentCount = (current.retiredIntentCount - removed).coerceAtLeast(0L))
-        return removed.toInt()
+        if (idx >= 0) {
+            pairedHosts[idx] = pairedHosts[idx].copy(retiredIntentCount = entries.size.toLong())
+        }
+        return removed
     }
+
+    override suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> =
+        retiredIntentsByEnv[envId].orEmpty().toList()
 
     private fun updateHostModes(envId: String, transform: (HostModesRecord) -> HostModesRecord): HostModesRecord? {
         val idx = pairedHosts.indexOfFirst { it.envId == envId }
@@ -3276,18 +3307,17 @@ class AkortMobileViewModel(
         }
     }
 
-    fun discardRetiredIntents(envId: String, clientRequestIds: List<String> = emptyList()) {
+    fun discardRetiredIntents(envId: String, clientRequestIds: List<String>) {
+        if (clientRequestIds.isEmpty()) return
         launchAction {
-            val removed = client.discardRetiredIntents(envId, clientRequestIds)
-            if (removed > 0) {
-                _uiState.update { state ->
-                    state.copy(pairedHosts = state.pairedHosts.map { host ->
-                        if (host.envId == envId) host.copy(retiredIntentCount = (host.retiredIntentCount - removed.toLong()).coerceAtLeast(0L)) else host
-                    })
-                }
-            }
+            client.discardRetiredIntents(envId, clientRequestIds)
+            val hosts = client.fetchPairedHosts()
+            _uiState.update { it.copy(pairedHosts = hosts) }
         }
     }
+
+    suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> =
+        client.fetchRetiredIntents(envId)
 
     private fun applyHostModes(envId: String, modes: HostModesRecord) {
         _uiState.update { state ->
@@ -3467,6 +3497,7 @@ interface FfiHostsBridge {
     suspend fun disableDirectPublic(envId: String): HostModesRecord? = null
     suspend fun setRouteOrder(envId: String, order: List<RouteMode>): HostModesRecord? = null
     suspend fun discardRetiredIntents(envId: String, clientRequestIds: List<String>): Int = 0
+    suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> = emptyList()
 }
 
 interface FfiBridgeAdapter : FfiSessionBridge, FfiHostsBridge
@@ -3595,4 +3626,6 @@ class FfiAkortMobileClient(
     override suspend fun setRouteOrder(envId: String, order: List<RouteMode>): HostModesRecord? = hostBridge.setRouteOrder(envId, order)
     override suspend fun discardRetiredIntents(envId: String, clientRequestIds: List<String>): Int =
         hostBridge.discardRetiredIntents(envId, clientRequestIds)
+    override suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> =
+        hostBridge.fetchRetiredIntents(envId)
 }

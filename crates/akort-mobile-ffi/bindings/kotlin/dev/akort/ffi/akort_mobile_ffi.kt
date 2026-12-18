@@ -4755,6 +4755,8 @@ data class MobileAgentRow (
      * The authoritative mission of the agent's tree; filter tree views by this, never by cache relabeling.
      */
     var `missionId`: kotlin.String?
+    , 
+    var `planNodeId`: kotlin.String?
     
 ){
     
@@ -4785,6 +4787,7 @@ public object FfiConverterTypeMobileAgentRow: FfiConverterRustBuffer<MobileAgent
             FfiConverterOptionalString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -4802,7 +4805,8 @@ public object FfiConverterTypeMobileAgentRow: FfiConverterRustBuffer<MobileAgent
             FfiConverterULong.allocationSize(value.`childCount`) +
             FfiConverterOptionalString.allocationSize(value.`waveId`) +
             FfiConverterString.allocationSize(value.`executionEnvironmentId`) +
-            FfiConverterOptionalString.allocationSize(value.`missionId`)
+            FfiConverterOptionalString.allocationSize(value.`missionId`) +
+            FfiConverterOptionalString.allocationSize(value.`planNodeId`)
     )
 
     override fun write(value: MobileAgentRow, buf: ByteBuffer) {
@@ -4820,6 +4824,7 @@ public object FfiConverterTypeMobileAgentRow: FfiConverterRustBuffer<MobileAgent
             FfiConverterOptionalString.write(value.`waveId`, buf)
             FfiConverterString.write(value.`executionEnvironmentId`, buf)
             FfiConverterOptionalString.write(value.`missionId`, buf)
+            FfiConverterOptionalString.write(value.`planNodeId`, buf)
     }
 }
 

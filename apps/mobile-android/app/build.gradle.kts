@@ -39,6 +39,10 @@ android {
     sourceSets {
         getByName("main") {
             jniLibs.srcDirs("src/main/jniLibs")
+            java.srcDirs(
+                "../../../crates/akort-mobile-ffi/bindings/kotlin",
+                "../../../crates/akort-mobile-ffi/android-adapter"
+            )
         }
     }
 }

@@ -507,6 +507,41 @@ class InboxAccountsTest {
     }
 
     @Test
+    fun retiredIntentsFetchAndDiscardMatchFfiSemantics() = runBlocking {
+        val client = ShadowAkortMobileClient()
+        val viewModel = AkortMobileViewModel(client)
+        viewModel.bootstrap()
+
+        val fetched = client.fetchRetiredIntents("env-north")
+        assertEquals(2, fetched.size)
+        assertEquals(2, fetched.map { it.clientRequestId }.toSet().size)
+        assertTrue(fetched.all { it.environmentId == "env-north" })
+
+        // Empty id list discards none, matching FFI semantics
+        assertEquals(0, client.discardRetiredIntents("env-north", emptyList()))
+        assertEquals(2, client.fetchRetiredIntents("env-north").size)
+        assertTrue(client.fetchPairedHosts().first { it.envId == "env-north" }.retiredIntentCount > 0L)
+
+        // Discarding the fetched ids removes them and zeroes the host counter
+        val removed = client.discardRetiredIntents("env-north", fetched.map { it.clientRequestId })
+        assertEquals(2, removed)
+        assertTrue(client.fetchRetiredIntents("env-north").isEmpty())
+        assertEquals(0L, client.fetchPairedHosts().first { it.envId == "env-north" }.retiredIntentCount)
+    }
+
+    @Test
+    fun treeNodePlanNodeIdResolvesOnShadowData() = runBlocking {
+        val client = ShadowAkortMobileClient()
+        val viewModel = AkortMobileViewModel(client)
+        viewModel.bootstrap()
+
+        val nodes = viewModel.uiState.value.treeNodes
+        assertEquals("node-map", nodes.first { it.id == "node-map" }.planNodeId)
+        assertEquals("node-location", nodes.first { it.id == "node-location" }.planNodeId)
+        assertNull(nodes.first { it.id == "node-socket" }.planNodeId)
+    }
+
+    @Test
     fun settingsRendersCleanEmptyStatesForRoiDocsAndUpdates() {
         composeRule.setContent {
             AkortTheme {

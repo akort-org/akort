@@ -152,6 +152,74 @@ final class ChatTests: XCTestCase {
         })
     }
 
+    func testInertRichMediaAngleTagRunsScaleLinearly() {
+        let smallTagRun = String(repeating: "<a", count: 1000) + ">"
+        let largeTagRun = String(repeating: "<a", count: 4000) + ">"
+        let smallAttrRun = String(repeating: "<foo ", count: 500) + ">"
+        let largeAttrRun = String(repeating: "<foo ", count: 2000) + ">"
+
+        _ = InertRichMediaParser.parse(smallTagRun)
+        _ = InertRichMediaParser.parse(smallAttrRun)
+
+        let clock = ContinuousClock()
+        let smallElapsed = clock.measure {
+            _ = InertRichMediaParser.parse(smallTagRun)
+            _ = InertRichMediaParser.parse(smallAttrRun)
+        }
+        let largeElapsed = clock.measure {
+            _ = InertRichMediaParser.parse(largeTagRun)
+            _ = InertRichMediaParser.parse(largeAttrRun)
+        }
+
+        func milliseconds(_ duration: Duration) -> Double {
+            let components = duration.components
+            return Double(components.seconds) * 1000.0 + Double(components.attoseconds) / 1e15
+        }
+
+        let smallMs = milliseconds(smallElapsed)
+        let largeMs = milliseconds(largeElapsed)
+        XCTAssertLessThan(largeMs, max(smallMs * 8.0, 300.0))
+        XCTAssertLessThan(largeMs, 1500.0)
+
+        let largeTagBlocks = InertRichMediaParser.parse(largeTagRun)
+        let largeAttrBlocks = InertRichMediaParser.parse(largeAttrRun)
+        XCTAssertEqual(largeTagBlocks.count, 1)
+        if case .paragraph(_, let text) = largeTagBlocks[0] {
+            XCTAssertEqual(text, largeTagRun)
+        } else {
+            XCTFail("Expected repeated <a run to fall through as a paragraph")
+        }
+        XCTAssertEqual(largeAttrBlocks.count, 1)
+        if case .paragraph(_, let text) = largeAttrBlocks[0] {
+            XCTAssertEqual(text, largeAttrRun)
+        } else {
+            XCTFail("Expected repeated <foo run to fall through as a paragraph")
+        }
+    }
+
+    func testInertRichMediaCapsAndDeduplicatesBlockedNotices() {
+        let hostileLine = "start "
+            + String(repeating: "<img src=x>", count: 2500)
+            + String(repeating: "javascript:alert(1) ", count: 3000)
+            + "end"
+        let blocks = InertRichMediaParser.parse(hostileLine)
+        let blockedCount = blocks.filter { block in
+            if case .blockedMedia(_, _, _) = block { return true }
+            return false
+        }.count
+        XCTAssertLessThanOrEqual(blockedCount, InertRichMediaParser.maxBlockedNoticesPerMessage)
+
+        let paragraphText = blocks.compactMap { block -> String? in
+            if case .paragraph(_, let text) = block { return text }
+            return nil
+        }.joined(separator: "\n")
+        XCTAssertTrue(paragraphText.contains("start"))
+        XCTAssertTrue(paragraphText.contains("end"))
+        XCTAssertFalse(paragraphText.contains("<img"))
+        XCTAssertFalse(paragraphText.contains("javascript:"))
+        XCTAssertFalse(paragraphText.contains("alert(1)"))
+    }
+
     func testArtifactBytePixelAndCodecCapsAndAuthorizedFetch() async throws {
         // Policy enforces byte cap, single-dimension cap (4096), total pixel cap (12 MP), and excludes active SVG images.
         let oversizedBytes = AttachmentRecord(
@@ -352,6 +420,23 @@ final class ChatTests: XCTestCase {
         XCTAssertNil(PlanNodeResolver.planNodeId(forAgentId: "agent-unadopted-999", in: store))
         XCTAssertEqual(PlanNodeResolver.agentId(forThreadId: "thread-atlas-root", in: store), "node-root")
         XCTAssertNil(PlanNodeResolver.agentId(forThreadId: "thread-unknown", in: store))
+    }
+
+    func testTreeNodePlanNodeIdResolvesFromRowEvenWithoutPlanAdoptions() async throws {
+        let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
+        await store.bootstrap()
+        store.planAdoptions = []
+
+        XCTAssertEqual(store.treeNodes.first { $0.id == "node-map" }?.planNodeId, "node-map")
+        XCTAssertEqual(store.treeNodes.first { $0.id == "node-location" }?.planNodeId, "node-location")
+        XCTAssertEqual(store.treeNodes.first { $0.id == "node-cluster" }?.planNodeId, "node-cluster")
+        XCTAssertNil(store.treeNodes.first { $0.id == "node-socket" }?.planNodeId)
+
+        XCTAssertEqual(PlanNodeResolver.planNodeId(forAgentId: "node-map", in: store), "node-map")
+        XCTAssertEqual(PlanNodeResolver.planNodeId(forAgentId: "node-location", in: store), "node-location")
+        XCTAssertEqual(PlanNodeResolver.planNodeId(forAgentId: "node-cluster", in: store), "node-cluster")
+        XCTAssertNil(PlanNodeResolver.planNodeId(forAgentId: "node-socket", in: store))
+        XCTAssertNil(PlanNodeResolver.planNodeId(forAgentId: "agent-unadopted-999", in: store))
     }
 
     func testMissionsTreeOutlineLaneInspectionAndContextHandoff() async throws {

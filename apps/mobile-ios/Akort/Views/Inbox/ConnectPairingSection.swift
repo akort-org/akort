@@ -48,6 +48,7 @@ internal struct ConnectPairingSection: View {
                 ForEach(store.pairedHosts) { host in
                     PairedHostConnectCard(
                         host: host,
+                        store: store,
                         onSelect: {
                             Task { await store.selectHost(envId: host.envId) }
                         },
@@ -244,6 +245,7 @@ internal struct ConnectPairingSection: View {
 
 private struct PairedHostConnectCard: View {
     let host: PairedHostRecord
+    @Bindable var store: AkortMobileStore
     let onSelect: () -> Void
     let onEnableRelay: () -> Void
     let onDisableRelay: () -> Void
@@ -389,6 +391,11 @@ private struct PairedHostConnectCard: View {
                     Text(String(localized: "inbox.outbox.retired_intents_note", table: "Inbox"))
                         .font(AkortTypography.badge)
                         .foregroundStyle(AkortColor.muted)
+                    RetiredIntentsDiscardControl(
+                        store: store,
+                        envId: host.envId,
+                        buttonIdentifier: "settings.host.retired_discard.\(host.envId)"
+                    )
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)

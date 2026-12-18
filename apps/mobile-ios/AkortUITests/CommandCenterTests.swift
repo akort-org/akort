@@ -3,7 +3,7 @@ import XCTest
 
 @MainActor
 final class CommandCenterTests: XCTestCase {
-    func testMissionsAndThreadDraftSurviveSwitch() async {
+    func testMissionsAndThreadDraftSurviveSwitch() async throws {
         let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
         await store.bootstrap()
 
@@ -64,7 +64,7 @@ final class CommandCenterTests: XCTestCase {
         XCTAssertEqual(store.confirmedRecoveryBannerCount, 0)
     }
 
-    func testOfflineQueueDoesNotMutateServerTranscriptUntilReconciled() async {
+    func testOfflineQueueDoesNotMutateServerTranscriptUntilReconciled() async throws {
         let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
         await store.bootstrap()
         let threadId = try XCTUnwrap(store.missions.first?.rootThreadId)

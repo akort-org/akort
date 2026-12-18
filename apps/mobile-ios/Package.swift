@@ -18,7 +18,9 @@ let package = Package(
             name: "Akort",
             path: "Akort",
             resources: [
-                .process("Localizable.xcstrings")
+                .process("Localizable.xcstrings"),
+                .process("Chat.xcstrings"),
+                .process("Inbox.xcstrings")
             ],
             swiftSettings: [
                 .enableUpcomingFeature("StrictConcurrency")

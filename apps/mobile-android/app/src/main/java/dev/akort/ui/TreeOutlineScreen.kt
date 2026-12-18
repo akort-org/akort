@@ -562,6 +562,8 @@ fun TreeOutlineScreen(
 }
 
 private fun resolvePlanNodeId(node: TreeNodeRow, state: AkortUiState): String? {
+    val explicit = node.planNodeId?.takeIf { it.isNotBlank() }
+    if (explicit != null) return explicit
     val adopted = state.planAdoptions.firstOrNull { it.agentId == node.id || it.nodeId == node.id }
     if (adopted != null) return adopted.nodeId
     return state.designGates.firstOrNull { it.nodeId == node.id }?.nodeId

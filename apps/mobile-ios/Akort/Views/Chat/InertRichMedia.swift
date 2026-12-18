@@ -201,7 +201,11 @@ public enum InertMediaPolicy {
 public enum PlanNodeResolver {
     @MainActor
     public static func planNodeId(forAgentId agentId: String, in store: AkortMobileStore) -> String? {
-        store.planAdoptions.first(where: { $0.agentId == agentId })?.nodeId
+        if let direct = store.treeNodes.first(where: { $0.id == agentId })?.planNodeId,
+           !direct.isEmpty {
+            return direct
+        }
+        return store.planAdoptions.first(where: { $0.agentId == agentId })?.nodeId
     }
 
     @MainActor
@@ -265,6 +269,28 @@ public enum InertRichMediaParser {
         "video", "source", "a"
     ]
 
+    private static let activeHtmlTagNameBytes: Set<[UInt8]> = Set(
+        activeHtmlTagNames.map { Array($0.utf8) }
+    )
+
+    private static let angleAutolinkPrefixes: [(prefix: [UInt8], reason: InertMediaBlockReason?, isLink: Bool)] = [
+        (Array("https://".utf8), nil, true),
+        (Array("http://".utf8), nil, true),
+        (Array("file://".utf8), .localFileUri, false),
+        (Array("akort-bridge://".utf8), .appBridgeUri, false),
+        (Array("akort://".utf8), .appBridgeUri, false),
+        (Array("javascript:".utf8), .scriptOrActiveHtml, false),
+        (Array("vbscript:".utf8), .scriptOrActiveHtml, false),
+        (Array("data:text/html".utf8), .scriptOrActiveHtml, false)
+    ]
+
+    private static let pairedHtmlTagNames: Set<String> = ["script", "iframe", "style", "svg", "object"]
+
+    private static let maxAngleTagSpan = 2048
+
+    public static let maxBlockedNoticesPerMessage: Int = 8
+    public static let maxInertLinksPerMessage: Int = 32
+
     public static func parse(_ raw: String) -> [InertContentBlock] {
         let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -272,6 +298,9 @@ public enum InertRichMediaParser {
         var paragraphLines: [String] = []
         var idx = 0
         var blockCounter = 0
+        var emittedBlockedCount = 0
+        var emittedInertLinkCount = 0
+        var seenBlockedKeys: Set<String> = []
 
         func nextId(_ prefix: String) -> String {
             blockCounter += 1
@@ -283,6 +312,25 @@ public enum InertRichMediaParser {
             paragraphLines.removeAll(keepingCapacity: true)
             if !joined.isEmpty {
                 blocks.append(.paragraph(id: nextId("p"), text: joined))
+            }
+        }
+
+        func appendBlocked(reason: InertMediaBlockReason, label: String) {
+            let key = "\(reason.rawValue)|\(label)"
+            guard emittedBlockedCount < maxBlockedNoticesPerMessage,
+                  seenBlockedKeys.insert(key).inserted else { return }
+            emittedBlockedCount += 1
+            blocks.append(.blockedMedia(id: nextId("blk"), reason: reason, label: label))
+        }
+
+        func appendTrailingArtifacts(_ result: SanitizedLineResult) {
+            for link in result.inertLinks {
+                guard emittedInertLinkCount < maxInertLinksPerMessage else { break }
+                emittedInertLinkCount += 1
+                blocks.append(.inertLink(id: nextId("link"), label: link.label, target: link.target))
+            }
+            for item in result.blocked {
+                appendBlocked(reason: item.reason, label: item.label)
             }
         }
 
@@ -327,7 +375,7 @@ public enum InertRichMediaParser {
                         foundClose = true
                     }
                 }
-                blocks.append(.blockedMedia(id: nextId("blk"), reason: .scriptOrActiveHtml, label: paired.label))
+                appendBlocked(reason: .scriptOrActiveHtml, label: paired.label)
                 idx = endIdx + 1
                 continue
             }
@@ -344,7 +392,7 @@ public enum InertRichMediaParser {
                 if !sanitizedHeading.cleanText.isEmpty {
                     blocks.append(.heading(id: nextId("h"), level: heading.level, text: sanitizedHeading.cleanText))
                 }
-                appendTrailingArtifacts(sanitizedHeading, to: &blocks, nextId: nextId)
+                appendTrailingArtifacts(sanitizedHeading)
                 idx += 1
                 continue
             }
@@ -355,7 +403,7 @@ public enum InertRichMediaParser {
             }
             if !sanitized.blocked.isEmpty || !sanitized.inertLinks.isEmpty {
                 flushParagraph()
-                appendTrailingArtifacts(sanitized, to: &blocks, nextId: nextId)
+                appendTrailingArtifacts(sanitized)
             }
             idx += 1
         }
@@ -368,19 +416,6 @@ public enum InertRichMediaParser {
         var cleanText: String = ""
         var blocked: [(reason: InertMediaBlockReason, label: String)] = []
         var inertLinks: [(label: String, target: String)] = []
-    }
-
-    private static func appendTrailingArtifacts(
-        _ result: SanitizedLineResult,
-        to blocks: inout [InertContentBlock],
-        nextId: (String) -> String
-    ) {
-        for link in result.inertLinks {
-            blocks.append(.inertLink(id: nextId("link"), label: link.label, target: link.target))
-        }
-        for item in result.blocked {
-            blocks.append(.blockedMedia(id: nextId("blk"), reason: item.reason, label: item.label))
-        }
     }
 
     // Strictly O(N) linear inline scanner: preserves inline backticks verbatim, strips active HTML tags / markdown images /
@@ -396,7 +431,6 @@ public enum InertRichMediaParser {
         var noMoreCloseParen: Bool = false
         var unmatchedTickLengths: Set<Int> = []
         var unmatchedCloseTags: Set<String> = []
-        let maxAngleTagSpan = 2048
 
         func nextCloseAngle(after pos: Int) -> Int? {
             if noMoreGt { return nil }
@@ -508,65 +542,55 @@ public enum InertRichMediaParser {
             }
 
             // Angle-bracket constructs: autolinks <https://...> or raw active HTML tags <script>...</script>, <img ...>
-            // Require a tag/scheme start character and bound span to maxAngleTagSpan (2 KB) so `<` floods stay strictly O(N).
+            // Classify by bounded prefix without copying the span so long `<...>` floods stay strictly O(1) per char.
             if chars[i] == "<",
                let closeAngle = nextCloseAngle(after: i),
                closeAngle - i <= maxAngleTagSpan,
                i + 1 < closeAngle,
                chars[i + 1].isLetter || chars[i + 1] == "/" {
                 let precededByIdent = i > 0 && (chars[i - 1].isLetter || chars[i - 1].isNumber || chars[i - 1] == "_")
-                let inside = String(chars[(i + 1)..<closeAngle]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let lowerInside = inside.lowercased()
+                let start = i + 1
 
-                // Autolinks
-                if hasDoubleSlashScheme(lowerInside, scheme: "http") || hasDoubleSlashScheme(lowerInside, scheme: "https") {
-                    result.cleanText.append(inside)
-                    result.inertLinks.append((inside, inside))
+                if let matchedScheme = matchAngleAutolinkPrefix(chars: chars, at: start, end: closeAngle) {
+                    var trimmedEnd = closeAngle
+                    while trimmedEnd > start && chars[trimmedEnd - 1].isWhitespace {
+                        trimmedEnd -= 1
+                    }
+                    let inside = String(chars[start..<trimmedEnd])
+                    if matchedScheme.isLink {
+                        result.cleanText.append(inside)
+                        result.inertLinks.append((inside, inside))
+                    } else if let reason = matchedScheme.reason {
+                        result.blocked.append((reason, inside))
+                    }
                     i = closeAngle + 1
-                    continue
-                }
-                if hasDoubleSlashScheme(lowerInside, scheme: "file") {
-                    result.blocked.append((.localFileUri, inside))
-                    i = closeAngle + 1
-                    skipDuplicateSpaceAfterRemoval()
-                    continue
-                }
-                if hasDoubleSlashScheme(lowerInside, scheme: "akort") || hasDoubleSlashScheme(lowerInside, scheme: "akort-bridge") {
-                    result.blocked.append((.appBridgeUri, inside))
-                    i = closeAngle + 1
-                    skipDuplicateSpaceAfterRemoval()
-                    continue
-                }
-                if lowerInside.hasPrefix("javascript:") || lowerInside.hasPrefix("vbscript:") || lowerInside.hasPrefix("data:text/html") {
-                    result.blocked.append((.scriptOrActiveHtml, inside))
-                    i = closeAngle + 1
-                    skipDuplicateSpaceAfterRemoval()
+                    if !matchedScheme.isLink {
+                        skipDuplicateSpaceAfterRemoval()
+                    }
                     continue
                 }
 
                 // Active HTML tags outside backticks; spare generic type parameters like Promise<Object>.
                 if !precededByIdent,
-                   let tagName = extractHtmlTagName(from: lowerInside),
-                   activeHtmlTagNames.contains(tagName) {
+                   let tag = matchAngleActiveHtmlTag(chars: chars, at: start, end: closeAngle) {
                     var nextIdx = closeAngle + 1
-                    if !lowerInside.hasPrefix("/"),
-                       ["script", "iframe", "style", "svg", "object"].contains(tagName) {
-                        if !unmatchedCloseTags.contains(tagName) {
-                            let closeNeedle = Array("</\(tagName)>")
+                    if !tag.isClosing, pairedHtmlTagNames.contains(tag.name) {
+                        if !unmatchedCloseTags.contains(tag.name) {
+                            let closeNeedle = Array("</\(tag.name)>")
                             if let closeEnd = findCaseInsensitiveEnd(of: closeNeedle, in: chars, from: nextIdx) {
                                 nextIdx = closeEnd
                             } else {
-                                unmatchedCloseTags.insert(tagName)
-                                if tagName == "script" {
+                                unmatchedCloseTags.insert(tag.name)
+                                if tag.name == "script" {
                                     // Unclosed <script> suppresses the remainder of the line so JS never leaks.
                                     nextIdx = n
                                 }
                             }
-                        } else if tagName == "script" {
+                        } else if tag.name == "script" {
                             nextIdx = n
                         }
                     }
-                    result.blocked.append((.scriptOrActiveHtml, "<\(tagName)>"))
+                    result.blocked.append((.scriptOrActiveHtml, "<\(tag.name)>"))
                     i = nextIdx
                     skipDuplicateSpaceAfterRemoval()
                     continue
@@ -667,19 +691,95 @@ public enum InertRichMediaParser {
         return nil
     }
 
-    private static func extractHtmlTagName(from lowerInside: String) -> String? {
-        var trimmed = lowerInside
-        if trimmed.hasPrefix("/") {
-            trimmed = String(trimmed.dropFirst())
+    private static func asciiLowerByte(_ ch: Character) -> UInt8? {
+        let scalars = ch.unicodeScalars
+        guard scalars.count == 1, let scalar = scalars.first, scalar.isASCII else { return nil }
+        let value = UInt8(scalar.value)
+        return value >= 65 && value <= 90 ? value + 32 : value
+    }
+
+    private static func isAsciiAlpha(_ byte: UInt8) -> Bool {
+        (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90)
+    }
+
+    private static func isAsciiAlnum(_ byte: UInt8) -> Bool {
+        isAsciiAlpha(byte) || (byte >= 48 && byte <= 57)
+    }
+
+    private static func matchesAsciiLowerPrefix(
+        chars: [Character],
+        at start: Int,
+        end: Int,
+        prefix: [UInt8]
+    ) -> Bool {
+        guard start + prefix.count <= end else { return false }
+        for offset in 0..<prefix.count {
+            guard let byte = asciiLowerByte(chars[start + offset]), byte == prefix[offset] else {
+                return false
+            }
         }
-        guard let first = trimmed.first, first.isLetter else { return nil }
-        let name = String(trimmed.prefix(while: { $0.isLetter || $0.isNumber }))
-        guard !name.isEmpty else { return nil }
-        let afterName = trimmed.dropFirst(name.count)
-        if let next = afterName.first, !next.isWhitespace && next != "/" {
+        return true
+    }
+
+    private static func matchAngleAutolinkPrefix(
+        chars: [Character],
+        at start: Int,
+        end: Int
+    ) -> (reason: InertMediaBlockReason?, isLink: Bool)? {
+        guard start < end, let firstByte = asciiLowerByte(chars[start]), isAsciiAlpha(firstByte) else {
             return nil
         }
-        return name
+        var idx = start
+        let limit = min(end, start + 16)
+        var sawColon = false
+        while idx < limit {
+            guard let byte = asciiLowerByte(chars[idx]) else { return nil }
+            if byte == 58 {
+                sawColon = true
+                break
+            }
+            if isAsciiAlnum(byte) || byte == 45 {
+                idx += 1
+                continue
+            }
+            return nil
+        }
+        guard sawColon else { return nil }
+        for entry in angleAutolinkPrefixes where matchesAsciiLowerPrefix(chars: chars, at: start, end: end, prefix: entry.prefix) {
+            return (entry.reason, entry.isLink)
+        }
+        return nil
+    }
+
+    private static func matchAngleActiveHtmlTag(
+        chars: [Character],
+        at start: Int,
+        end: Int
+    ) -> (name: String, isClosing: Bool)? {
+        var idx = start
+        var isClosing = false
+        if idx < end, chars[idx] == "/" {
+            isClosing = true
+            idx += 1
+        }
+        guard idx < end, let first = asciiLowerByte(chars[idx]), first >= 97, first <= 122 else {
+            return nil
+        }
+        var nameBytes: [UInt8] = []
+        while idx < end && nameBytes.count < 8 {
+            guard let byte = asciiLowerByte(chars[idx]), isAsciiAlnum(byte) else { break }
+            nameBytes.append(byte)
+            idx += 1
+        }
+        guard !nameBytes.isEmpty, activeHtmlTagNameBytes.contains(nameBytes) else { return nil }
+        if idx < end {
+            if let byte = asciiLowerByte(chars[idx]), isAsciiAlnum(byte) {
+                return nil
+            }
+            let next = chars[idx]
+            guard next.isWhitespace || next == "/" else { return nil }
+        }
+        return (String(decoding: nameBytes, as: UTF8.self), isClosing)
     }
 
     private static let bareSchemePrefixes: [(prefix: [Character], reason: InertMediaBlockReason)] = [
@@ -899,6 +999,7 @@ public struct InertRichContentView: View {
 
     public init(markdown: String) {
         self.markdown = markdown
+        _cachedBlocks = State(initialValue: InertRichMediaParser.parse(markdown))
     }
 
     public var body: some View {
@@ -1018,8 +1119,8 @@ public struct InertRichContentView: View {
                 }
             }
         }
-        .task(id: markdown) {
-            cachedBlocks = InertRichMediaParser.parse(markdown)
+        .onChange(of: markdown) { _, newValue in
+            cachedBlocks = InertRichMediaParser.parse(newValue)
         }
     }
 
