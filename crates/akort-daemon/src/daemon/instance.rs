@@ -37,10 +37,10 @@ impl DaemonInstance {
         #[cfg(not(unix))]
         {
             let _ = dir;
-            return Err(io::Error::new(
+            Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "verifiable flock file identity requires Unix inode verification",
-            ));
+            ))
         }
         #[cfg(unix)]
         {

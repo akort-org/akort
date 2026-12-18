@@ -1721,7 +1721,10 @@ async fn run<C: TunnelConnector, H: CoordHttp>(
         let backoff = RECONNECT_BASE
             .saturating_mul(1 << failures.min(7))
             .min(RECONNECT_MAX);
-        let _ = core.daemon.mesh().clock().boottime_deadline(backoff).await;
+        if let Err(error) = core.daemon.mesh().clock().boottime_deadline(backoff).await {
+            tracing::warn!(%error, "Mode 2 reconnect backoff timer failed; tunnel stopped");
+            return;
+        }
     }
 }
 
@@ -1735,15 +1738,22 @@ fn spawn_revocation_worker<H: CoordHttp>(
     let worker = tokio::spawn(async move {
         let clock = core.daemon.mesh().clock().clone();
         let mut tick = clock.boottime_deadline(REVOCATION_POLL);
+        let mut timer_failed = false;
         loop {
             tokio::select! {
                 woken = new_instance.recv() => match woken {
                     Some(()) => core.on_new_relay_instance().await,
                     None => return,
                 },
-                _ = &mut tick => {
-                    tick = clock.boottime_deadline(REVOCATION_POLL);
-                    core.poll_revocations().await;
+                result = &mut tick, if !timer_failed => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "Mode 2 revocation poll timer failed; periodic polling stopped");
+                        timer_failed = true;
+                        tick = Box::pin(std::future::pending::<Result<(), DaemonError>>());
+                    } else {
+                        tick = clock.boottime_deadline(REVOCATION_POLL);
+                        core.poll_revocations().await;
+                    }
                 }
             }
         }
@@ -1849,8 +1859,9 @@ async fn bounded(
     }
     tokio::select! {
         done = write => done,
-        _ = clock.boottime_deadline(WRITE_TIMEOUT) => {
-            Err(TunnelError::Protocol("relay write timed out"))
+        result = clock.boottime_deadline(WRITE_TIMEOUT) => match result {
+            Ok(()) => Err(TunnelError::Protocol("relay write timed out")),
+            Err(_) => Err(TunnelError::Protocol("mesh clock deadline failed")),
         }
     }
 }
@@ -1972,12 +1983,17 @@ impl<'a, H: CoordHttp> Conn<'a, H> {
                         None => std::future::pending().await,
                     }
                 }, if *welcomed => Event::Dial(dial),
-                _ = async {
+                result = async {
                     match timer.as_mut() {
                         Some(timer) => timer.await,
                         None => std::future::pending().await,
                     }
-                } => Event::Timer,
+                } => match result {
+                    Ok(()) => Event::Timer,
+                    Err(_) => {
+                        return Err(TunnelError::Protocol("mesh clock deadline failed"));
+                    }
+                },
             };
             match event {
                 Event::Link(TunnelEvent::Closed) => return Ok(()),
@@ -3470,6 +3486,35 @@ mod tests {
         ) -> impl Future<Output = Result<FakeLink, TunnelError>> + Send {
             let _ = self.0.send(());
             std::future::pending()
+        }
+    }
+
+    /// Every mesh deadline fails, like a host without a usable boottime clock.
+    struct FailingClock;
+
+    impl crate::mesh::BootClock for FailingClock {
+        fn now_ms(&self) -> i64 {
+            NOW_MS as i64
+        }
+
+        fn boot_id(&self) -> String {
+            "failing-boot".into()
+        }
+
+        fn boottime_deadline(&self, _: Duration) -> crate::Io<'_, Result<(), DaemonError>> {
+            Box::pin(async {
+                Err(DaemonError::Unsupported(
+                    "boottime clock unavailable".into(),
+                ))
+            })
+        }
+
+        fn realtime_deadline(&self, _: i64) -> crate::Io<'_, Result<(), DaemonError>> {
+            Box::pin(async {
+                Err(DaemonError::Unsupported(
+                    "realtime clock unavailable".into(),
+                ))
+            })
         }
     }
 
@@ -5048,6 +5093,75 @@ mod tests {
         );
         drop(d.relay.events);
         d.task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_reconnect_backoff_stops_the_tunnel_instead_of_spinning() {
+        let o = origin_with("failing-backoff", |config| {
+            config.with_mesh_clock(Arc::new(FailingClock))
+        });
+        struct FailingOnceConnector(Arc<std::sync::atomic::AtomicUsize>);
+        impl TunnelConnector for FailingOnceConnector {
+            type Link = FakeLink;
+
+            fn connect(
+                &self,
+                _: DeliveryCursor,
+            ) -> impl Future<Output = Result<FakeLink, TunnelError>> + Send {
+                let attempt = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    assert_eq!(attempt, 0, "reconnected without backoff");
+                    Err(TunnelError::Closed)
+                }
+            }
+        }
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let core = core(&o, FakeHttp::relay(Arc::default()));
+        let (served, _served_rx) = mpsc::channel(8);
+        let task = tokio::spawn(run(
+            core,
+            FailingOnceConnector(attempts.clone()),
+            served,
+            None,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run must stop when its backoff timer fails")
+            .unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_revocation_timer_serves_new_instance_notifications() {
+        let o = origin_with("failing-poll-timer", |config| {
+            config.with_mesh_clock(Arc::new(FailingClock))
+        });
+        let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = gets.clone();
+        let (notify, mut notified) = mpsc::unbounded_channel();
+        let http = FakeHttp::new(move |request| match request.method {
+            http::Method::GET => {
+                let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert!(n < 2, "revocation polling ran without its timer");
+                let _ = notify.send(());
+                reply(200, serde_json::json!({ "revocations": [] }))
+            }
+            _ => reply(201, serde_json::json!({ "enrolled": true })),
+        });
+        let core = core(&o, http);
+        let (new_instance, _worker) = spawn_revocation_worker(&core);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            gets.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no hot-loop polling after the timer fails"
+        );
+        new_instance.send(()).unwrap();
+        notified
+            .recv()
+            .await
+            .expect("new relay instance triggers a revocation fetch");
+        assert_eq!(gets.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// R6: `create_offer` returned before its rendezvous blob was published, so a joiner scanning

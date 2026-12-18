@@ -902,6 +902,8 @@ mod win_private {
 
     #[cfg(test)]
     mod tests {
+        use std::path::PathBuf;
+
         use super::*;
 
         #[test]
@@ -931,33 +933,66 @@ mod win_private {
 
         #[test]
         fn windows_write_lands_in_state_dir_not_cwd_and_replaces() {
-            let base = std::env::temp_dir().join(format!("akort-hk-cwd-{}", uuid::Uuid::now_v7()));
-            let (state, cwd) = (base.join("state"), base.join("cwd"));
+            const CHILD_ENV: &str = "AKORT_HOST_KEYS_CWD_CHILD";
+            const MARKER: &str = "HOST_KEYS_CWD_OK";
+            if let Some(base) = std::env::var_os(CHILD_ENV) {
+                let base = PathBuf::from(base);
+                let (state, cwd) = (base.join("state"), base.join("cwd"));
+                let path = state
+                    .join(super::super::HOST_KEYS_DIR)
+                    .join(super::super::HOST_KEYS_FILE);
+                let reload = |path: &Path| read_verified(path).expect("read").expect("exists");
+                write(&path, b"first").expect("create");
+                assert_eq!(&reload(&path)[..], b"first");
+                write(&path, b"second, longer").expect("replace");
+                assert_eq!(&reload(&path)[..], b"second, longer");
+                let names = |dir: &Path| -> Vec<_> {
+                    std::fs::read_dir(dir)
+                        .expect("read dir")
+                        .map(|entry| entry.expect("entry").file_name())
+                        .collect()
+                };
+                assert!(names(&cwd).is_empty(), "CWD got {:?}", names(&cwd));
+                assert_eq!(
+                    names(path.parent().expect("mesh")),
+                    [std::ffi::OsString::from(super::super::HOST_KEYS_FILE)]
+                );
+                println!("{MARKER}");
+                return;
+            }
+            struct TempBase(PathBuf);
+            impl Drop for TempBase {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let base = TempBase(
+                std::env::temp_dir().join(format!("akort-hk-cwd-{}", uuid::Uuid::now_v7())),
+            );
+            let (state, cwd) = (base.0.join("state"), base.0.join("cwd"));
             std::fs::create_dir_all(&state).expect("state dir");
             std::fs::create_dir_all(&cwd).expect("cwd dir");
-            let previous = std::env::current_dir().expect("current dir");
-            std::env::set_current_dir(&cwd).expect("chdir");
-            let path = state
-                .join(super::super::HOST_KEYS_DIR)
-                .join(super::super::HOST_KEYS_FILE);
-            let reload = |path: &Path| read_verified(path).expect("read").expect("exists");
-            write(&path, b"first").expect("create");
-            assert_eq!(&reload(&path)[..], b"first");
-            write(&path, b"second, longer").expect("replace");
-            assert_eq!(&reload(&path)[..], b"second, longer");
-            let names = |dir: &Path| -> Vec<_> {
-                std::fs::read_dir(dir)
-                    .expect("read dir")
-                    .map(|entry| entry.expect("entry").file_name())
-                    .collect()
-            };
-            assert!(names(&cwd).is_empty(), "CWD got {:?}", names(&cwd));
-            assert_eq!(
-                names(path.parent().expect("mesh")),
-                [std::ffi::OsString::from(super::super::HOST_KEYS_FILE)]
+            let output = std::process::Command::new(std::env::current_exe().expect("exe"))
+                .args([
+                    "--exact",
+                    "mesh::host_keys::win_private::tests::windows_write_lands_in_state_dir_not_cwd_and_replaces",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, &base.0)
+                .current_dir(&cwd)
+                .output()
+                .expect("child");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "child failed: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
             );
-            std::env::set_current_dir(previous).expect("restore cwd");
-            let _ = std::fs::remove_dir_all(base);
+            assert!(
+                stdout.contains(MARKER),
+                "child did not run the assertions: {stdout}"
+            );
         }
     }
 }

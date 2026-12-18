@@ -656,7 +656,7 @@ fn open_verified_windows_dir(dir: &Path) -> Result<VerifiedDir, DaemonError> {
     }
     let me = current_user_sid()?;
     let security = win::ProtectedSecurity::from_sddl(&windows_pipe_sddl_for_sid(&me)?)?;
-    // Keep every checked ancestor pinned (FILE_LIST_DIRECTORY without FILE_SHARE_DELETE) while stepping
+    // Keep every checked ancestor pinned (FILE_TRAVERSE without FILE_SHARE_DELETE) while stepping
     // into its child via its handle-derived `\\?\` verbatim path, so no ancestor can move between steps
     // and 8.3 aliases / case-sensitive NTFS directories stay exact without string folding.
     let mut pinned_ancestors = Vec::new();
@@ -732,7 +732,7 @@ fn is_windows_volume_root_canonical(canonical: &Path) -> bool {
         return false;
     };
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        let rest = rest.trim_end_matches('\\');
+        let rest = rest.strip_suffix('\\').unwrap_or(rest);
         let mut parts = rest.split('\\');
         let server = parts.next().unwrap_or_default();
         let share = parts.next().unwrap_or_default();
@@ -816,6 +816,8 @@ pub use self::named_pipe::{NamedPipeIncoming, NamedPipeIo, NamedPipeListener};
 pub(crate) use self::win::create_pipe_instance;
 #[cfg(windows)]
 pub use self::win::current_user_sid;
+#[cfg(windows)]
+pub(crate) use self::win::{final_path_by_handle, move_replace};
 
 /// Minimal Win32 FFI wrappers; each `unsafe` is scoped to one call with its own SAFETY note.
 #[cfg(windows)]
@@ -844,8 +846,8 @@ mod win {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_OPENED,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
         GetFileInformationByHandle, GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING,
         MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL,
         VOLUME_NAME_DOS,
@@ -1029,8 +1031,7 @@ mod win {
         Ok(unsafe { std::fs::File::from_raw_handle(handle) })
     }
 
-    /// Opens the directory entry itself with `FILE_LIST_DIRECTORY` (non-metadata per MS-FSA §2.1.5.1.2)
-    /// and without `FILE_SHARE_DELETE`, so the kernel blocks renaming or deleting it or any ancestor while open.
+    /// Pins the entry without `FILE_SHARE_DELETE`; `FILE_TRAVERSE` is read access to `IoCheckShareAccess`, so traverse-only dirs still block rename/delete.
     #[allow(unsafe_code)]
     pub(super) fn open_dir(path: &Path) -> io::Result<OwnedHandle> {
         let wide = wide_path(path);
@@ -1038,7 +1039,7 @@ mod win {
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
+                READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -1082,9 +1083,9 @@ mod win {
         Ok(info.dwFileAttributes)
     }
 
-    /// The normalized `\\?\` DOS path of the exact object `handle` refers to.
+    /// The `\\?\` DOS path of the handle; `FILE_NAME_OPENED` skips normalization, which needs list access and fails on some UNC shares.
     #[allow(unsafe_code)]
-    pub(super) fn final_path_by_handle(handle: BorrowedHandle<'_>) -> io::Result<PathBuf> {
+    pub(crate) fn final_path_by_handle(handle: BorrowedHandle<'_>) -> io::Result<PathBuf> {
         let mut buf = vec![0u16; 512];
         loop {
             let capacity = u32::try_from(buf.len()).map_err(io::Error::other)?;
@@ -1094,7 +1095,7 @@ mod win {
                     handle.as_raw_handle(),
                     buf.as_mut_ptr(),
                     capacity,
-                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                    FILE_NAME_OPENED | VOLUME_NAME_DOS,
                 )
             } as usize;
             if len == 0 {
@@ -1126,7 +1127,7 @@ mod win {
     }
 
     #[allow(unsafe_code)]
-    pub(super) fn move_replace(from: &Path, to: &Path) -> io::Result<()> {
+    pub(crate) fn move_replace(from: &Path, to: &Path) -> io::Result<()> {
         let (from, to) = (wide_path(from), wide_path(to));
         // SAFETY: both paths are NUL-terminated.
         if unsafe {
@@ -1886,6 +1887,8 @@ mod tests {
             r"\\?\C:",
             r"\\?\UNC\fileserver\share\subdir",
             r"\\?\UNC\fileserver",
+            r"\\?\UNC\fileserver\share\\",
+            r"\\?\UNC\fileserver\share\\\",
             r"C:\",
         ] {
             assert!(
@@ -2335,5 +2338,45 @@ mod tests {
             [format!("{BRIDGE_PENDING_PREFIX}{token_id}")]
         );
         daemon.shutdown();
+    }
+
+    #[cfg(windows)]
+    struct ResetAcl(PathBuf);
+
+    #[cfg(windows)]
+    impl Drop for ResetAcl {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.0)
+                .arg("/reset")
+                .output();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn traverse_only_ancestor_is_walked_and_pins_the_leaf() {
+        let root = TempDir::new("trav");
+        let anc = root.0.join("anc");
+        let leaf = anc.join("leaf");
+        drop(open_verified_state_dir(&leaf).expect("create protected leaf"));
+        let sid = current_user_sid().expect("sid");
+        let _reset = ResetAcl(anc.clone());
+        let status = std::process::Command::new("icacls")
+            .arg(&anc)
+            .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(X,RA,RC,S)")])
+            .output()
+            .expect("run icacls");
+        assert!(status.status.success(), "icacls: {status:?}");
+        assert!(
+            std::fs::read_dir(&anc).is_err(),
+            "negative control: the ancestor must not be listable"
+        );
+        let pinned = open_verified_state_dir(&leaf).expect("walk a traverse-only ancestor");
+        let moved = root.0.join("moved");
+        let error = std::fs::rename(&leaf, &moved).expect_err("pinned leaf moved");
+        assert_eq!(error.raw_os_error(), Some(32), "{error}");
+        drop(pinned);
+        std::fs::rename(&leaf, &moved).expect("leaf renames after pin drops");
     }
 }

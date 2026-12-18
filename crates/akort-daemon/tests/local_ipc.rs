@@ -532,14 +532,27 @@ mod unix {
             !fields.iter().any(|field| field.starts_with("listen=")),
             "no TCP listener without --listen: {ready}"
         );
+        assert!(
+            child.0.try_wait().is_ok_and(|status| status.is_none()),
+            "akortd is still running after its ready line"
+        );
         #[cfg(target_os = "linux")]
         {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
             let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe listener");
+            let probe_inode = std::fs::metadata(format!("/proc/self/fd/{}", probe.as_raw_fd()))
+                .expect("probe socket metadata")
+                .ino();
             assert!(
-                !tcp_listeners_of(std::process::id()).is_empty(),
-                "the /proc scan sees a real TCP listener"
+                tcp_listeners_of(std::process::id()).contains(&probe_inode),
+                "positive control: the /proc scan sees this test's own TCP listener"
             );
             drop(probe);
+            assert!(
+                !tcp_listeners_of(std::process::id()).contains(&probe_inode),
+                "a closed listener leaves the /proc scan"
+            );
             let child_pid = child.0.id();
             assert!(
                 !socket_inodes(child_pid).is_empty(),
@@ -596,7 +609,7 @@ mod unix {
 
         drop(connected);
         assert!(
-            child.0.try_wait().expect("try_wait").is_none(),
+            child.0.try_wait().is_ok_and(|status| status.is_none()),
             "akortd stayed up while serving"
         );
         child.0.kill().expect("kill akortd");

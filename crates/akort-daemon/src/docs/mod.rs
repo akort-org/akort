@@ -24,6 +24,7 @@ pub use index::{for_files, index, list_stale, read, search};
 pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
 pub(crate) const LEAF_TOKEN_CAP: u64 = 1_500;
 pub(crate) const FOR_FILES_CAP: usize = 32;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const DOCS_DIR: [&str; 2] = [".akort", "docs"];
 const TMP_MAX_AGE: chrono::Duration = chrono::Duration::hours(1);
 const MAX_PATH_DEPTH: usize = 16;
@@ -145,10 +146,12 @@ pub(crate) enum DocBase {
 
 /// Stored `rel_path` prefix of external docs; `DocPath::parse` rejects a leading `/`, so upsert can never name one.
 pub(crate) const EXTERNAL_PREFIX: &str = "/docs/architecture/";
+#[cfg_attr(not(unix), allow(dead_code))]
 const EXTERNAL_DIR: [&str; 2] = ["docs", "architecture"];
 const MAX_EXTERNAL_BYTES: usize = 1024 * 1024;
 
 impl DocBase {
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn components(self) -> [&'static str; 2] {
         match self {
             Self::Local => DOCS_DIR,
@@ -156,6 +159,7 @@ impl DocBase {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn max_bytes(self) -> usize {
         match self {
             Self::Local => MAX_BODY_BYTES,
@@ -163,6 +167,7 @@ impl DocBase {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn stored_prefix(self) -> &'static str {
         match self {
             Self::Local => "",
@@ -1504,6 +1509,7 @@ impl DocHintSource for DocHints {
 
 #[derive(Debug)]
 pub(crate) enum DiskError {
+    #[cfg_attr(not(unix), allow(dead_code))]
     Escape(String),
     Io(std::io::Error),
 }
@@ -1536,9 +1542,11 @@ impl DiskError {
 
 pub(crate) struct Walk {
     pub docs: Vec<String>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub removed_temps: usize,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn is_temp_name(name: &str) -> bool {
     name.starts_with('.') && name.contains(".tmp-")
 }

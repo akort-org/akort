@@ -10,15 +10,8 @@ use std::pin::Pin;
 pub type ProcsFd = std::os::fd::OwnedFd;
 
 #[cfg(not(unix))]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ProcsFd(());
-
-#[cfg(not(unix))]
-impl Default for ProcsFd {
-    fn default() -> Self {
-        Self(())
-    }
-}
 
 use akort_proto::v1;
 use serde::{Deserialize, Serialize};
@@ -30,6 +23,7 @@ use crate::storage::Tx;
 
 /// Outbox kind of the post-commit `mkdir` a grant stages; drained by the process-effects worker.
 pub const KIND_LEASE_SCOPE: &str = "lease_scope";
+#[cfg(target_os = "linux")]
 const LEASES_DIR: &str = "leases";
 
 /// What a revocation's bump tx pins of the scope: its id and the holder's ownership revision at the bump.
@@ -54,8 +48,6 @@ pub enum Removal {
     ForeignParent,
     /// Transient (kill, wait or `rmdir` failed); the revocation retries.
     Failed(String),
-    /// Permanent platform unavailability: never retried, the revocation parks for Owner confirmation.
-    Unsupported(String),
 }
 
 pub type RemovalFuture<'a> = Pin<Box<dyn Future<Output = Removal> + Send + 'a>>;
@@ -93,7 +85,9 @@ impl ScopeFs for Undelegated {
 /// Scopes on a real cgroup v2 mount rooted at a delegated directory the daemon owns.
 #[derive(Debug, Clone)]
 pub struct CgroupFs {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     root: PathBuf,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     deadline: std::time::Duration,
 }
 
@@ -144,7 +138,7 @@ impl ScopeFs for CgroupFs {
     }
 
     fn remove<'a>(&'a self, _parent: &'a ScopeParent, _scope_id: &'a str) -> RemovalFuture<'a> {
-        Box::pin(async { Removal::Unsupported("cgroup v2 scopes require Linux".to_owned()) })
+        Box::pin(async { Removal::ForeignParent })
     }
 
     fn open_procs(&self, _parent: &ScopeParent, _scope_id: &str) -> std::io::Result<ProcsFd> {

@@ -504,6 +504,7 @@ async fn remove_refuses_once_the_destination_was_rebound() {
     shutdown(daemon);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn preview_rejects_sources_outside_strict_containment() {
     let (dir, daemon) = seeded("import-contain");
@@ -627,6 +628,7 @@ async fn committed_repo_is_bound_where_docs_and_launches_resolve_it() {
     shutdown(daemon);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn launch_refuses_a_bound_root_swapped_for_an_escaping_symlink() {
     let (dir, daemon) = seeded("import-swap");

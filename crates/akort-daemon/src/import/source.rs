@@ -2,16 +2,21 @@
 //! Read-only source adapter, run at admission off the writer: strict containment, a bounded walk that never
 //! follows symlinks, a source fingerprint, and inert session transcripts.
 
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Read};
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use akort_proto::v1::IssueCode;
 use prost::Message;
+#[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use sha2::{Digest, Sha256};
 
@@ -124,20 +129,25 @@ fn rejected(reason: Uncontained) -> Rejection {
     }
 }
 
-pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
+fn contained_source(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<PathBuf, Rejection> {
     #[cfg(test)]
     hooks::record_scan(raw);
     let given = Path::new(raw);
-    let path = match kind {
+    match kind {
         SourceKind::Repo => contained_repo(given, state_dir),
         SourceKind::Session => contained_path(given, state_dir),
     }
-    .map_err(rejected)?;
+    .map_err(rejected)
+}
+
+#[cfg(unix)]
+pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
+    let path = contained_source(kind, raw, state_dir)?;
     let checked = fs::symlink_metadata(&path).map_err(|_| invalid())?;
     #[cfg(test)]
     hooks::before_open();
     let (source, stat) = open_source(kind, &path)?;
-    if (stat.st_dev, stat.st_ino) != (checked.dev(), checked.ino()) {
+    if stat_identity(&stat) != (checked.dev(), checked.ino()) {
         return Err(invalid());
     }
     let (digest, turns) = match kind {
@@ -152,12 +162,14 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
 }
 
 /// O(1) re-check inside the writer that the root is still the inode the admission scan fingerprinted.
+#[cfg(unix)]
 pub(super) fn unchanged(kind: SourceKind, path: &str, expected: &Fingerprint) -> bool {
     open_source(kind, Path::new(path))
         .is_ok_and(|(_, stat)| fingerprint(&stat, expected.digest.clone()) == *expected)
 }
 
 /// Opens the source without following a symlink in any component; a repo must be a directory, a session a file.
+#[cfg(unix)]
 fn open_source(kind: SourceKind, path: &Path) -> Result<(OwnedFd, Stat), Rejection> {
     let fd = match kind {
         SourceKind::Repo => crate::docs::open_root(path).map_err(|_| invalid())?,
@@ -181,10 +193,20 @@ fn open_source(kind: SourceKind, path: &Path) -> Result<(OwnedFd, Stat), Rejecti
     Ok((fd, stat))
 }
 
+/// `(st_dev, st_ino)` as `u64`; macOS declares `st_dev` as `i32`, so the cast is a no-op only on some targets.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn stat_identity(stat: &Stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
 fn fingerprint(stat: &Stat, digest: String) -> Fingerprint {
+    let (dev, ino) = stat_identity(stat);
     Fingerprint {
-        dev: stat.st_dev,
-        ino: stat.st_ino,
+        dev,
+        ino,
         mtime_ns: stat.st_mtime * 1_000_000_000 + stat.st_mtime_nsec as i64,
         size: stat.st_size as u64,
         digest,
@@ -192,6 +214,7 @@ fn fingerprint(stat: &Stat, digest: String) -> Fingerprint {
 }
 
 /// Tree-shape digest (paths and entry types, `.git` excluded), walked by fd-relative `openat` without following links.
+#[cfg(unix)]
 fn walk(root_fd: OwnedFd, root: &Path) -> Result<String, Rejection> {
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut stack = vec![(root_fd, PathBuf::new(), 0usize)];
@@ -236,16 +259,187 @@ fn walk(root_fd: OwnedFd, root: &Path) -> Result<String, Rejection> {
             entries.push((relative.to_string_lossy().into_owned(), tag));
         }
     }
+    Ok(tree_digest(entries))
+}
+
+fn tree_digest(mut entries: Vec<(String, char)>) -> String {
     entries.sort();
     let mut hasher = Sha256::new();
     for (path, tag) in &entries {
         hasher.update(path.as_bytes());
         hasher.update([0, *tag as u8, b'\n']);
     }
-    Ok(hex::encode(hasher.finalize()))
+    hex::encode(hasher.finalize())
+}
+
+/// Portable scan without fd anchoring: links and reparse points are refused outright on open.
+#[cfg(not(unix))]
+pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
+    let path = contained_source(kind, raw, state_dir)?;
+    #[cfg(test)]
+    hooks::before_open();
+    #[cfg(windows)]
+    let (file, metadata, (dev, ino)) = open_source_windows(kind, &path)?;
+    #[cfg(not(windows))]
+    let (metadata, (dev, ino)) = (source_metadata(kind, &path)?, (0u64, 0u64));
+    let (digest, turns) = match kind {
+        SourceKind::Repo => (walk_portable(&path)?, Vec::new()),
+        SourceKind::Session => {
+            #[cfg(not(windows))]
+            let file = fs::File::open(&path).map_err(|_| invalid())?;
+            read_session_file(file, metadata.len())?
+        }
+    };
+    Ok(Scan {
+        path: path.to_str().ok_or_else(invalid)?.to_owned(),
+        fingerprint: portable_fingerprint(&metadata, dev, ino, digest),
+        turns,
+    })
+}
+
+#[cfg(not(unix))]
+pub(super) fn unchanged(kind: SourceKind, path: &str, expected: &Fingerprint) -> bool {
+    #[cfg(windows)]
+    {
+        open_source_windows(kind, Path::new(path)).is_ok_and(|(_, meta, (dev, ino))| {
+            portable_fingerprint(&meta, dev, ino, expected.digest.clone()) == *expected
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        source_metadata(kind, Path::new(path)).is_ok_and(|meta| {
+            portable_fingerprint(&meta, 0, 0, expected.digest.clone()) == *expected
+        })
+    }
+}
+
+#[cfg(windows)]
+fn open_source_windows(
+    kind: SourceKind,
+    path: &Path,
+) -> Result<(fs::File, fs::Metadata, (u64, u64)), Rejection> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let mut opts = fs::OpenOptions::new();
+    match kind {
+        SourceKind::Repo => {
+            opts.access_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        SourceKind::Session => {
+            opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+    }
+    let file = opts.open(path).map_err(|_| invalid())?;
+    let metadata = file.metadata().map_err(|_| invalid())?;
+    let matches = match kind {
+        SourceKind::Repo => metadata.is_dir(),
+        SourceKind::Session => metadata.is_file(),
+    };
+    if is_link(&metadata) || !matches {
+        return Err(invalid());
+    }
+    let info = winapi_util::file::information(&file).map_err(|_| invalid())?;
+    Ok((
+        file,
+        metadata,
+        (info.volume_serial_number(), info.file_index()),
+    ))
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn source_metadata(kind: SourceKind, path: &Path) -> Result<fs::Metadata, Rejection> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| invalid())?;
+    let matches = match kind {
+        SourceKind::Repo => metadata.is_dir(),
+        SourceKind::Session => metadata.is_file(),
+    };
+    if is_link(&metadata) || !matches {
+        return Err(invalid());
+    }
+    Ok(metadata)
+}
+
+#[cfg(not(unix))]
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
+#[cfg(not(unix))]
+fn portable_fingerprint(
+    metadata: &fs::Metadata,
+    dev: u64,
+    ino: u64,
+    digest: String,
+) -> Fingerprint {
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|since| i64::try_from(since.as_nanos()).ok())
+        .unwrap_or(0);
+    Fingerprint {
+        dev,
+        ino,
+        mtime_ns,
+        size: metadata.len(),
+        digest,
+    }
+}
+
+/// Same tree-shape digest as the fd walk, but any link or reparse point under the root is refused.
+#[cfg(not(unix))]
+fn walk_portable(root: &Path) -> Result<String, Rejection> {
+    let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
+    let mut entries = Vec::new();
+    while let Some((dir, prefix, depth)) = stack.pop() {
+        for entry in fs::read_dir(&dir).map_err(|_| invalid())? {
+            let entry = entry.map_err(|_| invalid())?;
+            let name = entry.file_name();
+            if entries.len() == MAX_ENTRIES {
+                return Err(issue(IssueCode::SliceTooLarge));
+            }
+            let seg = name.to_string_lossy();
+            let relative = if prefix.is_empty() {
+                seg.into_owned()
+            } else {
+                format!("{prefix}/{seg}")
+            };
+            let metadata = fs::symlink_metadata(entry.path()).map_err(|_| invalid())?;
+            if is_link(&metadata) {
+                return Err(invalid());
+            }
+            let tag = if metadata.is_dir() {
+                if name == ".git" {
+                    continue;
+                }
+                if depth + 1 > MAX_DEPTH {
+                    return Err(issue(IssueCode::SliceTooLarge));
+                }
+                stack.push((entry.path(), relative.clone(), depth + 1));
+                'd'
+            } else {
+                'f'
+            };
+            entries.push((relative, tag));
+        }
+    }
+    Ok(tree_digest(entries))
 }
 
 /// Lexically resolves a symlink found under `root/prefix`; it is never followed, only refused if it leaves `root`.
+#[cfg(unix)]
 fn link_stays_inside(root: &Path, prefix: &Path, target: &Path) -> bool {
     let mut resolved = if target.is_absolute() {
         PathBuf::new()
@@ -264,13 +458,17 @@ fn link_stays_inside(root: &Path, prefix: &Path, target: &Path) -> bool {
     resolved.starts_with(root)
 }
 
+#[cfg(unix)]
 fn read_session(source: OwnedFd, len: u64) -> Result<(String, Vec<SessionTurn>), Rejection> {
+    read_session_file(fs::File::from(source), len)
+}
+
+fn read_session_file(file: fs::File, len: u64) -> Result<(String, Vec<SessionTurn>), Rejection> {
     if len > MAX_SESSION_BYTES {
         return Err(issue(IssueCode::SliceTooLarge));
     }
     let mut bytes = Vec::new();
-    fs::File::from(source)
-        .take(MAX_SESSION_BYTES + 1)
+    file.take(MAX_SESSION_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| invalid())?;
     if bytes.len() as u64 > MAX_SESSION_BYTES {
@@ -1256,6 +1454,7 @@ pub(crate) mod hooks {
     }
 
     /// Runs `swap` on this thread once a scan has checked its source and before it opens it.
+    #[cfg(unix)]
     pub(crate) fn on_before_open(swap: impl FnOnce() + 'static) {
         BEFORE_OPEN.with(|hook| *hook.borrow_mut() = Some(Box::new(swap)));
     }
@@ -1272,6 +1471,7 @@ mod tests {
     use super::*;
     use crate::harness::session_store::test_support::TempDir;
 
+    #[cfg(unix)]
     #[test]
     fn a_session_swapped_for_a_symlink_after_its_checks_is_never_read() {
         let state = TempDir::new("import-race-state");
@@ -1300,6 +1500,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_repo_swapped_for_another_tree_after_its_checks_is_never_walked() {
         let state = TempDir::new("import-race-repo-state");

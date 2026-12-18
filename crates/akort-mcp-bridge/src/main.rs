@@ -4305,10 +4305,12 @@ mod tests {
 
     #[test]
     fn ready_byte_is_written_to_the_given_fd_path() {
-        let sock = TempSock::new();
-        std::fs::write(&sock.0, b"").unwrap();
-        signal_ready_at(&sock.0).unwrap();
-        assert_eq!(std::fs::read(&sock.0).unwrap(), b"R");
+        let (mut r, w) = std::io::pipe().unwrap();
+        signal_ready_at(&ready_fd_path(w.as_raw_fd() as u32)).unwrap();
+        drop(w);
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut r, &mut buf).unwrap();
+        assert_eq!(buf, b"R");
         assert!(signal_ready_at(&ready_fd_path(9999)).is_err());
         let own = ready_fd_path(2);
         assert!(
@@ -4328,7 +4330,7 @@ mod windows_tests {
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
     struct Gateway {
-        arrived: mpsc::UnboundedReceiver<String>,
+        arrived: mpsc::UnboundedReceiver<(String, String)>,
         deletes: Arc<AtomicUsize>,
     }
 
@@ -4381,7 +4383,7 @@ mod windows_tests {
 
     async fn answer_pipe(
         mut stream: BufReader<NamedPipeServer>,
-        tx: mpsc::UnboundedSender<String>,
+        tx: mpsc::UnboundedSender<(String, String)>,
         counted: Arc<AtomicUsize>,
     ) {
         let Ok(head) = http::read_head(&mut stream).await else {
@@ -4397,16 +4399,13 @@ mod windows_tests {
             let value: Value = serde_json::from_slice(&body).unwrap();
             value["method"].as_str().unwrap().to_owned()
         };
-        let _ = tx.send(method.clone());
+        let _ = tx.send((method.clone(), head));
         let reply = match method.as_str() {
             "initialize" => json_reply(
                 "Mcp-Session-Id: sid-1\r\n",
                 r#"{"jsonrpc":"2.0","id":0,"result":{}}"#,
             ),
-            "echo" => {
-                assert!(head.contains("Mcp-Session-Id: sid-1\r\n"), "{head}");
-                json_reply("", r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#)
-            }
+            "echo" => json_reply("", r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#),
             "DELETE" => b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
             _ => {
                 let mut held = stream;
@@ -4437,13 +4436,6 @@ mod windows_tests {
         let mut gateway = serve_pipe(&name);
         let (mut client_in, bridge_in) = duplex(1 << 16);
         let (bridge_out, mut client_out) = duplex(1 << 16);
-        for line in [
-            r#"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#,
-            r#"{"jsonrpc":"2.0","id":1,"method":"echo"}"#,
-        ] {
-            client_in.write_all(line.as_bytes()).await.unwrap();
-            client_in.write_all(b"\n").await.unwrap();
-        }
         let token = Token::parse(b"secret-bearer".to_vec()).unwrap();
         let bridge = tokio::spawn(run_stdio(
             name,
@@ -4453,8 +4445,44 @@ mod windows_tests {
             FAST,
             std::future::pending(),
         ));
-        assert_eq!(gateway.arrived.recv().await.unwrap(), "initialize");
-        assert_eq!(gateway.arrived.recv().await.unwrap(), "echo");
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\"}\n")
+            .await
+            .unwrap();
+        let (method, head) = gateway.arrived.recv().await.unwrap();
+        assert_eq!(method, "initialize");
+        assert!(!head.contains("Mcp-Session-Id"), "{head}");
+        let mut out = BufReader::new(&mut client_out);
+        let mut reply = Vec::new();
+        assert_eq!(
+            http::read_line_limited(&mut out, &mut reply, 4096)
+                .await
+                .unwrap(),
+            LineRead::Line
+        );
+        assert_eq!(
+            String::from_utf8(reply.clone()).unwrap(),
+            r#"{"jsonrpc":"2.0","id":0,"result":{}}"#
+        );
+        assert!(!String::from_utf8_lossy(&reply).contains("secret-bearer"));
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"echo\"}\n")
+            .await
+            .unwrap();
+        let (method, head) = gateway.arrived.recv().await.unwrap();
+        assert_eq!(method, "echo");
+        assert!(head.contains("Mcp-Session-Id: sid-1\r\n"), "{head}");
+        assert_eq!(
+            http::read_line_limited(&mut out, &mut reply, 4096)
+                .await
+                .unwrap(),
+            LineRead::Line
+        );
+        assert_eq!(
+            String::from_utf8(reply).unwrap(),
+            r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#
+        );
+        drop(out);
         drop(client_in);
         timeout(Duration::from_secs(10), bridge)
             .await
@@ -4462,13 +4490,6 @@ mod windows_tests {
             .unwrap()
             .unwrap();
         assert_eq!(gateway.deletes.load(Ordering::SeqCst), 1);
-        let mut text = String::new();
-        client_out.read_to_string(&mut text).await.unwrap();
-        let replies = replies(&text);
-        assert_eq!(replies.len(), 2, "{text}");
-        assert_eq!(replies[1]["id"], 1);
-        assert_eq!(replies[1]["result"]["ok"], true);
-        assert!(!text.contains("secret-bearer"));
     }
 
     /// F647 on a named-pipe gateway: #66 is padded past the input pipe plus a pipe's worth of read-ahead.

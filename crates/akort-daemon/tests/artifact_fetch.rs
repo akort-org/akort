@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use akort_daemon::fixture::ids;
 use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec};
+#[cfg(unix)]
 use akort_daemon::plan_engine::verify::MANIFEST_MEDIA_TYPE;
 use akort_daemon::storage::Tx;
 use akort_daemon::{Actor, AkortDaemon, v1};
@@ -460,6 +461,7 @@ async fn fetch_enforces_agent_and_mission_authorization() {
     shutdown(daemon);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fetch_serves_canonical_disk_stores_and_blocks_traversal_and_symlinks() {
     let (dir, daemon) = seeded("art-fetch-disk");
@@ -714,6 +716,7 @@ async fn fetch_rejects_over_cap_inline_chunks_even_when_metadata_size_is_small()
     shutdown(daemon);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fetch_rejects_ancestor_symlink_in_artifact_store() {
     let (dir, daemon) = seeded("art-fetch-ancestor-sym");
@@ -753,6 +756,7 @@ async fn fetch_rejects_ancestor_symlink_in_artifact_store() {
     shutdown(daemon);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fetch_resolves_verify_manifest_from_configured_manifest_root_with_containment() {
     let (_dir, daemon) = seeded("art-fetch-custom-verify");

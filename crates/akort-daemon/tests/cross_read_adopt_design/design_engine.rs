@@ -6,9 +6,10 @@ use akort_daemon::design::engine::{
     MAX_ARTIFACT_BYTES, MAX_DEPTH, MAX_LAYERS, MAX_PNG_BYTES, MAX_RENDER_DIMENSION,
     MAX_RENDER_GLYPH_SEGMENTS, MAX_RENDER_PAINT_PIXELS, MAX_RENDER_PIXELS, MAX_RENDER_SVG_BYTES,
     MAX_TEXT_BYTES, MAX_TOKENS_PER_GROUP, PngInfo, Rect, artifact_sha256, inspect, parse_design,
-    read_artifact, read_artifact_with_hook, read_artifact_with_step_hook, render_png, render_svg,
-    try_inspect, validate_png_asset,
+    read_artifact, render_png, render_svg, try_inspect, validate_png_asset,
 };
+#[cfg(unix)]
+use akort_daemon::design::engine::{read_artifact_with_hook, read_artifact_with_step_hook};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;

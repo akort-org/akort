@@ -2,25 +2,36 @@
 // The serial guard spans awaits on purpose: each test owns a current-thread runtime and the lock only orders tests.
 #![allow(clippy::await_holding_lock)]
 
+#[cfg(target_os = "linux")]
 mod common;
 
+#[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 use akort_daemon::AkortDaemon;
+#[cfg(target_os = "linux")]
 use akort_daemon::fixture::ids;
+#[cfg(target_os = "linux")]
 use akort_daemon::plan_engine::verify::{
     AttemptOutcome, AttemptSpec, DiffBudget, DiffCounts, PathScope, StopAt, VerifyCommand,
-    VerifyConfig, manifest_path, read_manifest_counts, run_attempt, run_one, scan_patch_stats,
-    settle_attempt, sweep_orphans,
+    manifest_path, read_manifest_counts, run_attempt, run_one, settle_attempt, sweep_orphans,
 };
+use akort_daemon::plan_engine::verify::{VerifyConfig, scan_patch_stats};
 use akort_daemon::v1;
+#[cfg(target_os = "linux")]
 use akort_daemon::v1::IssueCode;
+#[cfg(target_os = "linux")]
 use common::*;
 
 #[global_allocator]
@@ -28,7 +39,9 @@ static ALLOC: akort_test_alloc::CountingAlloc = akort_test_alloc::CountingAlloc;
 
 const MIB: usize = 1 << 20;
 const PARSER_HEAP_BUDGET: usize = 256 * 1024;
+#[cfg(target_os = "linux")]
 const WALL_BUDGET: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
 const VMHWM_BUDGET_KIB: u64 = 2 * 1024;
 const LINE_BYTES: usize = 64;
 
@@ -41,6 +54,7 @@ fn serial() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[cfg(target_os = "linux")]
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .arg("-C")
@@ -71,6 +85,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
         .to_owned()
 }
 
+#[cfg(target_os = "linux")]
 fn init_repo(root: &Path) -> PathBuf {
     let repo = root.join("repo");
     fs::create_dir_all(&repo).expect("repo dir");
@@ -78,18 +93,21 @@ fn init_repo(root: &Path) -> PathBuf {
     repo
 }
 
+#[cfg(target_os = "linux")]
 fn put(repo: &Path, rel: &str, bytes: impl AsRef<[u8]>) {
     let path = repo.join(rel);
     fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
     fs::write(path, bytes).expect("write");
 }
 
+#[cfg(target_os = "linux")]
 fn commit_all(repo: &Path, message: &str) -> String {
     git(repo, &["add", "-A"]);
     git(repo, &["commit", "-q", "-m", message]);
     git(repo, &["rev-parse", "HEAD"])
 }
 
+#[cfg(target_os = "linux")]
 fn verify_config(root: &Path) -> VerifyConfig {
     VerifyConfig {
         snapshot_root: Some(root.join("verify/wt")),
@@ -98,6 +116,7 @@ fn verify_config(root: &Path) -> VerifyConfig {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn spec(repo: &Path, base: &str, head: &str) -> AttemptSpec {
     AttemptSpec {
         attempt_id: uuid::Uuid::now_v7().to_string(),
@@ -110,6 +129,7 @@ fn spec(repo: &Path, base: &str, head: &str) -> AttemptSpec {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn shell(script: &str) -> VerifyCommand {
     VerifyCommand {
         argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
@@ -117,10 +137,12 @@ fn shell(script: &str) -> VerifyCommand {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn attempt(repo: &Path, base: &str, head: &str, config: &VerifyConfig) -> AttemptOutcome {
     run_attempt(&spec(repo, base, head), config).expect("attempt")
 }
 
+#[cfg(target_os = "linux")]
 fn manifest_lines(config: &VerifyConfig, outcome: &AttemptOutcome) -> Vec<serde_json::Value> {
     fs::read_to_string(manifest_path(config, &outcome.manifest.digest).expect("path"))
         .expect("manifest")
@@ -130,11 +152,13 @@ fn manifest_lines(config: &VerifyConfig, outcome: &AttemptOutcome) -> Vec<serde_
 }
 
 /// The per-path entries of a manifest, skipping the header, outcome and counts lines.
+#[cfg(target_os = "linux")]
 fn entries(config: &VerifyConfig, outcome: &AttemptOutcome) -> Vec<serde_json::Value> {
     let lines = manifest_lines(config, outcome);
     lines[1..lines.len() - 2].to_vec()
 }
 
+#[cfg(target_os = "linux")]
 fn entry<'a>(entries: &'a [serde_json::Value], path: &str) -> &'a serde_json::Value {
     entries
         .iter()
@@ -142,6 +166,7 @@ fn entry<'a>(entries: &'a [serde_json::Value], path: &str) -> &'a serde_json::Va
         .unwrap_or_else(|| panic!("no entry for {path}: {entries:?}"))
 }
 
+#[cfg(target_os = "linux")]
 fn status_of(entry: &serde_json::Value) -> &str {
     entry["status"].as_str().expect("status")
 }
@@ -155,6 +180,7 @@ fn line_of(file: usize, line: usize) -> String {
     text
 }
 
+#[cfg(target_os = "linux")]
 fn vm_hwm_kib() -> u64 {
     let status = fs::read_to_string("/proc/self/status").expect("status");
     let line = status
@@ -172,10 +198,12 @@ fn vm_hwm_kib() -> u64 {
 // 16 MiB / 1,000 paths: wall time, VmHWM, allocator peak, disk-spooled manifest
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 const TIMED_RUNS: usize = 3;
 const BIG_FILES: usize = 1000;
 const BIG_LINES: usize = 263;
 
+#[cfg(target_os = "linux")]
 fn big_repo(root: &Path) -> (PathBuf, String, String) {
     let repo = init_repo(root);
     put(
@@ -197,9 +225,11 @@ fn big_repo(root: &Path) -> (PathBuf, String, String) {
     (repo, base, head)
 }
 
+#[cfg(target_os = "linux")]
 const TOTAL_ADDED: u64 = (BIG_FILES * BIG_LINES) as u64;
 
 /// A timed or warm-up attempt only counts once it succeeded with the exact expected diff.
+#[cfg(target_os = "linux")]
 fn assert_big_outcome(config: &VerifyConfig, outcome: &AttemptOutcome) {
     assert!(outcome.passed, "{:?}", outcome.reason);
     assert_eq!(
@@ -228,6 +258,7 @@ fn assert_big_outcome(config: &VerifyConfig, outcome: &AttemptOutcome) {
     );
 }
 
+#[cfg(target_os = "linux")]
 fn assert_empty_outcome(config: &VerifyConfig, outcome: &AttemptOutcome) {
     assert!(outcome.passed, "{:?}", outcome.reason);
     assert_eq!(outcome.manifest.counts, DiffCounts::default());
@@ -238,9 +269,11 @@ fn assert_empty_outcome(config: &VerifyConfig, outcome: &AttemptOutcome) {
     );
 }
 
+#[cfg(target_os = "linux")]
 const PROBE_ENV: &str = "AKORT_VERIFY_RSS_PROBE";
 
 /// Re-execs this test binary so `VmHWM` starts from a fresh process; returns `(before, after)` KiB.
+#[cfg(target_os = "linux")]
 fn fresh_process_vm_hwm(dir: &Path, repo: &Path, base: &str, head: &str) -> (u64, u64) {
     let output = Command::new(std::env::current_exe().expect("current exe"))
         .args([
@@ -276,6 +309,7 @@ fn fresh_process_vm_hwm(dir: &Path, repo: &Path, base: &str, head: &str) -> (u64
 }
 
 /// Child half of the RSS probe: only runs when the parent set `PROBE_ENV`, so a plain run is a no-op.
+#[cfg(target_os = "linux")]
 #[test]
 fn rss_probe_child() {
     let Ok(spec) = std::env::var(PROBE_ENV) else {
@@ -296,6 +330,7 @@ fn rss_probe_child() {
     println!("RSS_PROBE before_kib={before} after_kib={after}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn sixteen_mib_over_a_thousand_paths_streams_within_budget() {
     let _serial = serial();
@@ -508,6 +543,7 @@ fn parser_heap_stays_flat_on_a_generated_16_mib_patch() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn parser_heap_is_bounded_on_a_rename_with_a_42_kb_and_55_kb_line() {
     let _serial = serial();
@@ -647,6 +683,7 @@ fn rename_patch(paths: &[(usize, usize)]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 /// base: legacy conflict-marker file, a rename source, a script and a text file; head touches every diff shape.
+#[cfg(target_os = "linux")]
 fn shapes_repo(root: &Path) -> (PathBuf, String, String) {
     let repo = init_repo(root);
     put(
@@ -690,6 +727,7 @@ fn shapes_repo(root: &Path) -> (PathBuf, String, String) {
     (repo, base, head)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn rename_symlink_mode_submodule_binary_and_plus_lines_are_typed_entries() {
     let _serial = serial();
@@ -741,6 +779,7 @@ fn rename_symlink_mode_submodule_binary_and_plus_lines_are_typed_entries() {
     assert!(counts.added >= 6, "{counts:?}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn plus_plus_plus_source_line_is_added_code_and_cannot_hide_a_following_marker() {
     let _serial = serial();
@@ -783,6 +822,7 @@ fn plus_plus_plus_source_line_is_added_code_and_cannot_hide_a_following_marker()
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn rename_with_a_one_line_edit_is_one_added_line_and_checks_both_paths_against_the_scope() {
     let _serial = serial();
@@ -833,6 +873,7 @@ fn rename_with_a_one_line_edit_is_one_added_line_and_checks_both_paths_against_t
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn dirty_working_tree_and_untouched_legacy_file_do_not_change_the_result() {
     let _serial = serial();
@@ -878,6 +919,7 @@ fn dirty_working_tree_and_untouched_legacy_file_do_not_change_the_result() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn committed_gitattributes_textconv_and_binary_markers_cannot_hide_additions() {
     let _serial = serial();
@@ -933,6 +975,7 @@ fn committed_gitattributes_textconv_and_binary_markers_cannot_hide_additions() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn literal_pathspec_characters_in_paths_are_taken_verbatim() {
     let _serial = serial();
@@ -971,10 +1014,12 @@ fn literal_pathspec_characters_in_paths_are_taken_verbatim() {
 // git exit mapping: non-zero exit vs an RLIMIT breach
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 fn big_text(lines: usize) -> String {
     (0..lines).map(|line| line_of(0, line % 1000)).collect()
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn nonzero_git_diff_exit_is_diff_unavailable_and_an_rlimit_breach_is_a_memory_limit() {
     let _serial = serial();
@@ -1043,6 +1088,7 @@ fn nonzero_git_diff_exit_is_diff_unavailable_and_an_rlimit_breach_is_a_memory_li
 // Snapshot mutation proof, budgets
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_verify_command_that_writes_a_tracked_file_is_snapshot_mutated() {
     let _serial = serial();
@@ -1109,9 +1155,12 @@ fn a_verify_command_that_writes_a_tracked_file_is_snapshot_mutated() {
 // Daemon-level flows: PlanVerifyLane → attempt_id → settlement, ReviewSubmit, crash recovery
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 const LANE: &str = "lane-verify-c4";
+#[cfg(target_os = "linux")]
 const REPO_ID: &str = "atlas-app";
 
+#[cfg(target_os = "linux")]
 struct Fixture {
     _dir: TestDir,
     daemon: std::sync::Arc<AkortDaemon>,
@@ -1121,10 +1170,12 @@ struct Fixture {
     head: String,
 }
 
+#[cfg(target_os = "linux")]
 fn sql_rejection(_: rusqlite::Error) -> akort_daemon::error::Rejection {
     akort_daemon::error::issue(IssueCode::Unsupported)
 }
 
+#[cfg(target_os = "linux")]
 async fn fixture(name: &str) -> Fixture {
     let dir = TestDir::new(name);
     let repo = init_repo(dir.path());
@@ -1189,6 +1240,7 @@ async fn fixture(name: &str) -> Fixture {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Fixture {
     async fn verify(&self, head: &str) -> v1::Receipt {
         self.daemon
@@ -1247,6 +1299,7 @@ impl Fixture {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn same_sha_retry_mints_a_new_attempt_id_and_stale_settles_are_rejected() {
     let _serial = serial();
@@ -1320,6 +1373,7 @@ async fn same_sha_retry_mints_a_new_attempt_id_and_stale_settles_are_rejected() 
     assert_eq!(Some(manifest), settled.diffstat);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn evidence_revision_survives_review_submit_and_bumps_only_on_head_change() {
     let _serial = serial();
@@ -1386,6 +1440,7 @@ async fn evidence_revision_survives_review_submit_and_bumps_only_on_head_change(
     assert_eq!(f.attestation().evidence_revision, 2);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn crash_between_manifest_fsync_and_commit_settles_exactly_once_on_recovery() {
     let _serial = serial();
@@ -1459,6 +1514,7 @@ async fn crash_between_manifest_fsync_and_commit_settles_exactly_once_on_recover
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn crash_recovery_of_a_superseded_attempt_is_discarded_as_stale() {
     let _serial = serial();
@@ -1498,6 +1554,7 @@ async fn crash_recovery_of_a_superseded_attempt_is_discarded_as_stale() {
     assert_eq!(f.attestation().passed, Some(true));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn out_of_scope_rename_path_settles_failed_through_the_daemon() {
     let _serial = serial();
@@ -1524,6 +1581,7 @@ async fn out_of_scope_rename_path_settles_failed_through_the_daemon() {
     assert_eq!(f.attestation().diffstat, Some(DiffCounts::default()));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn every_directory_a_first_attempt_creates_is_fsynced_with_its_parent() {
     let _serial = serial();
@@ -1557,11 +1615,13 @@ fn every_directory_a_first_attempt_creates_is_fsynced_with_its_parent() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
 }
 
+#[cfg(target_os = "linux")]
 fn journal_file(f: &Fixture, attempt_id: &str) -> PathBuf {
     f.config
         .manifest_root
@@ -1571,6 +1631,7 @@ fn journal_file(f: &Fixture, attempt_id: &str) -> PathBuf {
         .join(format!("{attempt_id}.json"))
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_manifest_metadata_error_keeps_the_claim_and_never_reruns() {
     let _serial = serial();
@@ -1610,6 +1671,7 @@ async fn a_manifest_metadata_error_keeps_the_claim_and_never_reruns() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_orphan_gc_keeps_a_manifest_a_claimed_journal_references() {
     let _serial = serial();
