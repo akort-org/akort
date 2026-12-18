@@ -17,7 +17,10 @@ pub const EXIT_INVALID_PNG: u8 = 7;
 const FRAME_DEADLINE: Duration = Duration::from_secs(60);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// gpui_platform_linux 0.3.0 creates X11 windows at `origin.x + 2`; capture cancels it so the client fills a screen-sized Xvfb.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub const X11_CREATE_X_SHIFT: f32 = 2.0;
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+pub const X11_CREATE_X_SHIFT: f32 = 0.0;
 
 /// Waits for the window, two presented frames and the capture, then quits with the outcome in `exit`.
 pub fn capture_after_open(
@@ -179,15 +182,59 @@ fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn reads_ihdr_dimensions() {
+    fn png(width: u32, height: u32) -> Vec<u8> {
         let mut png = vec![
             0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', 0, 0, 0, 13,
         ];
         png.extend_from_slice(b"IHDR");
-        png.extend_from_slice(&1440u32.to_be_bytes());
-        png.extend_from_slice(&900u32.to_be_bytes());
-        assert_eq!(parse_png_dimensions(&png), Some((1440, 900)));
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn reads_ihdr_dimensions() {
+        assert_eq!(parse_png_dimensions(&png(1440, 900)), Some((1440, 900)));
         assert_eq!(parse_png_dimensions(b"not a png at all, really"), None);
+    }
+
+    #[test]
+    fn rejects_truncated_wrong_signature_and_non_ihdr_chunks() {
+        let valid = png(320, 240);
+        assert_eq!(parse_png_dimensions(&valid[..23]), None, "truncated");
+        assert_eq!(parse_png_dimensions(&[]), None);
+        let mut bad_signature = valid.clone();
+        bad_signature[1] = b'X';
+        assert_eq!(parse_png_dimensions(&bad_signature), None);
+        let mut other_chunk = valid.clone();
+        other_chunk[12..16].copy_from_slice(b"IDAT");
+        assert_eq!(parse_png_dimensions(&other_chunk), None);
+    }
+
+    #[test]
+    fn png_dimensions_reads_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "akort-capture-{}",
+            crate::handoff::fsutil::unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("frame.png");
+        assert!(png_dimensions(&file).is_err(), "missing file");
+        std::fs::write(&file, png(2560, 1440)).unwrap();
+        assert_eq!(png_dimensions(&file), Ok((2560, 1440)));
+        std::fs::write(&file, b"garbage").unwrap();
+        assert!(png_dimensions(&file).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn capture_exit_codes_are_disjoint_from_startup_codes() {
+        let capture = [EXIT_NO_FRAME, EXIT_CAPTURE, EXIT_INVALID_PNG];
+        let startup = [crate::EXIT_USAGE, crate::EXIT_BACKEND, crate::EXIT_FONTS];
+        let mut all: Vec<u8> = capture.iter().chain(&startup).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 6);
+        assert!(!all.contains(&0), "0 means success");
     }
 }

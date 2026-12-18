@@ -1,7 +1,10 @@
-//! `akort-desktop`: parses flags, builds one backend and store, then opens the GPUI main window (and optionally captures it).
+//! `akort-desktop`: parses flags, starts or attaches to the local `akortd`, builds one backend and store, then
+//! opens the GPUI main window (and optionally captures it).
 
 mod capture;
 mod cli;
+mod handoff;
+mod supervisor;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -26,6 +29,8 @@ const DEFAULT_OWNER_PRINCIPAL: &str = "owner";
 const DEFAULT_DEVICE_ID: &str = "desktop-local";
 
 fn main() -> ExitCode {
+    // Captured before any swap: Linux reports a replaced `/proc/self/exe` as "<path> (deleted)".
+    let install_path = std::env::current_exe().ok();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
@@ -49,18 +54,44 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_BACKEND);
         }
     };
-    let backend = match rt.block_on(open_backend(
-        args.backend.clone(),
-        args.token_file.clone(),
-        args.dev,
+    if let Some(path) = install_path.as_deref() {
+        handoff::swap::cleanup_stale_old_binaries(path);
+    }
+    let supervisor = match rt.block_on(supervisor::ensure_daemon_ready(
+        &args.backend,
+        &args.state_dir,
+        args.token_file.as_deref(),
+        args.seed_atlas,
+        install_path.as_deref(),
     )) {
+        Ok(supervisor) => supervisor,
+        Err(message) => {
+            eprintln!("backend unavailable: {message}");
+            return ExitCode::from(EXIT_BACKEND);
+        }
+    };
+    let token_file =
+        supervisor::resolve_token_file(&args.backend, args.token_file.as_deref(), &args.state_dir);
+    let backend = match rt.block_on(open_backend(args.backend.clone(), token_file, args.dev)) {
         Ok(backend) => backend,
         Err(message) => {
             eprintln!("backend unavailable: {message}");
             return ExitCode::from(EXIT_BACKEND);
         }
     };
-    run_app(args, rt, backend)
+    // Headless captures stay deterministic: no background supervision or self-update.
+    let relaunch = supervisor
+        .filter(|_| args.screenshot.is_none())
+        .map(|mut supervisor| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let state_dir = args.state_dir.clone();
+            rt.spawn(async move {
+                let swapped = supervisor.watch(state_dir, install_path).await;
+                let _ = tx.send(swapped);
+            });
+            rx
+        });
+    run_app(args, rt, backend, relaunch)
 }
 
 struct Backend {
@@ -131,7 +162,7 @@ async fn open_backend(
         .await
         .map_err(|_| "timed out reaching the daemon".to_owned())?
         .map_err(|e| e.to_string())?;
-    let environment_id = serving_environment_id(&response)
+    let environment_id = supervisor::serving_environment_id(&response)
         .ok_or_else(|| "daemon reported no serving environment".to_owned())?;
     let scope = DeviceScope {
         environment_id,
@@ -151,21 +182,12 @@ async fn open_backend(
     })
 }
 
-/// The daemon stamps its own environment on every list cursor; peer rows are only consulted when that stamp is absent.
-fn serving_environment_id(response: &v1::ListEnvironmentsResponse) -> Option<String> {
-    if let Some(at) = response.at.as_ref() {
-        return Some(at.environment_id.clone()).filter(|id| !id.is_empty());
-    }
-    response
-        .rows
-        .iter()
-        .find(|e| e.stale_since.is_none() && e.active_roots > 0)
-        .or_else(|| response.rows.iter().find(|e| e.stale_since.is_none()))
-        .and_then(|e| e.r#ref.as_ref())
-        .map(|r| r.id.clone())
-}
-
-fn run_app(args: cli::Args, rt: Arc<tokio::runtime::Runtime>, backend: Backend) -> ExitCode {
+fn run_app(
+    args: cli::Args,
+    rt: Arc<tokio::runtime::Runtime>,
+    backend: Backend,
+    relaunch: Option<tokio::sync::oneshot::Receiver<PathBuf>>,
+) -> ExitCode {
     let exit = Rc::new(Cell::new(0u8));
     let app_exit = exit.clone();
     gpui_platform::application()
@@ -232,51 +254,34 @@ fn run_app(args: cli::Args, rt: Arc<tokio::runtime::Runtime>, backend: Backend) 
                 Some(path) => capture::capture_after_open(task, path, app_exit.clone(), cx),
                 None => task.detach_and_log_err(cx),
             }
+            if let Some(relaunch) = relaunch {
+                relaunch_after_swap(relaunch, cx);
+            }
             cx.activate(true);
         });
     ExitCode::from(exit.get())
 }
 
+/// Starts the swapped binary, then quits from inside GPUI: macOS `terminate:` never returns from `run()`.
+fn relaunch_after_swap(swapped: tokio::sync::oneshot::Receiver<PathBuf>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let Ok(install_path) = swapped.await else {
+            return;
+        };
+        match handoff::relaunch_desktop(&install_path) {
+            Ok(()) => cx.update(|cx| cx.quit()),
+            Err(error) => eprintln!(
+                "updated {} but could not relaunch it: {error}",
+                install_path.display()
+            ),
+        }
+    })
+    .detach();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn env_row(id: &str, active_roots: u64) -> v1::Environment {
-        v1::Environment {
-            r#ref: Some(v1::Ref {
-                id: id.to_owned(),
-                ..Default::default()
-            }),
-            active_roots,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn serving_host_comes_from_the_cursor_not_a_local_peer_row() {
-        let response = v1::ListEnvironmentsResponse {
-            rows: vec![env_row("env-local", 3), env_row("env-custom-host", 0)],
-            page: None,
-            at: Some(v1::Cursor {
-                environment_id: "env-custom-host".to_owned(),
-                ..Default::default()
-            }),
-        };
-        assert_eq!(
-            serving_environment_id(&response).as_deref(),
-            Some("env-custom-host")
-        );
-    }
-
-    #[test]
-    fn empty_cursor_stamp_is_not_a_serving_host() {
-        let response = v1::ListEnvironmentsResponse {
-            rows: vec![env_row("env-local", 3)],
-            page: None,
-            at: Some(v1::Cursor::default()),
-        };
-        assert_eq!(serving_environment_id(&response), None);
-    }
 
     #[test]
     fn backend_label_hides_internal_jargon_unless_dev_mode() {
@@ -339,19 +344,6 @@ mod tests {
                 true
             ),
             "Unix · /tmp/akort/akortd.sock"
-        );
-    }
-
-    #[test]
-    fn rows_are_consulted_only_without_a_cursor() {
-        let response = v1::ListEnvironmentsResponse {
-            rows: vec![env_row("env-idle", 0), env_row("env-busy", 2)],
-            page: None,
-            at: None,
-        };
-        assert_eq!(
-            serving_environment_id(&response).as_deref(),
-            Some("env-busy")
         );
     }
 }

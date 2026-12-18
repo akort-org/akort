@@ -3,31 +3,38 @@ use std::path::PathBuf;
 use akort_client::BackendMode;
 use akort_gpui::session::VIEW_STEMS;
 
-pub const USAGE: &str = "usage: akort-desktop [--backend shadow|unix:///path/to/akortd.sock|grpc://loopback:port|grpcs://host:port|coord+wss://relay/path] [--token-file <path>] [--dev] [--size WxH] [--view <stem>] [--screenshot <path.png>]\n\ngrpcs:// and coord+wss:// reach a paired host only: they need the pins and device identity pairing stores, and fail closed without them.";
+pub const USAGE: &str = "usage: akort-desktop [--backend shadow|unix:///path/to/akortd.sock|npipe://akortd-<SID>|grpc://loopback:port|grpcs://host:port|coord+wss://relay/path] [--state-dir <dir>] [--token-file <path>] [--seed-atlas] [--dev] [--size WxH] [--view <stem>] [--screenshot <path.png>]\n\nWithout --backend the desktop uses local IPC (the akortd.sock in the state dir on Unix, the per-user npipe:// named pipe on Windows) and starts and supervises akortd itself. --seed-atlas asks a daemon it starts to seed demo data. grpcs:// and coord+wss:// reach a paired host only: they need the pins and device identity pairing stores, and fail closed without them.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     pub backend: BackendMode,
+    pub state_dir: PathBuf,
     pub token_file: Option<PathBuf>,
+    pub seed_atlas: bool,
     pub dev: bool,
     pub size: (u32, u32),
     pub view: Option<String>,
     pub screenshot: Option<PathBuf>,
 }
 
-/// Resolves the default local daemon state directory: `$AKORT_STATE_DIR`, else `$XDG_STATE_HOME/akort`, else `$HOME/.local/state/akort`.
+/// The local daemon state directory: `$AKORT_STATE_DIR`, then `%LOCALAPPDATA%\akort` on Windows, then
+/// `$XDG_STATE_HOME/akort`, then `$HOME/.local/state/akort`, then `<temp>/akort`.
 pub fn default_state_dir() -> PathBuf {
-    resolve_state_dir(|key| std::env::var(key).ok())
+    resolve_state_dir(cfg!(windows), |key| std::env::var(key).ok())
 }
 
-fn resolve_state_dir(get_env: impl Fn(&str) -> Option<String>) -> PathBuf {
-    if let Some(dir) = get_env("AKORT_STATE_DIR").filter(|s| !s.trim().is_empty()) {
+fn resolve_state_dir(is_windows: bool, get_env: impl Fn(&str) -> Option<String>) -> PathBuf {
+    let set = |key: &str| get_env(key).filter(|value| !value.trim().is_empty());
+    if let Some(dir) = set("AKORT_STATE_DIR") {
         return PathBuf::from(dir);
     }
-    if let Some(xdg) = get_env("XDG_STATE_HOME").filter(|s| !s.trim().is_empty()) {
+    if is_windows && let Some(local) = set("LOCALAPPDATA") {
+        return PathBuf::from(local).join("akort");
+    }
+    if let Some(xdg) = set("XDG_STATE_HOME") {
         return PathBuf::from(xdg).join("akort");
     }
-    if let Some(home) = get_env("HOME").filter(|s| !s.trim().is_empty()) {
+    if let Some(home) = set("HOME") {
         return PathBuf::from(home)
             .join(".local")
             .join("state")
@@ -36,22 +43,23 @@ fn resolve_state_dir(get_env: impl Fn(&str) -> Option<String>) -> PathBuf {
     std::env::temp_dir().join("akort")
 }
 
-fn default_backend() -> BackendMode {
-    #[cfg(unix)]
-    {
-        BackendMode::local_unix(&default_state_dir())
-    }
-    #[cfg(not(unix))]
-    {
-        BackendMode::Shadow
-    }
+/// Whether `mode` is this machine's daemon over local IPC, the only mode the desktop supervises.
+pub fn is_local_ipc(mode: &BackendMode) -> bool {
+    matches!(
+        mode,
+        BackendMode::Unix { .. } | BackendMode::NamedPipe { .. }
+    )
 }
 
 /// Rejects malformed endpoints, unknown names and incompatible capture inputs.
 pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut backend = None;
+    let mut state_dir = None;
     let mut parsed = Args {
-        backend: default_backend(),
+        backend: BackendMode::Shadow,
+        state_dir: PathBuf::new(),
         token_file: None,
+        seed_atlas: false,
         dev: false,
         size: (1440, 900),
         view: None,
@@ -61,10 +69,18 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         match flag.as_str() {
             "--backend" => {
-                parsed.backend =
-                    BackendMode::parse(&value("--backend")?).map_err(|e| e.to_string())?;
+                backend =
+                    Some(BackendMode::parse(&value("--backend")?).map_err(|e| e.to_string())?);
+            }
+            "--state-dir" => {
+                let dir = value("--state-dir")?;
+                if dir.trim().is_empty() {
+                    return Err("--state-dir needs a non-empty path".to_owned());
+                }
+                state_dir = Some(PathBuf::from(dir));
             }
             "--token-file" => parsed.token_file = Some(PathBuf::from(value("--token-file")?)),
+            "--seed-atlas" => parsed.seed_atlas = true,
             "--dev" => parsed.dev = true,
             "--size" => parsed.size = parse_size(&value("--size")?)?,
             "--view" => {
@@ -85,6 +101,16 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
+    // An explicit socket lives in its daemon's state dir, which also holds its `session.token`.
+    let socket_dir = match &backend {
+        Some(BackendMode::Unix { path }) => path.parent().map(PathBuf::from),
+        _ => None,
+    };
+    parsed.state_dir = state_dir.or(socket_dir).unwrap_or_else(default_state_dir);
+    parsed.backend = match backend {
+        Some(mode) => mode,
+        None => BackendMode::local_ipc(&parsed.state_dir).map_err(|e| e.to_string())?,
+    };
     Ok(parsed)
 }
 
@@ -110,13 +136,25 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_local_unix_prod_1440x900() {
+    fn defaults_are_local_ipc_prod_1440x900() {
         let a = args(&[]).unwrap();
+        assert_eq!(a.state_dir, default_state_dir());
+        assert!(
+            is_local_ipc(&a.backend),
+            "never Shadow or TCP: {:?}",
+            a.backend
+        );
         #[cfg(unix)]
-        assert_eq!(a.backend, BackendMode::local_unix(&default_state_dir()));
-        #[cfg(not(unix))]
-        assert_eq!(a.backend, BackendMode::Shadow);
+        assert_eq!(
+            a.backend,
+            BackendMode::Unix {
+                path: default_state_dir().join("akortd.sock")
+            }
+        );
+        #[cfg(windows)]
+        assert!(matches!(a.backend, BackendMode::NamedPipe { .. }));
         assert_eq!(a.token_file, None);
+        assert!(!a.seed_atlas, "--seed-atlas is opt-in");
         assert!(!a.dev);
         assert_eq!(a.size, (1440, 900));
     }
@@ -125,30 +163,118 @@ mod tests {
     fn explicit_shadow_backend_is_opt_in() {
         let a = args(&["--backend", "shadow"]).unwrap();
         assert_eq!(a.backend, BackendMode::Shadow);
+        assert!(!is_local_ipc(&a.backend));
     }
 
     #[test]
-    fn state_dir_precedence_prefers_akort_then_xdg_then_home() {
-        let from_akort = resolve_state_dir(|k| match k {
-            "AKORT_STATE_DIR" => Some("/custom/akort".to_owned()),
-            "XDG_STATE_HOME" => Some("/xdg/state".to_owned()),
-            "HOME" => Some("/home/alice".to_owned()),
-            _ => None,
-        });
-        assert_eq!(from_akort, PathBuf::from("/custom/akort"));
+    fn seed_atlas_is_explicit_opt_in() {
+        assert!(args(&["--seed-atlas"]).unwrap().seed_atlas);
+        assert!(!args(&["--dev"]).unwrap().seed_atlas);
+    }
 
-        let from_xdg = resolve_state_dir(|k| match k {
-            "XDG_STATE_HOME" => Some("/xdg/state".to_owned()),
-            "HOME" => Some("/home/alice".to_owned()),
-            _ => None,
-        });
-        assert_eq!(from_xdg, PathBuf::from("/xdg/state/akort"));
+    #[test]
+    fn state_dir_flag_drives_the_default_local_ipc_backend() {
+        let a = args(&["--state-dir", "/srv/akort-state"]).unwrap();
+        assert_eq!(a.state_dir, PathBuf::from("/srv/akort-state"));
+        #[cfg(unix)]
+        assert_eq!(
+            a.backend,
+            BackendMode::Unix {
+                path: PathBuf::from("/srv/akort-state/akortd.sock")
+            }
+        );
+        assert!(args(&["--state-dir"]).is_err());
+        assert!(args(&["--state-dir", " "]).is_err());
+    }
 
-        let from_home = resolve_state_dir(|k| match k {
-            "HOME" => Some("/home/alice".to_owned()),
-            _ => None,
-        });
-        assert_eq!(from_home, PathBuf::from("/home/alice/.local/state/akort"));
+    #[test]
+    fn explicit_socket_implies_its_state_dir_unless_overridden() {
+        let a = args(&["--backend", "unix:///run/akort/akortd.sock"]).unwrap();
+        assert_eq!(a.state_dir, PathBuf::from("/run/akort"));
+        let b = args(&[
+            "--backend",
+            "unix:///run/akort/akortd.sock",
+            "--state-dir",
+            "/elsewhere",
+        ])
+        .unwrap();
+        assert_eq!(b.state_dir, PathBuf::from("/elsewhere"));
+        let remote = args(&["--backend", "grpc://127.0.0.1:50051"]).unwrap();
+        assert_eq!(remote.state_dir, default_state_dir());
+        assert!(!is_local_ipc(&remote.backend));
+    }
+
+    #[test]
+    fn named_pipe_backend_parses_as_local_ipc() {
+        let a = args(&["--backend", "npipe://akortd-S-1-5-21-1-2-3-1001"]).unwrap();
+        assert!(matches!(a.backend, BackendMode::NamedPipe { .. }));
+        assert!(is_local_ipc(&a.backend));
+    }
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == k)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    #[test]
+    fn unix_state_dir_precedence_prefers_akort_then_xdg_then_home() {
+        let all = [
+            ("AKORT_STATE_DIR", "/custom/akort"),
+            ("LOCALAPPDATA", "/ignored/on/unix"),
+            ("XDG_STATE_HOME", "/xdg/state"),
+            ("HOME", "/home/alice"),
+        ];
+        assert_eq!(
+            resolve_state_dir(false, env(&all)),
+            PathBuf::from("/custom/akort")
+        );
+        assert_eq!(
+            resolve_state_dir(false, env(&all[1..])),
+            PathBuf::from("/xdg/state/akort")
+        );
+        assert_eq!(
+            resolve_state_dir(false, env(&all[3..])),
+            PathBuf::from("/home/alice/.local/state/akort")
+        );
+        assert_eq!(
+            resolve_state_dir(false, env(&[("HOME", "  ")])),
+            std::env::temp_dir().join("akort")
+        );
+    }
+
+    #[test]
+    fn windows_state_dir_prefers_localappdata_after_akort_state_dir() {
+        let local = r"C:\Users\alice\AppData\Local";
+        let all = [
+            ("AKORT_STATE_DIR", r"D:\akort"),
+            ("LOCALAPPDATA", local),
+            ("XDG_STATE_HOME", "/xdg/state"),
+            ("HOME", "/home/alice"),
+        ];
+        assert_eq!(
+            resolve_state_dir(true, env(&all)),
+            PathBuf::from(r"D:\akort")
+        );
+        assert_eq!(
+            resolve_state_dir(true, env(&all[1..])),
+            PathBuf::from(local).join("akort")
+        );
+        assert_eq!(
+            resolve_state_dir(true, env(&all[2..])),
+            PathBuf::from("/xdg/state/akort")
+        );
+        assert_eq!(
+            resolve_state_dir(true, env(&all[3..])),
+            PathBuf::from("/home/alice/.local/state/akort")
+        );
+        assert_eq!(
+            resolve_state_dir(true, env(&[])),
+            std::env::temp_dir().join("akort")
+        );
     }
 
     #[test]
