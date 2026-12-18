@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use akort_proto::v1;
 use prost::Message;
@@ -290,7 +290,61 @@ pub trait Command: Message + Clone + Send + Sync + 'static {
     fn decide_admitted(tx: &mut Tx, request: &Self, _admission: Option<Admission>) -> Decision {
         Self::decide(tx, request)
     }
+    /// A non-blocking hook the writer runs with the committed receipt, even when the submitting future is dropped.
+    fn settled_hook(&self, _daemon: &AkortDaemon) -> Option<SettledHook> {
+        None
+    }
 }
+
+/// Runs on the writer thread right after a command commits; it must never block.
+pub type SettledHook = Box<dyn FnOnce(&v1::Receipt) + Send + 'static>;
+
+/// Wakes the activation dispatcher once an `ApplyUpdate(Daemon)` intent commits.
+fn apply_update_settled(
+    request: &v1::ApplyUpdateRequest,
+    daemon: &AkortDaemon,
+) -> Option<SettledHook> {
+    if request.apply_target != Some(v1::UpdateApplyTarget::Daemon as i32) {
+        return None;
+    }
+    let notify = daemon.activation_notify();
+    Some(Box::new(move |receipt| {
+        if receipt_accepted(receipt) {
+            notify.notify_one();
+        }
+    }))
+}
+
+fn receipt_accepted(receipt: &v1::Receipt) -> bool {
+    matches!(
+        receipt.phase.map(v1::ReceiptPhase::try_from),
+        Some(Ok(v1::ReceiptPhase::Accepted | v1::ReceiptPhase::Completed))
+    )
+}
+
+/// Commands that launch new agent work, refused from every actor while the daemon drains for an update.
+const DRAIN_REFUSED_LAUNCHES: &[&str] = &[
+    "SpawnRequest",
+    "RunReadyRequest",
+    "ResumeAgentRequest",
+    "RestartAgentRequest",
+    "ResumeTreeRequest",
+    "OpenWaveRequest",
+    "DispatchBranchRequest",
+    "RunRemoteCommandRequest",
+    "HandoffMissionRequest",
+];
+
+/// While draining: agents finish their in-flight turns but launch nothing; other actors may only cancel the update.
+pub(crate) fn admitted_while_draining(method: &str, actor: &Actor) -> bool {
+    if method == "CancelUpdateRequest" {
+        return true;
+    }
+    matches!(actor.kind, ActorKind::Agent { .. }) && !DRAIN_REFUSED_LAUNCHES.contains(&method)
+}
+
+pub(crate) const DRAINING_FOR_UPDATE: &str =
+    "akortd is draining for an update and admits no new work; retry after it restarts";
 
 /// A command's admission result, opaque to the writer.
 pub type Admission = Box<dyn std::any::Any + Send>;
@@ -504,7 +558,7 @@ fn requires_admission<R>(_tx: &mut Tx, _request: &R) -> Decision {
 }
 
 macro_rules! commands {
-    ($($ty:ident => $decide:path $(, auth |$req:ident, $id:ident| $auth:expr)? $(, canonical $canon:ident)? $(, redact $secret:ident)? $(, validate $check:path)? $(, admit $admit:path => $admitted:path)?;)*) => {
+    ($($ty:ident => $decide:path $(, auth |$req:ident, $id:ident| $auth:expr)? $(, canonical $canon:ident)? $(, redact $secret:ident)? $(, validate $check:path)? $(, admit $admit:path => $admitted:path)? $(, settled $settled:path)?;)*) => {
         $(
             impl Command for v1::$ty {
                 const METHOD: &'static str = stringify!($ty);
@@ -539,6 +593,9 @@ macro_rules! commands {
                         Some(admitted) => $admitted(tx, request, *admitted),
                         None => Err(unsupported()),
                     }
+                })?
+                $(fn settled_hook(&self, daemon: &AkortDaemon) -> Option<SettledHook> {
+                    $settled(self, daemon)
                 })?
             }
         )*
@@ -734,7 +791,7 @@ commands! {
 
     CheckForUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CheckForUpdateRequest"), redact manifest_url, admit crate::updater::control::admit_check_for_update => crate::updater::control::check_for_update;
     StageUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("StageUpdateRequest"), admit crate::updater::control::admit_stage_update => crate::updater::control::stage_update;
-    ApplyUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("ApplyUpdateRequest"), admit crate::updater::control::admit_apply_update => crate::updater::control::apply_update;
+    ApplyUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("ApplyUpdateRequest"), admit crate::updater::control::admit_apply_update => crate::updater::control::apply_update, settled apply_update_settled;
     CancelUpdateRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CancelUpdateRequest"), admit crate::updater::control::admit_cancel_update => crate::updater::control::cancel_update;
     SetUpdatePolicyRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("SetUpdatePolicyRequest"), redact policy, admit crate::updater::control::admit_set_update_policy => crate::updater::control::set_update_policy;
 
@@ -847,6 +904,10 @@ pub struct AkortDaemon {
     verify: plan_engine::verify::VerifyConfig,
     /// Serializes bridge mints so `reconcile_bridge_token_files` never sweeps a concurrent mint's pending secret.
     bridge_mint: Arc<tokio::sync::Mutex<()>>,
+    /// Signalled after an `ApplyUpdate(Daemon)` intent commits; the activation dispatcher waits on it.
+    activation_notify: Arc<Notify>,
+    /// Set once an activation closes admission; external work is refused until the process restarts or rolls back.
+    draining_for_update: Arc<AtomicBool>,
     /// Keeps the verified state directory pinned for the daemon's lifetime.
     _state_dir_pin: Option<crate::ipc::VerifiedDir>,
     #[cfg(test)]
@@ -902,6 +963,17 @@ fn check_mesh_work_root(state_dir: &Path, root: &Path) -> Result<PathBuf, Daemon
         )));
     }
     Ok(root)
+}
+
+/// Plaintext gRPC is served only on loopback unless the dev override explicitly allows a remote bind.
+pub fn validate_plaintext_listener(
+    addr: std::net::SocketAddr,
+    allow_plaintext: bool,
+) -> Result<(), DaemonError> {
+    if addr.ip().to_canonical().is_loopback() || allow_plaintext {
+        return Ok(());
+    }
+    Err(DaemonError::InsecureListener(addr))
 }
 
 pub fn credential_digest(device_id: &str, credential: &str) -> String {
@@ -1013,6 +1085,8 @@ impl AkortDaemon {
         let mesh_boot = mesh.clone();
         let (state_dir_pin, state_lock) = if !state_dir.as_os_str().is_empty() {
             let pin = crate::ipc::open_verified_state_dir(&state_dir)?;
+            // A live activation owns the state directory; neither a second daemon nor a desktop attach may open it.
+            crate::updater::activate::check_update_lock_for_launch(&state_dir)?;
             (Some(pin), Some(acquire_state_lock(&state_dir)?))
         } else {
             (None, None)
@@ -1119,6 +1193,8 @@ impl AkortDaemon {
             workspaces: config.workspaces,
             verify: config.verify,
             bridge_mint: Arc::new(tokio::sync::Mutex::new(())),
+            activation_notify: Arc::new(Notify::new()),
+            draining_for_update: Arc::new(AtomicBool::new(false)),
             _state_dir_pin: state_dir_pin,
             #[cfg(test)]
             enqueue_probe: parking_lot::Mutex::new(None),
@@ -1181,14 +1257,11 @@ impl AkortDaemon {
     }
 
     pub fn check_plaintext_listener(&self, addr: std::net::SocketAddr) -> Result<(), DaemonError> {
-        if addr.ip().to_canonical().is_loopback() {
-            return Ok(());
-        }
         #[cfg(any(test, feature = "dev-insecure-plaintext"))]
-        if self.allow_insecure_plaintext_remote {
-            return Ok(());
-        }
-        Err(DaemonError::InsecureListener(addr))
+        let allow = self.allow_insecure_plaintext_remote;
+        #[cfg(not(any(test, feature = "dev-insecure-plaintext")))]
+        let allow = false;
+        validate_plaintext_listener(addr, allow)
     }
 
     pub fn is_device_revoked(&self, device_id: &str) -> bool {
@@ -1856,6 +1929,9 @@ impl AkortDaemon {
                 "authenticated device_id is required",
             ));
         }
+        if self.is_draining_for_update() && !admitted_while_draining(C::METHOD, actor) {
+            return Err(Status::unavailable(DRAINING_FOR_UPDATE));
+        }
         self.verify_actor_active(actor).await?;
         let identity = request.identity(&self.store.env)?;
         if identity
@@ -1921,6 +1997,7 @@ impl AkortDaemon {
             .admit_authorized(&request, actor, authorize.clone())
             .await?;
         let guard: storage::PreReplayGuard = Box::new(move |sql, state| authorize(sql, state));
+        let settled = request.settled_hook(self);
         #[cfg(test)]
         if let Some(probe) = self.enqueue_probe.lock().take() {
             let _ = probe.send(());
@@ -1942,6 +2019,9 @@ impl AkortDaemon {
                     |tx| C::decide_admitted(tx, &request, admission),
                 );
                 drop(commit_fence);
+                if let (Some(settled), Ok(Ok(receipt))) = (settled, &result) {
+                    settled(receipt);
+                }
                 (result, after_commit())
             })
             .await?;
@@ -2125,6 +2205,191 @@ impl AkortDaemon {
         Ok(self.store.read_sql(read).await?)
     }
 
+    pub fn activation_notify(&self) -> Arc<Notify> {
+        self.activation_notify.clone()
+    }
+
+    pub fn is_draining_for_update(&self) -> bool {
+        self.draining_for_update.load(Ordering::Acquire)
+    }
+
+    pub fn set_draining_for_update(&self, draining: bool) {
+        self.draining_for_update.store(draining, Ordering::Release);
+    }
+
+    /// One host transaction around an update storage call that reports `DaemonError`.
+    async fn host_update<R: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut Tx) -> Result<R, DaemonError> + Send + 'static,
+    ) -> Result<R, DaemonError> {
+        match self
+            .store
+            .run(move |writer| writer.internal(move |tx| Ok(op(tx))))
+            .await??
+        {
+            Ok(result) => result,
+            Err(rejection) => Err(DaemonError::Rejected(rejection)),
+        }
+    }
+
+    /// Records the resume list and one resume intent per agent before the predecessor fences its writes.
+    pub async fn record_update_resume_entries(
+        &self,
+        update_id: &str,
+        entries: &[storage::UpdateResumeEntry],
+    ) -> Result<(), DaemonError> {
+        let (update_id, entries) = (update_id.to_owned(), entries.to_vec());
+        self.host_update(move |tx| {
+            let now_ms = tx.now.timestamp_millis();
+            storage::put_update_resume_entries(tx, &update_id, entries, now_ms)
+        })
+        .await
+    }
+
+    /// Imports a resume handoff file; returns how many agents still wait for their resume.
+    pub async fn import_update_resume_handoff(
+        &self,
+        update_id: &str,
+        entries: &[storage::UpdateResumeEntry],
+        committed_at_ms: Option<i64>,
+    ) -> Result<usize, DaemonError> {
+        let (update_id, entries) = (update_id.to_owned(), entries.to_vec());
+        self.host_update(move |tx| {
+            let now_ms = tx.now.timestamp_millis();
+            storage::import_update_resume_handoff(tx, &update_id, &entries, committed_at_ms, now_ms)
+        })
+        .await
+    }
+
+    pub async fn list_pending_update_resume_agents(
+        &self,
+        update_id: &str,
+    ) -> Result<Vec<storage::UpdateResumeEntry>, DaemonError> {
+        let update_id = update_id.to_owned();
+        self.store
+            .read_sql(move |sql| storage::list_pending_update_resume_agents(sql, &update_id))
+            .await
+    }
+
+    /// True only for the agent's first recorded resume.
+    pub async fn complete_update_agent_resume(
+        &self,
+        update_id: &str,
+        agent_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let (update_id, agent_id) = (update_id.to_owned(), agent_id.to_owned());
+        self.host_update(move |tx| {
+            let now_ms = tx.now.timestamp_millis();
+            storage::complete_update_agent_resume(tx.sql, &update_id, &agent_id, now_ms)
+        })
+        .await
+    }
+
+    /// False when `update_id` is no longer the active update.
+    pub async fn record_daemon_activation_outcome(
+        &self,
+        update_id: &str,
+        outcome: crate::updater::control::DaemonActivationOutcome,
+        error: Option<String>,
+    ) -> Result<bool, DaemonError> {
+        let update_id = update_id.to_owned();
+        self.host_update(move |tx| {
+            crate::updater::control::record_daemon_activation_outcome(
+                tx.sql,
+                &update_id,
+                outcome,
+                error.as_deref(),
+            )
+        })
+        .await
+    }
+
+    /// Commits `update_id`'s activation in the open Store; false when the database predates the activation tables.
+    pub async fn ensure_update_activation_committed(
+        &self,
+        update_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let update_id = update_id.to_owned();
+        self.host_update(move |tx| {
+            if !storage::has_update_activation_tables(tx.sql)? {
+                return Ok(false);
+            }
+            let now_ms = tx.now.timestamp_millis();
+            storage::ensure_update_activation_committed(tx.sql, &update_id, now_ms)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Every agent with an open harness session, with the host channel a multiplexed session resumes through.
+    pub async fn collect_active_resume_entries(
+        &self,
+    ) -> Result<Vec<storage::UpdateResumeEntry>, DaemonError> {
+        use crate::harness::session_store::{self, HandleState};
+        let handles = self
+            .store
+            .read_sql(|sql| {
+                session_store::list(sql, None)
+                    .map_err(|error| DaemonError::Invalid(error.to_string()))
+            })
+            .await?;
+        let mut entries: std::collections::BTreeMap<String, storage::UpdateResumeEntry> =
+            std::collections::BTreeMap::new();
+        for handle in handles
+            .into_iter()
+            .filter(|handle| handle.state != HandleState::Closed)
+        {
+            let agent_id = handle.key.agent_id.clone();
+            let mission_id = self.read(|state| {
+                state
+                    .internal
+                    .agents
+                    .get(&agent_id)
+                    .map(|meta| meta.mission_id.clone())
+            });
+            entries
+                .entry(agent_id.clone())
+                .or_insert_with(|| storage::UpdateResumeEntry {
+                    agent_id,
+                    mission_id,
+                    thread_id: None,
+                    runtime_kind: Some(handle.key.harness_key.clone()),
+                    control_channel_uri: handle.control_channel_uri.clone(),
+                    session_bind_token: handle.session_bind_token.clone(),
+                    hibernated: handle.state == HandleState::Hibernated,
+                    resumed_at_ms: None,
+                });
+        }
+        Ok(entries.into_values().collect())
+    }
+
+    /// Dispatches any committed activation once at boot, then again on each `ApplyUpdate(Daemon)` commit until `shutdown`.
+    pub fn spawn_activation_dispatcher(
+        self: &Arc<Self>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let daemon = self.clone();
+        let notify = self.activation_notify();
+        tokio::spawn(async move {
+            loop {
+                if *shutdown.borrow() {
+                    return;
+                }
+                match crate::updater::control::dispatch_pending_activation(&daemon).await {
+                    Ok(Some(update_id)) => {
+                        tracing::info!(%update_id, "daemon activation dispatched")
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, "daemon activation dispatch failed"),
+                }
+                tokio::select! {
+                    () = notify.notified() => {}
+                    _ = shutdown.wait_for(|stop| *stop) => return,
+                }
+            }
+        })
+    }
+
     pub fn shutdown(&self) {
         self.shutdown_tx.send_replace(true);
         self.outbox_notify.notify_waiters();
@@ -2249,6 +2514,129 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn drain_admission_lets_agents_finish_turns_but_launches_nothing() {
+        let owner = Actor::owner();
+        let agent = Actor::agent("tok", "agent-1", "worker", "m-1", 1, 1);
+        assert!(admitted_while_draining("CancelUpdateRequest", &owner));
+        assert!(!admitted_while_draining("CreateMissionRequest", &owner));
+        assert!(!admitted_while_draining("ApplyUpdateRequest", &owner));
+        assert!(admitted_while_draining("MarkDoneRequest", &agent));
+        assert_eq!(<v1::SpawnRequest as Command>::METHOD, "SpawnRequest");
+        for launch in DRAIN_REFUSED_LAUNCHES {
+            assert!(!admitted_while_draining(launch, &agent), "{launch}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_draining_daemon_refuses_new_work_but_still_takes_cancel_update() {
+        let dir = TempDir::new("draining");
+        let daemon = open_seeded(&dir);
+        daemon.set_draining_for_update(true);
+        let refused = daemon
+            .submit(&Actor::owner(), v1::CreateProjectRequest::default())
+            .await
+            .expect_err("draining refuses new work");
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        assert_eq!(refused.message(), DRAINING_FOR_UPDATE);
+        let cancel = daemon
+            .submit(&Actor::owner(), v1::CancelUpdateRequest::default())
+            .await
+            .expect_err("an empty cancel is invalid");
+        assert_ne!(
+            cancel.message(),
+            DRAINING_FOR_UPDATE,
+            "cancel reaches validation"
+        );
+        daemon.set_draining_for_update(false);
+        let reopened = daemon
+            .submit(&Actor::owner(), v1::CreateProjectRequest::default())
+            .await
+            .expect_err("an empty request is still invalid");
+        assert_ne!(reopened.message(), DRAINING_FOR_UPDATE);
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn only_an_accepted_daemon_apply_wakes_the_activation_dispatcher() {
+        let dir = TempDir::new("apply-notify");
+        let daemon = open_seeded(&dir);
+        let receipt = |phase: v1::ReceiptPhase| v1::Receipt {
+            phase: Some(phase as i32),
+            ..Default::default()
+        };
+        let desktop = v1::ApplyUpdateRequest {
+            apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
+            ..Default::default()
+        };
+        assert!(desktop.settled_hook(&daemon).is_none());
+        assert!(
+            v1::ApplyUpdateRequest::default()
+                .settled_hook(&daemon)
+                .is_none()
+        );
+        let to_daemon = v1::ApplyUpdateRequest {
+            apply_target: Some(v1::UpdateApplyTarget::Daemon as i32),
+            ..Default::default()
+        };
+        let woke = || async {
+            tokio::time::timeout(
+                std::time::Duration::ZERO,
+                daemon.activation_notify().notified(),
+            )
+            .await
+            .is_ok()
+        };
+        to_daemon.settled_hook(&daemon).expect("daemon target")(&receipt(
+            v1::ReceiptPhase::Rejected,
+        ));
+        assert!(!woke().await, "a rejected apply never dispatches");
+        to_daemon.settled_hook(&daemon).expect("daemon target")(&receipt(
+            v1::ReceiptPhase::Accepted,
+        ));
+        assert!(woke().await, "an accepted intent wakes the dispatcher");
+        daemon.shutdown();
+    }
+
+    #[test]
+    fn plaintext_listeners_stay_on_loopback_unless_explicitly_allowed() {
+        let addr = |raw: &str| raw.parse::<std::net::SocketAddr>().unwrap();
+        assert!(validate_plaintext_listener(addr("127.0.0.1:1"), false).is_ok());
+        assert!(validate_plaintext_listener(addr("[::ffff:127.0.0.1]:1"), false).is_ok());
+        assert!(matches!(
+            validate_plaintext_listener(addr("0.0.0.0:1"), false),
+            Err(DaemonError::InsecureListener(_))
+        ));
+        assert!(validate_plaintext_listener(addr("0.0.0.0:1"), true).is_ok());
+    }
+
+    #[test]
+    fn a_held_update_lock_keeps_every_other_open_out() {
+        let dir = TempDir::new("update-lock");
+        let lock = crate::ipc::open_private_lock_file(
+            &dir.0,
+            crate::updater::activate::UPDATE_LOCK_GUARD_FILE,
+        )
+        .unwrap();
+        lock.try_lock().unwrap();
+        let refused = AkortDaemon::open(DaemonConfig::new(&dir.0));
+        assert!(
+            refused.as_ref().is_err_and(|error| error
+                .to_string()
+                .contains("update activation is in progress")),
+            "{:?}",
+            refused.err()
+        );
+        assert!(
+            !dir.0.join(storage::DATABASE_FILE).exists(),
+            "nothing opened"
+        );
+        drop(lock);
+        AkortDaemon::open(DaemonConfig::new(&dir.0))
+            .expect("a released lock opens normally")
+            .shutdown();
     }
 
     fn open_seeded(dir: &TempDir) -> Arc<AkortDaemon> {

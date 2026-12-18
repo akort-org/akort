@@ -19,7 +19,7 @@ use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{DaemonError, Rejection, invalid, issue, not_found, revision_conflict};
 use crate::state::DaemonState;
 use crate::storage::{self, Accepted, DATABASE_FILE, Decision, Tx};
-use crate::updater::activate::{ActivationPlan, begin_daemon_activation};
+use crate::updater::activate::{self, ActivationPlan, begin_daemon_activation};
 use crate::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, MAX_MANIFEST_BYTES, ManifestVerifyOptions,
     RELEASE_SIGNING_PUBLIC_KEY_B64URL, ReleaseManifest, TargetArtifact, VerifiedManifest,
@@ -114,6 +114,8 @@ pub struct UpdaterRuntimeOverrides {
     pub extra_root_certs_der: Vec<Vec<u8>>,
     pub max_stage_bytes: Option<u64>,
     pub activation_hook: Option<ActivationHook>,
+    /// Notified once a concurrent `StageUpdate` has joined the active stage's completion watch.
+    pub stage_join_probe: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// RAII guard that removes installed [`UpdaterRuntimeOverrides`] for `state_dir` on drop.
@@ -202,18 +204,20 @@ pub async fn read_desktop_handoff_with(
             return Ok(None);
         }
         reject_if_symlink(&updates_dir)?;
-        let _lock = acquire_desktop_handoff_lock(&state_dir)?;
-        recover_pending_desktop_handoff_locked(&state_dir, &db_path)?;
-
-        let path = desktop_handoff_path(&state_dir);
-        reject_if_symlink(&path)?;
-        let raw = match read_file_bounded_nofollow_sync(&path, MAX_METADATA_BYTES) {
-            Ok(bytes) => bytes,
-            Err(DaemonError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None);
+        let raw = {
+            let _lock = acquire_desktop_handoff_lock(&state_dir)?;
+            recover_pending_desktop_handoff_locked(&state_dir, &db_path)?;
+            let path = desktop_handoff_path(&state_dir);
+            reject_if_symlink(&path)?;
+            match read_file_bounded_nofollow_sync(&path, MAX_METADATA_BYTES) {
+                Ok(bytes) => bytes,
+                Err(DaemonError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         };
+        // Archive verification runs unlocked so it never stalls other handoff readers.
         let record: DesktopHandoffRecord = serde_json::from_slice(&raw).map_err(|err| {
             DaemonError::QuarantineRejected(format!("corrupt desktop handoff record: {err}"))
         })?;
@@ -273,22 +277,33 @@ pub async fn consume_desktop_handoff_with(
             return Ok(None);
         }
         reject_if_symlink(&updates_dir)?;
-        let _lock = acquire_desktop_handoff_lock(&state_dir)?;
-        recover_pending_desktop_handoff_locked(&state_dir, &db_path)?;
+        // The claim is recorded consumed under the lock so no concurrent recovery re-materializes it while unlocked.
+        let claimed = {
+            let _lock = acquire_desktop_handoff_lock(&state_dir)?;
+            recover_pending_desktop_handoff_locked(&state_dir, &db_path)?;
 
-        let handoff_path = desktop_handoff_path(&state_dir);
-        reject_if_symlink(&handoff_path)?;
+            let handoff_path = desktop_handoff_path(&state_dir);
+            reject_if_symlink(&handoff_path)?;
 
-        let claim_path = updates_dir.join(format!(
-            "{DESKTOP_HANDOFF_CLAIM_PREFIX}{}",
-            uuid::Uuid::now_v7()
-        ));
-        match std::fs::rename(&handoff_path, &claim_path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        }
-        fsync_dir(&updates_dir)?;
+            let claim_path = updates_dir.join(format!(
+                "{DESKTOP_HANDOFF_CLAIM_PREFIX}{}",
+                uuid::Uuid::now_v7()
+            ));
+            match std::fs::rename(&handoff_path, &claim_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            }
+            fsync_dir(&updates_dir)?;
+            let raw = read_file_bounded_nofollow_sync(&claim_path, MAX_METADATA_BYTES);
+            let _ = std::fs::remove_file(&claim_path);
+            let _ = fsync_dir(&updates_dir);
+            let record: DesktopHandoffRecord = serde_json::from_slice(&raw?).map_err(|err| {
+                DaemonError::QuarantineRejected(format!("corrupt desktop handoff record: {err}"))
+            })?;
+            record_consumed_handoff_id_locked(&state_dir, &record.update_id)?;
+            record
+        };
 
         let opts = DesktopHandoffVerifyOptions {
             public_key_b64url: &pubkey,
@@ -297,25 +312,38 @@ pub async fn consume_desktop_handoff_with(
             target: &target,
             allow_http_loopback,
         };
-        let verified = (|| {
-            let raw = read_file_bounded_nofollow_sync(&claim_path, MAX_METADATA_BYTES)?;
-            let record: DesktopHandoffRecord = serde_json::from_slice(&raw).map_err(|err| {
-                DaemonError::QuarantineRejected(format!("corrupt desktop handoff record: {err}"))
-            })?;
-            verify_desktop_handoff_record_sync(&state_dir, &record, &opts)?;
-            record_consumed_handoff_id_locked(&state_dir, &record.update_id)?;
-            Ok::<DesktopHandoffRecord, DaemonError>(record)
-        })();
-
-        let _ = std::fs::remove_file(&claim_path);
-        let _ = fsync_dir(&updates_dir);
-        verified.map(Some)
+        match verify_desktop_handoff_record_sync(&state_dir, &claimed, &opts) {
+            Ok(()) => Ok(Some(claimed)),
+            Err(err) => {
+                let _lock = acquire_desktop_handoff_lock(&state_dir)?;
+                forget_consumed_handoff_id_locked(&state_dir, &claimed.update_id)?;
+                Err(err)
+            }
+        }
     })
     .await
     .map_err(|err| DaemonError::Invalid(format!("desktop handoff consume task failed: {err}")))?
 }
 
 fn acquire_desktop_handoff_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
+    let file = open_desktop_handoff_lock_file(state_dir)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// The handoff lock if it is free right now; `None` while another reader or claimer holds it.
+fn try_acquire_desktop_handoff_lock(
+    state_dir: &Path,
+) -> Result<Option<std::fs::File>, DaemonError> {
+    let file = open_desktop_handoff_lock_file(state_dir)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
+fn open_desktop_handoff_lock_file(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
     let updates_dir = state_dir.join(UPDATES_DIR_NAME);
     ensure_secure_dir(&updates_dir)?;
     let lock_path = updates_dir.join(DESKTOP_HANDOFF_LOCK_FILE);
@@ -328,9 +356,7 @@ fn acquire_desktop_handoff_lock(state_dir: &Path) -> Result<std::fs::File, Daemo
         opts.mode(0o600);
         opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
-    let file = opts.open(&lock_path)?;
-    file.lock()?;
-    Ok(file)
+    Ok(opts.open(&lock_path)?)
 }
 
 fn read_consumed_handoff_ids_locked(state_dir: &Path) -> Result<Vec<String>, DaemonError> {
@@ -353,7 +379,18 @@ fn record_consumed_handoff_id_locked(state_dir: &Path, update_id: &str) -> Resul
             ids.drain(..drain);
         }
     }
-    let encoded = serde_json::to_vec(&ids)?;
+    write_consumed_handoff_ids_locked(state_dir, &ids)
+}
+
+/// Returns a claim whose verification failed to the pool recovery may re-materialize from SQLite.
+fn forget_consumed_handoff_id_locked(state_dir: &Path, update_id: &str) -> Result<(), DaemonError> {
+    let mut ids = read_consumed_handoff_ids_locked(state_dir)?;
+    ids.retain(|existing| existing != update_id);
+    write_consumed_handoff_ids_locked(state_dir, &ids)
+}
+
+fn write_consumed_handoff_ids_locked(state_dir: &Path, ids: &[String]) -> Result<(), DaemonError> {
+    let encoded = serde_json::to_vec(ids)?;
     let path = state_dir
         .join(UPDATES_DIR_NAME)
         .join(DESKTOP_HANDOFF_CONSUMED_FILE);
@@ -517,6 +554,12 @@ pub async fn dispatch_pending_activation(
     if persisted.pending_target != Some(v1::UpdateApplyTarget::Daemon as i32) {
         return Ok(None);
     }
+    let drain_mode = v1::UpdateDrainMode::try_from(pending.drain_mode).map_err(|_| {
+        DaemonError::Invalid(format!(
+            "pending daemon activation has unknown drain mode {}",
+            pending.drain_mode
+        ))
+    })?;
 
     // Reserve this update_id so duplicate calls never invoke `begin_daemon_activation` twice.
     {
@@ -583,7 +626,14 @@ pub async fn dispatch_pending_activation(
     };
 
     let plan = ActivationPlan {
+        update_id: pending.update_id.clone(),
         version: staged.version,
+        from_version: current_version_for(&overrides).to_owned(),
+        drain_mode,
+        drain_grace_secs: pending.grace_secs,
+        staged_sha256: staged.sha256,
+        artifact_path: staged.artifact_path,
+        state_dir: state_dir.clone(),
     };
     let dispatch_res = match overrides.activation_hook {
         Some(hook) => hook(plan),
@@ -959,18 +1009,167 @@ fn write_persisted_state(sql: &Connection, state: &PersistedUpdateState) -> Resu
 }
 
 fn read_current_schema_version(sql: &Connection) -> Result<u32, DaemonError> {
-    let version: i64 = sql.query_row(
-        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-        [],
-        |row| row.get(0),
-    )?;
+    let version = storage::schema_version_conn(sql)?;
     if version < 1 {
         return Err(DaemonError::QuarantineRejected(
             "schema_migrations has no applied schema version".into(),
         ));
     }
-    u32::try_from(version)
-        .map_err(|_| DaemonError::Invalid("schema_migrations version overflow".into()))
+    Ok(version)
+}
+
+/// Refuses to overwrite or clear a daemon activation that was dispatched or holds the update lock.
+fn refuse_if_daemon_activation_in_progress(
+    state_dir: &Path,
+    state: &PersistedUpdateState,
+) -> Result<(), Rejection> {
+    let dispatched = state
+        .pending_daemon_activation
+        .as_ref()
+        .is_some_and(|pending| {
+            runtime_for(state_dir)
+                .inner
+                .lock()
+                .dispatched_activations
+                .contains(&pending.update_id)
+        });
+    if dispatched || activate::is_activation_locked(state_dir) {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    Ok(())
+}
+
+/// Where a daemon activation ended up; each one clears the pending activation so status never sticks in `Draining`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonActivationOutcome {
+    /// The candidate is live: back to `Idle` with no candidate left to apply.
+    Completed,
+    /// Pre-commit failure restored the predecessor.
+    RolledBack,
+    Failed,
+}
+
+/// Durably records `outcome` for `update_id` in the updater state; false when another update is active.
+pub fn record_daemon_activation_outcome(
+    sql: &Connection,
+    update_id: &str,
+    outcome: DaemonActivationOutcome,
+    error: Option<&str>,
+) -> Result<bool, DaemonError> {
+    let mut state = read_persisted_state(sql)?;
+    if state.active_update_id.as_deref() != Some(update_id) {
+        return Ok(false);
+    }
+    state.phase = match outcome {
+        DaemonActivationOutcome::Completed => v1::UpdatePhase::Idle,
+        DaemonActivationOutcome::RolledBack => v1::UpdatePhase::RolledBack,
+        DaemonActivationOutcome::Failed => v1::UpdatePhase::Failed,
+    } as i32;
+    if outcome == DaemonActivationOutcome::Completed {
+        state.available = None;
+        state.staged = None;
+    }
+    state.progress = None;
+    state.active_update_id = None;
+    state.pending_target = None;
+    state.pending_daemon_activation = None;
+    state.last_error = error.map(str::to_owned);
+    state.revision += 1;
+    let encoded = serde_json::to_string(&state)?;
+    storage::set_meta(sql, UPDATER_STATE_META_KEY, &encoded)?;
+    Ok(true)
+}
+
+/// Whether a scheduled background check should run now: enabled, provisioned, due, and no update in flight.
+pub fn should_run_auto_check(
+    state_dir: &Path,
+    sql: &Connection,
+    interval_secs: u64,
+    now_ms: i64,
+) -> Result<bool, DaemonError> {
+    if interval_secs == 0 {
+        return Ok(false);
+    }
+    let overrides = effective_overrides(state_dir);
+    let key = overrides
+        .public_key_b64url
+        .as_deref()
+        .unwrap_or(RELEASE_SIGNING_PUBLIC_KEY_B64URL);
+    if key.is_empty() || parse_verifying_key(key).is_err() {
+        return Ok(false);
+    }
+    let state = read_persisted_state(sql)?;
+    let busy = [
+        v1::UpdatePhase::Staging,
+        v1::UpdatePhase::Applying,
+        v1::UpdatePhase::Draining,
+    ]
+    .iter()
+    .any(|phase| *phase as i32 == state.phase);
+    let interval_ms = i64::try_from(interval_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let due = state
+        .last_checked_at_ms
+        .is_none_or(|last| now_ms.saturating_sub(last) >= interval_ms);
+    Ok(state.policy.auto_check && !busy && due)
+}
+
+/// Submits one owner `CheckForUpdate` when [`should_run_auto_check`] says it is due; `None` when skipped.
+pub async fn run_auto_check_once(
+    daemon: &AkortDaemon,
+    interval_secs: u64,
+) -> Result<Option<v1::Receipt>, DaemonError> {
+    let state_dir = daemon.state_dir().to_path_buf();
+    let now_ms = daemon.now().timestamp_millis();
+    let due = daemon
+        .store
+        .read_sql(move |sql| should_run_auto_check(&state_dir, sql, interval_secs, now_ms))
+        .await?;
+    if !due {
+        return Ok(None);
+    }
+    let owner = Actor::owner();
+    let request = v1::CheckForUpdateRequest {
+        meta: Some(v1::CommandMeta {
+            client_request_id: akort_proto::new_request_id(),
+            target: Some(v1::Target {
+                environment_id: daemon.environment_id().to_owned(),
+                ..Default::default()
+            }),
+            expected_revision: 0,
+            device_id: owner.device.clone(),
+        }),
+        manifest_url: None,
+    };
+    daemon
+        .submit(&owner, request)
+        .await
+        .map(Some)
+        .map_err(|status| DaemonError::Invalid(status.message().to_owned()))
+}
+
+/// Runs [`run_auto_check_once`] every `interval_secs` until the daemon shuts down; a zero interval spawns nothing.
+pub fn spawn_auto_check(
+    daemon: Arc<AkortDaemon>,
+    interval_secs: u64,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if interval_secs == 0 {
+        return None;
+    }
+    let mut shutdown_rx = daemon.shutdown_tx.subscribe();
+    Some(tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = ticks.tick() => {}
+                _ = wait_for_shutdown(&mut shutdown_rx) => return,
+            }
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            let _ = run_auto_check_once(&daemon, interval_secs).await;
+        }
+    }))
 }
 
 /// Device-scoped replay pre-check matching `storage.rs::replay_receipt` so replayed calls
@@ -1476,15 +1675,14 @@ pub async fn get_update_status(
         )));
     }
 
+    // Status never queues behind post-commit work or a held handoff lock; the overlay and cancel_epoch reconcile it.
     let state_dir = daemon.state_dir().to_path_buf();
-    wait_for_post_commit(&state_dir).await;
-
     let persisted = daemon.store.read_sql(read_persisted_state).await?;
     if persisted.pending_desktop_handoff.is_some() || desktop_handoff_path(&state_dir).exists() {
         let recover_dir = state_dir.clone();
         let recover_db = daemon.store.path.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(_lock) = acquire_desktop_handoff_lock(&recover_dir) {
+            if let Ok(Some(_lock)) = try_acquire_desktop_handoff_lock(&recover_dir) {
                 let _ = recover_pending_desktop_handoff_locked(&recover_dir, &recover_db);
             }
         })
@@ -1948,6 +2146,9 @@ pub(crate) async fn admit_stage_update(
         match try_begin_stage(&state_dir, identity.clone(), cancel_epoch) {
             Ok(handles) => handles,
             Err(Some(mut done_rx)) => {
+                if let Some(probe) = overrides.stage_join_probe.as_ref() {
+                    probe.notify_one();
+                }
                 while !*done_rx.borrow() {
                     if done_rx.changed().await.is_err() {
                         break;
@@ -2248,6 +2449,7 @@ pub(crate) fn apply_update(
             if !version_matches {
                 return Err(not_found());
             }
+            refuse_if_daemon_activation_in_progress(&state_dir, &state)?;
             let update_id = format!("upd-{}", uuid::Uuid::now_v7());
             let record = DesktopHandoffRecord {
                 schema_version: DESKTOP_HANDOFF_SCHEMA_VERSION,
@@ -2300,6 +2502,7 @@ pub(crate) fn apply_update(
             if !version_matches {
                 return Err(not_found());
             }
+            refuse_if_daemon_activation_in_progress(&state_dir, &state)?;
             let update_id = format!("upd-{}", uuid::Uuid::now_v7());
             let pending = PendingDaemonActivation {
                 update_id: update_id.clone(),
@@ -2399,6 +2602,15 @@ pub(crate) fn cancel_update(
                 if !matches_state {
                     return Err(not_found());
                 }
+            }
+
+            let clears_activation = state.pending_daemon_activation.as_ref().is_some_and(|a| {
+                cancelled_version
+                    .as_deref()
+                    .is_none_or(|requested| a.version == requested)
+            });
+            if clears_activation {
+                refuse_if_daemon_activation_in_progress(&state_dir, &state)?;
             }
 
             let mut versions_to_clean = Vec::new();
@@ -2737,6 +2949,187 @@ mod tests {
             .expect("CancelUpdate receipt");
         assert_eq!(cancel.phase, Some(v1::ReceiptPhase::Completed as i32));
 
+        daemon.shutdown();
+    }
+
+    fn draining_state(update_id: &str) -> PersistedUpdateState {
+        PersistedUpdateState {
+            revision: 3,
+            phase: v1::UpdatePhase::Draining as i32,
+            active_update_id: Some(update_id.into()),
+            pending_target: Some(v1::UpdateApplyTarget::Daemon as i32),
+            pending_daemon_activation: Some(PendingDaemonActivation {
+                update_id: update_id.into(),
+                version: "9.0.0".into(),
+                source_sha: "abc".into(),
+                min_schema_version: 14,
+                target: "x86_64-unknown-linux-gnu".into(),
+                sha256: "00".repeat(32),
+                size_bytes: 1,
+                drain_mode: v1::UpdateDrainMode::WaitActiveTurns as i32,
+                grace_secs: 5,
+                requested_at_ms: 1,
+                signed_manifest_json: String::new(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    async fn seed_state(daemon: &AkortDaemon, state: PersistedUpdateState) {
+        daemon
+            .host(move |tx| write_persisted_state(tx.sql, &state))
+            .await
+            .expect("host")
+            .expect("seed");
+    }
+
+    #[tokio::test]
+    async fn an_activation_outcome_clears_the_pending_activation() {
+        let dir = TempDir::new("outcome");
+        let daemon = open(&dir);
+        seed_state(&daemon, draining_state("upd-1")).await;
+        let recorded = daemon
+            .host(|tx| {
+                Ok((
+                    record_daemon_activation_outcome(
+                        tx.sql,
+                        "upd-other",
+                        DaemonActivationOutcome::Failed,
+                        None,
+                    ),
+                    record_daemon_activation_outcome(
+                        tx.sql,
+                        "upd-1",
+                        DaemonActivationOutcome::RolledBack,
+                        Some("candidate preflight failed"),
+                    ),
+                ))
+            })
+            .await
+            .expect("host")
+            .expect("accepted");
+        assert!(
+            !recorded.0.expect("other"),
+            "another update's outcome is ignored"
+        );
+        assert!(recorded.1.expect("own"));
+        let status = daemon
+            .read_update_status(&Actor::owner(), v1::GetUpdateStatusRequest::default())
+            .await
+            .expect("status");
+        assert_eq!(status.phase, Some(v1::UpdatePhase::RolledBack as i32));
+        assert_eq!(status.active_update_id, None);
+        assert_eq!(status.pending_target, None);
+        assert_eq!(
+            status.last_error.as_deref(),
+            Some("candidate preflight failed")
+        );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cancel_refuses_to_clear_a_locked_activation() {
+        let dir = TempDir::new("cancel-locked");
+        let daemon = open(&dir);
+        let owner = Actor::owner();
+        let target = v1::Target {
+            environment_id: daemon.environment_id().to_owned(),
+            ..Default::default()
+        };
+        seed_state(&daemon, draining_state("upd-1")).await;
+        let guard = activate::acquire_update_lock(
+            daemon.state_dir(),
+            activate::UpdateLockState {
+                schema_version: activate::UPDATE_LOCK_SCHEMA_VERSION,
+                update_id: "upd-1".into(),
+                from_version: "1.0.0".into(),
+                to_version: "9.0.0".into(),
+                pid: std::process::id(),
+                started_at_ms: 1,
+                activation_committed: false,
+                pre_update_db_path: dir.0.join(activate::PRE_UPDATE_DB_FILE),
+                pre_update_db_sha256: None,
+                pre_update_schema_version: None,
+                current_binary_path: dir.0.join("akortd"),
+                prev_binary_path: dir.0.join("akortd.prev"),
+                candidate_binary_path: dir.0.join("artifact.bin"),
+                binary_swapped: false,
+                handoff_path: dir.0.join(activate::UPDATE_RESUME_HANDOFF_FILE),
+                handoff_sha256: None,
+                last_error: None,
+            },
+        )
+        .expect("update lock");
+        let cancel = |owner: &Actor| v1::CancelUpdateRequest {
+            meta: cmd_meta(owner, target.clone()),
+            version: None,
+        };
+        let refused = daemon
+            .submit(&owner, cancel(&owner))
+            .await
+            .expect("receipt");
+        assert_eq!(
+            refused.issue.and_then(|i| i.code),
+            Some(v1::IssueCode::GateBlocked as i32)
+        );
+        guard.clear().expect("clear");
+        let cancelled = daemon
+            .submit(&owner, cancel(&owner))
+            .await
+            .expect("receipt");
+        assert_eq!(cancelled.phase, Some(v1::ReceiptPhase::Completed as i32));
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn auto_check_runs_only_when_enabled_provisioned_due_and_idle() {
+        use base64::Engine as _;
+        let dir = TempDir::new("auto-check");
+        let daemon = open(&dir);
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+                .verifying_key()
+                .as_bytes(),
+        );
+        let due = |interval: u64, now_ms: i64| {
+            let state_dir = daemon.state_dir().to_path_buf();
+            let db = daemon.store.path.clone();
+            let conn = Connection::open(db).expect("open");
+            should_run_auto_check(&state_dir, &conn, interval, now_ms).expect("due")
+        };
+        let _unprovisioned = install_runtime_overrides(
+            daemon.state_dir(),
+            UpdaterRuntimeOverrides {
+                public_key_b64url: Some(String::new()),
+                ..Default::default()
+            },
+        );
+        assert!(!due(60, 1_000_000), "no verifying key, no check");
+        let _provisioned = install_runtime_overrides(
+            daemon.state_dir(),
+            UpdaterRuntimeOverrides {
+                public_key_b64url: Some(key),
+                ..Default::default()
+            },
+        );
+        assert!(due(60, 1_000_000));
+        assert!(!due(0, 1_000_000), "a zero interval disables checks");
+        seed_state(
+            &daemon,
+            PersistedUpdateState {
+                last_checked_at_ms: Some(1_000_000),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!due(60, 1_030_000), "not due yet");
+        assert!(due(60, 1_060_000));
+        seed_state(&daemon, draining_state("upd-1")).await;
+        assert!(!due(60, i64::MAX), "never while an update is in flight");
+        let mut off = PersistedUpdateState::default();
+        off.policy.auto_check = false;
+        seed_state(&daemon, off).await;
+        assert!(!due(60, i64::MAX), "policy opt-out");
         daemon.shutdown();
     }
 }

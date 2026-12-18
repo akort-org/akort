@@ -67,6 +67,12 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
 ];
 
+/// The newest schema version this binary ships; a database recording anything newer fails closed.
+pub const LATEST_SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
+
+/// Outbox kind for a post-update agent resume; outside `AGENT_OUTBOX_KINDS` so no predecessor worker claims it.
+pub const UPDATE_RESUME_OUTBOX_KIND: &str = "update.resume_agent";
+
 #[derive(Debug, Clone)]
 pub struct CommitBatch {
     pub events: Vec<(u64, v1::Event, EventScope)>,
@@ -1327,6 +1333,13 @@ pub(crate) fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<(), 
 
 pub(crate) fn compact_after_scrub_conn(conn: &Connection) -> Result<(), DaemonError> {
     conn.execute_batch("VACUUM;")?;
+    checkpoint_truncate(conn)?;
+    set_meta(conn, CREDENTIAL_SCRUB_PENDING_KEY, "0")?;
+    Ok(())
+}
+
+/// Folds the whole WAL into the main file and truncates it, failing unless every frame was checkpointed.
+fn checkpoint_truncate(conn: &Connection) -> Result<(), DaemonError> {
     let (busy, log, checkpointed): (i64, i64, i64) =
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -1336,8 +1349,101 @@ pub(crate) fn compact_after_scrub_conn(conn: &Connection) -> Result<(), DaemonEr
             "wal_checkpoint(TRUNCATE) incomplete (busy={busy}, log={log}, checkpointed={checkpointed})"
         )));
     }
-    set_meta(conn, CREDENTIAL_SCRUB_PENDING_KEY, "0")?;
     Ok(())
+}
+
+/// SHA-256 hex digest of a file's bytes, streamed.
+pub fn sha256_file_hex(path: &Path) -> Result<String, DaemonError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Fully checkpoints `db_path` (every other connection must be closed) and atomically writes a `VACUUM INTO` copy to `dest_path`, returning its SHA-256.
+pub fn checkpoint_and_snapshot_db(db_path: &Path, dest_path: &Path) -> Result<String, DaemonError> {
+    let dest_dir = dest_path
+        .parent()
+        .ok_or_else(|| DaemonError::Invalid("snapshot path has no parent directory".into()))?;
+    let dest_name = dest_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| DaemonError::Invalid("snapshot path has no valid file name".into()))?;
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    checkpoint_truncate(&conn)?;
+    let tmp = dest_dir.join(format!(".{dest_name}.tmp.{}", uuid::Uuid::now_v7()));
+    let tmp_text = tmp
+        .to_str()
+        .ok_or_else(|| DaemonError::Invalid("snapshot path is not valid UTF-8".into()))?;
+    let written = (|| -> Result<String, DaemonError> {
+        conn.execute("VACUUM INTO ?1", params![tmp_text])?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.sync_all()?;
+        drop(file);
+        let digest = sha256_file_hex(&tmp)?;
+        std::fs::rename(&tmp, dest_path)?;
+        Ok(digest)
+    })();
+    drop(conn);
+    match written {
+        Ok(digest) => {
+            crate::updater::stage::fsync_dir(dest_dir)?;
+            Ok(digest)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(error)
+        }
+    }
+}
+
+/// The highest applied migration in the database at `db_path`, or 0 when it has no `schema_migrations` table.
+pub fn schema_version(db_path: &Path) -> Result<u32, DaemonError> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    schema_version_conn(&conn)
+}
+
+pub(crate) fn schema_version_conn(conn: &Connection) -> Result<u32, DaemonError> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(0);
+    }
+    let version: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    u32::try_from(version)
+        .map_err(|_| DaemonError::Invalid(format!("schema version {version} is out of range")))
 }
 
 fn is_sha256_hex(value: &str) -> bool {
@@ -1807,6 +1913,16 @@ pub fn migrate_through(conn: &mut Connection, last_version: i64) -> Result<(), D
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)",
     )?;
+    let newest_recorded: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    if newest_recorded > LATEST_SCHEMA_VERSION {
+        return Err(DaemonError::Invalid(format!(
+            "database schema version {newest_recorded} is newer than this akortd supports ({LATEST_SCHEMA_VERSION}); refusing to open a forward-migrated database"
+        )));
+    }
     for (version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v <= last_version) {
         let shipped = digest_hex(&[sql.as_bytes()]);
         let recorded: Option<String> = conn
@@ -2038,32 +2154,332 @@ pub struct UpdateResumeList {
     pub agents: Vec<(String, Option<i64>)>,
 }
 
-/// Records the resume list before the predecessor fences its writes; all rows land or none do.
+/// One agent a daemon update must resume, as carried by the resume outbox payload and the schema-independent handoff file.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct UpdateResumeEntry {
+    pub agent_id: String,
+    #[serde(default)]
+    pub mission_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub runtime_kind: Option<String>,
+    #[serde(default)]
+    pub control_channel_uri: Option<String>,
+    #[serde(default)]
+    pub session_bind_token: Option<String>,
+    #[serde(default)]
+    pub hibernated: bool,
+    #[serde(default)]
+    pub resumed_at_ms: Option<i64>,
+}
+
+impl UpdateResumeEntry {
+    pub fn for_agent(agent_id: impl Into<String>) -> Self {
+        Self {
+            agent_id: agent_id.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// The outbox payload of one `update.resume_agent` intent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UpdateResumeIntent {
+    pub update_id: String,
+    pub entry: UpdateResumeEntry,
+}
+
+pub fn update_resume_intent_key(update_id: &str, agent_id: &str) -> String {
+    format!("update-resume:{update_id}:{agent_id}")
+}
+
+/// Keeps the first entry per agent in order and refuses an empty update or agent id.
+pub fn dedup_update_resume_entries(
+    update_id: &str,
+    entries: impl IntoIterator<Item = UpdateResumeEntry>,
+) -> Result<Vec<UpdateResumeEntry>, DaemonError> {
+    if update_id.is_empty() {
+        return Err(DaemonError::Invalid(
+            "update resume list needs an update_id".into(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut unique = Vec::new();
+    for entry in entries {
+        if entry.agent_id.is_empty() {
+            return Err(DaemonError::Invalid(format!(
+                "update {update_id} resume list names an empty agent_id"
+            )));
+        }
+        if seen.insert(entry.agent_id.clone()) {
+            unique.push(entry);
+        }
+    }
+    Ok(unique)
+}
+
+/// Writes the activation row, every missing resume row, and one resume intent per still-unresumed agent.
+fn stage_update_resume_rows(
+    tx: &mut Tx<'_>,
+    update_id: &str,
+    entries: &[UpdateResumeEntry],
+    listed_at_ms: i64,
+) -> Result<(), DaemonError> {
+    // 0012/0013 refuse a replacing INSERT with RAISE(ABORT), which INSERT OR IGNORE does not suppress.
+    tx.sql.execute(
+        "INSERT INTO update_activations (update_id, listed_at_ms)
+         SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM update_activations WHERE update_id = ?1)",
+        params![update_id, listed_at_ms],
+    )?;
+    for entry in entries {
+        tx.sql.execute(
+            "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms)
+             SELECT ?1, ?2, ?3 WHERE NOT EXISTS
+               (SELECT 1 FROM update_resume_list WHERE update_id = ?1 AND agent_id = ?2)",
+            params![update_id, entry.agent_id, listed_at_ms],
+        )?;
+    }
+    Ok(())
+}
+
+fn enqueue_update_resume(
+    tx: &mut Tx<'_>,
+    update_id: &str,
+    entry: &UpdateResumeEntry,
+) -> Result<(), DaemonError> {
+    let payload = serde_json::to_vec(&UpdateResumeIntent {
+        update_id: update_id.to_owned(),
+        entry: UpdateResumeEntry {
+            resumed_at_ms: None,
+            ..entry.clone()
+        },
+    })?;
+    tx.enqueue(
+        update_resume_intent_key(update_id, &entry.agent_id),
+        UPDATE_RESUME_OUTBOX_KIND,
+        (v1::Agent::KIND, &entry.agent_id),
+        payload,
+    );
+    Ok(())
+}
+
+/// Records the resume list and its resume intents in one savepoint before the predecessor fences its writes; replays are no-ops.
 pub fn put_update_resume_list(
-    conn: &Connection,
+    tx: &mut Tx<'_>,
     update_id: &str,
     agent_ids: &[String],
     now_ms: i64,
 ) -> Result<(), DaemonError> {
-    conn.execute_batch("SAVEPOINT put_update_resume_list")?;
-    let written = (|| -> Result<(), DaemonError> {
-        conn.execute(
-            "INSERT INTO update_activations (update_id, listed_at_ms) VALUES (?1, ?2)",
-            params![update_id, now_ms],
-        )?;
-        let mut insert = conn.prepare(
-            "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES (?1, ?2, ?3)",
-        )?;
-        for agent_id in agent_ids {
-            insert.execute(params![update_id, agent_id, now_ms])?;
+    let entries = agent_ids
+        .iter()
+        .map(|agent_id| UpdateResumeEntry::for_agent(agent_id.clone()));
+    put_update_resume_entries(tx, update_id, entries, now_ms)
+}
+
+/// [`put_update_resume_list`] carrying each agent's runtime resume details in its intent.
+pub fn put_update_resume_entries(
+    tx: &mut Tx<'_>,
+    update_id: &str,
+    entries: impl IntoIterator<Item = UpdateResumeEntry>,
+    now_ms: i64,
+) -> Result<(), DaemonError> {
+    let entries = dedup_update_resume_entries(update_id, entries)?;
+    tx.savepoint(|tx| -> Result<(), DaemonError> {
+        stage_update_resume_rows(tx, update_id, &entries, now_ms)?;
+        for entry in &entries {
+            enqueue_update_resume(tx, update_id, entry)?;
         }
         Ok(())
-    })();
-    if written.is_err() {
-        conn.execute_batch("ROLLBACK TO put_update_resume_list")?;
+    })?
+}
+
+/// Idempotently imports a handoff into the 0012+ tables honoring its recorded commit and resume times; returns the agents still pending.
+pub fn import_update_resume_handoff(
+    tx: &mut Tx<'_>,
+    update_id: &str,
+    entries: &[UpdateResumeEntry],
+    activation_committed_at_ms: Option<i64>,
+    now_ms: i64,
+) -> Result<usize, DaemonError> {
+    let entries = dedup_update_resume_entries(update_id, entries.iter().cloned())?;
+    if activation_committed_at_ms.is_none()
+        && let Some(entry) = entries.iter().find(|entry| entry.resumed_at_ms.is_some())
+    {
+        return Err(DaemonError::Invalid(format!(
+            "handoff for update {update_id} records agent {} resumed before the activation committed",
+            entry.agent_id
+        )));
     }
-    conn.execute_batch("RELEASE put_update_resume_list")?;
-    written
+    tx.savepoint(|tx| -> Result<usize, DaemonError> {
+        stage_update_resume_rows(tx, update_id, &entries, now_ms)?;
+        if let Some(committed_at_ms) = activation_committed_at_ms {
+            commit_update_activation(tx.sql, update_id, committed_at_ms)?;
+        }
+        let mut pending = 0;
+        for entry in &entries {
+            if let Some(resumed_at_ms) = entry.resumed_at_ms {
+                mark_update_agent_resumed(tx.sql, update_id, &entry.agent_id, resumed_at_ms)?;
+            }
+            let resumed: Option<i64> = tx.sql.query_row(
+                "SELECT resumed_at_ms FROM update_resume_list WHERE update_id = ?1 AND agent_id = ?2",
+                params![update_id, entry.agent_id],
+                |row| row.get(0),
+            )?;
+            if resumed.is_none() {
+                enqueue_update_resume(tx, update_id, entry)?;
+                pending += 1;
+            } else {
+                settle_update_resume_intent(tx.sql, update_id, &entry.agent_id)?;
+            }
+        }
+        Ok(pending)
+    })?
+}
+
+/// The resume intents of `update_id` whose agent has not resumed, in listing order.
+pub fn list_pending_update_resume_agents(
+    conn: &Connection,
+    update_id: &str,
+) -> Result<Vec<UpdateResumeEntry>, DaemonError> {
+    let prefix = update_resume_intent_key(update_id, "");
+    let payloads: Vec<Vec<u8>> = conn
+        .prepare(
+            "SELECT o.payload FROM outbox o
+             JOIN update_resume_list r ON r.update_id = ?2 AND r.agent_id = o.target_id
+             WHERE o.kind = ?1 AND o.target_kind = ?4 AND o.state != 'done'
+               AND substr(o.intent_key, 1, length(?3)) = ?3
+               AND r.resumed_at_ms IS NULL
+             ORDER BY r.listed_at_ms, r.rowid",
+        )?
+        .query_map(
+            params![
+                UPDATE_RESUME_OUTBOX_KIND,
+                update_id,
+                prefix,
+                v1::Agent::KIND
+            ],
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?;
+    payloads
+        .iter()
+        .map(|payload| {
+            let intent: UpdateResumeIntent = serde_json::from_slice(payload)?;
+            if intent.update_id != update_id {
+                return Err(DaemonError::Invalid(format!(
+                    "resume intent for {} filed under update {update_id}",
+                    intent.update_id
+                )));
+            }
+            Ok(intent.entry)
+        })
+        .collect()
+}
+
+/// Marks one agent's resume intent done; a missing or already-done intent is a no-op.
+pub fn settle_update_resume_intent(
+    conn: &Connection,
+    update_id: &str,
+    agent_id: &str,
+) -> Result<(), DaemonError> {
+    conn.execute(
+        "UPDATE outbox SET state = 'done' WHERE intent_key = ?1 AND kind = ?2 AND state != 'done'",
+        params![
+            update_resume_intent_key(update_id, agent_id),
+            UPDATE_RESUME_OUTBOX_KIND
+        ],
+    )?;
+    Ok(())
+}
+
+/// Retires every open resume intent of an update that rolled back, so no later daemon replays it.
+pub fn abandon_update_resume_intents(
+    conn: &Connection,
+    update_id: &str,
+) -> Result<usize, DaemonError> {
+    let prefix = update_resume_intent_key(update_id, "");
+    Ok(conn.execute(
+        "UPDATE outbox SET state = 'done'
+         WHERE kind = ?1 AND state != 'done' AND substr(intent_key, 1, length(?2)) = ?2",
+        params![UPDATE_RESUME_OUTBOX_KIND, prefix],
+    )?)
+}
+
+/// Commits `update_id`'s activation, first listing it when a pre-0012 predecessor never could; a replay is a no-op.
+pub fn ensure_update_activation_committed(
+    conn: &Connection,
+    update_id: &str,
+    now_ms: i64,
+) -> Result<(), DaemonError> {
+    conn.execute(
+        "INSERT INTO update_activations (update_id, listed_at_ms)
+         SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM update_activations WHERE update_id = ?1)",
+        params![update_id, now_ms],
+    )?;
+    commit_update_activation(conn, update_id, now_ms)?;
+    Ok(())
+}
+
+/// Records one agent's post-commit resume and retires its intent; true only for the first resume.
+pub fn complete_update_agent_resume(
+    conn: &Connection,
+    update_id: &str,
+    agent_id: &str,
+    now_ms: i64,
+) -> Result<bool, DaemonError> {
+    let first = mark_update_agent_resumed(conn, update_id, agent_id, now_ms)?;
+    let already_resumed = first
+        || conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM update_resume_list r
+                JOIN update_activations a ON a.update_id = r.update_id
+                WHERE r.update_id = ?1 AND r.agent_id = ?2
+                  AND a.activation_committed = 1 AND r.resumed_at_ms IS NOT NULL
+            )",
+            params![update_id, agent_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+    if already_resumed {
+        settle_update_resume_intent(conn, update_id, agent_id)?;
+    }
+    Ok(first)
+}
+
+/// Whether the database has the 0012 update activation tables.
+pub fn has_update_activation_tables(conn: &Connection) -> Result<bool, DaemonError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'update_activations')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// The durable activation record of one update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateActivation {
+    pub update_id: String,
+    pub listed_at_ms: i64,
+    pub activation_committed_at_ms: Option<i64>,
+}
+
+pub fn get_update_activation(
+    conn: &Connection,
+    update_id: &str,
+) -> Result<Option<UpdateActivation>, DaemonError> {
+    conn.query_row(
+        "SELECT listed_at_ms, activation_committed_at_ms FROM update_activations WHERE update_id = ?1",
+        params![update_id],
+        |row| {
+            Ok(UpdateActivation {
+                update_id: update_id.to_owned(),
+                listed_at_ms: row.get(0)?,
+                activation_committed_at_ms: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(DaemonError::from)
 }
 
 pub fn get_update_resume_list(
@@ -2327,6 +2743,105 @@ pub(crate) struct OpenOptions<'a> {
     pub mesh: crate::mesh::MeshRuntime,
 }
 
+/// What a read-only preflight of a state database found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreflightReport {
+    pub schema_version: u32,
+    pub environment_id: Option<String>,
+    pub head: u64,
+}
+
+/// A migrated, projection-loaded state database that has run no boot writer transaction yet.
+pub(crate) struct PreflightStore {
+    conn: Connection,
+    path: PathBuf,
+    environment_id: Option<String>,
+    existing: Option<(String, String)>,
+    head: u64,
+    state: DaemonState,
+}
+
+impl PreflightStore {
+    /// `PRAGMA quick_check` plus schema and identity sanity; writes nothing.
+    pub(crate) fn validate_health(&self) -> Result<PreflightReport, DaemonError> {
+        let verdicts: Vec<String> = self
+            .conn
+            .prepare("PRAGMA quick_check")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        if verdicts.as_slice() != ["ok"] {
+            return Err(DaemonError::Invalid(format!(
+                "state database failed quick_check: {}",
+                verdicts.join("; ")
+            )));
+        }
+        let schema_version = schema_version_conn(&self.conn)?;
+        if i64::from(schema_version) != LATEST_SCHEMA_VERSION {
+            return Err(DaemonError::Invalid(format!(
+                "state database is at schema {schema_version}, expected {LATEST_SCHEMA_VERSION}"
+            )));
+        }
+        Ok(PreflightReport {
+            schema_version,
+            environment_id: self.existing.as_ref().map(|(env, _)| env.clone()),
+            head: self.head,
+        })
+    }
+
+    /// Resolves the environment identity, runs `prepare` and starts the writer: the boot half of [`Store::open`].
+    pub(crate) fn finalize_open(
+        self,
+        runtime: StoreRuntime,
+        prepare: impl FnOnce(&mut Writer) -> Result<(), DaemonError>,
+    ) -> Result<Store, DaemonError> {
+        let identity = match self.existing.clone() {
+            Some(found) => found,
+            None => {
+                let env = self
+                    .environment_id
+                    .clone()
+                    .unwrap_or_else(|| format!("env-{}", uuid::Uuid::now_v7()));
+                let epoch = uuid::Uuid::now_v7().to_string();
+                self.conn.execute(
+                    "INSERT INTO environment (singleton, environment_id, stream_epoch, created_at) VALUES (1, ?1, ?2, ?3)",
+                    params![env, epoch, Utc::now().to_rfc3339()],
+                )?;
+                (env, epoch)
+            }
+        };
+        Store::start(self, identity, runtime, prepare)
+    }
+}
+
+/// The runtime handles a finalized [`Store`] wires into its writer.
+pub(crate) struct StoreRuntime {
+    pub clock: Arc<dyn crate::clock::Clock>,
+    pub outbox_notify: Arc<Notify>,
+    pub mesh: crate::mesh::MeshRuntime,
+}
+
+/// Migrates, loads and health-checks the existing database in `state_dir` without any boot write, then closes it.
+pub fn preflight_state_dir(
+    state_dir: &Path,
+    environment_id: Option<&str>,
+) -> Result<PreflightReport, DaemonError> {
+    let db_path = state_dir.join(DATABASE_FILE);
+    if !db_path.is_file() {
+        return Err(DaemonError::Invalid(format!(
+            "no state database at {}",
+            db_path.display()
+        )));
+    }
+    let preflight = Store::open_preflight(state_dir, environment_id)?;
+    let report = preflight.validate_health()?;
+    if report.environment_id.is_none() {
+        return Err(DaemonError::Invalid(
+            "state database has no environment identity".into(),
+        ));
+    }
+    Ok(report)
+}
+
 impl Store {
     /// Opens (or creates) the state database, checks migrations and machine identity, loads the
     /// projection and lets `prepare` run synchronous host writes (recovery, seeding) before serving.
@@ -2334,8 +2849,23 @@ impl Store {
         options: OpenOptions<'_>,
         prepare: impl FnOnce(&mut Writer) -> Result<(), DaemonError>,
     ) -> Result<Self, DaemonError> {
-        std::fs::create_dir_all(options.state_dir)?;
-        let path = options.state_dir.join(DATABASE_FILE);
+        Self::open_preflight(options.state_dir, options.environment_id)?.finalize_open(
+            StoreRuntime {
+                clock: options.clock,
+                outbox_notify: options.outbox_notify,
+                mesh: options.mesh,
+            },
+            prepare,
+        )
+    }
+
+    /// Runs the append-only migrations, checks identity and loads the projection, writing no boot rows.
+    pub(crate) fn open_preflight(
+        state_dir: &Path,
+        environment_id: Option<&str>,
+    ) -> Result<PreflightStore, DaemonError> {
+        std::fs::create_dir_all(state_dir)?;
+        let path = state_dir.join(DATABASE_FILE);
         let mut conn = Connection::open(&path)?;
         configure(&conn)?;
         migrate(&mut conn)?;
@@ -2346,38 +2876,48 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let (env, epoch) = match existing {
-            Some((found, epoch)) => {
-                if let Some(expected) = options.environment_id
-                    && expected != found
-                {
-                    return Err(DaemonError::IdentityMismatch {
-                        expected: expected.to_owned(),
-                        found,
-                    });
-                }
-                (found, epoch)
-            }
-            None => {
-                let env = options
-                    .environment_id
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("env-{}", uuid::Uuid::now_v7()));
-                let epoch = uuid::Uuid::now_v7().to_string();
-                conn.execute(
-                    "INSERT INTO environment (singleton, environment_id, stream_epoch, created_at) VALUES (1, ?1, ?2, ?3)",
-                    params![env, epoch, Utc::now().to_rfc3339()],
-                )?;
-                (env, epoch)
-            }
+        if let Some((found, _)) = &existing
+            && let Some(expected) = environment_id
+            && expected != found
+        {
+            return Err(DaemonError::IdentityMismatch {
+                expected: expected.to_owned(),
+                found: found.clone(),
+            });
+        }
+        let head = match &existing {
+            Some((env, epoch)) => conn.query_row(
+                "SELECT COALESCE(MAX(cursor), 0) FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2",
+                params![env, epoch],
+                |row| row.get::<_, i64>(0),
+            )? as u64,
+            None => 0,
         };
-        let head: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(cursor), 0) FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2",
-            params![env, epoch],
-            |row| row.get(0),
-        )?;
-        let head = head as u64;
-        let state = Arc::new(RwLock::new(load_state(&conn)?));
+        let state = load_state(&conn)?;
+        Ok(PreflightStore {
+            conn,
+            path,
+            environment_id: environment_id.map(str::to_owned),
+            existing,
+            head,
+            state,
+        })
+    }
+
+    fn start(
+        opened: PreflightStore,
+        (env, epoch): (String, String),
+        options: StoreRuntime,
+        prepare: impl FnOnce(&mut Writer) -> Result<(), DaemonError>,
+    ) -> Result<Self, DaemonError> {
+        let PreflightStore {
+            conn,
+            path,
+            head,
+            state,
+            ..
+        } = opened;
+        let state = Arc::new(RwLock::new(state));
         let head_shared = Arc::new(AtomicU64::new(head));
         let (events, _) = broadcast::channel(EVENT_FANOUT_DEPTH);
         let process_effects_notify = Arc::new(Notify::new());
@@ -4407,12 +4947,296 @@ mod tests {
         record_lane_completion_witness(&conn, &edge).expect("4096 bytes fits");
     }
 
+    fn resume_store(name: &str) -> (std::path::PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("akort-{name}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Store::open(
+            OpenOptions {
+                state_dir: &dir,
+                environment_id: Some("env-resume"),
+                clock: Arc::new(crate::clock::SystemClock),
+                outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
+            },
+            |writer| {
+                writer.conn.execute_batch(
+                    "CREATE TRIGGER refuse_poison_intent BEFORE INSERT ON outbox WHEN NEW.target_id = 'agent-poison'
+                     BEGIN SELECT RAISE(ABORT, 'poison'); END;",
+                )?;
+                Ok(())
+            },
+        )
+        .expect("open store");
+        (dir, store)
+    }
+
+    /// Puts a resume list in one host tx; `reject_after` rejects that tx after a successful put.
+    async fn put_resume(
+        store: &Store,
+        update_id: &str,
+        agents: &[&str],
+        reject_after: bool,
+    ) -> Result<(), DaemonError> {
+        let update_id = update_id.to_owned();
+        let agents: Vec<String> = agents.iter().map(|agent| (*agent).to_owned()).collect();
+        let outcome = store
+            .run(move |writer| {
+                writer.internal(move |tx| {
+                    let put = put_update_resume_list(tx, &update_id, &agents, 10);
+                    if reject_after && put.is_ok() {
+                        return Err(crate::error::invalid());
+                    }
+                    Ok(put)
+                })
+            })
+            .await??;
+        match outcome {
+            Ok(put) => put,
+            Err(rejection) => Err(DaemonError::Rejected(rejection)),
+        }
+    }
+
+    /// `(update_activations, update_resume_list, resume intents)` row counts.
+    async fn resume_counts(store: &Store) -> (i64, i64, i64) {
+        store
+            .read_sql(|conn| {
+                let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0));
+                Ok((
+                    count("SELECT COUNT(*) FROM update_activations")?,
+                    count("SELECT COUNT(*) FROM update_resume_list")?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM outbox WHERE kind = ?1",
+                        params![UPDATE_RESUME_OUTBOX_KIND],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .await
+            .expect("counts")
+    }
+
+    #[tokio::test]
+    async fn duplicate_resume_agents_list_once_with_one_intent_each() {
+        let (dir, store) = resume_store("resume-dup");
+        put_resume(&store, "upd-1", &["agent-2", "agent-1", "agent-2"], false)
+            .await
+            .expect("duplicates collapse");
+        assert_eq!(resume_counts(&store).await, (1, 2, 2));
+        put_resume(&store, "upd-1", &["agent-2", "agent-1"], false)
+            .await
+            .expect("a replayed put is a no-op");
+        assert_eq!(resume_counts(&store).await, (1, 2, 2));
+        assert!(
+            put_resume(&store, "upd-1", &["agent-1", ""], false)
+                .await
+                .is_err(),
+            "an empty agent id is refused"
+        );
+        let (agents, kinds_claimable) = store
+            .read_sql(|conn| {
+                let agents: Vec<String> = list_pending_update_resume_agents(conn, "upd-1")?
+                    .into_iter()
+                    .map(|entry| entry.agent_id)
+                    .collect();
+                let kinds: Vec<String> = conn
+                    .prepare("SELECT DISTINCT kind FROM outbox")?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                Ok((
+                    agents,
+                    kinds
+                        .iter()
+                        .any(|k| crate::mission::is_agent_outbox_kind(k)),
+                ))
+            })
+            .await
+            .expect("pending");
+        assert_eq!(agents, ["agent-2", "agent-1"], "listing order is kept");
+        assert!(
+            !kinds_claimable,
+            "the predecessor's agent worker never claims a resume intent"
+        );
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_list_and_intents_commit_or_roll_back_together() {
+        let (dir, store) = resume_store("resume-atomic");
+        put_resume(&store, "upd-1", &["agent-1"], true)
+            .await
+            .expect_err("the enclosing tx rejected");
+        assert_eq!(
+            resume_counts(&store).await,
+            (0, 0, 0),
+            "a rejected tx takes the list and its intents with it"
+        );
+        put_resume(&store, "upd-1", &["agent-1", "agent-poison"], false)
+            .await
+            .expect_err("an intent write fails");
+        assert_eq!(
+            resume_counts(&store).await,
+            (0, 0, 0),
+            "a failed intent leaves no list rows and no intents"
+        );
+        put_resume(&store, "upd-1", &["agent-1"], false)
+            .await
+            .expect("retry");
+        assert_eq!(resume_counts(&store).await, (1, 1, 1));
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handoff_import_is_idempotent_and_honors_recorded_resumes() {
+        let (dir, store) = resume_store("resume-import");
+        let entries = vec![
+            UpdateResumeEntry {
+                resumed_at_ms: Some(30),
+                ..UpdateResumeEntry::for_agent("agent-1")
+            },
+            UpdateResumeEntry {
+                control_channel_uri: Some("unix:///run/host.sock".into()),
+                session_bind_token: Some("bind".into()),
+                ..UpdateResumeEntry::for_agent("agent-2")
+            },
+        ];
+        for _ in 0..2 {
+            let entries = entries.clone();
+            let pending = store
+                .run(move |writer| {
+                    writer.internal(move |tx| {
+                        Ok(import_update_resume_handoff(
+                            tx,
+                            "upd-1",
+                            &entries,
+                            Some(20),
+                            25,
+                        ))
+                    })
+                })
+                .await
+                .expect("run")
+                .expect("writer")
+                .expect("accepted")
+                .expect("import");
+            assert_eq!(pending, 1);
+        }
+        let (list, pending) = store
+            .read_sql(|conn| {
+                Ok((
+                    get_update_resume_list(conn, "upd-1")?,
+                    list_pending_update_resume_agents(conn, "upd-1")?,
+                ))
+            })
+            .await
+            .expect("read");
+        assert_eq!(
+            list,
+            Some(UpdateResumeList {
+                update_id: "upd-1".into(),
+                activation_committed_at_ms: Some(20),
+                agents: vec![("agent-1".into(), Some(30)), ("agent-2".into(), None)],
+            })
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].agent_id, "agent-2");
+        assert_eq!(pending[0].session_bind_token.as_deref(), Some("bind"));
+        assert_eq!(resume_counts(&store).await, (1, 2, 1));
+
+        let uncommitted = vec![UpdateResumeEntry {
+            resumed_at_ms: Some(5),
+            ..UpdateResumeEntry::for_agent("agent-3")
+        }];
+        let refused = store
+            .run(move |writer| {
+                writer.internal(move |tx| {
+                    Ok(import_update_resume_handoff(
+                        tx,
+                        "upd-2",
+                        &uncommitted,
+                        None,
+                        5,
+                    ))
+                })
+            })
+            .await
+            .expect("run")
+            .expect("writer")
+            .expect("accepted");
+        assert!(refused.is_err(), "a resume before commit is refused");
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
-    fn update_resume_list_resumes_each_agent_once_after_activation() {
-        let conn = wave4_db();
-        let agents = vec!["agent-2".to_owned(), "agent-1".to_owned()];
-        put_update_resume_list(&conn, "upd-1", &agents, 10).expect("put");
-        assert!(put_update_resume_list(&conn, "upd-1", &agents, 11).is_err());
+    fn a_forward_migrated_database_fails_closed() {
+        let mut conn = wave4_db();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (?1, 'x', 'now')",
+            params![LATEST_SCHEMA_VERSION + 1],
+        )
+        .expect("record a future migration");
+        let error = migrate(&mut conn).expect_err("newer schema");
+        assert!(
+            error
+                .to_string()
+                .contains("newer than this akortd supports"),
+            "{error}"
+        );
+        let mut older = Connection::open_in_memory().expect("open");
+        migrate_through(&mut older, 11).expect("an older target on a fresh db");
+        migrate(&mut older).expect("then upgrade");
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_preflight_write_no_boot_rows() {
+        let (dir, store) = resume_store("snapshot");
+        put_resume(&store, "upd-1", &["agent-1"], false)
+            .await
+            .expect("put");
+        store.shutdown();
+        drop(store);
+        let db = dir.join(DATABASE_FILE);
+        let dest = dir.join("akortd.sqlite3.pre-update");
+        let digest = checkpoint_and_snapshot_db(&db, &dest).expect("snapshot");
+        assert_eq!(digest, sha256_file_hex(&dest).expect("hash"));
+        assert_eq!(
+            schema_version(&dest).expect("schema"),
+            LATEST_SCHEMA_VERSION as u32
+        );
+        let copy = Connection::open(&dest).expect("open copy");
+        assert_eq!(
+            get_update_resume_list(&copy, "upd-1")
+                .expect("get")
+                .map(|l| l.agents.len()),
+            Some(1)
+        );
+
+        let report = preflight_state_dir(&dir, Some("env-resume")).expect("preflight");
+        assert_eq!(report.environment_id.as_deref(), Some("env-resume"));
+        assert!(preflight_state_dir(&dir, Some("env-other")).is_err());
+
+        let fresh = dir.join("fresh");
+        let preflight = Store::open_preflight(&fresh, Some("env-new")).expect("preflight fresh");
+        drop(preflight);
+        let conn = Connection::open(fresh.join(DATABASE_FILE)).expect("open fresh");
+        let environments: i64 = conn
+            .query_row("SELECT COUNT(*) FROM environment", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(environments, 0, "preflight writes no environment row");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn update_resume_list_resumes_each_agent_once_after_activation() {
+        let (dir, store) = resume_store("resume-once");
+        put_resume(&store, "upd-1", &["agent-2", "agent-1"], false)
+            .await
+            .expect("put");
+        store.shutdown();
+        drop(store);
+        let conn = Connection::open(dir.join(DATABASE_FILE)).expect("open");
         assert!(
             !mark_update_agent_resumed(&conn, "upd-1", "agent-1", 12).expect("early resume"),
             "nothing resumes before the activation commits"
@@ -4430,21 +5254,8 @@ mod tests {
             })
         );
         assert_eq!(get_update_resume_list(&conn, "upd-x").expect("get"), None);
-    }
-
-    #[test]
-    fn a_failed_resume_list_put_leaves_nothing_behind() {
-        let conn = wave4_db();
-        let agents = vec!["agent-1".to_owned(), "agent-1".to_owned()];
-        assert!(put_update_resume_list(&conn, "upd-1", &agents, 10).is_err());
-        assert_eq!(get_update_resume_list(&conn, "upd-1").expect("get"), None);
-        let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM update_resume_list", [], |row| {
-                row.get(0)
-            })
-            .expect("count");
-        assert_eq!(rows, 0, "no partial list survives");
-        put_update_resume_list(&conn, "upd-1", &["agent-1".to_owned()], 11).expect("retry");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn approved_binding(conn: &Connection, id: &str) {

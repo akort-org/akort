@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use akort_daemon::clock::ManualClock;
 use akort_daemon::daemon::{Actor, AkortDaemon, DaemonConfig};
@@ -1253,6 +1254,7 @@ async fn stage_update_waiting_on_background_download_cannot_undo_cancel() {
     let payload = b"raced-stage-vs-cancel-payload-bytes".to_vec();
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
+    let stage_join_probe = Arc::new(Notify::new());
     let server = start_mock_server(
         Vec::new(),
         ArtifactBehavior::GatedStream {
@@ -1279,6 +1281,7 @@ async fn stage_update_waiting_on_background_download_cannot_undo_cancel() {
             public_key_b64url: Some(pub_b64),
             current_version: Some("1.0.0".into()),
             allow_http_loopback: true,
+            stage_join_probe: Some(stage_join_probe.clone()),
             ..Default::default()
         },
     );
@@ -1311,8 +1314,10 @@ async fn stage_update_waiting_on_background_download_cannot_undo_cancel() {
             )
             .await
     });
-    // Yield once so StageUpdate enters `admit_stage_update` and joins the active stage's `done_rx`.
-    tokio::task::yield_now().await;
+    // Wait deterministically until StageUpdate has entered `admit_stage_update` and joined the active stage's `done_rx`.
+    tokio::time::timeout(Duration::from_secs(5), stage_join_probe.notified())
+        .await
+        .expect("second StageUpdate must join active stage before cancel");
 
     // CancelUpdate cancels the background download and increments `cancel_epoch`.
     let cancel = daemon
@@ -1797,6 +1802,164 @@ async fn stale_revision_and_replayed_commands_never_leak_side_effects() {
         .expect("handoff untouched");
     assert_eq!(handoff_after_conflict.update_id, winning_update_id);
 
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn get_update_status_is_non_blocking_while_handoff_lock_and_post_commit_job_are_held() {
+    let dir = TempDir::new("status-nonblocking-handoff-lock");
+    let daemon = open_daemon(&dir);
+    let owner = Actor::owner();
+    let (signing_key, pub_b64) = test_keypair(97);
+
+    let payload = b"nonblocking-status-desktop-handoff-payload".to_vec();
+    let expected_sha = sha256_hex(&payload);
+    let server = start_mock_server(Vec::new(), ArtifactBehavior::Full(payload.clone())).await;
+    let artifact_url = format!("{}/akort-release.tar.gz", server.base_url);
+    let manifest_url = format!("{}/release-manifest.json", server.base_url);
+    *server.state.manifest_bytes.lock() = build_signed_manifest(
+        &signing_key,
+        "1.6.9",
+        14,
+        &artifact_url,
+        &expected_sha,
+        payload.len() as u64,
+    );
+
+    let _guard = install_runtime_overrides(
+        daemon.state_dir(),
+        UpdaterRuntimeOverrides {
+            public_key_b64url: Some(pub_b64),
+            current_version: Some("1.0.0".into()),
+            allow_http_loopback: true,
+            ..Default::default()
+        },
+    );
+    disable_auto_stage(&daemon, &owner).await;
+
+    let check = daemon
+        .submit(
+            &owner,
+            v1::CheckForUpdateRequest {
+                meta: cmd_meta(&owner, daemon.environment_id()),
+                manifest_url: Some(manifest_url),
+            },
+        )
+        .await
+        .expect("check");
+    assert_eq!(check.phase, Some(v1::ReceiptPhase::Completed as i32));
+
+    let stage = daemon
+        .submit(
+            &owner,
+            v1::StageUpdateRequest {
+                meta: cmd_meta(&owner, daemon.environment_id()),
+                version: "1.6.9".into(),
+            },
+        )
+        .await
+        .expect("stage");
+    assert_eq!(stage.phase, Some(v1::ReceiptPhase::Completed as i32));
+
+    // Hold `.desktop-handoff.lock` across Apply so the post-commit publish job stays pending.
+    let lock_path = daemon
+        .state_dir()
+        .join("updates")
+        .join(".desktop-handoff.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open handoff lock");
+    lock_file.lock().expect("hold handoff lock");
+
+    let apply = daemon
+        .submit(
+            &owner,
+            v1::ApplyUpdateRequest {
+                meta: cmd_meta(&owner, daemon.environment_id()),
+                version: "1.6.9".into(),
+                apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
+                drain_mode: None,
+                grace_secs: None,
+            },
+        )
+        .await
+        .expect("desktop apply");
+    assert_eq!(apply.phase, Some(v1::ReceiptPhase::Accepted as i32));
+    let update_id = apply.result.expect("update ref").id;
+
+    // The post-commit publish is genuinely still pending behind the held lock.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            wait_for_post_commit(daemon.state_dir())
+        )
+        .await
+        .is_err(),
+        "post-commit publish must remain pending while the handoff lock is held"
+    );
+
+    let started = Instant::now();
+    let status = tokio::time::timeout(
+        Duration::from_millis(250),
+        daemon.read_update_status(&owner, v1::GetUpdateStatusRequest::default()),
+    )
+    .await
+    .expect("GetUpdateStatus must not block on the held handoff lock or pending post-commit job")
+    .expect("status");
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "GetUpdateStatus took {:?} while handoff lock was held",
+        started.elapsed()
+    );
+    assert_eq!(status.phase, Some(v1::UpdatePhase::Applying as i32));
+    assert_eq!(
+        status.pending_target,
+        Some(v1::UpdateApplyTarget::DesktopOnly as i32)
+    );
+    assert_eq!(status.active_update_id.as_deref(), Some(update_id.as_str()));
+
+    lock_file.unlock().expect("release handoff lock");
+    wait_for_post_commit(daemon.state_dir()).await;
+
+    let handoff = read_desktop_handoff(daemon.state_dir())
+        .await
+        .expect("read handoff unlocked")
+        .expect("handoff published after lock release");
+    assert_eq!(handoff.update_id, update_id);
+    assert_eq!(handoff.sha256, expected_sha);
+
+    // Verification still enforces archive integrity once the lock is no longer held.
+    let artifact_path = daemon
+        .state_dir()
+        .join("updates")
+        .join("1.6.9")
+        .join("artifact.bin");
+    let original_bytes = std::fs::read(&artifact_path).expect("read artifact");
+    let mut tampered_bytes = original_bytes.clone();
+    tampered_bytes[0] ^= 0x80;
+    std::fs::write(&artifact_path, &tampered_bytes).expect("tamper artifact");
+    let tamper_err = read_desktop_handoff(daemon.state_dir())
+        .await
+        .expect_err("tampered artifact must fail handoff verification");
+    assert!(matches!(tamper_err, DaemonError::QuarantineRejected(_)));
+    std::fs::write(&artifact_path, &original_bytes).expect("restore artifact");
+
+    let consumed = consume_desktop_handoff(daemon.state_dir())
+        .await
+        .expect("consume handoff unlocked")
+        .expect("handoff claimed");
+    assert_eq!(consumed.update_id, update_id);
+    assert!(
+        consume_desktop_handoff(daemon.state_dir())
+            .await
+            .expect("second consume")
+            .is_none(),
+        "consumed handoff must not be returned twice"
+    );
     daemon.shutdown();
 }
 
