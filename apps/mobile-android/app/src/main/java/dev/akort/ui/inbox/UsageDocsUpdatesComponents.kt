@@ -769,6 +769,7 @@ fun DaemonUpdatesSection(
     var selectedDrainMode by rememberSaveable { mutableStateOf(UpdateDrainMode.WaitActiveTurns) }
     var stagedPolicy by remember(updateStatus?.policy) { mutableStateOf(updateStatus?.policy) }
     var confirmApplyVersion by rememberSaveable { mutableStateOf<String?>(null) }
+    var confirmApplyGraceSecs by rememberSaveable { mutableStateOf<Int?>(null) }
 
     Column(
         modifier = modifier
@@ -1013,7 +1014,10 @@ fun DaemonUpdatesSection(
 
                 if (candidate != null && updateStatus.phase != UpdatePhase.Applying) {
                     Button(
-                        onClick = { confirmApplyVersion = candidate.version },
+                        onClick = {
+                            confirmApplyVersion = candidate.version
+                            confirmApplyGraceSecs = updateStatus.policy?.drainGraceSecs
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = AkortDimens.MinTarget)
@@ -1153,7 +1157,10 @@ fun DaemonUpdatesSection(
             else R.string.settings_updates_drain_hibernate
         )
         AlertDialog(
-            onDismissRequest = { confirmApplyVersion = null },
+            onDismissRequest = {
+                confirmApplyVersion = null
+                confirmApplyGraceSecs = null
+            },
             containerColor = AkortColors.Palette,
             title = { Text(stringResource(R.string.settings_updates_apply_dialog_title), color = AkortColors.Ink) },
             text = {
@@ -1169,7 +1176,10 @@ fun DaemonUpdatesSection(
                 )
             },
             dismissButton = {
-                TextButton(onClick = { confirmApplyVersion = null }) {
+                TextButton(onClick = {
+                    confirmApplyVersion = null
+                    confirmApplyGraceSecs = null
+                }) {
                     Text(stringResource(R.string.common_cancel), color = AkortColors.Muted)
                 }
             },
@@ -1180,9 +1190,10 @@ fun DaemonUpdatesSection(
                             version,
                             selectedTarget,
                             selectedDrainMode,
-                            updateStatus.policy?.drainGraceSecs
+                            confirmApplyGraceSecs
                         )
                         confirmApplyVersion = null
+                        confirmApplyGraceSecs = null
                     },
                     modifier = Modifier.testTag("settings.updates.apply_confirm"),
                     colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Primary, contentColor = AkortColors.OnPrimary)

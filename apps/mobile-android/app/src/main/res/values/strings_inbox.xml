@@ -128,7 +128,7 @@
     <string name="inbox_outbox_cancel_confirm">Discard message</string>
     <string name="inbox_outbox_edit_dialog_title">Edit queued message</string>
     <string name="inbox_outbox_retired">%1$d retired intents on %2$s</string>
-    <string name="inbox_outbox_retired_mobile_note">Retired intents are retained on the host and cannot be cleared from mobile yet.</string>
+    <string name="inbox_outbox_retired_mobile_note">Queued on this device from a previous pairing; they will never be sent. Clearing them from mobile is coming soon.</string>
 
     <string name="accounts_back">Back</string>
     <string name="accounts_refresh">Refresh</string>
@@ -217,7 +217,7 @@
     <string name="settings_host_spki">SPKI: %1$s</string>
     <string name="settings_host_scopes">Scopes: %1$s</string>
     <string name="settings_host_retired_intents">%1$d retired intents</string>
-    <string name="settings_host_retired_mobile_note">Retired intents cannot be cleared from mobile yet; clear them on the host.</string>
+    <string name="settings_host_retired_mobile_note">Queued on this device from a previous pairing; they will never be sent. Clearing them from mobile is coming soon.</string>
     <string name="settings_host_connect">Connect</string>
     <string name="settings_host_connected">Connected</string>
     <string name="settings_host_forget">Forget host</string>
