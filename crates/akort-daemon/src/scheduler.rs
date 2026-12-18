@@ -506,6 +506,9 @@ pub(crate) fn install_pin(
     };
     tx.put(pin.clone());
     if previous.is_none() {
+        if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+            meta.awaiting_repin = false;
+        }
         crate::mission::continue_pending_sends(
             tx,
             agent_id,
@@ -1035,6 +1038,52 @@ pub(crate) fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -
                 .is_none()
                 .then(|| crate::handoff::released_pin(tx, &request.agent_id, u64::MAX))
                 .flatten();
+            let reinstalling_released_route = released.as_ref().is_none_or(|pin| {
+                let mut prior = pin.clone();
+                if prior.account_key.is_empty()
+                    && let Some(account) = tx
+                        .rows::<v1::RouteEvent>()
+                        .values()
+                        .find(|event| {
+                            event.agent_id == request.agent_id
+                                && event.pin_generation == pin.generation
+                                && !event.from_account_key.is_empty()
+                        })
+                        .map(|event| event.from_account_key.clone())
+                {
+                    prior.account_key = account;
+                }
+                crate::handoff::keeps_pin(&prior, &target_route, &account_key)
+            });
+            // Reinstalling the released route after an unpinned resume matches pin_initial_route so a waiting Send is not blocked or closed.
+            let awaiting_repin = existing_pin.is_none()
+                && context_policy != ContextPolicy::Fresh
+                && reinstalling_released_route
+                && tx
+                    .internal_ref()
+                    .agents
+                    .get(&request.agent_id)
+                    .is_some_and(|meta| meta.awaiting_repin);
+            if awaiting_repin {
+                if restart_open || (apply_timing == RouteApplyTiming::Immediate && !turn_settled) {
+                    return Err(issue(IssueCode::OwnershipUncertain));
+                }
+                let next = install_pin(
+                    tx,
+                    &request.agent_id,
+                    target_route,
+                    &account_key,
+                    RouteEventKind::ManualSwitch,
+                    None,
+                    "manual_switch",
+                )?;
+                if mode == RouteExecutionMode::RemoteInferenceLocalExecution {
+                    crate::remote::enqueue_slot_reservation(tx, &request.agent_id, &next);
+                }
+                supersede_pending_route(tx, &request.agent_id, &next)?;
+                tx.wake_outbox();
+                return Ok(Accepted::completed(next.generation, next.r#ref));
+            }
             let source = existing_pin
                 .as_ref()
                 .map(Source::Installed)

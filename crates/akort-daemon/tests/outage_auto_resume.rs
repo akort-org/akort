@@ -36,7 +36,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
-use common::{TestDir, assert_accepted, entity, meta, owner};
+use common::{TestDir, assert_accepted, assert_rejected, entity, meta, owner};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -399,6 +399,7 @@ fn seed_running(tx: &mut akort_daemon::storage::Tx, n: usize) {
         r#ref: Some(tx.make_ref("route_events", &format!("oa-route-{n}"), 1)),
         agent_id: agent.clone(),
         to_route: Some(route),
+        to_account_key: ACCOUNT.into(),
         pin_generation: 1,
         ..Default::default()
     });
@@ -1909,6 +1910,171 @@ async fn an_ordinary_repin_keeps_the_stale_fence() {
             .delivered_turns()
             .iter()
             .all(|turn| turn.attempt.intent_key != queued)
+    );
+}
+
+#[tokio::test]
+async fn pinned_switch_and_fresh_repin_still_enforce_gate_blocked_with_queued_send() {
+    let rig = held_rig("oa-pinned-and-fresh-gate", RuntimeClass::InProcess).await;
+    let pin = rig.daemon.read(|s| s.tables.pins[&agent_id(0)].clone());
+    let queued_pinned = rig.send("queued while pinned").await;
+    let mut next_model = pin.route.clone().expect("route");
+    next_model.model_key = "test-model-v2".into();
+    let blocked_pinned = rig
+        .daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent_id(0)), 0),
+                agent_id: agent_id(0),
+                target_route: Some(next_model),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+                apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+                expected_generation: pin.generation,
+                target_account_key: Some(ACCOUNT.into()),
+            },
+        )
+        .await
+        .expect("pinned set route");
+    assert_rejected(&blocked_pinned, v1::IssueCode::GateBlocked);
+    assert_eq!(
+        rig.daemon.read(|s| s.tables.pins[&agent_id(0)].generation),
+        pin.generation
+    );
+    assert_eq!(rig.outbox_state(&queued_pinned).await, "pending");
+
+    rig.stop().await;
+    rig.set_health(v1::AccountHealth::Unhealthy).await;
+    let queued_unpinned = rig.send("queued before fresh repin").await;
+    rig.resume().await;
+    assert_eq!(rig.pins(), 1);
+    assert!(rig.agent_meta().awaiting_repin);
+    rig.set_health(v1::AccountHealth::Healthy).await;
+    let blocked_fresh = rig
+        .daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent_id(0)), 0),
+                agent_id: agent_id(0),
+                target_route: pin.route.clone(),
+                context_policy: Some(v1::ContextPolicy::Fresh as i32),
+                apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+                expected_generation: 0,
+                target_account_key: Some(ACCOUNT.into()),
+            },
+        )
+        .await
+        .expect("fresh repin");
+    assert_rejected(&blocked_fresh, v1::IssueCode::GateBlocked);
+    assert_eq!(rig.pins(), 1);
+    assert_eq!(rig.outbox_state(&queued_unpinned).await, "pending");
+}
+
+#[tokio::test]
+async fn awaiting_repin_route_change_writes_handoff_packet_and_gates_model_switch() {
+    let rig = held_rig("oa-repin-other-account", RuntimeClass::InProcess).await;
+    let prior_route = rig.daemon.read(|s| {
+        s.tables.pins[&agent_id(0)]
+            .route
+            .clone()
+            .expect("initial route")
+    });
+    rig.stop().await;
+    rig.set_health(v1::AccountHealth::Unhealthy).await;
+    let queued = rig.send("queued before switching accounts").await;
+    rig.resume().await;
+    assert_eq!(rig.pins(), 1);
+    assert!(rig.agent_meta().awaiting_repin);
+
+    rig.set_health(v1::AccountHealth::Healthy).await;
+    let mut different_model = prior_route.clone();
+    different_model.model_key = "test-model-v2".into();
+    let blocked_model = rig
+        .daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent_id(0)), 0),
+                agent_id: agent_id(0),
+                target_route: Some(different_model),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+                apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+                expected_generation: 0,
+                target_account_key: Some(ACCOUNT.into()),
+            },
+        )
+        .await
+        .expect("same-key model change");
+    assert_rejected(&blocked_model, v1::IssueCode::GateBlocked);
+    assert_eq!(rig.pins(), 1);
+    assert!(rig.agent_meta().awaiting_repin);
+    assert_eq!(rig.outbox_state(&queued).await, "pending");
+
+    store::write(&rig.daemon, |tx| {
+        tx.put(v1::Account {
+            r#ref: Some(tx.make_ref("accounts", "acct-oa-2", 1)),
+            harness_key: HARNESS.into(),
+            status: Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+            health: Some(v1::AccountHealth::Healthy as i32),
+            ..Default::default()
+        });
+        tx.internal()
+            .accounts
+            .entry("acct-oa-2".into())
+            .or_default()
+            .pool_key = POOL.into();
+        tx.internal()
+            .accounts
+            .entry("acct-oa-2".into())
+            .or_default()
+            .endpoint = Some(AccountEndpoint {
+            url: "http://127.0.0.1:9".into(),
+            secret: None,
+        });
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let switched = rig
+        .daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent_id(0)), 0),
+                agent_id: agent_id(0),
+                target_route: Some(prior_route),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+                apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+                expected_generation: 0,
+                target_account_key: Some("acct-oa-2".into()),
+            },
+        )
+        .await
+        .expect("switch to healthy account");
+    assert_accepted(&switched);
+    assert!(!rig.agent_meta().awaiting_repin);
+    let pin = rig.daemon.read(|s| s.tables.pins[&agent_id(0)].generation);
+    let expected_packet = format!(
+        "hibernation:{}:{HARNESS}:{HARNESS}:acct-oa-2:pin{pin}",
+        agent_id(0)
+    );
+    let packet_exists: bool = store::write(&rig.daemon, move |tx| {
+        Ok(tx
+            .sql
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM handoff_packets WHERE packet_id = ?1)",
+                [&expected_packet],
+                |row| row.get(0),
+            )
+            .unwrap())
+    })
+    .await
+    .unwrap();
+    assert!(
+        packet_exists,
+        "switching an awaiting_repin agent to another account must write a handoff_packets row"
     );
 }
 
