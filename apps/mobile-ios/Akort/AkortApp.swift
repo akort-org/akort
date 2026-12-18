@@ -100,6 +100,7 @@ public struct AkortApp: App {
     @State private var selectedTab: RootDestination = .missions
     @State private var deepLinkedThread: DeepLinkThreadRoute?
     @State private var deepLinkedDoc: DeepLinkDocRoute?
+    @State private var activePlanPrRoute: PlanPrRoute?
 
     @MainActor
     public init() {
@@ -207,6 +208,7 @@ public struct AkortApp: App {
                 }
                 store.focusedPrId = prId
                 selectedTab = .missions
+                activePlanPrRoute = PlanPrRoute(initialSection: .planPr, prId: prId)
             case .doc(let environmentId, let projectId, let docId, let section):
                 if let environmentId, !environmentId.isEmpty {
                     await store.selectHost(envId: environmentId)
@@ -227,7 +229,8 @@ public struct AkortApp: App {
                 store: store,
                 selectedTab: $selectedTab,
                 deepLinkedThread: $deepLinkedThread,
-                deepLinkedDoc: $deepLinkedDoc
+                deepLinkedDoc: $deepLinkedDoc,
+                activePlanPrRoute: $activePlanPrRoute
             )
             .preferredColorScheme(.dark)
             .task {
@@ -285,22 +288,31 @@ public struct AkortRootShell: View {
     @Binding public var selectedTab: RootDestination
     @Binding public var deepLinkedThread: DeepLinkThreadRoute?
     @Binding public var deepLinkedDoc: DeepLinkDocRoute?
+    @Binding public var activePlanPrRoute: PlanPrRoute?
     @State private var isPairingSheetPresented: Bool = false
+    @State private var isMissionsPlanPrPushed: Bool = false
+    @State private var isTreePlanPrPushed: Bool = false
 
     public init(
         store: AkortMobileStore,
         selectedTab: Binding<RootDestination>,
         deepLinkedThread: Binding<DeepLinkThreadRoute?> = .constant(nil),
-        deepLinkedDoc: Binding<DeepLinkDocRoute?> = .constant(nil)
+        deepLinkedDoc: Binding<DeepLinkDocRoute?> = .constant(nil),
+        activePlanPrRoute: Binding<PlanPrRoute?> = .constant(nil)
     ) {
         self.store = store
         self._selectedTab = selectedTab
         self._deepLinkedThread = deepLinkedThread
         self._deepLinkedDoc = deepLinkedDoc
+        self._activePlanPrRoute = activePlanPrRoute
     }
 
     private var needsHostConnectionBanner: Bool {
         !store.isUsingShadowBackend && !store.hasActiveSession
+    }
+
+    private var unresolvedNeedsYouCount: Int {
+        store.needsYouItems.filter { $0.desktopOutcome == nil }.count
     }
 
     public var body: some View {
@@ -326,6 +338,12 @@ public struct AkortRootShell: View {
                     .font(AkortTypography.metadata)
                     .foregroundStyle(AkortColor.ink)
                     Spacer()
+                    Button("plan_pr.open_action") {
+                        activePlanPrRoute = PlanPrRoute(initialSection: .planPr, prId: prId)
+                    }
+                    .font(AkortTypography.badge)
+                    .foregroundStyle(AkortColor.accent)
+                    .accessibilityIdentifier("deeplink.pr.open")
                     Button("deep_link.doc_close") {
                         store.focusedPrId = nil
                     }
@@ -341,6 +359,19 @@ public struct AkortRootShell: View {
             TabView(selection: $selectedTab) {
                 NavigationStack {
                     MissionsView(store: store, onOpenNeedsYou: { selectedTab = .needsYou })
+                        .toolbar {
+                            ToolbarItem(placement: .primaryAction) {
+                                Button {
+                                    isMissionsPlanPrPushed = true
+                                } label: {
+                                    Label("plan_pr.nav_button", systemImage: "arrow.triangle.pull")
+                                }
+                                .accessibilityIdentifier("nav.plan_pr")
+                            }
+                        }
+                        .navigationDestination(isPresented: $isMissionsPlanPrPushed) {
+                            PlanPrView(store: store)
+                        }
                 }
                 .tabItem {
                     Label("tab.missions", systemImage: "square.stack.3d.up")
@@ -350,6 +381,19 @@ public struct AkortRootShell: View {
 
                 NavigationStack {
                     TreeOutlineView(store: store)
+                        .toolbar {
+                            ToolbarItem(placement: .primaryAction) {
+                                Button {
+                                    isTreePlanPrPushed = true
+                                } label: {
+                                    Label("plan_pr.nav_button", systemImage: "arrow.triangle.pull")
+                                }
+                                .accessibilityIdentifier("nav.tree.plan_pr")
+                            }
+                        }
+                        .navigationDestination(isPresented: $isTreePlanPrPushed) {
+                            PlanPrView(store: store)
+                        }
                 }
                 .tabItem {
                     Label("tab.tree", systemImage: "point.3.connected.trianglepath.dotted")
@@ -363,7 +407,13 @@ public struct AkortRootShell: View {
                 .tabItem {
                     Label("tab.needs_you", systemImage: "diamond")
                 }
-                .badge(store.needsYouItems.filter { $0.desktopOutcome == nil }.count)
+                .badge(unresolvedNeedsYouCount)
+                .accessibilityValue(
+                    String(
+                        localized: "needs_you.pending.count",
+                        defaultValue: "\(unresolvedNeedsYouCount) approvals waiting"
+                    )
+                )
                 .accessibilityIdentifier("nav.needs_you")
                 .tag(RootDestination.needsYou)
 
@@ -402,6 +452,18 @@ public struct AkortRootShell: View {
         .sheet(item: $deepLinkedDoc) { route in
             DeepLinkDocReaderSheet(store: store, route: route) {
                 deepLinkedDoc = nil
+            }
+        }
+        .sheet(item: $activePlanPrRoute) { route in
+            NavigationStack {
+                PlanPrView(store: store, initialSection: route.initialSection, focusedPrId: route.prId)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("deep_link.doc_close") {
+                                activePlanPrRoute = nil
+                            }
+                        }
+                    }
             }
         }
     }

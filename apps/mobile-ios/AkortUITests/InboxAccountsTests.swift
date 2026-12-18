@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Akort
 
@@ -414,12 +415,183 @@ final class InboxAccountsTests: XCTestCase {
         XCTAssertEqual(store.updateStatus?.policy?.drainGraceSecs, 120)
     }
 
+    func testPlanPrViewNavigationActionsAndEditQueueLifecycle() async throws {
+        let client = ShadowAkortMobileClient(mode: .shadow)
+        let store = AkortMobileStore(client: client)
+        await store.bootstrap()
+
+        let prTarget = try store.parseDeepLink(url: "akort://pr/pr-42")
+        XCTAssertEqual(prTarget, .pr(environmentId: nil, prId: "pr-42"))
+        store.focusedPrId = "pr-42"
+        let route = PlanPrRoute(initialSection: .planPr, prId: "pr-42")
+        XCTAssertEqual(route.id, "planPr:pr-42")
+
+        // Plan & PR helpers filter design gates, detect unadopted plan nodes, and surface non-empty drafts.
+        let mission = try XCTUnwrap(store.missions.first)
+        let missionGates = PlanPrView.filteredDesignGates(
+            store.designGates,
+            missionId: mission.id,
+            includeAllMissions: false
+        )
+        XCTAssertFalse(missionGates.isEmpty)
+
+        let unadoptedBefore = PlanPrView.unadoptedPlanNodes(
+            treeNodes: store.treeNodes,
+            adoptions: store.planAdoptions
+        )
+        if let candidate = unadoptedBefore.first, let planNodeId = candidate.planNodeId {
+            await store.adoptAgent(nodeId: planNodeId, agentId: candidate.id)
+            XCTAssertTrue(store.planAdoptions.contains { $0.nodeId == planNodeId && $0.agentId == candidate.id })
+            let unadoptedAfter = PlanPrView.unadoptedPlanNodes(
+                treeNodes: store.treeNodes,
+                adoptions: store.planAdoptions
+            )
+            XCTAssertFalse(unadoptedAfter.contains { $0.planNodeId == planNodeId })
+        }
+
+        let inspected = await store.inspectLane(nodeId: "node-map")
+        XCTAssertEqual(inspected?.nodeId, "node-map")
+
+        // Mission pause -> resume reverse state wired from Plan & PR context strip.
+        let paused = await store.pauseMission(missionId: mission.id)
+        XCTAssertTrue(paused)
+        let resumed = await store.resumeMission(missionId: mission.id)
+        XCTAssertTrue(resumed)
+
+        // Edit queue & saved drafts lifecycle.
+        store.draftsByThread[mission.rootThreadId] = "  Check PR checks before merge  "
+        store.draftsByThread["thread-empty"] = "   "
+        let drafts = PlanPrView.nonEmptyDrafts(store.draftsByThread)
+        XCTAssertEqual(drafts.count, 1)
+        XCTAssertEqual(drafts.first?.threadId, mission.rootThreadId)
+        XCTAssertEqual(drafts.first?.body, "Check PR checks before merge")
+
+        store.isEnvironmentDisconnected = true
+        await store.queueMessageAsync(threadId: mission.rootThreadId, text: "Queued from PlanPrView")
+        XCTAssertEqual(store.pendingOutbox.count, 1)
+        let queued = try XCTUnwrap(store.pendingOutbox.first)
+        await store.editOutboxEntry(clientRequestId: queued.clientRequestId, newBody: "Edited from PlanPrView")
+        XCTAssertEqual(store.pendingOutbox.first?.body, "Edited from PlanPrView")
+
+        store.isEnvironmentDisconnected = false
+        await store.flushOutbox()
+        XCTAssertTrue(store.pendingOutbox.isEmpty)
+
+        _ = PlanPrView(store: store, initialSection: .planPr, focusedPrId: "pr-42")
+        _ = PlanPrView(store: store, initialSection: .editQueue)
+    }
+
+    func testSettingsRealRevokeDeviceAndNineCapabilityColumnsWithLowMemory() async throws {
+        let client = ShadowAkortMobileClient(mode: .shadow)
+        let store = AkortMobileStore(client: client)
+        await store.bootstrap()
+
+        // Paired devices list loads from listDevicesPage and supports real RevokeDevice.
+        let initialDevice = try XCTUnwrap(store.pairedDevices.first { $0.id == "ios-local" })
+        XCTAssertFalse(initialDevice.revoked)
+
+        let revokedOk = await store.revokeDevice(deviceId: initialDevice.id)
+        XCTAssertTrue(revokedOk)
+        let revokedDevice = try XCTUnwrap(store.pairedDevices.first { $0.id == initialDevice.id })
+        XCTAssertTrue(revokedDevice.revoked)
+
+        // Unknown device surfaces rejection error cleanly.
+        let missingOk = await store.revokeDevice(deviceId: "device-nonexistent")
+        XCTAssertFalse(missingOk)
+        XCTAssertNotNil(store.lastBridgeError)
+
+        // Offline revoke fails closed and reports bridge error.
+        await client.setOffline(true)
+        let offlineOk = await store.revokeDevice(deviceId: initialDevice.id)
+        XCTAssertFalse(offlineOk)
+        XCTAssertNotNil(store.lastBridgeError)
+        await client.setOffline(false)
+
+        // Capability matrix exposes all 9 columns ending with "Low memory".
+        XCTAssertEqual(HarnessCapabilityRow.allOrderedColumns.count, 9)
+        XCTAssertEqual(HarnessCapabilityRow.allOrderedColumns.last, "Low memory")
+
+        let localNineFieldRow = HarnessCapabilityRow(
+            id: "local-v1",
+            name: "Local /v1",
+            statusLabel: "Connected",
+            fields: [
+                .supported, .supported, .partial, .partial,
+                .partial, .supported, .unavailable, .partial, .supported
+            ]
+        )
+        let localEntries = SettingsView.capabilityEntries(for: localNineFieldRow)
+        XCTAssertEqual(localEntries.count, 9)
+        XCTAssertEqual(localEntries[8].column, "Low memory")
+        XCTAssertEqual(localEntries[8].support, .supported)
+
+        let claudeNineFieldRow = HarnessCapabilityRow(
+            id: "claude",
+            name: "Claude",
+            statusLabel: "Connected",
+            fields: [
+                .supported, .supported, .supported, .supported,
+                .supported, .supported, .supported, .supported, .unavailable
+            ]
+        )
+        let claudeEntries = SettingsView.capabilityEntries(for: claudeNineFieldRow)
+        XCTAssertEqual(claudeEntries.count, 9)
+        XCTAssertEqual(claudeEntries[8].column, "Low memory")
+        XCTAssertEqual(claudeEntries[8].support, .unavailable)
+
+        // Rows with only 8 fields still render the 9th "Low memory" column as .unknown instead of truncating.
+        let legacyEightFieldRow = try XCTUnwrap(store.capabilities.first)
+        let legacyEntries = SettingsView.capabilityEntries(for: legacyEightFieldRow)
+        XCTAssertEqual(legacyEntries.count, 9)
+        XCTAssertEqual(legacyEntries[8].column, "Low memory")
+        XCTAssertEqual(legacyEntries[8].support, .unknown)
+    }
+
+    func testRealBridgeModeVsExplicitShadowModeExpectations() async {
+        // Explicit shadow client for tests sets isUsingShadowBackend and loads shadow fixtures.
+        let shadowStore = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
+        XCTAssertEqual(shadowStore.backendMode, .shadow)
+        XCTAssertTrue(shadowStore.isUsingShadowBackend)
+        XCTAssertTrue(shadowStore.hasActiveSession)
+
+        // Real paired/gRPC unavailable fallback never silently falls back to shadow fixtures.
+        let unavailablePaired = AkortMobileStore(
+            client: UnavailableAkortMobileClient(
+                mode: .paired,
+                errorMessage: "No paired host connected"
+            )
+        )
+        XCTAssertEqual(unavailablePaired.backendMode, .paired)
+        XCTAssertFalse(unavailablePaired.isUsingShadowBackend)
+        XCTAssertFalse(unavailablePaired.hasActiveSession)
+        XCTAssertTrue(unavailablePaired.isEnvironmentDisconnected)
+        XCTAssertEqual(unavailablePaired.lastBridgeError, "No paired host connected")
+
+        await unavailablePaired.bootstrap()
+        XCTAssertTrue(unavailablePaired.missions.isEmpty)
+        XCTAssertTrue(unavailablePaired.pairedDevices.isEmpty)
+        XCTAssertTrue(unavailablePaired.capabilities.isEmpty)
+        XCTAssertTrue(unavailablePaired.designGates.isEmpty)
+
+        let revokeResult = await unavailablePaired.revokeDevice(deviceId: "ios-local")
+        XCTAssertFalse(revokeResult)
+        XCTAssertNotNil(unavailablePaired.lastBridgeError)
+
+        _ = AkortRootShell(
+            store: unavailablePaired,
+            selectedTab: .constant(.missions),
+            activePlanPrRoute: .constant(PlanPrRoute(initialSection: .planPr, prId: nil))
+        )
+    }
+
     func testViewsInstantiateCleanly() async {
         let store = AkortMobileStore(client: ShadowAkortMobileClient(mode: .shadow))
         await store.bootstrap()
 
+        _ = AkortRootShell(store: store, selectedTab: .constant(.missions))
         _ = InboxView(store: store)
         _ = AccountsView(store: store)
         _ = SettingsView(store: store)
+        _ = PlanPrView(store: store)
     }
 }
