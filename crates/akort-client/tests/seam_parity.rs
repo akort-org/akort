@@ -9070,6 +9070,45 @@ async fn wave4_import_pipeline_parity() {
 
 // --- 7. UpdateService ---
 
+fn empty_env() -> v1::Target {
+    v1::Target {
+        environment_id: String::new(),
+        ..Default::default()
+    }
+}
+
+async fn update_mutations_with_env(c: &Arc<dyn AkortClient>, target: v1::Target) -> Vec<W4> {
+    let meta = || m(target.clone(), 0);
+    vec![
+        w4(c.check_for_update(v1::CheckForUpdateRequest {
+            meta: meta(),
+            manifest_url: None,
+        })
+        .await),
+        w4(c.stage_update(v1::StageUpdateRequest {
+            meta: meta(),
+            version: "1.2.3".into(),
+        })
+        .await),
+        w4(c.apply_update(v1::ApplyUpdateRequest {
+            meta: meta(),
+            version: "1.2.3".into(),
+            ..Default::default()
+        })
+        .await),
+        w4(c.cancel_update(v1::CancelUpdateRequest {
+            meta: meta(),
+            version: None,
+        })
+        .await),
+        w4(c.set_update_policy(v1::SetUpdatePolicyRequest {
+            meta: meta(),
+            policy: Some(v1::UpdatePolicy::default()),
+        })
+        .await),
+    ]
+}
+
 async fn update_commands(b: &Backend, meta: impl Fn() -> Option<v1::CommandMeta>) -> Vec<W4> {
     let c = &b.client;
     vec![
@@ -9104,26 +9143,278 @@ async fn update_commands(b: &Backend, meta: impl Fn() -> Option<v1::CommandMeta>
 
 #[derive(Debug, PartialEq)]
 struct UpdateObs {
-    status: Result<(), String>,
-    served: Vec<W4>,
+    initial: Result<v1::UpdateStatus, String>,
+    empty_status: Result<(), String>,
+    foreign: Result<(), String>,
+    check: W4,
+    after_check: Result<v1::UpdateStatus, String>,
+    stage_bad_version: W4,
+    stage_missing: W4,
+    apply_bad_grace: W4,
+    apply_bad_target: W4,
+    apply_bad_drain: W4,
+    apply_missing: W4,
+    cancel_missing: W4,
+    cancel_none: W4,
+    bad_check_url: W4,
+    stale: W4,
+    stale_invalid: Vec<W4>,
+    stale_valid: Vec<W4>,
+    empty_env_mutations: Vec<W4>,
+    foreign_env_mutations: Vec<W4>,
+    after_cancel: Result<v1::UpdateStatus, String>,
+    missing_policy: W4,
+    bad_url: W4,
+    policy: W4,
+    after_policy: Result<v1::UpdateStatus, String>,
     missing_meta: Vec<W4>,
 }
 
 async fn update_service_scenario(b: Backend) -> UpdateObs {
-    let status = read(
-        b.client
-            .get_update_status(v1::GetUpdateStatusRequest {
-                target: Some(env()),
-            })
-            .await,
-    )
-    .map(|_| ());
-    let served = update_commands(&b, || m(env(), 0)).await;
+    let c = &b.client;
+    let status = |target: Option<v1::Target>| {
+        let c = c.clone();
+        async move {
+            read(
+                c.get_update_status(v1::GetUpdateStatusRequest { target })
+                    .await,
+            )
+        }
+    };
+    let initial = status(Some(env())).await;
+    let empty_status = status(Some(empty_env())).await.map(|_| ());
+    let foreign = status(Some(foreign_env())).await.map(|_| ());
+    let check = w4(c
+        .check_for_update(v1::CheckForUpdateRequest {
+            meta: m(env(), 0),
+            manifest_url: None,
+        })
+        .await);
+    let after_check = status(Some(env())).await;
+    let bad_check_url = w4(c
+        .check_for_update(v1::CheckForUpdateRequest {
+            meta: m(env(), 0),
+            manifest_url: Some("http://insecure.example/release.json".into()),
+        })
+        .await);
+    let stage_bad_version = w4(c
+        .stage_update(v1::StageUpdateRequest {
+            meta: m(env(), 0),
+            version: "../1.2.3".into(),
+        })
+        .await);
+    let stage_missing = w4(c
+        .stage_update(v1::StageUpdateRequest {
+            meta: m(env(), 0),
+            version: "1.2.3".into(),
+        })
+        .await);
+    let apply_bad_grace = w4(c
+        .apply_update(v1::ApplyUpdateRequest {
+            meta: m(env(), 0),
+            version: "1.2.3".into(),
+            grace_secs: Some(3601),
+            ..Default::default()
+        })
+        .await);
+    let apply_bad_target = w4(c
+        .apply_update(v1::ApplyUpdateRequest {
+            meta: m(env(), 0),
+            version: "1.2.3".into(),
+            apply_target: Some(99),
+            ..Default::default()
+        })
+        .await);
+    let apply_bad_drain = w4(c
+        .apply_update(v1::ApplyUpdateRequest {
+            meta: m(env(), 0),
+            version: "1.2.3".into(),
+            drain_mode: Some(99),
+            ..Default::default()
+        })
+        .await);
+    let apply_missing = w4(c
+        .apply_update(v1::ApplyUpdateRequest {
+            meta: m(env(), 0),
+            version: "1.2.3".into(),
+            grace_secs: Some(3600),
+            ..Default::default()
+        })
+        .await);
+    let cancel_missing = w4(c
+        .cancel_update(v1::CancelUpdateRequest {
+            meta: m(env(), 0),
+            version: Some("1.2.3".into()),
+        })
+        .await);
+    let cancel_none = w4(c
+        .cancel_update(v1::CancelUpdateRequest {
+            meta: m(env(), 0),
+            version: None,
+        })
+        .await);
+    let stale = w4(c
+        .check_for_update(v1::CheckForUpdateRequest {
+            meta: m(env(), 99),
+            manifest_url: None,
+        })
+        .await);
+    let stale_invalid_url = w4(c
+        .check_for_update(v1::CheckForUpdateRequest {
+            meta: m(env(), 99),
+            manifest_url: Some("http://insecure.example/release.json".into()),
+        })
+        .await);
+    let stale_invalid = vec![
+        stale_invalid_url,
+        w4(c.stage_update(v1::StageUpdateRequest {
+            meta: m(env(), 99),
+            version: "../1.2.3".into(),
+        })
+        .await),
+        w4(c.apply_update(v1::ApplyUpdateRequest {
+            meta: m(env(), 99),
+            version: "../1.2.3".into(),
+            ..Default::default()
+        })
+        .await),
+        w4(c.apply_update(v1::ApplyUpdateRequest {
+            meta: m(env(), 99),
+            version: "1.2.3".into(),
+            grace_secs: Some(3601),
+            ..Default::default()
+        })
+        .await),
+        w4(c.apply_update(v1::ApplyUpdateRequest {
+            meta: m(env(), 99),
+            version: "1.2.3".into(),
+            apply_target: Some(99),
+            ..Default::default()
+        })
+        .await),
+        w4(c.apply_update(v1::ApplyUpdateRequest {
+            meta: m(env(), 99),
+            version: "1.2.3".into(),
+            drain_mode: Some(99),
+            ..Default::default()
+        })
+        .await),
+        w4(c.cancel_update(v1::CancelUpdateRequest {
+            meta: m(env(), 99),
+            version: Some("../1.2.3".into()),
+        })
+        .await),
+        w4(c.set_update_policy(v1::SetUpdatePolicyRequest {
+            meta: m(env(), 99),
+            policy: None,
+        })
+        .await),
+        w4(c.set_update_policy(v1::SetUpdatePolicyRequest {
+            meta: m(env(), 99),
+            policy: Some(v1::UpdatePolicy {
+                channel: Some(99),
+                ..Default::default()
+            }),
+        })
+        .await),
+        w4(c.set_update_policy(v1::SetUpdatePolicyRequest {
+            meta: m(env(), 99),
+            policy: Some(v1::UpdatePolicy {
+                drain_grace_secs: 3601,
+                ..Default::default()
+            }),
+        })
+        .await),
+        w4(c.set_update_policy(v1::SetUpdatePolicyRequest {
+            meta: m(env(), 99),
+            policy: Some(v1::UpdatePolicy {
+                manifest_url: Some("http://insecure.example/release.json".into()),
+                ..Default::default()
+            }),
+        })
+        .await),
+    ];
+    let stale_valid = vec![
+        w4(c.stage_update(v1::StageUpdateRequest {
+            meta: m(env(), 99),
+            version: "1.2.3".into(),
+        })
+        .await),
+        w4(c.apply_update(v1::ApplyUpdateRequest {
+            meta: m(env(), 99),
+            version: "1.2.3".into(),
+            ..Default::default()
+        })
+        .await),
+        w4(c.cancel_update(v1::CancelUpdateRequest {
+            meta: m(env(), 99),
+            version: None,
+        })
+        .await),
+        w4(c.set_update_policy(v1::SetUpdatePolicyRequest {
+            meta: m(env(), 99),
+            policy: Some(v1::UpdatePolicy::default()),
+        })
+        .await),
+    ];
+    let empty_env_mutations = update_mutations_with_env(c, empty_env()).await;
+    let foreign_env_mutations = update_mutations_with_env(c, foreign_env()).await;
+    let after_cancel = status(Some(env())).await;
+    let missing_policy = w4(c
+        .set_update_policy(v1::SetUpdatePolicyRequest {
+            meta: m(env(), 0),
+            policy: None,
+        })
+        .await);
+    let bad_url = w4(c
+        .set_update_policy(v1::SetUpdatePolicyRequest {
+            meta: m(env(), 0),
+            policy: Some(v1::UpdatePolicy {
+                manifest_url: Some("http://insecure.example/release.json".into()),
+                ..Default::default()
+            }),
+        })
+        .await);
+    let policy = w4(c
+        .set_update_policy(v1::SetUpdatePolicyRequest {
+            meta: m(env(), 1),
+            policy: Some(v1::UpdatePolicy {
+                auto_check: true,
+                auto_stage: false,
+                channel: Some(v1::UpdateChannel::Beta as i32),
+                drain_grace_secs: 45,
+                manifest_url: Some("https://releases.akort.dev/beta/release-manifest.json".into()),
+            }),
+        })
+        .await);
+    let after_policy = status(Some(env())).await;
     let missing_meta = update_commands(&b, || None).await;
     b.close();
     UpdateObs {
-        status,
-        served,
+        initial,
+        empty_status,
+        foreign,
+        check,
+        after_check,
+        stage_bad_version,
+        stage_missing,
+        apply_bad_grace,
+        apply_bad_target,
+        apply_bad_drain,
+        apply_missing,
+        cancel_missing,
+        cancel_none,
+        bad_check_url,
+        stale,
+        stale_invalid,
+        stale_valid,
+        empty_env_mutations,
+        foreign_env_mutations,
+        after_cancel,
+        missing_policy,
+        bad_url,
+        policy,
+        after_policy,
         missing_meta,
     }
 }
@@ -9131,16 +9422,118 @@ async fn update_service_scenario(b: Backend) -> UpdateObs {
 #[tokio::test]
 async fn wave4_update_service_parity() {
     let seen = parity(update_service_scenario).await;
-    assert_eq!(seen.status, Err("IncompatibleProtocol".into()));
-    let rejected = |code| {
+    let status = seen.initial.expect("initial status");
+    assert_eq!(status.current_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        status.current_source_sha,
+        option_env!("AKORT_SOURCE_SHA").unwrap_or("")
+    );
+    assert_eq!(status.phase, Some(v1::UpdatePhase::Idle as i32));
+    assert_eq!(
+        status.policy,
+        Some(v1::UpdatePolicy {
+            auto_check: true,
+            auto_stage: true,
+            channel: Some(v1::UpdateChannel::Stable as i32),
+            drain_grace_secs: 60,
+            manifest_url: None,
+        })
+    );
+    assert!(status.last_error.is_none());
+    assert_eq!(seen.empty_status, Ok(()));
+    assert_eq!(seen.foreign, Err("InvalidArgument".into()));
+    let rejected = |code, revision| {
         Ok(Rc {
             phase: v1::ReceiptPhase::Rejected,
-            revision: 0,
+            revision,
             result: None,
             issue: Some(code),
         })
     };
-    assert_eq!(seen.served, vec![rejected(v1::IssueCode::Unsupported); 5]);
+    assert_eq!(seen.check, rejected(v1::IssueCode::GateBlocked, 0));
+    let last_error = |status: &Result<v1::UpdateStatus, String>| {
+        status
+            .as_ref()
+            .ok()
+            .and_then(|s| s.last_error.as_deref())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        last_error(&seen.after_check).as_deref(),
+        Some("bundle quarantine rejected: release signing public key is not provisioned")
+    );
+    assert_eq!(
+        seen.stage_bad_version,
+        rejected(v1::IssueCode::InvalidArgument, 0)
+    );
+    assert_eq!(seen.stage_missing, rejected(v1::IssueCode::NotFound, 0));
+    assert_eq!(
+        seen.apply_bad_grace,
+        rejected(v1::IssueCode::InvalidArgument, 0)
+    );
+    assert_eq!(
+        seen.apply_bad_target,
+        rejected(v1::IssueCode::InvalidArgument, 0)
+    );
+    assert_eq!(
+        seen.apply_bad_drain,
+        rejected(v1::IssueCode::InvalidArgument, 0)
+    );
+    assert_eq!(seen.apply_missing, rejected(v1::IssueCode::NotFound, 0));
+    assert_eq!(seen.cancel_missing, rejected(v1::IssueCode::NotFound, 0));
+    assert_eq!(
+        seen.cancel_none,
+        Ok(Rc {
+            phase: v1::ReceiptPhase::Completed,
+            revision: 1,
+            result: Some(("update".into(), "active".into(), 1)),
+            issue: None,
+        })
+    );
+    assert_eq!(seen.stale, rejected(v1::IssueCode::RevisionConflict, 1));
+    assert_eq!(seen.bad_check_url, rejected(v1::IssueCode::GateBlocked, 0));
+    for refusal in &seen.stale_invalid {
+        assert_eq!(*refusal, rejected(v1::IssueCode::RevisionConflict, 1));
+    }
+    for refusal in &seen.stale_valid {
+        assert_eq!(*refusal, rejected(v1::IssueCode::RevisionConflict, 1));
+    }
+    // Empty environment_id means this host; a foreign one is rejected as NotFound before validate.
+    for mutation in seen
+        .empty_env_mutations
+        .iter()
+        .chain(seen.foreign_env_mutations.iter())
+    {
+        assert_eq!(*mutation, Err::<Rc, String>("NotFound".into()));
+    }
+    assert_eq!(last_error(&seen.after_cancel), None);
+    assert_eq!(
+        seen.missing_policy,
+        rejected(v1::IssueCode::InvalidArgument, 0)
+    );
+    assert_eq!(seen.bad_url, rejected(v1::IssueCode::InvalidArgument, 0));
+    assert_eq!(
+        seen.policy,
+        Ok(Rc {
+            phase: v1::ReceiptPhase::Completed,
+            revision: 2,
+            result: Some(("update".into(), "policy".into(), 2)),
+            issue: None,
+        })
+    );
+    assert_eq!(
+        seen.after_policy
+            .as_ref()
+            .ok()
+            .and_then(|s| s.policy.clone()),
+        Some(v1::UpdatePolicy {
+            auto_check: true,
+            auto_stage: false,
+            channel: Some(v1::UpdateChannel::Beta as i32),
+            drain_grace_secs: 45,
+            manifest_url: Some("https://releases.akort.dev/beta/release-manifest.json".into()),
+        })
+    );
     assert_eq!(
         seen.missing_meta,
         vec![Err::<Rc, String>("InvalidArgument".into()); 5]
