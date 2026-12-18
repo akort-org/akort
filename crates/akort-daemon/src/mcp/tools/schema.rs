@@ -634,16 +634,14 @@ const fn description(tool: McpTool, access: Access) -> &'static str {
         M::Escalate => "Esc",
         M::SpawnCoordinator => "Sub",
         M::SpawnLead => "Lead (wave_id if wave)",
-        M::Implement => "Impl (omit wave_id if not in wave)",
+        M::Implement => "Impl (omit wave_id unless from wave_manage:open; never pass node_id)",
         M::Fanout => "Fanout",
         M::Research => "Res",
         M::Spec => "Spec",
         M::RequestSpecReview => "Rev",
         M::RequestReview => "Rev",
         M::RunTests => "Test",
-        M::WaveManage => {
-            "Wave (open w/o expected_count for manual seal; spawn w/ wave_id; seal w/ wave_id)"
-        }
+        M::WaveManage => "Wave (open w/o expected_count; spawn+seal w/ wave_id)",
         M::AgentControl => "Agent",
         M::SubtreeRead => "read_transcript(tail=int,max_tokens<=2000,max_items<=64)",
         M::WatcherSet => "Watch",

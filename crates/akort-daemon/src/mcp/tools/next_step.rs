@@ -151,7 +151,7 @@ pub(crate) fn rail(
     {
         return view.step(
             format!(
-                "NOT DONE YET (stage_check_unmet nudge): satisfy or waive '{name}' via akort.stage_update now, then retry akort.lane_complete(mark_done)"
+                "ACTION REQUIRED (lane NOT done; stage_check_unmet nudge): do NOT stop or wait—call akort.stage_update(check_id,expected_revision,waive_reason) now to clear '{name}', then immediately retry akort.lane_complete(mark_done)."
             ),
             Some(McpTool::StageUpdate),
             Some(json!({ "check_id": check_id, "expected_revision": rev })),
@@ -1700,7 +1700,10 @@ mod tests {
                 Ok(&nudge_payload),
             )
         });
-        assert!(step.hint.contains("NOT DONE YET"), "{step:?}");
+        assert!(
+            step.hint.contains("ACTION REQUIRED (lane NOT done"),
+            "{step:?}"
+        );
         assert!(
             step.hint.contains("retry akort.lane_complete(mark_done)"),
             "{step:?}"
