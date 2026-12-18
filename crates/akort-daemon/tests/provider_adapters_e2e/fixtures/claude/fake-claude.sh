@@ -108,6 +108,7 @@ while IFS= read -r line; do
   *) continue ;;
   esac
   printf '%s\n' "$line" >>"$store/$session"
+  printf 'user %s\n' "$line" >>"$log"
   n=$(wc -l <"$store/$session" | tr -d ' ')
   text=$(printf '%s' "$line" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
   printf '{"type":"system","subtype":"init","session_id":"%s","tools":[],"mcp_servers":[{"name":"akort","status":"connected"}]}\n' "$session"
@@ -117,6 +118,13 @@ while IFS= read -r line; do
   fi
   printf '{"type":"assistant","session_id":"%s","message":{"role":"assistant","content":[{"type":"text","text":"echo[%s]: %s"}],%s}}\n' "$session" "$n" "$text" "$usage"
   printf '{"type":"assistant","session_id":"%s","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_%s","name":"mcp__akort__status","input":{"turn":%s}}],%s}}\n' "$session" "$n" "$n" "$usage"
+  # When FAKE_CLAUDE_GATE is set, block while that file exists before emitting final output and result.
+  if [ -n "${FAKE_CLAUDE_GATE:-}" ] && [ -e "$FAKE_CLAUDE_GATE" ]; then
+    while [ -e "$FAKE_CLAUDE_GATE" ]; do
+      sleep 0.05
+    done
+    printf '{"type":"assistant","session_id":"%s","message":{"role":"assistant","content":[{"type":"text","text":"after-gate[%s]: %s"}],%s}}\n' "$session" "$n" "$text" "$usage"
+  fi
   case "$text" in
   ERR429*)
     printf '{"type":"system","subtype":"api_retry","attempt":1,"max_retries":1,"retry_delay_ms":2500,"error_status":429,"session_id":"%s"}\n' "$session"

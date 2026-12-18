@@ -1,5 +1,7 @@
 //! Official `claude` CLI: one contained `claude -p` stream-json subprocess per session, never PID-adopted.
 
+#[cfg(unix)]
+use std::collections::HashMap;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -11,20 +13,26 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
+#[cfg(unix)]
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::Observed;
 use super::replay::render_replay;
+#[cfg(unix)]
+use super::shared_host::HostProof;
 use crate::Io;
+#[cfg(unix)]
+use crate::containment::spawn_contained;
 use crate::containment::{
     ContainmentError, ContainmentMode, ContainmentPolicy, ENV_AGENT_TOKEN, NetworkMode, SpawnIo,
     WorkerSandboxSpec, agent_socket_dir, ensure_agent_home_dir, launch_contained,
 };
 use crate::harness::pool::{
-    LaunchSpec, PoolError, QuotaWindowSample, ReattachRefused, Reattached, RuntimeAdapter,
-    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent,
-    TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
-    redact_bearers, terminate_verified,
+    LaunchSpec, PoolError, Prepared, QuotaWindowSample, ReattachRefused, Reattached,
+    RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
+    ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
+    TurnRequest, redact_bearers, terminate_verified,
 };
 use crate::harness::{ProviderSignal, QuotaWindowKind};
 use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
@@ -33,6 +41,12 @@ use crate::process::{ProcessHost, ProcfsHost};
 
 pub const EGRESS_SOCKET_FILE: &str = "egress.sock";
 const ENV_CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
+#[cfg(unix)]
+const SHIM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const SHIM_STREAM_CHANNEL_CAPACITY: usize = 256;
+#[cfg(unix)]
+const SHIM_INTERRUPT_TAG_PREFIX: &str = "__akort_interrupt:";
 
 /// The stdio MCP server claude starts to reach the agent's `mcp.sock`; the socket path is appended to `args`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +72,8 @@ pub struct ClaudeConfig {
     pub eof_grace: Duration,
     /// How long a SIGTERMed session may take to exit before it is SIGKILLed through its unreaped handle.
     pub term_grace: Duration,
+    /// Optional `akort-shim` binary for reconnectable Pipe-mode supervision (Unix only).
+    pub shim_binary: Option<PathBuf>,
 }
 
 impl Default for ClaudeConfig {
@@ -72,6 +88,7 @@ impl Default for ClaudeConfig {
             extra_args: Vec::new(),
             eof_grace: Duration::from_secs(5),
             term_grace: Duration::from_secs(5),
+            shim_binary: None,
         }
     }
 }
@@ -83,6 +100,14 @@ pub struct ClaudeCli {
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
 }
 
+impl Drop for ClaudeCli {
+    fn drop(&mut self) {
+        for session in self.sessions.get_mut().values() {
+            session.abort_io_tasks();
+        }
+    }
+}
+
 /// One live `claude` process, keyed in [`ClaudeCli`] by its `session_bind_token`.
 struct Session {
     agent_id: String,
@@ -91,11 +116,177 @@ struct Session {
     /// The model claude last reported in a session init; empty until reported.
     model: Mutex<String>,
     external_session_id: String,
-    stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
-    child: tokio::sync::Mutex<Child>,
+    transport: SessionTransport,
     book: Mutex<TurnBook>,
     io_tasks: Mutex<Vec<JoinHandle<()>>>,
-    mode: ContainmentMode,
+    mode: Option<ContainmentMode>,
+}
+
+enum SessionTransport {
+    Direct {
+        stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
+        child: Box<tokio::sync::Mutex<Child>>,
+    },
+    #[cfg(unix)]
+    Shim(Arc<ShimTransport>),
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReaderGate {
+    Parked,
+    Armed,
+    Shutdown,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+enum ShimExit {
+    Exited { seq: u64 },
+    Disconnected,
+}
+
+#[cfg(unix)]
+enum ShimStreamEvent {
+    Out {
+        seq: u64,
+        stream: akort_shim::StreamKind,
+        more: bool,
+        bytes: Vec<u8>,
+    },
+    Exited {
+        seq: u64,
+    },
+    Disconnected(String),
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct PendingStdinAcks {
+    closed: bool,
+    close_reason: Option<String>,
+    waiters: HashMap<String, oneshot::Sender<Result<bool, String>>>,
+}
+
+#[cfg(unix)]
+impl PendingStdinAcks {
+    fn close(&mut self, reason: &str) {
+        self.closed = true;
+        if self.close_reason.is_none() {
+            self.close_reason = Some(reason.to_owned());
+        }
+        let message = self
+            .close_reason
+            .as_deref()
+            .unwrap_or("shim reader closed")
+            .to_owned();
+        for (_, tx) in self.waiters.drain() {
+            let _ = tx.send(Err(message.clone()));
+        }
+    }
+}
+
+#[cfg(unix)]
+struct PendingStdinCloseGuard {
+    pending: Arc<Mutex<PendingStdinAcks>>,
+}
+
+#[cfg(unix)]
+impl Drop for PendingStdinCloseGuard {
+    fn drop(&mut self) {
+        self.pending.lock().close("shim reader exited");
+    }
+}
+
+#[cfg(unix)]
+type PendingStdinMap = Arc<Mutex<PendingStdinAcks>>;
+
+#[cfg(unix)]
+struct ShimTransport {
+    writer: tokio::sync::Mutex<akort_shim::client::ShimWriter>,
+    stdin_lock: Arc<tokio::sync::Mutex<()>>,
+    pending_stdin: PendingStdinMap,
+    gate: watch::Sender<ReaderGate>,
+    exited: watch::Sender<Option<ShimExit>>,
+    child: Option<tokio::sync::Mutex<Child>>,
+}
+
+#[cfg(unix)]
+impl ShimTransport {
+    fn arm(&self) {
+        self.gate.send_if_modified(|state| {
+            if *state == ReaderGate::Parked {
+                *state = ReaderGate::Armed;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn shutdown_if_parked(&self) -> bool {
+        let mut was_parked = false;
+        self.gate.send_if_modified(|state| {
+            if *state == ReaderGate::Parked {
+                *state = ReaderGate::Shutdown;
+                was_parked = true;
+                true
+            } else {
+                false
+            }
+        });
+        was_parked
+    }
+
+    async fn send_frame(
+        &self,
+        frame: &akort_shim::ClientFrame,
+    ) -> Result<(), akort_shim::ShimError> {
+        self.writer.lock().await.send(frame).await
+    }
+
+    async fn send_stdin(&self, tag: String, bytes: Vec<u8>) -> Result<bool, String> {
+        let rx = {
+            let mut pending = self.pending_stdin.lock();
+            if pending.closed {
+                let reason = pending
+                    .close_reason
+                    .as_deref()
+                    .unwrap_or("shim reader closed");
+                return Err(format!("shim session closed: {reason}"));
+            }
+            let (tx, rx) = oneshot::channel();
+            pending.waiters.insert(tag.clone(), tx);
+            rx
+        };
+        if let Err(error) = self
+            .send_frame(&akort_shim::ClientFrame::Stdin {
+                tag: tag.clone(),
+                bytes,
+            })
+            .await
+        {
+            self.pending_stdin.lock().waiters.remove(&tag);
+            return Err(format!("shim stdin send: {error}"));
+        }
+        match rx.await {
+            Ok(Ok(duplicate)) => Ok(duplicate),
+            Ok(Err(reason)) => Err(reason),
+            Err(_) => Err("shim reader closed awaiting stdin ack".into()),
+        }
+    }
+}
+
+impl Session {
+    fn abort_io_tasks(&self) {
+        #[cfg(unix)]
+        if let SessionTransport::Shim(shim) = &self.transport {
+            let _ = shim.gate.send(ReaderGate::Shutdown);
+        }
+        for task in self.io_tasks.lock().drain(..) {
+            task.abort();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -158,7 +349,15 @@ impl ClaudeCli {
         self.sessions
             .lock()
             .get(&launch.session_bind_token)
-            .map(|session| session.mode)
+            .and_then(|session| session.mode)
+    }
+
+    #[cfg(unix)]
+    fn shim_config(&self) -> Option<(&Path, &Path)> {
+        Some((
+            self.config.shim_binary.as_deref()?,
+            self.config.state_dir.as_deref()?,
+        ))
     }
 
     fn session(&self, launch: &SessionLaunch) -> Result<Arc<Session>, PoolError> {
@@ -174,7 +373,7 @@ impl ClaudeCli {
             })
     }
 
-    fn launch(
+    async fn launch(
         &self,
         key: &SessionKey,
         spec: &LaunchSpec,
@@ -250,6 +449,23 @@ impl ClaudeCli {
             &claude_home,
             egress_bridge.map(PathBuf::as_path),
         );
+
+        #[cfg(unix)]
+        if let Some(shim_binary) = config.shim_binary.as_deref() {
+            return self
+                .launch_via_shim(
+                    key,
+                    binding,
+                    resume.is_some(),
+                    state_dir,
+                    shim_binary,
+                    external_session_id,
+                    sandbox,
+                    &args,
+                )
+                .await;
+        }
+
         let io = SpawnIo {
             stdin: Stdio::piped(),
             stdout: Stdio::piped(),
@@ -287,11 +503,13 @@ impl ClaudeCli {
             identity: key.sample_session(binding.session_gen),
             model: Mutex::new(String::new()),
             external_session_id,
-            stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
-            child: tokio::sync::Mutex::new(child),
+            transport: SessionTransport::Direct {
+                stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
+                child: Box::new(tokio::sync::Mutex::new(child)),
+            },
             book: Mutex::new(TurnBook::default()),
             io_tasks: Mutex::new(Vec::new()),
-            mode: contained.mode,
+            mode: Some(contained.mode),
         });
         let reader = tokio::spawn(read_stream(session.clone(), stdout, self.observer.clone()));
         let drain = tokio::spawn(drain_stderr(launch.external_session_id.clone(), stderr));
@@ -309,44 +527,290 @@ impl ClaudeCli {
         Ok(launch)
     }
 
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_via_shim(
+        &self,
+        key: &SessionKey,
+        binding: &SessionBinding,
+        resumed: bool,
+        state_dir: &Path,
+        shim_binary: &Path,
+        external_session_id: String,
+        sandbox: WorkerSandboxSpec,
+        args: &[String],
+    ) -> Result<SessionLaunch, PoolError> {
+        let shims_dir = ensure_shims_dir(state_dir, "claude")?;
+        let (shim_id, control_channel_uri) = match binding.control_channel_uri.as_deref() {
+            Some(uri) => (
+                akort_shim::parse_shim_uri(uri)
+                    .map_err(|err| PoolError::LaunchRefused(format!("claude: {err}")))?,
+                Some(uri.to_owned()),
+            ),
+            None => {
+                let id = akort_shim::ShimId::new();
+                let uri = akort_shim::shim_uri(&id);
+                (id, Some(uri))
+            }
+        };
+        let socket = akort_shim::socket_path(state_dir, &shim_id)
+            .map_err(|err| PoolError::LaunchRefused(format!("claude: {err}")))?;
+        let stderr_log = shims_dir.join(format!("{}.log", shim_id.as_str()));
+        let resolved_shim = resolve_shim_binary(shim_binary, "claude")?;
+        let shim_cmd = akort_shim::ShimCommand {
+            binary: resolved_shim,
+            socket: socket.clone(),
+            bind_token: binding.session_bind_token.clone(),
+            label: external_session_id.clone(),
+            stdio: akort_shim::StdioMode::Pipe,
+            orphan_timeout: Some(akort_shim::DEFAULT_ORPHAN_TIMEOUT),
+            ring_bytes: akort_shim::DEFAULT_RING_BYTES,
+            stderr_log: Some(stderr_log),
+        };
+        let sandbox = sandbox.with_supervisor(shim_cmd.argv());
+        let io = SpawnIo {
+            stdin: Stdio::null(),
+            stdout: Stdio::null(),
+            stderr: Stdio::null(),
+        };
+        let mut contained = spawn_contained(
+            &self.config.containment,
+            &sandbox,
+            &self.config.binary,
+            args,
+            io,
+        )
+        .map_err(launch_error)?
+        .ready_async()
+        .await
+        .map_err(launch_error)?;
+        let identity = contained
+            .child
+            .id()
+            .and_then(|pid| ProcfsHost::start_identity(pid).map(|identity| (pid, identity)));
+        let Some((pid, start_identity)) = identity else {
+            contained.kill_process_group();
+            let _ = contained.child.wait().await;
+            return Err(PoolError::Launch(
+                "claude: launched shim has no verifiable identity".into(),
+            ));
+        };
+
+        let (client, welcome) = match connect_shim_with_retry(
+            &socket,
+            &binding.session_bind_token,
+            &mut contained.child,
+        )
+        .await
+        {
+            Ok(connected) => connected,
+            Err(error) => {
+                contained.kill_process_group();
+                let _ = contained.child.wait().await;
+                return Err(error);
+            }
+        };
+        let welcome_valid = welcome.version == akort_shim::PROTOCOL_VERSION
+            && welcome.mode == akort_shim::StdioMode::Pipe
+            && welcome.shim_pid == pid
+            && akort_shim::ct_eq_token(&welcome.bind_token, &binding.session_bind_token)
+            && welcome.label == external_session_id;
+        if !welcome_valid {
+            drop(client);
+            contained.kill_process_group();
+            let _ = contained.child.wait().await;
+            return Err(PoolError::BindingMismatch(
+                "claude: shim Welcome pid, token, or label mismatch".into(),
+            ));
+        }
+
+        let launch = SessionLaunch {
+            pid: Some(pid),
+            start_identity: Some(start_identity),
+            external_session_id: external_session_id.clone(),
+            control_channel_uri,
+            session_bind_token: binding.session_bind_token.clone(),
+            process_group_token: own_process_group(pid),
+        };
+        let session = build_shim_session(
+            key,
+            binding.session_gen,
+            external_session_id,
+            client,
+            Some(contained.child),
+            Some(contained.mode),
+            ReaderGate::Armed,
+            BTreeMap::new(),
+            self.observer.clone(),
+        );
+        tracing::info!(
+            agent_id = %key.agent_id,
+            session = %launch.external_session_id,
+            shim_pid = pid,
+            resumed,
+            mode = ?contained.mode,
+            "claude session launched via shim"
+        );
+        self.sessions
+            .lock()
+            .insert(launch.session_bind_token.clone(), session);
+        Ok(launch)
+    }
+
     async fn stop(
         &self,
         session: Arc<Session>,
         launch: &SessionLaunch,
     ) -> Result<TerminateOutcome, PoolError> {
-        session.stdin.lock().await.take();
-        let mut child = session.child.lock().await;
-        let outcome = match tokio::time::timeout(self.config.eof_grace, child.wait()).await {
-            Ok(Ok(_)) => TerminateOutcome::NotRunning,
-            Ok(Err(error)) => return Err(PoolError::Signal(format!("claude: wait: {error}"))),
-            Err(_) => {
-                let signalled = terminate_verified(self.host.as_ref(), launch)?;
-                if tokio::time::timeout(self.config.term_grace, child.wait())
-                    .await
-                    .is_err()
+        match &session.transport {
+            SessionTransport::Direct { stdin, child } => {
+                stdin.lock().await.take();
+                let mut child = child.lock().await;
+                let outcome = match tokio::time::timeout(self.config.eof_grace, child.wait()).await
                 {
-                    // The handle is unreaped, so its pid cannot have been reused.
-                    tracing::warn!(session = %session.external_session_id, "claude ignored SIGTERM; killing");
-                    child
-                        .kill()
-                        .await
-                        .map_err(|error| PoolError::Signal(format!("claude: kill: {error}")))?;
-                }
-                signalled
+                    Ok(Ok(_)) => TerminateOutcome::NotRunning,
+                    Ok(Err(error)) => {
+                        return Err(PoolError::Signal(format!("claude: wait: {error}")));
+                    }
+                    Err(_) => {
+                        let signalled = terminate_verified(self.host.as_ref(), launch)?;
+                        if tokio::time::timeout(self.config.term_grace, child.wait())
+                            .await
+                            .is_err()
+                        {
+                            // The handle is unreaped, so its pid cannot have been reused.
+                            tracing::warn!(session = %session.external_session_id, "claude ignored SIGTERM; killing");
+                            child.kill().await.map_err(|error| {
+                                PoolError::Signal(format!("claude: kill: {error}"))
+                            })?;
+                        }
+                        signalled
+                    }
+                };
+                drop(child);
+                drain_io_tasks(&session, self.config.term_grace).await;
+                Ok(outcome)
             }
+            #[cfg(unix)]
+            SessionTransport::Shim(shim) => self.stop_shim(&session, shim, launch).await,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn stop_shim(
+        &self,
+        session: &Arc<Session>,
+        shim: &Arc<ShimTransport>,
+        launch: &SessionLaunch,
+    ) -> Result<TerminateOutcome, PoolError> {
+        let was_parked = shim.shutdown_if_parked();
+        let mut exited_rx = shim.exited.subscribe();
+        let mut broken = false;
+
+        if shim
+            .send_frame(&akort_shim::ClientFrame::CloseStdin)
+            .await
+            .is_err()
+        {
+            broken = true;
+        }
+        let mut observed_exit = if !broken {
+            wait_shim_exit(&mut exited_rx, self.config.eof_grace).await
+        } else {
+            None
         };
-        drop(child);
-        let tasks: Vec<_> = session.io_tasks.lock().drain(..).collect();
-        for task in tasks {
-            let abort = task.abort_handle();
-            if tokio::time::timeout(self.config.term_grace, task)
+        if !broken && observed_exit.is_none() {
+            if shim
+                .send_frame(&akort_shim::ClientFrame::Signal {
+                    kind: akort_shim::SignalKind::Term,
+                })
                 .await
                 .is_err()
             {
-                abort.abort();
+                broken = true;
+            } else {
+                observed_exit = wait_shim_exit(&mut exited_rx, self.config.term_grace).await;
             }
         }
-        Ok(outcome)
+        if !broken && observed_exit.is_none() {
+            if shim
+                .send_frame(&akort_shim::ClientFrame::AdminShutdown)
+                .await
+                .is_err()
+            {
+                broken = true;
+            } else {
+                observed_exit = wait_shim_exit(&mut exited_rx, self.config.term_grace).await;
+            }
+        }
+
+        if let Some(ShimExit::Exited { seq }) = observed_exit {
+            // Unparked consumer tasks flush durably and send Ack; parked ones exited without acking.
+            if was_parked {
+                let _ = shim.send_frame(&akort_shim::ClientFrame::Ack { seq }).await;
+            } else {
+                drain_io_tasks(session, self.config.term_grace).await;
+                let _ = shim.send_frame(&akort_shim::ClientFrame::Ack { seq }).await;
+            }
+        } else {
+            if matches!(observed_exit, Some(ShimExit::Disconnected)) {
+                broken = true;
+            }
+            session.abort_io_tasks();
+        }
+
+        let shim_exited = self.await_shim_process_exit(shim, launch).await;
+        if !shim_exited && !broken {
+            let _ = shim
+                .send_frame(&akort_shim::ClientFrame::AdminShutdown)
+                .await;
+            if self.await_shim_process_exit(shim, launch).await {
+                drain_io_tasks(session, self.config.term_grace).await;
+                return Ok(TerminateOutcome::NotRunning);
+            }
+            broken = true;
+        }
+        if !shim_exited && broken {
+            let fallback = terminate_verified(self.host.as_ref(), launch)?;
+            if fallback == TerminateOutcome::NotRunning
+                || self.await_shim_process_exit(shim, launch).await
+            {
+                drain_io_tasks(session, self.config.term_grace).await;
+                return Ok(TerminateOutcome::NotRunning);
+            }
+            if let Some(child_mutex) = &shim.child {
+                let mut child = child_mutex.lock().await;
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                drain_io_tasks(session, self.config.term_grace).await;
+                return Ok(TerminateOutcome::NotRunning);
+            }
+            drain_io_tasks(session, self.config.term_grace).await;
+            return Ok(fallback);
+        }
+        drain_io_tasks(session, self.config.term_grace).await;
+        Ok(TerminateOutcome::NotRunning)
+    }
+
+    #[cfg(unix)]
+    async fn await_shim_process_exit(&self, shim: &ShimTransport, launch: &SessionLaunch) -> bool {
+        if let Some(child_mutex) = &shim.child {
+            let mut child = child_mutex.lock().await;
+            return matches!(
+                tokio::time::timeout(self.config.term_grace, child.wait()).await,
+                Ok(Ok(_))
+            );
+        }
+        if let (Some(pid), Some(start_identity)) = (launch.pid, launch.start_identity.as_ref()) {
+            let proof = HostProof {
+                host: self.host.clone(),
+                pid,
+                start_identity: start_identity.clone(),
+                grace: self.config.term_grace,
+            };
+            return proof.exited().await;
+        }
+        false
     }
 }
 
@@ -386,13 +850,44 @@ impl RuntimeAdapter for ClaudeCli {
         }
     }
 
+    fn reconnectable(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.shim_config().is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        _key: &'a SessionKey,
+        _spec: &'a LaunchSpec,
+    ) -> Io<'a, Result<Prepared, PoolError>> {
+        Box::pin(async move {
+            #[cfg(unix)]
+            if let Some((_, state_dir)) = self.shim_config() {
+                ensure_shims_dir(state_dir, "claude")?;
+                let shim_id = akort_shim::ShimId::new();
+                akort_shim::socket_path(state_dir, &shim_id)
+                    .map_err(|err| PoolError::LaunchRefused(format!("claude: {err}")))?;
+                return Ok(Prepared {
+                    control_channel_uri: Some(akort_shim::shim_uri(&shim_id)),
+                });
+            }
+            Ok(Prepared::default())
+        })
+    }
+
     fn spawn<'a>(
         &'a self,
         key: &'a SessionKey,
         spec: &'a LaunchSpec,
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
-        Box::pin(async move { self.launch(key, spec, binding, None) })
+        Box::pin(async move { self.launch(key, spec, binding, None).await })
     }
 
     fn resume<'a>(
@@ -402,15 +897,108 @@ impl RuntimeAdapter for ClaudeCli {
         external_session_id: &'a str,
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
-        Box::pin(async move { self.launch(key, spec, binding, Some(external_session_id)) })
+        Box::pin(async move {
+            self.launch(key, spec, binding, Some(external_session_id))
+                .await
+        })
     }
 
     fn reattach<'a>(
         &'a self,
-        _key: &'a SessionKey,
-        _binding: &'a SessionBinding,
+        key: &'a SessionKey,
+        binding: &'a SessionBinding,
     ) -> Io<'a, Result<Reattached, ReattachRefused>> {
-        Box::pin(async { Err(ReattachRefused::NotReconnectable) })
+        Box::pin(async move {
+            #[cfg(not(unix))]
+            {
+                let _ = (key, binding);
+                Err(ReattachRefused::NotReconnectable)
+            }
+            #[cfg(unix)]
+            {
+                let Some((_, state_dir)) = self.shim_config() else {
+                    return Err(ReattachRefused::NotReconnectable);
+                };
+                let Some(uri) = binding.control_channel_uri.as_deref() else {
+                    return Err(ReattachRefused::Mismatch);
+                };
+                let Ok(shim_id) = akort_shim::parse_shim_uri(uri) else {
+                    return Err(ReattachRefused::Mismatch);
+                };
+                let Ok(socket) = akort_shim::socket_path(state_dir, &shim_id) else {
+                    return Err(ReattachRefused::Mismatch);
+                };
+                let (client, welcome) = match tokio::time::timeout(
+                    SHIM_CONNECT_TIMEOUT,
+                    akort_shim::client::ShimClient::connect(&socket, &binding.session_bind_token),
+                )
+                .await
+                {
+                    Ok(Ok(connected)) => connected,
+                    Ok(Err(akort_shim::ShimError::Io(io)))
+                        if io.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        return Err(ReattachRefused::Absent);
+                    }
+                    Ok(Err(_)) | Err(_) => return Err(ReattachRefused::Mismatch),
+                };
+                if welcome.version != akort_shim::PROTOCOL_VERSION
+                    || welcome.mode != akort_shim::StdioMode::Pipe
+                    || !akort_shim::ct_eq_token(&welcome.bind_token, &binding.session_bind_token)
+                    || welcome.label.is_empty()
+                {
+                    return Err(ReattachRefused::Mismatch);
+                }
+                let external_session_id = welcome.label;
+                let mut delivered = BTreeMap::new();
+                for tag in welcome.stdin_tags {
+                    if !tag.starts_with(SHIM_INTERRUPT_TAG_PREFIX) {
+                        delivered.insert(
+                            tag.clone(),
+                            TurnAccepted {
+                                runtime_ack_id: runtime_ack_id(&external_session_id, &tag),
+                            },
+                        );
+                    }
+                }
+                let launch = SessionLaunch {
+                    pid: Some(welcome.shim_pid),
+                    start_identity: ProcfsHost::start_identity(welcome.shim_pid),
+                    external_session_id: external_session_id.clone(),
+                    control_channel_uri: binding.control_channel_uri.clone(),
+                    session_bind_token: binding.session_bind_token.clone(),
+                    process_group_token: own_process_group(welcome.shim_pid),
+                };
+                let session = build_shim_session(
+                    key,
+                    binding.session_gen,
+                    external_session_id,
+                    client,
+                    None,
+                    None,
+                    ReaderGate::Parked,
+                    delivered,
+                    self.observer.clone(),
+                );
+                if let Some(previous) = self
+                    .sessions
+                    .lock()
+                    .insert(binding.session_bind_token.clone(), session)
+                {
+                    previous.abort_io_tasks();
+                }
+                tracing::info!(
+                    agent_id = %key.agent_id,
+                    session = %launch.external_session_id,
+                    shim_pid = welcome.shim_pid,
+                    "claude session reattached via shim"
+                );
+                Ok(Reattached {
+                    launch,
+                    session_gen: binding.session_gen,
+                })
+            }
+        })
     }
 
     /// Stdin EOF, then a verified SIGTERM after `eof_grace`; a launch this adapter does not own is only signalled.
@@ -438,46 +1026,93 @@ impl RuntimeAdapter for ClaudeCli {
             let attempt = turn.attempt.clone();
             // Detached so a dropped caller cannot leave a half-written line or an unrecorded delivery.
             tokio::spawn(async move {
-                let mut stdin = session.stdin.clone().lock_owned().await;
-                {
-                    let mut book = session.book.lock();
-                    if let Some(accepted) = book.delivered.get(&attempt.intent_key) {
-                        return Ok(accepted.clone());
-                    }
-                    if let Some(reason) = &book.closed {
-                        return Err(PoolError::Launch(format!(
-                            "claude: session closed: {reason}"
-                        )));
-                    }
-                    book.queue.push_back(Queued {
-                        attempt: attempt.clone(),
-                        cancel_requested: false,
-                        evidence: Evidence::default(),
-                        reported_models: Vec::new(),
-                    });
-                }
-                let written = match stdin.as_mut() {
-                    Some(pipe) => write_line(pipe, &line).await,
-                    None => Err(std::io::ErrorKind::BrokenPipe.into()),
-                };
-                let mut book = session.book.lock();
-                match written {
-                    Ok(()) => {
-                        let accepted = TurnAccepted {
-                            runtime_ack_id: format!(
-                                "claude:{}:{}",
-                                session.external_session_id,
-                                uuid::Uuid::now_v7()
-                            ),
+                match &session.transport {
+                    SessionTransport::Direct { stdin, .. } => {
+                        let mut stdin = stdin.clone().lock_owned().await;
+                        {
+                            let mut book = session.book.lock();
+                            if let Some(accepted) = book.delivered.get(&attempt.intent_key) {
+                                return Ok(accepted.clone());
+                            }
+                            if let Some(reason) = &book.closed {
+                                return Err(PoolError::Launch(format!(
+                                    "claude: session closed: {reason}"
+                                )));
+                            }
+                            book.queue.push_back(Queued {
+                                attempt: attempt.clone(),
+                                cancel_requested: false,
+                                evidence: Evidence::default(),
+                                reported_models: Vec::new(),
+                            });
+                        }
+                        let written = match stdin.as_mut() {
+                            Some(pipe) => write_line(pipe, &line).await,
+                            None => Err(std::io::ErrorKind::BrokenPipe.into()),
                         };
-                        book.delivered
-                            .insert(attempt.intent_key.clone(), accepted.clone());
-                        Ok(accepted)
+                        let mut book = session.book.lock();
+                        match written {
+                            Ok(()) => {
+                                let accepted = TurnAccepted {
+                                    runtime_ack_id: runtime_ack_id(
+                                        &session.external_session_id,
+                                        &attempt.intent_key,
+                                    ),
+                                };
+                                book.delivered
+                                    .insert(attempt.intent_key.clone(), accepted.clone());
+                                Ok(accepted)
+                            }
+                            Err(error) => {
+                                book.queue.retain(|queued| {
+                                    queued.attempt.intent_key != attempt.intent_key
+                                });
+                                Err(PoolError::Launch(format!("claude: stdin write: {error}")))
+                            }
+                        }
                     }
-                    Err(error) => {
-                        book.queue
-                            .retain(|queued| queued.attempt.intent_key != attempt.intent_key);
-                        Err(PoolError::Launch(format!("claude: stdin write: {error}")))
+                    #[cfg(unix)]
+                    SessionTransport::Shim(shim) => {
+                        shim.arm();
+                        let _stdin_guard = shim.stdin_lock.clone().lock_owned().await;
+                        {
+                            let mut book = session.book.lock();
+                            if let Some(accepted) = book.delivered.get(&attempt.intent_key) {
+                                return Ok(accepted.clone());
+                            }
+                            if let Some(reason) = &book.closed {
+                                return Err(PoolError::Launch(format!(
+                                    "claude: session closed: {reason}"
+                                )));
+                            }
+                            book.queue.push_back(Queued {
+                                attempt: attempt.clone(),
+                                cancel_requested: false,
+                                evidence: Evidence::default(),
+                                reported_models: Vec::new(),
+                            });
+                        }
+                        let sent = shim.send_stdin(attempt.intent_key.clone(), line).await;
+                        let mut book = session.book.lock();
+                        match sent {
+                            Ok(_duplicate) => {
+                                let accepted = TurnAccepted {
+                                    runtime_ack_id: runtime_ack_id(
+                                        &session.external_session_id,
+                                        &attempt.intent_key,
+                                    ),
+                                };
+                                book.delivered
+                                    .insert(attempt.intent_key.clone(), accepted.clone());
+                                Ok(accepted)
+                            }
+                            Err(reason) => {
+                                book.queue.retain(|queued| {
+                                    queued.attempt.intent_key != attempt.intent_key
+                                });
+                                Err(PoolError::Launch(format!("claude: {reason}")))
+                            }
+                        }
                     }
                 }
             })
@@ -529,6 +1164,53 @@ impl RuntimeAdapter for ClaudeCli {
                 send_interrupt(&session).await?;
             }
             Ok(())
+        })
+    }
+
+    fn resume_tracking<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        _provider_turn_id: Option<&'a str>,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async move {
+            #[cfg(not(unix))]
+            let _ = attempt;
+            let session = self.session(launch)?;
+            match &session.transport {
+                SessionTransport::Direct { .. } => Err(PoolError::Unsupported("resume_tracking")),
+                #[cfg(unix)]
+                SessionTransport::Shim(shim) => {
+                    {
+                        let mut book = session.book.lock();
+                        if !book.delivered.contains_key(&attempt.intent_key) {
+                            return Err(PoolError::TurnRejected(format!(
+                                "claude: attempt {} was not delivered to session {}",
+                                attempt.intent_key, session.external_session_id
+                            )));
+                        }
+                        if let Some(reason) = &book.closed {
+                            return Err(PoolError::Launch(format!(
+                                "claude: session closed: {reason}"
+                            )));
+                        }
+                        if !book
+                            .queue
+                            .iter()
+                            .any(|queued| queued.attempt.intent_key == attempt.intent_key)
+                        {
+                            book.queue.push_front(Queued {
+                                attempt: attempt.clone(),
+                                cancel_requested: false,
+                                evidence: Evidence::default(),
+                                reported_models: Vec::new(),
+                            });
+                        }
+                    }
+                    shim.arm();
+                    Ok(())
+                }
+            }
         })
     }
 }
@@ -652,6 +1334,442 @@ fn user_message(turn: &TurnRequest) -> Vec<u8> {
     line
 }
 
+fn runtime_ack_id(session_id: &str, intent_key: &str) -> String {
+    format!("claude:{session_id}:{intent_key}")
+}
+
+#[cfg(unix)]
+pub(super) fn ensure_shims_dir(state_dir: &Path, adapter: &str) -> Result<PathBuf, PoolError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let shims_dir = state_dir.join(akort_shim::SHIMS_DIR);
+    match std::fs::symlink_metadata(&shims_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(PoolError::LaunchRefused(format!(
+                    "{adapter}: {} must be a directory",
+                    shims_dir.display()
+                )));
+            }
+            std::fs::set_permissions(&shims_dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|err| PoolError::Launch(format!("{adapter}: chmod shims dir: {err}")))?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&shims_dir)
+                .map_err(|err| PoolError::Launch(format!("{adapter}: create shims dir: {err}")))?;
+            std::fs::set_permissions(&shims_dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|err| PoolError::Launch(format!("{adapter}: chmod shims dir: {err}")))?;
+        }
+        Err(err) => {
+            return Err(PoolError::Launch(format!(
+                "{adapter}: inspect shims dir: {err}"
+            )));
+        }
+    }
+    Ok(shims_dir)
+}
+
+#[cfg(unix)]
+pub(super) fn resolve_shim_binary(program: &Path, adapter: &str) -> Result<PathBuf, PoolError> {
+    let bare = program.components().count() == 1 && !program.is_absolute();
+    let found = match bare {
+        false => program.to_path_buf(),
+        true => std::env::var_os("PATH")
+            .and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join(program))
+                    .find(|candidate| candidate.is_file())
+            })
+            .unwrap_or_else(|| program.to_path_buf()),
+    };
+    std::fs::canonicalize(&found).map_err(|err| {
+        let message = format!("{adapter}: shim binary {}: {err}", found.display());
+        match err.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
+                PoolError::LaunchRefused(message)
+            }
+            _ => PoolError::Launch(message),
+        }
+    })
+}
+
+#[cfg(unix)]
+pub(super) fn inherit_shim_supervisor(
+    shim_binary: &Path,
+    state_dir: &Path,
+    adapter: &str,
+    label: String,
+) -> Result<Vec<std::ffi::OsString>, PoolError> {
+    ensure_shims_dir(state_dir, adapter)?;
+    let shim_id = akort_shim::ShimId::new();
+    let socket = akort_shim::socket_path(state_dir, &shim_id)
+        .map_err(|err| PoolError::LaunchRefused(format!("{adapter}: {err}")))?;
+    let binary = resolve_shim_binary(shim_binary, adapter)?;
+    Ok(akort_shim::ShimCommand {
+        binary,
+        socket,
+        bind_token: crate::harness::pool::new_bind_token(),
+        label,
+        stdio: akort_shim::StdioMode::Inherit,
+        orphan_timeout: None,
+        ring_bytes: akort_shim::DEFAULT_RING_BYTES,
+        stderr_log: None,
+    }
+    .argv())
+}
+
+#[cfg(unix)]
+async fn connect_shim_with_retry(
+    socket: &Path,
+    bind_token: &str,
+    child: &mut Child,
+) -> Result<(akort_shim::client::ShimClient, akort_shim::WelcomeInfo), PoolError> {
+    let deadline = tokio::time::Instant::now() + SHIM_CONNECT_TIMEOUT;
+    let mut backoff = Duration::from_millis(10);
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            return Err(PoolError::Launch(format!(
+                "claude: shim socket {} handshake timed out",
+                socket.display()
+            )));
+        };
+        let connected = match tokio::time::timeout(
+            remaining,
+            akort_shim::client::ShimClient::connect(socket, bind_token),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                return Err(PoolError::Launch(format!(
+                    "claude: shim socket {} handshake timed out",
+                    socket.display()
+                )));
+            }
+        };
+        match connected {
+            Ok(connected) => return Ok(connected),
+            Err(akort_shim::ShimError::Io(io))
+                if matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        return Err(PoolError::Launch(format!(
+                            "claude: shim exited before socket ready ({status})"
+                        )));
+                    }
+                    Err(err) => {
+                        return Err(PoolError::Launch(format!("claude: shim try_wait: {err}")));
+                    }
+                    Ok(None) => {}
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(PoolError::Launch(format!(
+                        "claude: shim socket {} not ready: {io}",
+                        socket.display()
+                    )));
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_millis(100));
+            }
+            Err(err) => {
+                return Err(PoolError::Launch(format!("claude: shim connect: {err}")));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn build_shim_session(
+    key: &SessionKey,
+    session_gen: i64,
+    external_session_id: String,
+    client: akort_shim::client::ShimClient,
+    child: Option<Child>,
+    mode: Option<ContainmentMode>,
+    initial_gate: ReaderGate,
+    delivered: BTreeMap<String, TurnAccepted>,
+    observer: Option<Arc<dyn TurnObserver>>,
+) -> Arc<Session> {
+    let (reader, writer) = client.split();
+    let pending_stdin: PendingStdinMap = Arc::new(Mutex::new(PendingStdinAcks::default()));
+    let (gate_tx, gate_rx) = watch::channel(initial_gate);
+    let (exited_tx, _exited_rx) = watch::channel(None);
+    let (stream_tx, stream_rx) = mpsc::channel(SHIM_STREAM_CHANNEL_CAPACITY);
+    let shim = Arc::new(ShimTransport {
+        writer: tokio::sync::Mutex::new(writer),
+        stdin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        pending_stdin: pending_stdin.clone(),
+        gate: gate_tx,
+        exited: exited_tx.clone(),
+        child: child.map(tokio::sync::Mutex::new),
+    });
+    let session = Arc::new(Session {
+        agent_id: key.agent_id.clone(),
+        identity: key.sample_session(session_gen),
+        model: Mutex::new(String::new()),
+        external_session_id,
+        transport: SessionTransport::Shim(shim.clone()),
+        book: Mutex::new(TurnBook {
+            delivered,
+            ..TurnBook::default()
+        }),
+        io_tasks: Mutex::new(Vec::new()),
+        mode,
+    });
+    // Dedicated reader task ensures `ShimReader::next` is never cancelled mid-frame by a `select!`.
+    let pump = tokio::spawn(shim_frame_pump(reader, pending_stdin, exited_tx, stream_tx));
+    let consumer = tokio::spawn(read_shim_stream(
+        session.clone(),
+        shim,
+        gate_rx,
+        stream_rx,
+        observer,
+    ));
+    session.io_tasks.lock().extend([pump, consumer]);
+    session
+}
+
+#[cfg(unix)]
+async fn shim_frame_pump(
+    mut reader: akort_shim::client::ShimReader,
+    pending_stdin: PendingStdinMap,
+    exited: watch::Sender<Option<ShimExit>>,
+    stream_tx: mpsc::Sender<ShimStreamEvent>,
+) {
+    let _close_guard = PendingStdinCloseGuard {
+        pending: pending_stdin.clone(),
+    };
+    loop {
+        match reader.next().await {
+            Ok(Some(akort_shim::ShimFrame::StdinAck { tag, duplicate })) => {
+                if let Some(tx) = pending_stdin.lock().waiters.remove(&tag) {
+                    let _ = tx.send(Ok(duplicate));
+                }
+            }
+            Ok(Some(akort_shim::ShimFrame::StdinError { tag, reason })) => {
+                if let Some(tx) = pending_stdin.lock().waiters.remove(&tag) {
+                    let _ = tx.send(Err(reason));
+                }
+            }
+            Ok(Some(akort_shim::ShimFrame::Out {
+                seq,
+                stream,
+                more,
+                bytes,
+            })) => {
+                // Keep draining even after a parked/shutdown consumer drops `stream_rx`.
+                let _ = stream_tx
+                    .send(ShimStreamEvent::Out {
+                        seq,
+                        stream,
+                        more,
+                        bytes,
+                    })
+                    .await;
+            }
+            Ok(Some(akort_shim::ShimFrame::Exited { seq, exit: _ })) => {
+                pending_stdin.lock().close("claude exited");
+                exited.send_replace(Some(ShimExit::Exited { seq }));
+                let _ = stream_tx.send(ShimStreamEvent::Exited { seq }).await;
+                break;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let reason = "claude shim disconnected".to_owned();
+                pending_stdin.lock().close(&reason);
+                exited.send_replace(Some(ShimExit::Disconnected));
+                let _ = stream_tx.send(ShimStreamEvent::Disconnected(reason)).await;
+                break;
+            }
+            Err(error) => {
+                let reason = format!("claude shim read: {error}");
+                pending_stdin.lock().close(&reason);
+                exited.send_replace(Some(ShimExit::Disconnected));
+                let _ = stream_tx.send(ShimStreamEvent::Disconnected(reason)).await;
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn read_shim_stream(
+    session: Arc<Session>,
+    shim: Arc<ShimTransport>,
+    mut gate_rx: watch::Receiver<ReaderGate>,
+    mut stream_rx: mpsc::Receiver<ShimStreamEvent>,
+    observer: Option<Arc<dyn TurnObserver>>,
+) {
+    match gate_rx.wait_for(|state| *state != ReaderGate::Parked).await {
+        Ok(state) if *state == ReaderGate::Armed => {}
+        _ => return,
+    }
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut stdout_pending_start: Option<u64> = None;
+    let mut stderr_pending_start: Option<u64> = None;
+    let mut max_completed_seq: u64 = 0;
+    let mut last_acked_seq: u64 = 0;
+
+    let (reason, exited_seq) = loop {
+        match stream_rx.recv().await {
+            Some(ShimStreamEvent::Out {
+                seq,
+                stream,
+                more,
+                bytes,
+            }) => match stream {
+                akort_shim::StreamKind::Stdout => {
+                    if stdout_pending_start.is_none() {
+                        stdout_pending_start = Some(seq);
+                    }
+                    stdout_buf.extend_from_slice(&bytes);
+                    if more {
+                        continue;
+                    }
+                    stdout_pending_start = None;
+                    max_completed_seq = max_completed_seq.max(seq);
+                    let full = std::mem::take(&mut stdout_buf);
+                    let raw = String::from_utf8_lossy(&full);
+                    let line = raw.trim_end_matches(['\r', '\n']);
+                    match serde_json::from_str::<Value>(line) {
+                        Ok(event) => handle_event(&session, &event, observer.as_deref()).await,
+                        Err(_) => {
+                            tracing::debug!(
+                                session = %session.external_session_id,
+                                line = %redact_bearers(line),
+                                "unparsed claude output"
+                            );
+                        }
+                    }
+                    if let Some(observer) = &observer {
+                        observer.flush_durably().await;
+                    }
+                    let safe_seq = safe_ack_seq(
+                        max_completed_seq,
+                        stdout_pending_start,
+                        stderr_pending_start,
+                    );
+                    if safe_seq > last_acked_seq {
+                        let _ = shim
+                            .send_frame(&akort_shim::ClientFrame::Ack { seq: safe_seq })
+                            .await;
+                        last_acked_seq = safe_seq;
+                    }
+                }
+                akort_shim::StreamKind::Stderr => {
+                    if stderr_pending_start.is_none() {
+                        stderr_pending_start = Some(seq);
+                    }
+                    stderr_buf.extend_from_slice(&bytes);
+                    if more {
+                        continue;
+                    }
+                    stderr_pending_start = None;
+                    max_completed_seq = max_completed_seq.max(seq);
+                    let full = std::mem::take(&mut stderr_buf);
+                    let raw = String::from_utf8_lossy(&full);
+                    let line = raw.trim_end_matches(['\r', '\n']);
+                    tracing::debug!(
+                        session = %session.external_session_id,
+                        stderr = %redact_bearers(line),
+                        "claude"
+                    );
+                    let safe_seq = safe_ack_seq(
+                        max_completed_seq,
+                        stdout_pending_start,
+                        stderr_pending_start,
+                    );
+                    if safe_seq > last_acked_seq {
+                        let _ = shim
+                            .send_frame(&akort_shim::ClientFrame::Ack { seq: safe_seq })
+                            .await;
+                        last_acked_seq = safe_seq;
+                    }
+                }
+            },
+            Some(ShimStreamEvent::Exited { seq }) => {
+                break ("claude exited".to_owned(), Some(seq));
+            }
+            Some(ShimStreamEvent::Disconnected(reason)) => {
+                break (reason, None);
+            }
+            None => {
+                break ("claude shim disconnected".to_owned(), None);
+            }
+        }
+    };
+
+    let unsettled: Vec<_> = {
+        let mut book = session.book.lock();
+        book.closed = Some(reason.clone());
+        book.queue.drain(..).collect()
+    };
+    for queued in unsettled {
+        if let Some(observer) = &observer {
+            let outcome = match queued.cancel_requested {
+                true => TurnOutcome::Cancelled,
+                false => TurnOutcome::Failed(reason.clone()),
+            };
+            observer
+                .on_turn_settled(&session.agent_id, &queued.attempt, outcome)
+                .await;
+        }
+    }
+    if let Some(seq) = exited_seq {
+        if let Some(observer) = &observer {
+            observer.flush_durably().await;
+        }
+        let _ = shim.send_frame(&akort_shim::ClientFrame::Ack { seq }).await;
+    }
+}
+
+#[cfg(unix)]
+fn safe_ack_seq(
+    max_completed_seq: u64,
+    stdout_pending_start: Option<u64>,
+    stderr_pending_start: Option<u64>,
+) -> u64 {
+    let earliest_pending = match (stdout_pending_start, stderr_pending_start) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    match earliest_pending {
+        Some(start) => max_completed_seq.min(start.saturating_sub(1)),
+        None => max_completed_seq,
+    }
+}
+
+#[cfg(unix)]
+async fn wait_shim_exit(
+    exited_rx: &mut watch::Receiver<Option<ShimExit>>,
+    grace: Duration,
+) -> Option<ShimExit> {
+    tokio::time::timeout(grace, exited_rx.wait_for(|state| state.is_some()))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|state| state.clone())
+}
+
+async fn drain_io_tasks(session: &Session, grace: Duration) {
+    let tasks: Vec<_> = session.io_tasks.lock().drain(..).collect();
+    for task in tasks {
+        let abort = task.abort_handle();
+        if tokio::time::timeout(grace, task).await.is_err() {
+            abort.abort();
+        }
+    }
+}
+
 async fn write_line(pipe: &mut ChildStdin, line: &[u8]) -> std::io::Result<()> {
     pipe.write_all(line).await?;
     pipe.flush().await
@@ -666,13 +1784,26 @@ async fn send_interrupt(session: &Session) -> Result<(), PoolError> {
     .to_string()
     .into_bytes();
     line.push(b'\n');
-    let mut stdin = session.stdin.lock().await;
-    let pipe = stdin
-        .as_mut()
-        .ok_or_else(|| PoolError::Launch("claude: session stdin closed".into()))?;
-    write_line(pipe, &line)
-        .await
-        .map_err(|error| PoolError::Launch(format!("claude: interrupt: {error}")))
+    match &session.transport {
+        SessionTransport::Direct { stdin, .. } => {
+            let mut stdin = stdin.lock().await;
+            let pipe = stdin
+                .as_mut()
+                .ok_or_else(|| PoolError::Launch("claude: session stdin closed".into()))?;
+            write_line(pipe, &line)
+                .await
+                .map_err(|error| PoolError::Launch(format!("claude: interrupt: {error}")))
+        }
+        #[cfg(unix)]
+        SessionTransport::Shim(shim) => {
+            let _stdin_guard = shim.stdin_lock.lock().await;
+            let tag = format!("{SHIM_INTERRUPT_TAG_PREFIX}{}", uuid::Uuid::now_v7());
+            shim.send_stdin(tag, line)
+                .await
+                .map(|_| ())
+                .map_err(|error| PoolError::Launch(format!("claude: interrupt: {error}")))
+        }
+    }
 }
 
 async fn drain_stderr(session: String, stderr: tokio::process::ChildStderr) {
@@ -1205,6 +2336,218 @@ mod tests {
     fn rate_limit(info: Value) -> Vec<QuotaWindowSample> {
         let event = json!({"type": "rate_limit_event", "rate_limit_info": info});
         parse_rate_limit_telemetry(&event, DateTime::from_timestamp(1_700_000_000, 0).unwrap())
+    }
+
+    #[test]
+    fn safe_ack_seq_holds_back_until_incomplete_multichunk_lines_finish() {
+        assert_eq!(safe_ack_seq(5, None, None), 5);
+        assert_eq!(safe_ack_seq(5, Some(3), None), 2);
+        assert_eq!(safe_ack_seq(5, Some(1), None), 0);
+        assert_eq!(safe_ack_seq(8, Some(6), Some(4)), 3);
+        assert_eq!(safe_ack_seq(8, None, None), 8);
+    }
+
+    #[tokio::test]
+    async fn deliver_turn_fails_fast_when_shim_reader_exited_while_parked() {
+        let (_dir, cli, key, _spec) = fixture();
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let sock_dir = TempDir(PathBuf::from(format!("/tmp/akf9-{}", &id[id.len() - 8..])));
+        std::fs::create_dir_all(&sock_dir.0).unwrap();
+        let sock = sock_dir.0.join("exited.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let bind_token = "bind:f998-parked".to_owned();
+        let server_token = bind_token.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = akort_shim::proto::read_client_frame(&mut stream)
+                .await
+                .unwrap();
+            akort_shim::proto::write_shim_frame(
+                &mut stream,
+                &akort_shim::ShimFrame::Welcome {
+                    version: akort_shim::PROTOCOL_VERSION,
+                    mode: akort_shim::StdioMode::Pipe,
+                    shim_pid: std::process::id(),
+                    child_pid: Some(99999),
+                    bind_token: server_token,
+                    label: "sess-f998".into(),
+                    acked_seq: 0,
+                    next_seq: 1,
+                    stdin_tags: Vec::new(),
+                    exited: Some(akort_shim::ExitStatusInfo {
+                        code: Some(0),
+                        signal: None,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+            akort_shim::proto::write_shim_frame(
+                &mut stream,
+                &akort_shim::ShimFrame::Exited {
+                    seq: 1,
+                    exit: akort_shim::ExitStatusInfo {
+                        code: Some(0),
+                        signal: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            // Keep the server socket open so write_client_frame still succeeds while the reader has already exited.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let (client, _welcome) = akort_shim::client::ShimClient::connect(&sock, &bind_token)
+            .await
+            .unwrap();
+        let session = build_shim_session(
+            &key,
+            1,
+            "sess-f998".into(),
+            client,
+            None,
+            None,
+            ReaderGate::Parked,
+            BTreeMap::new(),
+            None,
+        );
+        let SessionTransport::Shim(shim) = &session.transport else {
+            panic!("expected shim transport");
+        };
+        let mut exited_rx = shim.exited.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            exited_rx.wait_for(|state| state.is_some()),
+        )
+        .await
+        .expect("reader observed Exited")
+        .unwrap();
+        assert!(
+            session.book.lock().closed.is_none(),
+            "parked consumer has not closed TurnBook yet"
+        );
+
+        let direct_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            shim.send_stdin("intent-direct".into(), b"hello\n".to_vec()),
+        )
+        .await
+        .expect("send_stdin must not hang after reader exited")
+        .unwrap_err();
+        assert!(direct_err.contains("closed"), "{direct_err}");
+
+        cli.sessions
+            .lock()
+            .insert(bind_token.clone(), session.clone());
+        let launch = SessionLaunch {
+            pid: None,
+            start_identity: None,
+            external_session_id: "sess-f998".into(),
+            control_channel_uri: None,
+            session_bind_token: bind_token,
+            process_group_token: None,
+        };
+        let request = TurnRequest {
+            attempt: TurnAttempt {
+                intent_key: "intent-f998".into(),
+                turn_id: "turn-f998".into(),
+                turn_generation: 1,
+            },
+            thread_id: "thread-f998".into(),
+            text: "hello".into(),
+            replay: None,
+        };
+        let err = tokio::time::timeout(Duration::from_secs(2), cli.deliver_turn(&launch, &request))
+            .await
+            .expect("deliver_turn must fail fast instead of hanging")
+            .unwrap_err();
+        assert!(matches!(err, PoolError::Launch(_)), "{err:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn in_flight_send_stdin_wakes_when_shim_reader_aborts() {
+        let (_dir, _cli, key, _spec) = fixture();
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let sock_dir = TempDir(PathBuf::from(format!("/tmp/akf9-{}", &id[id.len() - 8..])));
+        std::fs::create_dir_all(&sock_dir.0).unwrap();
+        let sock = sock_dir.0.join("abort.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let bind_token = "bind:f998-abort".to_owned();
+        let server_token = bind_token.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = akort_shim::proto::read_client_frame(&mut stream)
+                .await
+                .unwrap();
+            akort_shim::proto::write_shim_frame(
+                &mut stream,
+                &akort_shim::ShimFrame::Welcome {
+                    version: akort_shim::PROTOCOL_VERSION,
+                    mode: akort_shim::StdioMode::Pipe,
+                    shim_pid: std::process::id(),
+                    child_pid: Some(99999),
+                    bind_token: server_token,
+                    label: "sess-abort".into(),
+                    acked_seq: 0,
+                    next_seq: 1,
+                    stdin_tags: Vec::new(),
+                    exited: None,
+                },
+            )
+            .await
+            .unwrap();
+            // Read the Stdin frame but deliberately never answer so the caller is parked in waiters.
+            let _ = akort_shim::proto::read_client_frame(&mut stream).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let (client, _welcome) = akort_shim::client::ShimClient::connect(&sock, &bind_token)
+            .await
+            .unwrap();
+        let session = build_shim_session(
+            &key,
+            1,
+            "sess-abort".into(),
+            client,
+            None,
+            None,
+            ReaderGate::Armed,
+            BTreeMap::new(),
+            None,
+        );
+        let SessionTransport::Shim(shim) = &session.transport else {
+            panic!("expected shim transport");
+        };
+        let shim_for_send = shim.clone();
+        let send_task = tokio::spawn(async move {
+            shim_for_send
+                .send_stdin("intent-inflight".into(), b"hello\n".to_vec())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !shim
+                .pending_stdin
+                .lock()
+                .waiters
+                .contains_key("intent-inflight")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter registered");
+
+        session.abort_io_tasks();
+        let err = tokio::time::timeout(Duration::from_secs(2), send_task)
+            .await
+            .expect("in-flight send_stdin must wake on reader abort")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("exited") || err.contains("closed"), "{err}");
+        assert!(shim.pending_stdin.lock().closed);
+        server.abort();
     }
 
     #[test]

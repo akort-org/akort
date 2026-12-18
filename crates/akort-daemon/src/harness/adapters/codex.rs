@@ -89,6 +89,8 @@ pub struct CodexConfig {
     pub bridge_path: Option<PathBuf>,
     /// Daemon state dir owning `agent-home/` and `agent-sockets/`; derived from `state_dir` when unset.
     pub daemon_state_dir: Option<PathBuf>,
+    /// Optional `akort-shim` binary for Inherit-mode host supervision (Unix only).
+    pub shim_binary: Option<PathBuf>,
 }
 
 /// An app-server `major.minor.patch`, taken from the `userAgent` its `initialize` answers with.
@@ -115,6 +117,7 @@ impl Default for CodexConfig {
             egress_proxy: false,
             bridge_path: None,
             daemon_state_dir: None,
+            shim_binary: None,
         }
     }
 }
@@ -2045,7 +2048,18 @@ impl CodexLauncher {
                 ),
             ]);
         }
-        let sandbox = self.sandbox(&context, &daemon_state, &socket_dir, &codex_home)?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut sandbox = self.sandbox(&context, &daemon_state, &socket_dir, &codex_home)?;
+        #[cfg(unix)]
+        if let Some(shim_binary) = self.config.shim_binary.as_deref() {
+            let supervisor = super::claude::inherit_shim_supervisor(
+                shim_binary,
+                &daemon_state,
+                "codex",
+                format!("codex:{}:{instance_id}", context.agent_id),
+            )?;
+            sandbox = sandbox.with_supervisor(supervisor);
+        }
         let io = SpawnIo {
             stdin: Stdio::null(),
             stdout: log.into(),
@@ -5407,5 +5421,130 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn contained_host_is_supervised_by_shim() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::OnceLock;
+
+        let policy = ContainmentPolicy::new();
+        if crate::containment::probe_containment_available(&policy).is_err() {
+            return;
+        }
+        static SHIM: OnceLock<PathBuf> = OnceLock::new();
+        let shim_binary = SHIM
+            .get_or_init(|| {
+                if let Some(path) = std::env::var_os(akort_shim::ENV_SHIM_BIN) {
+                    let path = PathBuf::from(path);
+                    assert!(path.is_file(), "AKORT_SHIM_BIN {path:?} is not a file");
+                    return std::fs::canonicalize(&path).unwrap_or(path);
+                }
+                let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+                let output = std::process::Command::new(cargo)
+                    .args(["build", "-p", "akort-shim", "--message-format=json"])
+                    .stderr(Stdio::inherit())
+                    .output()
+                    .expect("run cargo build for akort-shim");
+                assert!(output.status.success(), "cargo build -p akort-shim failed");
+                let built = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .filter(|msg| msg["reason"] == "compiler-artifact")
+                    .filter(|msg| msg["target"]["name"] == "akort-shim")
+                    .filter_map(|msg| msg["executable"].as_str().map(PathBuf::from))
+                    .next_back()
+                    .expect("cargo reported no akort-shim executable");
+                std::fs::canonicalize(&built).unwrap_or(built)
+            })
+            .clone();
+
+        let dir = short_root();
+        let state_dir = dir.0.join("s");
+        let worktree = dir.0.join("w");
+        let bin = dir.0.join("bin");
+        for path in [&state_dir, &worktree, &bin] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let mock_codex = bin.join("codex");
+        std::fs::write(
+            &mock_codex,
+            include_str!("../../../tests/provider_adapters_e2e/fixtures/codex/mock-app-server.py"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let launcher = CodexLauncher::new(
+            CodexConfig {
+                binary: mock_codex,
+                state_dir: state_dir.join("codex"),
+                daemon_state_dir: Some(state_dir.clone()),
+                containment: policy.with_extra_ro_path(&bin),
+                shim_binary: Some(shim_binary),
+                ..CodexConfig::default()
+            },
+            Arc::new(ProcfsHost),
+        );
+        let key = crate::harness::session_store::test_support::key("a1", "codex", "acct");
+        let slot = host_slot("acct", "a1");
+        let context = launcher
+            .host_context(&key, &worktree_spec(&worktree, BTreeMap::new()))
+            .unwrap();
+        launcher.contexts.lock().insert(slot.clone(), context);
+        let started = launcher
+            .start(&slot, "inst-shim")
+            .await
+            .expect("contained codex host starts under akort-shim");
+        let record = CodexLauncher::record_of(&started.handle.dirs.meta).expect("host record");
+        assert!(record.contained);
+        let host_pid = record.pid;
+        let cmdline = std::fs::read(format!("/proc/{host_pid}/cmdline")).expect("host cmdline");
+        let first_arg = cmdline
+            .split(|&b| b == 0)
+            .next()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .unwrap_or_default();
+        assert!(
+            Path::new(&first_arg)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with(akort_shim::BINARY_NAME)),
+            "expected akort-shim host pid {host_pid}, got cmdline {first_arg:?}"
+        );
+
+        let bwrap_child = std::fs::read_dir("/proc")
+            .expect("read /proc")
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .find(|&pid| {
+                let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+                    return false;
+                };
+                let ppid = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("PPid:"))
+                    .and_then(|rest| rest.trim().parse::<u32>().ok());
+                if ppid != Some(host_pid) {
+                    return false;
+                }
+                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+                comm.trim() == "bwrap"
+            });
+        assert!(
+            bwrap_child.is_some(),
+            "expected a bwrap child whose PPid equals akort-shim pid {host_pid}"
+        );
+
+        launcher
+            .stop(&started.handle)
+            .await
+            .expect("stop shim-supervised codex host");
+        let sockets = akort_shim::client::ShimClient::list(&state_dir.join(akort_shim::SHIMS_DIR))
+            .expect("list shim sockets");
+        assert!(
+            sockets.is_empty(),
+            "shim socket should be cleaned up: {sockets:?}"
+        );
     }
 }

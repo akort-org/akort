@@ -85,6 +85,8 @@ pub struct OpenCodeConfig {
     pub bridge_path: Option<PathBuf>,
     /// Owns `agent-home/` and `agent-sockets/`; defaults to the parent of a `state_dir` named `opencode`.
     pub daemon_state_dir: Option<PathBuf>,
+    /// Optional `akort-shim` binary for Inherit-mode host supervision (Unix only).
+    pub shim_binary: Option<PathBuf>,
 }
 
 impl OpenCodeConfig {
@@ -192,6 +194,7 @@ impl Default for OpenCodeConfig {
             egress_proxy: false,
             bridge_path: None,
             daemon_state_dir: None,
+            shim_binary: None,
         }
     }
 }
@@ -350,7 +353,8 @@ impl ProcessServe {
         let binary = resolve_program(&config.binary)?;
         let port = serve.port.to_string();
         let serve_args = ["serve", "--hostname", "127.0.0.1", "--port", &port];
-        let (program, args, control_sock, sandbox) = match socket_dir {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let (program, args, control_sock, mut sandbox) = match socket_dir {
             Some(socket_dir) => {
                 let bridge = config
                     .bridge_path
@@ -402,6 +406,16 @@ impl ProcessServe {
                 (binary, args, None, sandbox)
             }
         };
+        #[cfg(unix)]
+        if let Some(shim_binary) = config.shim_binary.as_deref() {
+            let supervisor = super::claude::inherit_shim_supervisor(
+                shim_binary,
+                config.daemon_state_dir(),
+                "opencode",
+                format!("opencode:{}:{}", serve.agent_id, serve.instance_id),
+            )?;
+            sandbox = sandbox.with_supervisor(supervisor);
+        }
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -3307,5 +3321,151 @@ mod tests {
             .collect();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn contained_host_is_supervised_by_shim() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+        use std::sync::OnceLock;
+
+        let policy = ContainmentPolicy::new();
+        if probe_containment_available(&policy).is_err() {
+            return;
+        }
+        fn build_bin(pkg: &str, env_var: &str) -> PathBuf {
+            if let Some(path) = std::env::var_os(env_var) {
+                let path = PathBuf::from(path);
+                assert!(path.is_file(), "{env_var} {path:?} is not a file");
+                return std::fs::canonicalize(&path).unwrap_or(path);
+            }
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let output = std::process::Command::new(cargo)
+                .args(["build", "-p", pkg, "--message-format=json"])
+                .stderr(Stdio::inherit())
+                .output()
+                .unwrap_or_else(|err| panic!("run cargo build for {pkg}: {err}"));
+            assert!(output.status.success(), "cargo build -p {pkg} failed");
+            let built = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|msg| msg["reason"] == "compiler-artifact")
+                .filter(|msg| msg["target"]["name"] == pkg)
+                .filter_map(|msg| msg["executable"].as_str().map(PathBuf::from))
+                .next_back()
+                .unwrap_or_else(|| panic!("cargo reported no {pkg} executable"));
+            std::fs::canonicalize(&built).unwrap_or(built)
+        }
+        static BINS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+        let (shim_binary, bridge_binary) = BINS
+            .get_or_init(|| {
+                (
+                    build_bin("akort-shim", akort_shim::ENV_SHIM_BIN),
+                    build_bin("akort-mcp-bridge", "AKORT_MCP_BRIDGE_BIN"),
+                )
+            })
+            .clone();
+
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let root = PathBuf::from(format!("/tmp/akoc-{}", &id[id.len() - 8..]));
+        let state_dir = root.join("s");
+        let worktree = root.join("w");
+        let workdir = state_dir.join("opencode/inst-shim");
+        let bin = root.join("bin");
+        for path in [&state_dir, &worktree, &workdir, &bin] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+
+        let fake_opencode = bin.join("opencode");
+        std::fs::write(&fake_opencode, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&fake_opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let serve = ProcessServe::with_config(
+            OpenCodeConfig {
+                binary: fake_opencode,
+                state_dir: state_dir.join("opencode"),
+                daemon_state_dir: Some(state_dir.clone()),
+                containment: policy.with_extra_ro_path(&bin),
+                bridge_path: Some(bridge_binary),
+                shim_binary: Some(shim_binary),
+                ..OpenCodeConfig::default()
+            },
+            Arc::new(ProcfsHost),
+        );
+        let env = BTreeMap::new();
+        let listener = serve
+            .start_for_agent(&AgentServe {
+                agent_id: "a1",
+                instance_id: "inst-shim",
+                worktree: &worktree,
+                workdir: &workdir,
+                port: 19001,
+                password: "secret-password",
+                env: &env,
+                mcp_endpoint: None,
+            })
+            .await
+            .expect("contained opencode host starts under akort-shim");
+        let ServeListener::Unix { pid, .. } = listener else {
+            panic!("expected contained Unix listener, got {listener:?}");
+        };
+        let host_pid = pid.pid;
+        let cmdline = std::fs::read(format!("/proc/{host_pid}/cmdline")).expect("host cmdline");
+        let first_arg = cmdline
+            .split(|&b| b == 0)
+            .next()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .unwrap_or_default();
+        assert!(
+            Path::new(&first_arg)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with(akort_shim::BINARY_NAME)),
+            "expected akort-shim host pid {host_pid}, got cmdline {first_arg:?}"
+        );
+
+        let bwrap_child = std::fs::read_dir("/proc")
+            .expect("read /proc")
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .find(|&child_pid| {
+                let Ok(status) = std::fs::read_to_string(format!("/proc/{child_pid}/status"))
+                else {
+                    return false;
+                };
+                let ppid = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("PPid:"))
+                    .and_then(|rest| rest.trim().parse::<u32>().ok());
+                if ppid != Some(host_pid) {
+                    return false;
+                }
+                let comm =
+                    std::fs::read_to_string(format!("/proc/{child_pid}/comm")).unwrap_or_default();
+                comm.trim() == "bwrap"
+            });
+        assert!(
+            bwrap_child.is_some(),
+            "expected a bwrap child whose PPid equals akort-shim pid {host_pid}"
+        );
+
+        serve
+            .stop(&pid)
+            .await
+            .expect("stop shim-supervised opencode host");
+        let sockets = akort_shim::client::ShimClient::list(&state_dir.join(akort_shim::SHIMS_DIR))
+            .expect("list shim sockets");
+        assert!(
+            sockets.is_empty(),
+            "shim socket should be cleaned up: {sockets:?}"
+        );
     }
 }

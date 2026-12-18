@@ -1,6 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use akort_daemon::clock::ManualClock;
@@ -77,6 +78,7 @@ enum Seen {
 struct Recorder {
     seen: Mutex<Vec<Seen>>,
     changed: Notify,
+    flushes: AtomicUsize,
 }
 
 impl Recorder {
@@ -174,6 +176,11 @@ impl TurnObserver for Recorder {
         outcome: TurnOutcome,
     ) -> Io<'a, ()> {
         self.push(Seen::Settled(attempt.turn_id.clone(), outcome));
+        Box::pin(async {})
+    }
+
+    fn flush_durably<'a>(&'a self) -> Io<'a, ()> {
+        self.flushes.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {})
     }
 }
@@ -310,6 +317,8 @@ struct Rig {
     spec: LaunchSpec,
     home: PathBuf,
     state_dir: PathBuf,
+    binary: PathBuf,
+    policy: ContainmentPolicy,
     _mcp: UnixListener,
     mode: ContainmentMode,
 }
@@ -354,7 +363,7 @@ impl Rig {
                 ClaudeConfig {
                     binary: binary.clone(),
                     state_dir: Some(state_dir.clone()),
-                    containment: policy,
+                    containment: policy.clone(),
                     mcp_bridge: Some(McpBridge {
                         command: "/bin/true".into(),
                         args: vec!["bridge".into()],
@@ -386,9 +395,31 @@ impl Rig {
             spec,
             home,
             state_dir,
+            binary,
+            policy,
             _mcp: mcp,
             mode,
         }
+    }
+
+    fn shim_adapter(&self, recorder: Arc<Recorder>) -> Arc<ClaudeCli> {
+        Arc::new(
+            ClaudeCli::new(
+                Arc::new(ProcfsHost),
+                ClaudeConfig {
+                    binary: self.binary.clone(),
+                    state_dir: Some(self.state_dir.clone()),
+                    containment: self.policy.clone(),
+                    mcp_bridge: Some(McpBridge {
+                        command: "/bin/true".into(),
+                        args: vec!["bridge".into()],
+                    }),
+                    shim_binary: Some(shim_binary()),
+                    ..ClaudeConfig::default()
+                },
+            )
+            .with_observer(recorder),
+        )
     }
 
     fn config_dirs(&self) -> Vec<PathBuf> {
@@ -1155,4 +1186,274 @@ async fn assistant_model_distinct_from_init_is_also_reported() {
         ],
         "both the init and assistant models reach settle, main token sample last"
     );
+}
+
+fn shim_binary() -> PathBuf {
+    static SHIM: OnceLock<PathBuf> = OnceLock::new();
+    SHIM.get_or_init(|| {
+        if let Some(path) = std::env::var_os(akort_shim::ENV_SHIM_BIN) {
+            let path = PathBuf::from(path);
+            assert!(path.is_file(), "AKORT_SHIM_BIN {path:?} is not a file");
+            return std::fs::canonicalize(&path).unwrap_or(path);
+        }
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let output = std::process::Command::new(cargo)
+            .args(["build", "-p", "akort-shim", "--message-format=json"])
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .expect("run cargo build for akort-shim");
+        assert!(output.status.success(), "cargo build -p akort-shim failed");
+        let built = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|msg| msg["reason"] == "compiler-artifact")
+            .filter(|msg| msg["target"]["name"] == "akort-shim")
+            .filter_map(|msg| msg["executable"].as_str().map(PathBuf::from))
+            .next_back()
+            .expect("cargo reported no akort-shim executable; set AKORT_SHIM_BIN");
+        std::fs::canonicalize(&built).unwrap_or(built)
+    })
+    .clone()
+}
+
+#[tokio::test]
+async fn shim_session_survives_adapter_drop_and_settles_after_reattach() {
+    let rig = Rig::new().await;
+    let k = key();
+    let recorder1 = Arc::new(Recorder::default());
+    let claude1 = rig.shim_adapter(recorder1.clone());
+    assert!(claude1.reconnectable());
+
+    let prepared = claude1.prepare(&k, &rig.spec).await.unwrap();
+    let uri = prepared
+        .control_channel_uri
+        .as_deref()
+        .expect("shim prepare returns akort-shim URI");
+    let shim_id = akort_shim::parse_shim_uri(uri).expect("valid shim URI");
+    let shims_dir = rig.state_dir.join(akort_shim::SHIMS_DIR);
+    assert_eq!(
+        std::fs::metadata(&shims_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    let gate = rig.worktree.join("gate");
+    std::fs::write(&gate, b"hold").unwrap();
+    let mut spec = rig.spec.clone();
+    spec.env.insert("FAKE_CLAUDE_GATE".into(), path_str(&gate));
+
+    let binding = SessionBinding::fresh(prepared);
+    let launch = claude1.spawn(&k, &spec, &binding).await.unwrap();
+    binding
+        .check(RuntimeClass::PerSessionSubprocess, &launch)
+        .unwrap();
+    let shim_pid = launch.pid.expect("shim pid");
+    let shim_identity = launch.start_identity.as_deref().expect("shim identity");
+    assert_eq!(ProcfsHost.inspect(shim_pid, shim_identity), Liveness::Alive);
+    let stderr_log = shims_dir.join(format!("{}.log", shim_id.as_str()));
+    assert_eq!(
+        std::fs::metadata(&stderr_log).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let turn_t = turn("intent-shim-1", "turn-shim-1", "hello-shim");
+    let accepted = claude1.deliver_turn(&launch, &turn_t).await.unwrap();
+    assert_eq!(
+        accepted.runtime_ack_id,
+        format!("claude:{}:intent-shim-1", launch.external_session_id)
+    );
+    recorder1
+        .until(|seen| {
+            seen.iter()
+                .any(|s| matches!(s, Seen::Text(id, text) if id == "turn-shim-1" && text == "echo[1]: hello-shim"))
+        })
+        .await;
+    assert!(
+        !recorder1
+            .seen
+            .lock()
+            .iter()
+            .any(|s| matches!(s, Seen::Settled(..))),
+        "turn must still be blocked on the gate before drop"
+    );
+    assert!(
+        recorder1.flushes.load(Ordering::SeqCst) > 0,
+        "flush_durably must run before acking output frames"
+    );
+
+    // Drop adapter #1 without terminating; shim and claude must stay alive.
+    drop(claude1);
+    assert_eq!(
+        ProcfsHost.inspect(shim_pid, shim_identity),
+        Liveness::Alive,
+        "shim must survive adapter drop"
+    );
+
+    // Release the gate while no daemon is attached so final output + result buffer in the shim.
+    std::fs::remove_file(&gate).unwrap();
+
+    let recorder2 = Arc::new(Recorder::default());
+    let claude2 = rig.shim_adapter(recorder2.clone());
+    let reattached = claude2.reattach(&k, &binding).await.unwrap();
+    assert_eq!(reattached.session_gen, binding.session_gen);
+    assert_eq!(
+        reattached.launch.external_session_id,
+        launch.external_session_id
+    );
+    assert_eq!(reattached.launch.pid, launch.pid);
+    binding
+        .check(RuntimeClass::PerSessionSubprocess, &reattached.launch)
+        .unwrap();
+
+    assert_eq!(
+        claude2
+            .reconcile_turn(&reattached.launch, "intent-shim-1")
+            .await,
+        TurnReconcile::Accepted(accepted)
+    );
+    assert_eq!(
+        claude2
+            .reconcile_turn(&reattached.launch, "intent-never")
+            .await,
+        TurnReconcile::NotExecuted
+    );
+    let unknown_attempt = TurnAttempt {
+        intent_key: "intent-never".into(),
+        turn_id: "turn-never".into(),
+        turn_generation: 1,
+    };
+    assert!(
+        claude2
+            .resume_tracking(&reattached.launch, &unknown_attempt, None)
+            .await
+            .is_err(),
+        "resume_tracking must refuse an undelivered intent_key"
+    );
+
+    claude2
+        .resume_tracking(&reattached.launch, &turn_t.attempt, None)
+        .await
+        .unwrap();
+    recorder2.settled("turn-shim-1").await;
+    let seen2 = recorder2.take();
+    let settled: Vec<_> = seen2
+        .iter()
+        .filter(|s| matches!(s, Seen::Settled(id, _) if id == "turn-shim-1"))
+        .collect();
+    assert_eq!(
+        settled,
+        vec![&Seen::Settled("turn-shim-1".into(), TurnOutcome::Completed)],
+        "on_turn_settled must fire exactly once with Completed: {seen2:?}"
+    );
+    assert!(
+        seen2.contains(&Seen::Text(
+            "turn-shim-1".into(),
+            "after-gate[1]: hello-shim".into()
+        )),
+        "post-gate assistant text must replay through the shim: {seen2:?}"
+    );
+    assert!(
+        recorder2.flushes.load(Ordering::SeqCst) > 0,
+        "flush_durably must run before acking replayed settlement"
+    );
+
+    let log = rig.log();
+    let user_lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.starts_with("user "))
+        .collect();
+    assert_eq!(
+        user_lines.len(),
+        1,
+        "fake log must contain exactly 1 user message: {user_lines:?}"
+    );
+
+    assert_eq!(
+        claude2.terminate(&reattached.launch).await,
+        Ok(TerminateOutcome::NotRunning)
+    );
+    let socket = akort_shim::socket_path(&rig.state_dir, &shim_id).unwrap();
+    assert!(!socket.exists(), "shim socket must be removed on terminate");
+}
+
+#[tokio::test]
+async fn reattach_refuses_wrong_bind_token() {
+    let rig = Rig::new().await;
+    let k = key();
+    let claude1 = rig.shim_adapter(Arc::new(Recorder::default()));
+    let prepared = claude1.prepare(&k, &rig.spec).await.unwrap();
+    let binding = SessionBinding::fresh(prepared);
+    let launch = claude1.spawn(&k, &rig.spec, &binding).await.unwrap();
+    drop(claude1);
+
+    let claude2 = rig.shim_adapter(Arc::new(Recorder::default()));
+    let mut wrong_binding = binding.clone();
+    wrong_binding.session_bind_token = "bind:wrong-token".into();
+    assert_eq!(
+        claude2.reattach(&k, &wrong_binding).await,
+        Err(ReattachRefused::Mismatch)
+    );
+
+    // Real token still succeeds and allows clean teardown.
+    let reattached = claude2.reattach(&k, &binding).await.unwrap();
+    assert_eq!(
+        reattached.launch.external_session_id,
+        launch.external_session_id
+    );
+    assert_eq!(
+        claude2.terminate(&reattached.launch).await,
+        Ok(TerminateOutcome::NotRunning)
+    );
+}
+
+#[tokio::test]
+async fn terminate_through_shim_proves_exit_and_removes_socket() {
+    let rig = Rig::new().await;
+    let k = key();
+    let recorder = Arc::new(Recorder::default());
+    let claude = rig.shim_adapter(recorder.clone());
+    let prepared = claude.prepare(&k, &rig.spec).await.unwrap();
+    let shim_id =
+        akort_shim::parse_shim_uri(prepared.control_channel_uri.as_deref().unwrap()).unwrap();
+    let socket = akort_shim::socket_path(&rig.state_dir, &shim_id).unwrap();
+    let binding = SessionBinding::fresh(prepared);
+    let launch = claude.spawn(&k, &rig.spec, &binding).await.unwrap();
+    assert!(socket.exists(), "shim socket must exist while running");
+
+    claude
+        .deliver_turn(&launch, &turn("intent-t1", "turn-t1", "hi"))
+        .await
+        .unwrap();
+    recorder.settled("turn-t1").await;
+
+    assert_eq!(
+        claude.terminate(&launch).await,
+        Ok(TerminateOutcome::NotRunning)
+    );
+    assert_gone(&launch);
+    assert!(!socket.exists(), "shim socket must be removed after exit");
+}
+
+#[tokio::test]
+async fn no_shim_config_keeps_legacy_direct_launch() {
+    let rig = Rig::new().await;
+    let k = key();
+    assert!(!rig.claude.reconnectable());
+    let prepared = rig.claude.prepare(&k, &rig.spec).await.unwrap();
+    assert_eq!(prepared.control_channel_uri, None);
+    let binding = SessionBinding::fresh(prepared);
+    let launch = rig.claude.spawn(&k, &rig.spec, &binding).await.unwrap();
+    assert_eq!(launch.control_channel_uri, None);
+    assert!(!rig.state_dir.join(akort_shim::SHIMS_DIR).exists());
+    assert_eq!(
+        rig.claude.reattach(&k, &binding).await,
+        Err(ReattachRefused::NotReconnectable)
+    );
+    rig.deliver(&launch, &turn("intent-direct", "turn-direct", "hello"))
+        .await;
+    rig.recorder.settled("turn-direct").await;
+    assert_eq!(
+        rig.claude.terminate(&launch).await,
+        Ok(TerminateOutcome::NotRunning)
+    );
+    assert_gone(&launch);
 }
