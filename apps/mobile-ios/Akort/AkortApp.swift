@@ -107,10 +107,10 @@ public struct AkortApp: App {
     }
 
     private static func isShadowDevModeEnabled() -> Bool {
+        #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--akort-shadow-dev") {
             return true
         }
-        #if DEBUG
         if let flag = envString("AKORT_MOBILE_SHADOW_DEV")?.lowercased(),
            flag == "1" || flag == "true" || flag == "yes" {
             return true

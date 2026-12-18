@@ -88,7 +88,8 @@ targets:
         OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFIFFI.modulemap"
 
   AkortUITests:
-    type: bundle.ui-testing
+    # Hosted unit-test bundle so the 4 `@testable import Akort` SwiftUI/Store suites link against the Akort app target.
+    type: bundle.unit-test
     platform: iOS
     sources:
       - path: AkortUITests
@@ -97,7 +98,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.akort.mobile.uitests
-        TEST_TARGET_NAME: Akort
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Akort.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Akort"
+        BUNDLE_LOADER: "$(TEST_HOST)"
         SWIFT_VERSION: "6.0"
         SWIFT_STRICT_CONCURRENCY: complete
 

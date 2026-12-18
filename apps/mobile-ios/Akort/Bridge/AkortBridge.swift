@@ -4497,8 +4497,11 @@ public final class AkortMobileStore {
         return batch.unresolvedCount
     }
 
-    public init(client: any AkortMobileClient = ShadowAkortMobileClient()) {
+    private let initialPairedEnvId: String?
+
+    public init(client: any AkortMobileClient = ShadowAkortMobileClient(), initialPairedEnvId: String? = nil) {
         self.client = client
+        self.initialPairedEnvId = initialPairedEnvId
         self.backendMode = client.mode
         self.isUsingShadowBackend = client is ShadowAkortMobileClient
         self.hasActiveSession = client.hasActiveSession
@@ -4531,7 +4534,7 @@ public final class AkortMobileStore {
                 deviceLabel: deviceLabel,
                 initialEnvId: initialEnvId
             )
-            return AkortMobileStore(client: client)
+            return AkortMobileStore(client: client, initialPairedEnvId: initialEnvId)
         } catch {
             let message = String.localizedStringWithFormat(
                 String(localized: "error.host_store_unavailable"),
@@ -4587,6 +4590,17 @@ public final class AkortMobileStore {
     }
 
     public func bootstrap() async {
+        if client.mode == .paired && !client.hasActiveSession {
+            pairedHosts = await client.listPairedHosts()
+            let preferred = initialPairedEnvId.flatMap { id in
+                pairedHosts.first(where: { $0.envId == id })?.envId
+            }
+            if let targetEnv = preferred ?? pairedHosts.first(where: { $0.status == .ready })?.envId {
+                if await client.connectHost(envId: targetEnv) {
+                    adoptHostSwitch()
+                }
+            }
+        }
         await client.refreshSnapshot()
         async let m = client.fetchMissions()
         async let n = client.fetchNeedsYou()
@@ -5971,11 +5985,7 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
             secretStore: secretStore
         )
         let envId = initialEnvId ?? hosts.hosts().first(where: { $0.status == .ready })?.envId
-        let client = FfiAkortMobileClient(mode: .paired, session: nil, hosts: hosts, environmentId: envId ?? "")
-        if let envId {
-            _ = client.connectHostNow(envId: envId)
-        }
-        return client
+        return FfiAkortMobileClient(mode: .paired, session: nil, hosts: hosts, environmentId: envId ?? "")
     }
 
     public static func connect(
@@ -6143,14 +6153,18 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
     }
 
     public func connectHost(envId: String) async -> Bool {
-        connectHostNow(envId: envId)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                continuation.resume(returning: self.connectHostNow(envId: envId))
+            }
+        }
     }
 
     public func selectHost(envId: String) async -> Bool {
         if envId == environmentId, session != nil {
             return true
         }
-        return connectHostNow(envId: envId)
+        return await connectHost(envId: envId)
     }
 
     public func openMissionTree(missionId: String) async {
