@@ -145,6 +145,7 @@ fn create_isolated_home(config_state_dir: &Path, home: &Path) -> Result<(), Pool
         std::fs::create_dir_all(parent)
             .map_err(|error| PoolError::Launch(format!("codex: {}: {error}", parent.display())))?;
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);

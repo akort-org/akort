@@ -2315,6 +2315,7 @@ async fn a_claim_decodes_the_payload_it_claims_not_the_listed_copy() {
     shutdown(daemon);
 }
 
+#[cfg(target_os = "linux")]
 mod scopes {
     use std::collections::BTreeSet;
     use std::os::fd::OwnedFd;

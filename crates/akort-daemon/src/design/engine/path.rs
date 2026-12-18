@@ -349,21 +349,34 @@ fn path_identity(path: &Path) -> Result<(u64, u64), ArtifactPathError> {
     file_identity(&file)
 }
 
-/// Respells an absolute disk or UNC path as `\\?\C:\...` / `\\?\UNC\server\share\...`, so every
-/// component is opened exactly as validated, with no further DOS normalization per open.
+/// Splits an absolute disk or UNC path into a verbatim root (`\\?\C:\`, `\\?\UNC\server\share\`) and validated names.
 #[cfg(windows)]
-fn to_verbatim(absolute: &Path) -> Result<std::path::PathBuf, ArtifactPathError> {
+fn to_verbatim(
+    absolute: &Path,
+) -> Result<(std::ffi::OsString, Vec<std::ffi::OsString>), ArtifactPathError> {
     use std::ffi::OsString;
+    use std::os::windows::ffi::OsStrExt;
     use std::path::Prefix;
 
+    let has_separator = |name: &std::ffi::OsStr| {
+        name.encode_wide()
+            .any(|unit| unit == u16::from(b'/') || unit == u16::from(b'\\'))
+    };
     let mut components = absolute.components().peekable();
-    let (mut verbatim, share_root) = match components.next() {
+    let (mut root, share_root) = match components.next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
             Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => (
                 OsString::from(format!(r"\\?\{}:", char::from(drive))),
                 false,
             ),
             Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                if server.is_empty()
+                    || share.is_empty()
+                    || has_separator(server)
+                    || has_separator(share)
+                {
+                    return Err(ArtifactPathError::Unsupported);
+                }
                 let mut unc = OsString::from(r"\\?\UNC\");
                 unc.push(server);
                 unc.push(r"\");
@@ -380,17 +393,14 @@ fn to_verbatim(absolute: &Path) -> Result<std::path::PathBuf, ArtifactPathError>
     if components.next_if_eq(&Component::RootDir).is_none() && !share_root {
         return Err(ArtifactPathError::Unsupported);
     }
-    verbatim.push(r"\");
-    let mut first = true;
+    root.push(r"\");
+    let mut names = Vec::new();
     for component in components {
         match component {
-            Component::Normal(name) => {
-                if !first {
-                    verbatim.push(r"\");
-                }
-                verbatim.push(name);
-                first = false;
+            Component::Normal(name) if has_separator(name) => {
+                return Err(ArtifactPathError::BadSegment);
             }
+            Component::Normal(name) => names.push(name.to_owned()),
             Component::CurDir => return Err(ArtifactPathError::BadSegment),
             Component::ParentDir => return Err(ArtifactPathError::Traversal),
             Component::Prefix(_) | Component::RootDir => {
@@ -398,7 +408,20 @@ fn to_verbatim(absolute: &Path) -> Result<std::path::PathBuf, ArtifactPathError>
             }
         }
     }
-    Ok(verbatim.into())
+    Ok((root, names))
+}
+
+/// Appends one validated name by string concatenation, so std's `PathBuf::push` never reparses a verbatim path.
+#[cfg(windows)]
+fn verbatim_child(parent: &Path, name: &std::ffi::OsStr) -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut child = parent.as_os_str().to_owned();
+    if parent.as_os_str().encode_wide().last() != Some(u16::from(b'\\')) {
+        child.push(r"\");
+    }
+    child.push(name);
+    child.into()
 }
 
 /// Opens and holds every directory from the volume or UNC share root down to `root` (the last entry).
@@ -428,24 +451,11 @@ fn open_root_chain(
     }
     // `absolute` also resolves drive-relative (`C:dir`) and rooted (`\dir`) roots; `..` is refused above.
     let absolute = std::path::absolute(root).map_err(|e| io(&e))?;
-    let verbatim = to_verbatim(&absolute)?;
-    let mut current = PathBuf::new();
-    let mut held = Vec::new();
-    for component in verbatim.components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir => current.push(component.as_os_str()),
-            Component::CurDir => return Err(ArtifactPathError::BadSegment),
-            Component::ParentDir => return Err(ArtifactPathError::Traversal),
-            Component::Normal(name) => {
-                if held.is_empty() {
-                    held.push(open_pinned_dir(&current)?);
-                }
-                current.push(name);
-                held.push(open_pinned_dir(&current)?);
-            }
-        }
-    }
-    if held.is_empty() {
+    let (volume, names) = to_verbatim(&absolute)?;
+    let mut current = PathBuf::from(volume);
+    let mut held = vec![open_pinned_dir(&current)?];
+    for name in &names {
+        current = verbatim_child(&current, name);
         held.push(open_pinned_dir(&current)?);
     }
     Ok((current, held))
@@ -465,11 +475,11 @@ fn read_beneath(
     let (name, parents) = segments.split_last().ok_or(ArtifactPathError::Empty)?;
     let mut current = root_path.clone();
     for (index, segment) in parents.iter().enumerate() {
-        current.push(segment);
+        current = verbatim_child(&current, segment.as_ref());
         held_dirs.push(open_pinned_dir(&current)?);
         on_dir_open(index + 1);
     }
-    let leaf_path = current.join(name);
+    let leaf_path = verbatim_child(&current, name.as_ref());
     let file = open_pinned_file(&leaf_path)?;
     if is_reparse_point(&file)? {
         return Err(ArtifactPathError::Symlink);
@@ -704,62 +714,53 @@ mod windows_tests {
         );
     }
 
+    fn spelled(path: &str) -> Result<String, ArtifactPathError> {
+        let (root, names) = to_verbatim(Path::new(path))?;
+        let joined = names
+            .iter()
+            .fold(std::path::PathBuf::from(root), |parent, name| {
+                verbatim_child(&parent, name)
+            });
+        Ok(joined.into_os_string().into_string().expect("utf-8"))
+    }
+
     #[test]
     fn walk_uses_one_verbatim_spelling() {
-        assert_eq!(
-            to_verbatim(Path::new(r"C:\a\b.")).unwrap(),
-            Path::new(r"\\?\C:\a\b.")
-        );
-        assert_eq!(
-            to_verbatim(Path::new(r"\\?\C:\a")).unwrap(),
-            Path::new(r"\\?\C:\a")
-        );
-        assert_eq!(
-            to_verbatim(Path::new(r"C:\")).unwrap(),
-            Path::new(r"\\?\C:\")
-        );
-        assert_eq!(
-            to_verbatim(Path::new(r"\\server\share\dir")).unwrap(),
-            Path::new(r"\\?\UNC\server\share\dir")
-        );
-        assert_eq!(
-            to_verbatim(Path::new(r"\\?\UNC\server\share\dir")).unwrap(),
-            Path::new(r"\\?\UNC\server\share\dir")
-        );
-        assert_eq!(
-            to_verbatim(Path::new(r"\\.\pipe\x")),
-            Err(ArtifactPathError::Unsupported)
-        );
-        for share_root in [
-            r"\\server\share",
-            r"\\server\share\",
-            r"\\?\UNC\server\share",
-            r"\\?\UNC\server\share\",
+        for (input, expected) in [
+            (r"C:\a\b.", r"\\?\C:\a\b."),
+            (r"\\?\C:\a", r"\\?\C:\a"),
+            (r"C:\", r"\\?\C:\"),
+            (r"\\?\C:\", r"\\?\C:\"),
+            (r"\\?\C:\a\\b\", r"\\?\C:\a\b"),
+            (r"\\server\share\dir", r"\\?\UNC\server\share\dir"),
+            (r"\\?\UNC\server\share\dir", r"\\?\UNC\server\share\dir"),
+            (r"\\server\share", r"\\?\UNC\server\share\"),
+            (r"\\server\share\", r"\\?\UNC\server\share\"),
+            (r"\\?\UNC\server\share", r"\\?\UNC\server\share\"),
+            (r"\\?\UNC\server\share\", r"\\?\UNC\server\share\"),
         ] {
-            assert_eq!(
-                to_verbatim(Path::new(share_root)).unwrap(),
-                Path::new(r"\\?\UNC\server\share\"),
-                "{share_root}"
-            );
+            assert_eq!(spelled(input).as_deref(), Ok(expected), "{input}");
         }
-        assert_eq!(
-            to_verbatim(Path::new(r"\\?\C:\")).unwrap(),
-            Path::new(r"\\?\C:\")
-        );
-        assert_eq!(
-            to_verbatim(Path::new(r"\\?\C:\a\\b\")).unwrap(),
-            Path::new(r"\\?\C:\a\b")
-        );
         for (rejected, error) in [
+            (r"\\.\pipe\x", ArtifactPathError::Unsupported),
             (r"\\?\C:", ArtifactPathError::Unsupported),
             (r"C:a", ArtifactPathError::Unsupported),
+            (r"\\?\UNC\server", ArtifactPathError::Unsupported),
+            (r"\\?\UNC\", ArtifactPathError::Unsupported),
+            (r"\\?\UNC\ser/ver\share", ArtifactPathError::Unsupported),
+            (r"\\?\UNC\server\sh/are", ArtifactPathError::Unsupported),
+            (r"\\?\C:\a/..\b", ArtifactPathError::BadSegment),
             (r"\\?\C:\a\.\b", ArtifactPathError::BadSegment),
             (r"\\?\C:\a\..\b", ArtifactPathError::Traversal),
             (r"C:\a\..\b", ArtifactPathError::Traversal),
             (r"\\?\GLOBALROOT\Device", ArtifactPathError::Unsupported),
         ] {
-            assert_eq!(to_verbatim(Path::new(rejected)), Err(error), "{rejected}");
+            assert_eq!(spelled(rejected), Err(error), "{rejected}");
         }
+        assert_eq!(
+            read_artifact(Path::new(r"\\?\C:\a/..\b"), &native("login")),
+            Err(ArtifactPathError::BadSegment)
+        );
         let root = TempDir::new("win-verbatim");
         write(root.path(), &native("login"), b"top");
         let (opened, held) = open_root_chain(root.path()).expect("open chain");
@@ -810,6 +811,68 @@ mod windows_tests {
         );
         drop(held);
         std::fs::remove_dir(&empty).expect("released dir is deletable");
+    }
+
+    struct ResetAcl(std::path::PathBuf);
+
+    impl Drop for ResetAcl {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.0)
+                .arg("/reset")
+                .output();
+        }
+    }
+
+    fn icacls(path: &Path, args: &[&str]) {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .output()
+            .expect("run icacls");
+        assert!(output.status.success(), "icacls {args:?}: {output:?}");
+    }
+
+    #[test]
+    fn traverse_only_acl_dirs_are_pinned_and_walked() {
+        let temp = TempDir::new("win-traverse-acl");
+        let sid = crate::ipc::current_user_sid().expect("current user sid");
+        let traverse_only = format!("*{sid}:(X,RA,S)");
+
+        let dir = temp.path().join("dir");
+        std::fs::create_dir(&dir).expect("dir");
+        {
+            let _reset = ResetAcl(dir.clone());
+            icacls(&dir, &["/inheritance:r", "/grant:r", &traverse_only]);
+            assert!(
+                std::fs::read_dir(&dir).is_err(),
+                "negative control: dir is listable"
+            );
+            let held = open_pinned_dir(&dir).expect("pin a traverse-only dir");
+            let removed = std::fs::remove_dir(&dir).expect_err("held dir was deleted");
+            assert_eq!(removed.raw_os_error(), Some(32), "{removed}");
+            let moved = temp.path().join("moved");
+            let renamed = std::fs::rename(&dir, &moved).expect_err("held dir was renamed");
+            assert_eq!(renamed.raw_os_error(), Some(32), "{renamed}");
+            drop(held);
+            std::fs::rename(&dir, &moved).expect("released dir is renamable");
+            std::fs::remove_dir(&moved).expect("released dir is deletable");
+        }
+
+        let anc = temp.path().join("anc");
+        let root = anc.join("root");
+        write(&root, &native("login"), b"payload");
+        icacls(&root, &["/grant", &format!("*{sid}:(OI)(CI)F")]);
+        let _reset = ResetAcl(anc.clone());
+        icacls(&anc, &["/inheritance:r", "/grant:r", &traverse_only]);
+        assert!(
+            std::fs::read_dir(&anc).is_err(),
+            "negative control: anc is listable"
+        );
+        assert_eq!(
+            read_artifact(&root, &native("login")).expect("read through a traverse-only ancestor"),
+            b"payload"
+        );
     }
 
     #[test]

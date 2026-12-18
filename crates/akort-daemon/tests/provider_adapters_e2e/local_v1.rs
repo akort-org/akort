@@ -1143,8 +1143,10 @@ async fn serve_tls(app: Router, pki: &TestPki) -> String {
     base_url
 }
 
+#[cfg(unix)]
 struct ScratchDir(std::path::PathBuf);
 
+#[cfg(unix)]
 impl ScratchDir {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("akort-local-v1-{}", uuid::Uuid::now_v7()));
@@ -1167,6 +1169,7 @@ impl ScratchDir {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -1685,6 +1688,7 @@ impl EndpointSource for SwappableEndpoints {
 #[tokio::test]
 async fn probe_counts_any_http_answer_below_500_as_reachable_and_sends_no_bearer() {
     let pki = test_pki();
+    #[cfg(unix)]
     let scratch = ScratchDir::new();
     #[cfg(unix)]
     let secret = Some(SecretRef::File(scratch.file(

@@ -257,23 +257,14 @@ pub fn estimate_attachment_bytes(attachment: &v1::Attachment) -> usize {
 
 /// Strictly validates the attachments of one `TranscriptItem` against Wave 4 wire and memory caps.
 pub fn validate_transcript_attachments(attachments: &[v1::Attachment]) -> Result<(), ClientError> {
-    if attachments.len() > MAX_ATTACHMENTS_PER_ITEM {
-        return Err(ClientError::InvalidArgument(format!(
-            "transcript item has {} attachments; maximum is {MAX_ATTACHMENTS_PER_ITEM}",
-            attachments.len()
-        )));
-    }
+    check_attachment_count(attachments.len()).map_err(ClientError::InvalidArgument)?;
     akort_proto::validate_attachments(attachments)
         .map_err(|error| ClientError::InvalidArgument(error.to_string()))?;
     let mut ids = HashSet::with_capacity(attachments.len());
     let mut total_encoded_bytes = 0usize;
     for attachment in attachments {
         let encoded_bytes = attachment.encoded_len();
-        if encoded_bytes > MAX_ATTACHMENT_METADATA_BYTES {
-            return Err(ClientError::InvalidArgument(format!(
-                "attachment metadata is {encoded_bytes} bytes; maximum is {MAX_ATTACHMENT_METADATA_BYTES}"
-            )));
-        }
+        check_raw_attachment_len(encoded_bytes).map_err(ClientError::InvalidArgument)?;
         let row_bytes = estimate_attachment_bytes(attachment);
         if row_bytes > MAX_ATTACHMENT_ROW_BYTES {
             return Err(ClientError::InvalidArgument(format!(
@@ -286,11 +277,37 @@ pub fn validate_transcript_attachments(attachments: &[v1::Attachment]) -> Result
             ));
         }
         total_encoded_bytes = total_encoded_bytes.saturating_add(encoded_bytes);
-        if total_encoded_bytes > MAX_TRANSCRIPT_ATTACHMENTS_BYTES {
-            return Err(ClientError::InvalidArgument(format!(
-                "transcript attachments exceed {MAX_TRANSCRIPT_ATTACHMENTS_BYTES} encoded bytes"
-            )));
-        }
+        check_attachments_total(total_encoded_bytes).map_err(ClientError::InvalidArgument)?;
+    }
+    Ok(())
+}
+
+/// Per-attachment encoded-size cap shared by the raw wire guard and post-decode validation.
+pub(crate) fn check_raw_attachment_len(len: usize) -> Result<(), String> {
+    if len > MAX_ATTACHMENT_METADATA_BYTES {
+        return Err(format!(
+            "attachment metadata is {len} bytes; maximum is {MAX_ATTACHMENT_METADATA_BYTES}"
+        ));
+    }
+    Ok(())
+}
+
+/// Per-item attachment count cap shared by the raw wire guard and post-decode validation.
+pub(crate) fn check_attachment_count(count: usize) -> Result<(), String> {
+    if count > MAX_ATTACHMENTS_PER_ITEM {
+        return Err(format!(
+            "transcript item has {count} attachments; maximum is {MAX_ATTACHMENTS_PER_ITEM}"
+        ));
+    }
+    Ok(())
+}
+
+/// Per-item total encoded attachment cap shared by the raw wire guard and post-decode validation.
+pub(crate) fn check_attachments_total(total: usize) -> Result<(), String> {
+    if total > MAX_TRANSCRIPT_ATTACHMENTS_BYTES {
+        return Err(format!(
+            "transcript attachments exceed {MAX_TRANSCRIPT_ATTACHMENTS_BYTES} encoded bytes"
+        ));
     }
     Ok(())
 }
@@ -305,12 +322,7 @@ pub fn decode_transcript_attachments(
 
 /// Rejects oversized wire bytes before protobuf decoding, then strictly validates the decoded attachment.
 pub fn decode_attachment_proto(bytes: &[u8]) -> Result<v1::Attachment, ClientError> {
-    if bytes.len() > MAX_ATTACHMENT_METADATA_BYTES {
-        return Err(ClientError::InvalidArgument(format!(
-            "attachment metadata is {} bytes; maximum is {MAX_ATTACHMENT_METADATA_BYTES}",
-            bytes.len()
-        )));
-    }
+    check_raw_attachment_len(bytes.len()).map_err(ClientError::InvalidArgument)?;
     let attachment = v1::Attachment::decode(bytes).map_err(|error| {
         ClientError::InvalidArgument(format!("invalid attachment metadata: {error}"))
     })?;

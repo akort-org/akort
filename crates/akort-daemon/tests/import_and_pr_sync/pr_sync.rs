@@ -2206,10 +2206,15 @@ fn real_dir(dir: &TestDir) -> std::path::PathBuf {
 }
 
 fn secret_file(dir: &TestDir, name: &str, contents: &[u8], mode: u32) -> String {
-    use std::os::unix::fs::PermissionsExt;
     let path = real_dir(dir).join(name);
     std::fs::write(&path, contents).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
     path.to_str().unwrap().to_owned()
 }
 
@@ -2389,7 +2394,10 @@ async fn pr_sync_a_rejected_reference_never_echoes_the_secret() {
     );
     let target = secret_file(&dir, "target", b"ghp_symlinked_secret", 0o600);
     let link = real_dir(&dir).join("ghp_link_path");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&target, &link).unwrap();
+    #[cfg(not(unix))]
+    let _ = &target;
     let link = link.to_str().unwrap().to_owned();
     let missing = real_dir(&dir)
         .join("ghp_missing_path")

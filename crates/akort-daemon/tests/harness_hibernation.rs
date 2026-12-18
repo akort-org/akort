@@ -5427,6 +5427,7 @@ mod owner_live_release {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn h3_procfs_less_flock_instance_recovers_across_real_restart() {
         use akort_daemon::daemon::DaemonInstance;
@@ -6290,6 +6291,7 @@ mod owner_live_release {
         d2.shutdown();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn h3_dropping_hibernator_retains_process_flock_lease_while_process_alive() {
         use akort_daemon::daemon::DaemonInstance;

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use parking_lot::RwLock;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
@@ -1046,193 +1047,13 @@ struct ArtifactStreamState {
     final_seen: bool,
 }
 
-const SHA256_INITIAL_STATE: [u32; 8] = [
-    0x6a09_e667,
-    0xbb67_ae85,
-    0x3c6e_f372,
-    0xa54f_f53a,
-    0x510e_527f,
-    0x9b05_688c,
-    0x1f83_d9ab,
-    0x5be0_cd19,
-];
-
-const SHA256_K: [u32; 64] = [
-    0x428a_2f98,
-    0x7137_4491,
-    0xb5c0_fbcf,
-    0xe9b5_dba5,
-    0x3956_c25b,
-    0x59f1_11f1,
-    0x923f_82a4,
-    0xab1c_5ed5,
-    0xd807_aa98,
-    0x1283_5b01,
-    0x2431_85be,
-    0x550c_7dc3,
-    0x72be_5d74,
-    0x80de_b1fe,
-    0x9bdc_06a7,
-    0xc19b_f174,
-    0xe49b_69c1,
-    0xefbe_4786,
-    0x0fc1_9dc6,
-    0x240c_a1cc,
-    0x2de9_2c6f,
-    0x4a74_84aa,
-    0x5cb0_a9dc,
-    0x76f9_88da,
-    0x983e_5152,
-    0xa831_c66d,
-    0xb003_27c8,
-    0xbf59_7fc7,
-    0xc6e0_0bf3,
-    0xd5a7_9147,
-    0x06ca_6351,
-    0x1429_2967,
-    0x27b7_0a85,
-    0x2e1b_2138,
-    0x4d2c_6dfc,
-    0x5338_0d13,
-    0x650a_7354,
-    0x766a_0abb,
-    0x81c2_c92e,
-    0x9272_2c85,
-    0xa2bf_e8a1,
-    0xa81a_664b,
-    0xc24b_8b70,
-    0xc76c_51a3,
-    0xd192_e819,
-    0xd699_0624,
-    0xf40e_3585,
-    0x106a_a070,
-    0x19a4_c116,
-    0x1e37_6c08,
-    0x2748_774c,
-    0x34b0_bcb5,
-    0x391c_0cb3,
-    0x4ed8_aa4a,
-    0x5b9c_ca4f,
-    0x682e_6ff3,
-    0x748f_82ee,
-    0x78a5_636f,
-    0x84c8_7814,
-    0x8cc7_0208,
-    0x90be_fffa,
-    0xa450_6ceb,
-    0xbef9_a3f7,
-    0xc671_78f2,
-];
-
-struct Sha256Hasher {
-    state: [u32; 8],
-    buffer: [u8; 64],
-    buffer_len: usize,
-    total_len: u64,
-}
-
-impl Sha256Hasher {
-    fn new() -> Self {
-        Self {
-            state: SHA256_INITIAL_STATE,
-            buffer: [0; 64],
-            buffer_len: 0,
-            total_len: 0,
-        }
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        if self.buffer_len > 0 {
-            let take = (64 - self.buffer_len).min(data.len());
-            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
-            self.buffer_len += take;
-            data = &data[take..];
-            if self.buffer_len == 64 {
-                let block = self.buffer;
-                Self::compress(&mut self.state, &block);
-                self.buffer_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let mut block = [0; 64];
-            block.copy_from_slice(&data[..64]);
-            Self::compress(&mut self.state, &block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buffer[..data.len()].copy_from_slice(data);
-            self.buffer_len = data.len();
-        }
-    }
-
-    fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.update(&[0x80]);
-        while self.buffer_len != 56 {
-            self.update(&[0]);
-        }
-        self.update(&bit_len.to_be_bytes());
-        let mut digest = [0; 32];
-        for (i, word) in self.state.iter().enumerate() {
-            digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        digest
-    }
-
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (i, slot) in w.iter_mut().take(16).enumerate() {
-            let base = i * 4;
-            *slot = u32::from_be_bytes([
-                block[base],
-                block[base + 1],
-                block[base + 2],
-                block[base + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *slot = slot.wrapping_add(value);
-        }
-    }
-}
-
 struct VerifiedArtifactStream {
     inner: Option<tonic::Streaming<v1::ArtifactChunk>>,
     expected_sha256: String,
     max_chunk_bytes: usize,
     max_total_bytes: u64,
     state: ArtifactStreamState,
-    hasher: Sha256Hasher,
+    hasher: Sha256,
     pending_final: Option<v1::ArtifactChunk>,
     terminated: bool,
 }
@@ -1275,8 +1096,7 @@ impl Stream for VerifiedArtifactStream {
                     }
                     Poll::Ready(None) => {
                         self.terminate();
-                        let hasher = std::mem::replace(&mut self.hasher, Sha256Hasher::new());
-                        let actual = hex_lower(&hasher.finalize());
+                        let actual = hex_lower(&std::mem::take(&mut self.hasher).finalize());
                         if actual != final_chunk.sha256
                             || (!self.expected_sha256.is_empty() && actual != self.expected_sha256)
                         {
@@ -1336,6 +1156,279 @@ impl Stream for VerifiedArtifactStream {
             }
         }
     }
+}
+
+/// `ListTranscriptResponse.rows` (proto/akort/v1/mission.proto).
+const LIST_TRANSCRIPT_ROWS_FIELD: u64 = 1;
+/// `TranscriptItem.attachments` (proto/akort/v1/mission.proto).
+const TRANSCRIPT_ITEM_ATTACHMENTS_FIELD: u64 = 14;
+/// `ServerFrame.delta` (proto/akort/v1/events.proto); no other `ServerFrame` path carries a `TranscriptItem`.
+const SERVER_FRAME_DELTA_FIELD: u64 = 2;
+/// `DeltaFrame.event` (proto/akort/v1/events.proto).
+const DELTA_FRAME_EVENT_FIELD: u64 = 4;
+/// `Event.transcript_item` (proto/akort/v1/events.proto).
+const EVENT_TRANSCRIPT_ITEM_FIELD: u64 = 7;
+const MAX_PROTO_FIELD_NUMBER: u64 = (1 << 29) - 1;
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let mut value = 0u64;
+    for shift in 0..10 {
+        let byte = *buf
+            .get(*pos)
+            .ok_or_else(|| "malformed protobuf: truncated varint".to_owned())?;
+        *pos += 1;
+        if shift == 9 && byte > 1 {
+            return Err("malformed protobuf: varint overflows 64 bits".into());
+        }
+        value |= u64::from(byte & 0x7f) << (7 * shift);
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err("malformed protobuf: varint overflows 64 bits".into())
+}
+
+fn skip_bytes(buf: &[u8], pos: &mut usize, len: u64) -> Result<(), String> {
+    let end = usize::try_from(len)
+        .ok()
+        .and_then(|len| pos.checked_add(len))
+        .filter(|end| *end <= buf.len())
+        .ok_or_else(|| "malformed protobuf: truncated field".to_owned())?;
+    *pos = end;
+    Ok(())
+}
+
+/// Walks one message's fields without allocating, handing each length-delimited payload to `on_bytes`.
+/// Groups and reserved wire types are refused: nothing in `akort.v1` uses them.
+fn for_each_len_field(
+    buf: &[u8],
+    mut on_bytes: impl FnMut(u64, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut pos = 0;
+    while pos < buf.len() {
+        let key = read_varint(buf, &mut pos)?;
+        let field = key >> 3;
+        if field == 0 || field > MAX_PROTO_FIELD_NUMBER {
+            return Err(format!("malformed protobuf: invalid field number {field}"));
+        }
+        match key & 0x7 {
+            0 => {
+                read_varint(buf, &mut pos)?;
+            }
+            1 => skip_bytes(buf, &mut pos, 8)?,
+            2 => {
+                let len = read_varint(buf, &mut pos)?;
+                let start = pos;
+                skip_bytes(buf, &mut pos, len)?;
+                on_bytes(field, &buf[start..pos])?;
+            }
+            5 => skip_bytes(buf, &mut pos, 4)?,
+            wire_type => {
+                return Err(format!(
+                    "malformed protobuf: unsupported wire type {wire_type}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Raw attachment tally for one decoded `TranscriptItem`, across every wire occurrence prost merges into it.
+#[derive(Default)]
+struct RawAttachmentTally {
+    count: usize,
+    total_bytes: usize,
+}
+
+impl RawAttachmentTally {
+    fn scan_item(&mut self, item: &[u8]) -> Result<(), String> {
+        for_each_len_field(item, |field, attachment| {
+            if field != TRANSCRIPT_ITEM_ATTACHMENTS_FIELD {
+                return Ok(());
+            }
+            crate::sync::check_raw_attachment_len(attachment.len())?;
+            self.count += 1;
+            crate::sync::check_attachment_count(self.count)?;
+            self.total_bytes = self.total_bytes.saturating_add(attachment.len());
+            crate::sync::check_attachments_total(self.total_bytes)
+        })
+    }
+}
+
+/// Raw caps for `ListTranscriptResponse`: each `rows` entry decodes to its own item.
+fn guard_list_transcript_response(buf: &[u8]) -> Result<(), String> {
+    for_each_len_field(buf, |field, row| {
+        if field == LIST_TRANSCRIPT_ROWS_FIELD {
+            RawAttachmentTally::default().scan_item(row)?;
+        }
+        Ok(())
+    })
+}
+
+/// Raw caps for `ServerFrame`: repeated `delta`/`event`/`transcript_item` occurrences merge into one item.
+fn guard_server_frame(buf: &[u8]) -> Result<(), String> {
+    let mut tally = RawAttachmentTally::default();
+    for_each_len_field(buf, |field, delta| {
+        if field != SERVER_FRAME_DELTA_FIELD {
+            return Ok(());
+        }
+        for_each_len_field(delta, |field, event| {
+            if field != DELTA_FRAME_EVENT_FIELD {
+                return Ok(());
+            }
+            for_each_len_field(event, |field, item| {
+                if field == EVENT_TRANSCRIPT_ITEM_FIELD {
+                    tally.scan_item(item)?;
+                }
+                Ok(())
+            })
+        })
+    })
+}
+
+type RawGuard = fn(&[u8]) -> Result<(), String>;
+
+/// Prost codec that runs a raw wire guard over each message before decoding it, since decoding drops
+/// unknown fields and merges repeated ones, hiding wire bloat from post-decode size checks.
+struct TranscriptGuardCodec<E, D> {
+    guard: RawGuard,
+    _types: std::marker::PhantomData<fn() -> (E, D)>,
+}
+
+impl<E, D> TranscriptGuardCodec<E, D> {
+    fn new(guard: RawGuard) -> Self {
+        Self {
+            guard,
+            _types: std::marker::PhantomData,
+        }
+    }
+}
+
+struct GuardEncoder<E>(std::marker::PhantomData<fn() -> E>);
+
+impl<E: prost::Message> tonic::codec::Encoder for GuardEncoder<E> {
+    type Item = E;
+    type Error = tonic::Status;
+
+    fn encode(
+        &mut self,
+        item: E,
+        dst: &mut tonic::codec::EncodeBuf<'_>,
+    ) -> Result<(), tonic::Status> {
+        item.encode(dst)
+            .map_err(|error| tonic::Status::internal(error.to_string()))
+    }
+}
+
+struct GuardDecoder<D> {
+    guard: RawGuard,
+    _type: std::marker::PhantomData<fn() -> D>,
+}
+
+impl<D: prost::Message + Default> tonic::codec::Decoder for GuardDecoder<D> {
+    type Item = D;
+    type Error = tonic::Status;
+
+    fn decode(
+        &mut self,
+        src: &mut tonic::codec::DecodeBuf<'_>,
+    ) -> Result<Option<D>, tonic::Status> {
+        use prost::bytes::Buf;
+        let decoded = if src.chunk().len() == src.remaining() {
+            (self.guard)(src.chunk()).map_err(tonic::Status::invalid_argument)?;
+            D::decode(src)
+        } else {
+            let bytes = src.copy_to_bytes(src.remaining());
+            (self.guard)(&bytes).map_err(tonic::Status::invalid_argument)?;
+            D::decode(bytes)
+        };
+        decoded
+            .map(Some)
+            .map_err(|error| tonic::Status::internal(error.to_string()))
+    }
+}
+
+impl<E, D> tonic::codec::Codec for TranscriptGuardCodec<E, D>
+where
+    E: prost::Message + Send + 'static,
+    D: prost::Message + Default + Send + 'static,
+{
+    type Encode = E;
+    type Decode = D;
+    type Encoder = GuardEncoder<E>;
+    type Decoder = GuardDecoder<D>;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        GuardEncoder(std::marker::PhantomData)
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        GuardDecoder {
+            guard: self.guard,
+            _type: std::marker::PhantomData,
+        }
+    }
+}
+
+async fn ready_grpc(channel: Channel) -> Result<tonic::client::Grpc<Channel>, tonic::Status> {
+    let mut grpc = tonic::client::Grpc::new(channel);
+    grpc.ready()
+        .await
+        .map_err(|error| tonic::Status::unknown(format!("Service was not ready: {error}")))?;
+    Ok(grpc)
+}
+
+/// `MissionService` stub whose `list_transcript` guards raw attachment bytes before decoding.
+struct GuardedTranscriptClient(Channel);
+
+impl GuardedTranscriptClient {
+    async fn list_transcript(
+        &mut self,
+        mut request: tonic::Request<v1::ListTranscriptRequest>,
+    ) -> Result<tonic::Response<v1::ListTranscriptResponse>, tonic::Status> {
+        let mut grpc = ready_grpc(self.0.clone()).await?;
+        request.extensions_mut().insert(tonic::GrpcMethod::new(
+            "akort.v1.MissionService",
+            "ListTranscript",
+        ));
+        grpc.unary(
+            request,
+            tonic::codegen::http::uri::PathAndQuery::from_static(
+                "/akort.v1.MissionService/ListTranscript",
+            ),
+            TranscriptGuardCodec::new(guard_list_transcript_response),
+        )
+        .await
+    }
+}
+
+async fn guarded_sync_events(
+    channel: Channel,
+    mut request: tonic::Request<impl Stream<Item = v1::ClientFrame> + Send + 'static>,
+) -> Result<tonic::Response<tonic::Streaming<v1::ServerFrame>>, tonic::Status> {
+    let mut grpc = ready_grpc(channel).await?;
+    request.extensions_mut().insert(tonic::GrpcMethod::new(
+        "akort.v1.EventStreamService",
+        "SyncEvents",
+    ));
+    grpc.streaming(
+        request,
+        tonic::codegen::http::uri::PathAndQuery::from_static(
+            "/akort.v1.EventStreamService/SyncEvents",
+        ),
+        TranscriptGuardCodec::new(guard_server_frame),
+    )
+    .await
+}
+
+/// Picks the generated stub, or the guarded one for RPCs whose responses carry transcript attachments.
+macro_rules! unary_stub {
+    (list_transcript, $module:ident :: $client:ident, $channel:expr) => {
+        GuardedTranscriptClient($channel)
+    };
+    ($method:ident, $module:ident :: $client:ident, $channel:expr) => {
+        v1::$module::$client::new($channel)
+    };
 }
 
 pub(crate) type ChallengeIssuer =
@@ -1596,7 +1689,7 @@ impl GrpcTransport {
         let channel = self.channel.clone();
         let auth = self.auth.clone();
         let refused = self.pairing_only;
-        let mut hasher = Sha256Hasher::new();
+        let mut hasher = Sha256::new();
         hasher.update(retained_prefix);
         Box::pin(async move {
             if refused {
@@ -1757,7 +1850,7 @@ macro_rules! impl_grpc_client {
         impl AkortClient for GrpcTransport {
             $($(
                 fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
-                    let mut stub = v1::$module::$client::new(self.channel.clone());
+                    let mut stub = unary_stub!($method, $module::$client, self.channel.clone());
                     let auth = self.auth.clone();
                     let refused = self.pairing_only;
                     Box::pin(async move {
@@ -1799,8 +1892,7 @@ macro_rules! impl_grpc_client {
             )*)*
 
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
-                let mut stub =
-                    v1::event_stream_service_client::EventStreamServiceClient::new(self.channel.clone());
+                let channel = self.channel.clone();
                 let auth = self.auth.clone();
                 let refused = self.pairing_only;
                 let stream_generation = self.mesh.as_ref().and_then(MeshLink::current).map(|(g, _)| g);
@@ -1826,8 +1918,7 @@ macro_rules! impl_grpc_client {
                         None => (outbound, None),
                     };
                     let (request, _) = attach_auth(auth.as_ref(), outbound)?;
-                    let inbound = stub
-                        .sync_events(request)
+                    let inbound = guarded_sync_events(channel, request)
                         .await
                         .map_err(status_error)?
                         .into_inner()
@@ -2683,24 +2774,6 @@ mod tests {
             }
         }
 
-        #[test]
-        fn sha256_hasher_matches_akort_mesh_canon_sha256() {
-            for len in [0usize, 1, 55, 56, 63, 64, 65, 128, 2000] {
-                let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
-                let expected = akort_mesh::canon::sha256(&data);
-                let mut hasher = Sha256Hasher::new();
-                hasher.update(&data);
-                assert_eq!(hasher.finalize(), expected, "single update len {len}");
-
-                let mut split = Sha256Hasher::new();
-                let step = len.max(1) / 3 + 1;
-                for part in data.chunks(step) {
-                    split.update(part);
-                }
-                assert_eq!(split.finalize(), expected, "split update len {len}");
-            }
-        }
-
         #[tokio::test]
         async fn corrupted_payload_with_matching_header_fails_closed_in_stream_and_bytes() {
             let whole = b"the real payload bytes";
@@ -2984,6 +3057,437 @@ mod tests {
                 "{error:?}"
             );
             server.shutdown().await;
+        }
+    }
+
+    mod transcript_guard {
+        use std::convert::Infallible;
+
+        use prost::Message;
+        use prost::bytes::{Buf, BufMut};
+        use prost::encoding::{WireType, encode_key, encode_varint};
+        use tonic::codegen::{BoxFuture, Service, http};
+
+        use super::*;
+        use crate::sync::{
+            MAX_ATTACHMENT_METADATA_BYTES, MAX_ATTACHMENTS_PER_ITEM,
+            MAX_TRANSCRIPT_ATTACHMENTS_BYTES, decode_attachment_proto,
+            validate_transcript_attachments,
+        };
+
+        struct RawCodec;
+        struct RawEncoder;
+        struct RawDecoder;
+
+        impl tonic::codec::Encoder for RawEncoder {
+            type Item = Vec<u8>;
+            type Error = tonic::Status;
+
+            fn encode(
+                &mut self,
+                item: Vec<u8>,
+                dst: &mut tonic::codec::EncodeBuf<'_>,
+            ) -> Result<(), tonic::Status> {
+                dst.put_slice(&item);
+                Ok(())
+            }
+        }
+
+        impl tonic::codec::Decoder for RawDecoder {
+            type Item = Vec<u8>;
+            type Error = tonic::Status;
+
+            fn decode(
+                &mut self,
+                src: &mut tonic::codec::DecodeBuf<'_>,
+            ) -> Result<Option<Vec<u8>>, tonic::Status> {
+                Ok(Some(src.copy_to_bytes(src.remaining()).to_vec()))
+            }
+        }
+
+        impl tonic::codec::Codec for RawCodec {
+            type Encode = Vec<u8>;
+            type Decode = Vec<u8>;
+            type Encoder = RawEncoder;
+            type Decoder = RawDecoder;
+
+            fn encoder(&mut self) -> RawEncoder {
+                RawEncoder
+            }
+
+            fn decoder(&mut self) -> RawDecoder {
+                RawDecoder
+            }
+        }
+
+        /// Replays fixed wire bytes, so tests can send what a generated server would never encode.
+        #[derive(Clone)]
+        struct Replay(Arc<Vec<Vec<u8>>>);
+
+        impl tonic::server::UnaryService<Vec<u8>> for Replay {
+            type Response = Vec<u8>;
+            type Future = BoxFuture<tonic::Response<Vec<u8>>, tonic::Status>;
+
+            fn call(&mut self, _: tonic::Request<Vec<u8>>) -> Self::Future {
+                let body = self.0[0].clone();
+                Box::pin(async move { Ok(tonic::Response::new(body)) })
+            }
+        }
+
+        impl tonic::server::StreamingService<Vec<u8>> for Replay {
+            type Response = Vec<u8>;
+            type ResponseStream =
+                tokio_stream::Iter<std::vec::IntoIter<Result<Vec<u8>, tonic::Status>>>;
+            type Future = BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+
+            fn call(&mut self, _: tonic::Request<tonic::Streaming<Vec<u8>>>) -> Self::Future {
+                let frames: Vec<_> = self.0.iter().cloned().map(Ok).collect();
+                Box::pin(async move { Ok(tonic::Response::new(tokio_stream::iter(frames))) })
+            }
+        }
+
+        #[derive(Clone)]
+        struct RawServer<const STREAMING: bool>(Replay);
+
+        impl tonic::server::NamedService for RawServer<false> {
+            const NAME: &'static str = "akort.v1.MissionService";
+        }
+
+        impl tonic::server::NamedService for RawServer<true> {
+            const NAME: &'static str = "akort.v1.EventStreamService";
+        }
+
+        impl<const STREAMING: bool> Service<http::Request<tonic::body::Body>> for RawServer<STREAMING> {
+            type Response = http::Response<tonic::body::Body>;
+            type Error = Infallible;
+            type Future = BoxFuture<Self::Response, Infallible>;
+
+            fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+                let replay = self.0.clone();
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(RawCodec);
+                    Ok(if STREAMING {
+                        grpc.streaming(replay, request).await
+                    } else {
+                        grpc.unary(replay, request).await
+                    })
+                })
+            }
+        }
+
+        struct RawTestServer {
+            transport: GrpcTransport,
+            tasks: [tokio::task::JoinHandle<()>; 2],
+        }
+
+        impl Drop for RawTestServer {
+            fn drop(&mut self) {
+                for task in &self.tasks {
+                    task.abort();
+                }
+            }
+        }
+
+        async fn serve<const STREAMING: bool>(frames: Vec<Vec<u8>>) -> RawTestServer
+        where
+            RawServer<STREAMING>: tonic::server::NamedService,
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let (conn_tx, conn_rx) =
+                mpsc::channel::<Result<tokio::net::TcpStream, std::io::Error>>(8);
+            let accept = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    if conn_tx.send(Ok(stream)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let service = RawServer::<STREAMING>(Replay(Arc::new(frames)));
+            let server = tokio::spawn(async move {
+                let _ = tonic::transport::Server::builder()
+                    .add_service(service)
+                    .serve_with_incoming(ReceiverStream::new(conn_rx))
+                    .await;
+            });
+            let transport = GrpcTransport::connect_with_auth(&format!("http://{addr}"), None)
+                .await
+                .expect("connect");
+            RawTestServer {
+                transport,
+                tasks: [accept, server],
+            }
+        }
+
+        fn len_field(field: u32, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            encode_key(field, WireType::LengthDelimited, &mut out);
+            encode_varint(payload.len() as u64, &mut out);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn attachment(id: &str) -> v1::Attachment {
+            v1::Attachment {
+                id: id.into(),
+                media_type: "image/png".into(),
+                byte_size: 12,
+                sha256: "a".repeat(64),
+                name: "shot.png".into(),
+                width: Some(10),
+                height: Some(20),
+                artifact: Some(v1::Ref {
+                    kind: "artifact".into(),
+                    id: format!("artifact-{id}"),
+                    revision: 1,
+                    environment_id: "env-a".into(),
+                }),
+            }
+        }
+
+        fn max_attachment(id: &str) -> Vec<u8> {
+            let mut spec = attachment(id);
+            while spec.encoded_len() < MAX_ATTACHMENT_METADATA_BYTES {
+                spec.name.push('n');
+            }
+            let encoded = spec.encode_to_vec();
+            assert_eq!(encoded.len(), MAX_ATTACHMENT_METADATA_BYTES);
+            encoded
+        }
+
+        /// A canonical attachment plus an unknown field 15 that prost silently drops on decode.
+        fn bloated_attachment(id: &str, unknown_bytes: usize) -> Vec<u8> {
+            let mut raw = attachment(id).encode_to_vec();
+            raw.extend(len_field(15, &vec![0xAB; unknown_bytes]));
+            raw
+        }
+
+        fn item(attachments: &[Vec<u8>]) -> Vec<u8> {
+            attachments
+                .iter()
+                .flat_map(|raw| len_field(TRANSCRIPT_ITEM_ATTACHMENTS_FIELD as u32, raw))
+                .collect()
+        }
+
+        fn list_response(items: &[Vec<u8>]) -> Vec<u8> {
+            items
+                .iter()
+                .flat_map(|item| len_field(LIST_TRANSCRIPT_ROWS_FIELD as u32, item))
+                .collect()
+        }
+
+        fn delta_frame(items: &[Vec<u8>]) -> Vec<u8> {
+            let event: Vec<u8> = items
+                .iter()
+                .flat_map(|item| len_field(EVENT_TRANSCRIPT_ITEM_FIELD as u32, item))
+                .collect();
+            len_field(
+                SERVER_FRAME_DELTA_FIELD as u32,
+                &len_field(DELTA_FRAME_EVENT_FIELD as u32, &event),
+            )
+        }
+
+        fn attachments(count: usize) -> Vec<Vec<u8>> {
+            (0..count)
+                .map(|i| attachment(&format!("att-{i}")).encode_to_vec())
+                .collect()
+        }
+
+        fn assert_rejected(result: Result<(), String>, fragment: &str) {
+            let error = result.expect_err("raw guard must reject");
+            assert!(error.contains(fragment), "{error}");
+        }
+
+        fn assert_invalid_argument(error: &ClientError, fragment: &str) {
+            assert!(
+                matches!(error, ClientError::InvalidArgument(message) if message.contains(fragment)),
+                "{error:?}"
+            );
+        }
+
+        #[test]
+        fn unknown_field_bloat_slips_past_prost_and_post_decode_checks() {
+            let raw = bloated_attachment("att-0", 4_000);
+            assert!(raw.len() > 4_000);
+            let decoded = v1::Attachment::decode(raw.as_slice()).expect("prost drops unknown");
+            assert_eq!(decoded, attachment("att-0"));
+            let row =
+                v1::TranscriptItem::decode(item(std::slice::from_ref(&raw)).as_slice()).unwrap();
+            assert!(validate_transcript_attachments(&row.attachments).is_ok());
+
+            let refused = decode_attachment_proto(&raw).expect_err("raw cap");
+            assert_invalid_argument(&refused, "maximum is 1024");
+            let expected = format!(
+                "attachment metadata is {} bytes; maximum is 1024",
+                raw.len()
+            );
+            assert_rejected(
+                guard_list_transcript_response(&list_response(&[item(std::slice::from_ref(&raw))])),
+                &expected,
+            );
+            assert_rejected(guard_server_frame(&delta_frame(&[item(&[raw])])), &expected);
+        }
+
+        #[tokio::test]
+        async fn list_transcript_rejects_raw_attachment_bloat_before_decode() {
+            let body = list_response(&[item(&[bloated_attachment("att-0", 4_000)])]);
+            let server = serve::<false>(vec![body]).await;
+            let error = server
+                .transport
+                .list_transcript(Default::default())
+                .await
+                .expect_err("bloated attachment must fail closed");
+            assert_invalid_argument(&error, "maximum is 1024");
+        }
+
+        #[tokio::test]
+        async fn sync_events_rejects_raw_attachment_bloat_before_decode() {
+            let frame = delta_frame(&[item(&[bloated_attachment("att-0", 4_000)])]);
+            let server = serve::<true>(vec![frame]).await;
+            let (_outbound, rx) = mpsc::channel(1);
+            let mut inbound = server
+                .transport
+                .sync_events(ReceiverStream::new(rx))
+                .await
+                .expect("stream opens");
+            let error = inbound
+                .next()
+                .await
+                .expect("an item")
+                .expect_err("bloated attachment must fail closed");
+            assert_invalid_argument(&error, "maximum is 1024");
+        }
+
+        #[tokio::test]
+        async fn canonical_attachments_at_the_exact_caps_pass_both_paths() {
+            let full: Vec<Vec<u8>> = (0..MAX_ATTACHMENTS_PER_ITEM)
+                .map(|i| max_attachment(&format!("att-{i}")))
+                .collect();
+            let total: usize = full.iter().map(Vec::len).sum();
+            assert_eq!(total, MAX_TRANSCRIPT_ATTACHMENTS_BYTES);
+
+            let server = serve::<false>(vec![list_response(&[item(&full), item(&full)])]).await;
+            let response = server
+                .transport
+                .list_transcript(Default::default())
+                .await
+                .expect("canonical rows pass");
+            assert_eq!(response.rows.len(), 2);
+            for row in &response.rows {
+                assert_eq!(row.attachments.len(), MAX_ATTACHMENTS_PER_ITEM);
+                assert!(validate_transcript_attachments(&row.attachments).is_ok());
+            }
+
+            let server = serve::<true>(vec![delta_frame(&[item(&full)])]).await;
+            let (_outbound, rx) = mpsc::channel(1);
+            let mut inbound = server
+                .transport
+                .sync_events(ReceiverStream::new(rx))
+                .await
+                .expect("stream opens");
+            let frame = inbound
+                .next()
+                .await
+                .expect("a frame")
+                .expect("frame passes");
+            let Some(v1::server_frame::Frame::Delta(delta)) = frame.frame else {
+                panic!("expected delta");
+            };
+            let Some(v1::event::Change::TranscriptItem(row)) = delta.event.unwrap().change else {
+                panic!("expected transcript item");
+            };
+            assert_eq!(row.attachments.len(), MAX_ATTACHMENTS_PER_ITEM);
+        }
+
+        #[test]
+        fn raw_guards_enforce_count_and_total_boundaries() {
+            let too_many = item(&attachments(MAX_ATTACHMENTS_PER_ITEM + 1));
+            let count = "transcript item has 17 attachments; maximum is 16";
+            assert_rejected(
+                guard_list_transcript_response(&list_response(std::slice::from_ref(&too_many))),
+                count,
+            );
+            assert_rejected(guard_server_frame(&delta_frame(&[too_many])), count);
+
+            let mut over_total: Vec<Vec<u8>> = (0..MAX_ATTACHMENTS_PER_ITEM)
+                .map(|i| max_attachment(&format!("att-{i}")))
+                .collect();
+            over_total[0].push(0);
+            let total: usize = over_total.iter().map(Vec::len).sum();
+            assert_eq!(total, MAX_TRANSCRIPT_ATTACHMENTS_BYTES + 1);
+            let one_byte_over = "attachment metadata is 1025 bytes; maximum is 1024";
+            assert_rejected(
+                guard_list_transcript_response(&list_response(&[item(&over_total)])),
+                one_byte_over,
+            );
+            assert_rejected(
+                guard_server_frame(&delta_frame(&[item(&over_total)])),
+                one_byte_over,
+            );
+        }
+
+        #[test]
+        fn server_frame_tally_spans_every_occurrence_prost_merges() {
+            let half = item(&attachments(9));
+            let split = delta_frame(&[half.clone(), half.clone()]);
+            let merged = v1::ServerFrame::decode(split.as_slice()).unwrap();
+            let Some(v1::server_frame::Frame::Delta(delta)) = merged.frame else {
+                panic!("expected delta");
+            };
+            let Some(v1::event::Change::TranscriptItem(row)) = delta.event.unwrap().change else {
+                panic!("expected transcript item");
+            };
+            assert_eq!(
+                row.attachments.len(),
+                18,
+                "prost merges repeated transcript_item"
+            );
+            assert_rejected(guard_server_frame(&split), "17 attachments");
+
+            let across_deltas = [
+                delta_frame(std::slice::from_ref(&half)),
+                delta_frame(&[half]),
+            ]
+            .concat();
+            assert_rejected(guard_server_frame(&across_deltas), "17 attachments");
+
+            let fits = item(&attachments(8));
+            assert!(guard_server_frame(&delta_frame(&[fits.clone(), fits.clone()])).is_ok());
+            let rows = list_response(&[item(&attachments(9)), item(&attachments(9))]);
+            assert!(
+                guard_list_transcript_response(&rows).is_ok(),
+                "rows are separate items"
+            );
+        }
+
+        #[test]
+        fn raw_guards_reject_malformed_wire_without_panicking() {
+            for (wire, fragment) in [
+                (vec![0x12, 0x05, 0x01], "truncated field"),
+                (vec![0x12], "truncated varint"),
+                (
+                    vec![
+                        0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+                    ],
+                    "overflows",
+                ),
+                (vec![0x0b], "wire type 3"),
+                (vec![0x0c], "wire type 4"),
+                (vec![0x02, 0x00], "field number 0"),
+                (vec![0x12, 0xff, 0xff, 0xff, 0xff, 0x0f], "truncated field"),
+            ] {
+                assert_rejected(guard_server_frame(&wire), fragment);
+                assert_rejected(guard_list_transcript_response(&wire), fragment);
+            }
+            let nested = delta_frame(&[vec![0x72, 0x03, 0x00]]);
+            assert_rejected(guard_server_frame(&nested), "truncated field");
+            assert!(guard_server_frame(&[0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0x15, 0, 0, 0, 0]).is_ok());
         }
     }
 

@@ -1027,8 +1027,6 @@ pub fn spawn(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
     use crate::DaemonConfig;
     use crate::error::DaemonError;
@@ -1051,7 +1049,11 @@ mod tests {
         fn token_file(&self, contents: &str) -> String {
             let path = self.0.join("token");
             std::fs::write(&path, contents).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
             path.to_str().unwrap().to_owned()
         }
     }

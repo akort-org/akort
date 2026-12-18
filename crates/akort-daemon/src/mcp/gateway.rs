@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::future::Future;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::authz::ActorKind;
+#[cfg(unix)]
 use crate::containment::ensure_agent_socket_dir;
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::DaemonError;
@@ -1041,6 +1043,8 @@ pub async fn serve_mcp_tcp_with_shutdown(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     struct Harness {

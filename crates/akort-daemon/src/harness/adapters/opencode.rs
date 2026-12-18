@@ -690,8 +690,12 @@ fn write_durably(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), PoolError> 
     let mut file = options.open(&temp).map_err(fail)?;
     file.write_all(bytes).map_err(fail)?;
     file.sync_all().map_err(fail)?;
+    drop(file);
+    #[cfg(not(windows))]
     std::fs::rename(&temp, dir.join(name)).map_err(fail)?;
-    // Windows cannot open a directory as a file; NTFS rename durability needs no directory sync.
+    // std's rename omits MOVEFILE_WRITE_THROUGH, so the replace could be lost on power failure.
+    #[cfg(windows)]
+    crate::ipc::move_replace(&temp, &dir.join(name)).map_err(fail)?;
     #[cfg(unix)]
     std::fs::File::open(dir)
         .and_then(|dir| dir.sync_all())
@@ -2449,5 +2453,25 @@ mod tests {
             slot.apply_from(0, "session.execution.succeeded", &json!({}))
                 .is_none()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_durably_replaces_an_existing_file() {
+        let dir = std::env::temp_dir().join(format!("akort-oc-durable-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        write_durably(&dir, "state.json", b"first").expect("first write");
+        write_durably(&dir, "state.json", b"second").expect("replacing write");
+        assert_eq!(
+            std::fs::read(dir.join("state.json")).expect("read"),
+            b"second"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("list")
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }

@@ -17,15 +17,8 @@ use crate::process::cgroup::ProcsFd;
 #[cfg(unix)]
 pub type OwnedHandle = std::os::fd::OwnedFd;
 #[cfg(not(unix))]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct OwnedHandle(());
-
-#[cfg(not(unix))]
-impl Default for OwnedHandle {
-    fn default() -> Self {
-        Self(())
-    }
-}
 
 pub const DEFAULT_BWRAP_BINARY: &str = "/usr/bin/bwrap";
 pub const ENV_AGENT_ID: &str = "AKORT_AGENT_ID";
@@ -37,11 +30,17 @@ pub const ENV_AGENT_TOKEN: &str = "AKORT_AGENT_TOKEN";
 /// Loopback port the in-sandbox egress forwarder listens on; the netns is private so it is constant.
 pub const EGRESS_FORWARDER_PORT: u16 = 3128;
 // Child-local fd numbers: every other daemon fd is swept, these are remapped in `pre_exec`.
+#[cfg(target_os = "linux")]
 const TOKEN_CHILD_FD: i32 = 3;
+#[cfg(target_os = "linux")]
 const STATUS_CHILD_FD: i32 = 4;
+#[cfg(target_os = "linux")]
 const FORWARDER_READY_READ_CHILD_FD: i32 = 5;
+#[cfg(target_os = "linux")]
 const FORWARDER_READY_WRITE_CHILD_FD: i32 = 6;
+#[cfg(target_os = "linux")]
 const SECCOMP_CHILD_FD: i32 = 7;
+#[cfg(target_os = "linux")]
 const SCOPE_JOIN_CHILD_FD: i32 = 8;
 /// The one slot an inherited fd is handed in at; the trampoline never names an fd above 9 (dash rejects them).
 const INHERITED_CHILD_FD: i32 = 9;
@@ -234,6 +233,7 @@ pub enum JoinOutcome {
 /// the launch records for its caller. One per launch attempt.
 #[derive(Clone)]
 pub struct ScopeJoin {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     procs: Arc<ProcsFd>,
     outcome: Arc<OnceLock<JoinOutcome>>,
 }
@@ -454,7 +454,7 @@ impl ContainedChild {
         use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
         if let Some(handle) = self.child.raw_handle() {
             // SAFETY: `handle` is the live process handle tokio owns for this child; neither call closes it.
-            if unsafe { TerminateProcess(handle as _, 1) } == 0 {
+            if unsafe { TerminateProcess(handle as _, WINDOWS_TERMINATE_EXIT_CODE) } == 0 {
                 let error = std::io::Error::last_os_error();
                 // SAFETY: as above; a zero timeout only polls whether the process has already exited.
                 if unsafe { WaitForSingleObject(handle as _, 0) } != WAIT_OBJECT_0 {
@@ -479,6 +479,10 @@ fn windows_group_kill_unsupported() -> ContainmentError {
         reason: "process-group termination is unsupported on Windows without a Job Object; terminated direct child process only".into(),
     }
 }
+
+/// Exit code `TerminateProcess` gives the direct child when a Job Object is unavailable.
+#[cfg(windows)]
+const WINDOWS_TERMINATE_EXIT_CODE: u32 = 1;
 
 /// A spawned launch the program has not exec'd in yet; dropping it unreleased kills and reaps the launch.
 pub struct PendingLaunch {
@@ -825,6 +829,7 @@ fn daemon_state_dir_of(
         .ok_or_else(layout_error)
 }
 
+#[cfg(target_os = "linux")]
 fn reject_state_dir_overlap(
     mount_canon: &Path,
     state_dir_canon: &Path,
@@ -857,6 +862,7 @@ pub(crate) enum DirChainMode {
 }
 
 impl DirChainMode {
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn creates(self) -> bool {
         matches!(self, Self::CreatePrivate | Self::CreateStrictPrivate)
     }
@@ -890,6 +896,7 @@ impl From<UnsafeDir> for ContainmentError {
 /// Either an I/O failure walking the chain or a level that fails its mode's checks.
 #[derive(Debug)]
 pub(crate) enum DirChainError {
+    #[cfg_attr(not(unix), allow(dead_code))]
     Io(std::io::Error),
     Unsafe(UnsafeDir),
 }
@@ -1107,14 +1114,19 @@ fn is_unix_socket(_path: &Path) -> bool {
 
 struct ValidatedPaths {
     worktree: PathBuf,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ro_paths: Vec<PathBuf>,
     /// Shared writable dirs, bound before the read-only paths.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     allowed_rw_paths: Vec<PathBuf>,
     /// Agent-home writable dirs inside the state dir, bound after the worktree.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     rw_paths: Vec<PathBuf>,
     mcp_sock_path: Option<PathBuf>,
     egress_sock_path: Option<PathBuf>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     forwarder_bridge: Option<PathBuf>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     state_dir: PathBuf,
 }
 
@@ -3544,6 +3556,10 @@ mod local_trust_policy_tests {
         )
         .expect("launch");
         let mut child = launched.ready_async().await.expect("ready");
+        assert!(
+            matches!(child.child.try_wait(), Ok(None)),
+            "child must be live before kill"
+        );
         let error = child
             .try_kill_process_group()
             .expect_err("group teardown is unavailable on Windows");
@@ -3551,12 +3567,11 @@ mod local_trust_policy_tests {
             matches!(&error, ContainmentError::ContainmentUnavailable { reason } if reason.contains("Windows") && reason.contains("Job Object")),
             "{error}"
         );
-        let exited =
-            tokio::time::timeout(std::time::Duration::from_secs(5), child.child.wait()).await;
-        assert!(
-            matches!(exited, Ok(Ok(_))),
-            "the live child exited: {exited:?}"
-        );
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.child.wait())
+            .await
+            .expect("the live child exited within 5 s")
+            .expect("wait");
+        assert_eq!(status.code(), Some(WINDOWS_TERMINATE_EXIT_CODE as i32));
         let _ = std::fs::remove_dir_all(root);
     }
 

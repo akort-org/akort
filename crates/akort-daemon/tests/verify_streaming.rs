@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 use akort_daemon::AkortDaemon;
 use akort_daemon::fixture::ids;
 use akort_daemon::plan_engine::verify::{
-    AttemptOutcome, AttemptSpec, DiffBudget, DiffCounts, PathScope, StopAt, VerifyCommand,
-    VerifyConfig, manifest_path, read_manifest_counts, run_attempt, run_one, scan_patch_stats,
-    settle_attempt, sweep_orphans,
+    AttemptOutcome, AttemptSpec, DiffCounts, PathScope, StopAt, VerifyConfig, manifest_path,
+    read_manifest_counts, run_attempt, run_one, scan_patch_stats, settle_attempt, sweep_orphans,
 };
+#[cfg(unix)]
+use akort_daemon::plan_engine::verify::{DiffBudget, VerifyCommand};
 use akort_daemon::v1;
 use akort_daemon::v1::IssueCode;
 use common::*;
@@ -110,6 +111,7 @@ fn spec(repo: &Path, base: &str, head: &str) -> AttemptSpec {
     }
 }
 
+#[cfg(unix)]
 fn shell(script: &str) -> VerifyCommand {
     VerifyCommand {
         argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
@@ -690,6 +692,7 @@ fn shapes_repo(root: &Path) -> (PathBuf, String, String) {
     (repo, base, head)
 }
 
+#[cfg(unix)]
 #[test]
 fn rename_symlink_mode_submodule_binary_and_plus_lines_are_typed_entries() {
     let _serial = serial();
@@ -1043,6 +1046,7 @@ fn nonzero_git_diff_exit_is_diff_unavailable_and_an_rlimit_breach_is_a_memory_li
 // Snapshot mutation proof, budgets
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[test]
 fn a_verify_command_that_writes_a_tracked_file_is_snapshot_mutated() {
     let _serial = serial();
@@ -1557,11 +1561,13 @@ fn every_directory_a_first_attempt_creates_is_fsynced_with_its_parent() {
     }
 }
 
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
 }
 
+#[cfg(unix)]
 fn journal_file(f: &Fixture, attempt_id: &str) -> PathBuf {
     f.config
         .manifest_root
@@ -1571,6 +1577,7 @@ fn journal_file(f: &Fixture, attempt_id: &str) -> PathBuf {
         .join(format!("{attempt_id}.json"))
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_manifest_metadata_error_keeps_the_claim_and_never_reruns() {
     let _serial = serial();
@@ -1610,6 +1617,7 @@ async fn a_manifest_metadata_error_keeps_the_claim_and_never_reruns() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_orphan_gc_keeps_a_manifest_a_claimed_journal_references() {
     let _serial = serial();

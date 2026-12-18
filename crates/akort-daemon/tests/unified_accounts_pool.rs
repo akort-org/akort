@@ -3,21 +3,28 @@
 
 mod common;
 
-use std::collections::{BTreeMap, HashMap};
+#[cfg(unix)]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use akort_daemon::Io;
+#[cfg(unix)]
 use akort_daemon::containment::ContainmentPolicy;
+#[cfg(unix)]
 use akort_daemon::harness::adapters::claude::McpBridge;
+#[cfg(unix)]
 use akort_daemon::harness::pool::{
     ClaudeCli, ClaudeConfig, LaunchSpec, Prepared, RuntimeAdapter, SessionBinding, SessionKey,
     TurnAttempt, TurnObserver, TurnOutcome, TurnRequest,
 };
+#[cfg(unix)]
 use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
 use akort_daemon::mesh::credentials::{CredentialConfig, CredentialError};
 use akort_daemon::mesh::refresh::{self, AccountLocks};
 use akort_daemon::mesh::{SecretVault, TokenGrant};
+#[cfg(unix)]
 use akort_daemon::process::ProcfsHost;
 use akort_daemon::routing::accounts::{
     self, AccountError, AccountPool, AccountSource, Binding, MOVE_AGENT_ID, MOVE_REASON, MoveFence,
@@ -179,6 +186,16 @@ impl Env {
         migrate_through(&mut conn, i64::MAX).expect("migrate");
         conn
     }
+}
+
+fn set_mode(path: &std::path::Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
 }
 
 fn local(pool: &AccountPool, id: &str, upstream: &str, priority: u32) -> NewAccount {
@@ -368,6 +385,7 @@ async fn local_accounts_register_update_disable_reenable_and_reprioritize() {
     assert_eq!(total, 3, "rows are disabled, never deleted");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn f180_local_homes_stay_inside_their_isolated_home() {
     let env = Env::new("pool-f180");
@@ -472,6 +490,7 @@ async fn f180_local_homes_stay_inside_their_isolated_home() {
     assert!(!row(&conn, "a1").enabled);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn f180_prepare_never_follows_a_symlink_or_lands_in_a_live_home() {
     let env = Env::new("pool-f180-prepare");
@@ -1097,6 +1116,7 @@ async fn phase_two_needs_the_old_owner_proven_quiesced() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_rollback_revalidates_the_old_home_before_reenabling() {
     let env = Env::new("pool-move-rollback-home");
@@ -1260,26 +1280,32 @@ async fn a_cliproxy_source_returns_only_on_a_fresh_enabled_read() {
 
 #[tokio::test]
 async fn f180_a_swapped_parent_directory_is_caught_by_its_pinned_identity() {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let env = Env::new("pool-f180-pins");
     let (pool, conn) = (env.pool(), env.open());
     let home = pool.prepare_local_home("claude", "a1").unwrap();
-    for level in [
-        env.state.join("accounts"),
-        env.state.join("accounts").join("claude"),
-        home.clone(),
-    ] {
-        let mode = std::fs::metadata(&level).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700, "{level:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for level in [
+            env.state.join("accounts"),
+            env.state.join("accounts").join("claude"),
+            home.clone(),
+        ] {
+            let mode = std::fs::metadata(&level).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{level:?}");
+        }
     }
 
     let provider = env.state.join("accounts").join("claude");
     std::fs::rename(&provider, env.root.join("claude-old")).unwrap();
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&home)
-        .unwrap();
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&home).unwrap();
     assert!(matches!(
         pool.register(&conn, &local_at("a1", "org-1", home.clone()), NOW)
             .await,
@@ -1549,6 +1575,7 @@ async fn f309_a_cliproxy_base_is_fixed_once_bound() {
     ));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn f311_a_dangling_live_home_symlink_target_is_never_prepared() {
     let env = Env::new("pool-f311");
@@ -1951,6 +1978,7 @@ async fn f293_an_unreadable_proxy_is_never_published_enabled() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn f311_a_live_home_through_a_symlinked_parent_or_chain_is_resolved() {
     let env = Env::new("pool-f311-chain");
@@ -1981,6 +2009,7 @@ async fn f311_a_live_home_through_a_symlinked_parent_or_chain_is_resolved() {
     pool.prepare_local_home("claude", "a2").unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn f311_a_dangling_intermediate_link_is_caught_by_inode_identity() {
     let env = Env::new("pool-f311-inode");
@@ -2765,7 +2794,6 @@ async fn stage_cliproxy_to_local_crash(
 
 #[tokio::test]
 async fn p1_phase2_recovery_refuses_swapped_local_target_home() {
-    use std::os::unix::fs::PermissionsExt;
     for (label, proxy_disabled) in [("source-enabled", false), ("source-disabled", true)] {
         let env = Env::new(&format!("pool-p1-phase2-{label}"));
         let attempt = stage_cliproxy_to_local_crash(&env, "proxied", "native", "org-1").await;
@@ -2780,7 +2808,7 @@ async fn p1_phase2_recovery_refuses_swapped_local_target_home() {
         let home = env.state.join("accounts").join("claude").join("native");
         std::fs::remove_dir(&home).unwrap();
         std::fs::create_dir(&home).unwrap();
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        set_mode(&home, 0o700);
         let vault = MemoryVault::new();
         let daemon = open_pool_daemon(&env, &vault);
         let conn = daemon_db(&daemon);
@@ -2929,10 +2957,7 @@ async fn p1_boot_recovery_keeps_inconclusive_reads_pending_and_isolates_per_acco
 
         std::fs::remove_dir(&bad_home).unwrap();
         std::fs::create_dir(&bad_home).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bad_home, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        set_mode(&bad_home, 0o700);
         let daemon = open_pool_daemon(&env, &vault);
         let conn = daemon_db(&daemon);
         vault_trait
@@ -2981,7 +3006,6 @@ async fn p1_boot_recovery_keeps_inconclusive_reads_pending_and_isolates_per_acco
 
 #[tokio::test]
 async fn f292_f401_persisted_local_home_pins_catch_restart_swaps_and_backfill_legacy_rows() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new("pool-f292-pin");
     let home = {
         let (pool, conn) = (env.pool(), env.open());
@@ -3003,7 +3027,7 @@ async fn f292_f401_persisted_local_home_pins_catch_restart_swaps_and_backfill_le
     let (pool, conn) = (env.pool(), env.open());
     std::fs::remove_dir_all(&home).unwrap();
     std::fs::create_dir(&home).unwrap();
-    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    set_mode(&home, 0o700);
     fn replaced<T>(result: Result<T, AccountError>) -> bool {
         matches!(
             result,
@@ -3065,10 +3089,11 @@ async fn f292_f401_persisted_local_home_pins_catch_restart_swaps_and_backfill_le
     let pool = legacy_env.pool();
     std::fs::remove_dir_all(&home).unwrap();
     std::fs::create_dir(&home).unwrap();
-    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    set_mode(&home, 0o700);
     assert!(replaced(pool.verify_local_home(&conn, "legacy")));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn f334_live_cli_homes_newly_inside_a_local_home_are_refused() {
     let env = Env::new("pool-f334-live");
@@ -3225,6 +3250,7 @@ async fn f255_account_secret_minting_owner_move_filtering_and_session_keys() {
     ));
 }
 
+#[cfg(unix)]
 const FAKE_FAILOVER_CLAUDE: &str = r#"#!/bin/sh
 set -u
 log=${FAKE_CLAUDE_LOG:?}
@@ -3267,12 +3293,14 @@ done
 exit 0
 "#;
 
+#[cfg(unix)]
 #[derive(Default)]
 struct SettledObserver {
     turns: Mutex<Vec<String>>,
     notify: tokio::sync::Notify,
 }
 
+#[cfg(unix)]
 impl SettledObserver {
     async fn wait(&self, turn_id: &str) {
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -3289,6 +3317,7 @@ impl SettledObserver {
     }
 }
 
+#[cfg(unix)]
 impl TurnObserver for SettledObserver {
     fn on_usage<'a>(&'a self, _: &'a str, _: UsageSample) -> Io<'a, ()> {
         Box::pin(async {})
@@ -3327,8 +3356,10 @@ impl TurnObserver for SettledObserver {
     }
 }
 
+#[cfg(unix)]
 struct ShortDir(PathBuf);
 
+#[cfg(unix)]
 impl ShortDir {
     fn new(label: &str) -> Self {
         let id = uuid::Uuid::now_v7().simple().to_string();
@@ -3338,12 +3369,14 @@ impl ShortDir {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ShortDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
+#[cfg(unix)]
 fn log_launches(log: &str) -> Vec<Vec<String>> {
     log.split("--- argv\n")
         .skip(1)
@@ -3359,9 +3392,9 @@ fn log_launches(log: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn f211_failover_launches_a_fresh_runner_without_reusing_old_session_ids() {
-    use std::os::unix::fs::PermissionsExt;
     let root = ShortDir::new("f211");
     let state = root.0.join("state");
     let worktree = root.0.join("worktree");
@@ -3378,7 +3411,7 @@ async fn f211_failover_launches_a_fresh_runner_without_reusing_old_session_ids()
     }
     let binary = bin.join("claude");
     std::fs::write(&binary, FAKE_FAILOVER_CLAUDE).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    set_mode(&binary, 0o755);
     let log_path = root.0.join("claude.log");
 
     let reader: Arc<dyn ProxyReader> = Arc::new(StubProxy::default());

@@ -400,10 +400,6 @@ fn components_match(a: Component<'_>, b: Component<'_>, case_insensitive: bool) 
     if !case_insensitive {
         return a == b;
     }
-    let names_match = |a: &OsStr, b: &OsStr| match (a.to_str(), b.to_str()) {
-        (Some(a), Some(b)) => a == b || a.to_lowercase() == b.to_lowercase(),
-        _ => a == b,
-    };
     match (a, b) {
         (Component::Prefix(a), Component::Prefix(b)) => {
             use std::path::Prefix::{Disk, UNC, VerbatimDisk, VerbatimUNC};
@@ -421,6 +417,29 @@ fn components_match(a: Component<'_>, b: Component<'_>, case_insensitive: bool) 
         (Component::Normal(a), Component::Normal(b)) => names_match(a, b),
         (a, b) => a == b,
     }
+}
+
+/// Win32 name equality: trailing `.`/` ` are dropped and chars compare by NTFS-style single-char uppercase.
+fn names_match(a: &OsStr, b: &OsStr) -> bool {
+    fn folded(name: &str) -> impl Iterator<Item = char> + '_ {
+        name.trim_end_matches(['.', ' ']).chars().map(|ch| {
+            let mut upper = ch.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(single), None) => single,
+                _ => ch,
+            }
+        })
+    }
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => folded(a).eq(folded(b)),
+        _ => a == b,
+    }
+}
+
+/// Whether one path equals or contains the other, compared component by component.
+fn paths_nest(a: &Path, b: &Path, case_insensitive: bool) -> bool {
+    strip_base_with_case(a, b, case_insensitive).is_some()
+        || strip_base_with_case(b, a, case_insensitive).is_some()
 }
 
 /// `path`'s components after `base`, when `path` starts with every component of `base`.
@@ -606,6 +625,7 @@ fn overlaps_live(
     home_ancestry: &[(u64, u64)],
     home_id: Option<(u64, u64)>,
     live: &Path,
+    case_insensitive: bool,
 ) -> bool {
     let resolved: Vec<PathBuf> = [live.canonicalize().ok(), resolve_path_with_dangling(live)]
         .into_iter()
@@ -613,7 +633,7 @@ fn overlaps_live(
         .collect();
     if resolved
         .iter()
-        .any(|live| home.starts_with(live) || live.starts_with(home))
+        .any(|live| paths_nest(home, live, case_insensitive))
     {
         return true;
     }
@@ -673,7 +693,7 @@ pub fn verify_isolated_cli_home(home: &Path, extra_user_homes: &[&Path]) -> Resu
     let home_id = identity_if_present(&resolved).map_err(unidentified)?;
     match lives
         .iter()
-        .find(|live| overlaps_live(&resolved, &ancestry, home_id, live))
+        .find(|live| overlaps_live(&resolved, &ancestry, home_id, live, CASE_INSENSITIVE_PATHS))
     {
         Some(live) => Err(format!(
             "isolated CLI home {shown} overlaps the live CLI home {}",
@@ -1599,11 +1619,15 @@ impl AccountPool {
         home: &Path,
         chain: &[(u64, u64)],
     ) -> Result<(), AccountError> {
-        match self
-            .live_links
-            .iter()
-            .find(|live| overlaps_live(home, chain, chain.last().copied(), live))
-        {
+        match self.live_links.iter().find(|live| {
+            overlaps_live(
+                home,
+                chain,
+                chain.last().copied(),
+                live,
+                CASE_INSENSITIVE_PATHS,
+            )
+        }) {
             Some(live) => Err(AccountError::LiveHome { home: live.clone() }),
             None => Ok(()),
         }
@@ -1620,11 +1644,11 @@ impl AccountPool {
         if self
             .live_homes
             .iter()
-            .any(|live| home.starts_with(live) || live.starts_with(home))
+            .any(|live| paths_nest(home, live, CASE_INSENSITIVE_PATHS))
             || self
                 .live_links
                 .iter()
-                .any(|live| overlaps_live(home, &[], None, live))
+                .any(|live| overlaps_live(home, &[], None, live, CASE_INSENSITIVE_PATHS))
         {
             return Err(AccountError::LiveHome {
                 home: home.to_path_buf(),
@@ -3250,9 +3274,11 @@ mod tests {
     const PROXY: &str = "https://proxy.test";
 
     /// Shows each listed auth_index with its disabled flag, at every base.
+    #[cfg(unix)]
     #[derive(Default)]
     struct Shown(Mutex<HashMap<String, bool>>);
 
+    #[cfg(unix)]
     impl ProxyReader for Shown {
         fn auth_files<'a>(
             &'a self,
@@ -3451,6 +3477,33 @@ mod tests {
             Path::new("/srv/State/accounts/claude"),
             true
         ));
+    }
+
+    #[test]
+    fn f706_win32_names_trim_trailing_dots_and_upcase_per_char() {
+        let matches = |a: &str, b: &str| paths_match_with_case(Path::new(a), Path::new(b), true);
+        assert!(matches("/h/accounts.", "/h/accounts"));
+        assert!(matches("/h/accounts ", "/h/ACCOUNTS"));
+        assert!(matches("/h/\u{391}\u{3a3}", "/h/\u{3b1}\u{3c2}"));
+        assert!(!matches("/h/\u{212a}", "/h/k"));
+        assert!(!matches("/h/accounts.", "/h/accountsx"));
+        assert!(!paths_match_with_case(
+            Path::new("/h/accounts."),
+            Path::new("/h/accounts"),
+            false
+        ));
+    }
+
+    #[test]
+    fn f706_overlaps_live_folds_case_only_when_asked() {
+        let dir = Dir::new();
+        let base = dir.0.join("f706");
+        std::fs::create_dir_all(&base).unwrap();
+        let home = base.join(".CLAUDE").join("x");
+        let live = base.join(".claude");
+        assert!(overlaps_live(&home, &[], None, &live, true));
+        assert!(!overlaps_live(&home, &[], None, &live, false));
+        let _ = std::fs::remove_dir_all(&dir.0);
     }
 
     #[cfg(windows)]
@@ -3920,9 +3973,11 @@ mod tests {
     }
 
     /// Counts probes, so a refused registration is shown to reach no CLIProxy.
+    #[cfg(unix)]
     #[derive(Default)]
     struct Counting(std::sync::atomic::AtomicUsize);
 
+    #[cfg(unix)]
     impl ProxyReader for Counting {
         fn auth_files<'a>(
             &'a self,

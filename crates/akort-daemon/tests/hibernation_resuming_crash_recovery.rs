@@ -22,6 +22,7 @@ use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
 use common::TestDir;
 
 /// A running child standing in for another daemon process; it exits once its stdin closes.
+#[cfg(target_os = "linux")]
 fn spawn_process() -> (std::process::Child, DaemonInstance) {
     let child = std::process::Command::new("cat")
         .stdin(std::process::Stdio::piped())
@@ -33,6 +34,7 @@ fn spawn_process() -> (std::process::Child, DaemonInstance) {
 }
 
 /// The identity of a daemon process that has verifiably exited.
+#[cfg(target_os = "linux")]
 fn exited_process() -> DaemonInstance {
     let (mut child, instance) = spawn_process();
     drop(child.stdin.take());
@@ -2439,11 +2441,13 @@ mod retire {
         assert_eq!(rig.phase().await, RestartPhase::Planned);
     }
 
+    #[cfg(unix)]
     fn local_v1() -> Arc<FakeAdapter> {
         Arc::new(FakeAdapter::new("local-v1", RuntimeClass::InProcess))
     }
 
     /// An acked restart seed open on the rig's session, reserved by the daemon running as `process`.
+    #[cfg(unix)]
     async fn in_process_seed(rig: &Rig, process: &DaemonInstance) -> ActiveAttempt {
         let attempt = rig.set_attempt(AttemptKind::Seed, seed_ack()).await;
         let (agent, stamped, instance) = (
@@ -2470,6 +2474,7 @@ mod retire {
         attempt
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn same_process_reopen_never_releases_a_live_in_process_seed() {
         let mut rig = Rig::warm("inproc-same-process", local_v1()).await;
@@ -2483,6 +2488,7 @@ mod retire {
         assert_eq!(rig.meta().0, Some(seed));
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_old_daemon_still_alive_after_releasing_the_lock_is_never_released() {
         let (mut old, old_process) = spawn_process();
@@ -2498,6 +2504,7 @@ mod retire {
         old.wait().expect("old daemon exits");
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_dead_old_daemon_releases_its_in_process_seed() {
         let old_process = exited_process();
@@ -2578,6 +2585,7 @@ mod retire {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn owner_restart_retires_a_source_boot_already_released() {
         let mut rig =

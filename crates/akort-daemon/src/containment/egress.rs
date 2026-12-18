@@ -280,6 +280,7 @@ pub fn try_enumerate_host_ips() -> std::io::Result<BTreeSet<IpAddr>> {
     SystemHostAddresses.host_addresses()
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn parse_proc_fib_trie_local_ips(contents: &str) -> BTreeSet<IpAddr> {
     let mut ips = BTreeSet::new();
     let mut in_local = false;
@@ -305,6 +306,7 @@ pub(crate) fn parse_proc_fib_trie_local_ips(contents: &str) -> BTreeSet<IpAddr> 
     ips
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn parse_proc_if_inet6(contents: &str) -> BTreeSet<IpAddr> {
     let mut ips = BTreeSet::new();
     for line in contents.lines() {
@@ -495,6 +497,7 @@ pub enum EgressResolveError {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[cfg_attr(not(unix), allow(dead_code))]
 enum ConnectError {
     #[error(transparent)]
     Rejected(#[from] EgressResolveError),
@@ -605,6 +608,7 @@ pub async fn resolve_and_validate_pinned(
     Ok(pinned)
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 async fn connect_pinned(
     targets: &[SocketAddr],
     policy: &EgressPolicy,
@@ -1191,8 +1195,10 @@ fd7a115ca1e0000000000000ec3b4527 03 80 00 80 tailscale0\n";
         }
     }
 
+    #[cfg(unix)]
     struct TestDir(PathBuf);
 
+    #[cfg(unix)]
     impl TestDir {
         fn new() -> Self {
             // Unix socket paths must stay under SUN_LEN, so avoid a long $TMPDIR.
@@ -1205,15 +1211,18 @@ fd7a115ca1e0000000000000ec3b4527 03 80 00 80 tailscale0\n";
         }
     }
 
+    #[cfg(unix)]
     impl Drop for TestDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
+    #[cfg(unix)]
     #[derive(Debug)]
     struct NoDns;
 
+    #[cfg(unix)]
     impl DnsResolver for NoDns {
         fn resolve<'a>(&'a self, _host: &'a str, _port: u16) -> ResolveFuture<'a> {
             Box::pin(async { Err(std::io::Error::other("dns disabled in test")) })

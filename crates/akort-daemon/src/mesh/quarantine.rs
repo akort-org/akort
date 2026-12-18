@@ -107,7 +107,7 @@ pub struct QuarantineRequest {
     pub ro_dir: PathBuf,
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn test_binding(dispatch_id: &str) -> AttemptBinding {
     AttemptBinding {
         origin_env_id: "env-origin".into(),

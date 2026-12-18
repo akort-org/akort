@@ -1089,6 +1089,7 @@ const MAX_GIT_PACKED_REFS_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 struct WorktreeFenceSlot {
+    #[cfg(target_os = "linux")]
     mutex: std::sync::Arc<tokio::sync::Mutex<()>>,
     waiters: std::sync::atomic::AtomicUsize,
     waiter_notify: tokio::sync::Notify,
@@ -1106,7 +1107,7 @@ fn adopt_worktree_fences() -> &'static WorktreeFenceMap {
 fn worktree_lock_key(worktree: &std::path::Path) -> Result<(u64, u64), crate::error::Rejection> {
     let fd = open_dir_nofollow_from_root(worktree)?;
     let stat = rustix::fs::fstat(&fd).map_err(|_| unsupported())?;
-    Ok((stat.st_dev, stat.st_ino))
+    Ok((stat.st_dev as u64, stat.st_ino as u64))
 }
 
 #[cfg(not(unix))]
@@ -1118,8 +1119,10 @@ fn worktree_lock_key(worktree: &std::path::Path) -> Result<(u64, u64), crate::er
     Ok((hi, lo))
 }
 
+#[cfg(target_os = "linux")]
 struct WaiterCountGuard(std::sync::Arc<WorktreeFenceSlot>);
 
+#[cfg(target_os = "linux")]
 impl Drop for WaiterCountGuard {
     fn drop(&mut self) {
         self.0
@@ -1194,6 +1197,7 @@ impl crate::mesh::bundle::EditFence for AdoptWorkspaceFenceGuard {
 }
 
 /// RAII cleanup for the weak worktree fence map entry if setup fails or is cancelled before guard construction.
+#[cfg(target_os = "linux")]
 struct SlotSetupCleanup {
     key: (u64, u64),
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -1201,6 +1205,7 @@ struct SlotSetupCleanup {
     armed: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for SlotSetupCleanup {
     fn drop(&mut self) {
         if self.armed {
@@ -1325,16 +1330,16 @@ async fn acquire_adopt_workspace_fence_with_git(
     git_dir: Option<&std::path::Path>,
     common_dir: Option<&std::path::Path>,
 ) -> Result<std::sync::Arc<AdoptWorkspaceFenceGuard>, crate::error::Rejection> {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (worktree, git_dir, common_dir);
-        return Err(unsupported());
+        Err(unsupported())
     }
     #[cfg(target_os = "linux")]
     {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
         let canon = std::fs::canonicalize(worktree).map_err(|_| unsupported())?;
         let key = worktree_lock_key(&canon)?;
         let mut setup_cleanup = SlotSetupCleanup {
@@ -1609,6 +1614,7 @@ fn reject_gitlinks_in_listing(listing: &[u8]) -> Result<(), crate::error::Reject
     Ok(())
 }
 
+#[cfg(unix)]
 fn normalize_lexical(
     base: &std::path::Path,
     raw: &str,
@@ -2206,17 +2212,24 @@ fn build_sealed_git_dir(
     let refs = common_dir.join("refs");
     require_real_dir(&objects)?;
     require_real_dir(&refs)?;
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&objects, sealed_dir.join("objects"))
-            .map_err(|_| unsupported())?;
-        std::os::unix::fs::symlink(&refs, sealed_dir.join("refs")).map_err(|_| unsupported())?;
-    }
-    #[cfg(not(unix))]
-    {
-        return Err(unsupported());
-    }
-    Ok(())
+    link_sealed_git_dir(&objects, &sealed_dir.join("objects"))?;
+    link_sealed_git_dir(&refs, &sealed_dir.join("refs"))
+}
+
+#[cfg(unix)]
+fn link_sealed_git_dir(
+    target: &std::path::Path,
+    link: &std::path::Path,
+) -> Result<(), crate::error::Rejection> {
+    std::os::unix::fs::symlink(target, link).map_err(|_| unsupported())
+}
+
+#[cfg(not(unix))]
+fn link_sealed_git_dir(
+    _target: &std::path::Path,
+    _link: &std::path::Path,
+) -> Result<(), crate::error::Rejection> {
+    Err(unsupported())
 }
 
 struct AdoptSandboxDir(std::path::PathBuf);

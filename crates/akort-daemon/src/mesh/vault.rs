@@ -121,7 +121,10 @@ impl KeyringVault {
     pub fn gate(&self) -> Arc<VaultGate> {
         self.gate.clone()
     }
+}
 
+#[cfg(target_os = "linux")]
+impl KeyringVault {
     /// Runs one blocking keyring operation off the runtime workers (D-Bus round trips block).
     async fn blocking<T: Send + 'static>(
         &self,
@@ -144,10 +147,12 @@ impl KeyringVault {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn unavailable(error: keyring::Error) -> DaemonError {
     DaemonError::VaultUnavailable(format!("keyring: {error}"))
 }
 
+#[cfg(target_os = "linux")]
 fn absent_is_none<T>(result: Result<T, keyring::Error>) -> Result<Option<T>, keyring::Error> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -156,6 +161,7 @@ fn absent_is_none<T>(result: Result<T, keyring::Error>) -> Result<Option<T>, key
     }
 }
 
+#[cfg(target_os = "linux")]
 impl SecretVault for KeyringVault {
     fn put<'a>(&'a self, key: &'a str, secret: &'a [u8]) -> Io<'a, Result<(), DaemonError>> {
         let secret = Zeroizing::new(secret.to_vec());
@@ -183,6 +189,26 @@ impl SecretVault for KeyringVault {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+impl SecretVault for KeyringVault {
+    fn put<'a>(&'a self, _key: &'a str, _secret: &'a [u8]) -> Io<'a, Result<(), DaemonError>> {
+        Box::pin(async { Err(keyring_not_compiled()) })
+    }
+
+    fn get<'a>(&'a self, _key: &'a str) -> Io<'a, Result<Option<Zeroizing<Vec<u8>>>, DaemonError>> {
+        Box::pin(async { Err(keyring_not_compiled()) })
+    }
+
+    fn delete<'a>(&'a self, _key: &'a str) -> Io<'a, Result<(), DaemonError>> {
+        Box::pin(async { Err(keyring_not_compiled()) })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn keyring_not_compiled() -> DaemonError {
+    DaemonError::VaultUnavailable("OS keyring backend is only compiled on Linux".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +226,7 @@ mod tests {
     /// Writes to the host's real keyring: opt in with `AKORT_TEST_REAL_KEYRING=1`. Every call is
     /// bounded, and a stuck blocking job is abandoned with the runtime, so a Secret Service
     /// prompt or a locked collection fails the test instead of hanging the suite.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "touches the host keyring; set AKORT_TEST_REAL_KEYRING=1"]
     fn keyring_vault_confirmed_delete_when_available() {

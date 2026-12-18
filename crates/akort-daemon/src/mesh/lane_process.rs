@@ -669,6 +669,7 @@ impl LaneLauncher {
                     .await);
             }
         };
+        #[cfg(target_os = "linux")]
         drop(listener);
 
         let joined = cgroup.contains(pid);
@@ -730,6 +731,7 @@ impl LaneLauncher {
             .await?;
 
         let released = write_gate_byte(self.clock(), &permit, &stream).await;
+        #[cfg(target_os = "linux")]
         drop(stream);
         drop(permit);
         if let Err(error) = released {
