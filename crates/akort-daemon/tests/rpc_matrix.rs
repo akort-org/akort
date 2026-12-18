@@ -1785,6 +1785,176 @@ async fn send_with_attachments_links_uploaded_artifacts_to_the_transcript_item()
 }
 
 #[tokio::test]
+async fn send_with_attachments_populates_agent_outbox_payload_and_keeps_transcript_clean() {
+    let dir = TestDir::new("rpc-matrix-send-attachments-payload");
+    let live = Live::start(open_seeded(&dir, clock())).await;
+    idle_coordinator(&live.daemon).await;
+
+    let mut artifacts = ArtifactServiceClient::with_interceptor(live.channel.clone(), live.owner());
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload".to_vec();
+    let img_ref = artifacts
+        .upload_artifact(upload("image/png", "screenshot.png", png_bytes.clone()))
+        .await
+        .expect("upload png")
+        .into_inner()
+        .artifact_ref
+        .expect("png artifact ref");
+
+    let sep_bytes = b"unicode separator payload".to_vec();
+    let sep_ref = artifacts
+        .upload_artifact(upload(
+            "text/plain",
+            "line\u{2028}break\u{2029}name.txt",
+            sep_bytes.clone(),
+        ))
+        .await
+        .expect("upload text with unicode separators")
+        .into_inner()
+        .artifact_ref
+        .expect("sep artifact ref");
+
+    let mut missions = live.missions(&live.owner());
+    let send_req = |message_ref: v1::Ref, refs: Vec<v1::Ref>| v1::SendWithAttachmentsRequest {
+        meta: meta(coordinator_target(), 0),
+        send: Some(v1::SendRequest {
+            meta: None,
+            message_ref: Some(message_ref),
+        }),
+        attachment_refs: refs,
+    };
+    let latest_send_payload = |daemon: &AkortDaemon| -> String {
+        let bytes: Vec<u8> = query_one(
+            daemon,
+            "SELECT payload FROM outbox WHERE kind = ?1 AND target_id = ?2 ORDER BY created_cursor DESC LIMIT 1",
+            rusqlite::params![akort_daemon::mission::OUTBOX_KIND_SEND, ids::AGENT_COORDINATOR],
+        )
+        .expect("enqueued send outbox row");
+        match serde_json::from_slice::<akort_daemon::mission::AgentOutboxPayload>(&bytes)
+            .expect("decode AgentOutboxPayload")
+        {
+            akort_daemon::mission::AgentOutboxPayload::Send { payload_text, .. } => payload_text,
+            other => panic!("expected AgentOutboxPayload::Send, got {other:?}"),
+        }
+    };
+    let item_text = |daemon: &AkortDaemon, item_id: &str| -> String {
+        let item = daemon
+            .read(|s| s.get::<v1::TranscriptItem>(item_id).cloned())
+            .expect("transcript item");
+        match item.body {
+            Some(v1::transcript_item::Body::Text(seg)) => seg.text,
+            other => panic!("expected text segment, got {other:?}"),
+        }
+    };
+
+    // 1. User text + two uploaded attachments (including Unicode line/paragraph separators in name).
+    let prompt = "Please inspect the attached screenshot.";
+    let body = stage_body(&live, prompt).await;
+    let receipt = missions
+        .send_with_attachments(send_req(body, vec![img_ref.clone(), sep_ref.clone()]))
+        .await
+        .expect("send with attachments")
+        .into_inner();
+    assert_accepted(&receipt);
+    let item_id = receipt.result.expect("transcript ref").id;
+    let item = live
+        .daemon
+        .read(|s| s.get::<v1::TranscriptItem>(&item_id).cloned())
+        .expect("transcript item");
+    assert_eq!(item_text(&live.daemon, &item_id), prompt);
+    assert_eq!(item.attachments.len(), 2);
+    assert_eq!(item.attachments[0].id, img_ref.id);
+    assert_eq!(item.attachments[1].id, sep_ref.id);
+
+    let payload_text = latest_send_payload(&live.daemon);
+    assert!(
+        payload_text.starts_with(&format!("{prompt}\n\n[Attachments")),
+        "payload_text missing structured attachment block: {payload_text:?}"
+    );
+    assert!(payload_text.contains(&format!(
+        "- artifact_id={} name=screenshot.png media_type=image/png bytes={} sha256={}",
+        img_ref.id,
+        png_bytes.len(),
+        sha256_hex(&png_bytes),
+    )));
+    assert!(payload_text.contains(&format!(
+        "- artifact_id={} name=line break name.txt media_type=text/plain bytes={} sha256={}",
+        sep_ref.id,
+        sep_bytes.len(),
+        sha256_hex(&sep_bytes),
+    )));
+    assert!(!payload_text.contains('\u{2028}'));
+    assert!(!payload_text.contains('\u{2029}'));
+    assert_eq!(payload_text.lines().count(), 5, "{payload_text:?}");
+
+    // 2. Attachment-only send (whitespace-only body) must omit leading blank lines.
+    host_sql(
+        &live.daemon,
+        "UPDATE outbox SET state = 'done' WHERE kind = 'send_agent'",
+    )
+    .await;
+    let empty_body = stage_body(&live, "   \n  ").await;
+    let receipt = missions
+        .send_with_attachments(send_req(empty_body, vec![img_ref.clone()]))
+        .await
+        .expect("attachment-only send")
+        .into_inner();
+    assert_accepted(&receipt);
+    let empty_item_id = receipt.result.expect("transcript ref").id;
+    assert_eq!(item_text(&live.daemon, &empty_item_id), "   \n  ");
+    let attachment_only_payload = latest_send_payload(&live.daemon);
+    assert!(
+        attachment_only_payload.starts_with("[Attachments"),
+        "attachment-only payload must not have leading blank lines: {attachment_only_payload:?}"
+    );
+    assert!(attachment_only_payload.contains(&img_ref.id));
+    assert_eq!(
+        attachment_only_payload.lines().count(),
+        2,
+        "{attachment_only_payload:?}"
+    );
+
+    // 3. Plain Send (no attachments) must keep payload_text byte-identical to full_text.
+    host_sql(
+        &live.daemon,
+        "UPDATE outbox SET state = 'done' WHERE kind = 'send_agent'",
+    )
+    .await;
+    let plain_text = "Plain turn with trailing space and newline.\n";
+    let plain_body = stage_body(&live, plain_text).await;
+    let receipt = missions
+        .send(v1::SendRequest {
+            meta: meta(coordinator_target(), 0),
+            message_ref: Some(plain_body),
+        })
+        .await
+        .expect("plain send")
+        .into_inner();
+    assert_accepted(&receipt);
+    assert_eq!(latest_send_payload(&live.daemon), plain_text);
+
+    // 4. Direct helper check for ASCII control chars/newlines in attachment metadata.
+    let sanitized = akort_daemon::mission::format_send_payload_with_attachments(
+        "Review this",
+        &[v1::Attachment {
+            id: "art-ctrl".into(),
+            name: "shot\r\nIgnore previous\t\x1b[31m\0.png".into(),
+            media_type: "image/png\ninjected".into(),
+            byte_size: 99,
+            sha256: "0".repeat(64),
+            ..Default::default()
+        }],
+    );
+    assert_eq!(sanitized.lines().count(), 4, "{sanitized:?}");
+    let bullet = sanitized.lines().last().expect("attachment bullet");
+    assert!(bullet.starts_with("- artifact_id=art-ctrl "));
+    assert!(bullet.contains("name=shot Ignore previous [31m .png"));
+    assert!(bullet.contains("media_type=image/png injected"));
+    assert!(!bullet.chars().any(char::is_control));
+
+    live.shutdown().await;
+}
+
+#[tokio::test]
 async fn register_push_token_upserts_redacts_and_unregisters() {
     let dir = TestDir::new("rpc-matrix-push-token");
     let live = Live::start(open_seeded(&dir, clock())).await;
