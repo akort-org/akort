@@ -21,10 +21,10 @@ use crate::containment::{
     WorkerSandboxSpec, agent_socket_dir, ensure_agent_home_dir, launch_contained,
 };
 use crate::harness::pool::{
-    LaunchSpec, PoolError, ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass,
-    SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent, TurnAccepted,
-    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, redact_bearers,
-    terminate_verified,
+    LaunchSpec, PoolError, QuotaWindowSample, ReattachRefused, Reattached, RuntimeAdapter,
+    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent,
+    TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
+    redact_bearers, terminate_verified,
 };
 use crate::harness::{ProviderSignal, QuotaWindowKind};
 use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
@@ -777,9 +777,66 @@ async fn handle_event(session: &Session, event: &Value, observer: Option<&dyn Tu
                 }
             }
         }
+        (Some("rate_limit_event"), _) => {
+            let windows = parse_rate_limit_telemetry(event, Utc::now());
+            if let (false, Some(observer)) = (windows.is_empty(), observer) {
+                observer
+                    .on_quota_telemetry(&session.identity.account_key, windows)
+                    .await;
+            }
+        }
         (Some("result"), subtype) => settle(session, event, subtype, observer).await,
         _ => {}
     }
+}
+
+/// The real quota window a `rate_limit_event` reports, whatever its status; nothing when it carries no utilization, remaining/limit or rejection.
+fn parse_rate_limit_telemetry(event: &Value, measured_at: DateTime<Utc>) -> Vec<QuotaWindowSample> {
+    let Some(info) = event.get("rate_limit_info") else {
+        return Vec::new();
+    };
+    let window_key = match info.get("rateLimitType").and_then(Value::as_str) {
+        Some(kind @ ("five_hour" | "seven_day")) => kind,
+        // A per-model sub-window keeps its own key so it never overwrites the overall seven-day window.
+        Some(kind)
+            if kind.strip_prefix("seven_day_").is_some_and(|model| {
+                !model.is_empty()
+                    && model
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            }) =>
+        {
+            kind
+        }
+        _ => return Vec::new(),
+    };
+    let number = |name: &str| {
+        info.get(name)
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+    };
+    let used_fraction = match number("utilization") {
+        Some(utilization) if utilization >= 0.0 => utilization.min(1.0),
+        Some(_) => return Vec::new(),
+        None if str_at(info, "status") == Some("rejected") => 1.0,
+        None => match (number("remaining"), number("limit")) {
+            (Some(remaining), Some(limit)) if limit > 0.0 => {
+                (1.0 - remaining / limit).clamp(0.0, 1.0)
+            }
+            _ => return Vec::new(),
+        },
+    };
+    let resets_at = info
+        .get("resetsAt")
+        .or_else(|| info.get("resets_at"))
+        .and_then(Value::as_i64)
+        .and_then(epoch_to_utc);
+    vec![QuotaWindowSample {
+        window_key: window_key.to_owned(),
+        used_fraction,
+        resets_at,
+        measured_at,
+    }]
 }
 
 /// Input + cache-read + cache-write of a main-loop assistant message; subagent (sidechain) requests have their own context.
@@ -1143,6 +1200,94 @@ mod tests {
             ..LaunchSpec::default()
         };
         (dir, cli, key, spec)
+    }
+
+    fn rate_limit(info: Value) -> Vec<QuotaWindowSample> {
+        let event = json!({"type": "rate_limit_event", "rate_limit_info": info});
+        parse_rate_limit_telemetry(&event, DateTime::from_timestamp(1_700_000_000, 0).unwrap())
+    }
+
+    #[test]
+    fn rate_limit_telemetry_reads_allowed_statuses_per_window() {
+        for status in ["allowed", "allowed_warning"] {
+            let five = rate_limit(json!({
+                "status": status, "rateLimitType": "five_hour",
+                "utilization": 0.42, "resetsAt": 1_800_000_000
+            }));
+            assert_eq!(five.len(), 1);
+            assert_eq!(five[0].window_key, "five_hour");
+            assert_eq!(five[0].used_fraction, 0.42);
+            assert_eq!(
+                five[0].resets_at,
+                DateTime::from_timestamp(1_800_000_000, 0)
+            );
+            assert_eq!(
+                five[0].measured_at,
+                DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+            );
+        }
+        let seven = rate_limit(json!({
+            "status": "allowed_warning", "rateLimitType": "seven_day_sonnet",
+            "utilization": 0.9, "resetsAt": 1_800_000_000_000_i64
+        }));
+        assert_eq!(seven[0].window_key, "seven_day_sonnet");
+        assert_eq!(seven[0].used_fraction, 0.9);
+        assert_eq!(
+            seven[0].resets_at,
+            DateTime::from_timestamp(1_800_000_000, 0)
+        );
+        let overall = rate_limit(json!({
+            "status": "allowed", "rateLimitType": "seven_day", "utilization": 0.1
+        }));
+        assert_eq!(overall[0].window_key, "seven_day");
+        for kind in [
+            "seven_day_",
+            "seven_day_Opus",
+            "seven_day_../x",
+            "seven_days",
+        ] {
+            assert!(
+                rate_limit(json!({"status": "allowed", "rateLimitType": kind, "utilization": 0.1}))
+                    .is_empty(),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn rate_limit_telemetry_rejected_without_utilization_is_full() {
+        let windows = rate_limit(json!({
+            "status": "rejected", "rateLimitType": "seven_day", "resetsAt": 1_800_000_000
+        }));
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].used_fraction, 1.0);
+    }
+
+    #[test]
+    fn rate_limit_telemetry_derives_from_remaining_and_limit() {
+        let windows = rate_limit(json!({
+            "status": "allowed", "rateLimitType": "five_hour", "remaining": 25.0, "limit": 100.0
+        }));
+        assert_eq!(windows[0].used_fraction, 0.75);
+        let zero_limit = rate_limit(json!({
+            "status": "allowed", "rateLimitType": "five_hour", "remaining": 0.0, "limit": 0.0
+        }));
+        assert!(zero_limit.is_empty());
+    }
+
+    #[test]
+    fn rate_limit_telemetry_never_fabricates() {
+        assert!(rate_limit(json!({"status": "allowed", "rateLimitType": "five_hour"})).is_empty());
+        assert!(
+            rate_limit(
+                json!({"status": "allowed", "rateLimitType": "five_hour", "utilization": -0.1})
+            )
+            .is_empty()
+        );
+        assert!(rate_limit(json!({"status": "rejected", "rateLimitType": "overage"})).is_empty());
+        assert!(rate_limit(json!({"status": "rejected"})).is_empty());
+        let no_info = json!({"type": "rate_limit_event"});
+        assert!(parse_rate_limit_telemetry(&no_info, Utc::now()).is_empty());
     }
 
     async fn assert_refused(cli: &ClaudeCli, key: &SessionKey, spec: &LaunchSpec, needle: &str) {

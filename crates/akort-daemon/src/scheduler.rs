@@ -190,6 +190,114 @@ pub fn ranked_accounts(state: &DaemonState, pool_key: &str, now_ms: i64) -> Vec<
     eligible.into_iter().map(|(key, _, _, _)| key).collect()
 }
 
+/// The state dir of a disk-backed writer: `akortd.sqlite3` sits directly in it.
+fn tx_state_dir<'t>(tx: &'t Tx) -> Option<&'t std::path::Path> {
+    tx.sql
+        .path()
+        .filter(|path| !path.is_empty())
+        .and_then(|path| std::path::Path::new(path).parent())
+}
+
+fn pool_error(error: crate::routing::accounts::AccountError) -> crate::error::Rejection {
+    tracing::warn!(%error, "account pool read failed during routing");
+    invalid()
+}
+
+/// Every owner-added source of `provider`, routable or not: a disabled or moving one must never fall back to legacy.
+fn managed_account_ids(
+    sql: &rusqlite::Connection,
+    provider: &str,
+) -> Result<std::collections::HashSet<String>, crate::error::Rejection> {
+    use crate::routing::accounts;
+    Ok(accounts::list(sql, provider)
+        .map_err(pool_error)?
+        .into_iter()
+        .filter(accounts::is_managed_source)
+        .map(|source| source.account_id)
+        .collect())
+}
+
+/// Admitting accounts of `route`'s pool in dispatch order. With owner-added sources for its provider, eligible
+/// sources come first in `account_sources` pick order (F503-verified, CLIProxy cooldowns skipped), then legacy accounts.
+fn route_accounts(
+    tx: &Tx,
+    route: &v1::RouteTarget,
+    leaving: Option<&str>,
+    agent_id: Option<&str>,
+) -> Result<Vec<String>, crate::error::Rejection> {
+    use crate::routing::accounts::{self, AccountError, PoolDecision};
+    let now = now_ms(tx);
+    let ranked = ranked_accounts(tx.state(), &route.pool_key, now);
+    let provider = accounts::provider_for_harness(&route.harness_key);
+    let managed = managed_account_ids(tx.sql, provider)?;
+    if managed.is_empty() {
+        return Ok(ranked);
+    }
+    let state_dir = tx_state_dir(tx);
+    let now_secs = tx.now.timestamp();
+    let verdicts = std::cell::RefCell::new(std::collections::HashMap::<String, bool>::new());
+    let eligible = |source: &accounts::AccountSource| {
+        if let Some(&known) = verdicts.borrow().get(&source.account_id) {
+            return known;
+        }
+        let verdict = accounts::is_managed_source(source)
+            && leaving != Some(source.account_id.as_str())
+            && tx
+                .internal_ref()
+                .accounts
+                .get(&source.account_id)
+                .is_some_and(|meta| meta.pool_key == route.pool_key)
+            && account_admits(tx.state(), &source.account_id, now)
+            && !state_dir
+                .is_some_and(|dir| accounts::is_source_in_cliproxy_cooldown(dir, source, now_secs))
+            && state_dir
+                .is_none_or(|dir| accounts::verify_fresh_launch(tx.sql, dir, source).is_ok());
+        verdicts
+            .borrow_mut()
+            .insert(source.account_id.clone(), verdict);
+        verdict
+    };
+    let mut ordered: Vec<String> = Vec::new();
+    loop {
+        let decision = accounts::pick(
+            tx.sql,
+            provider,
+            leaving,
+            |source| !ordered.contains(&source.account_id) && eligible(source),
+            None,
+        );
+        match decision {
+            Ok(PoolDecision::Assign { account } | PoolDecision::Stay { account }) => {
+                ordered.push(account.account_id)
+            }
+            Ok(ref fresh @ PoolDecision::FreshSession { ref account, .. }) => {
+                let launchable = match (state_dir, agent_id) {
+                    (Some(dir), Some(agent)) => accounts::verify_failover_launch(
+                        tx.sql,
+                        dir,
+                        agent,
+                        &route.harness_key,
+                        fresh,
+                    )
+                    .is_ok(),
+                    _ => true,
+                };
+                if launchable {
+                    ordered.push(account.account_id.clone());
+                } else {
+                    verdicts
+                        .borrow_mut()
+                        .insert(account.account_id.clone(), false);
+                }
+            }
+            Err(AccountError::Exhausted(_)) => break,
+            Err(error) => return Err(pool_error(error)),
+        }
+    }
+    ordered.extend(ranked.into_iter().filter(|key| !managed.contains(key)));
+    Ok(ordered)
+}
+
 /// `LOCAL_EXECUTION` keeps inference on the execution host; remote inference must name another host.
 pub fn validate_route(
     route: &v1::RouteTarget,
@@ -583,12 +691,15 @@ fn resolve_route_account(
             if !in_pool || account.harness_key != target_route.harness_key {
                 return Err(invalid());
             }
-            if !account_admits(tx.state(), key, now_ms(tx)) {
+            if !route_accounts(tx, target_route, None, None)?
+                .iter()
+                .any(|admitted| admitted == key)
+            {
                 return Err(no_account(tx.state(), agent_id));
             }
             Ok(key.to_owned())
         }
-        None => ranked_accounts(tx.state(), &target_route.pool_key, now_ms(tx))
+        None => route_accounts(tx, target_route, None, None)?
             .into_iter()
             .find(|key| {
                 tx.get::<v1::Account>(key)
@@ -1321,7 +1432,7 @@ fn resume_denied_primary(
     if cross_family_ok(tx.state(), author.as_deref(), &primary_route).is_err() {
         return deny_fallback_state(tx, agent_id);
     }
-    let Some(account_key) = ranked_accounts(tx.state(), &primary_route.pool_key, now_ms(tx))
+    let Some(account_key) = route_accounts(tx, &primary_route, None, None)?
         .into_iter()
         .find(|key| {
             tx.get::<v1::Account>(key)
@@ -2034,7 +2145,6 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
             .is_ok()
     };
     let policy = resolve_policy(tx.state(), &mission_id, &request.role_key, &pool_hint);
-    let now = now_ms(tx);
     let exec_env = tx.env.to_owned();
     let mut chosen: Option<(u64, bool, v1::RouteTarget, String)> = None;
     if let Some(policy) = &policy {
@@ -2062,7 +2172,7 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
                 earlier_unavailable = true;
                 continue;
             }
-            let ranked = ranked_accounts(tx.state(), &candidate.route.pool_key, now);
+            let ranked = route_accounts(tx, &candidate.route, None, None)?;
             earlier_unavailable |= ranked.is_empty();
             if let Some(account) = ranked.first() {
                 chosen = Some((
@@ -2094,9 +2204,9 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
             execution_mode: Some(RouteExecutionMode::LocalExecution as i32),
         };
         if cross_family(tx.state(), &route)
-            && let Some(account) = ranked_accounts(tx.state(), &pool_hint, now).first()
+            && let Some(account) = route_accounts(tx, &route, None, None)?.into_iter().next()
         {
-            chosen = Some((0, false, route, account.clone()));
+            chosen = Some((0, false, route, account));
         }
     } else if let Some(parent_route) = tx
         .get::<v1::Pin>(&request.parent_id)
@@ -2104,9 +2214,11 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
     {
         validate_route(&parent_route, &exec_env)?;
         if cross_family(tx.state(), &parent_route)
-            && let Some(account) = ranked_accounts(tx.state(), &parent_route.pool_key, now).first()
+            && let Some(account) = route_accounts(tx, &parent_route, None, None)?
+                .into_iter()
+                .next()
         {
-            chosen = Some((0, false, parent_route, account.clone()));
+            chosen = Some((0, false, parent_route, account));
         }
     } else {
         return Err(invalid());
@@ -2701,8 +2813,34 @@ pub(crate) fn admitted_account(
     })
 }
 
-/// Tier 1 (another healthy account in the same pool) then Tier 2 (the policy chain in order).
+/// Tier 1 (another healthy account in the same pool) then Tier 2 (the policy chain in order); queues the agent when neither admits.
 pub(crate) fn rollover(
+    tx: &mut Tx,
+    agent_id: &str,
+    cause: Option<ErrorClass>,
+    reason: &str,
+) -> Result<Option<v1::Pin>, crate::error::Rejection> {
+    if let Some(next) = try_rollover(tx, agent_id, cause, reason)? {
+        return Ok(Some(next));
+    }
+    set_agent_state(tx, agent_id, AgentState::Queued)?;
+    if cross_family_wait(tx.state(), reviewer_author(tx.state(), agent_id).as_deref()).is_some() {
+        // The queue write stays so the account cooldown commits; the overlay makes the wait readable on the agent row.
+        set_overlay(
+            tx,
+            agent_id,
+            &v1::ProviderError {
+                class: Some(ErrorClass::MacroQuotaExhausted as i32),
+                reason_code: review_gates::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
+                ..Default::default()
+            },
+        );
+    }
+    Ok(None)
+}
+
+/// [`rollover`] without the queue fallback: `None` leaves the agent untouched.
+fn try_rollover(
     tx: &mut Tx,
     agent_id: &str,
     cause: Option<ErrorClass>,
@@ -2711,16 +2849,18 @@ pub(crate) fn rollover(
     let pin = tx.get::<v1::Pin>(agent_id).cloned().ok_or_else(not_found)?;
     let route = pin.route.clone().unwrap_or_default();
     let current_account = pin.account_key.clone();
-    let now = now_ms(tx);
     let author = reviewer_author(tx.state(), agent_id);
     let tier1 = cross_family_ok(tx.state(), author.as_deref(), &route)
         .is_ok()
         .then(|| {
-            let ranked = ranked_accounts(tx.state(), &route.pool_key, now)
-                .into_iter()
-                .filter(|account| *account != current_account);
-            admitted_account(tx, &pin, &route, ranked)
+            route_accounts(tx, &route, Some(&current_account), Some(agent_id)).map(|ranked| {
+                let ranked = ranked
+                    .into_iter()
+                    .filter(|account| *account != current_account);
+                admitted_account(tx, &pin, &route, ranked)
+            })
         })
+        .transpose()?
         .flatten();
     if let Some(account) = tier1 {
         let next = install_pin(
@@ -2769,7 +2909,8 @@ pub(crate) fn rollover(
             let Ok(mode) = validate_route(&candidate.route, &exec_env) else {
                 continue;
             };
-            let ranked = ranked_accounts(tx.state(), &candidate.route.pool_key, now);
+            let ranked =
+                route_accounts(tx, &candidate.route, Some(&current_account), Some(agent_id))?;
             let Some(account) = admitted_account(tx, &pin, &candidate.route, ranked) else {
                 continue;
             };
@@ -2797,19 +2938,6 @@ pub(crate) fn rollover(
             *active = (*active).max(candidate.ordinal);
             return Ok(Some(next));
         }
-    }
-    set_agent_state(tx, agent_id, AgentState::Queued)?;
-    if cross_family_wait(tx.state(), author.as_deref()).is_some() {
-        // The queue write stays so the account cooldown commits; the overlay makes the wait readable on the agent row.
-        set_overlay(
-            tx,
-            agent_id,
-            &v1::ProviderError {
-                class: Some(ErrorClass::MacroQuotaExhausted as i32),
-                reason_code: review_gates::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
-                ..Default::default()
-            },
-        );
     }
     Ok(None)
 }
@@ -3272,7 +3400,37 @@ pub(crate) fn outage_rejected_in_tx(
     Ok(true)
 }
 
+/// Whether the agent's pinned route is served by owner-added account sources (legacy pools keep timer holds).
+fn pinned_to_managed_pool(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
+    let Some(route) = tx
+        .get::<v1::Pin>(agent_id)
+        .and_then(|pin| pin.route.as_ref())
+    else {
+        return Ok(false);
+    };
+    let provider = crate::routing::accounts::provider_for_harness(&route.harness_key);
+    Ok(!managed_account_ids(tx.sql, provider)?.is_empty())
+}
+
+/// A rejected quota window is fully used until it resets.
+fn record_exhausted_window(tx: &mut Tx, account: &str, signal: &crate::harness::ProviderSignal) {
+    use crate::harness::QuotaWindowKind;
+    let window_key = match signal.quota_window {
+        Some(QuotaWindowKind::FiveHour) => "five_hour",
+        Some(QuotaWindowKind::Weekly) => "seven_day",
+        Some(QuotaWindowKind::Burst) | None => return,
+    };
+    let sample = crate::harness::pool::QuotaWindowSample {
+        window_key: window_key.to_owned(),
+        used_fraction: 1.0,
+        resets_at: signal.resets_at,
+        measured_at: tx.now,
+    };
+    crate::routing::accounts::record_quota_windows_in_tx(tx, account, &[sample]);
+}
+
 /// Records the class's account evidence, the durable hold with its deadline, the overlay, and a new probe epoch.
+/// A quota-exhausted agent on a managed pool with a known reset fails over at once when another source admits it.
 fn hold_for_outage_in_tx(
     tx: &mut Tx,
     agent_id: &str,
@@ -3294,6 +3452,25 @@ fn hold_for_outage_in_tx(
         ErrorClass::MacroQuotaExhausted => {
             if let Some(at) = signal.resets_at {
                 cool_account(tx, &account, ts(at));
+            }
+            record_exhausted_window(tx, &account, signal);
+            if signal.resets_at.is_some()
+                && pinned_to_managed_pool(tx, agent_id)?
+                && try_rollover(tx, agent_id, Some(class), "macro_quota_failover")?.is_some()
+            {
+                clear_overlay(tx, agent_id);
+                if let Some(meta) = tx.internal().agents.get_mut(agent_id)
+                    && matches!(
+                        meta.hold.as_ref().map(|hold| &hold.reason),
+                        Some(crate::state::HoldReason::Outage { .. })
+                    )
+                {
+                    meta.hold = None;
+                }
+                if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
+                    refresh_mission(tx, &mission_id);
+                }
+                return Ok(());
             }
         }
         ErrorClass::SessionLost | ErrorClass::FatalConfig => {}
@@ -3484,7 +3661,7 @@ impl PrimaryMove {
 fn plan_primary(tx: &Tx, agent_id: &str) -> Result<PrimaryMove, crate::error::Rejection> {
     let pin = tx.get::<v1::Pin>(agent_id).cloned().ok_or_else(not_found)?;
     let primary = failback_primary(tx.state(), agent_id)?;
-    let account = ranked_accounts(tx.state(), &primary.pool_key, now_ms(tx))
+    let account = route_accounts(tx, &primary, None, None)?
         .into_iter()
         .next()
         .ok_or_else(|| no_account(tx.state(), agent_id))?;

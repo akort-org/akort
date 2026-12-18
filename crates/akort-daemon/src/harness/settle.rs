@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
 use super::ProviderSignal;
-use super::pool::{ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome};
+use super::pool::{QuotaWindowSample, ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome};
 use super::transcript::{Cursor, Ordinals, Output, RowWrites, SEGMENT_BYTES, write_in_tx};
 use crate::Io;
 use crate::daemon::AkortDaemon;
@@ -1489,6 +1489,20 @@ impl TurnObserver for FanOut {
             for observer in &self.0 {
                 observer
                     .on_provider_error(agent_id, attempt, signal.clone())
+                    .await;
+            }
+        })
+    }
+
+    fn on_quota_telemetry<'a>(
+        &'a self,
+        account_key: &'a str,
+        windows: Vec<QuotaWindowSample>,
+    ) -> Io<'a, ()> {
+        Box::pin(async move {
+            for observer in &self.0 {
+                observer
+                    .on_quota_telemetry(account_key, windows.clone())
                     .await;
             }
         })

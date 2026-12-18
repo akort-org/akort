@@ -1157,7 +1157,7 @@ commands! {
     BeginPairingRequest => remote::begin_pairing, auth |_r, _id| CommandAction::OwnerOnly("BeginPairingRequest"), canonical identity;
     PairDeviceRequest => remote::pair_device, auth |_r, _id| CommandAction::OwnerOnly("PairDeviceRequest"), canonical identity;
     RevokeDeviceRequest => remote::revoke_device, auth |_r, _id| CommandAction::OwnerOnly("RevokeDeviceRequest");
-    LaunchLocalAccountLoginRequest => remediation::launch_local_account_login, auth |_r, _id| CommandAction::OwnerOnly("LaunchLocalAccountLoginRequest");
+    LaunchLocalAccountLoginRequest => remediation::launch_local_account_login, auth |_r, _id| CommandAction::OwnerOnly("LaunchLocalAccountLoginRequest"), settled crate::routing::accounts::local_login_settled;
     LinkEnvironmentRequest => remote::link_environment;
     UnlinkEnvironmentRequest => remote::unlink_environment;
     DispatchBranchRequest => mesh::service::dispatch_branch;
