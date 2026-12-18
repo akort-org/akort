@@ -3,13 +3,20 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use actix_web::{HttpResponse, web};
 use async_trait::async_trait;
+use ring::rand::SystemRandom;
+use ring::signature::{
+    ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, RSA_PKCS1_SHA256, RsaKeyPair,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::config::PushSinkKind;
+use crate::clock::{Clock, SystemClock};
+use crate::config::{ApnsConfig, ApnsPushType, Config, FcmConfig, PushSinkKind};
 use crate::crypto::{self, PushOp};
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -57,6 +64,8 @@ pub struct WakeupPayload {
 pub enum PushError {
     Unavailable,
     Rejected,
+    /// The provider says the token will never work again; the caller prunes it.
+    InvalidToken,
 }
 
 impl PushError {
@@ -64,6 +73,7 @@ impl PushError {
         match self {
             Self::Unavailable => "sink_unavailable",
             Self::Rejected => "sink_rejected",
+            Self::InvalidToken => "invalid_token",
         }
     }
 }
@@ -119,61 +129,640 @@ impl PushSink for MemorySink {
     }
 }
 
-/// Logs environment and effective kind only: push tokens never reach the logs.
-fn log_stub_delivery(provider: &'static str, payload: &WakeupPayload) {
-    tracing::info!(
-        provider,
-        environment_id = %payload.environment_id,
-        wake_kind = payload.wake_kind.as_str(),
-        "wakeup accepted by stub sink; nothing sent"
-    );
+/// Per-request bound for provider calls: a stalled provider must not hold a wakeup open.
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(10);
+const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Backoff before each transient retry; its length is the retry budget.
+const RETRY_BACKOFF_MS: [u64; 2] = [20, 50];
+/// Provider error bodies are tiny; anything larger is not worth reading.
+const MAX_PROVIDER_BODY_BYTES: usize = 16 * 1024;
+/// APNs refuses provider tokens older than an hour and throttles refreshes under 20 minutes.
+pub const APNS_JWT_TTL_SECS: u64 = 3_000;
+pub const FCM_TOKEN_MAX_TTL_SECS: u64 = 3_600;
+pub const FCM_TOKEN_REFRESH_MARGIN_SECS: u64 = 60;
+pub const FCM_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
+const APNS_INVALID_TOKEN_REASONS: [&str; 3] =
+    ["BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"];
+
+/// Construction failures; fixed codes so key material never reaches a log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushConfigError {
+    InvalidPrivateKey,
+    InvalidBaseUrl,
+    HttpClient,
 }
 
-/// Log-only stub: `Config` carries no APNs credentials, so it is never ready.
+impl PushConfigError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::InvalidPrivateKey => "invalid_private_key",
+            Self::InvalidBaseUrl => "invalid_base_url",
+            Self::HttpClient => "http_client",
+        }
+    }
+}
+
+impl fmt::Display for PushConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for PushConfigError {}
+
+fn provider_client() -> Result<reqwest::Client, PushConfigError> {
+    reqwest::Client::builder()
+        .timeout(PROVIDER_TIMEOUT)
+        .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| PushConfigError::HttpClient)
+}
+
+fn pkcs8_der(private_key_pem: &str) -> Result<Vec<u8>, PushConfigError> {
+    pem::parse(private_key_pem.trim())
+        .ok()
+        .filter(|block| block.tag() == "PRIVATE KEY")
+        .map(pem::Pem::into_contents)
+        .ok_or(PushConfigError::InvalidPrivateKey)
+}
+
+/// Compact JWS: `b64url(header).b64url(claims).b64url(signature)`.
+fn signed_jwt(
+    header: &serde_json::Value,
+    claims: &serde_json::Value,
+    sign: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> Option<String> {
+    let input = format!(
+        "{}.{}",
+        crypto::b64_encode(header.to_string().as_bytes()),
+        crypto::b64_encode(claims.to_string().as_bytes())
+    );
+    let signature = sign(input.as_bytes())?;
+    Some(format!("{input}.{}", crypto::b64_encode(&signature)))
+}
+
+/// A token is spliced into the APNs URL path, so anything that could change the request target is refused.
+pub fn is_valid_push_token(token: &str) -> bool {
+    !token.is_empty()
+        && token != "."
+        && token != ".."
+        && token.len() <= MAX_PUSH_TOKEN_BYTES
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'%' | b'?' | b'#'))
+}
+
+/// A provider credential (APNs JWT or FCM access token) and the second it stops being usable.
+struct CachedCredential {
+    value: String,
+    expires_at_secs: u64,
+}
+
+fn cached_credential(
+    slot: &mut Option<CachedCredential>,
+    stale: Option<&str>,
+    now_secs: u64,
+    margin_secs: u64,
+) -> Option<String> {
+    if stale.is_some() && slot.as_ref().map(|c| c.value.as_str()) == stale {
+        *slot = None;
+    }
+    slot.as_ref()
+        .filter(|c| now_secs.saturating_add(margin_secs) < c.expires_at_secs)
+        .map(|c| c.value.clone())
+}
+
+/// One provider round trip, classified before any body text is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    Delivered,
+    InvalidToken,
+    /// The provider refused our credential: refresh it and retry once.
+    AuthRejected,
+    Transient,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Step {
+    Done(Result<(), PushError>),
+    /// Retry after `backoff`; `refresh` discards the credential the failed attempt used.
+    Retry {
+        refresh: bool,
+        backoff: Option<Duration>,
+    },
+}
+
+/// Shared retry policy: one credential refresh on `AuthRejected`, bounded backoff on `Transient`.
 #[derive(Debug, Default)]
-pub struct ApnsSink;
+struct RetryPolicy {
+    reauthed: bool,
+    transient_retries: usize,
+}
+
+impl RetryPolicy {
+    fn next(&mut self, attempt: Attempt) -> Step {
+        match attempt {
+            Attempt::Delivered => Step::Done(Ok(())),
+            Attempt::InvalidToken => Step::Done(Err(PushError::InvalidToken)),
+            Attempt::Rejected => Step::Done(Err(PushError::Rejected)),
+            Attempt::AuthRejected if !self.reauthed => {
+                self.reauthed = true;
+                Step::Retry {
+                    refresh: true,
+                    backoff: None,
+                }
+            }
+            Attempt::AuthRejected => Step::Done(Err(PushError::Rejected)),
+            Attempt::Transient => match RETRY_BACKOFF_MS.get(self.transient_retries) {
+                Some(ms) => {
+                    self.transient_retries += 1;
+                    Step::Retry {
+                        refresh: false,
+                        backoff: Some(Duration::from_millis(*ms)),
+                    }
+                }
+                None => Step::Done(Err(PushError::Unavailable)),
+            },
+        }
+    }
+}
+
+async fn read_capped(mut resp: reqwest::Response) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if body.len() + chunk.len() > MAX_PROVIDER_BODY_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
+}
+
+fn is_transient(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// The aps dictionary plus the three opaque wake fields; nothing else ever reaches Apple.
+pub fn apns_payload(push_type: ApnsPushType, payload: &WakeupPayload) -> serde_json::Value {
+    let aps = match push_type {
+        ApnsPushType::Background => json!({"content-available": 1}),
+        ApnsPushType::Alert => json!({
+            "alert": {"loc-key": format!("AKORT_WAKE_{}", payload.wake_kind.as_str().to_ascii_uppercase())},
+            "content-available": 1,
+            "sound": "default",
+        }),
+    };
+    json!({"aps": aps, "akort": payload})
+}
+
+/// Data-only message: the three opaque wake fields and nothing the OS would render.
+pub fn fcm_message(push_token: &str, payload: &WakeupPayload) -> serde_json::Value {
+    json!({"message": {
+        "token": push_token,
+        "data": payload,
+        "android": {"priority": "HIGH"},
+    }})
+}
+
+struct ApnsInner {
+    key: EcdsaKeyPair,
+    rng: SystemRandom,
+    key_id: String,
+    team_id: String,
+    topic: String,
+    base_url: reqwest::Url,
+    push_type: ApnsPushType,
+    client: reqwest::Client,
+    clock: Arc<dyn Clock>,
+    jwt: Mutex<Option<CachedCredential>>,
+}
+
+impl ApnsInner {
+    fn jwt(&self, stale: Option<&str>) -> Option<String> {
+        let now_secs = self.clock.now_ms() / 1000;
+        let mut slot = self.jwt.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(jwt) = cached_credential(&mut slot, stale, now_secs, 0) {
+            return Some(jwt);
+        }
+        let jwt = signed_jwt(
+            &json!({"alg": "ES256", "kid": self.key_id}),
+            &json!({"iss": self.team_id, "iat": now_secs}),
+            |input| Some(self.key.sign(&self.rng, input).ok()?.as_ref().to_vec()),
+        )?;
+        *slot = Some(CachedCredential {
+            value: jwt.clone(),
+            expires_at_secs: now_secs.saturating_add(APNS_JWT_TTL_SECS),
+        });
+        Some(jwt)
+    }
+
+    async fn send(&self, url: &str, jwt: &str, body: &[u8]) -> Attempt {
+        let priority = match self.push_type {
+            ApnsPushType::Alert => "10",
+            ApnsPushType::Background => "5",
+        };
+        let sent = self
+            .client
+            .post(url)
+            .header("authorization", format!("bearer {jwt}"))
+            .header("apns-topic", &self.topic)
+            .header("apns-push-type", self.push_type.as_str())
+            .header("apns-priority", priority)
+            .header("content-type", "application/json")
+            .body(body.to_vec())
+            .send()
+            .await;
+        let Ok(resp) = sent else {
+            return Attempt::Transient;
+        };
+        let status = resp.status();
+        match status.as_u16() {
+            _ if status.is_success() => Attempt::Delivered,
+            410 => Attempt::InvalidToken,
+            400 => {
+                #[derive(Deserialize)]
+                struct Reason {
+                    reason: String,
+                }
+                let reason = read_capped(resp)
+                    .await
+                    .and_then(|body| serde_json::from_slice::<Reason>(&body).ok());
+                match reason {
+                    Some(r) if APNS_INVALID_TOKEN_REASONS.contains(&r.reason.as_str()) => {
+                        Attempt::InvalidToken
+                    }
+                    _ => Attempt::Rejected,
+                }
+            }
+            403 => Attempt::AuthRejected,
+            _ if is_transient(status) => Attempt::Transient,
+            _ => Attempt::Rejected,
+        }
+    }
+
+    async fn deliver(&self, target: &PushTarget, payload: &WakeupPayload) -> Result<(), PushError> {
+        if target.platform != Platform::Apns {
+            return Err(PushError::Rejected);
+        }
+        if !is_valid_push_token(&target.push_token) {
+            return Err(PushError::InvalidToken);
+        }
+        let mut url = self.base_url.clone();
+        url.path_segments_mut()
+            .map_err(|_| PushError::Rejected)?
+            .pop_if_empty()
+            .extend(["3", "device", target.push_token.as_str()]);
+        let url = url.as_str();
+        let body = apns_payload(self.push_type, payload)
+            .to_string()
+            .into_bytes();
+        let mut policy = RetryPolicy::default();
+        let mut stale: Option<String> = None;
+        loop {
+            let (attempt, jwt) = match self.jwt(stale.take().as_deref()) {
+                Some(jwt) => (self.send(url, &jwt, &body).await, Some(jwt)),
+                None => (Attempt::Transient, None),
+            };
+            match policy.next(attempt) {
+                Step::Done(result) => return result,
+                Step::Retry { refresh, backoff } => {
+                    stale = jwt.filter(|_| refresh);
+                    if let Some(delay) = backoff {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// APNs over HTTP/2 with an ES256 provider token; unconfigured it is never ready and fails closed.
+#[derive(Clone, Default)]
+pub struct ApnsSink {
+    inner: Option<Arc<ApnsInner>>,
+}
+
+/// Keeps `Arc::new(ApnsSink)` meaning "unconfigured", as it did when the sink was a unit stub.
+#[allow(non_upper_case_globals)]
+pub const ApnsSink: ApnsSink = ApnsSink::unconfigured();
+
+impl fmt::Debug for ApnsSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApnsSink")
+            .field("configured", &self.inner.is_some())
+            .finish()
+    }
+}
+
+impl ApnsSink {
+    pub const fn unconfigured() -> Self {
+        Self { inner: None }
+    }
+
+    pub fn new(config: ApnsConfig) -> Result<Self, PushConfigError> {
+        Self::with_clock(config, Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(config: ApnsConfig, clock: Arc<dyn Clock>) -> Result<Self, PushConfigError> {
+        let rng = SystemRandom::new();
+        let der = pkcs8_der(&config.private_key_pem)?;
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &der, &rng)
+            .map_err(|_| PushConfigError::InvalidPrivateKey)?;
+        let base_url = reqwest::Url::parse(&config.base_url)
+            .ok()
+            .filter(|url| !url.cannot_be_a_base())
+            .ok_or(PushConfigError::InvalidBaseUrl)?;
+        Ok(Self {
+            inner: Some(Arc::new(ApnsInner {
+                key,
+                rng,
+                key_id: config.key_id,
+                team_id: config.team_id,
+                topic: config.topic,
+                base_url,
+                push_type: config.push_type,
+                client: provider_client()?,
+                clock,
+                jwt: Mutex::new(None),
+            })),
+        })
+    }
+}
 
 #[async_trait]
 impl PushSink for ApnsSink {
-    async fn deliver(
-        &self,
-        _target: &PushTarget,
-        payload: &WakeupPayload,
-    ) -> Result<(), PushError> {
-        log_stub_delivery("apns", payload);
-        Ok(())
+    async fn deliver(&self, target: &PushTarget, payload: &WakeupPayload) -> Result<(), PushError> {
+        match &self.inner {
+            Some(inner) => inner.deliver(target, payload).await,
+            None => Err(PushError::Unavailable),
+        }
     }
 
     fn ready(&self) -> bool {
-        false
+        self.inner.is_some()
     }
 }
 
-/// Log-only stub: `Config` carries no FCM credentials, so it is never ready.
-#[derive(Debug, Default)]
-pub struct FcmSink;
+struct FcmInner {
+    key: RsaKeyPair,
+    rng: SystemRandom,
+    client_email: String,
+    token_url: String,
+    send_url: String,
+    client: reqwest::Client,
+    clock: Arc<dyn Clock>,
+    /// Async lock: concurrent deliveries share one token exchange instead of racing.
+    token: tokio::sync::Mutex<Option<CachedCredential>>,
+}
+
+impl FcmInner {
+    fn assertion(&self, now_secs: u64) -> Option<String> {
+        signed_jwt(
+            &json!({"alg": "RS256", "typ": "JWT"}),
+            &json!({
+                "iss": self.client_email,
+                "scope": FCM_SCOPE,
+                "aud": self.token_url,
+                "iat": now_secs,
+                "exp": now_secs + FCM_TOKEN_MAX_TTL_SECS,
+            }),
+            |input| {
+                let mut signature = vec![0; self.key.public().modulus_len()];
+                self.key
+                    .sign(&RSA_PKCS1_SHA256, &self.rng, input, &mut signature)
+                    .ok()?;
+                Some(signature)
+            },
+        )
+    }
+
+    async fn access_token(&self, stale: Option<&str>) -> Result<String, Attempt> {
+        let mut slot = self.token.lock().await;
+        let now_secs = self.clock.now_ms() / 1000;
+        if let Some(token) =
+            cached_credential(&mut slot, stale, now_secs, FCM_TOKEN_REFRESH_MARGIN_SECS)
+        {
+            return Ok(token);
+        }
+        let assertion = self.assertion(now_secs).ok_or(Attempt::Transient)?;
+        let resp = self
+            .client
+            .post(&self.token_url)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"
+            ))
+            .send()
+            .await
+            .map_err(|_| Attempt::Transient)?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(if is_transient(status) {
+                Attempt::Transient
+            } else {
+                Attempt::Rejected
+            });
+        }
+        #[derive(Deserialize)]
+        struct TokenResponse {
+            access_token: String,
+            expires_in: Option<u64>,
+        }
+        let grant = read_capped(resp)
+            .await
+            .and_then(|body| serde_json::from_slice::<TokenResponse>(&body).ok())
+            .filter(|grant| !grant.access_token.is_empty())
+            .ok_or(Attempt::Rejected)?;
+        let ttl = grant
+            .expires_in
+            .unwrap_or(FCM_TOKEN_MAX_TTL_SECS)
+            .min(FCM_TOKEN_MAX_TTL_SECS);
+        *slot = Some(CachedCredential {
+            value: grant.access_token.clone(),
+            expires_at_secs: now_secs.saturating_add(ttl),
+        });
+        Ok(grant.access_token)
+    }
+
+    async fn send(&self, access_token: &str, body: &[u8]) -> Attempt {
+        let sent = self
+            .client
+            .post(&self.send_url)
+            .header("authorization", format!("Bearer {access_token}"))
+            .header("content-type", "application/json")
+            .body(body.to_vec())
+            .send()
+            .await;
+        let Ok(resp) = sent else {
+            return Attempt::Transient;
+        };
+        let status = resp.status();
+        match status.as_u16() {
+            _ if status.is_success() => Attempt::Delivered,
+            410 => Attempt::InvalidToken,
+            400 | 404 => {
+                let unregistered = read_capped(resp)
+                    .await
+                    .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+                    .is_some_and(|body| fcm_error_is_unregistered(&body));
+                if unregistered {
+                    Attempt::InvalidToken
+                } else {
+                    Attempt::Rejected
+                }
+            }
+            401 => Attempt::AuthRejected,
+            _ if is_transient(status) => Attempt::Transient,
+            _ => Attempt::Rejected,
+        }
+    }
+
+    async fn deliver(&self, target: &PushTarget, payload: &WakeupPayload) -> Result<(), PushError> {
+        if target.platform != Platform::Fcm {
+            return Err(PushError::Rejected);
+        }
+        if !is_valid_push_token(&target.push_token) {
+            return Err(PushError::InvalidToken);
+        }
+        let body = fcm_message(&target.push_token, payload)
+            .to_string()
+            .into_bytes();
+        let mut policy = RetryPolicy::default();
+        let mut stale: Option<String> = None;
+        loop {
+            let (attempt, token) = match self.access_token(stale.take().as_deref()).await {
+                Ok(token) => (self.send(&token, &body).await, Some(token)),
+                Err(attempt) => (attempt, None),
+            };
+            match policy.next(attempt) {
+                Step::Done(result) => return result,
+                Step::Retry { refresh, backoff } => {
+                    stale = token.filter(|_| refresh);
+                    if let Some(delay) = backoff {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `error.details[].errorCode == "UNREGISTERED"` in a google.rpc.Status body.
+fn fcm_error_is_unregistered(body: &serde_json::Value) -> bool {
+    body["error"]["details"]
+        .as_array()
+        .is_some_and(|details| details.iter().any(|d| d["errorCode"] == "UNREGISTERED"))
+}
+
+/// FCM HTTP v1 with a cached OAuth2 service-account token; unconfigured it is never ready and fails closed.
+#[derive(Clone, Default)]
+pub struct FcmSink {
+    inner: Option<Arc<FcmInner>>,
+}
+
+/// Keeps `Arc::new(FcmSink)` meaning "unconfigured", as it did when the sink was a unit stub.
+#[allow(non_upper_case_globals)]
+pub const FcmSink: FcmSink = FcmSink::unconfigured();
+
+impl fmt::Debug for FcmSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FcmSink")
+            .field("configured", &self.inner.is_some())
+            .finish()
+    }
+}
+
+impl FcmSink {
+    pub const fn unconfigured() -> Self {
+        Self { inner: None }
+    }
+
+    pub fn new(config: FcmConfig) -> Result<Self, PushConfigError> {
+        Self::with_clock(config, Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(config: FcmConfig, clock: Arc<dyn Clock>) -> Result<Self, PushConfigError> {
+        let der = pkcs8_der(&config.private_key_pem)?;
+        let key = RsaKeyPair::from_pkcs8(&der).map_err(|_| PushConfigError::InvalidPrivateKey)?;
+        Ok(Self {
+            inner: Some(Arc::new(FcmInner {
+                key,
+                rng: SystemRandom::new(),
+                client_email: config.client_email,
+                send_url: format!(
+                    "{}/v1/projects/{}/messages:send",
+                    config.base_url, config.project_id
+                ),
+                token_url: config.token_url,
+                client: provider_client()?,
+                clock,
+                token: tokio::sync::Mutex::new(None),
+            })),
+        })
+    }
+}
 
 #[async_trait]
 impl PushSink for FcmSink {
-    async fn deliver(
-        &self,
-        _target: &PushTarget,
-        payload: &WakeupPayload,
-    ) -> Result<(), PushError> {
-        log_stub_delivery("fcm", payload);
-        Ok(())
+    async fn deliver(&self, target: &PushTarget, payload: &WakeupPayload) -> Result<(), PushError> {
+        match &self.inner {
+            Some(inner) => inner.deliver(target, payload).await,
+            None => Err(PushError::Unavailable),
+        }
     }
 
     fn ready(&self) -> bool {
-        false
+        self.inner.is_some()
     }
 }
 
+/// Unconfigured provider sinks: kept for callers that only know the kind.
 pub fn sink_for(kind: PushSinkKind) -> Arc<dyn PushSink> {
     match kind {
         PushSinkKind::Memory => Arc::new(MemorySink::new()),
-        PushSinkKind::Apns => Arc::new(ApnsSink),
-        PushSinkKind::Fcm => Arc::new(FcmSink),
+        PushSinkKind::Apns => Arc::new(ApnsSink::unconfigured()),
+        PushSinkKind::Fcm => Arc::new(FcmSink::unconfigured()),
+    }
+}
+
+/// Missing or unusable credentials fail closed: the sink stays unready and `/readyz` reports it.
+fn configured_or_log<S: Default>(
+    provider: &'static str,
+    built: Option<Result<S, PushConfigError>>,
+) -> S {
+    match built {
+        Some(Ok(sink)) => sink,
+        Some(Err(err)) => {
+            tracing::error!(
+                provider,
+                error_code = err.code(),
+                "push sink credentials rejected; not ready"
+            );
+            S::default()
+        }
+        None => {
+            tracing::error!(
+                provider,
+                "push sink selected without credentials; not ready"
+            );
+            S::default()
+        }
+    }
+}
+
+pub fn sink_for_config(config: &Config) -> Arc<dyn PushSink> {
+    match config.push_sink {
+        PushSinkKind::Memory => Arc::new(MemorySink::new()),
+        PushSinkKind::Apns => Arc::new(configured_or_log(
+            "apns",
+            config.apns.clone().map(ApnsSink::new),
+        )),
+        PushSinkKind::Fcm => Arc::new(configured_or_log(
+            "fcm",
+            config.fcm.clone().map(FcmSink::new),
+        )),
     }
 }
 
@@ -512,6 +1101,21 @@ impl PushStore {
         })
     }
 
+    /// Drops a token the provider reported as permanently invalid; the sender pin stays.
+    pub fn prune_invalid_token(&self, environment_id: &str, push_token: &str, now_ms: u64) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let StoreInner { envs, counts, .. } = &mut *guard;
+        let Some(regs) = envs.get_mut(environment_id) else {
+            return false;
+        };
+        if regs.by_token.remove(push_token).is_none() {
+            return false;
+        }
+        counts.registrations -= 1;
+        regs.last_mutation_at_ms = now_ms;
+        true
+    }
+
     pub fn wake_route(&self, environment_id: &str) -> Option<WakeRoute> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let regs = inner.envs.get(environment_id)?;
@@ -688,7 +1292,6 @@ mod tests {
     use super::test_support::{registration_json, sign, signing_key, unregistration_json};
     use super::*;
     use crate::build_app;
-    use crate::config::Config;
     use crate::testing::{self, TEST_START_MS};
     use actix_web::http::StatusCode;
     use actix_web::test::{self, TestRequest};
@@ -1561,22 +2164,300 @@ mod tests {
         );
     }
 
-    #[actix_web::test]
-    async fn stub_sinks_are_log_only_and_not_ready() {
-        let target = PushTarget {
-            platform: Platform::Apns,
-            push_token: "secret-token".into(),
-        };
-        let payload = WakeupPayload {
+    fn wake_target(platform: Platform, token: &str) -> PushTarget {
+        PushTarget {
+            platform,
+            push_token: token.into(),
+        }
+    }
+
+    fn wake_payload() -> WakeupPayload {
+        WakeupPayload {
             environment_id: "e".into(),
-            wake_kind: WakeKind::Generic,
+            wake_kind: WakeKind::NeedsYou,
             opaque_nonce: "nonce_nonce_nonce".into(),
-        };
-        for sink in [sink_for(PushSinkKind::Apns), sink_for(PushSinkKind::Fcm)] {
+        }
+    }
+
+    fn p256_pem() -> String {
+        let doc =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+                .unwrap();
+        pem::encode(&pem::Pem::new("PRIVATE KEY", doc.as_ref().to_vec()))
+    }
+
+    fn apns_config(pem: String) -> ApnsConfig {
+        ApnsConfig {
+            key_id: "KEY123".into(),
+            team_id: "TEAM456".into(),
+            topic: "dev.akort.app".into(),
+            private_key_pem: pem,
+            base_url: "http://127.0.0.1:9".into(),
+            push_type: ApnsPushType::Alert,
+        }
+    }
+
+    fn fcm_config(pem: String) -> FcmConfig {
+        FcmConfig {
+            project_id: "p".into(),
+            client_email: "c@p.iam.gserviceaccount.com".into(),
+            private_key_pem: pem,
+            token_url: "http://127.0.0.1:9/token".into(),
+            base_url: "http://127.0.0.1:9".into(),
+        }
+    }
+
+    #[actix_web::test]
+    async fn unconfigured_sinks_are_not_ready_and_fail_closed() {
+        let apns_target = wake_target(Platform::Apns, "secret-token");
+        let fcm_target = wake_target(Platform::Fcm, "secret-token");
+        let sinks: [(Arc<dyn PushSink>, &PushTarget); 4] = [
+            (sink_for(PushSinkKind::Apns), &apns_target),
+            (sink_for(PushSinkKind::Fcm), &fcm_target),
+            (Arc::new(ApnsSink), &apns_target),
+            (Arc::new(FcmSink::unconfigured()), &fcm_target),
+        ];
+        for (sink, target) in sinks {
             assert!(!sink.ready());
-            assert_eq!(sink.deliver(&target, &payload).await, Ok(()));
+            assert_eq!(
+                sink.deliver(target, &wake_payload()).await,
+                Err(PushError::Unavailable)
+            );
         }
         assert!(sink_for(PushSinkKind::Memory).ready());
+    }
+
+    #[test]
+    fn sink_for_config_fails_closed_without_usable_credentials() {
+        let kind = |push_sink, apns, fcm| Config {
+            push_sink,
+            apns,
+            fcm,
+            ..Config::default()
+        };
+        assert!(sink_for_config(&kind(PushSinkKind::Memory, None, None)).ready());
+        assert!(!sink_for_config(&kind(PushSinkKind::Apns, None, None)).ready());
+        assert!(!sink_for_config(&kind(PushSinkKind::Fcm, None, None)).ready());
+        let garbage = pem::encode(&pem::Pem::new("PRIVATE KEY", vec![0; 3]));
+        let apns = |pem| Some(apns_config(pem));
+        let fcm = |pem| Some(fcm_config(pem));
+        assert!(!sink_for_config(&kind(PushSinkKind::Apns, apns(garbage.clone()), None)).ready());
+        assert!(!sink_for_config(&kind(PushSinkKind::Fcm, None, fcm(garbage))).ready());
+        assert!(sink_for_config(&kind(PushSinkKind::Apns, apns(p256_pem()), None)).ready());
+        assert!(
+            !sink_for_config(&kind(PushSinkKind::Fcm, None, fcm(p256_pem()))).ready(),
+            "an EC key cannot sign RS256"
+        );
+    }
+
+    #[test]
+    fn provider_keys_are_validated_at_construction() {
+        for bad in [
+            "",
+            "not a pem",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+        ] {
+            assert_eq!(
+                ApnsSink::new(apns_config(bad.into())).unwrap_err(),
+                PushConfigError::InvalidPrivateKey
+            );
+            assert_eq!(
+                FcmSink::new(fcm_config(bad.into())).unwrap_err(),
+                PushConfigError::InvalidPrivateKey
+            );
+        }
+        let sink = ApnsSink::new(apns_config(p256_pem())).unwrap();
+        assert!(sink.ready());
+        assert_eq!(format!("{sink:?}"), "ApnsSink { configured: true }");
+        for bad_base in ["not a url", "mailto:apns@example.com"] {
+            let mut config = apns_config(p256_pem());
+            config.base_url = bad_base.into();
+            assert_eq!(
+                ApnsSink::new(config).unwrap_err(),
+                PushConfigError::InvalidBaseUrl
+            );
+        }
+    }
+
+    #[test]
+    fn apns_jwt_is_es256_signed_and_cached_until_its_ttl() {
+        use ring::signature::KeyPair;
+        let rng = SystemRandom::new();
+        let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let public = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref(), &rng)
+            .unwrap()
+            .public_key()
+            .as_ref()
+            .to_vec();
+        let pem = pem::encode(&pem::Pem::new("PRIVATE KEY", doc.as_ref().to_vec()));
+        let clock = Arc::new(crate::clock::ManualClock::new(1_700_000_000_000));
+        let sink = ApnsSink::with_clock(apns_config(pem), clock.clone()).unwrap();
+        let inner = sink.inner.as_ref().unwrap();
+
+        let jwt = inner.jwt(None).unwrap();
+        let parts: Vec<_> = jwt.split('.').collect();
+        let decode = |part: &str| crypto::b64_decode(part).unwrap();
+        let header: serde_json::Value = serde_json::from_slice(&decode(parts[0])).unwrap();
+        let claims: serde_json::Value = serde_json::from_slice(&decode(parts[1])).unwrap();
+        assert_eq!(header, json!({"alg": "ES256", "kid": "KEY123"}));
+        assert_eq!(claims, json!({"iss": "TEAM456", "iat": 1_700_000_000u64}));
+        let signature = decode(parts[2]);
+        assert_eq!(signature.len(), 64, "raw P1363 r||s");
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, &public)
+            .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature)
+            .expect("signature verifies");
+
+        clock.advance((APNS_JWT_TTL_SECS - 1) * 1000);
+        assert_eq!(inner.jwt(None).unwrap(), jwt, "reused within the TTL");
+        assert_ne!(
+            inner.jwt(Some(&jwt)).unwrap(),
+            jwt,
+            "a rejected token is re-minted"
+        );
+        let refreshed = inner.jwt(None).unwrap();
+        clock.advance(APNS_JWT_TTL_SECS * 1000);
+        assert_ne!(inner.jwt(None).unwrap(), refreshed, "refreshed at the TTL");
+    }
+
+    #[test]
+    fn retry_policy_bounds_transient_retries_and_reauths_once() {
+        let mut policy = RetryPolicy::default();
+        let retry = |ms| Step::Retry {
+            refresh: false,
+            backoff: Some(Duration::from_millis(ms)),
+        };
+        assert_eq!(policy.next(Attempt::Transient), retry(20));
+        assert_eq!(policy.next(Attempt::Transient), retry(50));
+        assert_eq!(
+            policy.next(Attempt::Transient),
+            Step::Done(Err(PushError::Unavailable))
+        );
+
+        let mut policy = RetryPolicy::default();
+        let reauth = Step::Retry {
+            refresh: true,
+            backoff: None,
+        };
+        assert_eq!(policy.next(Attempt::AuthRejected), reauth);
+        assert_eq!(
+            policy.next(Attempt::AuthRejected),
+            Step::Done(Err(PushError::Rejected))
+        );
+
+        for (attempt, result) in [
+            (Attempt::Delivered, Ok(())),
+            (Attempt::InvalidToken, Err(PushError::InvalidToken)),
+            (Attempt::Rejected, Err(PushError::Rejected)),
+        ] {
+            assert_eq!(RetryPolicy::default().next(attempt), Step::Done(result));
+        }
+    }
+
+    #[test]
+    fn push_tokens_that_could_alter_the_request_target_are_invalid() {
+        assert!(is_valid_push_token("a1b2c3"));
+        assert!(is_valid_push_token("fcm:APA91b-x_y.z"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "..\\..\\x",
+            "a%2fb",
+            "a/b",
+            "a?b",
+            "a#b",
+            "a b",
+            "a\tb",
+            "a\u{7f}",
+            "tök",
+            "../x",
+        ] {
+            assert!(!is_valid_push_token(bad), "{bad:?}");
+        }
+        assert!(!is_valid_push_token(&"a".repeat(MAX_PUSH_TOKEN_BYTES + 1)));
+    }
+
+    #[actix_web::test]
+    async fn malformed_or_wrong_platform_targets_never_reach_the_provider() {
+        let sink = ApnsSink::new(apns_config(p256_pem())).unwrap();
+        let payload = wake_payload();
+        assert_eq!(
+            sink.deliver(&wake_target(Platform::Apns, "a/../b"), &payload)
+                .await,
+            Err(PushError::InvalidToken)
+        );
+        assert_eq!(
+            sink.deliver(&wake_target(Platform::Fcm, "abc"), &payload)
+                .await,
+            Err(PushError::Rejected),
+            "a token for another provider is never pruned on APNs' word"
+        );
+    }
+
+    #[test]
+    fn provider_payloads_carry_only_the_opaque_wake_fields() {
+        let payload = wake_payload();
+        let akort = json!({
+            "environment_id": "e",
+            "wake_kind": "needs_you",
+            "opaque_nonce": "nonce_nonce_nonce",
+        });
+        assert_eq!(
+            apns_payload(ApnsPushType::Background, &payload),
+            json!({"aps": {"content-available": 1}, "akort": akort})
+        );
+        assert_eq!(
+            apns_payload(ApnsPushType::Alert, &payload),
+            json!({
+                "aps": {
+                    "alert": {"loc-key": "AKORT_WAKE_NEEDS_YOU"},
+                    "content-available": 1,
+                    "sound": "default",
+                },
+                "akort": akort,
+            })
+        );
+        assert_eq!(
+            fcm_message("tok", &payload),
+            json!({"message": {"token": "tok", "data": akort, "android": {"priority": "HIGH"}}})
+        );
+        assert!(fcm_error_is_unregistered(&json!({"error": {"details": [
+            {"@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError", "errorCode": "UNREGISTERED"}
+        ]}})));
+        assert!(!fcm_error_is_unregistered(
+            &json!({"error": {"details": [{"errorCode": "INVALID_ARGUMENT"}]}})
+        ));
+    }
+
+    #[test]
+    fn prune_invalid_token_drops_only_that_token_and_keeps_the_pin() {
+        let store = PushStore::new();
+        for token in ["dead", "live"] {
+            store
+                .register(&registration(token, PrivacyMode::Typed, 100), 100)
+                .unwrap();
+        }
+
+        assert!(store.prune_invalid_token(ENV, "dead", 500));
+        assert!(!store.prune_invalid_token(ENV, "dead", 500), "already gone");
+        assert!(!store.prune_invalid_token("other_env", "live", 500));
+        assert_eq!(assert_counters_match(&store), counts(1, 0, 0));
+        let route = store.wake_route(ENV).unwrap();
+        assert_eq!(route.targets, vec![wake_target(Platform::Test, "live")]);
+        assert_eq!(
+            store.inner.lock().unwrap().envs[ENV].last_mutation_at_ms,
+            500
+        );
+
+        assert!(store.prune_invalid_token(ENV, "live", 600));
+        assert!(store.wake_route(ENV).is_none());
+        let mut other = registration("new", PrivacyMode::Typed, 700);
+        other.sender_pub_b64 = "someone-else".into();
+        assert_eq!(
+            store.register(&other, 700).unwrap_err(),
+            ApiError::Conflict("sender_mismatch"),
+            "the sender pin survives pruning"
+        );
     }
 
     #[test]
@@ -1584,8 +2465,16 @@ mod tests {
         for (err, code) in [
             (PushError::Unavailable, "sink_unavailable"),
             (PushError::Rejected, "sink_rejected"),
+            (PushError::InvalidToken, "invalid_token"),
         ] {
             assert_eq!(err.code(), code);
+            assert_eq!(err.to_string(), code);
+        }
+        for (err, code) in [
+            (PushConfigError::InvalidPrivateKey, "invalid_private_key"),
+            (PushConfigError::InvalidBaseUrl, "invalid_base_url"),
+            (PushConfigError::HttpClient, "http_client"),
+        ] {
             assert_eq!(err.to_string(), code);
         }
     }

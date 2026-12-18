@@ -6,7 +6,7 @@
 //! direct mesh connection). Each connection owns its sessions, so a reconnect or relay resume
 //! tears every one of them down and joiners run a fresh IK on new `session_id`s.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +29,8 @@ use rand::TryRngCore;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
-use tokio::sync::mpsc;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Status};
@@ -41,8 +42,10 @@ use crate::mesh::Transport;
 use crate::mesh::host_keys::HostKeys;
 use crate::mesh::pairing::{self, QrCoordination};
 use crate::mesh::transport::{self, MeshIo};
-use crate::storage::{Tx, read_meta, set_meta};
+use crate::state::{DaemonState, Entity};
+use crate::storage::{CommitBatch, Tx, read_meta, set_meta};
 use crate::v1;
+use crate::v1::event::Change;
 
 pub const META_OPERATOR_PUB: &str = "coord_operator_pub";
 pub const META_ENROLLED_AT_MS: &str = "coord_enrolled_at_ms";
@@ -114,7 +117,7 @@ pub enum WakeKind {
     Generic,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PushPlatform {
     Apns,
@@ -463,6 +466,8 @@ pub struct CoordTunnel<H: CoordHttp = HyperHttp> {
     tasks: Vec<JoinHandle<()>>,
     /// Reached via `MeshRuntime::coord_dialer`, which only holds a `Weak`.
     _dialer: Arc<RelayDialer>,
+    /// Reached via `MeshRuntime::coord_push`, which only holds a `Weak`.
+    _push: Arc<CoordPushBridge>,
 }
 
 impl<H: CoordHttp> Drop for CoordTunnel<H> {
@@ -472,6 +477,7 @@ impl<H: CoordHttp> Drop for CoordTunnel<H> {
         }
         let mesh = self.core.daemon.mesh();
         mesh.set_coord_dialer(None);
+        mesh.set_coord_push(None);
         mesh.pairing().set_coordination(None);
         mesh.pairing().set_rendezvous_sink(None);
     }
@@ -553,11 +559,18 @@ pub fn start_with<C: TunnelConnector, H: CoordHttp>(
     daemon
         .mesh()
         .set_coord_dialer(Some(Arc::downgrade(&dialer)));
+    let events = daemon.store.events.subscribe();
+    let watch = daemon.read(PushWatch::seed);
+    let (push_tx, push_rx) = mpsc::unbounded_channel();
+    let push = Arc::new(CoordPushBridge { commands: push_tx });
+    daemon.mesh().set_coord_push(Some(Arc::downgrade(&push)));
+    let push_worker = tokio::spawn(push_worker(core.clone(), events, push_rx, watch));
     let run = tokio::spawn(run(core.clone(), connector, served_tx, Some(dial_rx)));
     Ok(Some(CoordTunnel {
         core,
-        tasks: vec![run, serve, publish],
+        tasks: vec![run, serve, publish, push_worker],
         _dialer: dialer,
+        _push: push,
     }))
 }
 
@@ -583,6 +596,11 @@ impl<H: CoordHttp> CoordTunnel<H> {
 
     pub async fn wake(&self, kind: WakeKind) -> Result<(), DaemonError> {
         self.core.wake(kind).await
+    }
+
+    /// Reconciles the persisted `push_tokens` with the coordination server; returns the mutations sent.
+    pub async fn sync_push_registrations(&self) -> Result<usize, DaemonError> {
+        Ok(self.core.sync_push_registrations(false).await?.mutations)
     }
 
     pub async fn publish_rendezvous(
@@ -635,6 +653,214 @@ struct Core<H> {
     ns: String,
     operator_pub: Option<[u8; 32]>,
     wake_privacy: WakePrivacy,
+    /// `(platform, token)` pairs the coordination server is believed to hold.
+    synced_push: tokio::sync::Mutex<HashSet<(PushPlatform, String)>>,
+}
+
+struct StoredPushToken {
+    platform: PushPlatform,
+    token: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PushSync {
+    mutations: usize,
+    tokens_present: bool,
+}
+
+/// What the push worker accepts from the rest of the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushCommand {
+    SyncRegistrations { force: bool },
+    Wake(WakeKind),
+}
+
+/// The running tunnel's push worker inbox; `MeshRuntime` only holds a `Weak` to it.
+#[derive(Debug)]
+pub struct CoordPushBridge {
+    commands: mpsc::UnboundedSender<PushCommand>,
+}
+
+impl CoordPushBridge {
+    pub fn send(&self, command: PushCommand) -> bool {
+        self.commands.send(command).is_ok()
+    }
+}
+
+fn push_platform(raw: &str) -> Option<PushPlatform> {
+    match raw {
+        "ios" => Some(PushPlatform::Apns),
+        "android" => Some(PushPlatform::Fcm),
+        _ => None,
+    }
+}
+
+async fn load_push_tokens(daemon: &AkortDaemon) -> Result<Vec<StoredPushToken>, DaemonError> {
+    let rows = daemon
+        .query_ledger(|sql| {
+            let mut statement = sql.prepare(
+                "SELECT p.device_id, p.platform, p.token_ciphertext_or_opaque FROM push_tokens p
+                 LEFT JOIN device_keys d ON d.device_id = p.device_id
+                 WHERE COALESCE(d.revoked, 0) = 0
+                 ORDER BY p.device_id",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .map_err(|status| DaemonError::Invalid(status.message().to_owned()))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(
+            |(device_id, platform, token)| match push_platform(&platform) {
+                Some(platform) => Some(StoredPushToken { platform, token }),
+                None => {
+                    tracing::warn!(%device_id, "push token has an unknown platform; skipped");
+                    None
+                }
+            },
+        )
+        .collect())
+}
+
+/// What the push worker has seen of agents and owner requests, so only transitions wake.
+#[derive(Default)]
+struct PushWatch {
+    agents: HashMap<String, v1::AgentState>,
+    open_requests: HashSet<String>,
+}
+
+impl PushWatch {
+    fn seed(state: &DaemonState) -> Self {
+        let mut watch = Self::default();
+        watch.rescan(state);
+        watch
+    }
+
+    fn agent(&mut self, agent: &v1::Agent) -> Option<WakeKind> {
+        let state = crate::state::agent_state(agent)?;
+        let id = crate::state::ref_id(&agent.r#ref);
+        if self.agents.insert(id, state) == Some(state) {
+            return None;
+        }
+        match state {
+            v1::AgentState::NeedsYou | v1::AgentState::Failed => Some(WakeKind::NeedsYou),
+            v1::AgentState::Done => Some(WakeKind::WaveDone),
+            _ => None,
+        }
+    }
+
+    fn request(&mut self, request: &v1::OwnerRequest) -> Option<WakeKind> {
+        let id = crate::state::ref_id(&request.r#ref);
+        if request.resolution.is_some() {
+            self.open_requests.remove(&id);
+            return None;
+        }
+        if !self.open_requests.insert(id) {
+            return None;
+        }
+        Some(match request.body {
+            Some(v1::owner_request::Body::FailedCi(_)) => WakeKind::CiFailed,
+            _ => WakeKind::NeedsYou,
+        })
+    }
+
+    fn observe(&mut self, change: &Change) -> Option<WakeKind> {
+        match change {
+            Change::Agent(agent) => self.agent(agent),
+            Change::OwnerRequest(request) => self.request(request),
+            Change::Deleted(deleted) => {
+                if deleted.kind == v1::Agent::KIND {
+                    self.agents.remove(&deleted.id);
+                } else if deleted.kind == v1::OwnerRequest::KIND {
+                    self.open_requests.remove(&deleted.id);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Catches up with `state` after a lagged subscription, returning the wakes it missed.
+    fn rescan(&mut self, state: &DaemonState) -> Vec<WakeKind> {
+        let mut wakes = Vec::new();
+        let agents = state.tables.agents.values().filter_map(|a| self.agent(a));
+        push_unique_wakes(&mut wakes, agents.collect::<Vec<_>>());
+        let requests = state.tables.requests.values();
+        let requests = requests.filter_map(|r| self.request(r)).collect::<Vec<_>>();
+        push_unique_wakes(&mut wakes, requests);
+        self.agents
+            .retain(|id, _| state.tables.agents.contains_key(id));
+        self.open_requests
+            .retain(|id| state.tables.requests.contains_key(id));
+        wakes
+    }
+}
+
+fn push_unique_wakes(wakes: &mut Vec<WakeKind>, found: impl IntoIterator<Item = WakeKind>) {
+    for kind in found {
+        if !wakes.contains(&kind) {
+            wakes.push(kind);
+        }
+    }
+}
+
+fn is_push_token_receipt(change: &Change) -> bool {
+    matches!(change, Change::Receipt(receipt)
+        if receipt.phase() == v1::ReceiptPhase::Completed
+            && receipt.result.as_ref().is_some_and(|result| result.kind == "push_tokens"))
+}
+
+/// One task owns push registration sync and wakeups, so their HTTP never stalls the session actor.
+async fn push_worker<H: CoordHttp>(
+    core: Arc<Core<H>>,
+    mut events: broadcast::Receiver<Arc<CommitBatch>>,
+    mut commands: mpsc::UnboundedReceiver<PushCommand>,
+    mut watch: PushWatch,
+) {
+    loop {
+        let mut wakes = Vec::new();
+        let mut sync = None;
+        tokio::select! {
+            received = events.recv() => match received {
+                Ok(batch) => {
+                    for (_, event, _) in &batch.events {
+                        let Some(change) = &event.change else { continue };
+                        if is_push_token_receipt(change) {
+                            sync = Some(false);
+                        }
+                        push_unique_wakes(&mut wakes, watch.observe(change));
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {
+                    sync = Some(false);
+                    wakes = core.daemon.read(|state| watch.rescan(state));
+                }
+                Err(RecvError::Closed) => return,
+            },
+            command = commands.recv() => match command {
+                Some(PushCommand::SyncRegistrations { force }) => sync = Some(force),
+                Some(PushCommand::Wake(kind)) => wakes.push(kind),
+                None => return,
+            },
+        }
+        if let Some(force) = sync
+            && let Err(error) = core.sync_push_registrations(force).await
+        {
+            tracing::warn!(%error, "coordination push registration sync failed");
+        }
+        for kind in wakes {
+            core.wake_registered(kind).await;
+        }
+    }
 }
 
 fn host_keys(daemon: &AkortDaemon) -> Result<Arc<HostKeys>, DaemonError> {
@@ -749,6 +975,7 @@ impl<H: CoordHttp> Core<H> {
             ns,
             operator_pub: config.operator_pub,
             wake_privacy: config.wake_privacy,
+            synced_push: tokio::sync::Mutex::default(),
         })
     }
 
@@ -997,6 +1224,9 @@ impl<H: CoordHttp> Core<H> {
 
     /// On every welcome from a new relay instance: enrollments first, then revocations.
     async fn on_new_relay_instance(&self) {
+        if let Some(push) = self.daemon.mesh().coord_push() {
+            push.send(PushCommand::SyncRegistrations { force: true });
+        }
         if self.operator_pub.is_none() {
             return;
         }
@@ -1054,10 +1284,77 @@ impl<H: CoordHttp> Core<H> {
                 &body,
             )?)
             .await?;
-        if reply.is_success() {
+        // An unregister for a token the server no longer holds is already done.
+        if reply.is_success() || (!register && reply.status == 404) {
             Ok(())
         } else {
             Err(reply.into_error("push registration"))
+        }
+    }
+
+    /// Makes the server's registrations match the persisted `push_tokens`. `force` re-registers
+    /// every row, because a restarted coordination server has lost its in-memory registrations.
+    async fn sync_push_registrations(&self, force: bool) -> Result<PushSync, DaemonError> {
+        let mut synced = self.synced_push.lock().await;
+        let mut desired: Vec<(PushPlatform, String)> = Vec::new();
+        for stored in load_push_tokens(&self.daemon).await? {
+            let pair = (stored.platform, stored.token);
+            if !desired.contains(&pair) {
+                desired.push(pair);
+            }
+        }
+        let mut mutations = 0;
+        let stale: Vec<_> = synced
+            .iter()
+            .filter(|pair| !desired.contains(pair))
+            .cloned()
+            .collect();
+        for pair in stale {
+            match self.set_push_registration(pair.0, &pair.1, false).await {
+                Ok(()) => {
+                    synced.remove(&pair);
+                    mutations += 1;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, platform = ?pair.0, "coordination push unregister failed");
+                }
+            }
+        }
+        for pair in &desired {
+            if force {
+                synced.remove(pair);
+            } else if synced.contains(pair) {
+                continue;
+            }
+            match self.set_push_registration(pair.0, &pair.1, true).await {
+                Ok(()) => {
+                    synced.insert(pair.clone());
+                    mutations += 1;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, platform = ?pair.0, "coordination push registration failed");
+                }
+            }
+        }
+        Ok(PushSync {
+            mutations,
+            tokens_present: !desired.is_empty(),
+        })
+    }
+
+    /// Wakes only when some device has a push token, so a daemon with none never calls the relay.
+    async fn wake_registered(&self, kind: WakeKind) {
+        match self.sync_push_registrations(false).await {
+            Ok(PushSync {
+                tokens_present: true,
+                ..
+            }) => {
+                if let Err(error) = self.wake(kind).await {
+                    tracing::warn!(%error, ?kind, "coordination wakeup failed");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "coordination push registration sync failed"),
         }
     }
 
@@ -5840,5 +6137,585 @@ mod tests {
         assert_eq!(acks.take(), None);
         acks.delivered(20);
         assert_eq!(acks.take(), Some(20));
+    }
+
+    // ------------------------------------------------------------ push sync and wakeups
+
+    /// Hands out one prepared link, then never connects again.
+    struct OnceConnector(Mutex<Option<FakeLink>>);
+
+    impl TunnelConnector for OnceConnector {
+        type Link = FakeLink;
+
+        fn connect(
+            &self,
+            _: DeliveryCursor,
+        ) -> impl Future<Output = Result<FakeLink, TunnelError>> + Send {
+            let link = self.0.lock().take();
+            async move {
+                match link {
+                    Some(link) => Ok(link),
+                    None => std::future::pending().await,
+                }
+            }
+        }
+    }
+
+    struct PushRig {
+        o: Origin,
+        http: FakeHttp,
+        routes: mpsc::UnboundedReceiver<String>,
+        relay: Relay,
+        tunnel: Option<CoordTunnel<FakeHttp>>,
+    }
+
+    impl PushRig {
+        fn start(o: Origin, config: CoordConfig) -> Self {
+            Self::start_with_http(o, config, FakeHttp::relay(Arc::default()))
+        }
+
+        fn start_with_http(o: Origin, config: CoordConfig, http: FakeHttp) -> Self {
+            let (http, routes) = http.notifying();
+            let (link, relay) = fake_link();
+            let tunnel = start_with(
+                &o.daemon,
+                &config,
+                OnceConnector(Mutex::new(Some(link))),
+                http.clone(),
+            )
+            .unwrap()
+            .expect("on");
+            Self {
+                o,
+                http,
+                routes,
+                relay,
+                tunnel: Some(tunnel),
+            }
+        }
+
+        async fn next_route(&mut self) -> String {
+            tokio::time::timeout(Duration::from_secs(10), self.routes.recv())
+                .await
+                .expect("a request within the bound")
+                .expect("http alive")
+        }
+
+        async fn expect_routes(&mut self, expected: &[&str]) {
+            for route in expected {
+                assert_eq!(&self.next_route().await, route);
+            }
+        }
+
+        fn calls(&self, method: http::Method, path: &str) -> Vec<serde_json::Value> {
+            self.http
+                .log
+                .lock()
+                .iter()
+                .filter(|r| r.method == method && r.path_and_query == path)
+                .map(|r| serde_json::from_slice(r.json.as_ref().unwrap()).unwrap())
+                .collect()
+        }
+
+        fn wake_kinds(&self) -> Vec<String> {
+            self.calls(http::Method::POST, "/v1/wakeups")
+                .iter()
+                .map(|body| body["wake_kind"].as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        async fn next_wake_kind(&mut self) -> String {
+            assert_eq!(self.next_route().await, "POST /v1/wakeups");
+            self.wake_kinds().pop().unwrap()
+        }
+    }
+
+    const PUSH_PATH: &str = "/v1/push/registrations";
+
+    async fn push_token(
+        daemon: &Arc<AkortDaemon>,
+        device: &str,
+        platform: &str,
+        token: &str,
+        unregister: bool,
+    ) {
+        let receipt = daemon
+            .submit(
+                &crate::daemon::Actor::owner(),
+                v1::RegisterPushTokenRequest {
+                    meta: Some(v1::CommandMeta {
+                        client_request_id: akort_proto::new_request_id(),
+                        target: Some(v1::Target {
+                            environment_id: ENV.into(),
+                            ..Default::default()
+                        }),
+                        expected_revision: 0,
+                        device_id: "desktop-local".into(),
+                    }),
+                    device_id: device.into(),
+                    platform: platform.into(),
+                    token: token.into(),
+                    endpoint: None,
+                    topic: None,
+                    unregister,
+                },
+            )
+            .await
+            .expect("push token command");
+        assert_eq!(receipt.phase(), v1::ReceiptPhase::Completed);
+    }
+
+    fn agent_row(id: &str, state: v1::AgentState) -> v1::Agent {
+        v1::Agent {
+            r#ref: Some(v1::Ref {
+                kind: v1::Agent::KIND.into(),
+                id: id.into(),
+                revision: 1,
+                environment_id: ENV.into(),
+            }),
+            state: Some(state as i32),
+            ..Default::default()
+        }
+    }
+
+    fn request_row(id: &str, body: v1::owner_request::Body) -> v1::OwnerRequest {
+        v1::OwnerRequest {
+            r#ref: Some(v1::Ref {
+                kind: v1::OwnerRequest::KIND.into(),
+                id: id.into(),
+                revision: 1,
+                environment_id: ENV.into(),
+            }),
+            body: Some(body),
+            ..Default::default()
+        }
+    }
+
+    fn decision() -> v1::owner_request::Body {
+        v1::owner_request::Body::Decision(Default::default())
+    }
+
+    fn failed_ci() -> v1::owner_request::Body {
+        v1::owner_request::Body::FailedCi(Default::default())
+    }
+
+    /// One commit holding every row, so a single broadcast batch carries all their events.
+    async fn commit(
+        daemon: &Arc<AkortDaemon>,
+        agents: Vec<v1::Agent>,
+        requests: Vec<v1::OwnerRequest>,
+    ) {
+        daemon
+            .host(move |tx| {
+                for agent in agents {
+                    tx.put(agent);
+                }
+                for request in requests {
+                    tx.put(request);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    fn no_operator() -> CoordConfig {
+        CoordConfig {
+            operator_pub: None,
+            ..config()
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_syncs_persisted_push_tokens_even_without_an_operator() {
+        let o = origin("push-connect");
+        push_token(&o.daemon, "phone-a", "ios", "tok-ios", false).await;
+        push_token(&o.daemon, "phone-b", "android", "tok-and", false).await;
+        let mut rig = PushRig::start(o, no_operator());
+        assert!(
+            rig.http.log.lock().is_empty(),
+            "nothing leaves before a welcome"
+        );
+        rig.relay.welcome("r1");
+        rig.expect_routes(&["PUT /v1/push/registrations"; 2]).await;
+        let bodies = rig.calls(http::Method::PUT, PUSH_PATH);
+        assert_eq!(bodies[0]["platform"], "apns");
+        assert_eq!(bodies[0]["push_token"], "tok-ios");
+        assert_eq!(bodies[1]["platform"], "fcm");
+        assert_eq!(bodies[1]["push_token"], "tok-and");
+        assert_eq!(
+            rig.http.log.lock().len(),
+            2,
+            "no enrollment or revocation without an operator"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_register_rotate_and_unregister_are_mirrored_to_the_server() {
+        let o = origin("push-live");
+        let mut rig = PushRig::start(o, no_operator());
+        push_token(&rig.o.daemon, "phone", "ios", "tok-1", false).await;
+        rig.expect_routes(&["PUT /v1/push/registrations"]).await;
+        rig.relay.welcome("r1");
+        rig.expect_routes(&["PUT /v1/push/registrations"]).await;
+        push_token(&rig.o.daemon, "phone", "ios", "tok-2", false).await;
+        rig.expect_routes(&[
+            "DELETE /v1/push/registrations",
+            "PUT /v1/push/registrations",
+        ])
+        .await;
+        push_token(&rig.o.daemon, "phone", "", "", true).await;
+        rig.expect_routes(&["DELETE /v1/push/registrations"]).await;
+        let put = rig.calls(http::Method::PUT, PUSH_PATH);
+        let delete = rig.calls(http::Method::DELETE, PUSH_PATH);
+        assert_eq!(put[0]["push_token"], "tok-1");
+        assert_eq!(put[1]["push_token"], "tok-1", "the welcome re-registers");
+        assert_eq!(delete[0]["push_token"], "tok-1");
+        assert_eq!(put[2]["push_token"], "tok-2");
+        assert_eq!(delete[1]["push_token"], "tok-2");
+        assert_eq!(put.len() + delete.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_new_relay_instance_re_registers_every_persisted_token() {
+        let o = origin("push-restart");
+        push_token(&o.daemon, "phone-a", "ios", "tok-ios", false).await;
+        push_token(&o.daemon, "phone-b", "android", "tok-and", false).await;
+        let mut rig = PushRig::start(o, no_operator());
+        rig.relay.welcome("r1");
+        rig.expect_routes(&["PUT /v1/push/registrations"; 2]).await;
+        rig.relay.welcome("r1");
+        rig.relay.welcome("r2");
+        rig.expect_routes(&["PUT /v1/push/registrations"; 2]).await;
+        let put = rig.calls(http::Method::PUT, PUSH_PATH);
+        assert_eq!(put.len(), 4, "the repeated r1 welcome sent nothing");
+        assert_eq!(put[2]["push_token"], "tok-ios");
+        assert_eq!(put[3]["push_token"], "tok-and");
+    }
+
+    #[tokio::test]
+    async fn needs_you_request_and_agent_in_one_commit_send_one_signed_wakeup() {
+        let o = origin("wake-dedupe");
+        push_token(&o.daemon, "phone", "ios", "tok", false).await;
+        commit(
+            &o.daemon,
+            vec![agent_row("old", v1::AgentState::NeedsYou)],
+            vec![request_row("old-q", decision())],
+        )
+        .await;
+        let mut rig = PushRig::start(o, no_operator());
+        rig.relay.welcome("r1");
+        rig.expect_routes(&["PUT /v1/push/registrations"]).await;
+        commit(
+            &rig.o.daemon,
+            vec![agent_row("a1", v1::AgentState::NeedsYou)],
+            vec![request_row("q1", decision())],
+        )
+        .await;
+        assert_eq!(rig.next_wake_kind().await, "needs_you");
+        commit(
+            &rig.o.daemon,
+            vec![agent_row("a2", v1::AgentState::Done)],
+            vec![],
+        )
+        .await;
+        assert_eq!(
+            rig.next_wake_kind().await,
+            "wave_done",
+            "the seeded rows and the merged commit produced no extra wakeups"
+        );
+        let wake = &rig.calls(http::Method::POST, "/v1/wakeups")[0];
+        assert_eq!(wake.as_object().unwrap().len(), 3, "zero-knowledge body");
+        assert_eq!(wake["environment_id"], ENV);
+        let request = rig
+            .http
+            .log
+            .lock()
+            .iter()
+            .find(|r| r.path_and_query == "/v1/wakeups")
+            .cloned()
+            .unwrap();
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(name, _)| *name == "x-akort-sig")
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_agents_and_failed_ci_requests_wake_once_per_transition() {
+        let o = origin("wake-kinds");
+        push_token(&o.daemon, "phone", "android", "tok", false).await;
+        let mut rig = PushRig::start(o, no_operator());
+        rig.relay.welcome("r1");
+        rig.expect_routes(&["PUT /v1/push/registrations"]).await;
+        let daemon = rig.o.daemon.clone();
+        commit(&daemon, vec![agent_row("a", v1::AgentState::Done)], vec![]).await;
+        assert_eq!(rig.next_wake_kind().await, "wave_done");
+        commit(&daemon, vec![agent_row("a", v1::AgentState::Done)], vec![]).await;
+        commit(
+            &daemon,
+            vec![agent_row("b", v1::AgentState::Failed)],
+            vec![],
+        )
+        .await;
+        assert_eq!(
+            rig.next_wake_kind().await,
+            "needs_you",
+            "an unchanged state is not a transition"
+        );
+        commit(&daemon, vec![], vec![request_row("ci", failed_ci())]).await;
+        assert_eq!(rig.next_wake_kind().await, "ci_failed");
+        commit(&daemon, vec![], vec![request_row("ci", failed_ci())]).await;
+        commit(
+            &daemon,
+            vec![agent_row("c", v1::AgentState::Running)],
+            vec![],
+        )
+        .await;
+        commit(
+            &daemon,
+            vec![agent_row("c", v1::AgentState::NeedsYou)],
+            vec![],
+        )
+        .await;
+        assert_eq!(rig.next_wake_kind().await, "needs_you");
+        assert_eq!(
+            rig.wake_kinds(),
+            ["wave_done", "needs_you", "ci_failed", "needs_you"]
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_privacy_downgrades_every_automatic_wakeup() {
+        let o = origin("wake-generic");
+        push_token(&o.daemon, "phone", "ios", "tok", false).await;
+        let config = CoordConfig {
+            wake_privacy: WakePrivacy::Generic,
+            ..no_operator()
+        };
+        let mut rig = PushRig::start(o, config);
+        rig.relay.welcome("r1");
+        rig.expect_routes(&["PUT /v1/push/registrations"]).await;
+        let daemon = rig.o.daemon.clone();
+        commit(&daemon, vec![agent_row("a", v1::AgentState::Done)], vec![]).await;
+        assert_eq!(rig.next_wake_kind().await, "generic");
+        commit(&daemon, vec![], vec![request_row("ci", failed_ci())]).await;
+        assert_eq!(rig.next_wake_kind().await, "generic");
+        commit(
+            &daemon,
+            vec![agent_row("b", v1::AgentState::NeedsYou)],
+            vec![],
+        )
+        .await;
+        assert_eq!(rig.next_wake_kind().await, "generic");
+    }
+
+    #[tokio::test]
+    async fn without_push_tokens_no_wakeup_is_sent() {
+        let o = origin("wake-no-tokens");
+        let mut rig = PushRig::start(o, no_operator());
+        rig.relay.welcome("r1");
+        let daemon = rig.o.daemon.clone();
+        commit(
+            &daemon,
+            vec![agent_row("a", v1::AgentState::NeedsYou)],
+            vec![request_row("q", decision())],
+        )
+        .await;
+        commit(&daemon, vec![agent_row("a", v1::AgentState::Done)], vec![]).await;
+        // The register arrives after both commits on the same stream, so earlier wakes would show first.
+        push_token(&daemon, "phone", "ios", "tok", false).await;
+        rig.expect_routes(&["PUT /v1/push/registrations"]).await;
+        assert!(rig.wake_kinds().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_tunnel_clears_the_push_bridge_and_stops_wakeups() {
+        let o = origin("push-teardown");
+        push_token(&o.daemon, "phone", "ios", "tok", false).await;
+        let mut rig = PushRig::start(o, no_operator());
+        rig.relay.welcome("r1");
+        rig.expect_routes(&["PUT /v1/push/registrations"]).await;
+        let mesh = rig.o.daemon.mesh().clone();
+        assert!(mesh.trigger_push_wake(WakeKind::WaveDone));
+        assert_eq!(rig.next_wake_kind().await, "wave_done");
+        assert!(mesh.notify_push_tokens_changed(true));
+        rig.expect_routes(&["PUT /v1/push/registrations"]).await;
+        drop(rig.tunnel.take());
+        assert!(mesh.coord_push().is_none());
+        assert!(!mesh.trigger_push_wake(WakeKind::NeedsYou));
+        let sent = rig.http.log.lock().len();
+        commit(
+            &rig.o.daemon,
+            vec![agent_row("a", v1::AgentState::NeedsYou)],
+            vec![],
+        )
+        .await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(rig.http.log.lock().len(), sent);
+    }
+
+    fn failing_delete(status: u16) -> FakeHttp {
+        FakeHttp::new(move |request| match request.method {
+            http::Method::DELETE => reply(status, serde_json::json!({ "error": "not_found" })),
+            _ => reply(201, serde_json::json!({})),
+        })
+    }
+
+    #[tokio::test]
+    async fn an_unregister_the_server_answers_with_404_is_done_and_never_retried() {
+        let o = origin("push-404");
+        push_token(&o.daemon, "phone", "ios", "tok-1", false).await;
+        let mut rig = PushRig::start_with_http(o, no_operator(), failing_delete(404));
+        rig.relay.welcome("r1");
+        rig.expect_routes(&["PUT /v1/push/registrations"]).await;
+        push_token(&rig.o.daemon, "phone", "", "", true).await;
+        rig.expect_routes(&["DELETE /v1/push/registrations"]).await;
+        let core = rig.tunnel.as_ref().unwrap().core.clone();
+        assert!(
+            core.synced_push.lock().await.is_empty(),
+            "the absent token left the synced set"
+        );
+        push_token(&rig.o.daemon, "phone", "android", "tok-2", false).await;
+        rig.expect_routes(&["PUT /v1/push/registrations"]).await;
+        assert_eq!(rig.calls(http::Method::DELETE, PUSH_PATH).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_unregister_never_lets_a_wakeup_out_once_no_tokens_remain() {
+        let o = origin("push-wedge");
+        push_token(&o.daemon, "phone", "ios", "tok-1", false).await;
+        let mut rig = PushRig::start_with_http(o, no_operator(), failing_delete(500));
+        rig.relay.welcome("r1");
+        rig.expect_routes(&["PUT /v1/push/registrations"]).await;
+        push_token(&rig.o.daemon, "phone", "", "", true).await;
+        rig.expect_routes(&["DELETE /v1/push/registrations"]).await;
+        let daemon = rig.o.daemon.clone();
+        commit(
+            &daemon,
+            vec![agent_row("a", v1::AgentState::NeedsYou)],
+            vec![],
+        )
+        .await;
+        commit(&daemon, vec![agent_row("a", v1::AgentState::Done)], vec![]).await;
+        // Each wake attempt retries the stale unregister, but none sends a wakeup.
+        rig.expect_routes(&["DELETE /v1/push/registrations"; 2])
+            .await;
+        push_token(&daemon, "phone", "android", "tok-2", false).await;
+        rig.expect_routes(&[
+            "DELETE /v1/push/registrations",
+            "PUT /v1/push/registrations",
+        ])
+        .await;
+        assert!(rig.wake_kinds().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_revoked_devices_push_token_is_excluded_and_unregistered_on_revocation() {
+        let o = origin("push-revoked");
+        admit_device_as(&o, "gone", true).await;
+        admit_device_as(&o, "phone", false).await;
+        push_token(&o.daemon, "gone", "ios", "tok-gone", false).await;
+        push_token(&o.daemon, "phone", "ios", "tok-phone", false).await;
+        push_token(&o.daemon, "desktop", "android", "tok-desktop", false).await;
+        let mut rig = PushRig::start(o, no_operator());
+        rig.relay.welcome("r1");
+        rig.expect_routes(&["PUT /v1/push/registrations"; 2]).await;
+        let tokens: Vec<_> = rig
+            .calls(http::Method::PUT, PUSH_PATH)
+            .iter()
+            .map(|body| body["push_token"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            tokens,
+            ["tok-desktop", "tok-phone"],
+            "the revoked device is skipped"
+        );
+        rig.o
+            .daemon
+            .host(|tx| crate::mesh::revoke_device_key(tx, "phone"))
+            .await
+            .unwrap()
+            .unwrap();
+        rig.expect_routes(&["DELETE /v1/push/registrations"]).await;
+        assert_eq!(
+            rig.calls(http::Method::DELETE, PUSH_PATH)[0]["push_token"],
+            "tok-phone"
+        );
+        let remaining: i64 = rig
+            .o
+            .daemon
+            .query_ledger(|sql| {
+                Ok(sql.query_row(
+                    "SELECT count(*) FROM push_tokens WHERE device_id = 'phone'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "revocation deletes the row in its transaction"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lagged_event_stream_re_syncs_tokens_and_wakes_for_missed_transitions() {
+        let o = origin("push-lagged");
+        push_token(&o.daemon, "phone", "ios", "tok", false).await;
+        commit(
+            &o.daemon,
+            vec![agent_row("a", v1::AgentState::Done)],
+            vec![request_row("ci", failed_ci())],
+        )
+        .await;
+        let (http, mut routes) = FakeHttp::relay(Arc::default()).notifying();
+        let core = core(&o, http.clone());
+        let (events, rx) = broadcast::channel(1);
+        for head in 0..3 {
+            events
+                .send(Arc::new(CommitBatch {
+                    events: Vec::new(),
+                    head,
+                }))
+                .unwrap();
+        }
+        let (_commands, command_rx) = mpsc::unbounded_channel();
+        let worker = AbortOnDrop(tokio::spawn(push_worker(
+            core,
+            rx,
+            command_rx,
+            PushWatch::default(),
+        )));
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.push(
+                tokio::time::timeout(Duration::from_secs(10), routes.recv())
+                    .await
+                    .expect("a request within the bound")
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            seen,
+            [
+                "PUT /v1/push/registrations",
+                "POST /v1/wakeups",
+                "POST /v1/wakeups"
+            ]
+        );
+        let kinds: Vec<_> = http
+            .bodies()
+            .iter()
+            .filter_map(|body| body["wake_kind"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(kinds, ["wave_done", "ci_failed"]);
+        drop(worker);
     }
 }
