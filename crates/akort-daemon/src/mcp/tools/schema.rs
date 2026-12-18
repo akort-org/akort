@@ -430,8 +430,8 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             json!({
                 "todo_id": string(),
                 "expected_revision": integer(),
-                "reason": string(),
-                "unblock_when": string()
+                "reason": {},
+                "unblock_when": {}
             }),
         ),
         M::AskParent => object(
@@ -448,8 +448,8 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             &["request_id"],
             json!({
                 "request_id": string(),
-                "entity_id": string(),
-                "option_key": string(),
+                "entity_id": {},
+                "option_key": {},
                 "answer_ref": ref_schema(),
                 "expected_revision": integer()
             }),
@@ -473,7 +473,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 },
                 "task": string(),
                 "hard": { "type": "boolean" },
-                "wave_id": string()
+                "wave_id": { "type": "string", "description": "wave_manage id only; never node_id" }
             }),
         ),
         M::Fanout => object(
@@ -514,15 +514,15 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             &["action"],
             json!({
                 "agent_id": string(),
-                "thread_id": string(),
-                "turn_id": string(),
+                "thread_id": {},
+                "turn_id": {},
                 "message_ref": ref_schema(),
                 "checkpoint_ref": ref_schema(),
                 "scope_ref": ref_schema(),
                 "context_policy": choice(&["keep", "compact", "fresh"]),
                 "steer_method": choice(&["send_now", "safe_restart"]),
-                "promote_item_id": string(),
-                "mission_id": string()
+                "promote_item_id": {},
+                "mission_id": {}
             }),
         ),
         M::SubtreeRead => object(
@@ -530,8 +530,8 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             json!({
                 "root_id": string(),
                 "agent_id": string(),
-                "min_depth": integer(),
-                "max_depth": integer(),
+                "min_depth": {},
+                "max_depth": {},
                 "thread_id": string(),
                 "after_ordinal": integer(),
                 "tail": integer(),
@@ -579,7 +579,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "plan_node_id": string(),
                 "lease_id": string(),
                 "fence": integer(),
-                "waiter_id": string()
+                "waiter_id": {}
             }),
         ),
         M::LaneVerify => lane_verify(access),
@@ -641,27 +641,32 @@ const fn description(tool: McpTool, access: Access) -> &'static str {
         M::RequestSpecReview => "Rev",
         M::RequestReview => "Rev",
         M::RunTests => "Test",
-        M::WaveManage => "Wave (seal: wave_id, omit expected_generation)",
+        M::WaveManage => "Wave (open w/o expected_count; spawn+seal w/ wave_id)",
         M::AgentControl => "Agent",
         M::SubtreeRead => "read_transcript(tail=int,max_tokens<=2000,max_items<=64)",
         M::WatcherSet => "Watch",
         M::WatcherNotify => "Notify",
         M::PlanManage => "Plan (validate: no repo_id)",
-        M::ScopeManage => "Scope",
+        M::ScopeManage => match access {
+            Access::ReadOnly | Access::ReadOnlyGrantable => "Scope",
+            _ => "Scope (rotated: check_criteria->lane_verify)",
+        },
         M::Docs => "Docs",
         M::FileGrant => "Lock",
         M::ContractManage => "Contract",
-        M::LeaseManage => "Lease (acquire -> release; omit holder_id for self)",
+        M::LeaseManage => "Lease (acquire->release w/ lease_id same turn; omit holder_id)",
         M::LaneVerify => match access {
             Access::ReadOnly => "Verify",
-            _ => "Verify (baseline_ref, head_sha)",
+            _ => "Verify (verify:{action:\"verify\",node_id})",
         },
-        M::ReviewSubmit => "Verdict (p0/p1->blocking; test gaps->follow_ups; anchors<=8)",
+        M::ReviewSubmit => {
+            "akort.review_submit: verdict (p0/p1->blocking; test gaps->follow_ups; anchors<=8)"
+        }
         M::FindingManage => match access {
             Access::UpdateOnly => "Find",
             _ => "Find (fix_now: omit assignee=self)",
         },
-        M::LaneComplete => "Lane",
+        M::LaneComplete => "Lane (nudge: stage_update->retry mark_done)",
         M::PrManage => "PR",
         M::Browser => {
             "list_bindings row=binding;page_token,limit;read_network_requests redacts auth/cookies"

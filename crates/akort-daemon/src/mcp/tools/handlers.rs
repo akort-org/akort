@@ -1266,16 +1266,60 @@ pub(super) async fn dispatch_lane_verify(
             Ok((payload, false))
         }
         "verify" => {
-            let baseline_ref = opt_ref(args, "baseline_ref")?
-                .ok_or_else(|| McpError::InvalidArgument("baseline_ref is required".into()))?;
-            let head_sha = req_str(args, "head_sha")?.to_owned();
+            let explicit_baseline = opt_ref(args, "baseline_ref")?;
+            let explicit_head = opt_str(args, "head_sha")?.map(str::to_owned);
+            let (default_baseline_sha, default_head_sha) =
+                if explicit_baseline.is_none() || explicit_head.is_none() {
+                    daemon.read(|state| {
+                        let valid_sha = |s: &str| akort_proto::validate_git_sha("sha", s).is_ok();
+                        let adopted = plan_engine::current_adoption(state, node_id)
+                            .and_then(|record| record.adopted_at_sha.as_deref())
+                            .filter(|s| valid_sha(s));
+                        let att_head = state
+                            .internal
+                            .nodes
+                            .get(node_id)
+                            .and_then(|meta| meta.attestation.as_ref())
+                            .map(|att| att.head_sha.as_str())
+                            .filter(|s| valid_sha(s));
+                        let reviewed = state
+                            .get::<v1::PlanNode>(node_id)
+                            .and_then(|node| node.reviewed_sha.as_deref())
+                            .filter(|s| valid_sha(s));
+                        let pr_head = plan_engine::lane_pr(state, node_id)
+                            .map(|pr| pr.head_sha.as_str())
+                            .filter(|s| valid_sha(s));
+                        let base = adopted
+                            .or(att_head)
+                            .or(reviewed)
+                            .or(pr_head)
+                            .map(str::to_owned);
+                        let head = pr_head
+                            .or(att_head)
+                            .or(reviewed)
+                            .or(adopted)
+                            .map(str::to_owned);
+                        (base, head)
+                    })
+                } else {
+                    (None, None)
+                };
+            let baseline_ref = explicit_baseline.or_else(|| {
+                default_baseline_sha.map(|id| v1::Ref {
+                    kind: "refs".into(),
+                    id,
+                    revision: 0,
+                    ..Default::default()
+                })
+            });
+            let head_sha = explicit_head.or(default_head_sha).unwrap_or_default();
             let target = default_target(daemon, actor, None, Some(node_id), None, None, None);
             let receipt = daemon
                 .submit(
                     actor,
                     v1::PlanVerifyLaneRequest {
                         meta: build_meta(request_id, actor, target, 0),
-                        baseline_ref: Some(baseline_ref),
+                        baseline_ref,
                         head_sha,
                     },
                 )
@@ -1396,7 +1440,16 @@ pub(super) async fn dispatch_lane_complete(
     )?;
     let action = req_str(args, "action")?;
     let node_id = opt_str(args, "node_id")?;
-    let expected_revision = opt_u64(args, "expected_revision")?.unwrap_or(0);
+    let expected_revision = match opt_u64(args, "expected_revision")? {
+        Some(rev) => rev,
+        None if action == "mark_done" => match node_id {
+            Some(nid) => daemon
+                .read(|state| state.get::<v1::PlanNode>(nid).map(|n| n.revision))
+                .unwrap_or(0),
+            None => 0,
+        },
+        None => 0,
+    };
     let target = default_target(daemon, actor, None, node_id, None, None, None);
     let meta = build_meta(request_id, actor, target, expected_revision);
     let evidence = match args.get("red_before_green").filter(|raw| !raw.is_null()) {
@@ -3124,7 +3177,10 @@ pub(super) mod dispatch_tests {
             .await
             .expect("add lane");
         let stale = call(json!({
-            "action": "mark_done", "node_id": "rbg-lane", "red_before_green": red_before_green()
+            "action": "mark_done",
+            "node_id": "rbg-lane",
+            "expected_revision": 0,
+            "red_before_green": red_before_green()
         }))
         .await
         .expect("valid evidence reaches the daemon");
@@ -3276,6 +3332,103 @@ pub(super) mod dispatch_tests {
             stored.reason.as_deref(),
             Some(format!("assigned:{}", ids::AGENT_LOCATION_STREAM).as_str())
         );
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn lane_verify_defaults_baseline_and_head_without_bypassing_validation_or_authz() {
+        let (daemon, dir) = open_daemon("lane-verify-defaults");
+        let lead =
+            wave3c::scope::tests::live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead").await;
+        crate::mcp::tools::tests::install_live_pin(&daemon, ids::AGENT_CLIENT).await;
+        let reviewer =
+            wave3c::scope::tests::live_agent(&daemon, ids::AGENT_CLIENT, "reviewer").await;
+        let adopted_sha = "a".repeat(40);
+        let sha_for_seed = adopted_sha.clone();
+        daemon
+            .host(move |tx| {
+                tx.put(v1::PlanNode {
+                    id: "lane-verify-default".into(),
+                    revision: 1,
+                    kind: Some(v1::PlanNodeKind::Lane as i32),
+                    owner: ids::AGENT_LOCATION_STREAM.into(),
+                    requires_pr: Some(false),
+                    ..Default::default()
+                });
+                tx.internal().nodes.insert(
+                    "lane-verify-default".into(),
+                    crate::state::NodeMeta {
+                        mission_id: ids::MISSION_LIVE.into(),
+                        repo_id: "atlas-app".into(),
+                        ..Default::default()
+                    },
+                );
+                tx.internal().node_design_adoption.insert(
+                    "lane-verify-default".into(),
+                    crate::state::NodeDesignAdoption {
+                        adopted_at_sha: Some(sha_for_seed),
+                        adopted_by: Some(ids::AGENT_LOCATION_STREAM.into()),
+                        ..Default::default()
+                    },
+                );
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed lane");
+
+        let accepted = dispatch_mcp_tool(
+            &daemon,
+            &lead,
+            McpTool::LaneVerify,
+            Access::Full,
+            &json!({ "action": "verify", "node_id": "lane-verify-default" }),
+        )
+        .await
+        .expect("omitted baseline_ref/head_sha should default from adopted_at_sha");
+        assert_eq!(accepted["phase"], "accepted", "{accepted}");
+        let att = daemon
+            .read(|state| {
+                state
+                    .internal
+                    .nodes
+                    .get("lane-verify-default")
+                    .and_then(|meta| meta.attestation.clone())
+            })
+            .expect("attestation recorded");
+        assert_eq!(att.baseline_id, adopted_sha);
+        assert_eq!(att.head_sha, adopted_sha);
+
+        let invalid = dispatch_mcp_tool(
+            &daemon,
+            &lead,
+            McpTool::LaneVerify,
+            Access::Full,
+            &json!({
+                "action": "verify",
+                "node_id": "lane-verify-default",
+                "baseline_ref": { "kind": "refs", "id": "not-a-sha" },
+                "head_sha": "also-bad"
+            }),
+        )
+        .await
+        .expect("invalid explicit sha returns rejected receipt");
+        assert_eq!(invalid["phase"], "rejected", "{invalid}");
+        assert_eq!(invalid["issue"]["code"], "ISSUE_CODE_INVALID_ARGUMENT");
+
+        for target_node in ["lane-verify-default", "lane-does-not-exist"] {
+            let denied = dispatch_mcp_tool(
+                &daemon,
+                &reviewer,
+                McpTool::LaneVerify,
+                Access::Full,
+                &json!({ "action": "verify", "node_id": target_node }),
+            )
+            .await
+            .expect_err("reviewer must be denied with omitted args");
+            assert_eq!(denied.code(), "PERMISSION_DENIED", "{target_node}");
+        }
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }

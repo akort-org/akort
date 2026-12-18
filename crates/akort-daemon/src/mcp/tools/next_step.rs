@@ -144,6 +144,19 @@ pub(crate) fn rail(
     {
         return step;
     }
+    if let Ok(payload) = outcome
+        && payload.pointer("/result/kind").and_then(Value::as_str)
+            == Some(crate::mission::control::STAGE_CHECK_UNMET)
+        && let Some((check_id, name, rev)) = open_stage_check(state, view.agent_id)
+    {
+        return view.step(
+            format!(
+                "ACTION REQUIRED (nudge — lane NOT closed yet): spawned children run after this turn; clear '{name}' now via akort.stage_update(check_id, expected_revision, waive_reason) and immediately retry akort.lane_complete(mark_done)."
+            ),
+            Some(McpTool::StageUpdate),
+            Some(json!({ "check_id": check_id, "expected_revision": rev })),
+        );
+    }
     let step = state_step(state, view);
     match outcome {
         Err(err) if step.recommended_tool.is_none() => view.step(
@@ -364,7 +377,7 @@ fn state_step(state: &DaemonState, view: &RailView<'_>) -> NextStep {
         }
     }
 
-    if let Some((check_id, name)) = open_stage_check(state, view.agent_id) {
+    if let Some((check_id, name, _rev)) = open_stage_check(state, view.agent_id) {
         return view.step(
             format!("stage check '{name}' is unsatisfied; attach evidence or waive it"),
             Some(McpTool::StageUpdate),
@@ -443,7 +456,16 @@ fn state_step(state: &DaemonState, view: &RailView<'_>) -> NextStep {
 }
 
 fn verify_step(view: &RailView<'_>, lane_id: &str) -> NextStep {
-    if view.has(McpTool::RunTests) {
+    let can_verify = view.permits(McpTool::LaneVerify, Some(&json!({ "action": "verify" })));
+    if view.has(McpTool::RunTests) && can_verify {
+        view.step(
+            format!(
+                "lane {lane_id} has no passing verification; call akort.lane_verify(action=\"verify\", node_id=\"{lane_id}\") or akort.run_tests with commands[] and targets [{lane_id}]"
+            ),
+            None,
+            None,
+        )
+    } else if view.has(McpTool::RunTests) {
         view.step(
             format!(
                 "lane {lane_id} has no passing verification; call akort.run_tests with commands[] and targets [{lane_id}]"
@@ -496,7 +518,7 @@ fn approved_at(lane: &v1::PlanNode, head_sha: &str) -> bool {
         && lane.reviewed_sha.as_deref() == Some(head_sha)
 }
 
-fn open_stage_check(state: &DaemonState, agent_id: &str) -> Option<(String, String)> {
+fn open_stage_check(state: &DaemonState, agent_id: &str) -> Option<(String, String, u64)> {
     let stage_ids: Vec<String> = state
         .tables
         .stages
@@ -520,7 +542,13 @@ fn open_stage_check(state: &DaemonState, agent_id: &str) -> Option<(String, Stri
                 && check.waiver.is_none()
         })
         .min_by(|a, b| (&a.stage_id, a.ordinal).cmp(&(&b.stage_id, b.ordinal)))
-        .map(|check| (ref_id(&check.r#ref), check.name.clone()))
+        .map(|check| {
+            (
+                ref_id(&check.r#ref),
+                check.name.clone(),
+                crate::mission::revision(&check.r#ref),
+            )
+        })
 }
 
 fn id_list(ids: &[String]) -> String {
@@ -1616,6 +1644,71 @@ mod tests {
         assert!(
             lead.hint.contains("lane-ns-owned") && lead.hint.contains("akort.run_tests"),
             "{lead:?}"
+        );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn stage_check_unmet_nudge_directs_stage_update_and_mark_done_retry() {
+        let (_dir, daemon) = open();
+        seed(
+            &daemon,
+            v1::AgentState::Running,
+            vec![(lane("lane-ns-nudge", LEAD), meta(false, true, None))],
+        )
+        .await;
+        daemon
+            .host(|tx| {
+                tx.put(v1::Stage {
+                    r#ref: Some(tx.make_ref("stages", "stage-ns-n", 1)),
+                    owner: Some(tx.make_ref("agents", LEAD, 1)),
+                    ordinal: 0,
+                    name: "Complete".into(),
+                    ..Default::default()
+                });
+                tx.put(v1::StageCheck {
+                    r#ref: Some(tx.make_ref("stage_checks", "check-ns-n", 4)),
+                    stage_id: "stage-ns-n".into(),
+                    ordinal: 0,
+                    name: "Lane completion ready".into(),
+                    expected_kind: "artifact".into(),
+                    required: true,
+                    satisfied: false,
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let nudge_payload = json!({
+            "phase": "completed",
+            "result": { "kind": crate::mission::control::STAGE_CHECK_UNMET, "id": "lane-ns-nudge" },
+        });
+        let view = RailView {
+            agent_id: LEAD,
+            role: CanonicalRole::Lead,
+            allow: None,
+            mission_id: ids::MISSION_LIVE,
+        };
+        let step = daemon.read(|state| {
+            rail(
+                state,
+                &view,
+                Some(McpTool::LaneComplete),
+                Ok(&nudge_payload),
+            )
+        });
+        assert!(step.hint.contains("ACTION REQUIRED (nudge"), "{step:?}");
+        assert!(
+            step.hint.contains("retry akort.lane_complete(mark_done)"),
+            "{step:?}"
+        );
+        assert_eq!(step.recommended_tool.as_deref(), Some("akort.stage_update"));
+        assert_eq!(
+            step.recommended_args,
+            Some(json!({ "check_id": "check-ns-n", "expected_revision": 4 }))
         );
         daemon.shutdown();
     }
