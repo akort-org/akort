@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -33,12 +34,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.akort.R
 import dev.akort.bridge.AkortUiState
+import dev.akort.bridge.CapabilitySupport
 import dev.akort.bridge.HarnessCapabilityRow
 import dev.akort.bridge.PairedHostRecord
+import dev.akort.ffi.MobilePairedDevice
 import dev.akort.theme.AkortColors
 import dev.akort.theme.AkortDimens
 import dev.akort.ui.inbox.DaemonUpdatesSection
@@ -57,15 +62,26 @@ import dev.akort.ui.inbox.SettingsErrorBanner
 fun SettingsScreen(
     state: AkortUiState,
     onOpenAccounts: () -> Unit,
-    actions: SettingsActions = SettingsActions()
+    actions: SettingsActions = SettingsActions(),
+    onRevokeDevice: (String) -> Unit = {},
+    onRefreshPairedDevices: () -> Unit = {}
 ) {
     var showPairingDialog by rememberSaveable { mutableStateOf(false) }
     var relayTargetHost by remember { mutableStateOf<PairedHostRecord?>(null) }
     var tunnelTargetHost by remember { mutableStateOf<PairedHostRecord?>(null) }
     var forgetTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var revokeDeviceTarget by remember { mutableStateOf<MobilePairedDevice?>(null) }
 
     val machinesById = remember(state.machines) { state.machines.associateBy { it.id } }
     val activeProjectId = state.missions.firstOrNull()?.project.orEmpty()
+    val lowMemoryLabel = stringResource(R.string.settings_capability_low_memory)
+    val capabilityColumns = remember(lowMemoryLabel) {
+        if (HarnessCapabilityRow.orderedColumns.size >= 9) {
+            HarnessCapabilityRow.orderedColumns
+        } else {
+            HarnessCapabilityRow.orderedColumns + lowMemoryLabel
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -274,10 +290,145 @@ fun SettingsScreen(
                                     onClick = { forgetTarget = machine.id to machine.name },
                                     modifier = Modifier
                                         .heightIn(min = AkortDimens.MinTarget)
-                                        .testTag("settings.machine.revoke.${machine.id}")
+                                        .testTag("settings.machine.forget.${machine.id}")
                                 ) {
-                                    Text(stringResource(R.string.settings_revoke_device), color = AkortColors.Danger)
+                                    Text(stringResource(R.string.settings_host_forget), color = AkortColors.Danger)
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings.devices.section"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.settings_paired_devices_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = AkortColors.Ink
+                    )
+                    Text(
+                        text = pluralStringResource(
+                            R.plurals.paired_devices_count,
+                            state.pairedDevices.size,
+                            state.pairedDevices.size
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AkortColors.Muted,
+                        modifier = Modifier.testTag("settings.devices.count")
+                    )
+                }
+                TextButton(
+                    onClick = onRefreshPairedDevices,
+                    modifier = Modifier
+                        .heightIn(min = AkortDimens.MinTarget)
+                        .testTag("settings.devices.refresh")
+                ) {
+                    Text(stringResource(R.string.settings_paired_devices_refresh), color = AkortColors.Accent)
+                }
+            }
+        }
+
+        if (state.isEnvironmentDisconnected) {
+            item {
+                Text(
+                    text = stringResource(R.string.settings_device_revoke_offline),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = AkortColors.Reconnect,
+                    modifier = Modifier.testTag("settings.devices.offline_hint")
+                )
+            }
+        }
+
+        if (state.pairedDevices.isEmpty()) {
+            item {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings.devices.empty"),
+                    shape = RoundedCornerShape(AkortDimens.CardRadius),
+                    color = AkortColors.Panel,
+                    border = BorderStroke(1.dp, AkortColors.CardEdge)
+                ) {
+                    Text(
+                        text = stringResource(R.string.settings_paired_devices_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = AkortColors.Muted,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            }
+        } else {
+            items(state.pairedDevices, key = { "device_${it.id}" }) { device ->
+                val displayLabel = device.label.ifBlank { device.id }
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings.device.${device.id}"),
+                    shape = RoundedCornerShape(AkortDimens.CardRadius),
+                    color = AkortColors.Panel,
+                    border = BorderStroke(1.dp, if (device.revoked) AkortColors.Hairline else AkortColors.CardEdge)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = displayLabel,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = AkortColors.Ink,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (device.revoked) R.string.settings_device_status_revoked
+                                    else R.string.settings_device_status_active
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (device.revoked) AkortColors.Danger else AkortColors.StateRunning,
+                                modifier = Modifier.testTag("settings.device.status.${device.id}")
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.settings_device_meta, device.platformKey, device.principalId),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AkortColors.Muted
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = stringResource(R.string.settings_device_id, device.id),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AkortColors.Tertiary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { revokeDeviceTarget = device },
+                                enabled = !device.revoked && !state.isEnvironmentDisconnected,
+                                modifier = Modifier
+                                    .heightIn(min = AkortDimens.MinTarget)
+                                    .testTag("settings.device.revoke.${device.id}")
+                            ) {
+                                Text(
+                                    text = stringResource(
+                                        if (device.revoked) R.string.settings_device_status_revoked
+                                        else R.string.settings_revoke_device
+                                    ),
+                                    color = if (!device.revoked && !state.isEnvironmentDisconnected) AkortColors.Danger else AkortColors.Disabled
+                                )
                             }
                         }
                     }
@@ -328,7 +479,9 @@ fun SettingsScreen(
 
         items(state.capabilities, key = { "cap_${it.id}" }) { row ->
             Surface(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings.capability.${row.id}"),
                 shape = RoundedCornerShape(AkortDimens.CardRadius),
                 color = AkortColors.Panel,
                 border = BorderStroke(1.dp, AkortColors.CardEdge)
@@ -352,8 +505,15 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    HarnessCapabilityRow.orderedColumns.zip(row.fields).forEach { (col, support) ->
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    capabilityColumns.forEachIndexed { index, col ->
+                        val support = row.fields.getOrElse(index) { CapabilitySupport.Unknown }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics(mergeDescendants = true) {}
+                                .testTag("settings.capability.${row.id}.col.$index"),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
                             Text(col, style = MaterialTheme.typography.labelMedium, color = AkortColors.Muted)
                             Text(
                                 text = stringResource(R.string.settings_capability_support, support.glyph, support.accessibleLabel),
@@ -399,6 +559,48 @@ fun SettingsScreen(
             displayName = displayName,
             onDismiss = { forgetTarget = null },
             onConfirm = actions.onForgetHost
+        )
+    }
+
+    revokeDeviceTarget?.let { device ->
+        val displayLabel = device.label.ifBlank { device.id }
+        AlertDialog(
+            onDismissRequest = { revokeDeviceTarget = null },
+            modifier = Modifier.testTag("settings.device.revoke_dialog"),
+            containerColor = AkortColors.Palette,
+            title = {
+                Text(
+                    text = stringResource(R.string.settings_device_revoke_dialog_title),
+                    color = AkortColors.Ink
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.settings_device_revoke_dialog_message, displayLabel, device.id),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = AkortColors.Body
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { revokeDeviceTarget = null }) {
+                    Text(stringResource(R.string.common_cancel), color = AkortColors.Muted)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onRevokeDevice(device.id)
+                        revokeDeviceTarget = null
+                    },
+                    modifier = Modifier.testTag("settings.device.revoke_confirm"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AkortColors.Danger,
+                        contentColor = AkortColors.Bg
+                    )
+                ) {
+                    Text(stringResource(R.string.settings_device_revoke_confirm))
+                }
+            }
         )
     }
 }
