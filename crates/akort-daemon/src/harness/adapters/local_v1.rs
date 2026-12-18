@@ -9,21 +9,25 @@
 //! rustls (ring provider, webpki roots plus `extra_root_certs_der`); `http://` is accepted only for a loopback
 //! host so a bearer never crosses the network in clear. HTTP/1.1 keep-alive is pooled.
 //!
-//! Tool results arrive as ordinary user turn text, so an assistant message that made tool calls is followed
-//! by placeholder `tool` messages to keep the transcript valid for strict servers.
+//! With an agent MCP endpoint (`AKORT_MCP_SOCK`, or `state_dir`) and its `AKORT_AGENT_TOKEN`, each request carries the
+//! agent's role-scoped gateway tools, and a response that calls them is answered in-turn: the adapter runs each call over
+//! the agent's own socket, appends the `tool` results and re-POSTs, for at most `max_tool_rounds` rounds. Without an
+//! endpoint, tool results arrive as ordinary user turn text, so an assistant message that made tool calls is followed by
+//! placeholder `tool` messages to keep the transcript valid for strict servers.
 //!
 //! A turn's `replay` (committed transcript the session never saw) is appended ahead of the user text:
 //! summary as `system`, agent messages as `assistant`, owner/coordinator messages as role-tagged `user`.
 //! Sessions live only in daemon memory, so after a restart `reconcile_turn` reports `Unknown`.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use http::{Method, Request, StatusCode, Uri};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
@@ -35,8 +39,11 @@ use subtle::ConstantTimeEq;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+use self::mcp_client::{McpBinding, Toolset, error_content};
 use super::Observed;
 use crate::Io;
+use crate::containment::{ENV_AGENT_TOKEN, ENV_MCP_SOCK};
+use crate::harness::agent_sockets::agent_mcp_endpoint;
 use crate::harness::pool::{
     HandoffReplay, LaunchSpec, PoolError, ProbeOutcome, ProbeTarget, ReattachRefused, Reattached,
     ReplayRole, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
@@ -53,6 +60,9 @@ const TOOL_RESULT_PLACEHOLDER: &str =
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// A probe whose endpoint changed while it ran is stale; one re-probe of the new endpoint, then it fails closed.
 const PROBE_ROUNDS: usize = 2;
+const DEFAULT_MAX_TOOL_ROUNDS: usize = 16;
+/// Caps a non-streaming `application/json` completion body.
+const COMPLETION_JSON_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Resolution of a route's [`SecretRef`]; `file:` goes through one descriptor and fails closed.
 pub mod secret_ref {
@@ -193,6 +203,455 @@ pub mod secret_ref {
     }
 }
 
+/// An agent's MCP gateway session over its own socket or pipe: JSON-RPC over HTTP/1.1 `POST /mcp`, one connection per call.
+mod mcp_client {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use http::header::{ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, HeaderValue};
+    use http::{Method, Request};
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Incoming;
+    use hyper_util::rt::TokioIo;
+    use parking_lot::Mutex;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+    use zeroize::Zeroizing;
+
+    use super::SseDecoder;
+    use crate::mcp::gateway::{MCP_PROTOCOL_VERSION, MCP_SESSION_HEADER};
+
+    const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_LIST_PAGES: usize = 32;
+    /// OpenAI function names must match `^[a-zA-Z0-9_-]{1,64}$`.
+    const NAME_MAX: usize = 64;
+    const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// A structured tool error the model can read as the `tool` message content.
+    pub(super) fn error_content(code: &str, message: &str) -> String {
+        json!({ "error": { "code": code, "message": message } }).to_string()
+    }
+
+    /// The gateway's tools as an OpenAI `tools` array, with a bijective map back from each function name.
+    pub(super) struct Toolset {
+        pub(super) openai: Vec<Value>,
+        mcp_names: BTreeMap<String, String>,
+    }
+
+    impl Toolset {
+        pub(super) fn new(tools: &[Value]) -> Self {
+            let mut listed: Vec<(&str, &Value)> = tools
+                .iter()
+                .filter_map(|tool| {
+                    let name = tool["name"].as_str().filter(|name| !name.is_empty())?;
+                    Some((name, tool))
+                })
+                .collect();
+            // Sorted, so which of two colliding names gets the suffix never depends on listing order.
+            listed.sort_by_key(|(name, _)| *name);
+            listed.dedup_by_key(|(name, _)| *name);
+            let mut mcp_names = BTreeMap::new();
+            let mut openai = Vec::with_capacity(listed.len());
+            for (name, tool) in listed {
+                let function = unique_function_name(name, &mcp_names);
+                let parameters = tool
+                    .get("inputSchema")
+                    .filter(|schema| schema.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                openai.push(json!({
+                    "type": "function",
+                    "function": {
+                        "name": function,
+                        "description": tool["description"].as_str().unwrap_or_default(),
+                        "parameters": parameters,
+                    },
+                }));
+                mcp_names.insert(function, name.to_owned());
+            }
+            Self { openai, mcp_names }
+        }
+
+        pub(super) fn mcp_name(&self, function: &str) -> Option<&str> {
+            self.mcp_names.get(function).map(String::as_str)
+        }
+    }
+
+    /// `.` becomes `__` and any other character outside `[a-zA-Z0-9_-]` becomes `_`.
+    pub(super) fn sanitized_function_name(mcp_name: &str) -> String {
+        let mut name = String::with_capacity(mcp_name.len() + 8);
+        for ch in mcp_name.chars() {
+            match ch {
+                '.' => name.push_str("__"),
+                ch if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' => name.push(ch),
+                _ => name.push('_'),
+            }
+        }
+        name
+    }
+
+    /// The sanitized name, or (when too long or taken) a truncation plus a deterministic hash suffix that is free.
+    pub(super) fn unique_function_name(mcp_name: &str, taken: &BTreeMap<String, String>) -> String {
+        let base = sanitized_function_name(mcp_name);
+        if base.len() <= NAME_MAX && !taken.contains_key(&base) {
+            return base;
+        }
+        let mut salt = 0u32;
+        loop {
+            let mut input = mcp_name.as_bytes().to_vec();
+            input.extend_from_slice(&salt.to_le_bytes());
+            let suffix: String = Sha256::digest(&input)
+                .iter()
+                .take(4)
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            // `base` is ASCII, so any byte index is a char boundary.
+            let keep = base.len().min(NAME_MAX - suffix.len() - 1);
+            let name = format!("{}-{suffix}", &base[..keep]);
+            if !taken.contains_key(&name) {
+                return name;
+            }
+            salt += 1;
+        }
+    }
+
+    /// The content of a `tools/call` result: its text parts (other parts as JSON), marked when `isError`.
+    fn result_content(result: &Value) -> String {
+        let parts: Vec<String> = result["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(
+                |part| match (part["type"].as_str(), part["text"].as_str()) {
+                    (Some("text"), Some(text)) => text.to_owned(),
+                    _ => part.to_string(),
+                },
+            )
+            .collect();
+        let text = if parts.is_empty() {
+            result
+                .get("structuredContent")
+                .unwrap_or(result)
+                .to_string()
+        } else {
+            parts.join("\n")
+        };
+        if result["isError"] == json!(true) {
+            format!("Tool call failed: {text}")
+        } else {
+            text
+        }
+    }
+
+    struct Reply {
+        session_id: Option<String>,
+        message: Option<Value>,
+    }
+
+    /// Aborts the HTTP connection driver however the exchange ends.
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    pub(super) struct McpBinding {
+        endpoint: String,
+        bearer: Zeroizing<String>,
+        timeout: Duration,
+        next_id: AtomicU64,
+        session_id: Mutex<Option<String>>,
+        /// The gateway answers `listChanged: false`, so one listing serves the whole session.
+        tools: tokio::sync::Mutex<Option<Arc<Toolset>>>,
+    }
+
+    impl McpBinding {
+        pub(super) fn new(
+            endpoint: String,
+            bearer: Zeroizing<String>,
+            timeout: Duration,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                endpoint,
+                bearer,
+                timeout,
+                next_id: AtomicU64::new(1),
+                session_id: Mutex::new(None),
+                tools: tokio::sync::Mutex::new(None),
+            })
+        }
+
+        pub(super) fn serves(&self, endpoint: &str, bearer: &str) -> bool {
+            self.endpoint == endpoint && bool::from(self.bearer.as_bytes().ct_eq(bearer.as_bytes()))
+        }
+
+        /// Opens the MCP session and lists its tools on first use.
+        pub(super) async fn toolset(&self) -> Result<Arc<Toolset>, String> {
+            let mut cached = self.tools.lock().await;
+            if let Some(tools) = cached.as_ref() {
+                return Ok(tools.clone());
+            }
+            // A session without a cached listing never finished its handshake (failed or interrupted): start over.
+            self.close().await;
+            let reply = self
+                .rpc(
+                    "initialize",
+                    json!({
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": {},
+                        "clientInfo": { "name": "akortd-local-v1", "version": env!("CARGO_PKG_VERSION") },
+                    }),
+                )
+                .await?;
+            result_of(reply.message, "initialize")?;
+            let session_id = reply
+                .session_id
+                .ok_or("the MCP gateway minted no Mcp-Session-Id")?;
+            *self.session_id.lock() = Some(session_id);
+            self.send(
+                Method::POST,
+                Some(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })),
+                None,
+            )
+            .await?;
+            let mut tools = Vec::new();
+            let mut cursor: Option<String> = None;
+            for _ in 0..MAX_LIST_PAGES {
+                let params = cursor
+                    .take()
+                    .map_or_else(|| json!({}), |cursor| json!({ "cursor": cursor }));
+                let result =
+                    result_of(self.rpc("tools/list", params).await?.message, "tools/list")?;
+                tools.extend(result["tools"].as_array().into_iter().flatten().cloned());
+                cursor = result["nextCursor"]
+                    .as_str()
+                    .filter(|cursor| !cursor.is_empty())
+                    .map(str::to_owned);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            if cursor.is_some() {
+                return Err(format!(
+                    "MCP tools/list did not end within {MAX_LIST_PAGES} pages"
+                ));
+            }
+            let toolset = Arc::new(Toolset::new(&tools));
+            *cached = Some(toolset.clone());
+            Ok(toolset)
+        }
+
+        /// The `tool` message content for one call; every failure is a structured error, never a hang.
+        pub(super) async fn call_tool(&self, name: &str, arguments: Value) -> String {
+            let reply = self
+                .rpc(
+                    "tools/call",
+                    json!({ "name": name, "arguments": arguments }),
+                )
+                .await;
+            match reply.map(|reply| reply.message) {
+                Ok(Some(message)) => match message.get("error") {
+                    Some(error) => json!({ "error": error }).to_string(),
+                    None => result_content(&message["result"]),
+                },
+                Ok(None) => error_content("TRANSPORT", "the MCP gateway sent no response"),
+                Err(error) => error_content(
+                    "TRANSPORT",
+                    &format!("the tool call may or may not have run: {error}"),
+                ),
+            }
+        }
+
+        /// Best-effort, bounded `DELETE /mcp` of an opened session.
+        pub(super) async fn close(&self) {
+            if self.session_id.lock().is_none() {
+                return;
+            }
+            let _ =
+                tokio::time::timeout(CLOSE_TIMEOUT, self.send(Method::DELETE, None, None)).await;
+            *self.session_id.lock() = None;
+        }
+
+        async fn rpc(&self, method: &str, params: Value) -> Result<Reply, String> {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            self.send(Method::POST, Some(request), Some(id)).await
+        }
+
+        async fn send(
+            &self,
+            method: Method,
+            body: Option<Value>,
+            id: Option<u64>,
+        ) -> Result<Reply, String> {
+            tokio::time::timeout(self.timeout, self.exchange(method, body, id))
+                .await
+                .map_err(|_| format!("no MCP answer within {:?}", self.timeout))?
+        }
+
+        async fn exchange(
+            &self,
+            method: Method,
+            body: Option<Value>,
+            id: Option<u64>,
+        ) -> Result<Reply, String> {
+            let io = connect(&self.endpoint)
+                .await
+                .map_err(|err| format!("cannot reach the agent MCP endpoint: {err}"))?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(io))
+                    .await
+                    .map_err(|err| format!("MCP handshake failed: {err}"))?;
+            let _driver = AbortOnDrop(tokio::spawn(async move {
+                let _ = connection.await;
+            }));
+            let mut request = Request::builder()
+                .method(method)
+                .uri("/mcp")
+                .header(HOST, "localhost")
+                .header(ACCEPT, "application/json, text/event-stream")
+                .header(CONNECTION, "close");
+            if body.is_some() {
+                request = request.header(CONTENT_TYPE, "application/json");
+            }
+            if let Some(session_id) = self.session_id.lock().clone() {
+                request = request.header(MCP_SESSION_HEADER, session_id);
+            }
+            let mut line = Zeroizing::new(String::with_capacity(self.bearer.len() + 7));
+            line.push_str("Bearer ");
+            line.push_str(&self.bearer);
+            let mut authorization = HeaderValue::from_str(&line)
+                .map_err(|_| "the agent bearer is not a valid header value".to_owned())?;
+            authorization.set_sensitive(true);
+            let payload = body.map(|body| body.to_string()).unwrap_or_default();
+            let mut request = request
+                .body(Full::new(Bytes::from(payload)))
+                .map_err(|err| format!("building MCP request: {err}"))?;
+            request.headers_mut().insert(AUTHORIZATION, authorization);
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|err| format!("MCP request failed: {err}"))?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(format!("the MCP gateway answered HTTP {status}"));
+            }
+            let session_id = response
+                .headers()
+                .get(MCP_SESSION_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let event_stream = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| {
+                    value
+                        .trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("text/event-stream")
+                });
+            let message = match id {
+                Some(id) => Some(read_message(response.into_body(), event_stream, id).await?),
+                None => None,
+            };
+            Ok(Reply {
+                session_id,
+                message,
+            })
+        }
+    }
+
+    fn result_of(message: Option<Value>, method: &str) -> Result<Value, String> {
+        let mut message = message.ok_or_else(|| format!("MCP {method} sent no response"))?;
+        if let Some(error) = message.get("error") {
+            return Err(format!("MCP {method} failed: {error}"));
+        }
+        Ok(message["result"].take())
+    }
+
+    /// The JSON-RPC response answering `id`, from a JSON body or the first matching SSE event.
+    async fn read_message(
+        mut body: Incoming,
+        event_stream: bool,
+        id: u64,
+    ) -> Result<Value, String> {
+        let mut sse = SseDecoder::default();
+        let mut buffer = Vec::new();
+        let mut total = 0usize;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|err| format!("MCP response read failed: {err}"))?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            total += data.len();
+            if total > MAX_RESPONSE_BYTES {
+                return Err(format!("MCP response exceeds {MAX_RESPONSE_BYTES} bytes"));
+            }
+            if !event_stream {
+                buffer.extend_from_slice(&data);
+                continue;
+            }
+            for payload in sse.push(&data) {
+                if let Ok(message) = serde_json::from_str::<Value>(&payload)
+                    && message["id"] == json!(id)
+                {
+                    return Ok(message);
+                }
+            }
+        }
+        if event_stream {
+            return Err("MCP event stream ended without the response".into());
+        }
+        let message: Value = serde_json::from_slice(&buffer)
+            .map_err(|err| format!("malformed MCP response: {err}"))?;
+        if message["id"] != json!(id) {
+            return Err("MCP response id does not match the request".into());
+        }
+        Ok(message)
+    }
+
+    #[cfg(unix)]
+    async fn connect(endpoint: &str) -> std::io::Result<tokio::net::UnixStream> {
+        tokio::net::UnixStream::connect(endpoint).await
+    }
+
+    #[cfg(windows)]
+    async fn connect(
+        endpoint: &str,
+    ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        const ERROR_PIPE_BUSY: i32 = 231;
+        for _ in 0..16 {
+            match ClientOptions::new().open(endpoint) {
+                Ok(client) => return Ok(client),
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the agent MCP pipe stayed busy",
+        ))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    async fn connect(_endpoint: &str) -> std::io::Result<tokio::io::DuplexStream> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "agent MCP endpoints need Unix or Windows",
+        ))
+    }
+}
+
 /// The route endpoint of an account, keyed explicitly by the account; `None` means the account has no route.
 pub trait EndpointSource: Send + Sync {
     fn endpoint(&self, account_key: &str) -> Option<AccountEndpoint>;
@@ -270,6 +729,10 @@ pub struct LocalV1Config {
     pub request_timeout: Duration,
     /// DER certificates trusted in addition to the webpki roots, such as a private CA.
     pub extra_root_certs_der: Vec<Vec<u8>>,
+    /// Resolves an agent's MCP endpoint when the launch env carries no `AKORT_MCP_SOCK`; `None` leaves such a session tool-less.
+    pub state_dir: Option<PathBuf>,
+    /// Gateway tool rounds one turn may run before it fails; `0` attaches no tools at all.
+    pub max_tool_rounds: usize,
 }
 
 impl Default for LocalV1Config {
@@ -280,6 +743,8 @@ impl Default for LocalV1Config {
             api_key: None,
             request_timeout: Duration::from_secs(120),
             extra_root_certs_der: Vec::new(),
+            state_dir: None,
+            max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
         }
     }
 }
@@ -413,6 +878,8 @@ struct Session {
     terminated: tokio::sync::watch::Sender<bool>,
     /// Completion receivers for all spawned `TurnTask`s (including earlier tasks still running observer callbacks).
     active_tasks: Mutex<Vec<tokio::sync::watch::Receiver<bool>>>,
+    /// The agent's gateway endpoint and bearer from its latest launch; `None` runs the session without MCP tools.
+    mcp: Mutex<Option<Arc<McpBinding>>>,
 }
 
 /// Marks its intent uncertain on drop unless disarmed, so a failed or abandoned POST can never read as unexecuted.
@@ -465,6 +932,7 @@ impl Session {
         identity: SampleSession,
         session_bind_token: String,
         model: Option<String>,
+        mcp: Option<Arc<McpBinding>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             agent_id: key.agent_id.clone(),
@@ -483,6 +951,7 @@ impl Session {
             active: Mutex::new(None),
             terminated: tokio::sync::watch::channel(false).0,
             active_tasks: Mutex::new(Vec::new()),
+            mcp: Mutex::new(mcp),
         })
     }
 
@@ -627,6 +1096,7 @@ impl LocalOpenAiV1 {
         binding: &SessionBinding,
         keep_existing: bool,
     ) -> Result<SessionLaunch, PoolError> {
+        let mcp_target = self.mcp_target(key, spec)?;
         self.route(&key.account_key)?
             .auth
             .bearer()
@@ -635,72 +1105,145 @@ impl LocalOpenAiV1 {
         let launch = in_process_launch(external_session_id, binding);
         binding.check(RuntimeClass::InProcess, &launch)?;
         let identity = key.sample_session(binding.session_gen);
-        let mut sessions = self.sessions.lock();
-        match sessions.get(&launch.external_session_id) {
-            Some(kept) if keep_existing => {
-                *kept.identity.lock() = identity;
-                *kept.session_bind_token.lock() = launch.session_bind_token.clone();
+        let timeout = self.config.request_timeout;
+        let bind = |(endpoint, bearer)| McpBinding::new(endpoint, bearer, timeout);
+        let superseded = {
+            let mut sessions = self.sessions.lock();
+            match sessions.get(&launch.external_session_id) {
+                Some(kept) if keep_existing => {
+                    *kept.identity.lock() = identity;
+                    *kept.session_bind_token.lock() = launch.session_bind_token.clone();
+                    let mut slot = kept.mcp.lock();
+                    let unchanged = match (slot.as_ref(), &mcp_target) {
+                        (Some(bound), Some((endpoint, bearer))) => bound.serves(endpoint, bearer),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    match unchanged {
+                        true => None,
+                        false => std::mem::replace(&mut *slot, mcp_target.map(bind)),
+                    }
+                }
+                _ => {
+                    sessions.insert(
+                        launch.external_session_id.clone(),
+                        Session::new(
+                            key,
+                            identity,
+                            launch.session_bind_token.clone(),
+                            spec.model.clone(),
+                            mcp_target.map(bind),
+                        ),
+                    );
+                    None
+                }
             }
-            _ => {
-                sessions.insert(
-                    launch.external_session_id.clone(),
-                    Session::new(
-                        key,
-                        identity,
-                        launch.session_bind_token.clone(),
-                        spec.model.clone(),
-                    ),
-                );
-            }
+        };
+        if let Some(superseded) = superseded {
+            tokio::spawn(async move { superseded.close().await });
         }
         Ok(launch)
     }
 
-    async fn post(
+    /// The agent's MCP endpoint and bearer; an endpoint without a bearer is refused rather than run tool-less.
+    fn mcp_target(
         &self,
-        route: &Route,
-        body: Vec<u8>,
-    ) -> Result<http::Response<Incoming>, PostFailure> {
-        let not_sent = PostFailure::NotSent;
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri(&route.completions)
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "text/event-stream")
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|err| not_sent(PoolError::Launch(format!("building request: {err}"))))?;
-        if let Some(secret) = route
-            .auth
-            .bearer()
-            .await
-            .map_err(|err| not_sent(PoolError::TurnRejected(err)))?
-        {
-            let mut line = Zeroizing::new(String::with_capacity(secret.len() + 7));
-            line.push_str("Bearer ");
-            line.push_str(&secret);
-            drop(secret);
-            // hyper keeps its own copy of the header value, which cannot be zeroized.
-            let mut value = HeaderValue::from_str(&line).map_err(|_| {
-                not_sent(PoolError::TurnRejected(
-                    "api key is not a valid header value".into(),
+        key: &SessionKey,
+        spec: &LaunchSpec,
+    ) -> Result<Option<(String, Zeroizing<String>)>, PoolError> {
+        let named = spec
+            .env
+            .get(ENV_MCP_SOCK)
+            .map(|endpoint| endpoint.trim())
+            .filter(|endpoint| !endpoint.is_empty());
+        let endpoint = match named {
+            Some(endpoint) => Some(endpoint.to_owned()),
+            None => self
+                .config
+                .state_dir
+                .as_deref()
+                .map(|state_dir| agent_mcp_endpoint(state_dir, &key.agent_id))
+                .transpose()?,
+        };
+        let Some(endpoint) = endpoint else {
+            return Ok(None);
+        };
+        let bearer = spec
+            .env
+            .get(ENV_AGENT_TOKEN)
+            .map(|bearer| bearer.trim())
+            .filter(|bearer| !bearer.is_empty())
+            .ok_or_else(|| {
+                PoolError::LaunchRefused(format!(
+                    "local-v1 MCP endpoint {endpoint} has no {ENV_AGENT_TOKEN}; its tools could not authenticate"
                 ))
             })?;
-            value.set_sensitive(true);
-            request.headers_mut().insert(AUTHORIZATION, value);
-        }
-        let timeout = self.config.request_timeout;
-        match tokio::time::timeout(timeout, self.client.request(request)).await {
-            Err(_) => Err(PostFailure::MaybeSent(PoolError::Launch(format!(
-                "no response headers within {timeout:?}; the request may have been executed"
-            )))),
-            Ok(Err(err)) if err.is_connect() => Err(not_sent(PoolError::Launch(format!(
-                "connect failed: {err}"
-            )))),
-            Ok(Err(err)) => Err(PostFailure::MaybeSent(PoolError::Launch(format!(
-                "request failed after it may have been sent: {err}"
-            )))),
-            Ok(Ok(response)) => Ok(response),
-        }
+        Ok(Some((endpoint, Zeroizing::new(bearer.to_owned()))))
+    }
+}
+
+/// The streaming chat completion request; `tools` is attached only when the gateway lists any.
+fn completion_body(
+    model: &str,
+    messages: &[Value],
+    tools: Option<&Toolset>,
+) -> Result<Vec<u8>, PoolError> {
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if let Some(tools) = tools.filter(|tools| !tools.openai.is_empty()) {
+        body["tools"] = Value::Array(tools.openai.clone());
+    }
+    serde_json::to_vec(&body).map_err(|err| PoolError::Launch(format!("encoding request: {err}")))
+}
+
+async fn post_completion(
+    client: &HttpClient,
+    route: &Route,
+    body: Vec<u8>,
+    timeout: Duration,
+) -> Result<http::Response<Incoming>, PostFailure> {
+    let not_sent = PostFailure::NotSent;
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri(&route.completions)
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "text/event-stream")
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|err| not_sent(PoolError::Launch(format!("building request: {err}"))))?;
+    if let Some(secret) = route
+        .auth
+        .bearer()
+        .await
+        .map_err(|err| not_sent(PoolError::TurnRejected(err)))?
+    {
+        let mut line = Zeroizing::new(String::with_capacity(secret.len() + 7));
+        line.push_str("Bearer ");
+        line.push_str(&secret);
+        drop(secret);
+        // hyper keeps its own copy of the header value, which cannot be zeroized.
+        let mut value = HeaderValue::from_str(&line).map_err(|_| {
+            not_sent(PoolError::TurnRejected(
+                "api key is not a valid header value".into(),
+            ))
+        })?;
+        value.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, value);
+    }
+    match tokio::time::timeout(timeout, client.request(request)).await {
+        Err(_) => Err(PostFailure::MaybeSent(PoolError::Launch(format!(
+            "no response headers within {timeout:?}; the request may have been executed"
+        )))),
+        Ok(Err(err)) if err.is_connect() => Err(not_sent(PoolError::Launch(format!(
+            "connect failed: {err}"
+        )))),
+        Ok(Err(err)) => Err(PostFailure::MaybeSent(PoolError::Launch(format!(
+            "request failed after it may have been sent: {err}"
+        )))),
+        Ok(Ok(response)) => Ok(response),
     }
 }
 
@@ -839,13 +1382,53 @@ struct StreamUsage {
     reasoning: u64,
 }
 
+impl StreamUsage {
+    fn plus(self, other: Self) -> Self {
+        Self {
+            prompt: self.prompt.saturating_add(other.prompt),
+            completion: self.completion.saturating_add(other.completion),
+            cached: self.cached.saturating_add(other.cached),
+            reasoning: self.reasoning.saturating_add(other.reasoning),
+        }
+    }
+}
+
+/// A non-streaming `chat.completion` body as one stream chunk: `message` becomes `delta`, tool calls get their index.
+fn completion_as_chunk(mut completion: Value) -> Value {
+    let Some(choice) = completion
+        .get_mut("choices")
+        .and_then(|choices| choices.get_mut(0))
+        .and_then(Value::as_object_mut)
+    else {
+        return completion;
+    };
+    let mut message = choice.remove("message").unwrap_or(Value::Null);
+    if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        for (index, call) in calls.iter_mut().enumerate() {
+            if let Some(call) = call.as_object_mut() {
+                call.insert("index".into(), json!(index));
+            }
+        }
+    }
+    if !choice.get("finish_reason").is_some_and(Value::is_string) {
+        choice.insert("finish_reason".into(), json!("stop"));
+    }
+    choice.insert("delta".into(), message);
+    completion
+}
+
 #[derive(Default)]
 struct TurnStream {
     text: String,
     tool_calls: BTreeMap<u64, ToolCallAssembly>,
     finished: bool,
     done: bool,
+    /// The current round's usage; earlier tool rounds are folded into `prior_usage`.
     usage: Option<StreamUsage>,
+    prior_usage: Option<StreamUsage>,
+    /// The last usage any round reported: the size of the context the model last saw, never a sum across rounds.
+    latest_usage: Option<StreamUsage>,
+    round: u32,
     /// Every distinct `model` the server reported executing, in first-seen order; never the requested model.
     reported_models: Vec<String>,
     error: Option<String>,
@@ -954,6 +1537,24 @@ fn network_signal(reason: &str) -> ProviderSignal {
 }
 
 impl TurnStream {
+    /// Starts the response to a tool round: usage and reported models carry over, the round's reply does not.
+    fn next_round(&mut self) {
+        self.prior_usage = self.total_usage();
+        self.usage = None;
+        self.text.clear();
+        self.tool_calls.clear();
+        self.finished = false;
+        self.done = false;
+        self.round += 1;
+    }
+
+    fn total_usage(&self) -> Option<StreamUsage> {
+        match (self.prior_usage, self.usage) {
+            (Some(prior), Some(round)) => Some(prior.plus(round)),
+            (prior, round) => prior.or(round),
+        }
+    }
+
     /// Folds one SSE payload in; returns the text delta and whether tool calls just became final.
     fn apply(&mut self, payload: &str) -> (Option<String>, bool) {
         if payload.trim() == "[DONE]" {
@@ -990,6 +1591,7 @@ impl TurnStream {
                 cached: tokens("/prompt_tokens_details/cached_tokens"),
                 reasoning: tokens("/completion_tokens_details/reasoning_tokens"),
             });
+            self.latest_usage = self.usage;
         }
         let Some(choice) = chunk["choices"].get(0) else {
             return (None, false);
@@ -1027,10 +1629,11 @@ impl TurnStream {
     /// The attempt's call evidence, primary (with tokens, first reported model or empty) last; each further model a
     /// zero-token call so a final chunk never erases an earlier substitution (F560). Empty without usage or a model.
     fn call_usages(&self, call_key: &str) -> Vec<CallUsage> {
-        if self.usage.is_none() && self.reported_models.is_empty() {
+        let usage = self.total_usage();
+        if usage.is_none() && self.reported_models.is_empty() {
             return Vec::new();
         }
-        let usage = self.usage.unwrap_or_default();
+        let usage = usage.unwrap_or_default();
         let mut calls: Vec<CallUsage> = self
             .reported_models
             .iter()
@@ -1062,10 +1665,10 @@ impl TurnStream {
                     return Err(format!("tool call at index {index} has no name"));
                 }
                 Ok(ToolCallEvent {
-                    id: if call.id.is_empty() {
-                        format!("call_{turn_id}_{index}")
-                    } else {
-                        call.id.clone()
+                    id: match (call.id.is_empty(), self.round) {
+                        (false, _) => call.id.clone(),
+                        (true, 0) => format!("call_{turn_id}_{index}"),
+                        (true, round) => format!("call_{turn_id}_r{round}_{index}"),
                     },
                     name: call.name.clone(),
                     arguments_json: if call.arguments.is_empty() {
@@ -1108,6 +1711,36 @@ impl Drop for TurnDoneGuard {
     }
 }
 
+/// What a turn needs to answer its own MCP tool calls and re-POST; absent when the session has no MCP binding.
+struct ToolLoop {
+    client: HttpClient,
+    route: Route,
+    model: String,
+    binding: Arc<McpBinding>,
+    tools: Arc<Toolset>,
+    max_rounds: usize,
+    timeout: Duration,
+}
+
+impl ToolLoop {
+    /// The `tool` message content answering `call`; an unknown name or non-object arguments never reach the gateway.
+    async fn run(&self, call: &ToolCallEvent) -> String {
+        let Some(name) = self.tools.mcp_name(&call.name) else {
+            return error_content(
+                "UNKNOWN_TOOL",
+                &format!("no tool named {:?} is available", call.name),
+            );
+        };
+        match serde_json::from_str::<Value>(&call.arguments_json) {
+            Ok(arguments @ Value::Object(_)) => self.binding.call_tool(name, arguments).await,
+            _ => error_content("INVALID_ARGUMENTS", "tool arguments must be a JSON object"),
+        }
+    }
+}
+
+/// How a round of the turn ended when it did not hand back tool calls to run.
+type RoundEnd = (TurnOutcome, Option<ProviderSignal>);
+
 struct TurnTask {
     session: Arc<Session>,
     observer: Option<Arc<dyn TurnObserver>>,
@@ -1116,40 +1749,195 @@ struct TurnTask {
     response: Option<http::Response<Incoming>>,
     idle_timeout: Duration,
     cancel: oneshot::Receiver<()>,
+    /// Set once `cancel` resolved, so it is never polled again.
+    cancelled: bool,
+    tool_loop: Option<ToolLoop>,
     _done: TurnDoneGuard,
 }
 
 impl TurnTask {
     async fn run(mut self) {
-        let agent_id = self.session.agent_id.clone();
-        let mut sse = SseDecoder::default();
         let mut stream = TurnStream::default();
-        let mut tool_events = Vec::new();
-        let mut outcome = TurnOutcome::Completed;
-        let mut signal = None;
         let mut response = self.response.take().expect("turn task runs once");
-        let body = response.body_mut();
-        'frames: loop {
+        let tool_loop = self.tool_loop.take();
+        let mut rounds = 0;
+        loop {
+            let (outcome, signal, tool_events) = self
+                .read_round(response, &mut stream, tool_loop.as_ref())
+                .await;
+            let Some(tool_loop) = tool_loop
+                .as_ref()
+                .filter(|_| outcome == TurnOutcome::Completed && !tool_events.is_empty())
+            else {
+                return self.settle(stream, tool_events, outcome, signal).await;
+            };
+            if rounds >= tool_loop.max_rounds {
+                let outcome = TurnOutcome::Failed(format!(
+                    "the model kept calling tools past the {} tool round cap",
+                    tool_loop.max_rounds
+                ));
+                return self.settle(stream, tool_events, outcome, None).await;
+            }
+            rounds += 1;
+            let messages = self.run_tools(tool_loop, &stream, &tool_events).await;
+            stream.next_round();
+            if self.cancel_requested() {
+                return self
+                    .settle(stream, Vec::new(), TurnOutcome::Cancelled, None)
+                    .await;
+            }
+            response = match self.post_round(tool_loop, &messages).await {
+                Ok(response) => response,
+                Err((outcome, signal)) => {
+                    return self.settle(stream, Vec::new(), outcome, signal).await;
+                }
+            };
+        }
+    }
+
+    fn cancel_requested(&mut self) -> bool {
+        if !self.cancelled {
+            self.cancelled = !matches!(
+                self.cancel.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            );
+        }
+        self.cancelled || *self.session.terminated.borrow()
+    }
+
+    /// Runs the round's calls in order and records them with every result, so a cancel midway leaves a valid transcript.
+    async fn run_tools(
+        &mut self,
+        tool_loop: &ToolLoop,
+        stream: &TurnStream,
+        tool_events: &[ToolCallEvent],
+    ) -> Vec<Value> {
+        let mut results = Vec::with_capacity(tool_events.len());
+        for event in tool_events {
+            let content = if self.cancel_requested() {
+                error_content("CANCELLED", "the turn was cancelled before this tool ran")
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut self.cancel => {
+                        self.cancelled = true;
+                        error_content("CANCELLED", "the turn was cancelled while this tool ran; it may or may not have taken effect")
+                    }
+                    content = tool_loop.run(event) => content,
+                }
+            };
+            results.push(json!({ "role": "tool", "tool_call_id": event.id, "content": content }));
+        }
+        let mut state = self.session.state.lock().await;
+        state
+            .transcript
+            .extend(stream.assistant_message(tool_events));
+        state.transcript.extend(results);
+        state.transcript.clone()
+    }
+
+    /// The follow-up POST of a tool round; the intent is already accepted, so a failure settles the turn instead of marking it uncertain.
+    async fn post_round(
+        &mut self,
+        tool_loop: &ToolLoop,
+        messages: &[Value],
+    ) -> Result<http::Response<Incoming>, RoundEnd> {
+        let body = completion_body(&tool_loop.model, messages, Some(&tool_loop.tools))
+            .map_err(|err| (TurnOutcome::Failed(err.to_string()), None))?;
+        let posted = tokio::select! {
+            biased;
+            _ = &mut self.cancel => {
+                self.cancelled = true;
+                return Err((TurnOutcome::Cancelled, None));
+            }
+            posted = post_completion(&tool_loop.client, &tool_loop.route, body, tool_loop.timeout) => posted,
+        };
+        let response = match posted {
+            Ok(response) => response,
+            Err(PostFailure::NotSent(err) | PostFailure::MaybeSent(err)) => {
+                return Err((
+                    TurnOutcome::Failed(format!("tool round request failed: {err}")),
+                    Some(network_signal("tool-round-post-failed")),
+                ));
+            }
+        };
+        if response.status() != StatusCode::OK {
+            let signal = rejection_signal(&response);
+            let error = classify_status(response.status());
+            return Err((
+                TurnOutcome::Failed(format!("tool round rejected: {error}")),
+                signal,
+            ));
+        }
+        Ok(response)
+    }
+
+    /// Reads one response, SSE or a non-streaming JSON completion, reporting text and tool calls as they become final.
+    async fn read_round(
+        &mut self,
+        mut response: http::Response<Incoming>,
+        stream: &mut TurnStream,
+        tool_loop: Option<&ToolLoop>,
+    ) -> (TurnOutcome, Option<ProviderSignal>, Vec<ToolCallEvent>) {
+        let mut tool_events = Vec::new();
+        let json_body = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("application/json")
+            });
+        let ended = if json_body {
+            self.read_json(response.into_body(), stream, tool_loop, &mut tool_events)
+                .await
+        } else {
+            self.read_sse(response.body_mut(), stream, tool_loop, &mut tool_events)
+                .await
+        };
+        let (outcome, signal) = match ended {
+            Err(end) => end,
+            Ok(()) if !stream.finished => (
+                TurnOutcome::Failed("stream ended before a finish reason".into()),
+                Some(network_signal("stream-truncated")),
+            ),
+            Ok(()) => (TurnOutcome::Completed, None),
+        };
+        (outcome, signal, tool_events)
+    }
+
+    async fn read_sse(
+        &mut self,
+        body: &mut Incoming,
+        stream: &mut TurnStream,
+        tool_loop: Option<&ToolLoop>,
+        tool_events: &mut Vec<ToolCallEvent>,
+    ) -> Result<(), RoundEnd> {
+        let mut sse = SseDecoder::default();
+        loop {
             let frame = tokio::select! {
                 biased;
                 _ = &mut self.cancel => {
-                    outcome = TurnOutcome::Cancelled;
-                    break;
+                    self.cancelled = true;
+                    return Err((TurnOutcome::Cancelled, None));
                 }
                 frame = tokio::time::timeout(self.idle_timeout, body.frame()) => frame,
             };
             let data = match frame {
                 Err(_) => {
-                    outcome =
-                        TurnOutcome::Failed(format!("stream stalled for {:?}", self.idle_timeout));
-                    signal = Some(network_signal("stream-stalled"));
-                    break;
+                    return Err((
+                        TurnOutcome::Failed(format!("stream stalled for {:?}", self.idle_timeout)),
+                        Some(network_signal("stream-stalled")),
+                    ));
                 }
-                Ok(None) => break,
+                Ok(None) => return Ok(()),
                 Ok(Some(Err(err))) => {
-                    outcome = TurnOutcome::Failed(format!("stream read failed: {err}"));
-                    signal = Some(network_signal("stream-read-failed"));
-                    break;
+                    return Err((
+                        TurnOutcome::Failed(format!("stream read failed: {err}")),
+                        Some(network_signal("stream-read-failed")),
+                    ));
                 }
                 Ok(Some(Ok(frame))) => match frame.into_data() {
                     Ok(data) => data,
@@ -1157,44 +1945,95 @@ impl TurnTask {
                 },
             };
             for payload in sse.push(&data) {
-                let (text, finishes) = stream.apply(&payload);
-                if let Some(error) = stream.error.take() {
-                    outcome = TurnOutcome::Failed(error);
-                    signal = stream.error_signal.take();
-                    break 'frames;
-                }
-                if let (Some(text), Some(observer)) = (text, &self.observer) {
-                    observer.on_text(&agent_id, &self.attempt, &text).await;
-                }
-                if finishes {
-                    match stream.tool_call_events(&self.attempt.turn_id) {
-                        Ok(events) => {
-                            for event in &events {
-                                if let Some(observer) = &self.observer {
-                                    observer
-                                        .on_tool_call(&agent_id, &self.attempt, event.clone())
-                                        .await;
-                                }
-                            }
-                            tool_events = events;
-                        }
-                        Err(error) => {
-                            outcome = TurnOutcome::Failed(error);
-                            break 'frames;
-                        }
-                    }
-                }
+                self.fold(stream, &payload, tool_loop, tool_events).await?;
                 if stream.done {
-                    break 'frames;
+                    return Ok(());
                 }
             }
         }
-        drop(response);
-        if outcome == TurnOutcome::Completed && !stream.finished {
-            outcome = TurnOutcome::Failed("stream ended before a finish reason".into());
-            signal = Some(network_signal("stream-truncated"));
+    }
+
+    async fn read_json(
+        &mut self,
+        body: Incoming,
+        stream: &mut TurnStream,
+        tool_loop: Option<&ToolLoop>,
+        tool_events: &mut Vec<ToolCallEvent>,
+    ) -> Result<(), RoundEnd> {
+        let collected = tokio::select! {
+            biased;
+            _ = &mut self.cancel => {
+                self.cancelled = true;
+                return Err((TurnOutcome::Cancelled, None));
+            }
+            collected = tokio::time::timeout(
+                self.idle_timeout,
+                Limited::new(body, COMPLETION_JSON_MAX_BYTES).collect(),
+            ) => collected,
+        };
+        let bytes = match collected {
+            Err(_) => {
+                return Err((
+                    TurnOutcome::Failed(format!("response stalled for {:?}", self.idle_timeout)),
+                    Some(network_signal("stream-stalled")),
+                ));
+            }
+            Ok(Err(err)) => {
+                return Err((
+                    TurnOutcome::Failed(format!("response read failed: {err}")),
+                    Some(network_signal("stream-read-failed")),
+                ));
+            }
+            Ok(Ok(collected)) => collected.to_bytes(),
+        };
+        let chunk = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(completion) => completion_as_chunk(completion).to_string(),
+            Err(_) => {
+                return Err((
+                    TurnOutcome::Failed("malformed completion body".into()),
+                    None,
+                ));
+            }
+        };
+        self.fold(stream, &chunk, tool_loop, tool_events).await?;
+        stream.done = true;
+        Ok(())
+    }
+
+    /// Folds one payload in and reports it; tool calls are reported under their MCP name when the gateway serves them.
+    async fn fold(
+        &self,
+        stream: &mut TurnStream,
+        payload: &str,
+        tool_loop: Option<&ToolLoop>,
+        tool_events: &mut Vec<ToolCallEvent>,
+    ) -> Result<(), RoundEnd> {
+        let agent_id = &self.session.agent_id;
+        let (text, finishes) = stream.apply(payload);
+        if let Some(error) = stream.error.take() {
+            return Err((TurnOutcome::Failed(error), stream.error_signal.take()));
         }
-        self.settle(stream, tool_events, outcome, signal).await;
+        if let (Some(text), Some(observer)) = (text, &self.observer) {
+            observer.on_text(agent_id, &self.attempt, &text).await;
+        }
+        if finishes {
+            let events = stream
+                .tool_call_events(&self.attempt.turn_id)
+                .map_err(|error| (TurnOutcome::Failed(error), None))?;
+            if let Some(observer) = &self.observer {
+                for event in &events {
+                    let mut seen = event.clone();
+                    if let Some(name) =
+                        tool_loop.and_then(|tools| tools.tools.mcp_name(&event.name))
+                    {
+                        seen.name = name.to_owned();
+                    }
+                    observer.on_tool_call(agent_id, &self.attempt, seen).await;
+                }
+            }
+            *tool_events = events;
+        }
+        Ok(())
     }
 
     async fn settle(
@@ -1204,7 +2043,8 @@ impl TurnTask {
         outcome: TurnOutcome,
         signal: Option<ProviderSignal>,
     ) {
-        let usage = stream.usage;
+        let usage = stream.total_usage();
+        let context = stream.latest_usage.unwrap_or_default();
         let (cumulative, elapsed) = {
             let mut state = self.session.state.lock().await;
             if let Some(message) = stream.assistant_message(&tool_events) {
@@ -1231,15 +2071,13 @@ impl TurnTask {
             return;
         };
         let agent_id = &self.session.agent_id;
-        let tokens = usage.unwrap_or_default();
         for call in stream.call_usages(&self.attempt.intent_key) {
-            let usage = tokens;
             observer
                 .on_attempt_usage(
                     agent_id,
                     &self.attempt,
                     UsageSample {
-                        context_tokens: usage.prompt + usage.completion,
+                        context_tokens: context.prompt + context.completion,
                         cumulative_input_tokens: cumulative,
                         elapsed,
                         session: Some(self.identity.clone()),
@@ -1339,6 +2177,10 @@ impl RuntimeAdapter for LocalOpenAiV1 {
             for mut done_rx in pending_tasks {
                 let _ = done_rx.wait_for(|&finished| finished).await;
             }
+            let binding = session.mcp.lock().take();
+            if let Some(binding) = binding {
+                binding.close().await;
+            }
             self.record_unbound(
                 launch.external_session_id.clone(),
                 launch.session_bind_token.clone(),
@@ -1400,16 +2242,31 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                 .model
                 .clone()
                 .unwrap_or_else(|| self.config.model.clone());
-            let body = serde_json::to_vec(&json!({
-                "model": &model,
-                "messages": pending,
-                "stream": true,
-                "stream_options": { "include_usage": true },
-            }))
-            .map_err(|err| PoolError::Launch(format!("encoding request: {err}")))?;
+            let binding = session
+                .mcp
+                .lock()
+                .clone()
+                .filter(|_| self.config.max_tool_rounds > 0);
+            let mut term_rx = session.terminated.subscribe();
+            let tools = match &binding {
+                // Listed before the POST, so a gateway failure or terminate leaves the intent provably unsent.
+                Some(binding) => Some(tokio::select! {
+                    biased;
+                    _ = term_rx.wait_for(|&closed| closed) => {
+                        return Err(PoolError::TurnRejected(format!(
+                            "local-v1 session {} terminated while listing MCP tools",
+                            launch.external_session_id
+                        )));
+                    }
+                    listed = binding.toolset() => listed.map_err(|err| {
+                        PoolError::Launch(format!("local-v1 MCP tools unavailable: {err}"))
+                    })?,
+                }),
+                None => None,
+            };
+            let body = completion_body(&model, &pending, tools.as_deref())?;
 
             let mut in_flight = InFlightPost::new(&session, &attempt.intent_key);
-            let mut term_rx = session.terminated.subscribe();
             let response = tokio::select! {
                 biased;
                 _ = term_rx.wait_for(|&closed| closed) => {
@@ -1418,7 +2275,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                         launch.external_session_id
                     )));
                 }
-                posted = self.post(&route, body) => match posted {
+                posted = post_completion(&self.client, &route, body, self.config.request_timeout) => match posted {
                     Ok(response) => response,
                     Err(PostFailure::NotSent(err)) => {
                         in_flight.disarm();
@@ -1471,6 +2328,15 @@ impl RuntimeAdapter for LocalOpenAiV1 {
             }
             drop(state);
             let identity = session.identity.lock().clone();
+            let tool_loop = binding.zip(tools).map(|(binding, tools)| ToolLoop {
+                client: self.client.clone(),
+                route,
+                model,
+                binding,
+                tools,
+                max_rounds: self.config.max_tool_rounds,
+                timeout: self.config.request_timeout,
+            });
             tokio::spawn(
                 TurnTask {
                     session,
@@ -1480,6 +2346,8 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                     response: Some(response),
                     idle_timeout: self.config.request_timeout,
                     cancel: cancel_rx,
+                    cancelled: false,
+                    tool_loop,
                     _done: TurnDoneGuard(done_tx),
                 }
                 .run(),
@@ -1685,7 +2553,7 @@ mod tests {
         let (_cancel, cancel) = oneshot::channel();
         let (done_tx, _done_rx) = tokio::sync::watch::channel(false);
         let task = TurnTask {
-            session: Session::new(&key, SampleSession::default(), String::new(), None),
+            session: Session::new(&key, SampleSession::default(), String::new(), None, None),
             observer: Some(log.clone()),
             attempt: TurnAttempt {
                 intent_key: "intent-1".into(),
@@ -1696,6 +2564,8 @@ mod tests {
             response: None,
             idle_timeout: Duration::from_secs(1),
             cancel,
+            cancelled: false,
+            tool_loop: None,
             _done: TurnDoneGuard(done_tx),
         };
         task.settle(stream, Vec::new(), TurnOutcome::Completed, None)
@@ -1718,6 +2588,125 @@ mod tests {
                 ("intent-1".to_owned(), "substituted-model".to_owned(), 3),
             ],
             "both reported models reach on_attempt_usage"
+        );
+    }
+
+    #[test]
+    fn mcp_tool_names_map_bijectively_onto_openai_function_names() {
+        let long = format!("ext__{}", "x".repeat(80));
+        let listed: Vec<Value> = [
+            "akort.stage_update",
+            "akort__stage_update",
+            "akort.browser",
+            "ext__srv__tool:v1",
+            long.as_str(),
+            "akort.browser",
+        ]
+        .iter()
+        .map(|name| json!({ "name": name, "inputSchema": { "type": "object" } }))
+        .chain([json!({ "description": "nameless" })])
+        .collect();
+        let tools = mcp_client::Toolset::new(&listed);
+        let names: Vec<&str> = tools
+            .openai
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names.len(),
+            5,
+            "duplicates and nameless tools are dropped: {names:?}"
+        );
+        for name in &names {
+            assert!(
+                (1..=64).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                "{name}"
+            );
+        }
+        let mapped: std::collections::BTreeSet<&str> = names
+            .iter()
+            .map(|name| tools.mcp_name(name).unwrap())
+            .collect();
+        assert_eq!(
+            mapped.len(),
+            5,
+            "every function name maps back to a distinct tool"
+        );
+        assert_eq!(
+            tools.mcp_name("akort__stage_update"),
+            Some("akort.stage_update")
+        );
+        assert_eq!(tools.mcp_name("akort__browser"), Some("akort.browser"));
+        assert_eq!(
+            tools.mcp_name("ext__srv__tool_v1"),
+            Some("ext__srv__tool:v1")
+        );
+        let suffixed = names
+            .iter()
+            .find(|name| tools.mcp_name(name) == Some("akort__stage_update"))
+            .unwrap();
+        assert!(suffixed.starts_with("akort__stage_update-"), "{suffixed}");
+        let truncated = names
+            .iter()
+            .find(|name| tools.mcp_name(name) == Some(long.as_str()))
+            .unwrap();
+        assert_eq!(truncated.len(), 64);
+        assert_eq!(
+            mcp_client::Toolset::new(&listed).openai,
+            tools.openai,
+            "deterministic"
+        );
+    }
+
+    #[test]
+    fn a_non_streaming_completion_folds_like_its_stream() {
+        let mut stream = TurnStream::default();
+        let chunk = completion_as_chunk(json!({
+            "model": "m",
+            "choices": [{ "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "thinking",
+                "tool_calls": [
+                    { "id": "a", "type": "function", "function": { "name": "f", "arguments": "{}" } },
+                    { "id": "b", "type": "function", "function": { "name": "g", "arguments": "{\"x\":1}" } }
+                ]
+            }}],
+            "usage": { "prompt_tokens": 3, "completion_tokens": 1 }
+        }));
+        assert_eq!(
+            stream.apply(&chunk.to_string()),
+            (Some("thinking".into()), true)
+        );
+        let events = stream.tool_call_events("t").unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.id.as_str(), e.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("a", "f"), ("b", "g")]
+        );
+        stream.next_round();
+        stream.apply(
+            &completion_as_chunk(json!({
+                "choices": [{ "message": { "content": "done" } }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 2 }
+            }))
+            .to_string(),
+        );
+        assert!(stream.finished, "a missing finish_reason reads as stop");
+        let total = stream.total_usage().unwrap();
+        assert_eq!(
+            (total.prompt, total.completion),
+            (8, 3),
+            "usage sums across rounds"
+        );
+        let latest = stream.latest_usage.unwrap();
+        assert_eq!(
+            (latest.prompt, latest.completion),
+            (5, 2),
+            "context is the last round's usage, not the sum"
         );
     }
 

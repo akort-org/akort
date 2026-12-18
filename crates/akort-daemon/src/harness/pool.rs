@@ -595,7 +595,10 @@ pub enum ReattachRefused {
 
 /// Harnesses whose adapter seals the launch bearer into the contained worker; a session of one outlives no pin generation.
 pub fn harness_seals_agent_bearer(harness_key: &str) -> bool {
-    harness_key == "claude"
+    matches!(
+        harness_key,
+        "claude" | "codex" | "opencode" | "antigravity" | "acp" | "local-v1"
+    )
 }
 
 pub trait RuntimeAdapter: Send + Sync {

@@ -1,4 +1,4 @@
-//! `opencode serve` v2 HTTP: one detached, reconnectable host per account multiplexing every session.
+//! `opencode serve` v2 HTTP: one reconnectable host per account (per agent when contained) multiplexing its sessions.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use bytes::Bytes;
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue};
 use http::{Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -22,12 +22,19 @@ use tokio::task::AbortHandle;
 
 use super::Observed;
 use super::acp::{Failure, provider_signal, wait_ms};
+use super::claude::{EGRESS_SOCKET_FILE, McpBridge};
 use super::shared_host::{
     DurableBinding, HostBinding, HostInstance, HostLauncher, HostLookup, HostProof,
     SharedHostSupervisor, StartedHost, UnbindProof, terminate_detached,
 };
 use crate::Io;
+use crate::containment::{
+    ContainmentError, ContainmentPolicy, ENV_AGENT_TOKEN, ENV_MCP_SOCK, NetworkMode, SpawnIo,
+    WorkerSandboxSpec, agent_home_dir, ensure_agent_home_dir, ensure_agent_socket_dir,
+    probe_containment_available, spawn_contained,
+};
 use crate::harness::ProviderSignal;
+use crate::harness::agent_sockets::agent_mcp_endpoint;
 use crate::harness::pool::{
     CancelOutcome, HandoffReplay, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached,
     RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
@@ -41,19 +48,131 @@ const ACCEPTED_INTENTS_KEPT: usize = 256;
 const BASIC_USER: &str = "opencode";
 const PASSWORD_FILE: &str = "password";
 const BINDINGS_FILE: &str = "bindings.json";
+/// Who a host was started for and where it answers, so a reconnect can prove both.
+const HOST_FILE: &str = "host.json";
+const SERVE_LOG_FILE: &str = "serve.log";
+const CONTROL_SOCKET_FILE: &str = "control.sock";
+const ENV_SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
+const ENV_CONFIG_CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
+const MCP_SERVER_NAME: &str = "akort";
+/// `sun_path` holds 108 bytes including the terminating NUL.
+const SUN_PATH_MAX: usize = 107;
+/// Exports the password piped in on fd 9, so it is in neither bwrap's argv nor any sandbox-visible file.
+const PASSWORD_EXEC: &str = "IFS= read -r OPENCODE_SERVER_PASSWORD <&9 || exit 1; exec 9<&-; export OPENCODE_SERVER_PASSWORD; exec \"$@\"";
 /// How long a SIGTERMed host may take to be seen exiting before its stop is unverified.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// The host is an untrusted contained worker, so no reply may grow akortd without bound.
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const FREE_PORT_ATTEMPTS: usize = 8;
 
-/// Launch settings for the shared `opencode serve` host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Launch settings for the `opencode serve` hosts.
+#[derive(Debug, Clone)]
 pub struct OpenCodeConfig {
     pub binary: PathBuf,
-    /// Per-instance directories (password, binding sidecar, serve log) live under here and must outlive akortd.
+    /// Daemon-private per-instance directories (password, host record, binding sidecar, serve log); never mounted into a sandbox.
     pub state_dir: PathBuf,
     /// Extra environment for the host, e.g. `XDG_DATA_HOME` to isolate one account's opencode data.
     pub env: BTreeMap<String, String>,
     pub startup_timeout: Duration,
     pub request_timeout: Duration,
+    /// How [`ProcessServe`] contains each agent's host; fails closed unless `allow_uncontained_local_workers`.
+    pub containment: ContainmentPolicy,
+    /// The stdio MCP server each session registers to reach its agent's `mcp.sock`; `None` registers none.
+    pub mcp_bridge: Option<McpBridge>,
+    /// Route the host's traffic through `agent-sockets/<agent_id>/egress.sock`; otherwise it is offline.
+    pub egress_proxy: bool,
+    /// The `akort-mcp-bridge` binary for the in-sandbox egress forwarder and control-socket ingress.
+    pub bridge_path: Option<PathBuf>,
+    /// Owns `agent-home/` and `agent-sockets/`; defaults to the parent of a `state_dir` named `opencode`.
+    pub daemon_state_dir: Option<PathBuf>,
+}
+
+impl OpenCodeConfig {
+    fn daemon_state_dir(&self) -> &Path {
+        if let Some(dir) = &self.daemon_state_dir {
+            return dir;
+        }
+        match (self.state_dir.file_name(), self.state_dir.parent()) {
+            (Some(name), Some(parent)) if name == "opencode" => parent,
+            _ => &self.state_dir,
+        }
+    }
+
+    /// The agent's MCP endpoint, as the launch names it or as the daemon lays it out.
+    fn mcp_endpoint(
+        &self,
+        agent_id: &str,
+        env: &BTreeMap<String, String>,
+    ) -> Result<String, PoolError> {
+        let endpoint = match env
+            .get(ENV_MCP_SOCK)
+            .map(|endpoint| endpoint.trim())
+            .filter(|endpoint| !endpoint.is_empty())
+        {
+            Some(endpoint) => endpoint.to_owned(),
+            None => agent_mcp_endpoint(self.daemon_state_dir(), agent_id).map_err(|err| {
+                PoolError::LaunchRefused(format!("opencode: no MCP endpoint for {agent_id}: {err}"))
+            })?,
+        };
+        Ok(canonical_socket(endpoint))
+    }
+}
+
+/// A Unix socket path with its parent resolved, as bubblewrap binds it at its canonical path.
+#[cfg(unix)]
+fn canonical_socket(endpoint: String) -> String {
+    let path = Path::new(&endpoint);
+    match (path.parent().map(std::fs::canonicalize), path.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent
+            .join(name)
+            .into_os_string()
+            .into_string()
+            .unwrap_or(endpoint),
+        _ => endpoint,
+    }
+}
+
+#[cfg(not(unix))]
+fn canonical_socket(endpoint: String) -> String {
+    endpoint
+}
+
+/// The `command` array opencode runs for the `akort` local MCP server.
+fn bridge_command(bridge: &McpBridge, endpoint: &str) -> Vec<String> {
+    std::iter::once(bridge.command.clone())
+        .chain(bridge.args.iter().cloned())
+        .chain(std::iter::once(endpoint.to_owned()))
+        .collect()
+}
+
+/// `base` (a JSON object, or empty) with `mcp.akort` set to the bridge on `endpoint`.
+fn config_content_with_mcp(
+    base: Option<&str>,
+    bridge: &McpBridge,
+    endpoint: &str,
+) -> Result<String, PoolError> {
+    let mut content = match base {
+        Some(base) => serde_json::from_str::<Value>(base).map_err(|err| {
+            PoolError::LaunchRefused(format!("opencode: {ENV_CONFIG_CONTENT} is not JSON: {err}"))
+        })?,
+        None => json!({}),
+    };
+    let Some(root) = content.as_object_mut() else {
+        return Err(PoolError::LaunchRefused(format!(
+            "opencode: {ENV_CONFIG_CONTENT} is not a JSON object"
+        )));
+    };
+    let mcp = root.entry("mcp").or_insert_with(|| json!({}));
+    let Some(mcp) = mcp.as_object_mut() else {
+        return Err(PoolError::LaunchRefused(format!(
+            "opencode: {ENV_CONFIG_CONTENT} mcp is not an object"
+        )));
+    };
+    mcp.insert(
+        MCP_SERVER_NAME.into(),
+        json!({ "type": "local", "command": bridge_command(bridge, endpoint), "enabled": true }),
+    );
+    Ok(content.to_string())
 }
 
 impl Default for OpenCodeConfig {
@@ -68,15 +187,42 @@ impl Default for OpenCodeConfig {
             env: BTreeMap::new(),
             startup_timeout: Duration::from_secs(30),
             request_timeout: Duration::from_secs(30),
+            containment: ContainmentPolicy::new(),
+            mcp_bridge: None,
+            egress_proxy: false,
+            bridge_path: None,
+            daemon_state_dir: None,
         }
     }
 }
 
 /// The verified identity of a running host process.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostPid {
     pub pid: u32,
     pub start_identity: String,
+}
+
+/// Where a started host answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServeListener {
+    /// `127.0.0.1:port`, identified by the pid the host reports from `/api/info`; `pid` is the spawned child, stopped if it never gets ready.
+    Tcp { pid: Option<HostPid> },
+    /// A Unix control socket, alone in its sandbox-writable dir, in front of a sandboxed host identified by the sandbox launcher's own pid.
+    Unix { control_sock: PathBuf, pid: HostPid },
+}
+
+/// One agent's host launch; `workdir` is the daemon-private instance dir and `worktree` the only workspace it sees.
+pub struct AgentServe<'a> {
+    pub agent_id: &'a str,
+    pub instance_id: &'a str,
+    pub worktree: &'a Path,
+    pub workdir: &'a Path,
+    pub port: u16,
+    pub password: &'a str,
+    pub env: &'a BTreeMap<String, String>,
+    /// The agent's canonical MCP socket when the launch resolved one.
+    pub mcp_endpoint: Option<&'a str>,
 }
 
 /// The OS-process half of a host; the HTTP protocol stays in this module.
@@ -90,6 +236,22 @@ pub trait ServeBackend: Send + Sync + 'static {
         env: &'a BTreeMap<String, String>,
     ) -> Io<'a, Result<(), PoolError>>;
 
+    /// Whether every host belongs to one agent and starts through [`ServeBackend::start_for_agent`].
+    fn uses_contained_launch(&self) -> bool {
+        false
+    }
+
+    fn start_for_agent<'a>(
+        &'a self,
+        serve: &'a AgentServe<'a>,
+    ) -> Io<'a, Result<ServeListener, PoolError>> {
+        Box::pin(async move {
+            self.start(serve.workdir, serve.port, serve.password, serve.env)
+                .await
+                .map(|()| ServeListener::Tcp { pid: None })
+        })
+    }
+
     /// The identity of `pid` (as the host reports it from `/api/info`) if it is running now.
     fn identify(&self, pid: u32) -> Option<HostPid>;
 
@@ -99,55 +261,283 @@ pub trait ServeBackend: Send + Sync + 'static {
     fn stop<'a>(&'a self, pid: &'a HostPid) -> Io<'a, Result<(), PoolError>>;
 }
 
-/// Spawns the real `opencode` binary in its own process group so it outlives akortd.
+/// Spawns the real `opencode` binary per agent through [`spawn_contained`].
 pub struct ProcessServe {
-    binary: PathBuf,
+    config: OpenCodeConfig,
     host: Arc<dyn ProcessHost>,
 }
 
 impl ProcessServe {
     pub fn new(binary: PathBuf, host: Arc<dyn ProcessHost>) -> Self {
-        Self { binary, host }
+        Self::with_config(
+            OpenCodeConfig {
+                binary,
+                ..OpenCodeConfig::default()
+            },
+            host,
+        )
+    }
+
+    pub fn with_config(config: OpenCodeConfig, host: Arc<dyn ProcessHost>) -> Self {
+        Self { config, host }
+    }
+
+    /// The sandbox for `serve`'s host: its worktree, its control-socket dir, its MCP socket and egress when configured.
+    fn sandbox(
+        &self,
+        serve: &AgentServe<'_>,
+        programs: &[&Path],
+        socket_dir: Option<&Path>,
+    ) -> Result<WorkerSandboxSpec, PoolError> {
+        let config = &self.config;
+        let sock_dir = ensure_agent_socket_dir(config.daemon_state_dir(), serve.agent_id)
+            .map_err(contained_launch_error)?;
+        let mut sandbox = WorkerSandboxSpec::new(serve.agent_id, serve.worktree, &sock_dir)
+            .with_allow_uncontained_local_workers(
+                config.containment.allow_uncontained_local_workers,
+            );
+        if let Some(socket_dir) = socket_dir {
+            sandbox = sandbox.with_rw_path(socket_dir);
+        }
+        #[cfg(unix)]
+        {
+            let mcp_sock = serve.mcp_endpoint.map_or_else(
+                || sock_dir.join(crate::mcp::gateway::MCP_SOCKET_FILE),
+                PathBuf::from,
+            );
+            if mcp_sock.exists() {
+                sandbox = sandbox.with_mcp_sock_path(&mcp_sock);
+            } else if config.mcp_bridge.is_some() {
+                return Err(PoolError::LaunchRefused(format!(
+                    "opencode: MCP bridge configured but {} is missing",
+                    mcp_sock.display()
+                )));
+            }
+        }
+        if config.egress_proxy {
+            let bridge = config.bridge_path.as_ref().ok_or_else(|| {
+                PoolError::LaunchRefused(
+                    "opencode: egress proxy requires a bridge_path; refusing a launch without egress control"
+                        .into(),
+                )
+            })?;
+            sandbox = sandbox
+                .with_network_mode(NetworkMode::EgressProxy {
+                    egress_sock_path: sock_dir.join(EGRESS_SOCKET_FILE),
+                })
+                .with_egress_forwarder(bridge);
+        }
+        for (name, value) in serve.env {
+            if name != ENV_AGENT_TOKEN && name != ENV_SERVER_PASSWORD {
+                sandbox = sandbox.with_extra_env(name, value);
+            }
+        }
+        for program in programs {
+            if !is_os_path(program) {
+                sandbox = sandbox.with_allowed_ro_path(*program);
+            }
+        }
+        Ok(sandbox)
+    }
+
+    /// Spawns `serve`'s host: behind `socket_dir/control.sock` in a bwrap sandbox, or on loopback when uncontained.
+    async fn launch(
+        &self,
+        serve: &AgentServe<'_>,
+        socket_dir: Option<&Path>,
+    ) -> Result<ServeListener, PoolError> {
+        let config = &self.config;
+        let binary = resolve_program(&config.binary)?;
+        let port = serve.port.to_string();
+        let serve_args = ["serve", "--hostname", "127.0.0.1", "--port", &port];
+        let (program, args, control_sock, sandbox) = match socket_dir {
+            Some(socket_dir) => {
+                let bridge = config
+                    .bridge_path
+                    .clone()
+                    .or_else(|| config.mcp_bridge.as_ref().map(|b| PathBuf::from(&b.command)))
+                    .ok_or_else(|| {
+                        PoolError::LaunchRefused(
+                            "opencode contained launch requires akort-mcp-bridge for --unshare-net control channel"
+                                .into(),
+                        )
+                    })?;
+                let bridge = resolve_program(&bridge)?;
+                let mut programs = vec![binary.as_path(), bridge.as_path()];
+                let mcp_command = config
+                    .mcp_bridge
+                    .as_ref()
+                    .map(|b| resolve_program(Path::new(&b.command)))
+                    .transpose()?;
+                programs.extend(mcp_command.as_deref());
+                let control_sock = socket_dir.join(CONTROL_SOCKET_FILE);
+                if control_sock.as_os_str().len() > SUN_PATH_MAX {
+                    return Err(PoolError::LaunchRefused(format!(
+                        "opencode: control socket {} exceeds {SUN_PATH_MAX} bytes",
+                        control_sock.display()
+                    )));
+                }
+                let sandbox = self
+                    .sandbox(serve, &programs, Some(socket_dir))?
+                    .with_inherited_fd(password_pipe(serve.password)?);
+                let mut args: Vec<std::ffi::OsString> = vec![
+                    "ingress-exec".into(),
+                    control_sock.clone().into(),
+                    format!("127.0.0.1:{port}").into(),
+                    "--".into(),
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    PASSWORD_EXEC.into(),
+                    "sh".into(),
+                    binary.clone().into(),
+                ];
+                args.extend(serve_args.iter().map(Into::into));
+                (bridge, args, Some(control_sock), sandbox)
+            }
+            None => {
+                let sandbox = self
+                    .sandbox(serve, &[binary.as_path()], None)?
+                    .with_extra_env(ENV_SERVER_PASSWORD, serve.password);
+                let args = serve_args.iter().map(Into::into).collect();
+                (binary, args, None, sandbox)
+            }
+        };
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(serve.workdir.join(SERVE_LOG_FILE))
+            .map_err(|err| PoolError::Launch(format!("opening serve log: {err}")))?;
+        let log_err = log
+            .try_clone()
+            .map_err(|err| PoolError::Launch(format!("opening serve log: {err}")))?;
+        let io = SpawnIo {
+            stdin: std::process::Stdio::null(),
+            stdout: log.into(),
+            stderr: log_err.into(),
+        };
+        let launched = spawn_contained(&config.containment, &sandbox, &program, &args, io)
+            .map_err(contained_launch_error)?
+            .ready_async()
+            .await
+            .map_err(contained_launch_error)?;
+        let mut child = launched.child;
+        let identity = child.id().and_then(|pid| self.identify(pid));
+        let listener = match (control_sock, identity) {
+            (None, pid) => ServeListener::Tcp { pid },
+            (Some(control_sock), Some(pid)) => ServeListener::Unix { control_sock, pid },
+            (Some(_), None) => {
+                let _ = child.start_kill();
+                return Err(PoolError::Launch(
+                    "opencode: contained host has no verifiable identity".into(),
+                ));
+            }
+        };
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        Ok(listener)
+    }
+}
+
+/// A pipe already holding `password` and its EOF, for the sandbox's fd 9.
+#[cfg(unix)]
+fn password_pipe(password: &str) -> Result<crate::containment::OwnedHandle, PoolError> {
+    use std::io::Write;
+    let fail = |err: std::io::Error| PoolError::Launch(format!("opencode: password pipe: {err}"));
+    let (read, mut write) = std::io::pipe().map_err(fail)?;
+    write
+        .write_all(format!("{password}\n").as_bytes())
+        .map_err(fail)?;
+    drop(write);
+    Ok(read.into())
+}
+
+#[cfg(not(unix))]
+fn password_pipe(_password: &str) -> Result<crate::containment::OwnedHandle, PoolError> {
+    Err(PoolError::LaunchRefused(
+        "opencode: sandboxed hosts are unsupported on this platform".into(),
+    ))
+}
+
+/// Paths bwrap already mounts read-only for every worker.
+fn is_os_path(path: &Path) -> bool {
+    ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/nix/store"]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
+/// `program` as an absolute canonical path, searching the daemon's `PATH` for a bare name.
+fn resolve_program(program: &Path) -> Result<PathBuf, PoolError> {
+    let bare = program.components().count() == 1 && !program.is_absolute();
+    let found = match bare {
+        false => program.to_path_buf(),
+        true => std::env::var_os("PATH")
+            .and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join(program))
+                    .find(|candidate| candidate.is_file())
+            })
+            .unwrap_or_else(|| program.to_path_buf()),
+    };
+    std::fs::canonicalize(&found)
+        .map_err(|err| launch_io_error(format!("spawning {found:?}"), &err))
+}
+
+/// Refusals no retry can fix (bad config, missing or unexecutable binary, no containment) vs transient failures.
+fn contained_launch_error(error: ContainmentError) -> PoolError {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    let permanent = match &error {
+        ContainmentError::ContainmentUnavailable { .. } => true,
+        ContainmentError::Io(io) => matches!(io.kind(), NotFound | PermissionDenied),
+        _ => false,
+    };
+    let message = format!("opencode: {error}");
+    match permanent {
+        true => PoolError::LaunchRefused(message),
+        false => PoolError::Launch(message),
     }
 }
 
 impl ServeBackend for ProcessServe {
     fn start<'a>(
         &'a self,
-        workdir: &'a Path,
-        port: u16,
-        password: &'a str,
-        env: &'a BTreeMap<String, String>,
+        _workdir: &'a Path,
+        _port: u16,
+        _password: &'a str,
+        _env: &'a BTreeMap<String, String>,
     ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async {
+            Err(PoolError::LaunchRefused(
+                "opencode: a contained host is only launched for one agent".into(),
+            ))
+        })
+    }
+
+    fn uses_contained_launch(&self) -> bool {
+        true
+    }
+
+    fn start_for_agent<'a>(
+        &'a self,
+        serve: &'a AgentServe<'a>,
+    ) -> Io<'a, Result<ServeListener, PoolError>> {
         Box::pin(async move {
-            let log = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(workdir.join("serve.log"))
-                .map_err(|err| PoolError::Launch(format!("opening serve log: {err}")))?;
-            let log_err = log
-                .try_clone()
-                .map_err(|err| PoolError::Launch(format!("opening serve log: {err}")))?;
-            let mut command = std::process::Command::new(&self.binary);
-            command
-                .args(["serve", "--hostname", "127.0.0.1", "--port"])
-                .arg(port.to_string())
-                .current_dir(workdir)
-                .envs(env)
-                .env("OPENCODE_SERVER_PASSWORD", password)
-                .stdin(std::process::Stdio::null())
-                .stdout(log)
-                .stderr(log_err);
-            #[cfg(unix)]
-            std::os::unix::process::CommandExt::process_group(&mut command, 0);
-            let mut child = command
-                .spawn()
-                .map_err(|err| launch_io_error(format!("spawning {:?}", self.binary), &err))?;
-            // Reaps the host if it exits while akortd lives; after akortd exits, init adopts it.
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            Ok(())
+            // `--unshare-net` hides the sandbox's loopback, so its port is reached through a socket in a dir of its own.
+            let ingress = cfg!(target_os = "linux")
+                && probe_containment_available(&self.config.containment).is_ok();
+            if !ingress {
+                return self.launch(serve, None).await;
+            }
+            let socket_dir = ensure_agent_home_dir(self.config.daemon_state_dir(), serve.agent_id)
+                .map_err(contained_launch_error)?
+                .join("oc")
+                .join(instance_dir_name(serve.instance_id));
+            create_private_dir(&socket_dir)?;
+            let launched = self.launch(serve, Some(&socket_dir)).await;
+            if launched.is_err() {
+                let _ = std::fs::remove_dir_all(&socket_dir);
+            }
+            launched
         })
     }
 
@@ -213,18 +603,64 @@ fn launch_io_error(what: String, err: &std::io::Error) -> PoolError {
     }
 }
 
-/// `http://127.0.0.1:{port}#{instance_id}` split into its base URL and instance id.
-fn parse_host_uri(uri: &str) -> Option<(String, String)> {
-    let (base, instance) = uri.split_once('#')?;
-    let parsed: Uri = base.parse().ok()?;
-    let valid = parsed.scheme_str() == Some("http")
-        && parsed.host() == Some("127.0.0.1")
-        && parsed.port_u16().is_some()
-        && !instance.is_empty()
+/// Where akortd reaches one host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Endpoint {
+    /// `http://127.0.0.1:{port}`.
+    Tcp(String),
+    /// The `control.sock` in a contained host's instance dir.
+    Unix(PathBuf),
+}
+
+impl Endpoint {
+    fn uri(&self, instance_id: &str) -> String {
+        match self {
+            Self::Tcp(base) => format!("{base}#{instance_id}"),
+            Self::Unix(sock) => format!("unix://{}#{instance_id}", sock.display()),
+        }
+    }
+}
+
+/// A contained instance's directory name, short so its `control.sock` fits `sun_path`.
+fn instance_dir_name(instance_id: &str) -> String {
+    digest_hex(&[instance_id])[..12].to_owned()
+}
+
+/// `http://127.0.0.1:{port}#{instance_id}` or `unix://{…/oc/<dir>/control.sock}#{instance_id}` split into its endpoint and instance id.
+fn parse_host_uri(uri: &str) -> Option<(Endpoint, String)> {
+    let (base, instance) = uri.rsplit_once('#')?;
+    let valid_instance = !instance.is_empty()
         && instance
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-');
-    valid.then(|| (base.trim_end_matches('/').to_owned(), instance.to_owned()))
+    if !valid_instance {
+        return None;
+    }
+    if let Some(sock) = base.strip_prefix("unix://") {
+        let sock = Path::new(sock);
+        let dir = sock.parent()?;
+        let valid = sock.is_absolute()
+            && sock.components().all(|c| {
+                matches!(
+                    c,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                )
+            })
+            && sock.file_name()? == CONTROL_SOCKET_FILE
+            && dir.file_name()? == instance_dir_name(instance).as_str()
+            && dir.parent()?.file_name()? == "oc";
+        return valid.then(|| (Endpoint::Unix(sock.to_path_buf()), instance.to_owned()));
+    }
+    let parsed: Uri = base.parse().ok()?;
+    let valid = parsed.scheme_str() == Some("http")
+        && parsed.host() == Some("127.0.0.1")
+        && parsed.port_u16().is_some();
+    valid.then(|| {
+        (
+            Endpoint::Tcp(base.trim_end_matches('/').to_owned()),
+            instance.to_owned(),
+        )
+    })
 }
 
 fn digest_hex(parts: &[&str]) -> String {
@@ -305,12 +741,28 @@ fn tag_matches(session: &Value, binding: &SessionBinding) -> bool {
 
 /// An authenticated connection to one host instance.
 pub struct OpenCodeHost {
-    base: String,
+    endpoint: Endpoint,
     authorization: HeaderValue,
     dir: PathBuf,
     pid: HostPid,
     client: HttpClient,
     timeout: Duration,
+    /// A contained host sees only this workspace; `None` for a shared host.
+    worktree: Option<PathBuf>,
+    /// The sandbox-writable dir holding only `control.sock`, removed with the host.
+    socket_dir: Option<PathBuf>,
+}
+
+/// What the daemon-private instance dir records about a host, so a reconnect can prove whose it is and where it answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HostRecord {
+    control_channel_uri: String,
+    account_key: String,
+    /// The one agent a per-agent host serves; `None` for an account-shared host.
+    agent_id: Option<String>,
+    worktree: Option<PathBuf>,
+    /// The sandbox launcher behind a control socket, since the sandboxed host reports a namespace-local pid.
+    launcher: Option<HostPid>,
 }
 
 /// Where a prompt sits on the host: in history (`Delivered`), waiting in the inbox, or unknown to it.
@@ -435,10 +887,48 @@ fn authorization(password: &str) -> Result<HeaderValue, PoolError> {
 
 impl OpenCodeHost {
     fn request_builder(&self, method: Method, path: &str) -> http::request::Builder {
-        Request::builder()
+        let builder = match &self.endpoint {
+            Endpoint::Tcp(base) => Request::builder().uri(format!("{base}{path}")),
+            Endpoint::Unix(_) => Request::builder().uri(path).header(HOST, "localhost"),
+        };
+        builder
             .method(method)
-            .uri(format!("{}{path}", self.base))
             .header(AUTHORIZATION, self.authorization.clone())
+    }
+
+    /// One HTTP/1.1 exchange; over the control socket each request takes its own connection.
+    async fn send(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> Result<http::Response<Incoming>, String> {
+        match &self.endpoint {
+            Endpoint::Tcp(_) => self
+                .client
+                .request(request)
+                .await
+                .map_err(|err| err.to_string()),
+            #[cfg(unix)]
+            Endpoint::Unix(sock) => {
+                let stream = tokio::net::UnixStream::connect(sock)
+                    .await
+                    .map_err(|err| format!("connecting {}: {err}", sock.display()))?;
+                let (mut sender, connection) =
+                    hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                        .await
+                        .map_err(|err| err.to_string())?;
+                tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                sender
+                    .send_request(request)
+                    .await
+                    .map_err(|err| err.to_string())
+            }
+            #[cfg(not(unix))]
+            Endpoint::Unix(_) => {
+                Err("Unix control sockets are unsupported on this platform".into())
+            }
+        }
     }
 
     async fn call(
@@ -447,13 +937,64 @@ impl OpenCodeHost {
         path: &str,
         body: Option<&Value>,
     ) -> Result<HttpReply, PoolError> {
-        call(
-            &self.client,
-            self.request_builder(method, path),
-            body,
-            self.timeout,
-        )
-        .await
+        let bytes = match body {
+            Some(body) => Bytes::from(
+                serde_json::to_vec(body)
+                    .map_err(|err| PoolError::Launch(format!("encoding request: {err}")))?,
+            ),
+            None => Bytes::new(),
+        };
+        let request = self
+            .request_builder(method, path)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(bytes))
+            .map_err(|err| PoolError::Launch(format!("building request: {err}")))?;
+        let exchange = async {
+            let response = self
+                .send(request)
+                .await
+                .map_err(|err| PoolError::Launch(format!("request failed: {err}")))?;
+            let status = response.status();
+            let body = http_body_util::Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
+                .collect()
+                .await
+                .map_err(|err| PoolError::Launch(format!("reading response: {err}")))?
+                .to_bytes();
+            Ok(HttpReply { status, body })
+        };
+        let timeout = self.timeout;
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| PoolError::Launch(format!("no response within {timeout:?}")))?
+    }
+
+    /// Registers the agent's `akort` MCP server for sessions in `directory`.
+    async fn register_mcp(&self, directory: &str, server: &Value) -> Result<(), PoolError> {
+        let path = format!(
+            "/api/experimental/mcp/{MCP_SERVER_NAME}?location={}",
+            query_escape(directory)
+        );
+        self.call(Method::PUT, &path, Some(server))
+            .await?
+            .launch_ok("register akort MCP server")?;
+        Ok(())
+    }
+
+    /// Refuses a session directory a contained host cannot see.
+    fn admits(&self, directory: &str) -> Result<(), PoolError> {
+        let Some(worktree) = &self.worktree else {
+            return Ok(());
+        };
+        let canonical = std::fs::canonicalize(directory).map_err(|err| {
+            PoolError::LaunchRefused(format!("opencode session directory {directory}: {err}"))
+        })?;
+        match canonical.starts_with(worktree) {
+            true => Ok(()),
+            false => Err(PoolError::LaunchRefused(format!(
+                "opencode: session directory {directory} is outside the agent host's worktree {}",
+                worktree.display()
+            ))),
+        }
     }
 
     async fn info_pid(&self) -> Result<u32, PoolError> {
@@ -642,72 +1183,48 @@ impl OpenCodeHost {
     }
 }
 
-async fn call(
-    client: &HttpClient,
-    builder: http::request::Builder,
-    body: Option<&Value>,
-    timeout: Duration,
-) -> Result<HttpReply, PoolError> {
-    let bytes = match body {
-        Some(body) => Bytes::from(
-            serde_json::to_vec(body)
-                .map_err(|err| PoolError::Launch(format!("encoding request: {err}")))?,
-        ),
-        None => Bytes::new(),
-    };
-    let request = builder
-        .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(bytes))
-        .map_err(|err| PoolError::Launch(format!("building request: {err}")))?;
-    let exchange = async {
-        let response = client
-            .request(request)
-            .await
-            .map_err(|err| PoolError::Launch(format!("request failed: {err}")))?;
-        let status = response.status();
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .map_err(|err| PoolError::Launch(format!("reading response: {err}")))?
-            .to_bytes();
-        Ok(HttpReply { status, body })
-    };
-    tokio::time::timeout(timeout, exchange)
-        .await
-        .map_err(|_| PoolError::Launch(format!("no response within {timeout:?}")))?
-}
-
-/// Writes `name` in `dir` via a synced temp file and rename, then syncs the directory.
+/// Writes `name` in `dir` atomically through an exclusive, no-follow temp file.
 fn write_durably(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), PoolError> {
-    use std::io::Write;
-    let fail = |err: std::io::Error| PoolError::Launch(format!("writing {name}: {err}"));
-    let temp = dir.join(format!(".{name}.tmp"));
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&temp).map_err(fail)?;
-    file.write_all(bytes).map_err(fail)?;
-    file.sync_all().map_err(fail)?;
-    drop(file);
-    #[cfg(not(windows))]
-    std::fs::rename(&temp, dir.join(name)).map_err(fail)?;
-    // std's rename omits MOVEFILE_WRITE_THROUGH, so the replace could be lost on power failure.
-    #[cfg(windows)]
-    crate::ipc::move_replace(&temp, &dir.join(name)).map_err(fail)?;
-    #[cfg(unix)]
-    std::fs::File::open(dir)
-        .and_then(|dir| dir.sync_all())
-        .map_err(fail)?;
-    Ok(())
+    crate::ipc::write_private_file(dir, name, bytes)
+        .map(drop)
+        .map_err(|err| PoolError::Launch(format!("writing {name}: {err}")))
 }
 
+/// A free loopback port; never the egress forwarder's, which a sandbox's private netns already binds.
 fn free_port() -> Result<u16, PoolError> {
-    std::net::TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|listener| listener.local_addr())
-        .map(|addr| addr.port())
-        .map_err(|err| PoolError::Launch(format!("finding a free port: {err}")))
+    for _ in 0..FREE_PORT_ATTEMPTS {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|listener| listener.local_addr())
+            .map(|addr| addr.port())
+            .map_err(|err| PoolError::Launch(format!("finding a free port: {err}")))?;
+        if port != crate::containment::EGRESS_FORWARDER_PORT {
+            return Ok(port);
+        }
+    }
+    Err(PoolError::Launch(
+        "finding a free port: only the egress forwarder's was offered".into(),
+    ))
+}
+
+fn create_private_dir(dir: &Path) -> Result<(), PoolError> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(dir)
+        .map_err(|err| launch_io_error(format!("creating {dir:?}"), &err))
+}
+
+/// The agent a contained host starts for, staged by the adapter before each `ensure` of its slot.
+#[derive(Debug, Clone)]
+struct AgentHost {
+    account_key: String,
+    agent_id: String,
+    /// Canonical; the only workspace the sandbox mounts.
+    worktree: PathBuf,
+    /// The agent's canonical MCP socket; always set when an MCP bridge is configured, which points `mcp.akort` at it.
+    mcp_endpoint: Option<String>,
 }
 
 /// Starts, reconnects and tracks bindings for `opencode serve` hosts.
@@ -717,12 +1234,29 @@ pub struct OpenCodeLauncher {
     client: HttpClient,
     /// Serialises sidecar read-modify-writes, since detached unbinds bypass the supervisor's slot lock.
     sidecar: Mutex<()>,
+    /// The agent each contained host slot starts for, by slot key.
+    staged: Mutex<BTreeMap<String, AgentHost>>,
 }
 
 impl OpenCodeLauncher {
-    fn host(&self, base: String, dir: PathBuf, password: &str) -> Result<OpenCodeHost, PoolError> {
+    fn new(config: OpenCodeConfig, backend: Arc<dyn ServeBackend>) -> Self {
+        Self {
+            config,
+            backend,
+            client: new_client(),
+            sidecar: Mutex::new(()),
+            staged: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn host(
+        &self,
+        endpoint: Endpoint,
+        dir: PathBuf,
+        password: &str,
+    ) -> Result<OpenCodeHost, PoolError> {
         Ok(OpenCodeHost {
-            base,
+            endpoint,
             authorization: authorization(password)?,
             dir,
             pid: HostPid {
@@ -731,11 +1265,23 @@ impl OpenCodeLauncher {
             },
             client: self.client.clone(),
             timeout: self.config.request_timeout,
+            worktree: None,
+            socket_dir: None,
         })
     }
 
     async fn identify(&self, host: &mut OpenCodeHost) -> Result<(), PoolError> {
         let pid = host.info_pid().await?;
+        if let Endpoint::Unix(_) = host.endpoint {
+            // A sandbox reports its namespace-local pid, so the launcher pid recorded at spawn is the identity.
+            return match self.backend.is_alive(&host.pid) {
+                true => Ok(()),
+                false => Err(PoolError::Launch(format!(
+                    "contained host pid {} is not running",
+                    host.pid.pid
+                ))),
+            };
+        }
         host.pid = self
             .backend
             .identify(pid)
@@ -748,6 +1294,12 @@ impl OpenCodeLauncher {
         let deadline = Instant::now() + self.config.startup_timeout;
         let mut backoff = Duration::from_millis(25);
         loop {
+            if matches!(host.endpoint, Endpoint::Unix(_)) && !self.backend.is_alive(&host.pid) {
+                return Err(PoolError::Launch(format!(
+                    "opencode serve exited before it was ready; see {}",
+                    host.dir.join("serve.log").display()
+                )));
+            }
             match self.identify(host).await {
                 Ok(()) => return Ok(()),
                 Err(err) if Instant::now() >= deadline => {
@@ -763,6 +1315,166 @@ impl OpenCodeLauncher {
             }
         }
     }
+
+    /// A fresh daemon-private instance dir holding the host's password; never mounted into any sandbox.
+    fn new_instance(&self, instance_id: &str) -> Result<(PathBuf, String), PoolError> {
+        let dir = self.config.state_dir.join(instance_id);
+        create_private_dir(&dir)?;
+        let password = hex::encode(rand::random::<[u8; 32]>());
+        if let Err(err) = write_durably(&dir, PASSWORD_FILE, password.as_bytes()) {
+            remove_instance(&dir, None);
+            return Err(err);
+        }
+        Ok((dir, password))
+    }
+
+    async fn start_shared(
+        &self,
+        account_key: &str,
+        instance_id: &str,
+    ) -> Result<StartedHost<Arc<OpenCodeHost>>, PoolError> {
+        let (dir, password) = self.new_instance(instance_id)?;
+        let started = async {
+            let port = free_port()?;
+            let endpoint = Endpoint::Tcp(format!("http://127.0.0.1:{port}"));
+            let control_channel_uri = endpoint.uri(instance_id);
+            let mut host = self.host(endpoint, dir.clone(), &password)?;
+            write_record(
+                &dir,
+                &HostRecord {
+                    control_channel_uri: control_channel_uri.clone(),
+                    account_key: account_key.to_owned(),
+                    agent_id: None,
+                    worktree: None,
+                    launcher: None,
+                },
+            )?;
+            self.backend
+                .start(&dir, port, &password, &self.config.env)
+                .await?;
+            self.await_ready(&mut host).await?;
+            Ok(StartedHost {
+                handle: Arc::new(host),
+                control_channel_uri,
+            })
+        };
+        let started = started.await;
+        if started.is_err() {
+            remove_instance(&dir, None);
+        }
+        started
+    }
+
+    /// One agent's host in its own sandbox; only a socket-only dir in the agent's home is ever mounted into it.
+    async fn start_contained(
+        &self,
+        agent: &AgentHost,
+        instance_id: &str,
+    ) -> Result<StartedHost<Arc<OpenCodeHost>>, PoolError> {
+        let (dir, password) = self.new_instance(instance_id)?;
+        let staged = async {
+            let port = free_port()?;
+            let mut env = self.config.env.clone();
+            if let (Some(bridge), Some(endpoint)) = (&self.config.mcp_bridge, &agent.mcp_endpoint) {
+                let base = env.get(ENV_CONFIG_CONTENT).map(String::as_str);
+                let content = config_content_with_mcp(base, bridge, endpoint)?;
+                env.insert(ENV_CONFIG_CONTENT.into(), content);
+            }
+            let serve = AgentServe {
+                agent_id: &agent.agent_id,
+                instance_id,
+                worktree: &agent.worktree,
+                workdir: &dir,
+                port,
+                password: &password,
+                env: &env,
+                mcp_endpoint: agent.mcp_endpoint.as_deref(),
+            };
+            let listener = self.backend.start_for_agent(&serve).await?;
+            Ok::<_, PoolError>((port, listener))
+        };
+        let (port, listener) = match staged.await {
+            Ok(staged) => staged,
+            Err(err) => {
+                remove_instance(&dir, None);
+                return Err(err);
+            }
+        };
+        let mut host = self.host(
+            Endpoint::Tcp(format!("http://127.0.0.1:{port}")),
+            dir.clone(),
+            &password,
+        )?;
+        host.worktree = Some(agent.worktree.clone());
+        let spawned = match listener {
+            ServeListener::Tcp { pid } => pid,
+            ServeListener::Unix { control_sock, pid } => {
+                host.socket_dir = control_sock.parent().map(Path::to_path_buf);
+                host.endpoint = Endpoint::Unix(control_sock);
+                host.pid = pid.clone();
+                Some(pid)
+            }
+        };
+        let control_channel_uri = host.endpoint.uri(instance_id);
+        let ready = async {
+            let record = HostRecord {
+                control_channel_uri: control_channel_uri.clone(),
+                account_key: agent.account_key.clone(),
+                agent_id: Some(agent.agent_id.clone()),
+                worktree: Some(agent.worktree.clone()),
+                launcher: matches!(host.endpoint, Endpoint::Unix(_)).then(|| host.pid.clone()),
+            };
+            write_record(&dir, &record)?;
+            self.await_ready(&mut host).await
+        };
+        if let Err(err) = ready.await {
+            if let Some(pid) = &spawned
+                && let Err(stop) = self.backend.stop(pid).await
+            {
+                tracing::warn!(%stop, "an opencode host that never got ready may still run");
+                return Err(err);
+            }
+            remove_instance(&dir, host.socket_dir.as_deref());
+            return Err(err);
+        }
+        Ok(StartedHost {
+            handle: Arc::new(host),
+            control_channel_uri,
+        })
+    }
+
+    /// Whether `uri` names a host this daemon started for exactly this account and, per-agent, this agent.
+    fn owned_by(&self, uri: &str, account_key: &str, agent_id: Option<&str>) -> bool {
+        let Some((_, instance_id)) = parse_host_uri(uri) else {
+            return false;
+        };
+        read_record(&self.config.state_dir.join(instance_id)).is_ok_and(|record| {
+            record.control_channel_uri == uri
+                && record.account_key == account_key
+                && record.agent_id.as_deref() == agent_id
+        })
+    }
+}
+
+fn write_record(dir: &Path, record: &HostRecord) -> Result<(), PoolError> {
+    let bytes = serde_json::to_vec(record)
+        .map_err(|err| PoolError::Launch(format!("encoding host record: {err}")))?;
+    write_durably(dir, HOST_FILE, &bytes)
+}
+
+fn read_record(dir: &Path) -> Result<HostRecord, PoolError> {
+    std::fs::read(dir.join(HOST_FILE))
+        .map_err(|err| err.to_string())
+        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|err| err.to_string()))
+        .map_err(|err| PoolError::Launch(format!("no host record in {}: {err}", dir.display())))
+}
+
+/// Removes a host's private instance dir and its control-socket dir; a missing one is already gone.
+fn remove_instance(dir: &Path, socket_dir: Option<&Path>) -> Option<std::io::Error> {
+    std::iter::once(dir)
+        .chain(socket_dir)
+        .filter_map(|dir| std::fs::remove_dir_all(dir).err())
+        .find(|err| err.kind() != std::io::ErrorKind::NotFound)
 }
 
 impl HostLauncher for OpenCodeLauncher {
@@ -770,48 +1482,61 @@ impl HostLauncher for OpenCodeLauncher {
 
     fn start<'a>(
         &'a self,
-        _account_key: &'a str,
+        slot_key: &'a str,
         instance_id: &'a str,
     ) -> Io<'a, Result<StartedHost<Arc<OpenCodeHost>>, PoolError>> {
         Box::pin(async move {
-            let dir = self.config.state_dir.join(instance_id);
-            std::fs::create_dir_all(&dir)
-                .map_err(|err| launch_io_error(format!("creating {dir:?}"), &err))?;
-            let password = hex::encode(rand::random::<[u8; 32]>());
-            write_durably(&dir, PASSWORD_FILE, password.as_bytes())?;
-            let port = free_port()?;
-            let base = format!("http://127.0.0.1:{port}");
-            let mut host = self.host(base.clone(), dir.clone(), &password)?;
-            let started = async {
-                self.backend
-                    .start(&dir, port, &password, &self.config.env)
-                    .await?;
-                self.await_ready(&mut host).await
-            };
-            if let Err(err) = started.await {
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(err);
+            if !self.backend.uses_contained_launch() {
+                return self.start_shared(slot_key, instance_id).await;
             }
-            Ok(StartedHost {
-                handle: Arc::new(host),
-                control_channel_uri: format!("{base}#{instance_id}"),
-            })
+            let agent = self.staged.lock().get(slot_key).cloned().ok_or_else(|| {
+                PoolError::LaunchRefused(format!("opencode: no agent staged for host {slot_key}"))
+            })?;
+            self.start_contained(&agent, instance_id).await
         })
     }
 
+    /// Trusts only the daemon-private record, which must name this exact URI; a control socket must sit in its agent's home.
     fn connect<'a>(
         &'a self,
         control_channel_uri: &'a str,
     ) -> Io<'a, Result<Arc<OpenCodeHost>, PoolError>> {
         Box::pin(async move {
-            let (base, instance_id) = parse_host_uri(control_channel_uri).ok_or_else(|| {
+            let (endpoint, instance_id) = parse_host_uri(control_channel_uri).ok_or_else(|| {
                 PoolError::Launch(format!("not an opencode host uri: {control_channel_uri}"))
             })?;
             let dir = self.config.state_dir.join(&instance_id);
+            let record = read_record(&dir)?;
+            if record.control_channel_uri != control_channel_uri {
+                return Err(PoolError::Launch(format!(
+                    "host instance {instance_id} answers at another endpoint"
+                )));
+            }
             let password = std::fs::read_to_string(dir.join(PASSWORD_FILE)).map_err(|err| {
                 PoolError::Launch(format!("no host instance {instance_id}: {err}"))
             })?;
-            let mut host = self.host(base, dir, password.trim())?;
+            let mut host = self.host(endpoint, dir, password.trim())?;
+            host.worktree = record.worktree;
+            if let Endpoint::Unix(sock) = &host.endpoint {
+                let agent_id = record.agent_id.as_deref().ok_or_else(|| {
+                    PoolError::Launch(format!("contained host {instance_id} names no agent"))
+                })?;
+                let home = std::fs::canonicalize(self.config.daemon_state_dir())
+                    .map_err(|err| PoolError::Launch(format!("daemon state dir: {err}")))
+                    .and_then(|state| {
+                        agent_home_dir(&state, agent_id).map_err(contained_launch_error)
+                    })?;
+                if !sock.starts_with(&home) {
+                    return Err(PoolError::Launch(format!(
+                        "control socket {} is not in agent {agent_id}'s home",
+                        sock.display()
+                    )));
+                }
+                host.socket_dir = sock.parent().map(Path::to_path_buf);
+                host.pid = record.launcher.ok_or_else(|| {
+                    PoolError::Launch(format!("contained host {instance_id} has no launcher pid"))
+                })?;
+            }
             self.identify(&mut host).await?;
             Ok(Arc::new(host))
         })
@@ -825,11 +1550,9 @@ impl HostLauncher for OpenCodeLauncher {
         Box::pin(async move {
             // `is_alive` folds an unprovable liveness into false, so only the backend's stop may prove exit.
             self.backend.stop(&handle.pid).await?;
-            match std::fs::remove_dir_all(&handle.dir) {
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                    Err(PoolError::Launch(format!("removing host directory: {err}")))
-                }
-                _ => Ok(()),
+            match remove_instance(&handle.dir, handle.socket_dir.as_deref()) {
+                Some(err) => Err(PoolError::Launch(format!("removing host directory: {err}"))),
+                None => Ok(()),
             }
         })
     }
@@ -983,7 +1706,8 @@ struct SessionSlot {
     agent_id: String,
     /// The binding's own identity; every usage sample carries it, never the live session's.
     identity: SampleSession,
-    account_key: String,
+    /// The supervisor slot of the session's host: the account, or the account and agent when contained.
+    host_slot: String,
     binding: SessionBinding,
     host: Arc<HostInstance<Arc<OpenCodeHost>>>,
     started: Instant,
@@ -1330,19 +2054,14 @@ pub struct OpenCodeServe {
 
 impl OpenCodeServe {
     pub fn new(host: Arc<dyn ProcessHost>, config: OpenCodeConfig) -> Self {
-        let backend = Arc::new(ProcessServe::new(config.binary.clone(), host));
+        let backend = Arc::new(ProcessServe::with_config(config.clone(), host));
         Self::with_backend(config, backend)
     }
 
     /// An adapter whose host processes come from `backend`; everything above the OS process is real.
     pub fn with_backend(config: OpenCodeConfig, backend: Arc<dyn ServeBackend>) -> Self {
         Self {
-            supervisor: SharedHostSupervisor::new(OpenCodeLauncher {
-                config,
-                backend,
-                client: new_client(),
-                sidecar: Mutex::new(()),
-            }),
+            supervisor: SharedHostSupervisor::new(OpenCodeLauncher::new(config, backend)),
             shared: Arc::new(Shared::default()),
             streams: Mutex::new(BTreeMap::new()),
             stream_setup: tokio::sync::Mutex::new(()),
@@ -1377,16 +2096,85 @@ impl OpenCodeServe {
             })
     }
 
-    /// The account's current host, refusing a binding prepared for any other host.
+    fn launcher(&self) -> &OpenCodeLauncher {
+        self.supervisor.launcher()
+    }
+
+    /// The supervisor slot of `key`'s host: one per account, or one per agent so no two agents share a sandbox.
+    fn host_slot(&self, key: &SessionKey) -> String {
+        match self.launcher().backend.uses_contained_launch() {
+            true => format!("{}\u{0}{}", key.account_key, key.agent_id),
+            false => key.account_key.clone(),
+        }
+    }
+
+    /// `key`'s live host; a contained one that must start does so for this agent and `spec`'s workspace.
+    async fn ensure_host(
+        &self,
+        key: &SessionKey,
+        spec: &LaunchSpec,
+    ) -> Result<Arc<HostInstance<Arc<OpenCodeHost>>>, PoolError> {
+        let slot = self.host_slot(key);
+        let launcher = self.launcher();
+        if launcher.backend.uses_contained_launch() {
+            let directory = launch_directory(spec)?;
+            let worktree = std::fs::canonicalize(&directory).map_err(|err| {
+                PoolError::LaunchRefused(format!("opencode session directory {directory}: {err}"))
+            })?;
+            let mcp_endpoint = launcher.config.mcp_endpoint(&key.agent_id, &spec.env);
+            let mcp_endpoint = match &launcher.config.mcp_bridge {
+                Some(_) => Some(mcp_endpoint?),
+                None => mcp_endpoint.ok(),
+            };
+            launcher.staged.lock().insert(
+                slot.clone(),
+                AgentHost {
+                    account_key: key.account_key.clone(),
+                    agent_id: key.agent_id.clone(),
+                    worktree,
+                    mcp_endpoint,
+                },
+            );
+        }
+        self.supervisor.ensure(&slot).await
+    }
+
+    /// The `akort` MCP server body a launch registers; fails closed when a bridge is configured without endpoint or bearer.
+    fn mcp_server(&self, key: &SessionKey, spec: &LaunchSpec) -> Result<Option<Value>, PoolError> {
+        let config = &self.launcher().config;
+        let Some(bridge) = &config.mcp_bridge else {
+            return Ok(None);
+        };
+        let endpoint = config.mcp_endpoint(&key.agent_id, &spec.env)?;
+        let bearer = spec
+            .env
+            .get(ENV_AGENT_TOKEN)
+            .map(|bearer| bearer.trim())
+            .filter(|bearer| !bearer.is_empty())
+            .ok_or_else(|| {
+                PoolError::LaunchRefused(format!(
+                    "opencode: MCP bridge configured but the launch carries no {ENV_AGENT_TOKEN}"
+                ))
+            })?;
+        Ok(Some(json!({ "config": {
+            "type": "local",
+            "command": bridge_command(bridge, &endpoint),
+            "environment": { (ENV_AGENT_TOKEN): bearer },
+            "enabled": true,
+        }})))
+    }
+
+    /// The current host for `key`, refusing a binding prepared for any other host.
     async fn bound_host(
         &self,
         key: &SessionKey,
+        spec: &LaunchSpec,
         binding: &SessionBinding,
     ) -> Result<Arc<HostInstance<Arc<OpenCodeHost>>>, PoolError> {
         self.supervisor
-            .reserve_binding(&key.account_key, binding)
+            .reserve_binding(&self.host_slot(key), binding)
             .await?;
-        let instance = self.supervisor.ensure(&key.account_key).await?;
+        let instance = self.ensure_host(key, spec).await?;
         if binding.control_channel_uri.as_deref() != Some(&instance.control_channel_uri) {
             return Err(PoolError::BindingMismatch(
                 "host was replaced during launch".into(),
@@ -1411,7 +2199,7 @@ impl OpenCodeServe {
             .header(ACCEPT, "text/event-stream")
             .body(Full::new(Bytes::new()))
             .map_err(|err| PoolError::Launch(format!("building request: {err}")))?;
-        let response = tokio::time::timeout(host.timeout, host.client.request(request))
+        let response = tokio::time::timeout(host.timeout, host.send(request))
             .await
             .map_err(|_| PoolError::Launch("event stream did not open".into()))?
             .map_err(|err| PoolError::Launch(format!("event stream: {err}")))?;
@@ -1441,7 +2229,7 @@ impl OpenCodeServe {
         let slot = Arc::new(SessionSlot {
             agent_id: key.agent_id.clone(),
             identity: key.sample_session(binding.session_gen),
-            account_key: key.account_key.clone(),
+            host_slot: self.host_slot(key),
             binding: binding.clone(),
             host: instance,
             started: Instant::now(),
@@ -1560,14 +2348,14 @@ impl RuntimeAdapter for OpenCodeServe {
         RuntimeClass::Multiplexed
     }
 
-    /// Ensures the account's reconnectable host; its URI is persisted before any session RPC.
+    /// Ensures the reconnectable host; its URI is persisted before any session RPC.
     fn prepare<'a>(
         &'a self,
         key: &'a SessionKey,
-        _spec: &'a LaunchSpec,
+        spec: &'a LaunchSpec,
     ) -> Io<'a, Result<Prepared, PoolError>> {
         Box::pin(async move {
-            let instance = self.supervisor.ensure(&key.account_key).await?;
+            let instance = self.ensure_host(key, spec).await?;
             Ok(Prepared {
                 control_channel_uri: Some(instance.control_channel_uri.clone()),
             })
@@ -1583,8 +2371,13 @@ impl RuntimeAdapter for OpenCodeServe {
         Box::pin(async move {
             let directory = launch_directory(spec)?;
             let model = model_ref(spec)?;
-            let instance = self.bound_host(key, binding).await?;
+            let mcp = self.mcp_server(key, spec)?;
+            let instance = self.bound_host(key, spec, binding).await?;
+            instance.handle.admits(&directory)?;
             self.ensure_stream(&instance).await?;
+            if let Some(server) = &mcp {
+                instance.handle.register_mcp(&directory, server).await?;
+            }
             let mut body = json!({
                 "id": session_id_for(binding),
                 "title": session_title(&key.agent_id, binding),
@@ -1623,9 +2416,14 @@ impl RuntimeAdapter for OpenCodeServe {
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
         Box::pin(async move {
             let directory = launch_directory(spec)?;
-            let instance = self.bound_host(key, binding).await?;
+            let mcp = self.mcp_server(key, spec)?;
+            let instance = self.bound_host(key, spec, binding).await?;
+            instance.handle.admits(&directory)?;
             self.ensure_stream(&instance).await?;
             let host = &instance.handle;
+            if let Some(server) = &mcp {
+                host.register_mcp(&directory, server).await?;
+            }
             let mut session = host.session(external_session_id).await?.ok_or_else(|| {
                 PoolError::LaunchRefused(format!("host has no session {external_session_id}"))
             })?;
@@ -1663,7 +2461,20 @@ impl RuntimeAdapter for OpenCodeServe {
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<Reattached, ReattachRefused>> {
         Box::pin(async move {
-            let target = self.supervisor.reattach(&key.account_key, binding).await?;
+            let launcher = self.launcher();
+            if let Some(uri) = binding.control_channel_uri.as_deref() {
+                let agent_id = launcher
+                    .backend
+                    .uses_contained_launch()
+                    .then_some(key.agent_id.as_str());
+                if !launcher.owned_by(uri, &key.account_key, agent_id) {
+                    return Err(ReattachRefused::Mismatch);
+                }
+            }
+            let target = self
+                .supervisor
+                .reattach(&self.host_slot(key), binding)
+                .await?;
             self.ensure_stream(&target.instance)
                 .await
                 .map_err(|_| ReattachRefused::Mismatch)?;
@@ -1698,11 +2509,7 @@ impl RuntimeAdapter for OpenCodeServe {
             }
             match self
                 .supervisor
-                .unbind(
-                    &slot.account_key,
-                    &slot.binding,
-                    &launch.external_session_id,
-                )
+                .unbind(&slot.host_slot, &slot.binding, &launch.external_session_id)
                 .await?
             {
                 true => Ok(TerminateOutcome::NotRunning),
@@ -2060,8 +2867,29 @@ mod tests {
     fn host_uri_round_trips_and_rejects_foreign_shapes() {
         assert_eq!(
             parse_host_uri("http://127.0.0.1:4096#0190-ab"),
-            Some(("http://127.0.0.1:4096".into(), "0190-ab".into()))
+            Some((
+                Endpoint::Tcp("http://127.0.0.1:4096".into()),
+                "0190-ab".into()
+            ))
         );
+        let sock = PathBuf::from(format!(
+            "/state/agent-home/a/oc/{}/control.sock",
+            instance_dir_name("0190-ab")
+        ));
+        let uri = Endpoint::Unix(sock.clone()).uri("0190-ab");
+        assert_eq!(
+            parse_host_uri(&uri),
+            Some((Endpoint::Unix(sock), "0190-ab".into()))
+        );
+        for bad in [
+            "unix:///state/agent-home/a/oc/0123456789ab/control.sock#0190-ab".to_owned(),
+            uri.replace("/oc/", "/xx/"),
+            uri.replace("control.sock", "other.sock"),
+            uri.replace("/state/", "/state/../"),
+            uri.replace("unix:///", "unix://"),
+        ] {
+            assert_eq!(parse_host_uri(&bad), None, "{bad}");
+        }
         for bad in [
             "http://127.0.0.1:4096",
             "http://127.0.0.1:4096#",
@@ -2131,15 +2959,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("akort-opencode-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let backend = Arc::new(UnprovableBackend::default());
-        let launcher = OpenCodeLauncher {
-            config: OpenCodeConfig::default(),
-            backend: backend.clone(),
-            client: new_client(),
-            sidecar: Mutex::new(()),
-        };
+        let launcher = OpenCodeLauncher::new(OpenCodeConfig::default(), backend.clone());
         let handle = Arc::new(
             launcher
-                .host("http://127.0.0.1:1".into(), dir.clone(), "pw")
+                .host(
+                    Endpoint::Tcp("http://127.0.0.1:1".into()),
+                    dir.clone(),
+                    "pw",
+                )
                 .unwrap(),
         );
         assert!(!launcher.is_alive(&handle));
@@ -2156,6 +2983,7 @@ mod tests {
     async fn a_missing_binary_refuses_the_launch_permanently() {
         let state_dir =
             std::env::temp_dir().join(format!("akort-opencode-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(state_dir.join("ws")).unwrap();
         let adapter = OpenCodeServe::new(
             Arc::new(ProcfsHost),
             OpenCodeConfig {
@@ -2170,7 +2998,11 @@ mod tests {
             provider_key: "opencode".into(),
             account_key: "acct".into(),
         };
-        let refused = adapter.prepare(&key, &LaunchSpec::default()).await;
+        let spec = LaunchSpec {
+            cwd: state_dir.join("ws"),
+            ..LaunchSpec::default()
+        };
+        let refused = adapter.prepare(&key, &spec).await;
         let _ = std::fs::remove_dir_all(&state_dir);
         assert!(
             matches!(&refused, Err(PoolError::LaunchRefused(message)) if message.contains("spawning")),
@@ -2234,7 +3066,7 @@ mod tests {
         let host = Arc::new(HostInstance {
             control_channel_uri: "http://127.0.0.1:1#x".into(),
             handle: Arc::new(OpenCodeHost {
-                base: "http://127.0.0.1:1".into(),
+                endpoint: Endpoint::Tcp("http://127.0.0.1:1".into()),
                 authorization: HeaderValue::from_static("Basic x"),
                 dir: PathBuf::new(),
                 pid: HostPid {
@@ -2243,12 +3075,14 @@ mod tests {
                 },
                 client: new_client(),
                 timeout: Duration::from_secs(1),
+                worktree: None,
+                socket_dir: None,
             }),
         });
         SessionSlot {
             agent_id: "agent".into(),
             identity: SampleSession::default(),
-            account_key: "acct".into(),
+            host_slot: "acct".into(),
             binding: SessionBinding {
                 resume_attempt_id: "a".into(),
                 session_gen: 1,

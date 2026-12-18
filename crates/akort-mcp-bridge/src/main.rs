@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _, PermissionsExt as _};
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -36,7 +36,7 @@ use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::TcpStream;
 #[cfg(unix)]
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixStream};
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -75,8 +75,9 @@ const MAX_TUNNELS: usize = 128;
 const CLIENT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const UPSTREAM_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
-const USAGE: &str =
-    "usage: akort-mcp-bridge stdio <mcp.sock> | egress <127.0.0.1:port> <egress.sock> --ready-fd N";
+#[cfg(unix)]
+const CHILD_REAP_DEADLINE: Duration = Duration::from_secs(2);
+const USAGE: &str = "usage: akort-mcp-bridge stdio <mcp.sock> | egress <127.0.0.1:port> <egress.sock> --ready-fd N | ingress-exec <control.sock> <127.0.0.1:port> -- <program> [args...]";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -88,12 +89,51 @@ enum Command {
         sock: PathBuf,
         ready_fd: u32,
     },
+    IngressExec {
+        sock: PathBuf,
+        target: SocketAddr,
+        program: String,
+        args: Vec<String>,
+    },
+}
+
+fn parse_loopback(addr: &str, label: &str) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = addr
+        .parse()
+        .map_err(|_| format!("{label} must be ip:port"))?;
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err(format!("{label} must be loopback with a non-zero port"));
+    }
+    Ok(addr)
+}
+
+fn parse_ingress_exec(
+    sock: &str,
+    target: &str,
+    program: &str,
+    args: &[String],
+) -> Result<Command, String> {
+    if sock.is_empty() {
+        return Err("ingress-exec control socket path must not be empty".into());
+    }
+    if program.is_empty() {
+        return Err("ingress-exec program must not be empty".into());
+    }
+    Ok(Command::IngressExec {
+        sock: sock.into(),
+        target: parse_loopback(target, "ingress-exec target address")?,
+        program: program.to_owned(),
+        args: args.to_vec(),
+    })
 }
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let bad = || USAGE.to_owned();
     match args {
         [mode, sock] if mode == "stdio" => Ok(Command::Stdio { sock: sock.into() }),
+        [mode, sock, target, sep, program, rest @ ..] if mode == "ingress-exec" && sep == "--" => {
+            parse_ingress_exec(sock, target, program, rest)
+        }
         [mode, listen, sock, flag, fd] if mode == "egress" && flag == "--ready-fd" => {
             parse_egress(listen, sock, fd)
         }
@@ -106,12 +146,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_egress(listen: &str, sock: &str, fd: &str) -> Result<Command, String> {
-    let listen: SocketAddr = listen
-        .parse()
-        .map_err(|_| "egress listen address must be ip:port".to_owned())?;
-    if !listen.ip().is_loopback() || listen.port() == 0 {
-        return Err("egress listen address must be loopback with a non-zero port".into());
-    }
+    let listen = parse_loopback(listen, "egress listen address")?;
     let ready_fd: u32 = fd
         .parse()
         .ok()
@@ -155,7 +190,9 @@ fn main() -> ExitCode {
                         )
                     })?;
                 let (input, shutdown) = stdio_input();
-                run_stdio(sock, token, input, stdout(), DEFAULT_LIMITS, shutdown).await
+                run_stdio(sock, token, input, stdout(), DEFAULT_LIMITS, shutdown)
+                    .await
+                    .map(|()| 0)
             }
             Command::Egress {
                 listen,
@@ -163,14 +200,22 @@ fn main() -> ExitCode {
                 ready_fd,
             } => {
                 let listener = TcpListener::bind(listen).await?;
-                signal_ready(listener, ready_fd, sock.into()).await
+                signal_ready(listener, ready_fd, sock.into())
+                    .await
+                    .map(|()| 0)
             }
+            Command::IngressExec {
+                sock,
+                target,
+                program,
+                args,
+            } => run_ingress_exec(sock, target, program, args).await,
         }
     });
     // A blocking stdin read may still be parked; dropping the runtime would wait for it.
     runtime.shutdown_background();
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("akort-mcp-bridge: {error}");
             ExitCode::from(1)
@@ -208,6 +253,30 @@ async fn signal_ready(_listener: TcpListener, _ready_fd: u32, _sock: Arc<Path>) 
         io::ErrorKind::Unsupported,
         "egress mode is unsupported on this platform",
     ))
+}
+
+#[cfg(not(unix))]
+async fn run_ingress_exec(
+    _sock: PathBuf,
+    _target: SocketAddr,
+    _program: String,
+    _args: Vec<String>,
+) -> io::Result<u8> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "ingress-exec mode is unsupported on this platform",
+    ))
+}
+
+#[cfg(unix)]
+async fn run_ingress_exec(
+    sock: PathBuf,
+    target: SocketAddr,
+    program: String,
+    args: Vec<String>,
+) -> io::Result<u8> {
+    let (listener, guard) = bind_ingress(&sock)?;
+    serve_ingress_exec(listener, guard, target, &program, &args, ingress_shutdown()).await
 }
 
 #[derive(Clone, Copy)]
@@ -2022,6 +2091,124 @@ async fn serve_egress(listener: TcpListener, sock: Arc<Path>) -> io::Result<()> 
     }
 }
 
+#[cfg(unix)]
+struct SockGuard(PathBuf);
+
+#[cfg(unix)]
+impl Drop for SockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn bind_ingress(sock: &Path) -> io::Result<(UnixListener, SockGuard)> {
+    match std::fs::symlink_metadata(sock) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            match std::os::unix::net::UnixStream::connect(sock) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("{} is served by a live listener", sock.display()),
+                    ));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+            std::fs::remove_file(sock)?
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a socket", sock.display()),
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let listener = UnixListener::bind(sock).map_err(|error| {
+        io::Error::new(error.kind(), format!("bind {}: {error}", sock.display()))
+    })?;
+    let guard = SockGuard(sock.to_path_buf());
+    std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
+    Ok((listener, guard))
+}
+
+#[cfg(unix)]
+async fn ingress_shutdown() -> u8 {
+    let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = term.recv() => 143,
+        _ = int.recv() => 130,
+        _ = hup.recv() => 129,
+    }
+}
+
+// A refused connect (child still starting) just closes the client; callers poll readiness.
+#[cfg(unix)]
+async fn ingress_forward(mut client: UnixStream, target: SocketAddr) -> io::Result<()> {
+    let mut upstream = TcpStream::connect(target).await?;
+    copy_bidirectional(&mut client, &mut upstream)
+        .await
+        .map(drop)
+}
+
+#[cfg(unix)]
+async fn serve_ingress_exec(
+    listener: UnixListener,
+    guard: SockGuard,
+    target: SocketAddr,
+    program: &str,
+    args: &[String],
+    shutdown: impl Future<Output = u8>,
+) -> io::Result<u8> {
+    let _guard = guard;
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| io::Error::new(error.kind(), format!("spawn {program}: {error}")))?;
+    let permits = Arc::new(Semaphore::new(MAX_TUNNELS));
+    let mut tunnels = JoinSet::new();
+    let mut shutdown = pin!(shutdown);
+    let code = loop {
+        tokio::select! {
+            status = child.wait() => {
+                break status?.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1);
+            }
+            code = &mut shutdown => {
+                let _ = child.start_kill();
+                let _ = timeout(CHILD_REAP_DEADLINE, child.wait()).await;
+                break code;
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((client, _)) => {
+                    if let Ok(permit) = permits.clone().try_acquire_owned() {
+                        tunnels.spawn(async move {
+                            let _permit = permit;
+                            let _ = ingress_forward(client, target).await;
+                        });
+                    }
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            },
+            Some(_) = tunnels.join_next(), if !tunnels.is_empty() => {}
+        }
+    };
+    tunnels.abort_all();
+    Ok(code)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -2180,6 +2367,205 @@ mod tests {
         ] {
             assert!(to(bad).is_err(), "{bad:?}");
         }
+    }
+
+    fn strings(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn args_accept_ingress_exec_with_a_loopback_target_and_a_program() {
+        assert_eq!(
+            parse_args(&strings(&[
+                "ingress-exec",
+                "/run/c.sock",
+                "127.0.0.1:4096",
+                "--",
+                "opencode",
+                "serve",
+                "--port",
+                "4096"
+            ])),
+            Ok(Command::IngressExec {
+                sock: "/run/c.sock".into(),
+                target: "127.0.0.1:4096".parse().unwrap(),
+                program: "opencode".into(),
+                args: strings(&["serve", "--port", "4096"]),
+            })
+        );
+        assert!(
+            parse_args(&strings(&[
+                "ingress-exec",
+                "/c",
+                "[::1]:4096",
+                "--",
+                "opencode"
+            ]))
+            .is_ok()
+        );
+        for bad in [
+            &["ingress-exec", "/c", "127.0.0.1:4096", "opencode"][..],
+            &["ingress-exec", "/c", "127.0.0.1:4096", "--"],
+            &["ingress-exec", "/c", "127.0.0.1:4096", "--", ""],
+            &["ingress-exec", "", "127.0.0.1:4096", "--", "opencode"],
+            &["ingress-exec", "/c", "0.0.0.0:4096", "--", "opencode"],
+            &["ingress-exec", "/c", "10.0.0.1:4096", "--", "opencode"],
+            &["ingress-exec", "/c", "127.0.0.1:0", "--", "opencode"],
+            &["ingress-exec", "/c", "localhost:4096", "--", "opencode"],
+            &["ingress-exec", "/c", "127.0.0.1:4096", "-x", "opencode"],
+        ] {
+            assert!(parse_args(&strings(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    async fn spawn_echo() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut read, mut write) = stream.split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    async fn echo_roundtrip(sock: &Path, payload: &[u8]) {
+        let mut client = UnixStream::connect(sock).await.unwrap();
+        client.write_all(payload).await.unwrap();
+        let mut echoed = vec![0; payload.len()];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+    }
+
+    const TEST_DEADLINE: Duration = Duration::from_secs(20);
+
+    #[tokio::test]
+    async fn ingress_exec_forwards_over_the_socket_and_propagates_the_child_exit() {
+        let sock = TempSock::new();
+        let trigger = TempSock::new();
+        let (target, echo) = spawn_echo().await;
+        let (listener, guard) = bind_ingress(&sock.0).unwrap();
+        assert_eq!(
+            std::fs::metadata(&sock.0).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let wait_for_trigger = r#"i=0; while [ ! -e "$1" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; exit 7"#;
+        let args = strings(&["-c", wait_for_trigger, "sh", trigger.0.to_str().unwrap()]);
+        let serve = tokio::spawn(async move {
+            serve_ingress_exec(
+                listener,
+                guard,
+                target,
+                "/bin/sh",
+                &args,
+                std::future::pending(),
+            )
+            .await
+        });
+        timeout(TEST_DEADLINE, async {
+            echo_roundtrip(&sock.0, b"GET /api/info HTTP/1.1\r\n\r\n").await;
+            echo_roundtrip(&sock.0, b"second tunnel").await;
+        })
+        .await
+        .unwrap();
+        std::fs::write(&trigger.0, b"").unwrap();
+        let code = timeout(TEST_DEADLINE, serve)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, 7);
+        assert!(!sock.0.exists());
+        echo.abort();
+    }
+
+    #[tokio::test]
+    async fn ingress_exec_survives_a_refused_target_and_kills_the_child_on_shutdown() {
+        let sock = TempSock::new();
+        let closed = {
+            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            probe.local_addr().unwrap()
+        };
+        let (listener, guard) = bind_ingress(&sock.0).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<u8>();
+        let args = strings(&["30"]);
+        let serve = tokio::spawn(async move {
+            serve_ingress_exec(listener, guard, closed, "sleep", &args, async move {
+                stopped.await.unwrap_or(1)
+            })
+            .await
+        });
+        timeout(TEST_DEADLINE, async {
+            for _ in 0..2 {
+                let mut client = UnixStream::connect(&sock.0).await.unwrap();
+                let mut rest = Vec::new();
+                client.read_to_end(&mut rest).await.unwrap();
+                assert!(rest.is_empty());
+            }
+        })
+        .await
+        .unwrap();
+        stop.send(143).unwrap();
+        let code = timeout(TEST_DEADLINE, serve)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, 143);
+        assert!(!sock.0.exists());
+    }
+
+    #[tokio::test]
+    async fn ingress_exec_reports_a_missing_program_and_cleans_up_the_socket() {
+        let sock = TempSock::new();
+        let (listener, guard) = bind_ingress(&sock.0).unwrap();
+        let error = serve_ingress_exec(
+            listener,
+            guard,
+            "127.0.0.1:1".parse().unwrap(),
+            "/nonexistent/akort-ingress-program",
+            &[],
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!sock.0.exists());
+    }
+
+    #[tokio::test]
+    async fn bind_ingress_replaces_a_stale_socket_but_refuses_a_regular_file() {
+        let sock = TempSock::new();
+        drop(std::os::unix::net::UnixListener::bind(&sock.0).unwrap());
+        assert!(sock.0.exists());
+        let (_listener, guard) = bind_ingress(&sock.0).unwrap();
+        drop(guard);
+        assert!(!sock.0.exists());
+        std::fs::write(&sock.0, b"keep").unwrap();
+        let error = bind_ingress(&sock.0).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&sock.0).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn bind_ingress_refuses_to_unlink_a_live_listener() {
+        let sock = TempSock::new();
+        let live = std::os::unix::net::UnixListener::bind(&sock.0).unwrap();
+        let error = bind_ingress(&sock.0).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            std::fs::symlink_metadata(&sock.0)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        drop(live);
+        let (_listener, guard) = bind_ingress(&sock.0).unwrap();
+        drop(guard);
+        assert!(!sock.0.exists());
     }
 
     #[tokio::test]

@@ -11,7 +11,10 @@ overload); `reject:KIND` refuses turn/start with that error as structured data; 
 latest usage snapshot unless MOCK_RESUME_REPLAY=0;
 `status:X` turns finish within one step. turn/steer echoes
 `steer<text>` into the running turn. `hangup` closes the client socket without replying while the
-host keeps running; MOCK_IGNORE_SIGTERM ignores SIGTERM. Every request is appended to requests.jsonl.
+host keeps running; MOCK_IGNORE_SIGTERM ignores SIGTERM. `CALL_MCP:TOOL:JSON` starts the thread's
+`mcp_servers.akort` server (`-c` overrides, then the thread's `config`) and runs initialize, tools/list
+and one tools/call through it, appending the exchange to mcp.jsonl. Files live beside the socket; every
+request is appended to requests.jsonl and the parsed `-c` overrides are written to cli.json.
 """
 
 import asyncio
@@ -19,34 +22,45 @@ import base64
 import hashlib
 import json
 import os
+import queue
 import signal
 import struct
+import subprocess
 import sys
+import threading
 import time
 import uuid
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
-def listen_path():
+def parse_args():
     args = sys.argv[1:]
     if not args or args[0] != "app-server" or "--listen" not in args:
-        sys.exit(f"usage: app-server --listen unix://PATH (got {args})")
+        sys.exit(f"usage: app-server --listen unix://PATH [-c key=value]... (got {args})")
     url = args[args.index("--listen") + 1]
     if not url.startswith("unix://"):
         sys.exit(f"unsupported --listen {url}")
-    return url[len("unix://"):]
+    overrides = {}
+    for i, arg in enumerate(args):
+        if arg == "-c":
+            key, value = args[i + 1].split("=", 1)
+            overrides[key] = json.loads(value)
+    return url[len("unix://"):], overrides
 
 
-SOCKET = listen_path()
+SOCKET, CLI_CONFIG = parse_args()
+# A contained host starts in its worktree; its own state stays beside the socket.
+os.chdir(os.path.dirname(SOCKET))
 threads = {}
 
 
 class Thread:
-    def __init__(self, thread_id, source, cwd):
+    def __init__(self, thread_id, source, cwd, config):
         self.id = thread_id
         self.source = source
         self.cwd = cwd
+        self.config = dict(CLI_CONFIG, **(config or {}))
         self.subscribers = set()
         self.turns = {}
         self.total = {}
@@ -118,9 +132,61 @@ def log_request(message):
         log.write(json.dumps(message) + "\n")
 
 
+def mcp_exchange(config, tool, arguments):
+    """Starts `mcp_servers.akort` as codex would and runs initialize, tools/list and one tools/call."""
+    command = config.get("mcp_servers.akort.command")
+    if command is None:
+        return {"error": "thread was given no akort mcp server"}
+    env = dict(os.environ)
+    env.update(config.get("mcp_servers.akort.env") or {})
+    with open("bridge.stderr", "a") as stderr:
+        proc = subprocess.Popen([command, *config.get("mcp_servers.akort.args", [])], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=stderr, env=env, text=True)
+    lines = queue.Queue()
+    threading.Thread(target=lambda: [lines.put(line) for line in proc.stdout], daemon=True).start()
+
+    def send_line(message):
+        proc.stdin.write(json.dumps(message) + "\n")
+        proc.stdin.flush()
+
+    def rpc(mid, method, rpc_params):
+        send_line({"jsonrpc": "2.0", "id": mid, "method": method, "params": rpc_params})
+        while True:
+            message = json.loads(lines.get(timeout=20))
+            if message.get("id") == mid:
+                return message
+
+    try:
+        init = rpc(1, "initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                     "clientInfo": {"name": "mock-codex", "version": "0"}})
+        send_line({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        listed = rpc(2, "tools/list", {})
+        called = rpc(3, "tools/call", {"name": tool, "arguments": arguments})
+        return {"init": init, "tools": sorted(t["name"] for t in listed["result"]["tools"]), "call": called}
+    except Exception as error:
+        return {"error": repr(error)}
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+async def call_mcp(thread, turn_id, words):
+    for word in words:
+        if word.startswith("CALL_MCP:"):
+            _, tool, arguments = word.split(":", 2)
+            result = await asyncio.get_running_loop().run_in_executor(
+                None, mcp_exchange, thread.config, tool, json.loads(arguments))
+            with open("mcp.jsonl", "a") as log:
+                log.write(json.dumps({"threadId": thread.id, "turnId": turn_id, "result": result}) + "\n")
+
+
 async def run_turn(thread, turn_id, text):
     started = time.monotonic()
     words = text.split() or ["empty"]
+    await call_mcp(thread, turn_id, words)
     slow = words[0] == "slow"
     item_id = f"msg-{turn_id}"
     status = "completed"
@@ -202,7 +268,7 @@ def handle(conn, message):
     if not conn.initialized:
         return error(-32002, "Not initialized")
     if method == "thread/start":
-        thread = Thread(str(uuid.uuid4()), params.get("threadSource"), params.get("cwd"))
+        thread = Thread(str(uuid.uuid4()), params.get("threadSource"), params.get("cwd"), params.get("config"))
         threads[thread.id] = thread
         thread.subscribers.add(conn)
         if os.environ.get("MOCK_START_ERROR_AFTER_CREATE"):
@@ -219,6 +285,8 @@ def handle(conn, message):
     if thread is None:
         return error(-32600, f"thread not found: {params.get('threadId')}")
     if method == "thread/resume":
+        if params.get("config") is not None:
+            thread.config = dict(CLI_CONFIG, **params["config"])
         thread.subscribers.add(conn)
         reply({"thread": thread.json(), "model": "mock", "modelProvider": "mock", "cwd": thread.cwd,
                "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": {"type": "workspaceWrite"}})
@@ -310,8 +378,8 @@ async def watchdog():
 async def main():
     if os.environ.get("MOCK_IGNORE_SIGTERM"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    with open("mock.pid", "w") as pid:
-        pid.write(str(os.getpid()))
+    with open("cli.json", "w") as cli:
+        json.dump({"overrides": CLI_CONFIG, "host_env_has_agent_token": "AKORT_AGENT_TOKEN" in os.environ}, cli)
     server = await asyncio.start_unix_server(serve, path=SOCKET)
     asyncio.get_running_loop().create_task(watchdog())
     async with server:

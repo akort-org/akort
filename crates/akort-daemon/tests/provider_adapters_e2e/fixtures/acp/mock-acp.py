@@ -2,6 +2,8 @@
 # Mock ACP agent for provider_adapters_e2e: logs every message it reads and plays scripted turns.
 import json
 import os
+import queue
+import subprocess
 import sys
 import threading
 import time
@@ -29,6 +31,8 @@ pending = {}
 cancels = {}
 next_request = [0]
 sessions = []
+# `mcpServers` each session/new and session/load handed over, by session id.
+mcp_servers = {}
 
 
 def log(entry):
@@ -78,10 +82,56 @@ def ask(method, params):
     return pending.pop(rid)[1]
 
 
+def mcp_exchange(sid, tool, arguments):
+    """Starts the session's `akort` MCP server as an ACP client would and runs initialize, tools/list and one tools/call."""
+    entry = next((s for s in mcp_servers.get(sid) or [] if s.get("name") == "akort"), None)
+    if entry is None:
+        return {"error": "session was given no akort mcpServer"}
+    env = dict(os.environ)
+    env.update({e["name"]: e["value"] for e in entry.get("env", [])})
+    with open(os.path.join(STORE, "bridge.stderr"), "a") as stderr:
+        proc = subprocess.Popen([entry["command"], *entry.get("args", [])], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=stderr, env=env, text=True)
+    lines = queue.Queue()
+    threading.Thread(target=lambda: [lines.put(line) for line in proc.stdout], daemon=True).start()
+
+    def send_line(message):
+        proc.stdin.write(json.dumps(message) + "\n")
+        proc.stdin.flush()
+
+    def rpc(mid, method, rpc_params):
+        send_line({"jsonrpc": "2.0", "id": mid, "method": method, "params": rpc_params})
+        while True:
+            message = json.loads(lines.get(timeout=20))
+            if message.get("id") == mid:
+                return message
+
+    try:
+        init = rpc(1, "initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                     "clientInfo": {"name": "mock-acp", "version": "0"}})
+        send_line({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        listed = rpc(2, "tools/list", {})
+        called = rpc(3, "tools/call", {"name": tool, "arguments": arguments})
+        return {"init": init, "tools": sorted(t["name"] for t in listed["result"]["tools"]), "call": called}
+    except Exception as error:
+        return {"error": repr(error)}
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
 def prompt(rid, params):
     sid = params["sessionId"]
     last = params["prompt"][-1].get("text", "")
-    if last.startswith("SETMODEL:"):
+    if last.startswith("CALL_MCP:"):
+        _, tool, arguments = last.split(":", 2)
+        result = mcp_exchange(sid, tool, json.loads(arguments))
+        log({"mcp_result": result, "sid": sid})
+        chunk(sid, "mcp:" + json.dumps(result, sort_keys=True))
+    elif last.startswith("SETMODEL:"):
         update(sid, {"sessionUpdate": "config_option_update",
                      "configOptions": model_option(last.split(":", 1)[1].split()[0])})
         chunk(sid, "model set")
@@ -179,6 +229,7 @@ def handle(message):
             return
         sid = f"sess-{os.getpid()}-{len(sessions) + 1}"
         sessions.append(sid)
+        mcp_servers[sid] = params.get("mcpServers")
         open(os.path.join(STORE, sid), "w").close()
         if POST_NEW_MODEL:
             with write_lock:
@@ -199,6 +250,7 @@ def handle(message):
                   "error": {"code": -32002, "message": "unknown session"}})
             return
         sessions.append(sid)
+        mcp_servers[sid] = params.get("mcpServers")
         chunk(sid, "history replayed during load")
         state = session_state(sid)
         del state["sessionId"]
@@ -227,6 +279,8 @@ def handle(message):
         send({"jsonrpc": "2.0", "id": rid,
               "error": {"code": -32601, "message": method}})
 
+
+log({"host_env_has_agent_token": "AKORT_AGENT_TOKEN" in os.environ})
 
 for line in sys.stdin:
     line = line.strip()
