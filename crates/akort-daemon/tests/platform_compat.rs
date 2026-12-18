@@ -9,9 +9,17 @@ use std::time::Duration;
 use akort_client::{BackendMode, ClientError};
 use akort_daemon::containment::WorkerPlatform;
 use akort_daemon::daemon::SESSION_TOKEN_FILE;
+use akort_daemon::fixture::ids;
+#[cfg(any(unix, windows))]
+use akort_daemon::{
+    AkortDaemon,
+    artifacts::{read_artifact_blob, write_artifact_blob},
+};
 use akort_daemon::{authz, ipc, v1};
 
-use common::{local, phase, rid};
+#[cfg(any(unix, windows))]
+use common::{TestDir, clock, open_seeded};
+use common::{local, owner, phase, rid};
 
 const READY_DEADLINE: Duration = Duration::from_secs(60);
 const OWNER_DEVICE: &str = "desktop-local";
@@ -400,6 +408,372 @@ async fn akortd_serves_native_ipc_with_session_auth_and_contained_bridge_files()
 
     drop(connected);
     akortd.assert_alive("after serving local IPC");
+}
+
+/// Plants a directory link (Unix symlink, Windows junction) at `link` pointing to `target`.
+#[cfg(any(unix, windows))]
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("symlink dir");
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("run mklink /J");
+        assert!(
+            out.status.success(),
+            "mklink /J failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// Plants a file symlink; `false` when Windows withholds the symlink privilege.
+#[cfg(any(unix, windows))]
+fn link_file(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("symlink file");
+        true
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        match std::os::windows::fs::symlink_file(target, link) {
+            Ok(()) => true,
+            Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                eprintln!("skipping file symlink check: symlinks need elevation or Developer Mode");
+                false
+            }
+            Err(error) => panic!("plant file symlink: {error}"),
+        }
+    }
+}
+
+/// Every file name at or below `dir`.
+#[cfg(any(unix, windows))]
+fn names_below(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("read dir").flatten() {
+        names.push(entry.file_name().to_string_lossy().into_owned());
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            names.extend(names_below(&entry.path()));
+        }
+    }
+    names.sort();
+    names
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn artifact_blobs_round_trip_atomically_and_refuse_traversal_and_links() {
+    let root = Root::new();
+    let state = root.path().join("state");
+    std::fs::create_dir(&state).expect("state dir");
+
+    let digest = write_artifact_blob(&state, b"payload").expect("write blob");
+    assert_eq!(digest.len(), 64);
+    assert_eq!(
+        read_artifact_blob(&state, &digest).expect("read"),
+        b"payload"
+    );
+    assert_eq!(
+        write_artifact_blob(&state, b"payload").expect("idempotent rewrite"),
+        digest
+    );
+    let mut expected = vec!["sha256".to_owned(), digest.clone()];
+    expected.sort();
+    assert_eq!(
+        names_below(&state.join("artifacts")),
+        expected,
+        "no temp files survive two writes"
+    );
+
+    for bad in [
+        "../../secret",
+        &digest[..63],
+        &digest.to_uppercase(),
+        "",
+        &format!("{}/{}", &digest[..32], &digest[32..]),
+    ] {
+        let error = read_artifact_blob(&state, bad).expect_err("malformed digest");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
+    }
+    let missing = "0".repeat(64);
+    assert_eq!(
+        read_artifact_blob(&state, &missing)
+            .expect_err("absent blob")
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    write_artifact_blob(&state.join("..").join("state"), b"escape")
+        .expect_err("parent traversal in the state dir");
+
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).expect("outside dir");
+    let linked_state = root.path().join("linked-state");
+    std::fs::create_dir(&linked_state).expect("linked state dir");
+    link_dir(&outside, &linked_state.join("artifacts"));
+    write_artifact_blob(&linked_state, b"must not leave the state dir")
+        .expect_err("a linked artifacts dir is refused");
+    assert_eq!(
+        names_below(&outside),
+        Vec::<String>::new(),
+        "nothing was written through the link"
+    );
+
+    let outside_blob = outside.join(&digest);
+    std::fs::write(&outside_blob, b"payload").expect("outside blob");
+    let planted = root.path().join("planted-state");
+    std::fs::create_dir_all(planted.join("artifacts")).expect("planted artifacts");
+    link_dir(&outside, &planted.join("artifacts").join("sha256"));
+    read_artifact_blob(&planted, &digest).expect_err("a linked sha256 dir is refused");
+
+    let file_link_state = root.path().join("file-link-state");
+    let blobs = file_link_state.join("artifacts").join("sha256");
+    std::fs::create_dir_all(&blobs).expect("blob dir");
+    if link_file(&outside_blob, &blobs.join(&digest)) {
+        read_artifact_blob(&file_link_state, &digest).expect_err("a linked blob file is refused");
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn git(root: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(any(unix, windows))]
+fn project_target() -> v1::Target {
+    v1::Target {
+        environment_id: ids::ENV_LOCAL.into(),
+        project_id: Some(ids::PROJECT_ATLAS.into()),
+        ..Default::default()
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn project_meta() -> Option<v1::CommandMeta> {
+    Some(v1::CommandMeta {
+        client_request_id: rid(),
+        target: Some(project_target()),
+        expected_revision: 0,
+        device_id: owner().device,
+    })
+}
+
+#[cfg(any(unix, windows))]
+fn doc_text(id: &str, body: &str) -> String {
+    format!(
+        "---\nid: {id}\nkind: domain\ntitle: Title {id}\nsummary: About {id}\nowns_paths: [a/]\ntags: [t]\nlast_verified_commit: \n---\n{body}"
+    )
+}
+
+/// A seeded daemon whose Atlas project is bound to a fresh git repo at the returned path.
+#[cfg(any(unix, windows))]
+async fn daemon_with_repo(dir: &TestDir) -> (std::sync::Arc<AkortDaemon>, PathBuf) {
+    let daemon = open_seeded(dir, clock());
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join(".akort").join("docs")).expect("docs dir");
+    git(&repo, &["init", "-q"]);
+    let bound = daemon
+        .submit(
+            &owner(),
+            v1::SetProjectRepoRequest {
+                meta: project_meta(),
+                project_id: ids::PROJECT_ATLAS.into(),
+                repo_root: repo.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .expect("bind repo");
+    common::assert_accepted(&bound);
+    (daemon, repo)
+}
+
+#[cfg(any(unix, windows))]
+async fn rebuild(daemon: &AkortDaemon) {
+    let receipt = daemon
+        .submit(
+            &owner(),
+            v1::DocsRebuildIndexRequest {
+                meta: project_meta(),
+            },
+        )
+        .await
+        .expect("rebuild index");
+    common::assert_accepted(&receipt);
+}
+
+#[cfg(any(unix, windows))]
+async fn search_docs(daemon: &AkortDaemon, query: &str) -> Vec<String> {
+    let request = v1::DocsSearchRequest {
+        window: Some(v1::Window {
+            target: Some(project_target()),
+            ..Default::default()
+        }),
+        query: query.into(),
+        kind: None,
+    };
+    daemon
+        .query_ledger(move |sql| akort_daemon::docs::search(sql, &request))
+        .await
+        .expect("search")
+        .rows
+        .into_iter()
+        .map(|hit| hit.doc_id)
+        .collect()
+}
+
+#[cfg(any(unix, windows))]
+async fn read_doc_body(daemon: &AkortDaemon, doc_id: &str) -> Option<String> {
+    let request = v1::DocsReadRequest {
+        target: Some(project_target()),
+        doc_id: doc_id.into(),
+        toc_only: false,
+        section: None,
+    };
+    let read = daemon
+        .query_ledger(move |sql| akort_daemon::docs::read(sql, &request))
+        .await
+        .ok()?;
+    match read.content {
+        Some(v1::docs_read_response::Content::Body(body)) => Some(body),
+        _ => None,
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn repo_docs_index_and_read_but_never_follow_links_out_of_the_repo() {
+    let dir = TestDir::new("pc-docs-links");
+    let (daemon, repo) = daemon_with_repo(&dir).await;
+    let local_docs = repo.join(".akort").join("docs");
+    let external_docs = repo.join("docs").join("architecture");
+    std::fs::create_dir_all(&external_docs).expect("external docs dir");
+    std::fs::write(
+        local_docs.join("guide.md"),
+        doc_text("guide.compat", "# Guide\nmarmot\n"),
+    )
+    .expect("guide");
+    std::fs::write(
+        external_docs.join("overview.md"),
+        "# Overview\nHow state is kept.\n## Ledger\nquokka\n",
+    )
+    .expect("overview");
+
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).expect("outside dir");
+    let secret = outside.join("secret.md");
+    std::fs::write(&secret, doc_text("leak.secret", "# Secret\npelican\n")).expect("secret");
+    link_dir(&outside, &local_docs.join("linked"));
+    link_dir(&outside, &external_docs.join("linked"));
+    link_file(&secret, &local_docs.join("leak.md"));
+
+    rebuild(&daemon).await;
+
+    assert!(
+        read_doc_body(&daemon, "guide.compat")
+            .await
+            .is_some_and(|body| body.contains("marmot"))
+    );
+    assert!(
+        read_doc_body(&daemon, "arch.overview")
+            .await
+            .is_some_and(|body| body.contains("quokka"))
+    );
+    assert_eq!(search_docs(&daemon, "marmot").await.len(), 1);
+    assert_eq!(search_docs(&daemon, "quokka").await.len(), 1);
+    assert_eq!(
+        search_docs(&daemon, "pelican").await,
+        Vec::<String>::new(),
+        "no doc behind a link is searchable"
+    );
+    assert!(read_doc_body(&daemon, "leak.secret").await.is_none());
+    assert_eq!(
+        common::count(
+            &daemon,
+            "SELECT COUNT(*) FROM project_docs WHERE rel_path LIKE '%linked%' OR rel_path LIKE '%leak%' OR rel_path LIKE '%secret%'"
+        ),
+        0
+    );
+    common::shutdown(daemon);
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn doc_upserts_write_atomically_and_refuse_stream_and_drive_names() {
+    let dir = TestDir::new("pc-docs-write");
+    let (daemon, repo) = daemon_with_repo(&dir).await;
+    let local_docs = repo.join(".akort").join("docs");
+    let upsert = |rel: &str, id: &str| {
+        let daemon = &daemon;
+        let request = v1::DocsUpsertRequest {
+            meta: project_meta(),
+            rel_path: rel.into(),
+            body: doc_text(id, "# Body\nokapi\n").into_bytes(),
+            expected_revision: 0,
+        };
+        async move { daemon.submit(&owner(), request).await }
+    };
+
+    let written = upsert("notes/ok.md", "notes.ok").await.expect("upsert");
+    common::assert_accepted(&written);
+    assert!(
+        std::fs::read_to_string(local_docs.join("notes").join("ok.md"))
+            .expect("written doc")
+            .contains("okapi")
+    );
+    assert_eq!(
+        names_below(&local_docs)
+            .into_iter()
+            .filter(|name| name.contains(".tmp-"))
+            .collect::<Vec<_>>(),
+        Vec::<String>::new(),
+        "no temp file survives the write"
+    );
+
+    for rel in ["ads:stream.md", "notes/c:evil.md", "C:drive.md", "a\\b.md"] {
+        let refused = upsert(rel, "notes.bad").await;
+        assert!(
+            refused.as_ref().map_or(true, |receipt| phase(receipt)
+                != v1::ReceiptPhase::Completed),
+            "{rel} must be refused: {refused:?}"
+        );
+    }
+    assert_eq!(
+        names_below(&local_docs),
+        ["notes".to_owned(), "ok.md".to_owned()],
+        "refused names leave no file or directory behind"
+    );
+
+    let outside = dir.path().join("outside-upsert");
+    std::fs::create_dir(&outside).expect("outside dir");
+    link_dir(&outside, &local_docs.join("linked"));
+    let escaped = upsert("linked/escape.md", "linked.escape").await;
+    common::assert_rejected(
+        &escaped.expect("a refused upsert still yields a receipt"),
+        v1::IssueCode::InvalidArgument,
+    );
+    assert_eq!(
+        names_below(&outside),
+        Vec::<String>::new(),
+        "nothing was written through the link"
+    );
+    common::shutdown(daemon);
 }
 
 #[cfg(target_os = "macos")]
