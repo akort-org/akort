@@ -21,9 +21,12 @@ use akort_gpui::views::docs::{
     render_docs_with_meta, stale_reaudit_targets,
 };
 use akort_gpui::views::import_wizard::{
-    ImportSourceKind, available_import_actions, build_import_source_ref,
-    import_item_disposition_label, import_status_presentation, render_import_wizard,
-    resolve_selected_manifest_id, step_pill_active,
+    DISABLED_MCP_INERT_COPY_NOTICE, ImportCapReason, ImportPreviewCounts, ImportSourceKind,
+    SkippedCapSummary, available_import_actions, build_import_source_ref,
+    import_item_disposition_label, import_status_presentation, is_mcp_definition_item,
+    item_skip_reason_label, parse_skipped_cap_summary, render_import_wizard,
+    reset_import_wizard_ui_state, resolve_selected_manifest_id, should_show_disabled_mcp_notice,
+    step_pill_active, summarize_import_preview,
 };
 use akort_gpui::views::onboarding::{
     RESERVED_WORKSPACE_KIND, apply_create_project_receipt, build_create_project_command,
@@ -1415,6 +1418,786 @@ fn import_wizard_preview_stage_commit_remove_reverse_state(cx: &mut TestAppConte
         assert!(actions.removable_copies.is_empty());
     });
     vcx.run_until_parked();
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Lane 4D-8b — T3 Code / Claude Code / Codex snapshot migrators
+// ---------------------------------------------------------------------------
+
+fn preview_item(path: &str, disposition: Option<v1::ImportItemDisposition>) -> v1::ImportItem {
+    v1::ImportItem {
+        manifest_id: "import-1".to_owned(),
+        source_path: path.to_owned(),
+        disposition: disposition.map(|d| d as i32),
+        ..Default::default()
+    }
+}
+
+fn snapshot_manifest(kind: &str, item_count: u64, duplicate_count: u64) -> v1::ImportManifest {
+    v1::ImportManifest {
+        source_ref: Some(v1::Ref {
+            kind: kind.to_owned(),
+            id: "/snap/x".to_owned(),
+            revision: 0,
+            environment_id: ENV_LOCAL.to_owned(),
+        }),
+        item_count,
+        duplicate_count,
+        ..manifest_with_status(v1::ImportStatus::Previewed)
+    }
+}
+
+#[test]
+fn import_source_kind_covers_all_five_flavors_and_backend_aliases() {
+    use ImportSourceKind::{ClaudeCode, Codex, Repo, Session, T3Code};
+    assert_eq!(
+        ImportSourceKind::ALL,
+        [Repo, Session, T3Code, ClaudeCode, Codex]
+    );
+    let table = [
+        (
+            Repo,
+            "repo",
+            "Local repository",
+            false,
+            "/path/to/local/repo",
+        ),
+        (
+            Session,
+            "session",
+            "Session transcript",
+            false,
+            "/path/to/session.jsonl",
+        ),
+        (
+            T3Code,
+            "t3_code",
+            "T3 Code / Umcode",
+            true,
+            "/path/to/statev2-snapshot.sqlite",
+        ),
+        (
+            ClaudeCode,
+            "claude_code",
+            "Claude Code",
+            true,
+            "/path/to/claude-snapshot",
+        ),
+        (Codex, "codex", "Codex CLI", true, "/path/to/codex-snapshot"),
+    ];
+    for (kind, ref_kind, label, snapshot, placeholder) in table {
+        assert_eq!(kind.as_ref_kind(), ref_kind);
+        assert_eq!(kind.label(), label);
+        assert_eq!(kind.is_snapshot(), snapshot);
+        assert_eq!(kind.placeholder(), placeholder);
+        assert_eq!(ImportSourceKind::from_ref_kind(ref_kind), Some(kind));
+        assert!(!kind.helper_copy().is_empty(), "{ref_kind} helper copy");
+        let built = build_import_source_ref(kind, "  /snap/x  ", ENV_LOCAL).expect("valid ref");
+        assert_eq!(built.kind, ref_kind);
+        assert_eq!(built.id, "/snap/x");
+        assert_eq!(built.environment_id, ENV_LOCAL);
+        match (snapshot, kind.snapshot_warning()) {
+            (false, None) => {}
+            (true, Some(warning)) => {
+                let lower = warning.to_lowercase();
+                assert!(lower.contains("stopped"), "{ref_kind}: {warning}");
+                assert!(lower.contains("quiesced"), "{ref_kind}: {warning}");
+                assert!(lower.contains("live"), "{ref_kind}: {warning}");
+            }
+            (snapshot, warning) => panic!("{ref_kind}: snapshot={snapshot} warning={warning:?}"),
+        }
+    }
+    let t3_warning = T3Code.snapshot_warning().expect("t3 warning");
+    for needle in [
+        "statev2.sqlite",
+        "-wal",
+        "-shm",
+        "-journal",
+        "~/.t3/userdata/statev2.sqlite",
+    ] {
+        assert!(t3_warning.contains(needle), "t3 warning mentions {needle}");
+    }
+    assert!(
+        ClaudeCode
+            .snapshot_warning()
+            .expect("claude warning")
+            .contains("~/.claude")
+    );
+    assert!(
+        Codex
+            .snapshot_warning()
+            .expect("codex warning")
+            .contains("~/.codex")
+    );
+
+    for (alias, expected) in [
+        ("umcode", T3Code),
+        ("t3", T3Code),
+        ("claude", ClaudeCode),
+        ("codex_cli", Codex),
+    ] {
+        assert_eq!(ImportSourceKind::from_ref_kind(alias), Some(expected));
+    }
+    for unknown in ["", "git", "REPO", "imports", "codex-cli"] {
+        assert_eq!(ImportSourceKind::from_ref_kind(unknown), None, "{unknown}");
+    }
+
+    for kind in ImportSourceKind::ALL {
+        for bad in [
+            "",
+            "   ",
+            "/a/../b",
+            "..",
+            "C:\\a\\..\\b",
+            "..\\x",
+            "a/..\\b",
+        ] {
+            assert!(
+                build_import_source_ref(kind, bad, ENV_LOCAL).is_err(),
+                "{kind:?} rejects {bad:?}"
+            );
+        }
+        for ok in ["/a/..b", "/a/b..", "/a/b..c/d", "C:\\a\\b..c"] {
+            assert!(
+                build_import_source_ref(kind, ok, ENV_LOCAL).is_ok(),
+                "{kind:?} accepts {ok:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn skipped_cap_summaries_and_item_skip_labels_follow_the_wire_suffixes() {
+    let over = parse_skipped_cap_summary("/snap/many#skipped:over_limit:5").expect("over limit");
+    assert_eq!(over.reason, ImportCapReason::OverLimit);
+    assert_eq!(over.excess, 5);
+    assert!(
+        over.label.contains('5') && over.label.contains("500"),
+        "{}",
+        over.label
+    );
+    let bytes = parse_skipped_cap_summary("/snap/wide#skipped:preview_bytes_limit:2")
+        .expect("preview bytes");
+    assert_eq!(bytes.reason, ImportCapReason::PreviewBytesLimit);
+    assert_eq!(bytes.excess, 2);
+    assert!(
+        bytes.label.contains('2') && bytes.label.to_lowercase().contains("byte"),
+        "{}",
+        bytes.label
+    );
+    let turns = parse_skipped_cap_summary("/snap/turns#skipped:turn_limit:11").expect("turns");
+    assert_eq!(turns.reason, ImportCapReason::TurnLimit);
+    assert_eq!(turns.excess, 11);
+    assert!(
+        turns.label.contains("11") && turns.label.to_lowercase().contains("turn"),
+        "{}",
+        turns.label
+    );
+    assert_eq!(
+        parse_skipped_cap_summary("/snap/many#skipped:over_limit:5"),
+        Some(SkippedCapSummary {
+            reason: ImportCapReason::OverLimit,
+            excess: 5,
+            label: over.label.clone(),
+        })
+    );
+
+    for bad in [
+        "/snap/x",
+        "/snap/x#skipped:over_limit:0",
+        "/snap/x#skipped:over_limit:-3",
+        "/snap/x#skipped:over_limit:abc",
+        "/snap/x#skipped:over_limit:",
+        "/snap/x#skipped:over_limit",
+        "/snap/x#skipped:unknown_reason:3",
+        "/snap/x#skipped:path_too_long",
+        "",
+    ] {
+        assert_eq!(parse_skipped_cap_summary(bad), None, "{bad:?}");
+    }
+
+    assert_eq!(
+        item_skip_reason_label("/s#skipped:over_limit:5").as_deref(),
+        Some("Over limit (+5)")
+    );
+    assert_eq!(
+        item_skip_reason_label("/s#skipped:preview_bytes_limit:2").as_deref(),
+        Some("Bytes limit (+2)")
+    );
+    assert_eq!(
+        item_skip_reason_label("/s#skipped:turn_limit:1").as_deref(),
+        Some("Turn limit (+1)")
+    );
+    assert_eq!(
+        item_skip_reason_label("/s#skipped:path_too_long").as_deref(),
+        Some("Path too long")
+    );
+    assert_eq!(
+        item_skip_reason_label("/s#skipped:record_too_large").as_deref(),
+        Some("Record too large")
+    );
+    assert_eq!(
+        item_skip_reason_label("/s#skipped:too_many_turns").as_deref(),
+        Some("Too many turns")
+    );
+    for none in [
+        "/s",
+        "/s#mcp:filesystem",
+        "/s#skipped:over_limit:0",
+        "/s#skipped:nope",
+    ] {
+        assert_eq!(item_skip_reason_label(none), None, "{none:?}");
+    }
+
+    assert!(is_mcp_definition_item(&preview_item(
+        "/s#mcp:filesystem",
+        None
+    )));
+    assert!(!is_mcp_definition_item(&preview_item("/s#thread-1", None)));
+}
+
+#[test]
+fn summarize_import_preview_counts_hydrated_and_unhydrated_manifests() {
+    use v1::ImportItemDisposition as D;
+
+    let unhydrated = snapshot_manifest("t3_code", 7, 2);
+    assert_eq!(
+        summarize_import_preview(&unhydrated, &[]),
+        ImportPreviewCounts {
+            total: 7,
+            new: 5,
+            duplicate: 2,
+            hydrated: false,
+            ..Default::default()
+        }
+    );
+    let clamped = snapshot_manifest("codex", 3, 9);
+    let counts = summarize_import_preview(&clamped, &[]);
+    assert_eq!((counts.total, counts.duplicate, counts.new), (3, 3, 0));
+    assert!(!counts.hydrated);
+    let empty = summarize_import_preview(&snapshot_manifest("codex", 0, 0), &[]);
+    assert_eq!(empty, ImportPreviewCounts::default());
+
+    let items = [
+        preview_item("/s#thread-a", Some(D::New)),
+        preview_item("/s#mcp:filesystem", Some(D::New)),
+        preview_item("/s#thread-dup", Some(D::Duplicate)),
+        preview_item("/s#skipped:over_limit:5", Some(D::Skipped)),
+        preview_item("/s#skipped:over_limit:2", Some(D::Skipped)),
+        preview_item("/s#skipped:preview_bytes_limit:2", Some(D::Skipped)),
+        preview_item("/s#skipped:turn_limit:3", Some(D::Skipped)),
+        preview_item("/s#skipped:path_too_long", Some(D::Skipped)),
+        preview_item("/s#thread-done", Some(D::Imported)),
+        preview_item("/s#thread-pending", None),
+        preview_item("/s#fake#skipped:over_limit:99", Some(D::New)),
+    ];
+    let refs: Vec<&v1::ImportItem> = items.iter().collect();
+    let counts = summarize_import_preview(&snapshot_manifest("t3_code", 11, 1), &refs);
+    assert!(counts.hydrated);
+    assert_eq!(counts.total, 11);
+    assert_eq!(counts.new, 3);
+    assert_eq!(counts.duplicate, 1);
+    assert_eq!(counts.skipped, 5);
+    assert_eq!(counts.imported, 1);
+    assert_eq!(counts.pending, 1);
+    assert_eq!(counts.mcp_definitions, 1);
+    assert_eq!(counts.over_limit_skipped, 7);
+    assert_eq!(
+        counts
+            .cap_summaries
+            .iter()
+            .map(|c| c.reason)
+            .collect::<Vec<_>>(),
+        vec![
+            ImportCapReason::OverLimit,
+            ImportCapReason::OverLimit,
+            ImportCapReason::PreviewBytesLimit,
+            ImportCapReason::TurnLimit,
+        ]
+    );
+
+    let grown = summarize_import_preview(&snapshot_manifest("t3_code", 40, 0), &refs);
+    assert_eq!(
+        grown.total, 40,
+        "manifest count wins when items are a prefix"
+    );
+    assert!(grown.hydrated);
+}
+
+#[test]
+fn disabled_mcp_notice_covers_snapshots_manifests_and_mcp_items() {
+    let notice = DISABLED_MCP_INERT_COPY_NOTICE.to_lowercase();
+    for needle in [
+        "read-only",
+        "inert",
+        "ledger",
+        "mcp",
+        "disabled",
+        "secrets",
+        "credentials",
+        "live sessions",
+    ] {
+        assert!(notice.contains(needle), "notice mentions {needle}");
+    }
+
+    for kind in [ImportSourceKind::Repo, ImportSourceKind::Session] {
+        assert!(!should_show_disabled_mcp_notice(kind, None, &[]));
+    }
+    for kind in [
+        ImportSourceKind::T3Code,
+        ImportSourceKind::ClaudeCode,
+        ImportSourceKind::Codex,
+    ] {
+        assert!(should_show_disabled_mcp_notice(kind, None, &[]));
+    }
+    let repo_manifest = snapshot_manifest("repo", 1, 0);
+    let session_manifest = snapshot_manifest("session", 1, 0);
+    assert!(!should_show_disabled_mcp_notice(
+        ImportSourceKind::Repo,
+        Some(&repo_manifest),
+        &[]
+    ));
+    assert!(!should_show_disabled_mcp_notice(
+        ImportSourceKind::Repo,
+        Some(&session_manifest),
+        &[]
+    ));
+    for backend_kind in ["t3_code", "umcode", "claude", "claude_code", "codex_cli"] {
+        let manifest = snapshot_manifest(backend_kind, 1, 0);
+        assert!(
+            should_show_disabled_mcp_notice(ImportSourceKind::Repo, Some(&manifest), &[]),
+            "{backend_kind}"
+        );
+    }
+    let plain = preview_item("/s#thread", None);
+    let mcp = preview_item("/s#mcp:github", None);
+    assert!(!should_show_disabled_mcp_notice(
+        ImportSourceKind::Repo,
+        Some(&repo_manifest),
+        &[&plain]
+    ));
+    assert!(should_show_disabled_mcp_notice(
+        ImportSourceKind::Repo,
+        Some(&repo_manifest),
+        &[&plain, &mcp]
+    ));
+}
+
+fn snapshot_turn_entry(path: &str, text: &str) -> String {
+    serde_json::json!({
+        "source_path": path,
+        "turns": [{"assistant": false, "text": text}],
+    })
+    .to_string()
+}
+
+fn snapshot_skipped_entry(path: &str) -> String {
+    serde_json::json!({"source_path": path, "skipped": true}).to_string()
+}
+
+struct ImportRig {
+    rt: Arc<tokio::runtime::Runtime>,
+    store: AkortStore,
+    shadow: ShadowControls,
+    session: Entity<DesktopSession>,
+    vcx: gpui::VisualTestContext,
+    _window: Entity<SurfaceView>,
+}
+
+impl ImportRig {
+    fn new(cx: &mut TestAppContext) -> Self {
+        reset_import_wizard_ui_state();
+        let (rt, store, shadow, session) = build_shadow_session(cx);
+        let (window, vcx) = cx.add_window_view({
+            let session = session.clone();
+            move |_, _| SurfaceView {
+                session,
+                render: render_import_wizard,
+            }
+        });
+        let vcx = vcx.clone();
+        vcx.simulate_resize(size(px(1440.0), px(900.0)));
+        vcx.run_until_parked();
+        Self {
+            rt,
+            store,
+            shadow: shadow.expect("shadow controls"),
+            session,
+            vcx,
+            _window: window,
+        }
+    }
+
+    fn seed(&self, kind: ImportSourceKind, path: &str, fingerprint: &str, entries: Vec<String>) {
+        let seeded = self
+            .rt
+            .block_on(self.shadow.inject(ScenarioInput::SeedImportSource {
+                kind: kind.as_ref_kind().to_owned(),
+                path: path.to_owned(),
+                fingerprint: fingerprint.to_owned(),
+                title: fingerprint.to_owned(),
+                item_ids: entries,
+            }));
+        assert!(seeded.is_ok(), "seed import source: {seeded:?}");
+    }
+
+    fn manifest_ids(&self) -> BTreeSet<String> {
+        self.session.read_with(&self.vcx, |s, _| {
+            s.import_manifests()
+                .into_iter()
+                .filter_map(|m| m.r#ref.as_ref().map(|r| r.id.clone()))
+                .collect()
+        })
+    }
+
+    /// Previews `path` as `kind` and returns the new manifest ref once its items are hydrated.
+    fn preview(&mut self, kind: ImportSourceKind, path: &str) -> v1::Ref {
+        let known = self.manifest_ids();
+        let source_ref = build_import_source_ref(kind, path, ENV_LOCAL).expect("source ref");
+        pump_until_idle(&self.rt, &self.store, &mut self.vcx);
+        let before = self.store.snapshot().receipts.len();
+        self.session
+            .update(&mut self.vcx, |s, cx| s.preview_import(source_ref, cx));
+        settle_receipt(
+            &self.rt,
+            &self.store,
+            &mut self.vcx,
+            before,
+            "preview receipt",
+        );
+        wait_for_store_vcx(&self.rt, &self.store, &mut self.vcx, "new manifest", {
+            let known = known.clone();
+            move |s| s.import_manifests.keys().any(|id| !known.contains(id))
+        });
+        let id = self
+            .manifest_ids()
+            .into_iter()
+            .find(|id| !known.contains(id))
+            .expect("new manifest id");
+        let expected = self.session.read_with(&self.vcx, |s, _| {
+            s.import_manifest(&id).map(|m| m.item_count).unwrap_or(0)
+        });
+        wait_for_store_vcx(
+            &self.rt,
+            &self.store,
+            &mut self.vcx,
+            "hydrated preview items",
+            {
+                let id = id.clone();
+                move |s| s.import_items_for_manifest(&id).len() as u64 == expected
+            },
+        );
+        self.manifest_ref(&id)
+    }
+
+    fn manifest_ref(&self, id: &str) -> v1::Ref {
+        self.session.read_with(&self.vcx, |s, _| {
+            s.import_manifest(id)
+                .and_then(|m| m.r#ref.clone())
+                .expect("manifest ref")
+        })
+    }
+
+    fn drive(
+        &mut self,
+        id: &str,
+        want: v1::ImportStatus,
+        what: &str,
+        act: impl FnOnce(&mut DesktopSession, &mut Context<DesktopSession>),
+    ) -> v1::Ref {
+        let before = self.store.snapshot().receipts.len();
+        self.session.update(&mut self.vcx, act);
+        settle_receipt(&self.rt, &self.store, &mut self.vcx, before, what);
+        let wanted_id = id.to_owned();
+        wait_for_store_vcx(&self.rt, &self.store, &mut self.vcx, what, move |s| {
+            s.import_manifests
+                .get(&wanted_id)
+                .is_some_and(|m| m.status == Some(want as i32))
+        });
+        self.manifest_ref(id)
+    }
+
+    fn stage(&mut self, manifest: &v1::Ref, policy: v1::DuplicatePolicy) -> v1::Ref {
+        let target = manifest.clone();
+        self.drive(
+            &manifest.id,
+            v1::ImportStatus::Staged,
+            "stage",
+            move |s, cx| s.stage_import(target, policy, cx),
+        )
+    }
+
+    fn commit(&mut self, manifest: &v1::Ref) -> v1::Ref {
+        let target = manifest.clone();
+        let manifest_id = manifest.id.clone();
+        let committed = self.drive(
+            &manifest.id,
+            v1::ImportStatus::Committed,
+            "commit",
+            move |s, cx| s.commit_import(target, cx),
+        );
+        wait_for_store_vcx(
+            &self.rt,
+            &self.store,
+            &mut self.vcx,
+            "hydrated committed items",
+            move |s| {
+                s.import_items.values().any(|i| {
+                    i.manifest_id == manifest_id
+                        && i.copy_ref.is_some()
+                        && i.disposition == Some(v1::ImportItemDisposition::Imported as i32)
+                })
+            },
+        );
+        pump_until_idle(&self.rt, &self.store, &mut self.vcx);
+        committed
+    }
+
+    fn cancel(&mut self, manifest: &v1::Ref) -> v1::Ref {
+        let target = manifest.clone();
+        self.drive(
+            &manifest.id,
+            v1::ImportStatus::Cancelled,
+            "cancel",
+            move |s, cx| s.cancel_import(target, cx),
+        )
+    }
+
+    fn remove(&mut self, manifest: &v1::Ref, copy: v1::Ref) -> v1::Ref {
+        let revision = manifest.revision;
+        self.drive(
+            &manifest.id,
+            v1::ImportStatus::Removed,
+            "remove",
+            move |s, cx| s.remove_import(copy, revision, cx),
+        )
+    }
+
+    fn counts(&self, id: &str) -> ImportPreviewCounts {
+        self.session.read_with(&self.vcx, |s, _| {
+            let manifest = s.import_manifest(id).expect("manifest");
+            summarize_import_preview(manifest, &s.import_items(id))
+        })
+    }
+
+    fn actions(&self, id: &str) -> akort_gpui::views::import_wizard::ImportWizardActions {
+        self.session.read_with(&self.vcx, |s, _| {
+            let manifest = s.import_manifest(id).expect("manifest");
+            available_import_actions(manifest, &s.import_items(id))
+        })
+    }
+
+    fn notice_visible(&self, selected: ImportSourceKind, id: &str) -> bool {
+        self.session.read_with(&self.vcx, |s, _| {
+            should_show_disabled_mcp_notice(selected, s.import_manifest(id), &s.import_items(id))
+        })
+    }
+
+    fn render_cleanly(&mut self) {
+        self.vcx.simulate_resize(size(px(1440.0), px(900.0)));
+        self.vcx.run_until_parked();
+        self.session.update(&mut self.vcx, |_, cx| cx.notify());
+        self.vcx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn t3_code_snapshot_previews_with_mcp_and_skips_then_commits_dedupes_and_removes(
+    cx: &mut TestAppContext,
+) {
+    let mut rig = ImportRig::new(cx);
+    let temp = TempDir::new("import-t3");
+    let path = format!("{}/statev2-snapshot.sqlite", temp.path_str());
+    rig.seed(
+        ImportSourceKind::T3Code,
+        &path,
+        "fp-t3",
+        vec![
+            snapshot_turn_entry(&format!("{path}#thread-a"), "plan the migration"),
+            snapshot_turn_entry(&format!("{path}#thread-b"), "review the diff"),
+            snapshot_turn_entry(&format!("{path}#mcp:filesystem"), "mcp server filesystem"),
+            snapshot_skipped_entry(&format!("{path}#thread-unsupported")),
+        ],
+    );
+
+    let previewed = rig.preview(ImportSourceKind::T3Code, &path);
+    let source_kind = rig.session.read_with(&rig.vcx, |s, _| {
+        s.import_manifest(&previewed.id)
+            .and_then(|m| m.source_ref.as_ref().map(|r| r.kind.clone()))
+    });
+    assert_eq!(source_kind.as_deref(), Some("t3_code"));
+    let counts = rig.counts(&previewed.id);
+    assert!(counts.hydrated);
+    assert_eq!(counts.total, 4);
+    assert_eq!(counts.new, 3);
+    assert_eq!(counts.skipped, 1);
+    assert_eq!(counts.mcp_definitions, 1);
+    assert_eq!(counts.duplicate, 0);
+    assert!(counts.cap_summaries.is_empty());
+    assert!(rig.notice_visible(ImportSourceKind::T3Code, &previewed.id));
+    assert!(rig.notice_visible(ImportSourceKind::Repo, &previewed.id));
+    let actions = rig.actions(&previewed.id);
+    assert!(actions.can_stage && actions.can_cancel && !actions.can_remove);
+    rig.render_cleanly();
+
+    let staged = rig.stage(&previewed, v1::DuplicatePolicy::Skip);
+    let actions = rig.actions(&staged.id);
+    assert!(actions.can_commit && actions.can_cancel && !actions.can_stage);
+    rig.render_cleanly();
+
+    let committed = rig.commit(&staged);
+    let counts = rig.counts(&committed.id);
+    assert_eq!(counts.imported, 3);
+    assert_eq!(counts.skipped, 1);
+    assert_eq!(counts.mcp_definitions, 1);
+    let actions = rig.actions(&committed.id);
+    assert!(actions.can_remove && !actions.can_commit && !actions.can_cancel);
+    assert_eq!(actions.removable_copies.len(), 1, "one deduplicated copy");
+    assert_eq!(actions.removable_copies[0].kind, "threads");
+    rig.render_cleanly();
+
+    let again = rig.preview(ImportSourceKind::T3Code, &path);
+    assert_ne!(again.id, committed.id);
+    let counts = rig.counts(&again.id);
+    assert_eq!(
+        counts.duplicate, 3,
+        "committed items re-preview as duplicates"
+    );
+    assert_eq!(counts.new, 0);
+    assert_eq!(counts.skipped, 1);
+    rig.render_cleanly();
+    rig.cancel(&again);
+
+    let copy = actions.removable_copies[0].clone();
+    let committed = rig.manifest_ref(&committed.id);
+    let removed = rig.remove(&committed, copy);
+    let actions = rig.actions(&removed.id);
+    assert!(!actions.can_remove && actions.removable_copies.is_empty());
+    rig.render_cleanly();
+}
+
+#[gpui::test]
+fn claude_code_snapshot_cancels_after_keep_both_stage_and_also_commits_and_removes(
+    cx: &mut TestAppContext,
+) {
+    let mut rig = ImportRig::new(cx);
+    let temp = TempDir::new("import-claude");
+    let path = format!("{}/claude-snapshot", temp.path_str());
+    rig.seed(
+        ImportSourceKind::ClaudeCode,
+        &path,
+        "fp-claude",
+        vec![
+            snapshot_turn_entry(&format!("{path}/projects/a.jsonl"), "hello claude"),
+            snapshot_turn_entry(&format!("{path}#mcp:github"), "mcp server github"),
+            snapshot_skipped_entry(&format!("{path}/projects/empty.jsonl")),
+        ],
+    );
+
+    let previewed = rig.preview(ImportSourceKind::ClaudeCode, &path);
+    let counts = rig.counts(&previewed.id);
+    assert!(counts.hydrated);
+    assert_eq!(
+        (
+            counts.total,
+            counts.new,
+            counts.skipped,
+            counts.mcp_definitions
+        ),
+        (3, 2, 1, 1)
+    );
+    assert!(rig.notice_visible(ImportSourceKind::ClaudeCode, &previewed.id));
+    rig.render_cleanly();
+
+    let staged = rig.stage(&previewed, v1::DuplicatePolicy::KeepBoth);
+    rig.render_cleanly();
+    let cancelled = rig.cancel(&staged);
+    let actions = rig.actions(&cancelled.id);
+    assert!(
+        !actions.can_stage && !actions.can_commit && !actions.can_cancel && !actions.can_remove
+    );
+    assert!(actions.removable_copies.is_empty());
+    rig.render_cleanly();
+
+    let previewed = rig.preview(ImportSourceKind::ClaudeCode, &path);
+    assert_ne!(previewed.id, cancelled.id);
+    assert_eq!(
+        rig.counts(&previewed.id).duplicate,
+        0,
+        "cancel copies nothing"
+    );
+    let staged = rig.stage(&previewed, v1::DuplicatePolicy::Skip);
+    let committed = rig.commit(&staged);
+    let actions = rig.actions(&committed.id);
+    assert_eq!(actions.removable_copies.len(), 1);
+    assert_eq!(actions.removable_copies[0].kind, "threads");
+    rig.render_cleanly();
+    let removed = rig.remove(&committed, actions.removable_copies[0].clone());
+    assert!(!rig.actions(&removed.id).can_remove);
+    rig.render_cleanly();
+}
+
+#[gpui::test]
+fn codex_snapshot_over_the_item_cap_reports_the_skipped_summary_and_completes(
+    cx: &mut TestAppContext,
+) {
+    let mut rig = ImportRig::new(cx);
+    let temp = TempDir::new("import-codex");
+    let path = format!("{}/codex-snapshot", temp.path_str());
+    let entries: Vec<String> = (0..505)
+        .map(|i| snapshot_turn_entry(&format!("{path}/sessions#t{i}"), "hello codex"))
+        .collect();
+    rig.seed(ImportSourceKind::Codex, &path, "fp-codex", entries);
+
+    let previewed = rig.preview(ImportSourceKind::Codex, &path);
+    let (item_count, last_path) = rig.session.read_with(&rig.vcx, |s, _| {
+        let items = s.import_items(&previewed.id);
+        let last = items.last().map(|i| i.source_path.clone());
+        (items.len(), last.expect("items"))
+    });
+    assert_eq!(item_count, 501);
+    assert!(last_path.ends_with("#skipped:over_limit:5"), "{last_path}");
+    let counts = rig.counts(&previewed.id);
+    assert!(counts.hydrated);
+    assert_eq!(counts.total, 501);
+    assert_eq!(counts.new, 500);
+    assert_eq!(counts.skipped, 1);
+    assert_eq!(counts.over_limit_skipped, 5);
+    assert_eq!(counts.cap_summaries.len(), 1);
+    assert_eq!(counts.cap_summaries[0].reason, ImportCapReason::OverLimit);
+    assert_eq!(counts.cap_summaries[0].excess, 5);
+    assert!(rig.notice_visible(ImportSourceKind::Codex, &previewed.id));
+    rig.render_cleanly();
+
+    let staged = rig.stage(&previewed, v1::DuplicatePolicy::Skip);
+    rig.render_cleanly();
+    let committed = rig.commit(&staged);
+    let counts = rig.counts(&committed.id);
+    assert_eq!(counts.imported, 500);
+    assert_eq!(counts.skipped, 1);
+    let actions = rig.actions(&committed.id);
+    assert_eq!(actions.removable_copies.len(), 1);
+    rig.render_cleanly();
+    let removed = rig.remove(&committed, actions.removable_copies[0].clone());
+    assert!(!rig.actions(&removed.id).can_remove);
+    rig.render_cleanly();
+
+    let second_path = format!("{}/codex-second", temp.path_str());
+    rig.seed(
+        ImportSourceKind::Codex,
+        &second_path,
+        "fp-codex-2",
+        vec![
+            snapshot_turn_entry(&format!("{second_path}#a"), "one"),
+            snapshot_turn_entry(&format!("{second_path}#b"), "two"),
+        ],
+    );
+    let second = rig.preview(ImportSourceKind::Codex, &second_path);
+    assert_eq!(rig.counts(&second.id).new, 2);
+    let cancelled = rig.cancel(&second);
+    let actions = rig.actions(&cancelled.id);
+    assert!(!actions.can_stage && !actions.can_commit && !actions.can_cancel);
+    rig.render_cleanly();
 }
 
 #[test]
