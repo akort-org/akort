@@ -266,7 +266,10 @@ pub(super) fn spawn_request(
         role_key: role_key.to_owned(),
         stages_ref,
         route_ref: opt_ref(args, "route_ref")?,
-        wave_id: opt_str(args, "wave_id")?.map(str::to_owned),
+        wave_id: opt_str(args, "wave_id")?
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
         expected_wave_generation: opt_u64(args, "expected_wave_generation")?,
         stages,
         action: Some(kind.action()? as i32),
@@ -897,5 +900,38 @@ mod tests {
         ));
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn spawn_request_ignores_blank_wave_id_and_preserves_non_empty() {
+        let blank = obj(json!({
+            "owned_files": ["crates/courier/src/retry.rs"],
+            "task": "fix retry",
+            "wave_id": "   ",
+        }));
+        let req_blank = spawn_request(
+            tool(McpTool::Implement),
+            "implementer",
+            "lead-1".into(),
+            &blank,
+            None,
+        )
+        .expect("blank wave_id should parse");
+        assert_eq!(req_blank.wave_id, None);
+
+        let populated = obj(json!({
+            "owned_files": ["crates/courier/src/retry.rs"],
+            "task": "fix retry",
+            "wave_id": " wave-1 ",
+        }));
+        let req_populated = spawn_request(
+            tool(McpTool::Implement),
+            "implementer",
+            "lead-1".into(),
+            &populated,
+            None,
+        )
+        .expect("non-empty wave_id should parse");
+        assert_eq!(req_populated.wave_id.as_deref(), Some("wave-1"));
     }
 }

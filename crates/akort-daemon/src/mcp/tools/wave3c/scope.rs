@@ -310,6 +310,15 @@ fn lane_inspection_json(
             })
         })
         .collect();
+    let mut file_locks: Vec<&str> = state
+        .tables
+        .file_locks
+        .values()
+        .filter(|lock| lock.holder_lane_id == node_id)
+        .map(|lock| lock.canonical_path.as_str())
+        .collect();
+    file_locks.sort_unstable();
+    file_locks.dedup();
     json!({
         "node_id": node_id,
         "revision": node.revision,
@@ -349,6 +358,7 @@ fn lane_inspection_json(
             "resolved": resolved,
         },
         "stage_checks": stage_checks,
+        "file_locks": file_locks,
         "pr": plan_engine::lane_pr(state, node_id).map(|pr| json!({
             "pr_id": ref_id(&pr.r#ref),
             "head_sha": pr.head_sha,
@@ -1086,6 +1096,63 @@ pub(in crate::mcp::tools) mod tests {
                 "waived": false,
                 "expected_revision": 3,
             })
+        );
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plan_lane_inspect_surfaces_sorted_lane_file_locks() {
+        let (daemon, dir) = open_daemon("lane-inspect-file-locks");
+        daemon
+            .host(move |tx| {
+                tx.put(v1::FileLock {
+                    r#ref: Some(tx.make_ref("file_locks", "lock-z", 1)),
+                    repo_id: "repo-core".into(),
+                    canonical_path: "crates/courier/src/z.rs".into(),
+                    holder_lane_id: ids::NODE_LOCATION_STREAM.into(),
+                    ownership_version: 1,
+                    ..Default::default()
+                });
+                tx.put(v1::FileLock {
+                    r#ref: Some(tx.make_ref("file_locks", "lock-a", 1)),
+                    repo_id: "repo-core".into(),
+                    canonical_path: "crates/courier/src/a.rs".into(),
+                    holder_lane_id: ids::NODE_LOCATION_STREAM.into(),
+                    ownership_version: 1,
+                    ..Default::default()
+                });
+                tx.put(v1::FileLock {
+                    r#ref: Some(tx.make_ref("file_locks", "lock-other", 1)),
+                    repo_id: "repo-core".into(),
+                    canonical_path: "crates/courier/src/other.rs".into(),
+                    holder_lane_id: "other-lane".into(),
+                    ownership_version: 1,
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed file locks");
+
+        let payload = dispatch_mcp_tool(
+            &daemon,
+            &Actor::owner(),
+            McpTool::PlanManage,
+            Access::Full,
+            &json!({ "action": "lane_inspect", "node_id": ids::NODE_LOCATION_STREAM }),
+        )
+        .await
+        .expect("inspect");
+        assert_eq!(
+            payload["file_locks"],
+            json!([
+                "crates/courier/src/a.rs",
+                "crates/courier/src/z.rs",
+                "src/location/stream.rs"
+            ]),
+            "{payload}"
         );
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(dir);
