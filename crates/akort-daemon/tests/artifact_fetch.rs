@@ -851,3 +851,358 @@ async fn fetch_resolves_verify_manifest_from_configured_manifest_root_with_conta
 
     shutdown(daemon);
 }
+
+fn design_json() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "name": "Map",
+        "tokens": { "colors": { "brand": "#3366ff" } },
+        "artboards": [{
+            "id": "home", "name": "Home", "x": 0, "y": 0, "width": 400, "height": 800,
+            "children": [{ "type": "rect", "id": "hero", "width": 100, "height": 50, "fill": "$brand" }]
+        }]
+    }))
+    .expect("design json")
+}
+
+fn open_with_workspace(dir: &TestDir, repo: &std::path::Path) -> Arc<AkortDaemon> {
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    let resolver = akort_daemon::harness::workspace::WorkspaceResolver::new([(
+        "atlas-app+atlas-api".to_owned(),
+        repo.to_path_buf(),
+    )])
+    .expect("resolver");
+    AkortDaemon::open(
+        akort_daemon::DaemonConfig::new(&state_dir)
+            .with_clock(clock())
+            .with_atlas_seed()
+            .with_workspaces(Arc::new(resolver)),
+    )
+    .expect("open daemon")
+}
+
+async fn attach_and_read_gate(
+    daemon: &AkortDaemon,
+    node_id: &str,
+    source: v1::attach_design_request::Source,
+    digest: &str,
+) -> v1::DesignArtifact {
+    daemon
+        .plan_add_node(
+            ids::MISSION_LIVE,
+            "atlas-app",
+            v1::PlanNode {
+                id: node_id.into(),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                requires_pr: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("add node");
+    let attached = daemon
+        .submit(
+            &owner(),
+            v1::AttachDesignRequest {
+                meta: meta(node(node_id), 0),
+                source: Some(source),
+                content_digest: digest.into(),
+            },
+        )
+        .await
+        .expect("attach");
+    assert_accepted(&attached);
+    let gate_target =
+        akort_daemon::design::gate::canonical_design_gate_target(&node(node_id)).expect("target");
+    daemon
+        .read_design_gate(&owner(), gate_target)
+        .await
+        .expect("design gate")
+        .artifact
+        .expect("gate artifact")
+}
+
+fn design_fetch(artifact: &v1::DesignArtifact, mission: Option<&str>) -> v1::FetchArtifactRequest {
+    v1::FetchArtifactRequest {
+        target: Some(v1::Target {
+            mission_id: mission.map(str::to_owned),
+            ..local()
+        }),
+        artifact_id: artifact.r#ref.as_ref().expect("ref").id.clone(),
+        expected_sha256: artifact.content_digest.clone(),
+        offset: 0,
+    }
+}
+
+fn joined(chunks: &[v1::ArtifactChunk]) -> Vec<u8> {
+    chunks.iter().flat_map(|c| c.data.iter().copied()).collect()
+}
+
+#[tokio::test]
+async fn native_design_artifact_ref_fetches_its_attached_snapshot() {
+    let dir = TestDir::new("art-fetch-design");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("design")).expect("design dir");
+    let bytes = design_json();
+    let rel = "design/map.akort.design.json";
+    std::fs::write(repo.join(rel), &bytes).expect("design file");
+    let digest = sha256_hex(&bytes);
+    let daemon = open_with_workspace(&dir, &repo);
+
+    let artifact = attach_and_read_gate(
+        &daemon,
+        "f715-native",
+        v1::attach_design_request::Source::Path(rel.into()),
+        &digest,
+    )
+    .await;
+    assert_eq!(artifact.content_digest, digest);
+
+    let owner_chunks = collect_chunks(&daemon, &owner(), design_fetch(&artifact, None))
+        .await
+        .expect("owner fetch");
+    assert_eq!(joined(&owner_chunks), bytes);
+    assert_eq!(owner_chunks.last().expect("final").sha256, digest);
+
+    let live_agent = mint_agent(&daemon, ids::AGENT_EVENTS, "lead", ids::MISSION_LIVE).await;
+    let agent_chunks = collect_chunks(
+        &daemon,
+        &live_agent,
+        design_fetch(&artifact, Some(ids::MISSION_LIVE)),
+    )
+    .await
+    .expect("same-mission agent fetch");
+    assert_eq!(joined(&agent_chunks), bytes);
+
+    let search_agent =
+        mint_agent(&daemon, "agent-sr-root", "coordinator", ids::MISSION_SEARCH).await;
+    for mission in [None, Some(ids::MISSION_SEARCH), Some(ids::MISSION_LIVE)] {
+        let denied = collect_chunks(&daemon, &search_agent, design_fetch(&artifact, mission))
+            .await
+            .expect_err("cross-mission agent");
+        assert_eq!(denied.code(), Code::PermissionDenied, "mission {mission:?}");
+    }
+
+    let mut wrong = design_fetch(&artifact, None);
+    wrong.expected_sha256 = sha256_hex(b"other");
+    let mismatch = collect_chunks(&daemon, &owner(), wrong)
+        .await
+        .expect_err("expected_sha256 mismatch");
+    assert_eq!(mismatch.code(), Code::FailedPrecondition);
+
+    // Editing the workspace after attach never changes what the ref serves.
+    std::fs::write(repo.join(rel), b"{\"edited\":true}").expect("edit workspace");
+    let snapshot = collect_chunks(&daemon, &owner(), design_fetch(&artifact, None))
+        .await
+        .expect("snapshot survives workspace edit");
+    assert_eq!(joined(&snapshot), bytes);
+
+    let blob = dir.path().join("state/artifacts/sha256").join(&digest);
+    std::fs::write(&blob, b"tampered").expect("tamper blob");
+    let tampered = collect_chunks(&daemon, &owner(), design_fetch(&artifact, None))
+        .await
+        .expect_err("tampered blob");
+    assert_eq!(tampered.code(), Code::DataLoss);
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn native_design_artifact_survives_restart() {
+    let dir = TestDir::new("art-fetch-design-restart");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("design")).expect("design dir");
+    let bytes = design_json();
+    let rel = "design/map.akort.design.json";
+    std::fs::write(repo.join(rel), &bytes).expect("design file");
+    let digest = sha256_hex(&bytes);
+    let daemon = open_with_workspace(&dir, &repo);
+    let artifact = attach_and_read_gate(
+        &daemon,
+        "f715-restart",
+        v1::attach_design_request::Source::Path(rel.into()),
+        &digest,
+    )
+    .await;
+    daemon.shutdown();
+    drop(daemon);
+
+    let reopened = open_with_workspace(&dir, &repo);
+    let chunks = collect_chunks(&reopened, &owner(), design_fetch(&artifact, None))
+        .await
+        .expect("fetch after restart");
+    assert_eq!(joined(&chunks), bytes);
+    reopened.shutdown();
+}
+
+#[tokio::test]
+async fn external_design_ref_never_resolves_to_fetchable_bytes() {
+    let (_dir, daemon) = seeded("art-fetch-design-external");
+    let digest = sha256_hex(b"figma file");
+    let artifact = attach_and_read_gate(
+        &daemon,
+        "f715-external",
+        v1::attach_design_request::Source::ExternalRef("figma://file/abc".into()),
+        &digest,
+    )
+    .await;
+    assert!(matches!(
+        artifact.source,
+        Some(v1::design_artifact::Source::ExternalRef(_))
+    ));
+    let missing = collect_chunks(&daemon, &owner(), design_fetch(&artifact, None))
+        .await
+        .expect_err("external ref");
+    assert_eq!(missing.code(), Code::NotFound);
+    daemon.shutdown();
+}
+
+async fn read_gate_artifact(daemon: &AkortDaemon, node_id: &str) -> v1::DesignArtifact {
+    let gate_target =
+        akort_daemon::design::gate::canonical_design_gate_target(&node(node_id)).expect("target");
+    daemon
+        .read_design_gate(&owner(), gate_target)
+        .await
+        .expect("design gate")
+        .artifact
+        .expect("gate artifact")
+}
+
+fn reviewed(daemon: &AkortDaemon, node_id: &str) -> u64 {
+    daemon.read(|s| {
+        s.get::<v1::PlanNode>(node_id)
+            .map(|n| n.structural_revision)
+            .expect("node")
+    })
+}
+
+async fn decide(daemon: &AkortDaemon, node_id: &str, approve: bool, rev: u64, digest: &str) {
+    let meta = meta(node(node_id), reviewed(daemon, node_id));
+    let receipt = if approve {
+        daemon
+            .submit(
+                &owner(),
+                v1::ApproveDesignRequest {
+                    meta,
+                    artifact_revision: rev,
+                    content_digest: digest.into(),
+                },
+            )
+            .await
+    } else {
+        daemon
+            .submit(
+                &owner(),
+                v1::ReviseDesignRequest {
+                    meta,
+                    artifact_revision: rev,
+                    feedback: "rework".into(),
+                },
+            )
+            .await
+    };
+    assert_accepted(&receipt.expect("decide"));
+}
+
+async fn assert_fetches(daemon: &AkortDaemon, node_id: &str, rev: u64, bytes: &[u8]) {
+    let artifact = read_gate_artifact(daemon, node_id).await;
+    assert_eq!(
+        artifact.r#ref.as_ref().map(|r| r.id.clone()),
+        Some(format!("{node_id}@{rev}"))
+    );
+    let chunks = collect_chunks(daemon, &owner(), design_fetch(&artifact, None))
+        .await
+        .unwrap_or_else(|status| panic!("fetch {node_id}@{rev}: {status:?}"));
+    assert_eq!(joined(&chunks), bytes);
+}
+
+#[tokio::test]
+async fn carried_design_revisions_fetch_the_attached_snapshot() {
+    let dir = TestDir::new("art-fetch-design-carry");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("design")).expect("design dir");
+    let bytes = design_json();
+    let rel = "design/map.akort.design.json";
+    std::fs::write(repo.join(rel), &bytes).expect("design file");
+    let digest = sha256_hex(&bytes);
+    let daemon = open_with_workspace(&dir, &repo);
+    let source = || v1::attach_design_request::Source::Path(rel.into());
+
+    // Attach(1) -> Approve(1, in place) -> Revise(2) -> Approve(3).
+    attach_and_read_gate(&daemon, "f715-approve", source(), &digest).await;
+    decide(&daemon, "f715-approve", true, 1, &digest).await;
+    assert_fetches(&daemon, "f715-approve", 1, &bytes).await;
+    decide(&daemon, "f715-approve", false, 1, &digest).await;
+    assert_fetches(&daemon, "f715-approve", 2, &bytes).await;
+    decide(&daemon, "f715-approve", true, 2, &digest).await;
+    assert_fetches(&daemon, "f715-approve", 3, &bytes).await;
+
+    // Attach(1) -> Revise(1, in place) -> Approve(2).
+    attach_and_read_gate(&daemon, "f715-revise", source(), &digest).await;
+    decide(&daemon, "f715-revise", false, 1, &digest).await;
+    decide(&daemon, "f715-revise", true, 1, &digest).await;
+    assert_fetches(&daemon, "f715-revise", 2, &bytes).await;
+
+    // Attach(1) -> Waive(2) -> Revise(3) revokes the waiver and carries the native artifact.
+    attach_and_read_gate(&daemon, "f715-waive", source(), &digest).await;
+    let waived = daemon
+        .submit(
+            &owner(),
+            v1::WaiveDesignGateRequest {
+                meta: meta(node("f715-waive"), reviewed(&daemon, "f715-waive")),
+                reason: "hotfix".into(),
+            },
+        )
+        .await
+        .expect("waive");
+    assert_accepted(&waived);
+    decide(&daemon, "f715-waive", false, 2, &digest).await;
+    assert_fetches(&daemon, "f715-waive", 3, &bytes).await;
+
+    // Carried rows point at the immutable snapshot, across workspace edits and restart.
+    std::fs::write(repo.join(rel), b"{\"edited\":true}").expect("edit workspace");
+    daemon.shutdown();
+    drop(daemon);
+    let reopened = open_with_workspace(&dir, &repo);
+    assert_fetches(&reopened, "f715-approve", 3, &bytes).await;
+    assert_fetches(&reopened, "f715-revise", 2, &bytes).await;
+    assert_fetches(&reopened, "f715-waive", 3, &bytes).await;
+    reopened.shutdown();
+}
+
+#[tokio::test]
+async fn design_artifact_authz_ignores_node_ids_that_collide_with_principals() {
+    let dir = TestDir::new("art-fetch-design-collide");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("design")).expect("design dir");
+    let bytes = design_json();
+    let rel = "design/map.akort.design.json";
+    std::fs::write(repo.join(rel), &bytes).expect("design file");
+    let digest = sha256_hex(&bytes);
+    let daemon = open_with_workspace(&dir, &repo);
+    let search_agent_id = "agent-sr-root";
+
+    let live_agent = mint_agent(&daemon, ids::AGENT_EVENTS, "lead", ids::MISSION_LIVE).await;
+    let search_agent =
+        mint_agent(&daemon, search_agent_id, "coordinator", ids::MISSION_SEARCH).await;
+    for node_id in [search_agent_id, "owner", "host"] {
+        let artifact = attach_and_read_gate(
+            &daemon,
+            node_id,
+            v1::attach_design_request::Source::Path(rel.into()),
+            &digest,
+        )
+        .await;
+        for reader in [&owner(), &live_agent] {
+            let chunks = collect_chunks(&daemon, reader, design_fetch(&artifact, None))
+                .await
+                .unwrap_or_else(|status| panic!("{node_id}: {status:?}"));
+            assert_eq!(joined(&chunks), bytes, "{node_id}");
+        }
+        let denied = collect_chunks(&daemon, &search_agent, design_fetch(&artifact, None))
+            .await
+            .expect_err("Mission B agent must not read Mission A's design");
+        assert_eq!(denied.code(), Code::PermissionDenied, "{node_id}");
+    }
+    daemon.shutdown();
+}

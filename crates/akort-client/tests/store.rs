@@ -1710,6 +1710,52 @@ mod wave4 {
     }
 
     #[tokio::test]
+    async fn wave4_lane_inspection_without_adoption_evicts_the_cached_adopter() {
+        let (client, state) = mock_with_state();
+        let adoption = v1::PlanAdoption {
+            node_id: NODE_MAP_VIEW.into(),
+            agent_id: AGENT_MAP_VIEW.into(),
+            adopted_at_sha: "b".repeat(40),
+            ..Default::default()
+        };
+        let inspect = |adoption: Option<v1::PlanAdoption>| {
+            state.responses.lock().lane_inspect = Some(Ok(v1::LaneInspection {
+                target: Some(target()),
+                adoption,
+                ..Default::default()
+            }));
+        };
+        let store = AkortStore::new(client, scope());
+
+        inspect(Some(adoption.clone()));
+        store.lane_inspection(NODE_MAP_VIEW).await.unwrap();
+        assert_eq!(
+            store.snapshot().plan_adoption(NODE_MAP_VIEW),
+            Some(&adoption)
+        );
+
+        inspect(None);
+        store.lane_inspection(NODE_MAP_VIEW).await.unwrap();
+        let s = store.snapshot();
+        assert_eq!(s.plan_adoption(NODE_MAP_VIEW), None);
+        assert!(s.plan_adoptions.is_empty());
+        assert!(s.adoptions_for_agent(AGENT_MAP_VIEW).is_empty());
+
+        let readopted = v1::PlanAdoption {
+            agent_id: AGENT_LOCATION_STREAM.into(),
+            ..adoption
+        };
+        inspect(Some(readopted.clone()));
+        store.lane_inspection(NODE_MAP_VIEW).await.unwrap();
+        assert_eq!(
+            store.snapshot().live_plan_adoptions(),
+            vec![&readopted],
+            "a later adoption is cached again"
+        );
+        store.close();
+    }
+
+    #[tokio::test]
     async fn wave4_adopt_plan_tree_and_design_round_trip() {
         let (client, state) = mock_with_state();
         let artifact = design_artifact(NODE_MAP_VIEW, "art-1", 2);

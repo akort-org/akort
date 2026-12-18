@@ -278,6 +278,70 @@ pub async fn fetch_artifact_with_verify_config(
     Ok(Box::pin(stream))
 }
 
+/// Durably writes an immutable content-addressed `$STATE_DIR/artifacts/sha256/<hex>` blob and returns `<hex>`.
+#[cfg(unix)]
+pub(crate) fn store_artifact_blob(state_dir: &Path, bytes: &[u8]) -> std::io::Result<String> {
+    use std::io::Write;
+
+    use rustix::fs::{Mode, OFlags, fsync, mkdirat, openat, renameat, unlinkat};
+
+    if state_dir.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            ErrorKind::NotFound,
+            "artifact store unavailable",
+        ));
+    }
+    if bytes.len() as u64 > MAX_FETCH_ARTIFACT_BYTES {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "artifact exceeds maximum fetch size",
+        ));
+    }
+    let hex = hex::encode(Sha256::digest(bytes));
+    let mut dir = open_root_nofollow_from(rustix::fs::CWD, state_dir).map_err(|status| {
+        std::io::Error::new(ErrorKind::PermissionDenied, status.message().to_owned())
+    })?;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for segment in ["artifacts", "sha256"] {
+        match mkdirat(&dir, segment, Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(err) => return Err(err.into()),
+        }
+        dir = openat(&dir, segment, dir_flags, Mode::empty()).map_err(|err| match err {
+            rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "artifact store symlink or non-directory refused",
+            ),
+            other => other.into(),
+        })?;
+    }
+    let mut nonce = [0u8; 16];
+    rand::TryRngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut nonce)
+        .map_err(|err| std::io::Error::other(format!("os csprng failed: {err}")))?;
+    let temp = format!(".tmp-{}-{}", std::process::id(), hex::encode(nonce));
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = openat(&dir, temp.as_str(), flags, Mode::from_raw_mode(0o600))?;
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::from(fd);
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        renameat(&dir, temp.as_str(), &dir, hex.as_str())?;
+        Ok(fsync(&dir)?)
+    })();
+    if written.is_err() {
+        let _ = unlinkat(&dir, temp.as_str(), rustix::fs::AtFlags::empty());
+    }
+    written.map(|()| hex)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn store_artifact_blob(_state_dir: &Path, _bytes: &[u8]) -> std::io::Result<String> {
+    Err(std::io::Error::new(
+        ErrorKind::Unsupported,
+        "disk-backed artifact writes require OS handle containment on this platform",
+    ))
+}
+
 /// Walks `store_root` component-by-component using `O_NOFOLLOW | O_DIRECTORY` without any
 /// pre-check `symlink_metadata` or `canonicalize`. Supports both absolute paths (from `/`) and
 /// relative paths (from `base`, e.g. `AT_FDCWD` when `akortd` runs with a relative `--state-dir`),
@@ -423,7 +487,9 @@ mod tests {
     use sha2::{Digest, Sha256};
     use tonic::Code;
 
-    use super::{open_root_nofollow_from, read_store_blob_from};
+    use super::{
+        open_root_nofollow_from, read_store_blob, read_store_blob_from, store_artifact_blob,
+    };
     use crate::harness::session_store::test_support::TempDir;
 
     #[test]
@@ -476,5 +542,49 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(sym_err.code(), Code::PermissionDenied);
+    }
+
+    #[test]
+    fn store_blob_round_trips_and_rewrites_identical_content() {
+        let state = TempDir::new("artifact-store-write");
+        let payload = b"design snapshot".to_vec();
+        let hex = store_artifact_blob(&state.0, &payload).expect("first write");
+        assert_eq!(
+            store_artifact_blob(&state.0, &payload).expect("same content"),
+            hex
+        );
+        let read = read_store_blob(&state.0, &["artifacts", "sha256"], &hex).expect("read back");
+        assert_eq!(read, payload);
+        let leftovers = std::fs::read_dir(state.0.join("artifacts/sha256"))
+            .expect("store dir")
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+            })
+            .count();
+        assert_eq!(leftovers, 0, "no temp files survive a successful write");
+    }
+
+    #[test]
+    fn store_blob_refuses_a_symlinked_store_without_writing_through_it() {
+        let state = TempDir::new("artifact-store-symlink");
+        let outside = TempDir::new("artifact-store-outside");
+        std::os::unix::fs::symlink(&outside.0, state.0.join("artifacts")).expect("symlink");
+        let err = store_artifact_blob(&state.0, b"payload").expect_err("symlinked store");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            !outside.0.join("sha256").exists(),
+            "nothing may be created inside the symlink target"
+        );
+        assert_eq!(std::fs::read_dir(&outside.0).expect("outside").count(), 0);
+    }
+
+    #[test]
+    fn store_blob_rejects_an_empty_state_dir_without_touching_cwd() {
+        let before = Path::new("artifacts").exists();
+        let err = store_artifact_blob(Path::new(""), b"payload").expect_err("empty state dir");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(Path::new("artifacts").exists(), before);
     }
 }

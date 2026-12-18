@@ -776,6 +776,16 @@ fn decide_rev(
     {
         write_native_binding(tx, &meta.mission_id, node_id, next_rev, native_binding)?;
     }
+    if kind == "akort_design" {
+        carry_design_snapshot(
+            tx,
+            &meta.mission_id,
+            node_id,
+            source_rev_u64,
+            next_rev,
+            &digest,
+        )?;
+    }
     bind(
         tx,
         node_id,
@@ -1279,6 +1289,7 @@ pub(crate) async fn admit_attach_design(
             let rel_path = rel_path.clone();
             let expected_digest = request.content_digest.clone();
             let root_for_read = root.clone();
+            let state_dir = daemon.state_dir().to_path_buf();
             let verified = tokio::task::spawn_blocking(move || {
                 let bytes = read_artifact(&root_for_read, &rel_path).map_err(|err| match err {
                     ArtifactPathError::NotFound => not_found(),
@@ -1288,6 +1299,8 @@ pub(crate) async fn admit_attach_design(
                 if artifact_sha256(&bytes) != expected_digest {
                     return Err(revision_conflict(0));
                 }
+                crate::artifacts::store_artifact_blob(&state_dir, &bytes)
+                    .map_err(|_| unsupported())?;
                 Ok(VerifiedDesign::Local {
                     project_id,
                     root: root_for_read,
@@ -1311,6 +1324,7 @@ pub(crate) fn attach_design_command(
     let (node_id, meta) = command_node_and_mission(tx, &request.meta)?;
     let verified = admitted.result?;
     let mut local_binding: Option<NativeBindingMeta> = None;
+    let mut snapshot_bytes: Option<u64> = None;
     if let VerifiedDesign::Local {
         project_id,
         root,
@@ -1348,6 +1362,7 @@ pub(crate) fn attach_design_command(
             if artifact_sha256(&bytes) != request.content_digest {
                 return Err(revision_conflict(0));
             }
+            snapshot_bytes = Some(bytes.len() as u64);
         }
         local_binding = Some(NativeBindingMeta {
             project_id,
@@ -1367,11 +1382,76 @@ pub(crate) fn attach_design_command(
     if let Some(binding) = local_binding.as_ref() {
         write_native_binding(tx, &meta.mission_id, &node_id, rev, binding)?;
     }
+    if let Some(size_bytes) = snapshot_bytes {
+        register_design_snapshot(
+            tx,
+            &meta.mission_id,
+            &node_id,
+            rev,
+            &request.content_digest,
+            size_bytes,
+        );
+    }
     Ok(Accepted::completed(
         rev,
         Some(tx.make_ref("design_artifacts", &format!("{node_id}@{rev}"), rev)),
     ))
 }
+
+/// Backs the returned `design_artifacts` ref with an `Artifact` row over the blob admission snapshotted.
+fn register_design_snapshot(
+    tx: &mut Tx,
+    mission_id: &str,
+    node_id: &str,
+    rev: u64,
+    digest: &str,
+    size_bytes: u64,
+) {
+    let artifact_id = format!("{node_id}@{rev}");
+    tx.put(v1::Artifact {
+        r#ref: Some(tx.make_ref("artifacts", &artifact_id, rev)),
+        source_revision: format!("design:{artifact_id}"),
+        digest: format!("sha256:{digest}"),
+        media_type: DESIGN_MEDIA_TYPE.to_owned(),
+        size_bytes,
+        author_id: design_snapshot_author(mission_id),
+    });
+}
+
+/// `mission:` resolves unambiguously in authz; a bare node id could collide with an agent id, `owner` or `host`.
+fn design_snapshot_author(mission_id: &str) -> String {
+    format!("mission:{mission_id}")
+}
+
+/// Re-registers `source_rev`'s snapshot under `next_rev`; attachments that predate snapshots have no row to carry.
+fn carry_design_snapshot(
+    tx: &mut Tx,
+    mission_id: &str,
+    node_id: &str,
+    source_rev: u64,
+    next_rev: u64,
+    digest: &str,
+) -> Result<(), Rejection> {
+    let Some(source) = tx
+        .get::<v1::Artifact>(&format!("{node_id}@{source_rev}"))
+        .map(|artifact| {
+            (
+                artifact.digest.clone(),
+                artifact.size_bytes,
+                artifact.author_id.clone(),
+            )
+        })
+    else {
+        return Ok(());
+    };
+    if source.0 != format!("sha256:{digest}") || source.2 != design_snapshot_author(mission_id) {
+        return Err(revision_conflict(source_rev));
+    }
+    register_design_snapshot(tx, mission_id, node_id, next_rev, digest, source.1);
+    Ok(())
+}
+
+const DESIGN_MEDIA_TYPE: &str = "application/vnd.akort.design+json";
 
 pub(crate) fn approve_design_command(tx: &mut Tx, request: &v1::ApproveDesignRequest) -> Decision {
     let (node_id, _) = command_node_and_mission(tx, &request.meta)?;

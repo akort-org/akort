@@ -18,12 +18,14 @@ mod agent;
 pub use agent::{
     AgentAction, AgentPresentation, AgentRouteView, AgentTarget, GRID_PIN_LIMIT_ERROR,
     HandoffContextMode, HandoffTiming, MAX_GRID_PINS, MenuAnchor, OperationalStopKind,
-    PinGridOutcome, ReceiptOutcome, StagedHandoff, apply_receipt_outcome, classify_receipt,
-    clear_thread_draft_if_unchanged, close_inline_interest_pair, close_thread_interest_pair,
-    default_context_mode, format_receipt_issue, is_watcher_paused, open_inline_interest_pair,
+    PinGridOutcome, ReceiptOutcome, StagedHandoff, apply_receipt_outcome,
+    build_design_artifact_target, classify_receipt, clear_thread_draft_if_unchanged,
+    close_inline_interest_pair, close_thread_interest_pair, default_context_mode,
+    design_node_mission_id, format_receipt_issue, is_watcher_paused, open_inline_interest_pair,
     open_thread_interest_pair, operational_stop_kind, pin_or_toggle_grid_agent,
-    resolve_agent_route_view, thread_interests_live, to_proto_apply_timing,
-    to_proto_context_policy,
+    resolve_agent_route_view, sorted_account_sources, sorted_import_manifests,
+    sorted_model_approval_policies, sorted_thread_read_grants, thread_interests_live,
+    to_proto_apply_timing, to_proto_context_policy, transcript_attachments_for_thread,
 };
 
 use crate::theme::AgentState;
@@ -2806,6 +2808,570 @@ fn apply_quote_for_mission(
     }
 }
 
+/// Wave 4 seam: Wave 4 rows are not streamed as row deltas, so each mutation refreshes its collection on success.
+impl DesktopSession {
+    // ---- Wave 4 selectors ------------------------------------------------
+
+    pub fn model_approval_policy(
+        &self,
+        role_key: &str,
+        model_key: &str,
+    ) -> Option<&v1::ModelApprovalPolicy> {
+        self.snapshot
+            .model_approval_policies
+            .get(&(role_key.to_owned(), model_key.to_owned()))
+    }
+
+    pub fn model_approval_policies(&self) -> Vec<&v1::ModelApprovalPolicy> {
+        sorted_model_approval_policies(&self.snapshot)
+    }
+
+    pub fn open_model_approvals(&self) -> Vec<(&v1::OwnerRequest, &v1::ModelApprovalBody)> {
+        self.snapshot.open_model_approvals()
+    }
+
+    pub fn open_browser_origin_approvals(
+        &self,
+    ) -> Vec<(&v1::OwnerRequest, &v1::BrowserOriginApprovalBody)> {
+        self.snapshot.open_browser_origin_approvals()
+    }
+
+    pub fn needs_you_kind(req: &v1::OwnerRequest) -> akort_client::NeedsYouKind {
+        StoreSnapshot::needs_you_kind(req)
+    }
+
+    pub fn tab_bindings_for_mission(&self, mission_id: &str) -> Vec<&v1::BrowserTabBinding> {
+        self.snapshot.tab_bindings_for_mission(mission_id)
+    }
+
+    pub fn tab_bindings_for_actor(&self, actor_id: &str) -> Vec<&v1::BrowserTabBinding> {
+        self.snapshot.tab_bindings_for_actor(actor_id)
+    }
+
+    pub fn design_gate(&self, node_id: &str) -> Option<&v1::DesignGate> {
+        self.snapshot.design_gate(node_id)
+    }
+
+    pub fn design_artifact(&self, artifact_id: &str) -> Option<&v1::DesignArtifact> {
+        self.snapshot.design_artifact(artifact_id)
+    }
+
+    pub fn design_artifacts_for_node(&self, node_id: &str) -> Vec<&v1::DesignArtifact> {
+        self.snapshot.design_artifacts_for_node(node_id)
+    }
+
+    pub fn plan_adoption(&self, node_id: &str) -> Option<&v1::PlanAdoption> {
+        self.snapshot.plan_adoption(node_id)
+    }
+
+    pub fn plan_adoptions(&self) -> Vec<&v1::PlanAdoption> {
+        self.snapshot.live_plan_adoptions()
+    }
+
+    pub fn adoptions_for_agent(&self, agent_id: &str) -> Vec<&v1::PlanAdoption> {
+        self.snapshot.adoptions_for_agent(agent_id)
+    }
+
+    pub fn thread_read_grants(&self) -> Vec<&v1::ThreadReadGrant> {
+        sorted_thread_read_grants(&self.snapshot)
+    }
+
+    pub fn active_thread_read_grants(&self, thread_id: &str) -> Vec<&v1::ThreadReadGrant> {
+        self.snapshot.active_thread_read_grants(thread_id)
+    }
+
+    pub fn thread_read_grants_for_grantee(&self, grantee_id: &str) -> Vec<&v1::ThreadReadGrant> {
+        self.snapshot.thread_read_grants_for_grantee(grantee_id)
+    }
+
+    pub fn account_sources(&self) -> Vec<&v1::AccountSource> {
+        sorted_account_sources(&self.snapshot)
+    }
+
+    pub fn account_sources_for_harness(&self, harness_key: &str) -> Vec<&v1::AccountSource> {
+        self.snapshot.account_sources_for_harness(harness_key)
+    }
+
+    pub fn account_source_status(
+        &self,
+        source_id: &str,
+    ) -> Option<akort_client::AccountSourceStatus<'_>> {
+        self.snapshot.account_source_status(source_id)
+    }
+
+    pub fn import_manifests(&self) -> Vec<&v1::ImportManifest> {
+        sorted_import_manifests(&self.snapshot)
+    }
+
+    pub fn import_manifest(&self, manifest_id: &str) -> Option<&v1::ImportManifest> {
+        self.snapshot.import_manifests.get(manifest_id)
+    }
+
+    pub fn import_items(&self, manifest_id: &str) -> Vec<&v1::ImportItem> {
+        self.snapshot.import_items_for_manifest(manifest_id)
+    }
+
+    pub fn update_status(&self) -> Option<&v1::UpdateStatus> {
+        self.snapshot.update_status()
+    }
+
+    pub fn update_phase(&self) -> Option<v1::UpdatePhase> {
+        self.snapshot.update_phase()
+    }
+
+    pub fn has_available_update(&self) -> bool {
+        self.snapshot.has_available_update()
+    }
+
+    pub fn has_staged_update(&self) -> bool {
+        self.snapshot.has_staged_update()
+    }
+
+    pub fn pr_guide(&self, pr_id: &str) -> Vec<&v1::GuideEntry> {
+        self.snapshot.pr_guide(pr_id)
+    }
+
+    pub fn is_pr_guide_stale(&self, pr_id: &str) -> bool {
+        self.snapshot.is_pr_guide_stale(pr_id)
+    }
+
+    pub fn transcript_items_for_thread(&self, thread_id: &str) -> Vec<&v1::TranscriptItem> {
+        self.snapshot.thread_transcript(thread_id)
+    }
+
+    pub fn transcript_attachments_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Vec<(&v1::TranscriptItem, &v1::Attachment)> {
+        transcript_attachments_for_thread(&self.snapshot, thread_id)
+    }
+
+    // ---- Wave 4 model approvals & browser bridge -------------------------
+
+    pub fn refresh_model_approval_policy(
+        &mut self,
+        role_key: &str,
+        model_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self.store.model_approval_policy(role_key, model_key);
+        self.run("refresh model approval policy", rpc, cx, |_, _, _| {});
+    }
+
+    pub fn set_model_approval_policy(
+        &mut self,
+        policy: v1::ModelApprovalPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        let (role_key, model_key) = (policy.role_key.clone(), policy.model_key.clone());
+        let rpc = self.store.set_model_approval_policy(policy);
+        self.run_receipt("model approval policy", rpc, cx, move |s, _, cx| {
+            s.refresh_model_approval_policy(&role_key, &model_key, cx)
+        });
+    }
+
+    pub fn approve_model(
+        &mut self,
+        request_id: &str,
+        binding: v1::ModelApprovalBinding,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self.store.approve_model(request_id, binding);
+        self.run_receipt("approve model", rpc, cx, |_, _, _| {});
+    }
+
+    pub fn deny_model(&mut self, request_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.deny_model(request_id);
+        self.run_receipt("deny model", rpc, cx, |_, _, _| {});
+    }
+
+    pub fn answer_browser_origin_approval(
+        &mut self,
+        request_id: &str,
+        decision: v1::ApprovalDecision,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self
+            .store
+            .answer_browser_origin_approval(request_id, decision);
+        self.run_receipt("browser origin approval", rpc, cx, |_, _, _| {});
+    }
+
+    pub fn refresh_tab_bindings(&mut self, cx: &mut Context<Self>) {
+        let rpc = self.store.refresh_tab_bindings();
+        self.run("refresh tab bindings", rpc, cx, |_, _, _| {});
+    }
+
+    pub fn bind_tab(&mut self, binding: v1::BrowserTabBinding, cx: &mut Context<Self>) {
+        let rpc = self.store.bind_tab(binding);
+        self.run_receipt("bind tab", rpc, cx, |s, _, cx| s.refresh_tab_bindings(cx));
+    }
+
+    pub fn unbind_tab(&mut self, binding_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.unbind_tab(binding_id);
+        self.run_receipt("unbind tab", rpc, cx, |s, _, cx| s.refresh_tab_bindings(cx));
+    }
+
+    pub fn revoke_bridge_token(&mut self, token_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.revoke_bridge_token(token_id);
+        self.run_receipt("revoke bridge token", rpc, cx, |s, _, cx| {
+            s.refresh_tab_bindings(cx)
+        });
+    }
+
+    // ---- Wave 4 design gate & inspector ----------------------------------
+
+    pub fn refresh_design_gate(&mut self, node_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.design_gate(node_id);
+        self.run("refresh design gate", rpc, cx, |_, _, _| {});
+    }
+
+    /// Streams artifact bytes for a view to consume; bytes never enter the snapshot.
+    pub fn fetch_artifact(
+        &self,
+        target: v1::Target,
+        artifact_id: &str,
+        expected_sha256: &str,
+    ) -> Rpc<akort_client::ArtifactStream> {
+        self.store
+            .fetch_artifact(target, artifact_id, expected_sha256, 0)
+    }
+
+    pub fn fetch_design_artifact(
+        &self,
+        node_id: &str,
+        artifact_id: &str,
+        expected_sha256: &str,
+    ) -> Rpc<akort_client::ArtifactStream> {
+        let target = build_design_artifact_target(
+            &self.snapshot,
+            &self.store.scope().environment_id,
+            &self.active_mission_id,
+            node_id,
+        );
+        self.fetch_artifact(target, artifact_id, expected_sha256)
+    }
+
+    fn run_design_receipt(
+        &mut self,
+        label: &'static str,
+        node_id: &str,
+        rpc: Rpc<v1::Receipt>,
+        cx: &mut Context<Self>,
+    ) {
+        let node_id = node_id.to_owned();
+        self.run_receipt(label, rpc, cx, move |s, _, cx| {
+            s.refresh_design_gate(&node_id, cx)
+        });
+    }
+
+    pub fn attach_design_path(
+        &mut self,
+        node_id: &str,
+        path: &str,
+        content_digest: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self.store.attach_design_path(node_id, path, content_digest);
+        self.run_design_receipt("attach design", node_id, rpc, cx);
+    }
+
+    pub fn attach_design_external(
+        &mut self,
+        node_id: &str,
+        external_ref: &str,
+        content_digest: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self
+            .store
+            .attach_design_external(node_id, external_ref, content_digest);
+        self.run_design_receipt("attach design", node_id, rpc, cx);
+    }
+
+    pub fn approve_design(
+        &mut self,
+        node_id: &str,
+        reviewed_structural_revision: u64,
+        artifact_revision: u64,
+        content_digest: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self.store.approve_design(
+            node_id,
+            reviewed_structural_revision,
+            artifact_revision,
+            content_digest,
+        );
+        self.run_design_receipt("approve design", node_id, rpc, cx);
+    }
+
+    pub fn revise_design(
+        &mut self,
+        node_id: &str,
+        reviewed_structural_revision: u64,
+        artifact_revision: u64,
+        feedback: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self.store.revise_design(
+            node_id,
+            reviewed_structural_revision,
+            artifact_revision,
+            feedback,
+        );
+        self.run_design_receipt("revise design", node_id, rpc, cx);
+    }
+
+    pub fn waive_design(
+        &mut self,
+        node_id: &str,
+        reviewed_structural_revision: u64,
+        reason: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self
+            .store
+            .waive_design_gate(node_id, reviewed_structural_revision, reason);
+        self.run_design_receipt("waive design gate", node_id, rpc, cx);
+    }
+
+    /// The daemon revokes a waiver through `ReviseDesign` aimed at the waiver's revision.
+    pub fn revoke_design_waiver(
+        &mut self,
+        node_id: &str,
+        reviewed_structural_revision: u64,
+        waiver_revision: u64,
+        reason: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self.store.revise_design(
+            node_id,
+            reviewed_structural_revision,
+            waiver_revision,
+            reason,
+        );
+        self.run_design_receipt("revoke design waiver", node_id, rpc, cx);
+    }
+
+    // ---- Wave 4 adoption & cross-read ------------------------------------
+
+    pub fn refresh_lane_inspection(&mut self, node_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.lane_inspection(node_id);
+        self.run("refresh lane inspection", rpc, cx, |_, _, _| {});
+    }
+
+    pub fn adopt_agent(&mut self, node_id: &str, agent_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.adopt_agent(node_id, agent_id);
+        let node_id = node_id.to_owned();
+        self.run_receipt("adopt agent", rpc, cx, move |s, _, cx| {
+            s.refresh_lane_inspection(&node_id, cx)
+        });
+    }
+
+    pub fn refresh_thread_read_grants(&mut self, cx: &mut Context<Self>) {
+        let rpc = self.store.refresh_thread_read_grants();
+        self.run("refresh thread read grants", rpc, cx, |_, _, _| {});
+    }
+
+    pub fn create_thread_read_grant(
+        &mut self,
+        thread_id: &str,
+        grantee_id: &str,
+        grantee_kind: v1::ThreadReadGranteeKind,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self
+            .store
+            .create_thread_read_grant(thread_id, grantee_id, grantee_kind);
+        self.run_receipt("grant thread read", rpc, cx, |s, _, cx| {
+            s.refresh_thread_read_grants(cx)
+        });
+    }
+
+    pub fn revoke_thread_read_grant(&mut self, grant_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.revoke_thread_read_grant(grant_id);
+        self.run_receipt("revoke thread read", rpc, cx, |s, _, cx| {
+            s.refresh_thread_read_grants(cx)
+        });
+    }
+
+    // ---- Wave 4 account sources ------------------------------------------
+
+    pub fn refresh_account_sources(&mut self, cx: &mut Context<Self>) {
+        let rpc = self.store.refresh_account_sources();
+        self.run("refresh account sources", rpc, cx, |_, _, _| {});
+    }
+
+    fn run_account_source_receipt(
+        &mut self,
+        label: &'static str,
+        rpc: Rpc<v1::Receipt>,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_receipt(label, rpc, cx, |s, _, cx| s.refresh_account_sources(cx));
+    }
+
+    pub fn add_account_source(&mut self, source: v1::AccountSource, cx: &mut Context<Self>) {
+        let rpc = self.store.add_account_source(source);
+        self.run_account_source_receipt("add account source", rpc, cx);
+    }
+
+    pub fn update_account_source(&mut self, source: v1::AccountSource, cx: &mut Context<Self>) {
+        let rpc = self.store.update_account_source(source);
+        self.run_account_source_receipt("update account source", rpc, cx);
+    }
+
+    pub fn remove_account_source(&mut self, source_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.remove_account_source(source_id);
+        self.run_account_source_receipt("remove account source", rpc, cx);
+    }
+
+    pub fn reorder_account_sources(
+        &mut self,
+        harness_key: &str,
+        source_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self.store.reorder_account_sources(harness_key, source_ids);
+        self.run_account_source_receipt("reorder account sources", rpc, cx);
+    }
+
+    // ---- Wave 4 import pipeline ------------------------------------------
+
+    pub fn refresh_imports(&mut self, cx: &mut Context<Self>) {
+        let rpc = self.store.refresh_imports();
+        self.run("refresh imports", rpc, cx, |_, _, _| {});
+    }
+
+    pub fn refresh_import_items(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
+        let rpc = self.store.import_items(manifest_ref);
+        self.run("refresh import items", rpc, cx, |_, _, _| {});
+    }
+
+    fn run_import_receipt(
+        &mut self,
+        label: &'static str,
+        manifest_ref: Option<v1::Ref>,
+        rpc: Rpc<v1::Receipt>,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_receipt(label, rpc, cx, move |s, receipt, cx| {
+            s.refresh_imports(cx);
+            let refresh_ref = manifest_ref.or_else(|| {
+                receipt
+                    .result
+                    .filter(|r| r.kind == "imports" && !r.id.is_empty())
+            });
+            if let Some(manifest_ref) = refresh_ref {
+                s.refresh_import_items(manifest_ref, cx);
+            }
+        });
+    }
+
+    pub fn preview_import(&mut self, source_ref: v1::Ref, cx: &mut Context<Self>) {
+        let rpc = self.store.preview_import(source_ref);
+        self.run_import_receipt("preview import", None, rpc, cx);
+    }
+
+    pub fn stage_import(
+        &mut self,
+        manifest_ref: v1::Ref,
+        duplicate_policy: v1::DuplicatePolicy,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self
+            .store
+            .stage_import(manifest_ref.clone(), duplicate_policy);
+        self.run_import_receipt("stage import", Some(manifest_ref), rpc, cx);
+    }
+
+    pub fn commit_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
+        let rpc = self.store.commit_import(manifest_ref.clone());
+        self.run_import_receipt("commit import", Some(manifest_ref), rpc, cx);
+    }
+
+    pub fn cancel_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
+        let rpc = self.store.cancel_import(manifest_ref.clone());
+        self.run_import_receipt("cancel import", Some(manifest_ref), rpc, cx);
+    }
+
+    pub fn remove_import(
+        &mut self,
+        copy_ref: v1::Ref,
+        manifest_revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self.store.remove_import(copy_ref, manifest_revision);
+        self.run_import_receipt("remove import", None, rpc, cx);
+    }
+
+    // ---- Wave 4 update service -------------------------------------------
+
+    pub fn refresh_update_status(&mut self, cx: &mut Context<Self>) {
+        let rpc = self.store.refresh_update_status();
+        self.run("refresh update status", rpc, cx, |_, _, _| {});
+    }
+
+    fn run_update_receipt(
+        &mut self,
+        label: &'static str,
+        rpc: Rpc<v1::Receipt>,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_receipt(label, rpc, cx, |s, _, cx| s.refresh_update_status(cx));
+    }
+
+    pub fn check_for_update(&mut self, manifest_url: Option<String>, cx: &mut Context<Self>) {
+        let rpc = self.store.check_for_update(manifest_url);
+        self.run_update_receipt("check for update", rpc, cx);
+    }
+
+    pub fn stage_update(&mut self, version: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.stage_update(version);
+        self.run_update_receipt("stage update", rpc, cx);
+    }
+
+    pub fn apply_update(
+        &mut self,
+        version: &str,
+        apply_target: Option<v1::UpdateApplyTarget>,
+        drain_mode: Option<v1::UpdateDrainMode>,
+        grace_secs: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self
+            .store
+            .apply_update(version, apply_target, drain_mode, grace_secs);
+        self.run_update_receipt("apply update", rpc, cx);
+    }
+
+    pub fn cancel_update(&mut self, version: Option<String>, cx: &mut Context<Self>) {
+        let rpc = self.store.cancel_update(version);
+        self.run_update_receipt("cancel update", rpc, cx);
+    }
+
+    pub fn set_update_policy(&mut self, policy: v1::UpdatePolicy, cx: &mut Context<Self>) {
+        let rpc = self.store.set_update_policy(policy);
+        self.run_update_receipt("update policy", rpc, cx);
+    }
+
+    // ---- Wave 4 PR guides ------------------------------------------------
+
+    pub fn refresh_pr_guide(&mut self, pr_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.review_guide(pr_id);
+        self.run("refresh PR guide", rpc, cx, |_, _, _| {});
+    }
+
+    pub fn generate_pr_guide(&mut self, pr_id: &str, head_sha: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.generate_guide(pr_id, head_sha);
+        let pr_id = pr_id.to_owned();
+        self.run_receipt("generate PR guide", rpc, cx, move |s, _, cx| {
+            s.refresh_pr_guide(&pr_id, cx)
+        });
+    }
+}
+
 /// Store is live and the environment-wide interest has applied its snapshot.
 pub fn settled(snapshot: &StoreSnapshot) -> bool {
     snapshot.connection == akort_client::ConnectionState::Live
@@ -4686,5 +5252,227 @@ mod tests {
             });
             store.close();
         }
+    }
+
+    #[gpui::test]
+    fn wave4_seam_hydrates_and_dispatches_against_shadow(cx: &mut gpui::TestAppContext) {
+        use akort_client::shadow::atlas::{AGENT_PR_WATCH, ENV_LOCAL, NODE_MAP_VIEW};
+        use akort_client::{BackendMode, DeviceScope, connect};
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let (store, shadow, mission_id) = rt.block_on(async {
+            let connected = connect(BackendMode::Shadow)
+                .await
+                .expect("shadow backend connects");
+            let store = AkortStore::new(
+                connected.client,
+                DeviceScope {
+                    environment_id: ENV_LOCAL.to_owned(),
+                    principal_id: "owner-test".to_owned(),
+                    device_id: "desktop-local".to_owned(),
+                },
+            );
+            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+            (store, connected.shadow, mission_id)
+        });
+        let session = cx.new(|cx| {
+            DesktopSession::new(
+                rt.clone(),
+                store.clone(),
+                shadow,
+                "Shadow",
+                mission_id.clone(),
+                false,
+                cx,
+            )
+        });
+        // Waits for the store, then lets the session fold the outcome (and spawn any follow-up refresh).
+        let settle =
+            |cx: &mut gpui::TestAppContext,
+             what: &str,
+             cond: Box<dyn Fn(&StoreSnapshot) -> bool + Send + Sync>| {
+                rt.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(5), store.wait_for(cond))
+                        .await
+                        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+                        .expect("store stream alive");
+                });
+                cx.run_until_parked();
+            };
+        let receipts = |s: &StoreSnapshot| s.receipts.len();
+
+        session.read_with(cx, |s, _| {
+            assert!(s.is_settled());
+            assert!(s.account_sources().is_empty());
+            assert!(s.import_manifests().is_empty());
+            assert!(s.thread_read_grants().is_empty());
+            assert!(s.plan_adoptions().is_empty());
+            assert!(s.model_approval_policies().is_empty());
+            assert!(s.update_status().is_none());
+            assert!(!s.has_available_update() && !s.has_staged_update());
+            assert!(s.pr_guide(PR_248).is_empty());
+        });
+
+        let source = v1::AccountSource {
+            r#ref: Some(v1::Ref {
+                kind: "account_sources".to_owned(),
+                id: "src-seam".to_owned(),
+                ..Default::default()
+            }),
+            kind: Some(v1::AccountSourceKind::Custom as i32),
+            harness_key: "claude".to_owned(),
+            label: "Seam proxy".to_owned(),
+            priority: 3,
+            enabled: true,
+            base_url: Some("https://proxy.example:8443".to_owned()),
+            upstream_identity: "seam@example".to_owned(),
+            refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
+            generation: 1,
+            ..Default::default()
+        };
+        let before = receipts(&store.snapshot());
+        session.update(cx, |s, cx| {
+            s.add_account_source(source, cx);
+            s.create_thread_read_grant(
+                THREAD_MAP_VIEW,
+                AGENT_PR_WATCH,
+                v1::ThreadReadGranteeKind::Agent,
+                cx,
+            );
+        });
+        settle(
+            cx,
+            "account source + grant receipts",
+            Box::new(move |s| receipts(s) >= before + 2),
+        );
+        settle(
+            cx,
+            "account source + grant refreshes",
+            Box::new(|s| {
+                s.account_sources.contains_key("src-seam")
+                    && s.thread_read_grants
+                        .values()
+                        .any(|g| g.grantee_id == AGENT_PR_WATCH)
+            }),
+        );
+        session.read_with(cx, |s, _| {
+            assert_eq!(s.last_error, None);
+            let ids: Vec<&str> = s
+                .account_sources_for_harness("claude")
+                .into_iter()
+                .filter_map(|src| src.r#ref.as_ref().map(|r| r.id.as_str()))
+                .collect();
+            assert_eq!(ids, ["src-seam"]);
+            assert!(s.account_source_status("src-seam").is_some());
+            let grants = s.active_thread_read_grants(THREAD_MAP_VIEW);
+            assert_eq!(grants.len(), 1);
+            assert_eq!(grants[0].mission_id, mission_id);
+            assert_eq!(s.thread_read_grants_for_grantee(AGENT_PR_WATCH).len(), 1);
+        });
+
+        let structural = session.read_with(cx, |s, _| {
+            s.snapshot
+                .plan_nodes
+                .get(NODE_MAP_VIEW)
+                .expect("map view node")
+                .structural_revision
+        });
+        let before = receipts(&store.snapshot());
+        session.update(cx, |s, cx| {
+            s.waive_design(NODE_MAP_VIEW, structural, "owner accepts the map", cx)
+        });
+        settle(
+            cx,
+            "waiver receipt",
+            Box::new(move |s| receipts(s) > before),
+        );
+        let waived = Some(v1::DesignGateState::Waived as i32);
+        settle(
+            cx,
+            "waived gate refresh",
+            Box::new(move |s| {
+                s.design_gate(NODE_MAP_VIEW)
+                    .is_some_and(|g| g.state == waived)
+            }),
+        );
+        let waiver_revision = session.read_with(cx, |s, _| {
+            assert_eq!(s.last_error, None);
+            let gate = s.design_gate(NODE_MAP_VIEW).expect("cached gate");
+            assert!(
+                s.design_artifacts_for_node(NODE_MAP_VIEW).is_empty(),
+                "a sourceless waiver carrier is never cached as an artifact"
+            );
+            let target = build_design_artifact_target(
+                &s.snapshot,
+                ENV_LOCAL,
+                "mission-fallback",
+                NODE_MAP_VIEW,
+            );
+            assert_eq!(
+                target.mission_id,
+                gate.target.as_ref().and_then(|t| t.mission_id.clone())
+            );
+            assert_eq!(target.mission_id.as_deref(), Some(MISSION_LIVE));
+            gate.artifact.as_ref().expect("waiver carrier").revision
+        });
+
+        let before = receipts(&store.snapshot());
+        session.update(cx, |s, cx| {
+            s.revoke_design_waiver(
+                NODE_MAP_VIEW,
+                structural,
+                waiver_revision,
+                "owner revokes the waiver",
+                cx,
+            )
+        });
+        settle(
+            cx,
+            "revocation receipt",
+            Box::new(move |s| receipts(s) > before),
+        );
+        settle(
+            cx,
+            "revoked gate refresh",
+            Box::new(move |s| {
+                s.design_gate(NODE_MAP_VIEW)
+                    .is_some_and(|g| g.state != waived)
+            }),
+        );
+        session.read_with(cx, |s, _| assert_eq!(s.last_error, None));
+
+        let before = receipts(&store.snapshot());
+        session.update(cx, |s, cx| s.check_for_update(None, cx));
+        settle(
+            cx,
+            "update check receipt",
+            Box::new(move |s| receipts(s) > before),
+        );
+        session.read_with(cx, |s, _| {
+            assert_eq!(
+                s.last_error.as_deref(),
+                Some("check for update: unsupported by backend")
+            );
+        });
+
+        let before = receipts(&store.snapshot());
+        session.update(cx, |s, cx| {
+            s.adopt_agent("node-missing", AGENT_PR_WATCH, cx)
+        });
+        settle(cx, "adopt receipt", Box::new(move |s| receipts(s) > before));
+        session.read_with(cx, |s, _| {
+            assert_eq!(
+                s.last_error.as_deref(),
+                Some("adopt agent: target not found")
+            );
+            assert!(s.plan_adoption("node-missing").is_none());
+        });
+
+        store.close();
     }
 }

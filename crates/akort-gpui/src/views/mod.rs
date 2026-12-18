@@ -2,9 +2,12 @@
 
 pub mod agent_chat;
 pub mod coordinator;
+pub mod design_inspector;
 pub mod details;
+pub mod docs;
 pub mod environments;
 pub mod grid;
+pub mod import_wizard;
 pub mod needs_you;
 pub mod onboarding;
 pub mod overlays;
