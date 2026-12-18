@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 public struct MissionsView: View {
@@ -6,6 +7,8 @@ public struct MissionsView: View {
 
     @State private var searchQuery: String = ""
     @State private var isNewMissionPresented: Bool = false
+    @State private var handoffSheetTarget: MissionHandoffTarget?
+    @State private var cachedHandoffsByThread: [String: HandoffNoticeRecord] = [:]
 
     public init(store: AkortMobileStore, onOpenNeedsYou: @escaping () -> Void) {
         self.store = store
@@ -24,6 +27,23 @@ public struct MissionsView: View {
 
     private var unresolvedNeedsYouCount: Int {
         store.needsYouItems.filter { $0.desktopOutcome == nil }.count
+    }
+
+    private func observableHandoff(for threadId: String) -> HandoffNoticeRecord? {
+        if let fromMessages = store.messagesByThread[threadId]?.last(where: { $0.handoff != nil })?.handoff {
+            return fromMessages
+        }
+        return cachedHandoffsByThread[threadId]
+    }
+
+    private func refreshCachedHandoffs() {
+        var next: [String: HandoffNoticeRecord] = [:]
+        for mission in store.missions {
+            if let notice = store.latestHandoff(threadId: mission.rootThreadId) {
+                next[mission.rootThreadId] = notice
+            }
+        }
+        cachedHandoffsByThread = next
     }
 
     public var body: some View {
@@ -57,9 +77,14 @@ public struct MissionsView: View {
                         HStack(spacing: 10) {
                             Image(systemName: AgentState.needsYou.symbolName)
                                 .foregroundStyle(AkortColor.stateNeedsYou)
-                            Text("Needs you · \(unresolvedNeedsYouCount) waiting")
-                                .font(AkortTypography.sectionTitle)
-                                .foregroundStyle(AkortColor.ink)
+                            Text(
+                                String.localizedStringWithFormat(
+                                    String(localized: "chat.missions.needs_you_waiting", table: "Chat"),
+                                    "\(unresolvedNeedsYouCount)"
+                                )
+                            )
+                            .font(AkortTypography.sectionTitle)
+                            .foregroundStyle(AkortColor.ink)
                             Spacer()
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 13, weight: .semibold))
@@ -92,12 +117,29 @@ public struct MissionsView: View {
                 )
 
                 ForEach(filteredMissions) { mission in
-                    NavigationLink {
-                        ThreadView(store: store, mission: mission)
-                    } label: {
-                        MissionRowCard(mission: mission)
+                    let handoff = observableHandoff(for: mission.rootThreadId)
+                    let hasPendingDesignGate = store.designGates.contains {
+                        $0.missionId == mission.id && $0.state == .pending
                     }
-                    .buttonStyle(.plain)
+                    let roi = store.missionRoiSummaries[mission.id]
+                    let rootAgentId = PlanNodeResolver.agentId(forThreadId: mission.rootThreadId, in: store)
+
+                    MissionRowCard(
+                        store: store,
+                        mission: mission,
+                        latestHandoff: handoff,
+                        hasPendingDesignGate: hasPendingDesignGate,
+                        roiSummary: roi,
+                        onHandoffTap: rootAgentId.map { agentId in
+                            {
+                                handoffSheetTarget = MissionHandoffTarget(
+                                    mission: mission,
+                                    agentId: agentId,
+                                    handoff: handoff
+                                )
+                            }
+                        }
+                    )
                     .accessibilityIdentifier("mission.row.\(mission.id)")
                 }
             }
@@ -106,46 +148,142 @@ public struct MissionsView: View {
         }
         .background(AkortColor.bg)
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: store.missions.map(\.id)) {
+            refreshCachedHandoffs()
+        }
         .sheet(isPresented: $isNewMissionPresented) {
             NewMissionSheet(isPresented: $isNewMissionPresented)
                 .presentationDetents([.medium])
                 .presentationBackground(AkortColor.palette)
         }
+        .sheet(item: $handoffSheetTarget) { target in
+            AgentHandoffControlSheet(
+                store: store,
+                agentId: target.agentId,
+                agentTitle: target.mission.title,
+                missionId: target.mission.id,
+                latestHandoff: target.handoff,
+                onDismiss: { handoffSheetTarget = nil }
+            )
+            .presentationDetents([.large])
+            .presentationBackground(AkortColor.palette)
+        }
     }
 }
 
-private struct MissionRowCard: View {
+private struct MissionHandoffTarget: Identifiable {
     let mission: MissionRow
+    let agentId: String
+    let handoff: HandoffNoticeRecord?
+    var id: String { "\(mission.id):\(agentId)" }
+}
+
+private struct MissionRowCard: View {
+    @Bindable var store: AkortMobileStore
+    let mission: MissionRow
+    let latestHandoff: HandoffNoticeRecord?
+    let hasPendingDesignGate: Bool
+    let roiSummary: MissionRoiSummaryRecord?
+    let onHandoffTap: (() -> Void)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(mission.project)
+        VStack(alignment: .leading, spacing: 8) {
+            NavigationLink {
+                ThreadView(store: store, mission: mission)
+            } label: {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(mission.project)
+                            .font(AkortTypography.badge)
+                            .foregroundStyle(AkortColor.accent)
+                        Text("·")
+                            .foregroundStyle(AkortColor.tertiary)
+                        Text(mission.hostBadge)
+                            .font(AkortTypography.metadata)
+                            .foregroundStyle(AkortColor.muted)
+                        Spacer()
+                        Text(mission.updatedLabel)
+                            .font(AkortTypography.metadata)
+                            .foregroundStyle(AkortColor.tertiary)
+                    }
+
+                    HStack {
+                        Text(mission.title)
+                            .font(AkortTypography.sectionTitle)
+                            .foregroundStyle(AkortColor.ink)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(
+                            String.localizedStringWithFormat(
+                                String(localized: "chat.missions.active_agents", table: "Chat"),
+                                "\(mission.activeAgentCount)"
+                            )
+                        )
+                        .font(AkortTypography.metadata)
+                        .foregroundStyle(AkortColor.muted)
+                    }
+
+                    HStack(spacing: 8) {
+                        AgentStateBadge(state: mission.state, overlay: mission.overlay)
+                        Spacer()
+                        if hasPendingDesignGate {
+                            Text(String(localized: "chat.missions.design_pending_pill", table: "Chat"))
+                                .font(AkortTypography.badge)
+                                .foregroundStyle(AkortColor.stateNeedsYou)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(AkortColor.raised, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .accessibilityIdentifier("mission.design_pending.\(mission.id)")
+                        }
+                        if let roiSummary, roiSummary.routingSavingsMicros > 0 {
+                            let dollars = String(format: "%.2f", Double(roiSummary.routingSavingsMicros) / 1_000_000.0)
+                            Text(
+                                String.localizedStringWithFormat(
+                                    String(localized: "chat.missions.roi_savings", table: "Chat"),
+                                    dollars
+                                )
+                            )
+                            .font(AkortTypography.badge)
+                            .foregroundStyle(AkortColor.stateRunning)
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if let handoff = latestHandoff {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.triangle.swap")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(AkortColor.accent)
+                    Text(
+                        String.localizedStringWithFormat(
+                            String(localized: "chat.missions.handoff_pill", table: "Chat"),
+                            handoff.fromRoute.modelKey,
+                            handoff.toRoute.modelKey
+                        )
+                    )
                     .font(AkortTypography.badge)
-                    .foregroundStyle(AkortColor.accent)
-                Text("·")
-                    .foregroundStyle(AkortColor.tertiary)
-                Text(mission.hostBadge)
-                    .font(AkortTypography.metadata)
-                    .foregroundStyle(AkortColor.muted)
-                Spacer()
-                Text(mission.updatedLabel)
-                    .font(AkortTypography.metadata)
-                    .foregroundStyle(AkortColor.tertiary)
-            }
-
-            HStack {
-                Text(mission.title)
-                    .font(AkortTypography.sectionTitle)
-                    .foregroundStyle(AkortColor.ink)
+                    .foregroundStyle(AkortColor.body)
                     .lineLimit(1)
-                Spacer()
-                Text("\(mission.activeAgentCount) agents")
-                    .font(AkortTypography.metadata)
-                    .foregroundStyle(AkortColor.muted)
+                    Spacer()
+                    if let onHandoffTap {
+                        Button(action: onHandoffTap) {
+                            Text(String(localized: "chat.missions.handoff_action", table: "Chat"))
+                                .font(AkortTypography.badge)
+                                .foregroundStyle(AkortColor.accent)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: AkortMetrics.minHitTarget)
+                        }
+                        .accessibilityIdentifier("mission.handoff.button.\(mission.id)")
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, onHandoffTap == nil ? 6 : 0)
+                .background(AkortColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .accessibilityIdentifier("mission.handoff.pill.\(mission.id)")
             }
-
-            AgentStateBadge(state: mission.state, overlay: mission.overlay)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -186,6 +324,10 @@ private struct NewMissionSheet: View {
                         .stroke(AkortColor.inputEdge, lineWidth: 1)
                 )
 
+            Text(String(localized: "chat.missions.create_unavailable", table: "Chat"))
+                .font(AkortTypography.metadata)
+                .foregroundStyle(AkortColor.muted)
+
             Spacer()
 
             Button {
@@ -193,10 +335,11 @@ private struct NewMissionSheet: View {
             } label: {
                 Text("missions.start")
                     .font(AkortTypography.sectionTitle)
-                    .foregroundStyle(AkortColor.onPrimary)
+                    .foregroundStyle(AkortColor.muted)
                     .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
-                    .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: AkortMetrics.groupedPanelRadius, style: .continuous))
+                    .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: AkortMetrics.groupedPanelRadius, style: .continuous))
             }
+            .disabled(true)
         }
         .padding(AkortMetrics.sideGutter)
         .background(AkortColor.palette)
