@@ -891,3 +891,158 @@ fn with_credential_clears_credentials_file_fallback() {
     assert!(!marker.exists());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn extra_ro_paths_for_binary_resolves_wrapper_symlink_and_skips_usr_binaries() {
+    use akort_evals::red_first::extra_ro_paths_for_binary;
+    let dir = temp_dir("rf-extra-ro");
+    let usr_bin = dir.join("usr/bin");
+    let opt_root = dir.join("opt");
+    let pkg_dir = opt_root.join("claude-code");
+    let pkg_bin = pkg_dir.join("bin");
+    std::fs::create_dir_all(&usr_bin).unwrap();
+    std::fs::create_dir_all(&pkg_bin).unwrap();
+
+    let target = pkg_bin.join("claude");
+    std::fs::write(&target, b"\x7fELF").unwrap();
+
+    let wrapper = usr_bin.join("claude");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport DISABLE_UPDATES=1\nexport DISABLE_INSTALLATION_CHECKS=1\nexec {} \"$@\"\n",
+            target.display()
+        ),
+    )
+    .unwrap();
+    let wrapper_paths = extra_ro_paths_for_binary(&wrapper);
+    assert!(
+        wrapper_paths.contains(&pkg_dir),
+        "expected package dir {pkg_dir:?} in {wrapper_paths:?}"
+    );
+    assert!(
+        !wrapper_paths.contains(&opt_root),
+        "must not mount parent opt dir {opt_root:?}: {wrapper_paths:?}"
+    );
+
+    let symlink = usr_bin.join("claude-link");
+    std::os::unix::fs::symlink(&target, &symlink).unwrap();
+    let symlink_paths = extra_ro_paths_for_binary(&symlink);
+    assert!(
+        symlink_paths.contains(&pkg_dir),
+        "expected symlink target package dir {pkg_dir:?} in {symlink_paths:?}"
+    );
+    assert!(
+        !symlink_paths.contains(&opt_root),
+        "must not mount parent opt dir {opt_root:?}: {symlink_paths:?}"
+    );
+
+    if let Some(usr_elf) = ["/usr/bin/env", "/usr/bin/true", "/usr/bin/cat"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+    {
+        assert!(
+            extra_ro_paths_for_binary(usr_elf).is_empty(),
+            "direct /usr binary {} must need no extra mounts",
+            usr_elf.display()
+        );
+    }
+
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    for paths in [&wrapper_paths, &symlink_paths] {
+        for forbidden in [Path::new("/"), Path::new("/opt"), Path::new("/etc")] {
+            assert!(
+                !paths.iter().any(|p| p == forbidden),
+                "broad dir {} must never be mounted: {paths:?}",
+                forbidden.display()
+            );
+        }
+        if let Some(home_dir) = &home {
+            assert!(
+                !paths.iter().any(|p| p == home_dir),
+                "$HOME {} must never be mounted: {paths:?}",
+                home_dir.display()
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_wrapper_and_symlink_targeting_external_package_run_contained() {
+    let Some(jail) =
+        jail_or_skip("shell_wrapper_and_symlink_targeting_external_package_run_contained")
+    else {
+        return;
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("rf-wrapper-e2e");
+    let pkg_dir = dir.join("opt/claude-code");
+    let pkg_bin = pkg_dir.join("bin");
+    let pkg_lib = pkg_dir.join("lib");
+    let wrapper_dir = dir.join("wrapper");
+    let link_dir = dir.join("links");
+    for d in [&pkg_bin, &pkg_lib, &wrapper_dir, &link_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let sibling_asset = pkg_lib.join("runtime.txt");
+    std::fs::write(&sibling_asset, "asset-ok").unwrap();
+
+    // Build an honest fake claude inside <pkg>/bin that also verifies sibling <pkg>/lib is readable.
+    let base_script = fake_claude(&pkg_bin, "base", HONEST);
+    let body = std::fs::read_to_string(&base_script).unwrap();
+    let (_, rest) = body.split_once('\n').unwrap();
+    let target = pkg_bin.join("claude");
+    std::fs::write(
+        &target,
+        format!(
+            "#!/bin/sh\n[ \"$(cat '{}')\" = 'asset-ok' ] || exit 91\n{rest}",
+            sibling_asset.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let wrapper = wrapper_dir.join("claude");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport DISABLE_UPDATES=1\nexec '{}' \"$@\"\n",
+            target.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let wrapper_runner = ClaudeRedFirst::new(&wrapper)
+        .offline()
+        .with_jail(jail.clone());
+    let wrapper_results = run_red_first(&models(), &wrapper_runner);
+    assert_eq!(
+        wrapper_results[0].status,
+        Status::Pass,
+        "{:?}",
+        wrapper_results[0]
+    );
+
+    let symlink = link_dir.join("claude");
+    std::os::unix::fs::symlink(&target, &symlink).unwrap();
+    let symlink_runner = ClaudeRedFirst::new(&symlink).offline().with_jail(jail);
+    let symlink_results = run_red_first(&models(), &symlink_runner);
+    assert_eq!(
+        symlink_results[0].status,
+        Status::Pass,
+        "{:?}",
+        symlink_results[0]
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}

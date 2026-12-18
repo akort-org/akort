@@ -53,6 +53,8 @@ const CREDENTIALS_SECRET_KEY_PARTS: [&str; 9] = [
     "bearer",
 ];
 const MAX_CREDENTIALS_BYTES: usize = 256 * 1024;
+const MAX_WRAPPER_SCRIPT_BYTES: usize = 4096;
+const MAX_BINARY_INSPECT_PATHS: usize = 16;
 /// The child fd containment hands a `with_inherited_fd` in at (its single inherited slot).
 const CREDENTIAL_FD: u8 = 9;
 
@@ -442,6 +444,17 @@ pub fn verify(plan: &Plan, jail: &Jail, sandbox: Option<&Tree>) -> Result<Vec<St
     Ok(failures)
 }
 
+// Unix socket paths must stay under Linux's 108-byte SUN_LEN regardless of a deep $TMPDIR.
+#[cfg(unix)]
+fn cell_temp_root() -> PathBuf {
+    PathBuf::from("/tmp")
+}
+
+#[cfg(not(unix))]
+fn cell_temp_root() -> PathBuf {
+    std::env::temp_dir()
+}
+
 /// A fresh sandbox repo plus the state-dir layout containment requires; removed on drop.
 struct Cell {
     root: PathBuf,
@@ -452,7 +465,7 @@ struct Cell {
 impl Cell {
     fn new(tree: &Tree) -> Result<Self, String> {
         let id = uuid::Uuid::now_v7().simple().to_string();
-        let root = std::env::temp_dir().join(format!("akrf-{}", &id[id.len() - 12..]));
+        let root = cell_temp_root().join(format!("akrf-{}", &id[id.len() - 12..]));
         let io = |e: std::io::Error| format!("create sandbox repo: {e}");
         std::fs::create_dir_all(root.join("repo")).map_err(io)?;
         let mut cell = Self {
@@ -718,6 +731,281 @@ fn bridge_binary() -> Option<PathBuf> {
         .filter(|p| p.is_file())
 }
 
+fn is_forbidden_ro_dir(dir: &Path, home_dirs: &[PathBuf]) -> bool {
+    if dir.starts_with("/usr")
+        || dir.starts_with("/proc")
+        || dir.parent() == Some(Path::new("/home"))
+        || matches!(
+            dir.to_str(),
+            Some(
+                "/" | "/opt"
+                    | "/var"
+                    | "/etc"
+                    | "/home"
+                    | "/tmp"
+                    | "/root"
+                    | "/bin"
+                    | "/sbin"
+                    | "/lib"
+                    | "/lib64"
+                    | "/dev"
+                    | "/sys"
+                    | "/run"
+            )
+        )
+    {
+        return true;
+    }
+    home_dirs
+        .iter()
+        .any(|home| dir == home || dir == home.join(".local"))
+}
+
+fn is_safe_ro_dir(dir: &Path, home_dirs: &[PathBuf]) -> bool {
+    if !dir.is_dir() || is_forbidden_ro_dir(dir, home_dirs) {
+        return false;
+    }
+    match std::fs::canonicalize(dir) {
+        Ok(canon) => !is_forbidden_ro_dir(&canon, home_dirs),
+        Err(_) => false,
+    }
+}
+
+fn ro_dir_for_target(target: &Path, home_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if target.starts_with("/usr") {
+        return None;
+    }
+    let parent = target.parent()?;
+    if parent.file_name() == Some(std::ffi::OsStr::new("bin"))
+        && let Some(pkg) = parent.parent()
+        && is_safe_ro_dir(pkg, home_dirs)
+    {
+        return Some(pkg.to_path_buf());
+    }
+    is_safe_ro_dir(parent, home_dirs).then(|| parent.to_path_buf())
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn redirection_consumes_next(tok: &str) -> Option<bool> {
+    let rest = tok
+        .strip_prefix('&')
+        .unwrap_or_else(|| tok.trim_start_matches(|c: char| c.is_ascii_digit()));
+    if !rest.starts_with(['<', '>']) {
+        return None;
+    }
+    let bare_op = matches!(
+        rest,
+        "<" | ">" | ">>" | ">|" | "<>" | "<&" | ">&" | "<<" | "<<<" | "<<-"
+    );
+    Some(bare_op)
+}
+
+fn parse_exec_targets_from_line(line: &str) -> Vec<PathBuf> {
+    let mut commands: Vec<Vec<String>> = Vec::new();
+    let mut current_cmd: Vec<String> = Vec::new();
+    let mut current_word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+
+    let flush_word = |cmd: &mut Vec<String>, word: &mut String, active: &mut bool| {
+        if *active {
+            cmd.push(std::mem::take(word));
+            *active = false;
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current_word.push(ch);
+                }
+            }
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => {
+                    if let Some(&next) = chars.peek()
+                        && matches!(next, '"' | '\\' | '$' | '`' | '\n')
+                    {
+                        current_word.push(chars.next().unwrap_or(next));
+                    } else {
+                        current_word.push('\\');
+                    }
+                }
+                _ => current_word.push(ch),
+            },
+            Some(_) => unreachable!(),
+            None => match ch {
+                '#' if !in_word => break,
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_word = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current_word.push(next);
+                        in_word = true;
+                    }
+                }
+                c if c.is_ascii_whitespace() => {
+                    flush_word(&mut current_cmd, &mut current_word, &mut in_word);
+                }
+                ';' => {
+                    flush_word(&mut current_cmd, &mut current_word, &mut in_word);
+                    if !current_cmd.is_empty() {
+                        commands.push(std::mem::take(&mut current_cmd));
+                    }
+                }
+                '&' | '|' if chars.peek() == Some(&ch) => {
+                    chars.next();
+                    flush_word(&mut current_cmd, &mut current_word, &mut in_word);
+                    if !current_cmd.is_empty() {
+                        commands.push(std::mem::take(&mut current_cmd));
+                    }
+                }
+                _ => {
+                    current_word.push(ch);
+                    in_word = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return Vec::new();
+    }
+    flush_word(&mut current_cmd, &mut current_word, &mut in_word);
+    if !current_cmd.is_empty() {
+        commands.push(current_cmd);
+    }
+
+    let mut targets = Vec::new();
+    for cmd in commands {
+        let mut iter = cmd.iter().skip_while(|tok| {
+            matches!(tok.as_str(), "then" | "else" | "do") || is_env_assignment(tok)
+        });
+        if iter.next().map(String::as_str) != Some("exec") {
+            continue;
+        }
+        let mut after_double_dash = false;
+        while let Some(tok) = iter.next() {
+            if !after_double_dash {
+                match tok.as_str() {
+                    "--" => {
+                        after_double_dash = true;
+                        continue;
+                    }
+                    "-c" | "-l" => continue,
+                    "-a" => {
+                        let _ = iter.next();
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(consumes_next) = redirection_consumes_next(tok) {
+                if consumes_next {
+                    let _ = iter.next();
+                }
+                continue;
+            }
+            if tok.starts_with('/') {
+                targets.push(PathBuf::from(tok));
+            }
+            break;
+        }
+    }
+    targets
+}
+
+fn parse_exec_targets_from_file(path: &Path) -> Vec<PathBuf> {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take((MAX_WRAPPER_SCRIPT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    if bytes.len() > MAX_WRAPPER_SCRIPT_BYTES || !bytes.starts_with(b"#!") || bytes.contains(&0) {
+        return Vec::new();
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Vec::new();
+    };
+    text.lines()
+        .skip(1)
+        .flat_map(parse_exec_targets_from_line)
+        .collect()
+}
+
+fn extra_ro_paths_for_binary_with_home(binary: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut home_dirs = Vec::new();
+    if let Some(h) = home {
+        home_dirs.push(h.to_path_buf());
+        if let Ok(canon) = std::fs::canonicalize(h)
+            && !home_dirs.contains(&canon)
+        {
+            home_dirs.push(canon);
+        }
+    }
+
+    let mut queue = std::collections::VecDeque::from([binary.to_path_buf()]);
+    let mut visited = Vec::new();
+    let mut ro_dirs = Vec::new();
+    let mut seen_canon_dirs = Vec::new();
+
+    while let Some(path) = queue.pop_front() {
+        if visited.len() >= MAX_BINARY_INSPECT_PATHS || visited.contains(&path) {
+            continue;
+        }
+        visited.push(path.clone());
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(dir) = ro_dir_for_target(&path, &home_dirs)
+            && let Ok(canon_dir) = std::fs::canonicalize(&dir)
+            && !seen_canon_dirs.contains(&canon_dir)
+        {
+            seen_canon_dirs.push(canon_dir);
+            ro_dirs.push(dir);
+        }
+        if let Ok(canon) = std::fs::canonicalize(&path)
+            && canon != path
+        {
+            queue.push_back(canon);
+        }
+        for target in parse_exec_targets_from_file(&path) {
+            if target.is_file() {
+                queue.push_back(target);
+            }
+        }
+    }
+    ro_dirs
+}
+
+/// Minimal safe RO host directories outside `/usr` needed to run `binary`, following symlinks and small `#!` exec wrappers.
+pub fn extra_ro_paths_for_binary(binary: &Path) -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    extra_ro_paths_for_binary_with_home(binary, home.as_deref())
+}
+
 fn resolve_binary(binary: &Path) -> Result<PathBuf, String> {
     let found = if binary.components().count() > 1 {
         Some(binary.to_owned())
@@ -843,7 +1131,7 @@ impl ClaudeRedFirst {
         credentials_bytes: Option<&[u8]>,
     ) -> Result<Exec, RunError> {
         let mut policy = self.jail.policy.clone();
-        if let Some(dir) = binary.parent().filter(|d| !d.starts_with("/usr")) {
+        for dir in extra_ro_paths_for_binary(binary) {
             policy = policy.with_extra_ro_path(dir);
         }
         let mut spec = if let Some(bytes) = credentials_bytes {
@@ -1290,4 +1578,183 @@ pub fn run_red_first(models: &[String], runner: &dyn RedFirstRunner) -> Vec<RedF
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn test_temp_dir(label: &str) -> PathBuf {
+        let dir = cell_temp_root().join(format!("akrf-test-{label}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cell_egress_socket_uses_tmp_and_stays_under_sun_len() {
+        assert_eq!(cell_temp_root(), PathBuf::from("/tmp"));
+        let cell = Cell::new(&initial_tree()).expect("create cell");
+        assert_eq!(cell.root.parent(), Some(Path::new("/tmp")));
+        let sock = cell.sockets.join("egress.sock");
+        assert!(
+            sock.as_os_str().len() < 108,
+            "egress socket path {} ({} bytes) must stay strictly under 108-byte SUN_LEN",
+            sock.display(),
+            sock.as_os_str().len()
+        );
+    }
+
+    #[test]
+    fn parse_exec_targets_handles_quotes_comments_redirections_and_relative_paths() {
+        assert_eq!(
+            parse_exec_targets_from_line(r#"exec /opt/claude-code/bin/claude "$@""#),
+            vec![PathBuf::from("/opt/claude-code/bin/claude")]
+        );
+        assert_eq!(
+            parse_exec_targets_from_line(r#"  exec "/opt/claude code/bin/claude" "$@" # comment"#),
+            vec![PathBuf::from("/opt/claude code/bin/claude")]
+        );
+        assert_eq!(
+            parse_exec_targets_from_line(r#"exec '/opt/claude-code/bin/claude' "$@""#),
+            vec![PathBuf::from("/opt/claude-code/bin/claude")]
+        );
+        assert_eq!(
+            parse_exec_targets_from_line(
+                r#"DISABLE_UPDATES=1 exec -- /opt/claude-code/bin/claude"#
+            ),
+            vec![PathBuf::from("/opt/claude-code/bin/claude")]
+        );
+        assert_eq!(
+            parse_exec_targets_from_line(r#"exec -a claude /opt/claude-code/bin/claude "$@""#),
+            vec![PathBuf::from("/opt/claude-code/bin/claude")]
+        );
+        assert!(parse_exec_targets_from_line("# exec /opt/claude-code/bin/claude").is_empty());
+        assert!(parse_exec_targets_from_line("exec 9<&-").is_empty());
+        assert!(parse_exec_targets_from_line("exec 2>&1").is_empty());
+        assert!(parse_exec_targets_from_line("exec >/dev/null").is_empty());
+        assert!(parse_exec_targets_from_line("exec > /dev/null").is_empty());
+        assert!(parse_exec_targets_from_line("exec claude \"$@\"").is_empty());
+        assert!(parse_exec_targets_from_line("exec ./bin/claude").is_empty());
+        assert!(parse_exec_targets_from_line("exec \"$@\"").is_empty());
+        assert!(parse_exec_targets_from_line("exec \"/opt/unclosed").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extra_ro_paths_respects_package_boundaries_and_refuses_broad_roots() {
+        let dir = test_temp_dir("ro-safety");
+        let fake_home = dir.join("fake-home");
+        let home_bin = fake_home.join("bin");
+        let home_local_bin = fake_home.join(".local/bin");
+        let pkg_dir = dir.join("opt/claude-code");
+        let pkg_bin = pkg_dir.join("bin");
+        let wrapper_dir = dir.join("usr/bin");
+        for d in [&home_bin, &home_local_bin, &pkg_bin, &wrapper_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let pkg_exe = pkg_bin.join("claude");
+        let pkg_helper = pkg_bin.join("helper");
+        let home_root_exe = fake_home.join("claude");
+        let home_bin_exe = home_bin.join("claude");
+        let home_local_exe = home_local_bin.join("claude");
+        for f in [
+            &pkg_exe,
+            &pkg_helper,
+            &home_root_exe,
+            &home_bin_exe,
+            &home_local_exe,
+        ] {
+            std::fs::write(f, b"\x7fELF").unwrap();
+        }
+
+        // Direct files in $HOME must never mount $HOME; $HOME/bin and $HOME/.local/bin must stay narrow.
+        assert!(extra_ro_paths_for_binary_with_home(&home_root_exe, Some(&fake_home)).is_empty());
+        assert_eq!(
+            extra_ro_paths_for_binary_with_home(&home_bin_exe, Some(&fake_home)),
+            vec![home_bin.clone()]
+        );
+        assert_eq!(
+            extra_ro_paths_for_binary_with_home(&home_local_exe, Some(&fake_home)),
+            vec![home_local_bin.clone()]
+        );
+
+        // Wrapper referencing two binaries in the same package plus /etc/hosts and $HOME/claude deduplicates and filters broad roots.
+        let wrapper = wrapper_dir.join("claude");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n# exec /opt/ignored/bin/claude\nexec 9<&-\nexec /etc/hosts\nexec '{}'\nexec '{}' \"$@\"\nexec '{}' \"$@\"\n",
+                home_root_exe.display(),
+                pkg_exe.display(),
+                pkg_helper.display(),
+            ),
+        )
+        .unwrap();
+        let paths = extra_ro_paths_for_binary_with_home(&wrapper, Some(&fake_home));
+        assert_eq!(
+            paths.iter().filter(|p| *p == &pkg_dir).count(),
+            1,
+            "expected deduplicated package dir {pkg_dir:?} in {paths:?}"
+        );
+        assert!(
+            !paths.contains(&dir.join("opt")),
+            "must not mount opt parent: {paths:?}"
+        );
+        for forbidden in [
+            Path::new("/"),
+            Path::new("/opt"),
+            Path::new("/etc"),
+            Path::new("/var"),
+            Path::new("/tmp"),
+            fake_home.as_path(),
+        ] {
+            assert!(
+                !paths.iter().any(|p| p == forbidden),
+                "refused broad dir {} appeared in {paths:?}",
+                forbidden.display()
+            );
+        }
+
+        // Oversized shebang scripts (> 4096 bytes) are not parsed for exec targets.
+        let huge_wrapper = wrapper_dir.join("huge-claude");
+        let mut huge = format!("#!/bin/sh\n#{}\n", "a".repeat(MAX_WRAPPER_SCRIPT_BYTES));
+        huge.push_str(&format!("exec '{}' \"$@\"\n", pkg_exe.display()));
+        std::fs::write(&huge_wrapper, huge).unwrap();
+        let huge_paths = extra_ro_paths_for_binary_with_home(&huge_wrapper, Some(&fake_home));
+        assert!(
+            !huge_paths.contains(&pkg_dir),
+            "oversized script should not be parsed: {huge_paths:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn broad_host_directories_are_always_rejected() {
+        let fake_home = PathBuf::from("/custom/user-home");
+        let homes = vec![fake_home.clone()];
+        for forbidden in [
+            Path::new("/"),
+            Path::new("/opt"),
+            Path::new("/var"),
+            Path::new("/etc"),
+            Path::new("/home"),
+            Path::new("/home/alice"),
+            Path::new("/tmp"),
+            Path::new("/usr"),
+            Path::new("/usr/bin"),
+            fake_home.as_path(),
+        ] {
+            assert!(
+                is_forbidden_ro_dir(forbidden, &homes),
+                "expected {} to be forbidden",
+                forbidden.display()
+            );
+        }
+        assert!(!is_forbidden_ro_dir(Path::new("/opt/claude-code"), &homes));
+        assert!(!is_forbidden_ro_dir(&fake_home.join("bin"), &homes));
+    }
 }
