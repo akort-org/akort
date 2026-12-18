@@ -5,8 +5,9 @@ use std::sync::OnceLock;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Entity, EntityId, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, ClickEvent, ClipboardItem, Context, Div, Entity, EntityId, FontWeight, Global,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, div, px,
 };
 use parking_lot::Mutex;
 
@@ -18,9 +19,490 @@ use crate::session::{
 };
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, Token};
+use crate::v1;
 use crate::views::shortcuts;
 
 const SETTINGS_COORD_URL_KEY: &str = "settings-coord-url";
+const SETTINGS_FORGE_REF_KEY: &str = "settings-forge-ref";
+const SETTINGS_MODEL_ROLE_KEY: &str = "settings-model-role-key";
+const SETTINGS_MODEL_MODEL_KEY: &str = "settings-model-model-key";
+
+const DEFAULT_DRAIN_GRACE_SECS: u32 = 60;
+const QUOTA_PRESETS: [u32; 5] = [0, 10, 20, 35, 50];
+const DRAIN_GRACE_PRESETS: [u32; 3] = [30, 60, 120];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdatePolicyPatch {
+    pub auto_check: Option<bool>,
+    pub auto_stage: Option<bool>,
+    pub channel: Option<v1::UpdateChannel>,
+    pub drain_grace_secs: Option<u32>,
+}
+
+fn default_update_policy() -> v1::UpdatePolicy {
+    v1::UpdatePolicy {
+        auto_check: true,
+        auto_stage: true,
+        channel: Some(v1::UpdateChannel::Stable as i32),
+        drain_grace_secs: DEFAULT_DRAIN_GRACE_SECS,
+        manifest_url: None,
+    }
+}
+
+pub fn build_updated_policy(
+    current: Option<&v1::UpdatePolicy>,
+    patch: UpdatePolicyPatch,
+) -> v1::UpdatePolicy {
+    let mut policy = current.cloned().unwrap_or_else(default_update_policy);
+    if let Some(auto_check) = patch.auto_check {
+        policy.auto_check = auto_check;
+    }
+    if let Some(auto_stage) = patch.auto_stage {
+        policy.auto_stage = auto_stage;
+    }
+    if let Some(channel) = patch.channel {
+        policy.channel = Some(channel as i32);
+    }
+    if let Some(grace) = patch.drain_grace_secs {
+        policy.drain_grace_secs = grace;
+    }
+    policy.manifest_url = current.and_then(|current| current.manifest_url.clone());
+    policy
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateBannerSummary {
+    pub badge: String,
+    pub headline: String,
+    pub detail: String,
+    pub progress_pct: Option<f32>,
+    pub is_ready: bool,
+    pub is_error: bool,
+}
+
+fn update_progress_pct(status: &v1::UpdateStatus) -> Option<f32> {
+    let progress = status.progress.as_ref()?;
+    if progress.total_bytes == 0 {
+        return None;
+    }
+    let pct = (progress.downloaded_bytes as f64 / progress.total_bytes as f64 * 100.0)
+        .clamp(0.0, 100.0) as f32;
+    Some(pct)
+}
+
+pub fn update_banner_summary(status: Option<&v1::UpdateStatus>) -> UpdateBannerSummary {
+    let Some(status) = status else {
+        return UpdateBannerSummary {
+            badge: "Status not loaded".to_owned(),
+            headline: "Update status not loaded — click Refresh to read daemon policy".to_owned(),
+            detail:
+                "Daemon update policy, channel and drain grace are unknown until status is loaded."
+                    .to_owned(),
+            progress_pct: None,
+            is_ready: false,
+            is_error: false,
+        };
+    };
+    let available_version = status
+        .available
+        .as_ref()
+        .map(|c| c.version.clone())
+        .filter(|v| !v.is_empty());
+    let staged_version = status
+        .staged
+        .as_ref()
+        .map(|c| c.version.clone())
+        .filter(|v| !v.is_empty());
+    let phase = status
+        .phase
+        .and_then(|raw| v1::UpdatePhase::try_from(raw).ok())
+        .unwrap_or(v1::UpdatePhase::Idle);
+    match phase {
+        v1::UpdatePhase::Idle => UpdateBannerSummary {
+            badge: "Up to date".to_owned(),
+            headline: format!("Up to date · v{}", status.current_version),
+            detail: "No update is currently staged.".to_owned(),
+            progress_pct: None,
+            is_ready: false,
+            is_error: false,
+        },
+        v1::UpdatePhase::Checking => UpdateBannerSummary {
+            badge: "Checking".to_owned(),
+            headline: "Checking for updates".to_owned(),
+            detail: "Contacting the release manifest.".to_owned(),
+            progress_pct: None,
+            is_ready: false,
+            is_error: false,
+        },
+        v1::UpdatePhase::Available => {
+            let version = available_version.clone().unwrap_or_default();
+            UpdateBannerSummary {
+                badge: "Update available".to_owned(),
+                headline: if version.is_empty() {
+                    "Update available".to_owned()
+                } else {
+                    format!("Update available · v{version}")
+                },
+                detail: "Stage the update to verify and download it before applying.".to_owned(),
+                progress_pct: None,
+                is_ready: false,
+                is_error: false,
+            }
+        }
+        v1::UpdatePhase::Staging => UpdateBannerSummary {
+            badge: "Staging".to_owned(),
+            headline: "Downloading and verifying update".to_owned(),
+            detail: match status.progress.as_ref() {
+                Some(progress) if progress.total_bytes > 0 => format!(
+                    "Downloaded {} of {} bytes",
+                    progress.downloaded_bytes, progress.total_bytes
+                ),
+                _ => "Preparing the staged artifact.".to_owned(),
+            },
+            progress_pct: update_progress_pct(status),
+            is_ready: false,
+            is_error: false,
+        },
+        v1::UpdatePhase::Staged => {
+            let version = staged_version
+                .clone()
+                .or(available_version)
+                .unwrap_or_default();
+            UpdateBannerSummary {
+                badge: "Update ready".to_owned(),
+                headline: if version.is_empty() {
+                    "Update ready".to_owned()
+                } else {
+                    format!("Update ready · v{version}")
+                },
+                detail: "Choose Desktop, Daemon (wait turns), or Hibernate & Apply.".to_owned(),
+                progress_pct: update_progress_pct(status),
+                is_ready: true,
+                is_error: false,
+            }
+        }
+        v1::UpdatePhase::Draining => UpdateBannerSummary {
+            badge: "Draining".to_owned(),
+            headline: "Draining active turns before applying update".to_owned(),
+            detail: "New launches are held until the drain window completes.".to_owned(),
+            progress_pct: None,
+            is_ready: false,
+            is_error: false,
+        },
+        v1::UpdatePhase::Applying => UpdateBannerSummary {
+            badge: "Applying".to_owned(),
+            headline: "Applying update".to_owned(),
+            detail: "The host will restart and resume interrupted work.".to_owned(),
+            progress_pct: None,
+            is_ready: false,
+            is_error: false,
+        },
+        v1::UpdatePhase::RolledBack => UpdateBannerSummary {
+            badge: "Rolled back".to_owned(),
+            headline: "Update rolled back".to_owned(),
+            detail: "The previous version was restored after a failed activation.".to_owned(),
+            progress_pct: None,
+            is_ready: false,
+            is_error: true,
+        },
+        v1::UpdatePhase::Failed => UpdateBannerSummary {
+            badge: "Failed".to_owned(),
+            headline: "Update failed".to_owned(),
+            detail: status
+                .last_error
+                .clone()
+                .filter(|e| !e.trim().is_empty())
+                .unwrap_or_else(|| "The last update attempt failed.".to_owned()),
+            progress_pct: None,
+            is_ready: false,
+            is_error: true,
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgeCredentialSourceView {
+    Env(String),
+    File(String),
+    Vault,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgeCredentialStatusView {
+    NotProvisioned,
+    Provisioned {
+        forge: String,
+        source: ForgeCredentialSourceView,
+    },
+    VaultUnavailable,
+    VaultError(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeCredentialDisplay {
+    pub badge: &'static str,
+    pub provenance: String,
+    pub cli_hint: String,
+    pub is_provisioned: bool,
+}
+
+fn is_valid_forge_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn is_valid_forge_secret_path(path: &str) -> bool {
+    path.starts_with('/') && !path.chars().any(char::is_control)
+}
+
+pub fn parse_forge_credential_ref(raw: &str) -> Result<ForgeCredentialSourceView, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Forge credential reference must be env:NAME or file:/absolute/path".to_owned(),
+        );
+    }
+    if let Some(name) = trimmed.strip_prefix("env:") {
+        if is_valid_forge_env_name(name) {
+            return Ok(ForgeCredentialSourceView::Env(name.to_owned()));
+        }
+        return Err("Environment reference must use an identifier like env:GH_TOKEN".to_owned());
+    }
+    if let Some(path) = trimmed.strip_prefix("file:") {
+        if is_valid_forge_secret_path(path) {
+            return Ok(ForgeCredentialSourceView::File(path.to_owned()));
+        }
+        return Err(
+            "File reference must use an absolute path like file:/run/secrets/gh".to_owned(),
+        );
+    }
+    Err(
+        "Forge credential reference must be env:NAME or file:/absolute/path (never a raw token)"
+            .to_owned(),
+    )
+}
+
+pub fn redact_forge_display(status: &ForgeCredentialStatusView) -> ForgeCredentialDisplay {
+    match status {
+        ForgeCredentialStatusView::NotProvisioned => ForgeCredentialDisplay {
+            badge: "Not provisioned",
+            provenance: "No forge credential reference configured".to_owned(),
+            cli_hint: "Configure env:GH_TOKEN or file:/absolute/path for GitHub PR sync."
+                .to_owned(),
+            is_provisioned: false,
+        },
+        ForgeCredentialStatusView::Provisioned { forge, source } => {
+            let provenance = match source {
+                ForgeCredentialSourceView::Env(name) => format!("env:{name}"),
+                ForgeCredentialSourceView::File(path) => format!("file:{path}"),
+                ForgeCredentialSourceView::Vault => "Vault".to_owned(),
+            };
+            ForgeCredentialDisplay {
+                badge: "Provisioned",
+                provenance,
+                cli_hint: format!(
+                    "{forge} PR sync uses this reference; the secret value is never displayed."
+                ),
+                is_provisioned: true,
+            }
+        }
+        ForgeCredentialStatusView::VaultUnavailable => ForgeCredentialDisplay {
+            badge: "Vault unavailable",
+            provenance: "Host credential vault is unavailable".to_owned(),
+            cli_hint: "Start or unlock the host credential vault before provisioning forge sync."
+                .to_owned(),
+            is_provisioned: false,
+        },
+        ForgeCredentialStatusView::VaultError(_) => ForgeCredentialDisplay {
+            badge: "Vault error",
+            provenance: "Credential vault read failed".to_owned(),
+            cli_hint: "Forge credential unavailable; reconfigure the source reference or retry."
+                .to_owned(),
+            is_provisioned: false,
+        },
+    }
+}
+
+pub const FORGE_VAULT_MANAGED_BADGE: &str = "Managed by akortd vault";
+
+pub fn format_forge_cli_command(source: &ForgeCredentialSourceView) -> Option<String> {
+    match source {
+        ForgeCredentialSourceView::Env(name) if is_valid_forge_env_name(name) => {
+            Some(format!("akortd --forge-token github=env:{name}"))
+        }
+        ForgeCredentialSourceView::File(path) if is_valid_forge_secret_path(path) => {
+            Some(format!("akortd --forge-token github=file:{path}"))
+        }
+        ForgeCredentialSourceView::Vault => None,
+        _ => None,
+    }
+}
+
+pub fn forge_ref_helper_error(raw: &str) -> Option<String> {
+    parse_forge_credential_ref(raw).err()
+}
+
+pub fn forge_ref_cli_command(raw: &str) -> Result<String, String> {
+    let source = parse_forge_credential_ref(raw)?;
+    format_forge_cli_command(&source).ok_or_else(|| {
+        "Forge credential reference must be env:NAME or file:/absolute/path (never a raw token)"
+            .to_owned()
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPolicyDraft {
+    pub role_key: String,
+    pub model_key: String,
+    pub require_owner_approval: bool,
+    pub min_remaining_quota_pct: Option<u32>,
+    pub policy_revision: u64,
+}
+
+pub fn build_model_approval_policy(
+    draft: &ModelPolicyDraft,
+) -> Result<v1::ModelApprovalPolicy, String> {
+    let role_key = draft.role_key.trim();
+    let model_key = draft.model_key.trim();
+    if role_key.is_empty() || model_key.is_empty() {
+        return Err("Role key and model key are required".to_owned());
+    }
+    if let Some(pct) = draft.min_remaining_quota_pct
+        && pct > 100
+    {
+        return Err("Minimum remaining quota must be between 0% and 100%".to_owned());
+    }
+    Ok(v1::ModelApprovalPolicy {
+        role_key: role_key.to_owned(),
+        model_key: model_key.to_owned(),
+        require_owner_approval: draft.require_owner_approval,
+        min_remaining_quota_pct: draft.min_remaining_quota_pct,
+        policy_revision: draft.policy_revision,
+    })
+}
+
+pub fn strict_default_model_policy(
+    role_key: &str,
+    model_key: &str,
+    policy_revision: u64,
+) -> v1::ModelApprovalPolicy {
+    v1::ModelApprovalPolicy {
+        role_key: role_key.trim().to_owned(),
+        model_key: model_key.trim().to_owned(),
+        require_owner_approval: true,
+        min_remaining_quota_pct: None,
+        policy_revision,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SettingsUiState {
+    forge_ref_draft: String,
+    forge_command: Option<String>,
+    forge_error: Option<String>,
+    model_role_draft: String,
+    model_model_draft: String,
+    model_require_approval: bool,
+    model_min_quota_pct: Option<u32>,
+    model_policy_error: Option<String>,
+    model_policy_notice: Option<String>,
+}
+
+impl Default for SettingsUiState {
+    fn default() -> Self {
+        Self {
+            forge_ref_draft: String::new(),
+            forge_command: None,
+            forge_error: None,
+            model_role_draft: String::new(),
+            model_model_draft: String::new(),
+            model_require_approval: true,
+            model_min_quota_pct: None,
+            model_policy_error: None,
+            model_policy_notice: None,
+        }
+    }
+}
+
+impl Global for SettingsUiState {}
+
+fn forge_ref_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
+    let mut cfg = TextInputConfig::single_line("env:GH_TOKEN or file:/abs/path");
+    cfg.monospace = true;
+    cfg.font_size = theme::size::MONO_LOG;
+    cfg.line_height = theme::size::MONO_LOG_LINE;
+    let input = input_for(SETTINGS_FORGE_REF_KEY, cfg, cx);
+    let id = input.entity_id();
+    let is_new = subscribed_inputs().lock().insert(id);
+    if is_new {
+        let initial = cx
+            .try_global::<SettingsUiState>()
+            .map(|ui| ui.forge_ref_draft.clone())
+            .unwrap_or_default();
+        input.update(cx, |field, cx| field.sync_external(&initial, cx));
+        cx.subscribe(&input, |_, _entity, event, cx| {
+            if let TextInputEvent::Change(next) = event {
+                cx.default_global::<SettingsUiState>().forge_ref_draft = next.clone();
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+    input
+}
+
+fn model_role_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
+    let mut cfg = TextInputConfig::single_line("Role key (e.g. builder)");
+    cfg.monospace = true;
+    cfg.font_size = theme::size::MONO_LOG;
+    cfg.line_height = theme::size::MONO_LOG_LINE;
+    let input = input_for(SETTINGS_MODEL_ROLE_KEY, cfg, cx);
+    let id = input.entity_id();
+    let is_new = subscribed_inputs().lock().insert(id);
+    if is_new {
+        let initial = cx
+            .try_global::<SettingsUiState>()
+            .map(|ui| ui.model_role_draft.clone())
+            .unwrap_or_default();
+        input.update(cx, |field, cx| field.sync_external(&initial, cx));
+        cx.subscribe(&input, |_, _entity, event, cx| {
+            if let TextInputEvent::Change(next) = event {
+                cx.default_global::<SettingsUiState>().model_role_draft = next.clone();
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+    input
+}
+
+fn model_key_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
+    let mut cfg = TextInputConfig::single_line("Model key (e.g. gpt-6.3-astra)");
+    cfg.monospace = true;
+    cfg.font_size = theme::size::MONO_LOG;
+    cfg.line_height = theme::size::MONO_LOG_LINE;
+    let input = input_for(SETTINGS_MODEL_MODEL_KEY, cfg, cx);
+    let id = input.entity_id();
+    let is_new = subscribed_inputs().lock().insert(id);
+    if is_new {
+        let initial = cx
+            .try_global::<SettingsUiState>()
+            .map(|ui| ui.model_model_draft.clone())
+            .unwrap_or_default();
+        input.update(cx, |field, cx| field.sync_external(&initial, cx));
+        cx.subscribe(&input, |_, _entity, event, cx| {
+            if let TextInputEvent::Change(next) = event {
+                cx.default_global::<SettingsUiState>().model_model_draft = next.clone();
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+    input
+}
 
 fn subscribed_inputs() -> &'static Mutex<HashSet<EntityId>> {
     static IDS: OnceLock<Mutex<HashSet<EntityId>>> = OnceLock::new();
@@ -526,6 +1008,8 @@ fn render_general_tab(
         )
         .child(status_card);
 
+    let updates_section = render_updates_section(session, bump, cx);
+
     div()
         .flex()
         .flex_col()
@@ -533,6 +1017,440 @@ fn render_general_tab(
         .child(workspace_prefs)
         .child(accessibility_section)
         .child(connection_section)
+        .child(updates_section)
+}
+
+fn toggle_chip(label: impl Into<SharedString>, active: bool) -> Div {
+    components::pill_chip(label, active)
+}
+
+fn render_updates_section(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let status = session.update_status();
+    let summary = update_banner_summary(status);
+    let policy = status.and_then(|s| s.policy.as_ref());
+    let policy_loaded = policy.is_some();
+    let auto_check = policy.is_none_or(|p| p.auto_check);
+    let auto_stage = policy.is_none_or(|p| p.auto_stage);
+    let channel = policy
+        .and_then(|p| p.channel)
+        .and_then(|raw| v1::UpdateChannel::try_from(raw).ok())
+        .unwrap_or(v1::UpdateChannel::Stable);
+    let drain_grace = policy.map_or(DEFAULT_DRAIN_GRACE_SECS, |p| p.drain_grace_secs);
+    let phase = session.update_phase().unwrap_or(v1::UpdatePhase::Idle);
+    let available_version = status
+        .and_then(|s| s.available.as_ref())
+        .map(|c| c.version.clone())
+        .filter(|v| !v.is_empty());
+    let staged_version = status
+        .and_then(|s| s.staged.as_ref())
+        .map(|c| c.version.clone())
+        .filter(|v| !v.is_empty());
+    let active_staged_version = staged_version.clone().or_else(|| available_version.clone());
+
+    let version_line = match status {
+        Some(s) if !s.current_version.is_empty() => {
+            let sha = if s.current_source_sha.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " ({})",
+                    s.current_source_sha.chars().take(8).collect::<String>()
+                )
+            };
+            format!("v{}{sha}", s.current_version)
+        }
+        _ => "Unknown".to_owned(),
+    };
+
+    let banner_color = if summary.is_error {
+        theme::DANGER
+    } else if summary.is_ready {
+        theme::ACCENT
+    } else {
+        theme::RECONNECT
+    };
+    let banner_bg = if summary.is_error {
+        theme::STATUS_RED
+    } else if summary.is_ready {
+        theme::STATUS_PURPLE
+    } else {
+        theme::STATUS_WARN
+    };
+    let mut banner = div()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .p(px(10.0))
+        .rounded(px(7.0))
+        .bg(banner_bg)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(components::icon(
+                    if summary.is_error {
+                        "circle-x"
+                    } else {
+                        "arrow-up"
+                    },
+                    13.0,
+                    banner_color,
+                ))
+                .child(
+                    components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        banner_color,
+                        summary.badge.clone(),
+                    )
+                    .font_weight(FontWeight::MEDIUM),
+                ),
+        )
+        .child(
+            components::text(
+                theme::size::CHROME + bump,
+                theme::INK,
+                summary.headline.clone(),
+            )
+            .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(components::metadata(
+            theme::size::CHROME_SMALL + bump,
+            summary.detail.clone(),
+        ));
+    if let Some(pct) = summary.progress_pct {
+        banner = banner
+            .child(components::progress_bar(pct / 100.0, theme::ACCENT))
+            .child(components::metadata(
+                theme::size::MONO_COUNTER + bump,
+                format!("{pct:.0}%"),
+            ));
+    }
+    if let Some(err) = status
+        .and_then(|s| s.last_error.as_deref())
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        banner = banner
+            .child(components::hairline_h())
+            .child(components::mono(
+                theme::size::MONO_COUNTER + bump,
+                theme::DANGER,
+                err.to_owned(),
+            ));
+    }
+
+    let policy_disabled_reason = "Refresh update status before editing daemon update policy";
+    let auto_check_chip = if policy_loaded {
+        toggle_chip(
+            if auto_check {
+                "Auto-check: On"
+            } else {
+                "Auto-check: Off"
+            },
+            auto_check,
+        )
+        .id("settings-update-auto-check")
+        .cursor_pointer()
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            let current = s.update_status().and_then(|st| st.policy.clone());
+            let next = build_updated_policy(
+                current.as_ref(),
+                UpdatePolicyPatch {
+                    auto_check: Some(!auto_check),
+                    ..Default::default()
+                },
+            );
+            s.set_update_policy(next, cx);
+        }))
+    } else {
+        toggle_chip("Auto-check: —", false)
+            .id("settings-update-auto-check")
+            .text_color(theme::DISABLED)
+            .cursor_not_allowed()
+            .tooltip(components::text_tooltip(policy_disabled_reason))
+    };
+    let auto_stage_chip = if policy_loaded {
+        toggle_chip(
+            if auto_stage {
+                "Auto-stage: On"
+            } else {
+                "Auto-stage: Off"
+            },
+            auto_stage,
+        )
+        .id("settings-update-auto-stage")
+        .cursor_pointer()
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            let current = s.update_status().and_then(|st| st.policy.clone());
+            let next = build_updated_policy(
+                current.as_ref(),
+                UpdatePolicyPatch {
+                    auto_stage: Some(!auto_stage),
+                    ..Default::default()
+                },
+            );
+            s.set_update_policy(next, cx);
+        }))
+    } else {
+        toggle_chip("Auto-stage: —", false)
+            .id("settings-update-auto-stage")
+            .text_color(theme::DISABLED)
+            .cursor_not_allowed()
+            .tooltip(components::text_tooltip(policy_disabled_reason))
+    };
+
+    let channel_chips = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .children(
+            [v1::UpdateChannel::Stable, v1::UpdateChannel::Beta]
+                .into_iter()
+                .map(|ch| {
+                    let active = policy_loaded && channel == ch;
+                    let label = match ch {
+                        v1::UpdateChannel::Stable => "Stable",
+                        v1::UpdateChannel::Beta => "Beta",
+                    };
+                    let chip = toggle_chip(label, active).id(SharedString::from(format!(
+                        "settings-update-channel-{label}"
+                    )));
+                    if policy_loaded {
+                        chip.cursor_pointer().on_click(cx.listener(
+                            move |s, _: &ClickEvent, _, cx| {
+                                let current = s.update_status().and_then(|st| st.policy.clone());
+                                let next = build_updated_policy(
+                                    current.as_ref(),
+                                    UpdatePolicyPatch {
+                                        channel: Some(ch),
+                                        ..Default::default()
+                                    },
+                                );
+                                s.set_update_policy(next, cx);
+                            },
+                        ))
+                    } else {
+                        chip.text_color(theme::DISABLED)
+                            .cursor_not_allowed()
+                            .tooltip(components::text_tooltip(policy_disabled_reason))
+                    }
+                }),
+        );
+
+    let grace_chips = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .children(DRAIN_GRACE_PRESETS.into_iter().map(|secs| {
+            let active = policy_loaded && drain_grace == secs;
+            let label = format!("{secs}s");
+            let chip = toggle_chip(label.clone(), active)
+                .id(SharedString::from(format!("settings-update-grace-{secs}")));
+            if policy_loaded {
+                chip.cursor_pointer()
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        let current = s.update_status().and_then(|st| st.policy.clone());
+                        let next = build_updated_policy(
+                            current.as_ref(),
+                            UpdatePolicyPatch {
+                                drain_grace_secs: Some(secs),
+                                ..Default::default()
+                            },
+                        );
+                        s.set_update_policy(next, cx);
+                    }))
+            } else {
+                chip.text_color(theme::DISABLED)
+                    .cursor_not_allowed()
+                    .tooltip(components::text_tooltip(policy_disabled_reason))
+            }
+        }));
+
+    let check_btn = components::secondary_button("settings-update-check", "Check now")
+        .h(px(26.0))
+        .px(px(10.0))
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.check_for_update(None, cx)));
+    let refresh_btn = components::secondary_button("settings-update-refresh", "Refresh")
+        .h(px(26.0))
+        .px(px(10.0))
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.refresh_update_status(cx)));
+
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(check_btn)
+        .child(refresh_btn);
+    if let Some(version) = available_version.clone() {
+        actions = actions.child(
+            components::secondary_button("settings-update-stage", format!("Stage v{version}"))
+                .h(px(26.0))
+                .px(px(10.0))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.stage_update(&version, cx);
+                })),
+        );
+    }
+    if phase == v1::UpdatePhase::Staged
+        && let Some(version) = active_staged_version.clone()
+    {
+        let desktop_version = version.clone();
+        let daemon_version = version.clone();
+        let hibernate_version = version.clone();
+        actions = actions
+            .child(
+                components::primary_button(
+                    "settings-update-apply-desktop",
+                    "Apply & Restart (Desktop)",
+                )
+                .h(px(26.0))
+                .px(px(10.0))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.apply_update(
+                        &desktop_version,
+                        Some(v1::UpdateApplyTarget::DesktopOnly),
+                        None,
+                        None,
+                        cx,
+                    );
+                })),
+            )
+            .child(
+                components::secondary_button(
+                    "settings-update-apply-daemon",
+                    "Apply & Restart (Daemon · Wait turns)",
+                )
+                .h(px(26.0))
+                .px(px(10.0))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.apply_update(
+                        &daemon_version,
+                        Some(v1::UpdateApplyTarget::Daemon),
+                        Some(v1::UpdateDrainMode::WaitActiveTurns),
+                        Some(drain_grace),
+                        cx,
+                    );
+                })),
+            )
+            .child(
+                components::secondary_button(
+                    "settings-update-apply-hibernate",
+                    "Hibernate & Apply",
+                )
+                .h(px(26.0))
+                .px(px(10.0))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.apply_update(
+                        &hibernate_version,
+                        Some(v1::UpdateApplyTarget::Daemon),
+                        Some(v1::UpdateDrainMode::HibernateNow),
+                        Some(drain_grace),
+                        cx,
+                    );
+                })),
+            );
+    }
+    if matches!(
+        phase,
+        v1::UpdatePhase::Available
+            | v1::UpdatePhase::Staging
+            | v1::UpdatePhase::Staged
+            | v1::UpdatePhase::Draining
+            | v1::UpdatePhase::Applying
+    ) {
+        actions = actions.child(
+            components::danger_button("settings-update-cancel", "Cancel")
+                .h(px(26.0))
+                .px(px(10.0))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.cancel_update(active_staged_version.clone(), cx);
+                })),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(components::icon("arrow-up", 13.0, theme::TERTIARY))
+                .child(components::section_label("UPDATES")),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .rounded(px(10.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .overflow_hidden()
+                .child(info_row("Current version", version_line, bump))
+                .child(components::hairline_h())
+                .child(div().p(px(12.0)).child(banner))
+                .child(components::hairline_h())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .px(px(14.0))
+                        .py(px(11.0))
+                        .child(components::section_label("POLICY & CHANNEL"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(auto_check_chip)
+                                .child(auto_stage_chip),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(components::metadata(
+                                    theme::size::CHROME_SMALL + bump,
+                                    "Channel",
+                                ))
+                                .child(channel_chips),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(components::metadata(
+                                    theme::size::CHROME_SMALL + bump,
+                                    "Drain grace",
+                                ))
+                                .child(grace_chips),
+                        ),
+                )
+                .child(components::hairline_h())
+                .child(div().p(px(12.0)).child(actions)),
+        )
 }
 
 fn render_remote_tab(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
@@ -914,6 +1832,8 @@ fn render_remote_tab(session: &DesktopSession, bump: f32, cx: &mut Context<Deskt
                 ),
         );
 
+    let forge_card = render_forge_credentials_card(session, bump, cx);
+
     div()
         .flex()
         .flex_col()
@@ -934,6 +1854,225 @@ fn render_remote_tab(session: &DesktopSession, bump: f32, cx: &mut Context<Deskt
                 .child(components::section_label("REMOTE CONNECTION MODES"))
                 .child(remote_modes_card),
         )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(components::section_label("GITHUB FORGE CREDENTIALS"))
+                .child(forge_card),
+        )
+}
+
+fn render_forge_credentials_card(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let ui = cx.default_global::<SettingsUiState>().clone();
+    let github_pr_count = session
+        .snapshot
+        .prs
+        .values()
+        .filter(|pr| pr.forge_key == "github")
+        .count();
+    let ref_input = forge_ref_input(cx);
+
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .rounded(px(10.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(14.0))
+                .py(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .min_w(px(0.0))
+                        .child(components::title(
+                            theme::size::CHROME + bump,
+                            "GitHub PR sync credential",
+                        ))
+                        .child(components::metadata(
+                            theme::size::CHROME_SMALL + bump,
+                            "Daemon PR sync reads credentials from the connected akortd host's encrypted vault. Desktop clients cannot inspect or mutate host vault tokens remotely yet.",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_none()
+                        .gap(px(5.0))
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .rounded_full()
+                        .bg(theme::RAISED)
+                        .border_1()
+                        .border_color(theme::CARD_EDGE)
+                        .child(components::icon("shield-check", 11.0, theme::MUTED))
+                        .child(components::text(
+                            theme::size::TRAY_LABEL + bump,
+                            theme::MUTED,
+                            FORGE_VAULT_MANAGED_BADGE,
+                        )),
+                ),
+        )
+        .child(components::hairline_h())
+        .child(info_row(
+            "Linked GitHub PRs",
+            format!("{github_pr_count} tracked"),
+            bump,
+        ))
+        .child(components::hairline_h())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .px(px(14.0))
+                .py(px(11.0))
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    "Provisioning command helper: enter env:NAME or file:/absolute/path (never a raw token), then copy the command to run on your akortd host.",
+                ))
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    "Run on your akortd host — desktop does not store or send tokens.",
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(7.0))
+                        .bg(theme::RAISED)
+                        .border_1()
+                        .border_color(theme::CARD_EDGE)
+                        .child(ref_input),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            components::primary_button("settings-forge-generate", "Generate command")
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                    let raw = cx.default_global::<SettingsUiState>().forge_ref_draft.clone();
+                                    match forge_ref_cli_command(&raw) {
+                                        Ok(command) => {
+                                            let ui = cx.default_global::<SettingsUiState>();
+                                            ui.forge_error = None;
+                                            ui.forge_command = Some(command);
+                                            cx.notify();
+                                        }
+                                        Err(error) => {
+                                            let ui = cx.default_global::<SettingsUiState>();
+                                            ui.forge_command = None;
+                                            ui.forge_error = Some(error);
+                                            cx.notify();
+                                        }
+                                    }
+                                })),
+                        )
+                        .child(
+                            components::secondary_button("settings-forge-clear", "Clear")
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                    {
+                                        let ui = cx.default_global::<SettingsUiState>();
+                                        ui.forge_error = None;
+                                        ui.forge_command = None;
+                                        ui.forge_ref_draft.clear();
+                                    }
+                                    let input = input_for(
+                                        SETTINGS_FORGE_REF_KEY,
+                                        TextInputConfig::single_line("env:GH_TOKEN or file:/abs/path"),
+                                        cx,
+                                    );
+                                    input.update(cx, |field, cx| field.sync_external("", cx));
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+    if let Some(command) = ui.forge_command.clone() {
+        let copy_command = command.clone();
+        card = card.child(components::hairline_h()).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .child(components::section_label("RUN ON YOUR akortd HOST"))
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(7.0))
+                        .bg(theme::BG)
+                        .border_1()
+                        .border_color(theme::CARD_EDGE)
+                        .child(components::mono(
+                            theme::size::MONO_LOG + bump,
+                            theme::INK,
+                            command,
+                        )),
+                )
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    "Run on your akortd host — desktop does not store or send tokens.",
+                ))
+                .child(
+                    components::secondary_button("settings-forge-copy", "Copy command")
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_command.clone()));
+                            s.push_info_toast("Copied daemon provisioning command", None, cx);
+                        })),
+                ),
+        );
+    }
+    if let Some(error) = ui.forge_error.clone() {
+        card = card.child(components::hairline_h()).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(14.0))
+                .py(px(9.0))
+                .bg(theme::STATUS_RED)
+                .child(components::icon("circle-x", 13.0, theme::DANGER))
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::DANGER,
+                    error,
+                )),
+        );
+    }
+    card
 }
 
 fn render_routing_tab(
@@ -998,6 +2137,8 @@ fn render_routing_tab(
         .child(components::hairline_h())
         .child(info_row("Default apply timing", "After this turn", bump));
 
+    let model_policies = render_model_approval_policies_section(session, bump, cx);
+
     div()
         .flex()
         .flex_col()
@@ -1018,6 +2159,399 @@ fn render_routing_tab(
                 .child(components::section_label("CONTEXT HANDOFF DEFAULTS"))
                 .child(handoff_card),
         )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(components::section_label("MODEL APPROVAL POLICIES"))
+                .child(model_policies),
+        )
+}
+
+fn quota_badge_label(pct: Option<u32>) -> String {
+    match pct {
+        Some(pct) => format!("Quota floor {pct}%"),
+        None => "No quota floor".to_owned(),
+    }
+}
+
+fn render_model_approval_policies_section(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let ui = cx.default_global::<SettingsUiState>().clone();
+    let policies = session.model_approval_policies();
+
+    let mut list = div().flex().flex_col().gap(px(6.0));
+    if policies.is_empty() {
+        list = list.child(
+            div()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::hairline_rgba())
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    "No model approval policies cached yet. Save or refresh a policy to load it.",
+                )),
+        );
+    } else {
+        for policy in policies {
+            let role_key = policy.role_key.clone();
+            let model_key = policy.model_key.clone();
+            let revision = policy.policy_revision.max(1);
+            let quota = policy.min_remaining_quota_pct;
+            let require_now = policy.require_owner_approval;
+            let toggle_id = role_key.clone();
+            let toggle_model = model_key.clone();
+            let toggle_pct = quota;
+            let toggle_btn = components::secondary_button(
+                SharedString::from(format!("model-policy-toggle-{role_key}-{model_key}")),
+                if require_now {
+                    "Require approval: On"
+                } else {
+                    "Require approval: Off"
+                },
+            )
+            .h(px(24.0))
+            .px(px(8.0))
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.set_model_approval_policy(
+                    v1::ModelApprovalPolicy {
+                        role_key: toggle_id.clone(),
+                        model_key: toggle_model.clone(),
+                        require_owner_approval: !require_now,
+                        min_remaining_quota_pct: toggle_pct,
+                        policy_revision: revision,
+                    },
+                    cx,
+                );
+            }));
+            let reset_role = role_key.clone();
+            let reset_model = model_key.clone();
+            let reset_btn = components::secondary_button(
+                SharedString::from(format!("model-policy-reset-{role_key}-{model_key}")),
+                "Reset strict",
+            )
+            .h(px(24.0))
+            .px(px(8.0))
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.set_model_approval_policy(
+                    strict_default_model_policy(&reset_role, &reset_model, revision),
+                    cx,
+                );
+            }));
+            let edit_role = role_key.clone();
+            let edit_model = model_key.clone();
+            let edit_btn = components::secondary_button(
+                SharedString::from(format!("model-policy-edit-{role_key}-{model_key}")),
+                "Edit",
+            )
+            .h(px(24.0))
+            .px(px(8.0))
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                let ui = cx.default_global::<SettingsUiState>();
+                ui.model_role_draft = edit_role.clone();
+                ui.model_model_draft = edit_model.clone();
+                ui.model_require_approval = require_now;
+                ui.model_min_quota_pct = quota;
+                ui.model_policy_error = None;
+                ui.model_policy_notice = None;
+                let role_input = input_for(
+                    SETTINGS_MODEL_ROLE_KEY,
+                    TextInputConfig::single_line("Role key (e.g. builder)"),
+                    cx,
+                );
+                role_input.update(cx, |field, cx| {
+                    field.sync_external(&edit_role, cx);
+                });
+                let model_input = input_for(
+                    SETTINGS_MODEL_MODEL_KEY,
+                    TextInputConfig::single_line("Model key (e.g. gpt-6.3-astra)"),
+                    cx,
+                );
+                model_input.update(cx, |field, cx| {
+                    field.sync_external(&edit_model, cx);
+                });
+                cx.notify();
+            }));
+            let quota_bg = if quota.is_some() {
+                theme::STATUS_WARN
+            } else {
+                theme::RAISED
+            };
+            let quota_fg = if quota.is_some() {
+                theme::RECONNECT
+            } else {
+                theme::MUTED
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme::PANEL)
+                    .border_1()
+                    .border_color(theme::hairline_rgba())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .min_w(px(0.0))
+                            .child(components::mono(
+                                theme::size::MONO_LOG + bump,
+                                theme::INK,
+                                format!("{role_key} · {model_key}"),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded_full()
+                                            .bg(quota_bg)
+                                            .child(components::text(
+                                                theme::size::TRAY_LABEL + bump,
+                                                quota_fg,
+                                                quota_badge_label(quota),
+                                            )),
+                                    )
+                                    .child(components::metadata(
+                                        theme::size::CHROME_SMALL + bump,
+                                        format!("rev {}", policy.policy_revision),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(edit_btn)
+                            .child(reset_btn)
+                            .child(toggle_btn),
+                    ),
+            );
+        }
+    }
+
+    let role_input = model_role_input(cx);
+    let model_input = model_key_input(cx);
+    let require_toggle = components::secondary_button(
+        "model-policy-require-toggle",
+        if ui.model_require_approval {
+            "Require owner approval: On"
+        } else {
+            "Require owner approval: Off"
+        },
+    )
+    .h(px(26.0))
+    .px(px(10.0))
+    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+        let ui = cx.default_global::<SettingsUiState>();
+        ui.model_require_approval = !ui.model_require_approval;
+        cx.notify();
+    }));
+    let quota_chips = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .children(QUOTA_PRESETS.into_iter().map(|pct| {
+            let wanted = (pct != 0).then_some(pct);
+            let active = ui.model_min_quota_pct == wanted;
+            let label = if pct == 0 {
+                "Off".to_owned()
+            } else {
+                format!("{pct}%")
+            };
+            toggle_chip(label, active)
+                .id(SharedString::from(format!("model-policy-quota-{pct}")))
+                .cursor_pointer()
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    let ui = cx.default_global::<SettingsUiState>();
+                    ui.model_min_quota_pct = wanted;
+                    cx.notify();
+                }))
+        }));
+    let save_btn = components::primary_button("model-policy-save", "Save policy")
+        .h(px(28.0))
+        .px(px(12.0))
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+            let ui = cx.default_global::<SettingsUiState>().clone();
+            let role = ui.model_role_draft.trim().to_owned();
+            let model = ui.model_model_draft.trim().to_owned();
+            let loaded = s
+                .model_approval_policy(&role, &model)
+                .map(|p| p.policy_revision)
+                .unwrap_or(0);
+            let draft = ModelPolicyDraft {
+                role_key: role.clone(),
+                model_key: model.clone(),
+                require_owner_approval: ui.model_require_approval,
+                min_remaining_quota_pct: ui.model_min_quota_pct,
+                policy_revision: loaded.max(1),
+            };
+            match build_model_approval_policy(&draft) {
+                Ok(policy) => {
+                    {
+                        let ui = cx.default_global::<SettingsUiState>();
+                        ui.model_policy_error = None;
+                        ui.model_policy_notice = Some(format!(
+                            "Submitted policy update for {} · {} — awaiting daemon confirmation",
+                            policy.role_key, policy.model_key
+                        ));
+                    }
+                    s.set_model_approval_policy(policy, cx);
+                }
+                Err(error) => {
+                    let ui = cx.default_global::<SettingsUiState>();
+                    ui.model_policy_notice = None;
+                    ui.model_policy_error = Some(error);
+                    cx.notify();
+                }
+            }
+        }));
+    let reset_btn = components::secondary_button("model-policy-reset-form", "Reset to strict")
+        .h(px(28.0))
+        .px(px(12.0))
+        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+            let ui = cx.default_global::<SettingsUiState>();
+            ui.model_require_approval = true;
+            ui.model_min_quota_pct = None;
+            ui.model_policy_error = None;
+            ui.model_policy_notice =
+                Some("Submitted strict reset — awaiting daemon confirmation".to_owned());
+            cx.notify();
+        }));
+    let refresh_btn = components::secondary_button("model-policy-refresh", "Refresh")
+        .h(px(28.0))
+        .px(px(12.0))
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+            let role = cx
+                .default_global::<SettingsUiState>()
+                .model_role_draft
+                .trim()
+                .to_owned();
+            let model = cx
+                .default_global::<SettingsUiState>()
+                .model_model_draft
+                .trim()
+                .to_owned();
+            if role.is_empty() || model.is_empty() {
+                let ui = cx.default_global::<SettingsUiState>();
+                ui.model_policy_notice = None;
+                ui.model_policy_error = Some("Role key and model key are required".to_owned());
+                cx.notify();
+            } else {
+                let ui = cx.default_global::<SettingsUiState>();
+                ui.model_policy_error = None;
+                ui.model_policy_notice = None;
+                cx.notify();
+                s.refresh_model_approval_policy(&role, &model, cx);
+            }
+        }));
+
+    let mut editor = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .rounded(px(10.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .p(px(12.0))
+        .child(components::title(
+            theme::size::CHROME + bump,
+            "Edit model approval policy",
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(7.0))
+                        .bg(theme::RAISED)
+                        .border_1()
+                        .border_color(theme::CARD_EDGE)
+                        .child(role_input),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(7.0))
+                        .bg(theme::RAISED)
+                        .border_1()
+                        .border_color(theme::CARD_EDGE)
+                        .child(model_input),
+                ),
+        )
+        .child(require_toggle)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    "Min remaining quota %",
+                ))
+                .child(quota_chips),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(save_btn)
+                .child(reset_btn)
+                .child(refresh_btn),
+        );
+    if let Some(error) = ui.model_policy_error.clone() {
+        editor = editor.child(components::text(
+            theme::size::CHROME_SMALL + bump,
+            theme::DANGER,
+            error,
+        ));
+    }
+    if let Some(notice) = ui.model_policy_notice.clone() {
+        editor = editor.child(components::text(
+            theme::size::CHROME_SMALL + bump,
+            Token(0x72E0B0),
+            notice,
+        ));
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(list)
+        .child(editor)
 }
 
 fn render_keyboard_tab(bump: f32) -> Div {

@@ -1,5 +1,6 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use akort_client::StoreSnapshot;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, ClickEvent, Context, FontWeight,
     InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
@@ -9,13 +10,41 @@ use gpui::{
 use crate::components;
 use crate::layout::LayoutRects;
 use crate::perf::ease_out_quint;
-use crate::session::{DesktopSession, EnvTab, ManagementView, SettingsTab};
-use crate::theme::{self, AgentState};
+use crate::session::{
+    DesktopSession, EnvTab, ManagementView, RoutingTab, SettingsTab, sorted_account_sources,
+};
+use crate::theme::{self, AgentState, Token};
 use crate::v1;
+use crate::views::routing::{
+    QuotaBarModel, UnifiedAccountRow, build_unified_account_row, ensure_cooldown_ticker,
+    rows_have_active_countdown,
+};
 
 use super::top_highlight_seam;
 
 pub(super) const ACCOUNT_POPOVER_W: f32 = 324.0;
+const MAX_COMPACT_UNIFIED_ACCOUNTS: usize = 4;
+
+pub(super) fn compact_unified_account_rows(
+    snapshot: &StoreSnapshot,
+    now_unix_secs: i64,
+) -> Vec<UnifiedAccountRow> {
+    sorted_account_sources(snapshot)
+        .into_iter()
+        .take(MAX_COMPACT_UNIFIED_ACCOUNTS)
+        .map(|source| build_unified_account_row(snapshot, source, now_unix_secs))
+        .collect()
+}
+
+pub(super) fn format_compact_quota(model: Option<&QuotaBarModel>) -> String {
+    match model {
+        Some(model) => format!(
+            "{} {} · {}",
+            model.window_label, model.pct_label, model.resets_label
+        ),
+        None => "—".to_owned(),
+    }
+}
 
 pub(super) fn open_remote_account_settings(
     session: &mut DesktopSession,
@@ -370,11 +399,165 @@ pub(super) fn render_account_popover(
         ));
     }
 
+    let now_unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let unified_rows = compact_unified_account_rows(&session.snapshot, now_unix_secs);
+    let any_countdown = rows_have_active_countdown(&unified_rows);
+    ensure_cooldown_ticker(any_countdown, cx);
+
+    let mut unified_section = div()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .pb(px(2.0))
+                .child(components::section_label("UNIFIED ACCOUNTS"))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::TERTIARY,
+                    format!("{} sources", session.account_sources().len()),
+                )),
+        );
+
+    if unified_rows.is_empty() {
+        unified_section = unified_section.child(components::metadata(
+            theme::size::TRAY_LABEL + bump,
+            "No unified account sources configured yet.",
+        ));
+    } else {
+        for row in &unified_rows {
+            let quota_5h = format_compact_quota(row.quota_5h.as_ref());
+            let quota_7d = format_compact_quota(row.quota_7d.as_ref());
+            let mut badges = div().flex().flex_row().items_center().gap(px(4.0));
+            if row.in_cooldown {
+                badges = badges.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(px(18.0))
+                        .px(px(6.0))
+                        .rounded(px(4.0))
+                        .bg(theme::STATUS_WARN)
+                        .child(components::mono(
+                            theme::size::TRAY_LABEL + bump,
+                            Token(0xFFCA6A),
+                            row.cooldown_label
+                                .clone()
+                                .unwrap_or_else(|| "Cooldown".to_owned()),
+                        )),
+                );
+            }
+            if !row.enabled {
+                badges = badges.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(px(18.0))
+                        .px(px(6.0))
+                        .rounded(px(4.0))
+                        .bg(theme::STATUS_RED)
+                        .child(components::mono(
+                            theme::size::TRAY_LABEL + bump,
+                            theme::DANGER,
+                            "Disabled",
+                        )),
+                );
+            }
+            unified_section = unified_section.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "popover-unified-source-{}",
+                        row.source_id
+                    )))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(theme::PANEL)
+                    .border_1()
+                    .border_color(theme::HAIRLINE)
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(components::mono(
+                                        theme::size::MONO_COUNTER + bump,
+                                        theme::ACCENT,
+                                        row.kind_label,
+                                    ))
+                                    .child(
+                                        components::text(
+                                            theme::size::TRAY_LABEL + bump,
+                                            theme::INK,
+                                            row.label.clone(),
+                                        )
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .truncate(),
+                                    ),
+                            )
+                            .child(badges),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(components::mono(
+                                theme::size::MONO_COUNTER + bump,
+                                theme::TERTIARY,
+                                quota_5h,
+                            ))
+                            .child(components::mono(
+                                theme::size::MONO_COUNTER + bump,
+                                theme::TERTIARY,
+                                quota_7d,
+                            )),
+                    ),
+            );
+        }
+    }
+
     let quick_links = div()
         .flex()
         .flex_col()
         .gap(px(2.0))
         .p(px(6.0))
+        .child(
+            popover_action_row(
+                "account-manage-unified-accounts",
+                "sliders-horizontal",
+                "Manage Unified Accounts & + Add source",
+                bump,
+            )
+            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                s.close_account_popover(cx);
+                s.open_management(Some(ManagementView::Routing(RoutingTab::Pools)), cx);
+            })),
+        )
         .child(
             popover_action_row(
                 "account-open-remote-settings",
@@ -444,6 +627,8 @@ pub(super) fn render_account_popover(
         .child(header)
         .child(components::hairline_h())
         .child(coord_section)
+        .child(components::hairline_h())
+        .child(unified_section)
         .child(components::hairline_h())
         .child(devices_section)
         .child(components::hairline_h())
@@ -523,4 +708,78 @@ fn popover_action_row(
                 ),
         )
         .child(components::icon("chevron-right", 12.0, theme::TERTIARY))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn source(id: &str, priority: u32, kind: v1::AccountSourceKind) -> v1::AccountSource {
+        let local = kind == v1::AccountSourceKind::Local;
+        v1::AccountSource {
+            r#ref: Some(v1::Ref {
+                kind: "account_sources".to_owned(),
+                id: id.to_owned(),
+                revision: 1,
+                environment_id: String::new(),
+            }),
+            kind: Some(kind as i32),
+            harness_key: "claude".to_owned(),
+            label: format!("Source {id}"),
+            priority,
+            enabled: true,
+            base_url: (!local).then(|| "https://proxy.example".to_owned()),
+            secret_ref: (kind == v1::AccountSourceKind::Cliproxy)
+                .then(|| format!("keychain:akort/account/claude/{id}/api-key")),
+            upstream_identity: format!("up-{id}"),
+            refresh_owner: Some(match kind {
+                v1::AccountSourceKind::Local => v1::AccountRefreshOwner::LocalHarness,
+                v1::AccountSourceKind::Cliproxy => v1::AccountRefreshOwner::Cliproxy,
+                v1::AccountSourceKind::Custom => v1::AccountRefreshOwner::None,
+            } as i32),
+            home_path: local.then(|| format!("/var/lib/akort/accounts/claude/{id}")),
+            generation: 1,
+        }
+    }
+
+    #[test]
+    fn compact_unified_accounts_cap_at_four_in_priority_order() {
+        let sources: BTreeMap<String, v1::AccountSource> = [
+            source("a", 2, v1::AccountSourceKind::Local),
+            source("b", 0, v1::AccountSourceKind::Cliproxy),
+            source("c", 1, v1::AccountSourceKind::Custom),
+            source("d", 3, v1::AccountSourceKind::Local),
+            source("e", 4, v1::AccountSourceKind::Custom),
+        ]
+        .into_iter()
+        .map(|s| (s.r#ref.as_ref().unwrap().id.clone(), s))
+        .collect();
+        let snapshot = StoreSnapshot {
+            account_sources: Arc::new(sources),
+            ..Default::default()
+        };
+        let rows = compact_unified_account_rows(&snapshot, 1_000);
+        assert_eq!(rows.len(), MAX_COMPACT_UNIFIED_ACCOUNTS);
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.source_id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "c", "a", "d"]
+        );
+    }
+
+    #[test]
+    fn compact_quota_formatting_is_honest_and_deterministic() {
+        assert_eq!(format_compact_quota(None), "—");
+        let model = QuotaBarModel {
+            window_label: "5h",
+            used_fraction: 0.42,
+            pct_label: "42%".to_owned(),
+            resets_label: "2h 00m".to_owned(),
+        };
+        assert_eq!(format_compact_quota(Some(&model)), "5h 42% · 2h 00m");
+    }
 }

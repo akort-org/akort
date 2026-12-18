@@ -11,7 +11,9 @@ use gpui::{
 
 use crate::components;
 use crate::layout::{LayoutRects, PANEL_TOOLBAR_H};
-use crate::session::{DesktopSession, DetailsSubView, PanelTab, resolve_agent_route_view};
+use crate::session::{
+    DesktopSession, DetailsSubView, PanelTab, SettingsTab, resolve_agent_route_view,
+};
 use crate::text_input::{self, TextInputConfig, TextInputEvent};
 use crate::theme::{self, AgentState};
 use crate::v1;
@@ -44,12 +46,21 @@ impl InboxFilter {
     }
 }
 
+pub const MAX_VISIBLE_REVERSE_ITEMS: usize = 10;
+
+pub fn visible_slice_len(total: usize, expanded: bool, cap: usize) -> usize {
+    if expanded { total } else { total.min(cap) }
+}
+
 #[derive(Default)]
 struct NeedsYouUiState {
     filter: InboxFilter,
     focused_card_index: usize,
     chosen_options: HashMap<String, String>,
     expanded_commands: HashSet<String>,
+    show_all_recent_decisions: bool,
+    show_all_relaxed_policies: bool,
+    show_all_tab_bindings: bool,
     subscriptions: HashMap<String, Subscription>,
     focus_handle: Option<FocusHandle>,
 }
@@ -128,16 +139,192 @@ fn capitalize(value: &str) -> String {
     }
 }
 
+pub fn request_matches_approvals_filter(req: &v1::OwnerRequest) -> bool {
+    matches!(
+        req.body,
+        Some(
+            v1::owner_request::Body::Approval(_)
+                | v1::owner_request::Body::Grant(_)
+                | v1::owner_request::Body::ModelApproval(_)
+                | v1::owner_request::Body::BrowserOrigin(_)
+        )
+    )
+}
+
 fn matches_filter(req: &v1::OwnerRequest, filter: InboxFilter) -> bool {
     match filter {
         InboxFilter::All => true,
         InboxFilter::Blocking => req.blocking,
-        InboxFilter::Approvals => matches!(
-            req.body,
-            Some(v1::owner_request::Body::Approval(_) | v1::owner_request::Body::Grant(_))
-        ),
+        InboxFilter::Approvals => request_matches_approvals_filter(req),
         InboxFilter::Ci => matches!(req.body, Some(v1::owner_request::Body::FailedCi(_))),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelApprovalLabels {
+    pub allow_label: String,
+    pub fallback_label: String,
+    pub route_spec: String,
+    pub account_id: String,
+    pub policy_revision: u64,
+    pub account_generation: u64,
+}
+
+const ABSENT_EFFORT: &str = "<absent>";
+
+fn display_effort(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty() && trimmed != ABSENT_EFFORT).then_some(trimmed)
+}
+
+pub fn format_model_approval_labels(body: &v1::ModelApprovalBody) -> ModelApprovalLabels {
+    let binding = body.binding.as_ref();
+    let selected_model = binding
+        .map(|b| b.selected_model.trim())
+        .filter(|model| !model.is_empty())
+        .unwrap_or_else(|| body.primary_model.trim());
+    let effort = binding.and_then(|b| display_effort(&b.reasoning_effort));
+    let allow_label = match (selected_model.is_empty(), effort) {
+        (false, Some(effort)) => format!("Allow {selected_model} ({effort})"),
+        (false, None) => format!("Allow {selected_model}"),
+        (true, _) => "Allow model".to_owned(),
+    };
+    let role_label = if body.role_key.trim().is_empty() {
+        "role"
+    } else {
+        body.role_key.trim()
+    };
+    let primary_label = body.primary_model.trim();
+    let fallback_label = if primary_label.is_empty() {
+        format!("Use standard {role_label}")
+    } else {
+        format!("Use standard {role_label} ({primary_label})")
+    };
+    ModelApprovalLabels {
+        allow_label,
+        fallback_label,
+        route_spec: binding.map(|b| b.route_spec.clone()).unwrap_or_default(),
+        account_id: binding.map(|b| b.account_id.clone()).unwrap_or_default(),
+        policy_revision: binding.map_or(0, |b| b.policy_revision),
+        account_generation: binding.map_or(0, |b| b.account_generation),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserOriginCardView {
+    pub tool_label: &'static str,
+    pub bound_origin: String,
+    pub target_origin: String,
+    pub binding_id: String,
+    pub profile_id: String,
+    pub tab_id: String,
+    pub frame_id: String,
+    pub attachment_label: &'static str,
+    pub summary: String,
+}
+
+fn browser_tool_label(tool: Option<i32>) -> &'static str {
+    match tool.and_then(|raw| v1::BrowserTool::try_from(raw).ok()) {
+        Some(v1::BrowserTool::TabsContext) => "Tabs context",
+        Some(v1::BrowserTool::TabsCreate) => "Tabs create",
+        Some(v1::BrowserTool::Navigate) => "Navigate",
+        Some(v1::BrowserTool::ResizeWindow) => "Resize window",
+        Some(v1::BrowserTool::ReadPage) => "Read page",
+        Some(v1::BrowserTool::Find) => "Find",
+        Some(v1::BrowserTool::GetPageText) => "Get page text",
+        Some(v1::BrowserTool::Screenshot) => "Screenshot",
+        Some(v1::BrowserTool::Computer) => "Computer",
+        Some(v1::BrowserTool::FormInput) => "Form input",
+        Some(v1::BrowserTool::JavascriptTool) => "JavaScript tool",
+        Some(v1::BrowserTool::UploadImage) => "Upload image",
+        Some(v1::BrowserTool::ReadConsoleMessages) => "Read console messages",
+        Some(v1::BrowserTool::ReadNetworkRequests) => "Read network requests",
+        Some(v1::BrowserTool::ClipCapture) => "Clip capture",
+        Some(v1::BrowserTool::GifCapture) => "GIF capture",
+        None => "Browser tool",
+    }
+}
+
+fn attachment_label(attachment: Option<i32>) -> &'static str {
+    match attachment.and_then(|raw| v1::BrowserTabAttachment::try_from(raw).ok()) {
+        Some(v1::BrowserTabAttachment::AkortTabGroup) => "Akort tab group",
+        Some(v1::BrowserTabAttachment::UserAttached) => "User-attached tab",
+        None => "Unknown attachment",
+    }
+}
+
+fn external_origin_approval_label(approval: Option<i32>) -> &'static str {
+    match approval.and_then(|raw| v1::ExternalOriginApproval::try_from(raw).ok()) {
+        Some(v1::ExternalOriginApproval::NotRequired) => "Not required",
+        Some(v1::ExternalOriginApproval::Pending) => "Pending",
+        Some(v1::ExternalOriginApproval::Approved) => "Approved",
+        Some(v1::ExternalOriginApproval::Denied) => "Denied",
+        None => "Unknown",
+    }
+}
+
+fn binding_id(binding: &v1::BrowserTabBinding) -> &str {
+    binding.r#ref.as_ref().map_or("", |r| r.id.as_str())
+}
+
+pub fn format_browser_origin_card(body: &v1::BrowserOriginApprovalBody) -> BrowserOriginCardView {
+    let binding = body.binding.as_ref();
+    BrowserOriginCardView {
+        tool_label: browser_tool_label(body.tool),
+        bound_origin: binding.map(|b| b.origin.clone()).unwrap_or_default(),
+        target_origin: body.target_origin.clone(),
+        binding_id: binding.map(binding_id).unwrap_or_default().to_owned(),
+        profile_id: binding.map(|b| b.profile_id.clone()).unwrap_or_default(),
+        tab_id: binding.map(|b| b.tab_id.clone()).unwrap_or_default(),
+        frame_id: binding.map(|b| b.frame_id.clone()).unwrap_or_default(),
+        attachment_label: attachment_label(binding.and_then(|b| b.attachment)),
+        summary: body.summary.clone(),
+    }
+}
+
+fn resolved_timestamp_key(resolution: &v1::RequestResolution) -> (i64, i32) {
+    resolution
+        .resolved_at
+        .as_ref()
+        .map_or((0, 0), |ts| (ts.seconds, ts.nanos))
+}
+
+pub fn resolved_model_approvals(
+    snapshot: &akort_client::StoreSnapshot,
+) -> Vec<(
+    &v1::OwnerRequest,
+    &v1::ModelApprovalBody,
+    &v1::RequestResolution,
+)> {
+    let mut rows: Vec<(
+        &v1::OwnerRequest,
+        &v1::ModelApprovalBody,
+        &v1::RequestResolution,
+    )> = snapshot
+        .requests
+        .values()
+        .filter_map(|req| {
+            let Some(v1::owner_request::Body::ModelApproval(body)) = &req.body else {
+                return None;
+            };
+            let resolution = req.resolution.as_ref()?;
+            Some((req, body, resolution))
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        resolved_timestamp_key(b.2)
+            .cmp(&resolved_timestamp_key(a.2))
+            .then_with(|| request_id(b.0).cmp(&request_id(a.0)))
+    });
+    rows
+}
+
+pub fn active_browser_tab_bindings(
+    snapshot: &akort_client::StoreSnapshot,
+) -> Vec<&v1::BrowserTabBinding> {
+    let mut rows: Vec<&v1::BrowserTabBinding> = snapshot.tab_bindings.values().collect();
+    rows.sort_by(|a, b| binding_id(a).cmp(binding_id(b)));
+    rows
 }
 
 fn approval_preview_lines(approval: &v1::ApprovalBody) -> Option<Vec<(String, bool)>> {
@@ -384,7 +571,7 @@ fn render_switch_back_button(
         .into_any_element()
 }
 
-fn confirm_focused_request(
+pub fn confirm_focused_request(
     session: &mut DesktopSession,
     req: &v1::OwnerRequest,
     cx: &mut Context<DesktopSession>,
@@ -458,10 +645,15 @@ fn confirm_focused_request(
                 cx,
             );
         }
-        Some(
-            v1::owner_request::Body::ModelApproval(_) | v1::owner_request::Body::BrowserOrigin(_),
-        )
-        | None => {}
+        Some(v1::owner_request::Body::ModelApproval(body)) => {
+            if let Some(binding) = body.binding.as_ref() {
+                session.approve_model(&req_id, binding.clone(), cx);
+            }
+        }
+        Some(v1::owner_request::Body::BrowserOrigin(_)) => {
+            session.answer_browser_origin_approval(&req_id, v1::ApprovalDecision::AllowOnce, cx);
+        }
+        None => {}
     }
 }
 
@@ -584,8 +776,26 @@ pub fn render_needs_you(
                 })),
         );
 
+    let show_reverse_states = matches!(filter, InboxFilter::All | InboxFilter::Approvals);
     let body = if filtered.is_empty() && standalone_failbacks.is_empty() {
-        render_empty_state(total_count == 0, filter, bump, cx)
+        let mut empty = div()
+            .id("needs-you-scroll")
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(render_empty_state(total_count == 0, filter, bump, cx));
+        if show_reverse_states {
+            empty = empty.child(
+                div()
+                    .px(px(16.0))
+                    .pb(px(16.0))
+                    .child(render_reverse_states(session, bump, cx)),
+            );
+        }
+        empty.into_any_element()
     } else {
         let mut primary_used = false;
         let mut cards = div()
@@ -650,11 +860,37 @@ pub fn render_needs_you(
                         session, req, esc, is_focused, bump, cx,
                     ));
                 }
-                Some(
-                    v1::owner_request::Body::ModelApproval(_)
-                    | v1::owner_request::Body::BrowserOrigin(_),
-                )
-                | None => {}
+                Some(v1::owner_request::Body::ModelApproval(body)) => {
+                    let use_primary = !primary_used;
+                    if use_primary {
+                        primary_used = true;
+                    }
+                    cards = cards.child(render_model_approval_card(
+                        session,
+                        req,
+                        body,
+                        use_primary,
+                        is_focused,
+                        bump,
+                        cx,
+                    ));
+                }
+                Some(v1::owner_request::Body::BrowserOrigin(body)) => {
+                    let use_primary = !primary_used;
+                    if use_primary {
+                        primary_used = true;
+                    }
+                    cards = cards.child(render_browser_origin_card(
+                        session,
+                        req,
+                        body,
+                        use_primary,
+                        is_focused,
+                        bump,
+                        cx,
+                    ));
+                }
+                None => {}
             }
         }
 
@@ -663,6 +899,10 @@ pub fn render_needs_you(
             cards = cards.child(render_failback_card(
                 session, agent_id, is_focused, bump, cx,
             ));
+        }
+
+        if show_reverse_states {
+            cards = cards.child(render_reverse_states(session, bump, cx));
         }
 
         cards.into_any_element()
@@ -777,6 +1017,767 @@ pub fn render_needs_you(
         .child(toolbar)
         .child(body)
         .into_any_element()
+}
+
+fn open_settings_routing(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
+    session.set_settings_open(true, cx);
+    session.set_settings_tab(SettingsTab::Routing, cx);
+}
+
+fn render_model_approval_card(
+    session: &DesktopSession,
+    req: &v1::OwnerRequest,
+    body: &v1::ModelApprovalBody,
+    use_primary: bool,
+    focused: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let req_id = request_id(req);
+    let source = resolve_source_info(session, req);
+    let labels = format_model_approval_labels(body);
+    let role_key = body.role_key.clone();
+    let model_key = body
+        .binding
+        .as_ref()
+        .map(|binding| binding.selected_model.clone())
+        .unwrap_or_default();
+    let binding = body.binding.clone();
+    let allow_disabled = binding.is_none();
+
+    let allow_btn = if allow_disabled {
+        components::disabled_cta(
+            SharedString::from(format!("model-approval-allow-{req_id}")),
+            labels.allow_label.clone(),
+            "This approval card carries no binding to authorize.",
+        )
+        .into_any_element()
+    } else {
+        let btn = if use_primary {
+            components::primary_button(
+                SharedString::from(format!("model-approval-allow-{req_id}")),
+                labels.allow_label.clone(),
+            )
+        } else {
+            components::secondary_button(
+                SharedString::from(format!("model-approval-allow-{req_id}")),
+                labels.allow_label.clone(),
+            )
+        };
+        let approve_req_id = req_id.clone();
+        btn.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            if let Some(binding) = binding.clone() {
+                s.approve_model(&approve_req_id, binding, cx);
+            }
+        }))
+        .into_any_element()
+    };
+
+    let fallback_id = req_id.clone();
+    let fallback_btn = components::secondary_button(
+        SharedString::from(format!("model-approval-fallback-{req_id}")),
+        labels.fallback_label.clone(),
+    )
+    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+        s.deny_model(&fallback_id, cx);
+    }));
+
+    let policy = session.model_approval_policy(&role_key, &model_key);
+    let policy_revision = policy
+        .map(|p| p.policy_revision)
+        .filter(|revision| *revision > 0)
+        .unwrap_or(labels.policy_revision);
+    let policy_require = policy.is_none_or(|p| p.require_owner_approval);
+    let policy_quota = policy.and_then(|p| p.min_remaining_quota_pct);
+    let already_auto_allowed = !policy_require;
+    let quick_role = role_key.clone();
+    let quick_model = model_key.clone();
+    let auto_allow_btn = if already_auto_allowed {
+        components::disabled_cta(
+            SharedString::from(format!("model-approval-auto-allow-{req_id}")),
+            "Auto-allow policy",
+            "Owner approval is already disabled for this role and model.",
+        )
+        .into_any_element()
+    } else {
+        components::secondary_button(
+            SharedString::from(format!("model-approval-auto-allow-{req_id}")),
+            "Auto-allow policy",
+        )
+        .child(components::icon("sliders-horizontal", 12.0, theme::MUTED))
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            s.set_model_approval_policy(
+                v1::ModelApprovalPolicy {
+                    role_key: quick_role.clone(),
+                    model_key: quick_model.clone(),
+                    require_owner_approval: false,
+                    min_remaining_quota_pct: policy_quota,
+                    policy_revision,
+                },
+                cx,
+            );
+        }))
+        .into_any_element()
+    };
+    let edit_policy_btn = components::secondary_button(
+        SharedString::from(format!("model-approval-edit-policy-{req_id}")),
+        "Edit policy",
+    )
+    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| open_settings_routing(s, cx)));
+
+    let mut meta_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(render_agent_source_link(
+            &source,
+            format!("model-approval-source-{req_id}"),
+            false,
+            bump,
+            cx,
+        ))
+        .child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::BODY,
+            format!("Role {}", body.role_key),
+        ));
+    if let Some(binding) = body.binding.as_ref() {
+        meta_row = meta_row
+            .child(components::mono(
+                theme::size::MONO_COUNTER + bump,
+                theme::BODY,
+                binding.selected_model.clone(),
+            ))
+            .child(components::mono(
+                theme::size::MONO_COUNTER + bump,
+                theme::TERTIARY,
+                display_effort(&binding.reasoning_effort)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "default effort".to_owned()),
+            ));
+    }
+    if !body.primary_model.trim().is_empty() {
+        meta_row = meta_row.child(components::metadata(
+            theme::size::CHROME_SMALL + bump,
+            format!("Primary {}", body.primary_model),
+        ));
+    }
+
+    let mut detail_has_content = false;
+    let mut detail_box = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .p(px(10.0))
+        .rounded(px(6.0))
+        .bg(theme::BG)
+        .border_1()
+        .border_color(theme::hairline_rgba());
+    if !labels.route_spec.trim().is_empty() {
+        detail_has_content = true;
+        detail_box = detail_box.child(components::mono(
+            theme::size::MONO_LOG + bump,
+            theme::BODY,
+            labels.route_spec.clone(),
+        ));
+    }
+    if !labels.account_id.trim().is_empty() {
+        detail_has_content = true;
+        detail_box = detail_box.child(components::metadata(
+            theme::size::CHROME_SMALL + bump,
+            format!(
+                "Account {} · gen {} · policy rev {}",
+                labels.account_id, labels.account_generation, labels.policy_revision
+            ),
+        ));
+    }
+    if !detail_has_content {
+        detail_box = detail_box.child(components::metadata(
+            theme::size::CHROME_SMALL + bump,
+            "No route binding metadata attached.",
+        ));
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(14.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(if focused {
+            theme::FOCUS.hsla()
+        } else {
+            theme::hairline_rgba()
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(components::icon("zap", 14.0, theme::WARN))
+                .child(
+                    components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::WARN,
+                        "Scarce model approval",
+                    )
+                    .font_weight(FontWeight::MEDIUM),
+                ),
+        )
+        .child(
+            components::text(
+                theme::size::NODE_TITLE + bump,
+                theme::INK,
+                format!("Approve {} for {}", model_key, body.role_key),
+            )
+            .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(meta_row)
+        .child(detail_box)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(fallback_btn)
+                .child(allow_btn),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .pt(px(2.0))
+                .child(auto_allow_btn)
+                .child(edit_policy_btn),
+        )
+        .into_any_element()
+}
+
+fn render_browser_origin_card(
+    session: &DesktopSession,
+    req: &v1::OwnerRequest,
+    body: &v1::BrowserOriginApprovalBody,
+    use_primary: bool,
+    focused: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let req_id = request_id(req);
+    let source = resolve_source_info(session, req);
+    let card = format_browser_origin_card(body);
+
+    let allow_once_btn = if use_primary {
+        components::primary_button(
+            SharedString::from(format!("browser-origin-allow-once-{req_id}")),
+            "Allow once",
+        )
+    } else {
+        components::secondary_button(
+            SharedString::from(format!("browser-origin-allow-once-{req_id}")),
+            "Allow once",
+        )
+    }
+    .on_click(cx.listener({
+        let id = req_id.clone();
+        move |s, _: &ClickEvent, _, cx| {
+            s.answer_browser_origin_approval(&id, v1::ApprovalDecision::AllowOnce, cx);
+        }
+    }));
+    let allow_scope_btn = components::secondary_button(
+        SharedString::from(format!("browser-origin-allow-scope-{req_id}")),
+        "Allow for binding",
+    )
+    .on_click(cx.listener({
+        let id = req_id.clone();
+        move |s, _: &ClickEvent, _, cx| {
+            s.answer_browser_origin_approval(&id, v1::ApprovalDecision::AllowScope, cx);
+        }
+    }));
+    let deny_btn = components::danger_button(
+        SharedString::from(format!("browser-origin-deny-{req_id}")),
+        "Deny",
+    )
+    .on_click(cx.listener({
+        let id = req_id.clone();
+        move |s, _: &ClickEvent, _, cx| {
+            s.answer_browser_origin_approval(&id, v1::ApprovalDecision::Deny, cx);
+        }
+    }));
+
+    let origins = format!("{} → {}", card.bound_origin, card.target_origin);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(14.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(if focused {
+            theme::FOCUS.hsla()
+        } else {
+            theme::hairline_rgba()
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(components::icon("external-link", 14.0, theme::ACCENT))
+                .child(
+                    components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::ACCENT,
+                        "Browser origin approval",
+                    )
+                    .font_weight(FontWeight::MEDIUM),
+                )
+                .child(components::pill_chip(card.tool_label, false)),
+        )
+        .child(
+            components::text(
+                theme::size::NODE_TITLE + bump,
+                theme::INK,
+                format!("Open external origin {}", card.target_origin),
+            )
+            .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(render_agent_source_link(
+            &source,
+            format!("browser-origin-source-{req_id}"),
+            false,
+            bump,
+            cx,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(10.0))
+                .rounded(px(6.0))
+                .bg(theme::BG)
+                .border_1()
+                .border_color(theme::hairline_rgba())
+                .child(components::mono(
+                    theme::size::MONO_LOG + bump,
+                    theme::INK,
+                    origins,
+                ))
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    format!(
+                        "{} · profile {} · tab {} · frame {}",
+                        card.attachment_label, card.profile_id, card.tab_id, card.frame_id
+                    ),
+                ))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::TERTIARY,
+                    format!("Binding {}", card.binding_id),
+                )),
+        )
+        .children((!card.summary.trim().is_empty()).then(|| {
+            components::text(
+                theme::size::CHROME + bump,
+                theme::MUTED,
+                card.summary.clone(),
+            )
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(deny_btn)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(allow_scope_btn)
+                        .child(allow_once_btn),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_reverse_states(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let resolved = resolved_model_approvals(&session.snapshot);
+    let relaxed_policies: Vec<&v1::ModelApprovalPolicy> = session
+        .model_approval_policies()
+        .into_iter()
+        .filter(|policy| !policy.require_owner_approval)
+        .collect();
+    let bindings = active_browser_tab_bindings(&session.snapshot);
+    let (show_all_recent, show_all_relaxed, show_all_bindings) = cx
+        .try_global::<NeedsYouUiState>()
+        .map(|ui| {
+            (
+                ui.show_all_recent_decisions,
+                ui.show_all_relaxed_policies,
+                ui.show_all_tab_bindings,
+            )
+        })
+        .unwrap_or((false, false, false));
+
+    let mut column = div().flex().flex_col().gap(px(14.0));
+
+    if !resolved.is_empty() || !relaxed_policies.is_empty() {
+        let mut section = div().flex().flex_col().gap(px(6.0)).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(components::section_label(
+                    "RECENT MODEL APPROVALS & RELAXED POLICIES",
+                ))
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    format!(
+                        "{} resolved · {} relaxed",
+                        resolved.len(),
+                        relaxed_policies.len()
+                    ),
+                )),
+        );
+        let recent_len =
+            visible_slice_len(resolved.len(), show_all_recent, MAX_VISIBLE_REVERSE_ITEMS);
+        let resolved_len = resolved.len();
+        for (req, body, resolution) in resolved.into_iter().take(recent_len) {
+            let id = request_id(req);
+            let labels = format_model_approval_labels(body);
+            let decision = resolution
+                .answer
+                .as_ref()
+                .and_then(|answer| answer.answer.as_ref());
+            let (outcome_label, outcome_color) = match decision {
+                Some(v1::request_answer::Answer::Approval(raw))
+                    if *raw == v1::ApprovalDecision::AllowOnce as i32
+                        || *raw == v1::ApprovalDecision::AllowScope as i32 =>
+                {
+                    ("Approved", theme::ACCENT)
+                }
+                Some(v1::request_answer::Answer::Approval(raw))
+                    if *raw == v1::ApprovalDecision::Deny as i32 =>
+                {
+                    ("Standard model fallback", theme::RECONNECT)
+                }
+                _ => ("Resolved", theme::MUTED),
+            };
+            let title = match &labels.allow_label[..] {
+                "Allow model" => format!("{} for {}", labels.fallback_label, body.role_key),
+                label => format!("{label} · {}", labels.fallback_label),
+            };
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::hairline_rgba())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .min_w(px(0.0))
+                        .child(components::text(
+                            theme::size::CHROME + bump,
+                            theme::INK,
+                            title,
+                        ))
+                        .child(components::metadata(
+                            theme::size::CHROME_SMALL + bump,
+                            format!("{} · {}", id, labels.route_spec),
+                        )),
+                )
+                .child(
+                    components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        outcome_color,
+                        outcome_label,
+                    )
+                    .font_weight(FontWeight::MEDIUM),
+                );
+            if let Some(v1::owner_request::Body::ModelApproval(body)) = &req.body {
+                let role_key = body.role_key.clone();
+                let model_key = body
+                    .binding
+                    .as_ref()
+                    .map(|b| b.selected_model.clone())
+                    .unwrap_or_default();
+                let current = session.model_approval_policy(&role_key, &model_key);
+                let revision = current
+                    .map(|p| p.policy_revision)
+                    .filter(|revision| *revision > 0)
+                    .unwrap_or_else(|| labels.policy_revision.max(1));
+                let require_now = current.is_none_or(|p| p.require_owner_approval);
+                let quota = current.and_then(|p| p.min_remaining_quota_pct);
+                let role_for_click = role_key.clone();
+                let model_for_click = model_key.clone();
+                let mut row_actions = div().flex().flex_row().items_center().gap(px(6.0)).child(
+                    components::secondary_button(
+                        SharedString::from(format!("recent-model-edit-{id}")),
+                        "Edit policy",
+                    )
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| open_settings_routing(s, cx))),
+                );
+                if !require_now {
+                    row_actions = row_actions.child(
+                        components::secondary_button(
+                            SharedString::from(format!("recent-model-require-{id}")),
+                            "Require approval",
+                        )
+                        .on_click(cx.listener(
+                            move |s, _: &ClickEvent, _, cx| {
+                                s.set_model_approval_policy(
+                                    v1::ModelApprovalPolicy {
+                                        role_key: role_for_click.clone(),
+                                        model_key: model_for_click.clone(),
+                                        require_owner_approval: true,
+                                        min_remaining_quota_pct: quota,
+                                        policy_revision: revision,
+                                    },
+                                    cx,
+                                );
+                            },
+                        )),
+                    );
+                }
+                row = row.child(row_actions);
+            }
+            section = section.child(row);
+        }
+        if resolved_len > MAX_VISIBLE_REVERSE_ITEMS {
+            let label = if show_all_recent {
+                "Show fewer".to_owned()
+            } else {
+                format!("Show all ({resolved_len})")
+            };
+            section = section.child(
+                components::secondary_button("reverse-recent-toggle", label).on_click(cx.listener(
+                    |_, _: &ClickEvent, _, cx| {
+                        let ui = cx.default_global::<NeedsYouUiState>();
+                        ui.show_all_recent_decisions = !ui.show_all_recent_decisions;
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        let relaxed_len_total = relaxed_policies.len();
+        let relaxed_len = visible_slice_len(
+            relaxed_len_total,
+            show_all_relaxed,
+            MAX_VISIBLE_REVERSE_ITEMS,
+        );
+        for policy in relaxed_policies.into_iter().take(relaxed_len) {
+            let role_key = policy.role_key.clone();
+            let model_key = policy.model_key.clone();
+            let revision = policy.policy_revision.max(1);
+            let quota = policy.min_remaining_quota_pct;
+            let require_btn = components::secondary_button(
+                SharedString::from(format!("relaxed-policy-require-{role_key}-{model_key}")),
+                "Require approval",
+            )
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.set_model_approval_policy(
+                    v1::ModelApprovalPolicy {
+                        role_key: role_key.clone(),
+                        model_key: model_key.clone(),
+                        require_owner_approval: true,
+                        min_remaining_quota_pct: quota,
+                        policy_revision: revision,
+                    },
+                    cx,
+                );
+            }));
+            let edit_btn = components::secondary_button(
+                SharedString::from(format!(
+                    "relaxed-policy-edit-{}-{}",
+                    policy.role_key, policy.model_key
+                )),
+                "Edit policy",
+            )
+            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| open_settings_routing(s, cx)));
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme::PANEL)
+                    .border_1()
+                    .border_color(theme::hairline_rgba())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(components::text(
+                                theme::size::CHROME + bump,
+                                theme::INK,
+                                format!("{} · {}", policy.role_key, policy.model_key),
+                            ))
+                            .child(components::metadata(
+                                theme::size::CHROME_SMALL + bump,
+                                format!("Auto-allowed · rev {}", policy.policy_revision),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .child(edit_btn)
+                            .child(require_btn),
+                    ),
+            );
+        }
+        let total_relaxed = relaxed_len_total;
+        if total_relaxed > MAX_VISIBLE_REVERSE_ITEMS {
+            let label = if show_all_relaxed {
+                "Show fewer".to_owned()
+            } else {
+                format!("Show all ({total_relaxed})")
+            };
+            section = section.child(
+                components::secondary_button("reverse-relaxed-toggle", label).on_click(
+                    cx.listener(|_, _: &ClickEvent, _, cx| {
+                        let ui = cx.default_global::<NeedsYouUiState>();
+                        ui.show_all_relaxed_policies = !ui.show_all_relaxed_policies;
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        column = column.child(section);
+    }
+
+    let refresh_bindings_btn =
+        components::secondary_button("browser-bindings-refresh", "Refresh bindings")
+            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.refresh_tab_bindings(cx)));
+    let mut bindings_section = div().flex().flex_col().gap(px(6.0)).child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(components::section_label("ACTIVE BROWSER TAB BINDINGS"))
+            .child(refresh_bindings_btn),
+    );
+    if bindings.is_empty() {
+        bindings_section = bindings_section.child(
+            div()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::hairline_rgba())
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    "No active browser tab bindings.",
+                )),
+        );
+    } else {
+        let bindings_total = bindings.len();
+        let bindings_len =
+            visible_slice_len(bindings_total, show_all_bindings, MAX_VISIBLE_REVERSE_ITEMS);
+        for binding in bindings.into_iter().take(bindings_len) {
+            let id = binding_id(binding).to_owned();
+            let unbind_id = id.clone();
+            let unbind_btn = components::secondary_button(
+                SharedString::from(format!("browser-binding-unbind-{id}")),
+                "Unbind tab",
+            )
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.unbind_tab(&unbind_id, cx);
+            }));
+            bindings_section = bindings_section.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme::PANEL)
+                    .border_1()
+                    .border_color(theme::hairline_rgba())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w_0()
+                            .child(components::mono(
+                                theme::size::MONO_LOG + bump,
+                                theme::INK,
+                                binding.origin.clone(),
+                            ))
+                            .child(components::metadata(
+                                theme::size::CHROME_SMALL + bump,
+                                format!(
+                                    "{} · {} · profile {} · tab {} · {}",
+                                    attachment_label(binding.attachment),
+                                    external_origin_approval_label(
+                                        binding.external_origin_approval
+                                    ),
+                                    binding.profile_id,
+                                    binding.tab_id,
+                                    id
+                                ),
+                            )),
+                    )
+                    .child(unbind_btn),
+            );
+        }
+        if bindings_total > MAX_VISIBLE_REVERSE_ITEMS {
+            let label = if show_all_bindings {
+                "Show fewer".to_owned()
+            } else {
+                format!("Show all ({bindings_total})")
+            };
+            bindings_section = bindings_section.child(
+                components::secondary_button("reverse-bindings-toggle", label).on_click(
+                    cx.listener(|_, _: &ClickEvent, _, cx| {
+                        let ui = cx.default_global::<NeedsYouUiState>();
+                        ui.show_all_tab_bindings = !ui.show_all_tab_bindings;
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+    }
+    column = column.child(bindings_section);
+    column.into_any_element()
 }
 
 fn render_empty_state(
@@ -1822,6 +2823,10 @@ mod tests {
             "list-checks",
             "rotate-ccw",
             "ban",
+            "zap",
+            "external-link",
+            "sliders-horizontal",
+            "info",
             AgentState::NeedsYou.icon_name(),
             AgentState::Failed.icon_name(),
         ] {
