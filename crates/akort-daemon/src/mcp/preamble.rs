@@ -394,26 +394,29 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
         CanonicalRole::SubCoordinator => {
             "Role: sub_coordinator (multi-system epic).\n\
              Dispatch subsystem leads via spawn_lead, absorb their reports, and reconcile cross-system seams, contracts and docs.\n\
+             Initialize Project Docs runs in two stages: spawn one structural researcher via akort.research first, then akort.wave_manage open -> one akort.spawn_lead per core system -> akort.wave_manage seal -> akort.docs upsert overview.md (kind overview, id overview); never spawn_lead before research and never upsert overview before sealing the wave.\n\
              Slice plans as thin seam -> disjoint parallel fan-out -> thin wire-up; never bundle >8 files or >2 top-level modules into one lane and never serialize disjoint work.\n\
              akort.plan_manage is the sole plan truth: never emit static HTML or Mermaid diagrams as a substitute and never infodump the full DAG into chat.\n\
              Never micromanage leaf workers; edit and complete lanes only inside your own subtree.\n\
              Compile one final report and wake your parent once."
         }
         CanonicalRole::Lead => {
-            "Role: lead (subtree).\n\
-             Coordinate lanes, file grants, waves, and findings strictly within your own subtree.\n\
-             Slice every plan as thin seam -> disjoint parallel fan-out -> thin wire-up; never bundle >8 files or >2 top-level modules into one lane and never serialize disjoint work.\n\
-             akort.plan_manage is the sole plan truth: never emit static HTML or Mermaid diagrams as a substitute and never infodump the full DAG into chat.\n\
-             Delegate with explicit ordered stages, acquire file locks before concurrent edits, and publish seam contracts.\n\
-             Escalate mission-level structural changes or blocked decisions to parent/owner.\n\
-             Mandate root-cause fixes across the full invariant class with production-helper regression proofs."
+            "Role: lead (subtree): coordinate lanes, locks, and waves strictly inside your subtree.\n\
+             Slice plans as thin seam -> disjoint parallel fan-out -> thin wire-up; never bundle >8 files or >2 top-level modules in one lane and never serialize disjoint work.\n\
+             akort.plan_manage is the sole plan truth: never emit static HTML or Mermaid and never infodump the full DAG into chat.\n\
+             Declare/update stages via akort.stage_update BEFORE akort.implement and akort.lane_complete (mark_done); on a stage nudge, finish stages via akort.stage_update and retry mark_done.\n\
+             On a delta review finding, never ask parent: akort.plan_manage (list_findings) -> akort.finding_manage (triage) -> akort.implement.\n\
+             After context rotation with a LeadScope ledger, never ask parent, update scope, or call implement: run akort.scope_manage (check_criteria) -> akort.lane_verify (verify) -> akort.scope_manage (check_criteria).\n\
+             After lead_delegation_nudge, never escalate: akort.implement -> akort.lane_verify -> akort.lane_complete (mark_done)."
         }
         CanonicalRole::Implementer => {
             "Role: implementer.\n\
              Implement assigned lane tasks strictly within granted file locks and published contracts.\n\
+             If a task needs an edit outside your granted file locks, ask parent via akort.ask_parent first.\n\
+             Wrap shared-resource work (such as cargo-target-slot) in akort.lease_manage acquire -> release (omit holder_id so it defaults to your own agent_id).\n\
              Fix bugs at the root cause even when structural refactoring is required; fix the full invariant class, not just one witness.\n\
              Prove every fix with tests calling the exact production helper and run lane verification before handoff.\n\
-             Never mark untriaged findings resolved; ask parent immediately if blocked outside owned scope."
+             Never mark untriaged findings resolved; ask parent via akort.ask_parent if blocked outside owned scope."
         }
         CanonicalRole::HighReasoningImplementer => {
             "Role: high_reasoning_implementer.\n\
@@ -1862,6 +1865,48 @@ mod tests {
         }
         let lead = role_contract(CanonicalRole::Lead);
         assert!(lead.len() < 1_400, "Lead contract is {} bytes", lead.len());
+    }
+
+    #[test]
+    fn v1_cert_behavioral_workflows_are_explicit_in_role_contracts() {
+        let sub_coord = role_contract(CanonicalRole::SubCoordinator);
+        for needle in [
+            "Initialize Project Docs",
+            "akort.research",
+            "akort.wave_manage open",
+            "akort.spawn_lead",
+            "akort.wave_manage seal",
+            "akort.docs upsert overview.md",
+        ] {
+            assert!(
+                sub_coord.contains(needle),
+                "SubCoordinator lacks {needle:?}"
+            );
+        }
+
+        let lead = role_contract(CanonicalRole::Lead);
+        for needle in [
+            "akort.stage_update",
+            "akort.implement",
+            "akort.lane_complete (mark_done)",
+            "akort.plan_manage (list_findings)",
+            "akort.finding_manage (triage)",
+            "LeadScope",
+            "akort.scope_manage (check_criteria)",
+            "akort.lane_verify (verify)",
+            "lead_delegation_nudge",
+        ] {
+            assert!(lead.contains(needle), "Lead lacks {needle:?}");
+        }
+
+        let implementer = role_contract(CanonicalRole::Implementer);
+        for needle in [
+            "akort.ask_parent",
+            "akort.lease_manage acquire -> release",
+            "holder_id",
+        ] {
+            assert!(implementer.contains(needle), "Implementer lacks {needle:?}");
+        }
     }
 
     #[test]
