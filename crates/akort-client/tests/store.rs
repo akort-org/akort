@@ -688,6 +688,18 @@ mod wave4 {
         lane_inspect: Option<Result<v1::LaneInspection, ClientError>>,
         get_design_gate: Option<Result<v1::DesignGate, ClientError>>,
         fetch_artifact: Option<Vec<v1::ArtifactChunk>>,
+        list_pr_checks: Option<Result<v1::ListPrChecksResponse, ClientError>>,
+        list_threads: Option<Result<v1::ListThreadsResponse, ClientError>>,
+        list_changes: Option<Result<v1::ListChangesResponse, ClientError>>,
+        list_hunks: Option<Result<v1::ListHunksResponse, ClientError>>,
+        list_markers: Option<Result<v1::ListMarkersResponse, ClientError>>,
+        docs_index: Option<Result<v1::DocsIndexResponse, ClientError>>,
+        docs_for_files: Option<Result<v1::DocsForFilesResponse, ClientError>>,
+        docs_search: Option<Result<v1::DocsSearchResponse, ClientError>>,
+        docs_read: Option<Result<v1::DocsReadResponse, ClientError>>,
+        docs_list_stale: Option<Result<v1::DocsListStaleResponse, ClientError>>,
+        upload_artifact: Option<Result<v1::UploadArtifactResponse, ClientError>>,
+        mint_bridge_token: Option<Result<v1::MintBridgeTokenResponse, ClientError>>,
     }
 
     struct MockState {
@@ -1164,10 +1176,10 @@ mod wave4 {
 
     impl AkortClient for MockClient {
         delegate_unary! {
-            list_projects(ListProjectsRequest) -> ListProjectsResponse; list_missions(ListMissionsRequest) -> ListMissionsResponse; list_waves(ListWavesRequest) -> ListWavesResponse; list_markers(ListMarkersRequest) -> ListMarkersResponse;
+            list_projects(ListProjectsRequest) -> ListProjectsResponse; list_missions(ListMissionsRequest) -> ListMissionsResponse; list_waves(ListWavesRequest) -> ListWavesResponse;
             list_queue(ListQueueRequest) -> ListQueueResponse; list_stages(ListStagesRequest) -> ListStagesResponse; list_checks(ListChecksRequest) -> ListChecksResponse; list_todos(ListTodosRequest) -> ListTodosResponse;
             list_requests(ListRequestsRequest) -> ListRequestsResponse; list_blockers(ListBlockersRequest) -> ListBlockersResponse; list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse; list_chunks(ListChunksRequest) -> ListChunksResponse;
-            stage_batch(StageBatchRequest) -> Receipt; get_receipt(ReceiptQuery) -> ReceiptLookup; create_project(CreateProjectRequest) -> Receipt; create_mission(CreateMissionRequest) -> Receipt;
+            get_receipt(ReceiptQuery) -> ReceiptLookup; create_project(CreateProjectRequest) -> Receipt; create_mission(CreateMissionRequest) -> Receipt;
             archive_mission(ArchiveMissionRequest) -> Receipt; send(SendRequest) -> Receipt; queue(QueueRequest) -> Receipt; edit_queue(EditQueueRequest) -> Receipt;
             steer(SteerRequest) -> Receipt; update_stage(UpdateStageRequest) -> Receipt; update_todo(UpdateTodoRequest) -> Receipt; ask_parent(AskParentRequest) -> Receipt;
             escalate(EscalateRequest) -> Receipt; set_permissions(SetPermissionsRequest) -> Receipt; list_subtree(ListSubtreeRequest) -> ListSubtreeResponse; list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;
@@ -1182,8 +1194,8 @@ mod wave4 {
             edit_node(EditNodeRequest) -> Receipt; review_delta(ReviewDeltaRequest) -> Receipt; run_ready(RunReadyRequest) -> Receipt; grant_files(GrantFilesRequest) -> Receipt;
             release_files(ReleaseFilesRequest) -> Receipt; publish_contract(PublishContractRequest) -> Receipt; plan_verify_lane(PlanVerifyLaneRequest) -> Receipt; review_submit(ReviewSubmitRequest) -> Receipt;
             triage_finding(TriageFindingRequest) -> Receipt; update_finding(UpdateFindingRequest) -> Receipt; land_lane(LandLaneRequest) -> Receipt; retry_landing(RetryLandingRequest) -> Receipt;
-            compact_plan(CompactPlanRequest) -> Receipt; list_prs(ListPrsRequest) -> ListPrsResponse; list_pr_checks(ListPrChecksRequest) -> ListPrChecksResponse; list_threads(ListThreadsRequest) -> ListThreadsResponse;
-            list_changes(ListChangesRequest) -> ListChangesResponse; list_hunks(ListHunksRequest) -> ListHunksResponse; link_pr(LinkPrRequest) -> Receipt; unlink_pr(UnlinkPrRequest) -> Receipt;
+            compact_plan(CompactPlanRequest) -> Receipt; list_prs(ListPrsRequest) -> ListPrsResponse;
+            link_pr(LinkPrRequest) -> Receipt; unlink_pr(UnlinkPrRequest) -> Receipt;
             watch_pr(WatchPrRequest) -> Receipt; reply(ReplyRequest) -> Receipt; resolve_thread(ResolveThreadRequest) -> Receipt; approve_pr(ApprovePrRequest) -> Receipt;
             withdraw_merge(WithdrawMergeRequest) -> Receipt; list_harnesses(ListHarnessesRequest) -> ListHarnessesResponse; list_models(ListModelsRequest) -> ListModelsResponse; list_pools(ListPoolsRequest) -> ListPoolsResponse;
             list_accounts(ListAccountsRequest) -> ListAccountsResponse; list_pins(ListPinsRequest) -> ListPinsResponse; list_quotas(ListQuotasRequest) -> ListQuotasResponse; list_usage(ListUsageRequest) -> ListUsageResponse;
@@ -1196,7 +1208,7 @@ mod wave4 {
             pair_device(PairDeviceRequest) -> Receipt; revoke_device(RevokeDeviceRequest) -> Receipt; link_environment(LinkEnvironmentRequest) -> Receipt; unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
             dispatch_branch(DispatchBranchRequest) -> Receipt; handoff_mission(HandoffMissionRequest) -> Receipt; prepare_transfer(PrepareTransferRequest) -> Receipt; deliver_peer_message(DeliverPeerMessageRequest) -> Receipt;
             acquire_lease(AcquireLeaseRequest) -> Receipt; release_lease(ReleaseLeaseRequest) -> Receipt; cancel_wait(CancelWaitRequest) -> Receipt; force_release(ForceReleaseRequest) -> Receipt;
-            search(SearchRequest) -> SearchResponse; invoke_browser_tool(BrowserToolRequest) -> BrowserToolResponse; mint_bridge_token(MintBridgeTokenRequest) -> MintBridgeTokenResponse;
+            search(SearchRequest) -> SearchResponse; invoke_browser_tool(BrowserToolRequest) -> BrowserToolResponse;
 
         }
 
@@ -1236,6 +1248,13 @@ mod wave4 {
             cancel_import(CancelImportRequest);
             remove_import(RemoveImportRequest);
             generate_guide(GenerateGuideRequest);
+            docs_upsert(DocsUpsertRequest);
+            docs_mark_verified(DocsMarkVerifiedRequest);
+            docs_rebuild_index(DocsRebuildIndexRequest);
+            set_project_repo(SetProjectRepoRequest);
+            send_with_attachments(SendWithAttachmentsRequest);
+            register_push_token(RegisterPushTokenRequest);
+            launch_local_account_login(LaunchLocalAccountLoginRequest);
         }
 
         mock_paged_methods! {
@@ -1245,14 +1264,31 @@ mod wave4 {
             list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse;
             list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
             list_tab_bindings(ListTabBindingsRequest) -> ListTabBindingsResponse;
+            list_pr_checks(ListPrChecksRequest) -> ListPrChecksResponse;
+            list_threads(ListThreadsRequest) -> ListThreadsResponse;
+            list_changes(ListChangesRequest) -> ListChangesResponse;
+            list_hunks(ListHunksRequest) -> ListHunksResponse;
+            list_markers(ListMarkersRequest) -> ListMarkersResponse;
         }
 
         mock_response_methods! {
+            docs_index(DocsIndexRequest) -> DocsIndexResponse, Ok(Default::default());
+            docs_for_files(DocsForFilesRequest) -> DocsForFilesResponse, Ok(Default::default());
+            docs_search(DocsSearchRequest) -> DocsSearchResponse, Ok(Default::default());
+            docs_read(DocsReadRequest) -> DocsReadResponse, Ok(Default::default());
+            docs_list_stale(DocsListStaleRequest) -> DocsListStaleResponse, Ok(Default::default());
+            upload_artifact(UploadArtifactRequest) -> UploadArtifactResponse, Ok(Default::default());
+            mint_bridge_token(MintBridgeTokenRequest) -> MintBridgeTokenResponse, Ok(Default::default());
             get_update_status(GetUpdateStatusRequest) -> UpdateStatus, Ok(update_status());
             get_model_approval_policy(GetModelApprovalPolicyRequest) -> ModelApprovalPolicy, Ok(v1::ModelApprovalPolicy::default());
             list_transcript(ListTranscriptRequest) -> ListTranscriptResponse, Ok(v1::ListTranscriptResponse::default());
             lane_inspect(Target) -> LaneInspection, Ok(v1::LaneInspection::default());
             get_design_gate(Target) -> DesignGate, Ok(v1::DesignGate::default());
+        }
+
+        fn stage_batch(&self, request: v1::StageBatchRequest) -> Rpc<v1::Receipt> {
+            self.state.record("stage_batch", &request.encode_to_vec());
+            self.base.stage_batch(request)
         }
 
         fn sync_events(&self, mut outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
@@ -3629,6 +3665,1130 @@ mod wave4 {
                 .collect::<Vec<_>>(),
             ["g-fresh"]
         );
+        store.close();
+    }
+
+    fn pr_check(id: &str, pr_id: &str, name: &str, revision: u64) -> v1::PrCheck {
+        v1::PrCheck {
+            r#ref: ref_of("pr_check", id, revision),
+            pr_id: pr_id.into(),
+            name: name.into(),
+            status: Some(v1::CheckStatus::Success as i32),
+            ..Default::default()
+        }
+    }
+
+    fn pr_thread(id: &str, pr_id: &str, revision: u64) -> v1::ReviewThread {
+        v1::ReviewThread {
+            r#ref: ref_of("review_thread", id, revision),
+            pr_id: pr_id.into(),
+            ..Default::default()
+        }
+    }
+
+    fn changed_file(id: &str, pr_id: &str, path: &str, revision: u64) -> v1::ChangedFile {
+        v1::ChangedFile {
+            r#ref: ref_of("pr_change", id, revision),
+            pr_id: pr_id.into(),
+            path: path.into(),
+            change: Some(v1::FileChangeKind::Modified as i32),
+            ..Default::default()
+        }
+    }
+
+    fn hunk(id: &str, file_id: &str, ordinal: u64, revision: u64) -> v1::Hunk {
+        v1::Hunk {
+            r#ref: ref_of("pr_hunk", id, revision),
+            file_id: file_id.into(),
+            ordinal,
+            ..Default::default()
+        }
+    }
+
+    fn marker(id: &str, thread_id: &str, ordinal: u64, revision: u64) -> v1::Marker {
+        v1::Marker {
+            r#ref: ref_of("marker", id, revision),
+            thread_id: thread_id.into(),
+            ordinal,
+            label: format!("label-{id}"),
+            ..Default::default()
+        }
+    }
+
+    fn ids<'a, T>(rows: &[&'a T], id: impl Fn(&'a T) -> &'a str) -> Vec<&'a str> {
+        rows.iter().map(|row| id(*row)).collect()
+    }
+
+    fn rid_of(r: &Option<v1::Ref>) -> &str {
+        r.as_ref().map_or("", |r| r.id.as_str())
+    }
+
+    fn page_tokens<R: Message + Default>(
+        state: &MockState,
+        method: &str,
+        window: impl Fn(R) -> Option<v1::Window>,
+    ) -> Vec<String> {
+        state
+            .recorded(method)
+            .iter()
+            .map(|payload| {
+                window(decode::<R>(payload))
+                    .and_then(|w| w.page)
+                    .map(|p| p.page_token)
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    fn deleted(kind: &str, id: &str) -> v1::event::Change {
+        v1::event::Change::Deleted(v1::Ref {
+            kind: kind.into(),
+            id: id.into(),
+            revision: 99,
+            environment_id: String::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn docs_reads_target_the_project_and_reject_bad_input_before_transport() {
+        let (client, state) = mock_with_state();
+        let store = AkortStore::new(client, scope());
+        let page = v1::PageRequest {
+            page_size: 10,
+            page_token: "t1".into(),
+        };
+
+        store
+            .docs_index("proj-1", Some(v1::DocKind::Runbook), page.clone())
+            .await
+            .unwrap();
+        let request: v1::DocsIndexRequest = last_decoded(&state, "docs_index");
+        let window = request.window.unwrap();
+        let scoped = window.target.unwrap();
+        assert_eq!(scoped.project_id.as_deref(), Some("proj-1"));
+        assert_eq!(scoped.environment_id, target().environment_id);
+        assert_eq!(window.page, Some(page.clone()));
+        assert_eq!(request.kind, Some(v1::DocKind::Runbook as i32));
+        store
+            .docs_index("", None, v1::PageRequest::default())
+            .await
+            .unwrap();
+        let request: v1::DocsIndexRequest = last_decoded(&state, "docs_index");
+        assert_eq!(request.kind, None);
+        assert_eq!(
+            request.window.unwrap().target.unwrap().project_id,
+            None,
+            "an empty project id leaves the environment scope"
+        );
+
+        state.responses.lock().docs_for_files = Some(Ok(v1::DocsForFilesResponse {
+            rows: vec![v1::DocMeta::default()],
+            truncated: true,
+        }));
+        let hit = store
+            .docs_for_files("proj-1", vec!["src/a.rs".into()])
+            .await
+            .unwrap();
+        assert!(hit.truncated);
+        let request: v1::DocsForFilesRequest = last_decoded(&state, "docs_for_files");
+        assert_eq!(request.paths, ["src/a.rs"]);
+        assert_eq!(
+            request.target.unwrap().project_id.as_deref(),
+            Some("proj-1")
+        );
+
+        store
+            .docs_search("proj-1", "locks", Some(v1::DocKind::Decision), page.clone())
+            .await
+            .unwrap();
+        let request: v1::DocsSearchRequest = last_decoded(&state, "docs_search");
+        assert_eq!(request.query, "locks");
+        assert_eq!(request.kind, Some(v1::DocKind::Decision as i32));
+        assert_eq!(request.window.unwrap().page, Some(page.clone()));
+
+        store
+            .docs_read("proj-1", "doc-1", false, Some("Intro".into()))
+            .await
+            .unwrap();
+        let request: v1::DocsReadRequest = last_decoded(&state, "docs_read");
+        assert_eq!(request.doc_id, "doc-1");
+        assert_eq!(request.section.as_deref(), Some("Intro"));
+        assert_eq!(
+            request.target.unwrap().project_id.as_deref(),
+            Some("proj-1")
+        );
+        store
+            .docs_read("proj-1", "doc-1", true, None)
+            .await
+            .unwrap();
+        assert!(last_decoded::<v1::DocsReadRequest>(&state, "docs_read").toc_only);
+
+        store.docs_list_stale("proj-1", page).await.unwrap();
+        let request: v1::DocsListStaleRequest = last_decoded(&state, "docs_list_stale");
+        assert_eq!(
+            request
+                .window
+                .unwrap()
+                .target
+                .unwrap()
+                .project_id
+                .as_deref(),
+            Some("proj-1")
+        );
+
+        let counts = |state: &MockState| {
+            [
+                "docs_for_files",
+                "docs_search",
+                "docs_read",
+                "docs_list_stale",
+            ]
+            .map(|m| state.call_count(m))
+        };
+        store.docs_for_files("proj-1", vec![]).await.unwrap();
+        let request: v1::DocsForFilesRequest = last_decoded(&state, "docs_for_files");
+        assert!(
+            request.paths.is_empty(),
+            "an empty path list reaches the daemon as the invariant-docs query"
+        );
+        let before = counts(&state);
+        assert!(
+            store
+                .docs_for_files("proj-1", vec![" ".into()])
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .docs_for_files("proj-1", vec!["a".into(), " ".into()])
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .docs_search("proj-1", " ", None, v1::PageRequest::default())
+                .await
+                .is_err()
+        );
+        assert!(store.docs_read("proj-1", "", false, None).await.is_err());
+        assert!(
+            store
+                .docs_read("proj-1", "doc-1", true, Some("Intro".into()))
+                .await
+                .is_err()
+        );
+        assert_eq!(counts(&state), before, "nothing reached the transport");
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn docs_commands_bind_the_outbox_and_settle_receipts() {
+        let (client, state) = mock_with_state();
+        let store = AkortStore::new(client, scope());
+
+        let receipt =
+            done(store.docs_upsert("proj-1", "domain/overview.md", b"# Overview".to_vec(), 2))
+                .await;
+        let request: v1::DocsUpsertRequest = last_decoded(&state, "docs_upsert");
+        let meta = request.meta.clone().unwrap();
+        assert!(!meta.client_request_id.is_empty());
+        assert_eq!(receipt.client_request_id, meta.client_request_id);
+        assert_eq!(meta.device_id, DEVICE);
+        assert_eq!(meta.target.unwrap().project_id.as_deref(), Some("proj-1"));
+        assert_eq!(request.rel_path, "domain/overview.md");
+        assert_eq!(request.body, b"# Overview");
+        assert_eq!(request.expected_revision, 2);
+
+        done(store.docs_mark_verified("proj-1", "doc-1", "abcdef1")).await;
+        let request: v1::DocsMarkVerifiedRequest = last_decoded(&state, "docs_mark_verified");
+        assert_eq!(
+            (request.doc_id.as_str(), request.commit.as_str()),
+            ("doc-1", "abcdef1")
+        );
+        assert_eq!(
+            request.meta.unwrap().target.unwrap().project_id.as_deref(),
+            Some("proj-1")
+        );
+
+        done(store.docs_rebuild_index("proj-1")).await;
+        let request: v1::DocsRebuildIndexRequest = last_decoded(&state, "docs_rebuild_index");
+        assert_eq!(
+            request.meta.unwrap().target.unwrap().project_id.as_deref(),
+            Some("proj-1")
+        );
+
+        done(store.set_project_repo("proj-1", "/srv/repo")).await;
+        let request: v1::SetProjectRepoRequest = last_decoded(&state, "set_project_repo");
+        assert_eq!(
+            (request.project_id.as_str(), request.repo_root.as_str()),
+            ("proj-1", "/srv/repo")
+        );
+        assert!(store.snapshot().pending.is_empty(), "receipts settled");
+
+        let sent = |state: &MockState| {
+            [
+                "docs_upsert",
+                "docs_mark_verified",
+                "docs_rebuild_index",
+                "set_project_repo",
+            ]
+            .map(|m| state.call_count(m))
+        };
+        let before = sent(&state);
+        assert!(
+            store
+                .docs_upsert("proj-1", "../x.md", vec![], 0)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .docs_upsert("proj-1", "notes.txt", vec![], 0)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .docs_upsert("proj-1", "a.md", vec![0; 64 * 1024 + 1], 0)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .docs_mark_verified("proj-1", "doc/1", "abcdef1")
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .docs_mark_verified("proj-1", "doc-1", "xyz")
+                .await
+                .is_err()
+        );
+        assert!(store.set_project_repo("", "/srv/repo").await.is_err());
+        assert!(store.set_project_repo("proj-1", " ").await.is_err());
+        assert_eq!(
+            sent(&state),
+            before,
+            "invalid commands never reach the outbox"
+        );
+        assert!(store.snapshot().pending.is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn upload_artifact_carries_thread_and_mission_scope() {
+        let (client, state) = mock_with_state();
+        state.responses.lock().upload_artifact = Some(Ok(v1::UploadArtifactResponse {
+            artifact_ref: ref_of("artifacts", "art-1", 1),
+            sha256: digest(),
+            size_bytes: 2,
+        }));
+        let store = AkortStore::new(client, scope());
+
+        let uploaded = store
+            .upload_artifact(
+                "text/plain",
+                "a.txt",
+                b"hi".to_vec(),
+                Some(THREAD_COORDINATOR.into()),
+                Some(MISSION_LIVE.into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rid_of(&uploaded.artifact_ref), "art-1");
+        let request: v1::UploadArtifactRequest = last_decoded(&state, "upload_artifact");
+        let scoped = request.target.unwrap();
+        assert_eq!(scoped.environment_id, target().environment_id);
+        assert_eq!(scoped.thread_id.as_deref(), Some(THREAD_COORDINATOR));
+        assert_eq!(scoped.mission_id.as_deref(), Some(MISSION_LIVE));
+        assert_eq!(request.thread_id.as_deref(), Some(THREAD_COORDINATOR));
+        assert_eq!(request.data, b"hi");
+
+        store
+            .upload_artifact("text/plain", "b.txt", vec![], None, None)
+            .await
+            .unwrap();
+        let request: v1::UploadArtifactRequest = last_decoded(&state, "upload_artifact");
+        assert_eq!(request.target.unwrap().thread_id, None);
+
+        store
+            .upload_artifact("text/plain", "", vec![1], None, None)
+            .await
+            .unwrap();
+        let request: v1::UploadArtifactRequest = last_decoded(&state, "upload_artifact");
+        assert_eq!(request.filename, "", "an anonymous upload is accepted");
+
+        let before = state.call_count("upload_artifact");
+        assert!(
+            store
+                .upload_artifact("nonsense", "a.txt", vec![], None, None)
+                .await
+                .is_err()
+        );
+        for bad in ["../a.txt", "a/b", "a\\b", "a\nb", &"n".repeat(513)] {
+            assert!(
+                store
+                    .upload_artifact("text/plain", bad, vec![], None, None)
+                    .await
+                    .is_err(),
+                "name {bad:?}"
+            );
+        }
+        assert_eq!(state.call_count("upload_artifact"), before);
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn send_with_attachments_validates_refs_before_anything_is_staged() {
+        let (client, state) = mock_with_state();
+        let store = AkortStore::new(client, scope());
+        let artifact = ref_of("artifacts", "art-1", 1).unwrap();
+        let message = ref_of("staged", "msg-1", 1).unwrap();
+
+        let receipt = done(store.send_with_attachments(
+            THREAD_COORDINATOR,
+            message.clone(),
+            vec![artifact.clone()],
+        ))
+        .await;
+        let request: v1::SendWithAttachmentsRequest = last_decoded(&state, "send_with_attachments");
+        let meta = request.meta.clone().unwrap();
+        assert_eq!(receipt.client_request_id, meta.client_request_id);
+        assert_eq!(
+            meta.target.unwrap().thread_id.as_deref(),
+            Some(THREAD_COORDINATOR)
+        );
+        assert_eq!(rid_of(&request.send.unwrap().message_ref), "msg-1");
+        assert_eq!(request.attachment_refs, vec![artifact.clone()]);
+
+        assert!(
+            store
+                .send_with_attachments("", message.clone(), vec![artifact.clone()])
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .send_with_attachments(
+                    THREAD_COORDINATOR,
+                    message.clone(),
+                    vec![artifact.clone(), artifact.clone()]
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(state.call_count("send_with_attachments"), 1);
+
+        done(store.send_message_with_attachments(
+            THREAD_COORDINATOR,
+            "look at this",
+            vec![artifact.clone()],
+        ))
+        .await;
+        assert_eq!(
+            state.call_count("stage_batch"),
+            1,
+            "the body is staged once"
+        );
+        let request: v1::SendWithAttachmentsRequest = last_decoded(&state, "send_with_attachments");
+        assert!(!rid_of(&request.send.unwrap().message_ref).is_empty());
+        assert_eq!(request.attachment_refs, vec![artifact.clone()]);
+
+        let imports = ref_of("imports", "imp-1", 1).unwrap();
+        assert!(
+            store
+                .send_message_with_attachments(THREAD_COORDINATOR, "x", vec![imports])
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .send_message_with_attachments("", "x", vec![artifact.clone()])
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .send_message_with_attachments(
+                    THREAD_COORDINATOR,
+                    "x",
+                    vec![artifact.clone(), artifact]
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            state.call_count("stage_batch"),
+            1,
+            "bad refs never stage an orphan body"
+        );
+        assert_eq!(state.call_count("send_with_attachments"), 2);
+        assert!(store.snapshot().pending.is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn register_push_token_registers_and_unregisters_devices() {
+        let (client, state) = mock_with_state();
+        let store = AkortStore::new(client, scope());
+
+        done(store.register_push_token(
+            "phone-1",
+            "ios",
+            "apns-token",
+            None,
+            Some("app.akort".into()),
+            false,
+        ))
+        .await;
+        let request: v1::RegisterPushTokenRequest = last_decoded(&state, "register_push_token");
+        assert_eq!(
+            (
+                request.device_id.as_str(),
+                request.platform.as_str(),
+                request.token.as_str()
+            ),
+            ("phone-1", "ios", "apns-token")
+        );
+        assert_eq!(request.topic.as_deref(), Some("app.akort"));
+        assert!(!request.unregister);
+        assert!(!request.meta.unwrap().client_request_id.is_empty());
+
+        done(store.register_push_token(
+            "phone-2",
+            "android",
+            "fcm-token",
+            Some("https://push.example".into()),
+            None,
+            false,
+        ))
+        .await;
+        let request: v1::RegisterPushTokenRequest = last_decoded(&state, "register_push_token");
+        assert_eq!(request.platform, "android");
+        assert_eq!(request.endpoint.as_deref(), Some("https://push.example"));
+
+        done(store.register_push_token("phone-1", "", "", None, None, true)).await;
+        assert!(
+            last_decoded::<v1::RegisterPushTokenRequest>(&state, "register_push_token").unregister
+        );
+
+        assert!(
+            store
+                .register_push_token("phone-1", "windows", "tok", None, None, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .register_push_token("phone-1", "ios", "", None, None, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .register_push_token("", "ios", "tok", None, None, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(state.call_count("register_push_token"), 3);
+        assert!(store.snapshot().pending.is_empty());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn launch_local_account_login_by_source_or_provider() {
+        let (client, state) = mock_with_state();
+        let store = AkortStore::new(client, scope());
+
+        done(store.launch_local_account_login("src-1", "", None, None)).await;
+        let request: v1::LaunchLocalAccountLoginRequest =
+            last_decoded(&state, "launch_local_account_login");
+        assert_eq!(request.source_id, "src-1");
+        assert!(request.provider_key.is_empty());
+
+        done(store.launch_local_account_login(
+            "",
+            "claude",
+            Some("work".into()),
+            Some("http://127.0.0.1:1/cb".into()),
+        ))
+        .await;
+        let request: v1::LaunchLocalAccountLoginRequest =
+            last_decoded(&state, "launch_local_account_login");
+        assert_eq!(request.provider_key, "claude");
+        assert_eq!(request.login_profile.as_deref(), Some("work"));
+        assert_eq!(
+            request.callback_uri.as_deref(),
+            Some("http://127.0.0.1:1/cb")
+        );
+        assert!(!request.meta.unwrap().client_request_id.is_empty());
+
+        assert!(
+            store
+                .launch_local_account_login("", "", None, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .launch_local_account_login("", "nope", None, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(state.call_count("launch_local_account_login"), 2);
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn mint_bridge_token_carries_a_fresh_identity_and_validates_input() {
+        let (client, state) = mock_with_state();
+        state.responses.lock().mint_bridge_token = Some(Ok(v1::MintBridgeTokenResponse {
+            token_id: "tok-1".into(),
+            token_path: "/tmp/tok-1".into(),
+            ..Default::default()
+        }));
+        let store = AkortStore::new(client, scope());
+
+        let minted = store
+            .mint_bridge_token("profile-1", Some(60))
+            .await
+            .unwrap();
+        assert_eq!(minted.token_id, "tok-1");
+        store.mint_bridge_token("profile-1", None).await.unwrap();
+        let requests: Vec<v1::MintBridgeTokenRequest> = state
+            .recorded("mint_bridge_token")
+            .iter()
+            .map(|p| decode(p))
+            .collect();
+        assert_eq!(requests.len(), 2);
+        let meta = requests[0].meta.clone().unwrap();
+        assert!(!meta.client_request_id.is_empty());
+        assert_eq!(meta.device_id, DEVICE);
+        assert_eq!(meta.target.unwrap().environment_id, target().environment_id);
+        assert_eq!(meta.expected_revision, 0);
+        assert_eq!(requests[0].profile_id, "profile-1");
+        assert_eq!(requests[0].ttl_secs, Some(60));
+        assert_eq!(requests[1].ttl_secs, None);
+        assert_ne!(
+            requests[1].meta.as_ref().unwrap().client_request_id,
+            meta.client_request_id,
+            "every mint is a distinct request"
+        );
+
+        assert!(store.mint_bridge_token("", Some(60)).await.is_err());
+        assert!(
+            store
+                .mint_bridge_token("bad:profile", Some(60))
+                .await
+                .is_err()
+        );
+        assert!(store.mint_bridge_token("profile-1", Some(0)).await.is_err());
+        assert_eq!(state.call_count("mint_bridge_token"), 2);
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn pr_checks_snapshot_pages_and_filters_to_the_scoped_pr() {
+        let (client, state) = mock_with_state();
+        state.page_size.store(2, Ordering::SeqCst);
+        let mut malformed = pr_check("c-bad", PR_248, "", 1);
+        malformed.status = None;
+        state.responses.lock().list_pr_checks = Some(Ok(v1::ListPrChecksResponse {
+            rows: vec![
+                pr_check("c-3", PR_248, "lint", 1),
+                pr_check("c-1", PR_248, "build", 1),
+                pr_check("c-2", PR_248, "build", 1),
+                malformed,
+                pr_check("c-x", PR_193, "foreign", 1),
+                pr_check("c-4", PR_248, "test", 1),
+            ],
+            ..Default::default()
+        }));
+        let store = started(client).await;
+        store.open_interest(InterestSpec {
+            interest_id: "checks".into(),
+            collection: Collection::PrChecks,
+            target: v1::Target {
+                entity_id: Some(PR_248.into()),
+                ..Default::default()
+            },
+            filter: String::new(),
+            page_size: 2,
+        });
+        let s = until(&store, |s| live(s, "checks")).await;
+        assert_eq!(
+            page_tokens(&state, "list_pr_checks", |r: v1::ListPrChecksRequest| r
+                .window),
+            ["", "2", "4"]
+        );
+        let requests: Vec<v1::ListPrChecksRequest> = state
+            .recorded("list_pr_checks")
+            .iter()
+            .map(|p| decode(p))
+            .collect();
+        assert!(requests.iter().all(|r| r.pr_id == PR_248));
+        assert_eq!(
+            ids(&s.pr_checks(PR_248), |c| rid_of(&c.r#ref)),
+            ["c-1", "c-2", "c-3", "c-4"],
+            "sorted by name then id"
+        );
+        assert!(s.pr_checks(PR_193).is_empty());
+        assert_eq!(
+            s.rejected_malformed_events, 2,
+            "malformed and foreign rows are counted"
+        );
+
+        store.open_interest(InterestSpec {
+            interest_id: "checks-all".into(),
+            collection: Collection::PrChecks,
+            target: v1::Target::default(),
+            filter: String::new(),
+            page_size: 2,
+        });
+        let s = until(&store, |s| live(s, "checks-all")).await;
+        let unscoped: v1::ListPrChecksRequest = last_decoded(&state, "list_pr_checks");
+        assert_eq!(unscoped.pr_id, "", "an unscoped interest lists every PR");
+        assert_eq!(
+            s.pr_checks(PR_193).len(),
+            1,
+            "the unscoped listing keeps every PR"
+        );
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn pr_checks_refresh_replaces_merges_and_keeps_newer_rows() {
+        let (client, state) = mock_with_state();
+        state.page_size.store(2, Ordering::SeqCst);
+        let set = |rows: Vec<v1::PrCheck>| {
+            state.responses.lock().list_pr_checks = Some(Ok(v1::ListPrChecksResponse {
+                rows,
+                ..Default::default()
+            }));
+        };
+        let store = started(client).await;
+        set(vec![
+            pr_check("c-1", PR_248, "a", 5),
+            pr_check("c-2", PR_248, "b", 1),
+            pr_check("c-3", PR_248, "c", 1),
+            pr_check("c-4", PR_248, "d", 1),
+            pr_check("c-9", PR_193, "other", 1),
+        ]);
+        let listed = store.pr_checks(PR_248).await.unwrap();
+        assert!(listed.complete);
+        assert_eq!(listed.rows.len(), 4, "rows of other PRs are filtered out");
+        assert_eq!(store.snapshot().pr_checks(PR_248).len(), 4);
+        assert!(store.snapshot().pr_checks(PR_193).is_empty());
+        assert_eq!(store.snapshot().rejected_malformed_events, 1);
+
+        let seeded = vec![pr_check("c-9", PR_193, "other", 1)];
+        set(seeded);
+        store.pr_checks(PR_193).await.unwrap();
+
+        set(vec![
+            pr_check("c-1", PR_248, "a", 3),
+            pr_check("c-2", PR_248, "b", 2),
+            pr_check("c-5", PR_248, "e", 1),
+        ]);
+        let listed = store.pr_checks(PR_248).await.unwrap();
+        assert!(listed.complete && listed.next_page_token.is_none());
+        let s = store.snapshot();
+        assert_eq!(
+            ids(&s.pr_checks(PR_248), |c| rid_of(&c.r#ref)),
+            ["c-1", "c-2", "c-5"],
+            "a complete first page drops what the peer dropped"
+        );
+        assert_eq!(
+            s.pr_checks
+                .get("c-1")
+                .map(|c| c.r#ref.as_ref().unwrap().revision),
+            Some(5),
+            "an older listed revision never regresses a newer cached row"
+        );
+        assert_eq!(s.pr_checks(PR_193).len(), 1, "another PR's rows stay");
+
+        set(vec![
+            pr_check("c-1", PR_248, "a", 5),
+            pr_check("c-2", PR_248, "b", 2),
+            pr_check("c-5", PR_248, "e", 1),
+            pr_check("c-6", PR_248, "f", 1),
+        ]);
+        let tail = store.pr_checks_from(PR_248, "2").await.unwrap();
+        assert_eq!(
+            ids(&tail.rows.iter().collect::<Vec<_>>(), |c| rid_of(&c.r#ref)),
+            ["c-5", "c-6"]
+        );
+        assert_eq!(
+            ids(&store.snapshot().pr_checks(PR_248), |c| rid_of(&c.r#ref)),
+            ["c-1", "c-2", "c-5", "c-6"],
+            "a continuation page merges"
+        );
+
+        assert!(store.pr_checks("").await.is_err());
+        assert!(store.pr_checks_from("", "2").await.is_err());
+        state.responses.lock().list_pr_checks = Some(Err(ClientError::Transport("down".into())));
+        assert!(store.pr_checks(PR_248).await.is_err());
+        assert_eq!(
+            store.snapshot().pr_checks(PR_248).len(),
+            4,
+            "a failed read keeps the cache"
+        );
+
+        state.emit(deleted("pr_check", "c-2")).await;
+        let s = until(&store, |s| s.pr_checks(PR_248).len() == 3).await;
+        assert_eq!(
+            ids(&s.pr_checks(PR_248), |c| rid_of(&c.r#ref)),
+            ["c-1", "c-5", "c-6"]
+        );
+        state.emit(deleted("pr_checks", "c-1")).await;
+        until(&store, |s| s.pr_checks(PR_248).len() == 2).await;
+        store.close();
+    }
+
+    fn set_pr_checks(state: &MockState, rows: Vec<v1::PrCheck>) {
+        state.responses.lock().list_pr_checks = Some(Ok(v1::ListPrChecksResponse {
+            rows,
+            ..Default::default()
+        }));
+    }
+
+    fn pr_check_ids(store: &AkortStore, pr_id: &str) -> Vec<String> {
+        let snapshot = store.snapshot();
+        ids(&snapshot.pr_checks(pr_id), |c| rid_of(&c.r#ref))
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_older_scoped_refresh_cannot_drop_rows_a_newer_global_snapshot_added() {
+        let (client, state) = mock_with_state();
+        let store = started(client).await;
+        set_pr_checks(&state, vec![pr_check("c-1", PR_248, "a", 1)]);
+        let release = state.hold_read("list_pr_checks");
+        let calls = state.call_count("list_pr_checks");
+        let older = tokio::spawn(store.pr_checks(PR_248));
+        state.wait_for_calls("list_pr_checks", calls + 1).await;
+
+        set_pr_checks(
+            &state,
+            vec![
+                pr_check("c-1", PR_248, "a", 1),
+                pr_check("c-2", PR_248, "b", 1),
+            ],
+        );
+        store.open_interest(InterestSpec {
+            interest_id: "checks-all".into(),
+            collection: Collection::PrChecks,
+            target: v1::Target::default(),
+            filter: String::new(),
+            page_size: 0,
+        });
+        until(&store, |s| live(s, "checks-all")).await;
+        assert_eq!(pr_check_ids(&store, PR_248), ["c-1", "c-2"]);
+
+        release.send(()).unwrap();
+        let stale = older.await.unwrap().unwrap();
+        assert_eq!(stale.rows.len(), 1, "the older read returns what it read");
+        assert_eq!(
+            pr_check_ids(&store, PR_248),
+            ["c-1", "c-2"],
+            "the older scoped read never lands over the newer global snapshot"
+        );
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn an_older_scoped_refresh_cannot_overwrite_a_newer_one_of_the_same_scope() {
+        let (client, state) = mock_with_state();
+        let store = started(client).await;
+        set_pr_checks(&state, vec![pr_check("c-1", PR_248, "a", 1)]);
+        let release = state.hold_read("list_pr_checks");
+        let calls = state.call_count("list_pr_checks");
+        let older = tokio::spawn(store.pr_checks(PR_248));
+        state.wait_for_calls("list_pr_checks", calls + 1).await;
+
+        set_pr_checks(
+            &state,
+            vec![
+                pr_check("c-1", PR_248, "a", 1),
+                pr_check("c-2", PR_248, "b", 1),
+            ],
+        );
+        store.pr_checks(PR_248).await.unwrap();
+        assert_eq!(pr_check_ids(&store, PR_248), ["c-1", "c-2"]);
+
+        release.send(()).unwrap();
+        older.await.unwrap().unwrap();
+        assert_eq!(
+            pr_check_ids(&store, PR_248),
+            ["c-1", "c-2"],
+            "the older scoped read never lands over the newer one"
+        );
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn pr_threads_and_changes_snapshot_refresh_and_delete() {
+        let (client, state) = mock_with_state();
+        state.page_size.store(2, Ordering::SeqCst);
+        {
+            let mut r = state.responses.lock();
+            r.list_threads = Some(Ok(v1::ListThreadsResponse {
+                rows: vec![
+                    pr_thread("t-3", PR_248, 1),
+                    pr_thread("t-1", PR_248, 1),
+                    pr_thread("t-2", PR_248, 1),
+                    pr_thread("t-x", PR_193, 1),
+                ],
+                ..Default::default()
+            }));
+            r.list_changes = Some(Ok(v1::ListChangesResponse {
+                rows: vec![
+                    changed_file("f-1", PR_248, "src/z.rs", 1),
+                    changed_file("f-2", PR_248, "src/a.rs", 1),
+                    changed_file("f-3", PR_248, "src/a.rs", 1),
+                    changed_file("f-x", PR_193, "src/other.rs", 1),
+                ],
+                ..Default::default()
+            }));
+        }
+        let store = started(client).await;
+        for (id, collection) in [
+            ("threads", Collection::PrThreads),
+            ("changes", Collection::PrChanges),
+        ] {
+            store.open_interest(InterestSpec {
+                interest_id: id.into(),
+                collection,
+                target: v1::Target {
+                    entity_id: Some(PR_248.into()),
+                    ..Default::default()
+                },
+                filter: String::new(),
+                page_size: 2,
+            });
+        }
+        let s = until(&store, |s| live(s, "threads") && live(s, "changes")).await;
+        assert_eq!(
+            page_tokens(&state, "list_threads", |r: v1::ListThreadsRequest| r.window),
+            ["", "2"]
+        );
+        assert_eq!(
+            page_tokens(&state, "list_changes", |r: v1::ListChangesRequest| r.window),
+            ["", "2"]
+        );
+        assert_eq!(
+            ids(&s.pr_threads(PR_248), |t| rid_of(&t.r#ref)),
+            ["t-1", "t-2", "t-3"]
+        );
+        assert_eq!(
+            ids(&s.pr_changes(PR_248), |f| rid_of(&f.r#ref)),
+            ["f-2", "f-3", "f-1"],
+            "sorted by path then id"
+        );
+        assert_eq!(s.rejected_malformed_events, 2);
+
+        state.responses.lock().list_threads = Some(Ok(v1::ListThreadsResponse {
+            rows: vec![pr_thread("t-2", PR_248, 2), pr_thread("t-4", PR_248, 1)],
+            ..Default::default()
+        }));
+        let listed = store.pr_threads(PR_248).await.unwrap();
+        assert!(listed.complete);
+        assert_eq!(
+            ids(&store.snapshot().pr_threads(PR_248), |t| rid_of(&t.r#ref)),
+            ["t-2", "t-4"]
+        );
+        state.responses.lock().list_threads = Some(Ok(v1::ListThreadsResponse {
+            rows: vec![
+                pr_thread("t-5", PR_248, 1),
+                pr_thread("t-6", PR_248, 1),
+                pr_thread("t-7", PR_248, 1),
+            ],
+            ..Default::default()
+        }));
+        store.pr_threads_from(PR_248, "2").await.unwrap();
+        assert_eq!(
+            ids(&store.snapshot().pr_threads(PR_248), |t| rid_of(&t.r#ref)),
+            ["t-2", "t-4", "t-7"]
+        );
+
+        state.responses.lock().list_changes = Some(Ok(v1::ListChangesResponse {
+            rows: vec![
+                changed_file("f-1", PR_248, "src/z.rs", 2),
+                changed_file("f-bad", PR_248, "", 1),
+            ],
+            ..Default::default()
+        }));
+        let listed = store.pr_changes(PR_248).await.unwrap();
+        assert_eq!(listed.rows.len(), 1, "the malformed file is dropped");
+        let s = store.snapshot();
+        assert_eq!(ids(&s.pr_changes(PR_248), |f| rid_of(&f.r#ref)), ["f-1"]);
+        assert_eq!(s.rejected_malformed_events, 3);
+        state.responses.lock().list_changes = Some(Ok(v1::ListChangesResponse {
+            rows: vec![
+                changed_file("f-0", PR_248, "src/a.rs", 1),
+                changed_file("f-9", PR_248, "src/b.rs", 1),
+                changed_file("f-8", PR_248, "src/c.rs", 1),
+            ],
+            ..Default::default()
+        }));
+        store.pr_changes_from(PR_248, "2").await.unwrap();
+        assert_eq!(
+            ids(&store.snapshot().pr_changes(PR_248), |f| rid_of(&f.r#ref)),
+            ["f-8", "f-1"]
+        );
+
+        state.emit(deleted("review_thread", "t-2")).await;
+        state.emit(deleted("pr_change", "f-1")).await;
+        let s = until(&store, |s| {
+            s.pr_threads(PR_248).len() == 2 && s.pr_changes(PR_248).len() == 1
+        })
+        .await;
+        assert_eq!(ids(&s.pr_changes(PR_248), |f| rid_of(&f.r#ref)), ["f-8"]);
+        assert!(store.pr_threads("").await.is_err());
+        assert!(store.pr_changes_from("", "2").await.is_err());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn pr_hunks_and_markers_snapshot_refresh_and_delete() {
+        let (client, state) = mock_with_state();
+        state.page_size.store(2, Ordering::SeqCst);
+        {
+            let mut r = state.responses.lock();
+            r.list_hunks = Some(Ok(v1::ListHunksResponse {
+                rows: vec![
+                    hunk("h-3", "file-1", 2, 1),
+                    hunk("h-1", "file-1", 0, 1),
+                    hunk("h-2", "file-1", 0, 1),
+                    hunk("h-x", "file-2", 0, 1),
+                ],
+                ..Default::default()
+            }));
+            r.list_markers = Some(Ok(v1::ListMarkersResponse {
+                rows: vec![
+                    marker("m-3", THREAD_COORDINATOR, 2, 1),
+                    marker("m-1", THREAD_COORDINATOR, 1, 1),
+                    marker("m-2", THREAD_COORDINATOR, 1, 1),
+                    marker("m-x", "thread-other", 1, 1),
+                ],
+                ..Default::default()
+            }));
+        }
+        let store = started(client).await;
+        store.open_interest(InterestSpec {
+            interest_id: "hunks".into(),
+            collection: Collection::PrHunks,
+            target: v1::Target {
+                entity_id: Some("file-1".into()),
+                ..Default::default()
+            },
+            filter: String::new(),
+            page_size: 2,
+        });
+        store.open_interest(InterestSpec {
+            interest_id: "markers".into(),
+            collection: Collection::Markers,
+            target: v1::Target {
+                thread_id: Some(THREAD_COORDINATOR.into()),
+                ..Default::default()
+            },
+            filter: String::new(),
+            page_size: 2,
+        });
+        let s = until(&store, |s| live(s, "hunks") && live(s, "markers")).await;
+        let requests: Vec<v1::ListHunksRequest> = state
+            .recorded("list_hunks")
+            .iter()
+            .map(|p| decode(p))
+            .collect();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| r.file_id == "file-1"));
+        assert_eq!(
+            page_tokens(&state, "list_markers", |r: v1::ListMarkersRequest| r.window),
+            ["", "2"]
+        );
+        assert_eq!(
+            ids(&s.pr_hunks("file-1"), |h| rid_of(&h.r#ref)),
+            ["h-1", "h-2", "h-3"],
+            "sorted by ordinal then id"
+        );
+        assert_eq!(
+            ids(&s.thread_markers(THREAD_COORDINATOR), |m| rid_of(&m.r#ref)),
+            ["m-1", "m-2", "m-3"]
+        );
+        assert!(s.pr_hunks("file-2").is_empty());
+        assert!(s.thread_markers("thread-other").is_empty());
+        assert_eq!(s.rejected_malformed_events, 2);
+
+        let mut unlabeled = marker("m-bad", THREAD_COORDINATOR, 1, 1);
+        unlabeled.label.clear();
+        state.responses.lock().list_markers = Some(Ok(v1::ListMarkersResponse {
+            rows: vec![
+                marker("m-2", THREAD_COORDINATOR, 1, 2),
+                unlabeled,
+                marker("m-4", THREAD_COORDINATOR, 3, 1),
+            ],
+            ..Default::default()
+        }));
+        let listed = store.markers(THREAD_COORDINATOR).await.unwrap();
+        assert_eq!(listed.rows.len(), 2);
+        let s = store.snapshot();
+        assert_eq!(
+            ids(&s.thread_markers(THREAD_COORDINATOR), |m| rid_of(&m.r#ref)),
+            ["m-2", "m-4"]
+        );
+        assert_eq!(s.rejected_malformed_events, 3);
+        state.responses.lock().list_markers = Some(Ok(v1::ListMarkersResponse {
+            rows: vec![
+                marker("m-5", THREAD_COORDINATOR, 0, 1),
+                marker("m-6", THREAD_COORDINATOR, 4, 1),
+                marker("m-7", THREAD_COORDINATOR, 5, 1),
+            ],
+            ..Default::default()
+        }));
+        store.markers_from(THREAD_COORDINATOR, "2").await.unwrap();
+        assert_eq!(
+            ids(&store.snapshot().thread_markers(THREAD_COORDINATOR), |m| {
+                rid_of(&m.r#ref)
+            }),
+            ["m-2", "m-4", "m-7"]
+        );
+
+        state.responses.lock().list_hunks = Some(Ok(v1::ListHunksResponse {
+            rows: vec![hunk("h-1", "file-1", 0, 3), hunk("h-4", "file-1", 4, 1)],
+            ..Default::default()
+        }));
+        store.pr_hunks("file-1").await.unwrap();
+        assert_eq!(
+            ids(&store.snapshot().pr_hunks("file-1"), |h| rid_of(&h.r#ref)),
+            ["h-1", "h-4"]
+        );
+        state.responses.lock().list_hunks = Some(Ok(v1::ListHunksResponse {
+            rows: vec![
+                hunk("h-5", "file-1", 5, 1),
+                hunk("h-6", "file-1", 6, 1),
+                hunk("h-7", "file-1", 7, 1),
+            ],
+            ..Default::default()
+        }));
+        store.pr_hunks_from("file-1", "2").await.unwrap();
+        assert_eq!(store.snapshot().pr_hunks("file-1").len(), 3);
+
+        state.emit(deleted("hunk", "h-1")).await;
+        state.emit(deleted("markers", "m-2")).await;
+        let s = until(&store, |s| {
+            s.pr_hunks("file-1").len() == 2 && s.thread_markers(THREAD_COORDINATOR).len() == 2
+        })
+        .await;
+        assert_eq!(
+            ids(&s.pr_hunks("file-1"), |h| rid_of(&h.r#ref)),
+            ["h-4", "h-7"]
+        );
+        assert!(store.pr_hunks("").await.is_err());
+        assert!(store.markers_from("", "2").await.is_err());
         store.close();
     }
 }

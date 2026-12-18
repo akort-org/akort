@@ -346,10 +346,15 @@ pub enum Collection {
     Environments,
     Recovery,
     Receipts,
+    PrChecks,
+    PrThreads,
+    PrChanges,
+    PrHunks,
+    Markers,
 }
 
 impl Collection {
-    pub const ALL: [Collection; 13] = [
+    pub const ALL: [Collection; 18] = [
         Self::All,
         Self::Missions,
         Self::Agents,
@@ -363,6 +368,11 @@ impl Collection {
         Self::Environments,
         Self::Recovery,
         Self::Receipts,
+        Self::PrChecks,
+        Self::PrThreads,
+        Self::PrChanges,
+        Self::PrHunks,
+        Self::Markers,
     ];
 
     pub fn wire(self) -> &'static str {
@@ -380,6 +390,11 @@ impl Collection {
             Self::Environments => "environments",
             Self::Recovery => "recovery",
             Self::Receipts => "receipts",
+            Self::PrChecks => "pr_checks",
+            Self::PrThreads => "review_threads",
+            Self::PrChanges => "pr_changes",
+            Self::PrHunks => "pr_hunks",
+            Self::Markers => "markers",
         }
     }
 
@@ -841,6 +856,17 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 5_000_000;
+
+    #[test]
+    fn collection_wire_round_trips_for_all_variants() {
+        assert_eq!(Collection::ALL.len(), 18);
+        for collection in Collection::ALL {
+            assert_eq!(Collection::from_wire(collection.wire()), Some(collection));
+        }
+        assert_eq!(Collection::PrThreads.wire(), "review_threads");
+        assert_eq!(Collection::from_wire("pr_hunks"), Some(Collection::PrHunks));
+        assert_eq!(Collection::from_wire("nope"), None);
+    }
 
     fn signer() -> (DeviceSigner, Arc<DeviceKeys>) {
         let keys = Arc::new(DeviceKeys::generate().unwrap());

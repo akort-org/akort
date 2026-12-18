@@ -324,6 +324,229 @@ macro_rules! for_each_unary_rpc {
 }
 pub(crate) use for_each_unary_rpc;
 
+/// Like `for_each_unary_rpc!`, for RPCs whose trait method (`$trait_method`) differs from the generated
+/// client method (`$rpc_method`) so it cannot collide with another service's RPC of the same name.
+macro_rules! for_each_extended_unary_rpc {
+    ($callback:ident) => {
+        $callback! {
+            docs_service_client::DocsServiceClient {
+                docs_index => index(DocsIndexRequest) -> DocsIndexResponse;
+                docs_for_files => for_files(DocsForFilesRequest) -> DocsForFilesResponse;
+                docs_search => search(DocsSearchRequest) -> DocsSearchResponse;
+                docs_read => read(DocsReadRequest) -> DocsReadResponse;
+                docs_list_stale => list_stale(DocsListStaleRequest) -> DocsListStaleResponse;
+                docs_upsert => upsert(DocsUpsertRequest) -> Receipt;
+                docs_mark_verified => mark_verified(DocsMarkVerifiedRequest) -> Receipt;
+                docs_rebuild_index => rebuild_index(DocsRebuildIndexRequest) -> Receipt;
+                set_project_repo => set_project_repo(SetProjectRepoRequest) -> Receipt;
+            }
+            artifact_service_client::ArtifactServiceClient {
+                upload_artifact => upload_artifact(UploadArtifactRequest) -> UploadArtifactResponse;
+            }
+            mission_service_client::MissionServiceClient {
+                send_with_attachments => send_with_attachments(SendWithAttachmentsRequest) -> Receipt;
+            }
+            environment_service_client::EnvironmentServiceClient {
+                register_push_token => register_push_token(RegisterPushTokenRequest) -> Receipt;
+                launch_local_account_login => launch_local_account_login(LaunchLocalAccountLoginRequest) -> Receipt;
+            }
+        }
+    };
+}
+pub(crate) use for_each_extended_unary_rpc;
+
+/// The daemon's unary upload cap (`MAX_FETCH_ARTIFACT_BYTES`).
+pub const MAX_UPLOAD_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UPLOAD_MEDIA_TYPE_BYTES: usize = 256;
+const MAX_UPLOAD_FILENAME_BYTES: usize = 512;
+const MAX_UPLOAD_SCOPE_ID_BYTES: usize = 256;
+
+fn invalid_argument(message: impl Into<String>) -> ClientError {
+    ClientError::InvalidArgument(message.into())
+}
+
+fn bounded_text(field: &str, value: &str, max: usize) -> Result<(), ClientError> {
+    if value.len() > max || value.chars().any(char::is_control) {
+        return Err(invalid_argument(format!(
+            "{field} must be at most {max} bytes without control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn upload_scope(
+    field: &str,
+    request: Option<&String>,
+    target: Option<&String>,
+) -> Result<(), ClientError> {
+    let Some(id) = request else {
+        return Ok(());
+    };
+    bounded_text(field, id, MAX_UPLOAD_SCOPE_ID_BYTES)?;
+    if !id.is_empty() && target.is_some_and(|scoped| !scoped.is_empty() && scoped != id) {
+        return Err(invalid_argument(format!(
+            "{field} conflicts with target.{field}"
+        )));
+    }
+    Ok(())
+}
+
+/// Mirrors the daemon's `validate_upload` so a bad upload fails before the bytes cross the wire.
+pub fn upload_artifact_request(
+    target: v1::Target,
+    media_type: impl Into<String>,
+    filename: impl Into<String>,
+    data: Vec<u8>,
+    thread_id: Option<String>,
+    mission_id: Option<String>,
+) -> Result<v1::UploadArtifactRequest, ClientError> {
+    if data.len() > MAX_UPLOAD_ARTIFACT_BYTES {
+        return Err(invalid_argument(format!(
+            "artifact exceeds the {MAX_UPLOAD_ARTIFACT_BYTES} byte upload cap"
+        )));
+    }
+    let media_type = media_type.into();
+    let token =
+        |part: &str| !part.is_empty() && !part.chars().any(|c| c.is_whitespace() || c.is_control());
+    let well_formed = media_type.len() <= MAX_UPLOAD_MEDIA_TYPE_BYTES
+        && media_type
+            .split_once('/')
+            .is_some_and(|(ty, sub)| token(ty) && token(sub) && !sub.contains('/'));
+    if !well_formed {
+        return Err(invalid_argument(
+            "media_type must be a 1..=256 byte type/subtype",
+        ));
+    }
+    let filename = filename.into();
+    if bounded_text("filename", &filename, MAX_UPLOAD_FILENAME_BYTES).is_err()
+        || filename.contains(['/', '\\'])
+        || filename.contains("..")
+    {
+        return Err(invalid_argument("filename must be a <=512 byte bare name"));
+    }
+    upload_scope("thread_id", thread_id.as_ref(), target.thread_id.as_ref())?;
+    upload_scope(
+        "mission_id",
+        mission_id.as_ref(),
+        target.mission_id.as_ref(),
+    )?;
+    Ok(v1::UploadArtifactRequest {
+        target: Some(target),
+        media_type,
+        filename,
+        data,
+        thread_id,
+        mission_id,
+    })
+}
+
+pub fn docs_index_request(window: v1::Window, kind: Option<v1::DocKind>) -> v1::DocsIndexRequest {
+    v1::DocsIndexRequest {
+        window: Some(window),
+        kind: kind.map(|value| value as i32),
+    }
+}
+
+pub fn docs_for_files_request(
+    target: v1::Target,
+    paths: Vec<String>,
+) -> Result<v1::DocsForFilesRequest, ClientError> {
+    if paths.iter().any(|path| path.trim().is_empty()) {
+        return Err(invalid_argument("paths must not contain a blank path"));
+    }
+    Ok(v1::DocsForFilesRequest {
+        target: Some(target),
+        paths,
+    })
+}
+
+pub fn docs_search_request(
+    window: v1::Window,
+    query: impl Into<String>,
+    kind: Option<v1::DocKind>,
+) -> Result<v1::DocsSearchRequest, ClientError> {
+    Ok(v1::DocsSearchRequest {
+        window: Some(window),
+        query: crate::command::require_nonempty("query", query)?,
+        kind: kind.map(|value| value as i32),
+    })
+}
+
+pub fn docs_read_request(
+    target: v1::Target,
+    doc_id: impl Into<String>,
+    toc_only: bool,
+    section: Option<String>,
+) -> Result<v1::DocsReadRequest, ClientError> {
+    let doc_id = crate::command::require_nonempty("doc_id", doc_id)?;
+    if let Some(section) = section.as_deref() {
+        if toc_only {
+            return Err(invalid_argument("section cannot be combined with toc_only"));
+        }
+        if section.trim().is_empty() {
+            return Err(invalid_argument("section must not be blank"));
+        }
+    }
+    Ok(v1::DocsReadRequest {
+        target: Some(target),
+        doc_id,
+        toc_only,
+        section,
+    })
+}
+
+pub fn docs_list_stale_request(window: v1::Window) -> v1::DocsListStaleRequest {
+    v1::DocsListStaleRequest {
+        window: Some(window),
+    }
+}
+
+pub fn list_pr_checks_request(
+    window: v1::Window,
+    pr_id: impl Into<String>,
+) -> Result<v1::ListPrChecksRequest, ClientError> {
+    Ok(v1::ListPrChecksRequest {
+        window: Some(window),
+        pr_id: crate::command::require_nonempty("pr_id", pr_id)?,
+    })
+}
+
+pub fn list_threads_request(
+    window: v1::Window,
+    pr_id: impl Into<String>,
+) -> Result<v1::ListThreadsRequest, ClientError> {
+    Ok(v1::ListThreadsRequest {
+        window: Some(window),
+        pr_id: crate::command::require_nonempty("pr_id", pr_id)?,
+    })
+}
+
+pub fn list_changes_request(
+    window: v1::Window,
+    pr_id: impl Into<String>,
+) -> Result<v1::ListChangesRequest, ClientError> {
+    Ok(v1::ListChangesRequest {
+        window: Some(window),
+        pr_id: crate::command::require_nonempty("pr_id", pr_id)?,
+    })
+}
+
+pub fn list_hunks_request(
+    window: v1::Window,
+    file_id: impl Into<String>,
+) -> Result<v1::ListHunksRequest, ClientError> {
+    Ok(v1::ListHunksRequest {
+        window: Some(window),
+        file_id: crate::command::require_nonempty("file_id", file_id)?,
+    })
+}
+
+pub fn list_markers_request(window: v1::Window) -> v1::ListMarkersRequest {
+    v1::ListMarkersRequest {
+        window: Some(window),
+    }
+}
+
 pub fn fetch_artifact_request(
     target: v1::Target,
     artifact_id: impl Into<String>,
@@ -381,9 +604,13 @@ pub fn mint_bridge_token_request(
             "ttl_secs must be at least 1".into(),
         ));
     }
+    let profile_id = crate::command::require_nonempty("profile_id", profile_id)?;
+    if profile_id.contains([':', '\0']) {
+        return Err(invalid_argument("profile_id must not contain ':' or NUL"));
+    }
     Ok(v1::MintBridgeTokenRequest {
         meta,
-        profile_id: crate::command::require_nonempty("profile_id", profile_id)?,
+        profile_id,
         ttl_secs,
     })
 }
@@ -490,12 +717,40 @@ macro_rules! define_grpc_path {
                     stringify!($client).trim_end_matches("Client"),
                     pascal_case(stringify!($method)),
                 )), )*)*
-                _ => None,
+                _ => extended_grpc_path(rpc),
             }
         }
     };
 }
 for_each_unary_rpc!(define_grpc_path);
+
+macro_rules! define_extended_grpc_path {
+    ($( $module:ident :: $client:ident { $( $method:ident => $rpc:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+        /// The full gRPC path of an extended unary RPC by its trait method name.
+        fn extended_grpc_path(rpc: &str) -> Option<String> {
+            match rpc {
+                $($( stringify!($method) => Some(format!(
+                    "/{}.{}/{}",
+                    akort_proto::PACKAGE,
+                    stringify!($client).trim_end_matches("Client"),
+                    pascal_case(stringify!($rpc)),
+                )), )*)*
+                _ => None,
+            }
+        }
+    };
+}
+for_each_extended_unary_rpc!(define_extended_grpc_path);
+
+macro_rules! define_extended_trait_methods {
+    ($( $module:ident :: $client:ident { $( $method:ident => $rpc:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+        $($(
+            fn $method(&self, _request: v1::$req) -> Rpc<v1::$resp> {
+                unsupported(stringify!($method))
+            }
+        )*)*
+    };
+}
 
 macro_rules! define_client_trait {
     ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
@@ -504,6 +759,8 @@ macro_rules! define_client_trait {
             $($(
                 fn $method(&self, request: v1::$req) -> Rpc<v1::$resp>;
             )*)*
+
+            for_each_extended_unary_rpc!(define_extended_trait_methods);
 
             /// Bidirectional SyncEvents; dropping the outbound sender closes only this stream, never an agent.
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound>;
@@ -586,6 +843,17 @@ impl ShutdownProbe {
 }
 
 #[cfg(feature = "test-support")]
+macro_rules! forward_extended_to_inner {
+    ($( $module:ident :: $client:ident { $( $method:ident => $rpc:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+        $($(
+            fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
+                self.inner.$method(request)
+            }
+        )*)*
+    };
+}
+
+#[cfg(feature = "test-support")]
 macro_rules! impl_shutdown_probe {
     ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
         impl AkortClient for ShutdownProbe {
@@ -594,6 +862,8 @@ macro_rules! impl_shutdown_probe {
                     self.inner.$method(request)
                 }
             )*)*
+
+            for_each_extended_unary_rpc!(forward_extended_to_inner);
 
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
                 self.inner.sync_events(outbound)
@@ -709,6 +979,165 @@ mod tests {
             forwardable >= 30,
             "only {forwardable} forwardable commands matched"
         );
+    }
+
+    #[test]
+    fn extended_grpc_paths_name_their_services() {
+        for (rpc, path) in [
+            ("docs_index", "/akort.v1.DocsService/Index"),
+            ("docs_for_files", "/akort.v1.DocsService/ForFiles"),
+            ("docs_search", "/akort.v1.DocsService/Search"),
+            ("docs_read", "/akort.v1.DocsService/Read"),
+            ("docs_list_stale", "/akort.v1.DocsService/ListStale"),
+            ("docs_upsert", "/akort.v1.DocsService/Upsert"),
+            ("docs_mark_verified", "/akort.v1.DocsService/MarkVerified"),
+            ("docs_rebuild_index", "/akort.v1.DocsService/RebuildIndex"),
+            ("set_project_repo", "/akort.v1.DocsService/SetProjectRepo"),
+            (
+                "upload_artifact",
+                "/akort.v1.ArtifactService/UploadArtifact",
+            ),
+            (
+                "send_with_attachments",
+                "/akort.v1.MissionService/SendWithAttachments",
+            ),
+            (
+                "register_push_token",
+                "/akort.v1.EnvironmentService/RegisterPushToken",
+            ),
+            (
+                "launch_local_account_login",
+                "/akort.v1.EnvironmentService/LaunchLocalAccountLogin",
+            ),
+        ] {
+            assert_eq!(grpc_path(rpc).as_deref(), Some(path), "{rpc}");
+        }
+        assert_eq!(
+            grpc_path("search").as_deref(),
+            Some("/akort.v1.SearchService/Search")
+        );
+        assert_eq!(grpc_path("DocsIndex"), None);
+        assert!(
+            grpc_path("docs_index")
+                .unwrap()
+                .starts_with(&format!("/{}/", v1::docs_service_server::SERVICE_NAME))
+        );
+        assert!(
+            grpc_path("upload_artifact")
+                .unwrap()
+                .starts_with(&format!("/{}/", v1::artifact_service_server::SERVICE_NAME))
+        );
+    }
+
+    #[test]
+    fn extended_request_builders_validate_their_inputs() {
+        let window = v1::Window::default();
+        assert_eq!(
+            docs_index_request(window.clone(), Some(v1::DocKind::Runbook)).kind,
+            Some(v1::DocKind::Runbook as i32)
+        );
+        assert_eq!(docs_index_request(window.clone(), None).kind, None);
+        assert!(docs_for_files_request(target(), vec!["src/a.rs".into()]).is_ok());
+        assert!(
+            docs_for_files_request(target(), vec![]).is_ok(),
+            "an empty path list is the project's invariant-docs query"
+        );
+        assert!(docs_for_files_request(target(), vec![" ".into()]).is_err());
+        assert!(docs_for_files_request(target(), vec!["a".into(), " ".into()]).is_err());
+        assert!(docs_search_request(window.clone(), "needle", None).is_ok());
+        assert!(docs_search_request(window.clone(), " ", None).is_err());
+        assert!(docs_read_request(target(), "doc-1", false, Some("Intro".into())).is_ok());
+        assert!(docs_read_request(target(), "doc-1", true, None).is_ok());
+        assert!(docs_read_request(target(), "", false, None).is_err());
+        assert!(docs_read_request(target(), "doc-1", false, Some(" ".into())).is_err());
+        assert!(docs_read_request(target(), "doc-1", true, Some("Intro".into())).is_err());
+        assert_eq!(
+            docs_list_stale_request(window.clone()).window,
+            Some(window.clone())
+        );
+        assert_eq!(
+            list_markers_request(window.clone()).window,
+            Some(window.clone())
+        );
+        assert!(list_pr_checks_request(window.clone(), "pr-1").is_ok());
+        assert!(list_pr_checks_request(window.clone(), "").is_err());
+        assert!(list_threads_request(window.clone(), "pr-1").is_ok());
+        assert!(list_threads_request(window.clone(), " ").is_err());
+        assert!(list_changes_request(window.clone(), "pr-1").is_ok());
+        assert!(list_changes_request(window.clone(), "").is_err());
+        assert!(list_hunks_request(window.clone(), "file-1").is_ok());
+        assert!(list_hunks_request(window, "").is_err());
+
+        assert!(mint_bridge_token_request(None, "a:b", None).is_err());
+        assert!(mint_bridge_token_request(None, "a\0b", None).is_err());
+    }
+
+    #[test]
+    fn upload_artifact_request_mirrors_the_daemon_rules() {
+        let upload = |media: &str, name: &str, data: Vec<u8>| {
+            upload_artifact_request(target(), media, name, data, None, None)
+        };
+        let ok = upload("image/png", "shot.png", vec![1, 2, 3]).unwrap();
+        assert_eq!(ok.data, vec![1, 2, 3]);
+        assert_eq!(ok.filename, "shot.png");
+        assert!(upload("image/png", "a.png", vec![0; MAX_UPLOAD_ARTIFACT_BYTES]).is_ok());
+        assert!(upload("image/png", "a.png", vec![0; MAX_UPLOAD_ARTIFACT_BYTES + 1]).is_err());
+
+        for bad in [
+            "",
+            "image",
+            "/png",
+            "image/",
+            "image/png/x",
+            "image /png",
+            "image/p\tng",
+        ] {
+            assert!(upload(bad, "a.png", vec![]).is_err(), "media {bad:?}");
+        }
+        let long = format!("a/{}", "b".repeat(255));
+        assert!(upload(&long, "a.png", vec![]).is_err());
+        assert!(upload(&long[..256], "a.png", vec![]).is_ok());
+
+        for bad in ["a/b", "a\\b", "..", "../x", "a..b", "a\nb"] {
+            assert!(upload("text/plain", bad, vec![]).is_err(), "name {bad:?}");
+        }
+        assert_eq!(
+            upload("text/plain", "", vec![1]).unwrap().filename,
+            "",
+            "an anonymous upload carries no filename"
+        );
+        assert!(upload("text/plain", &"n".repeat(512), vec![]).is_ok());
+        assert!(upload("text/plain", &"n".repeat(513), vec![]).is_err());
+    }
+
+    #[test]
+    fn upload_artifact_request_checks_scope_ids() {
+        let scoped = v1::Target {
+            thread_id: Some("thread-1".into()),
+            mission_id: Some("mission-1".into()),
+            ..target()
+        };
+        let upload = |thread: Option<&str>, mission: Option<&str>| {
+            upload_artifact_request(
+                scoped.clone(),
+                "text/plain",
+                "a.txt",
+                vec![],
+                thread.map(Into::into),
+                mission.map(Into::into),
+            )
+        };
+        assert!(upload(None, None).is_ok());
+        assert!(upload(Some("thread-1"), Some("mission-1")).is_ok());
+        assert!(upload(Some("thread-2"), None).is_err());
+        assert!(upload(None, Some("mission-2")).is_err());
+        assert!(upload(Some(""), Some("")).is_ok());
+        assert!(upload(Some("t\u{7}"), None).is_err());
+        let unscoped = |thread: String| {
+            upload_artifact_request(target(), "text/plain", "a.txt", vec![], Some(thread), None)
+        };
+        assert!(unscoped("t".repeat(256)).is_ok());
+        assert!(unscoped("t".repeat(257)).is_err());
     }
 
     fn digest() -> String {

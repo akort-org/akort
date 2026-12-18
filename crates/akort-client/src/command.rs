@@ -180,6 +180,13 @@ define_commands! {
         ApplyUpdate(ApplyUpdateRequest) => apply_update,
         CancelUpdate(CancelUpdateRequest) => cancel_update,
         SetUpdatePolicy(SetUpdatePolicyRequest) => set_update_policy,
+        DocsUpsert(DocsUpsertRequest) => docs_upsert,
+        DocsMarkVerified(DocsMarkVerifiedRequest) => docs_mark_verified,
+        DocsRebuildIndex(DocsRebuildIndexRequest) => docs_rebuild_index,
+        SetProjectRepo(SetProjectRepoRequest) => set_project_repo,
+        SendWithAttachments(SendWithAttachmentsRequest) => send_with_attachments,
+        RegisterPushToken(RegisterPushTokenRequest) => register_push_token,
+        LaunchLocalAccountLogin(LaunchLocalAccountLoginRequest) => launch_local_account_login,
     }
     keyed {
         SetAccountStatus(SetAccountStatusRequest) => set_account_status,
@@ -222,6 +229,28 @@ pub(crate) fn require_ref_kind(
         )));
     }
     Ok(reference)
+}
+
+const MAX_DOCS_UPSERT_BODY_BYTES: usize = 64 * 1024;
+const MAX_DOC_REL_PATH_BYTES: usize = 512;
+
+/// Mirrors the daemon's `DocPath::parse`: a `.md` file path under `.akort/docs/` with no hidden or empty parts.
+fn require_doc_rel_path(rel_path: &str) -> Result<(), ClientError> {
+    let name = rel_path.rsplit('/').next().unwrap_or_default();
+    let ok = rel_path.len() <= MAX_DOC_REL_PATH_BYTES
+        && rel_path.split('/').all(|part| {
+            !part.is_empty() && !part.starts_with('.') && !part.contains(['\0', '\\', ':'])
+        })
+        && name.len() > 3
+        && name.ends_with(".md");
+    if ok {
+        Ok(())
+    } else {
+        Err(ClientError::InvalidArgument(
+            "rel_path must be a relative .md path without empty, hidden, or invalid components"
+                .into(),
+        ))
+    }
 }
 
 fn require_meta_entity_id(meta: &Option<v1::CommandMeta>) -> Result<(), ClientError> {
@@ -785,6 +814,171 @@ impl Command {
         }))
     }
 
+    pub fn docs_upsert(
+        meta: Option<v1::CommandMeta>,
+        rel_path: impl Into<String>,
+        body: Vec<u8>,
+        expected_revision: u64,
+    ) -> Result<Self, ClientError> {
+        let rel_path = require_nonempty("rel_path", rel_path)?;
+        require_doc_rel_path(&rel_path)?;
+        if body.len() > MAX_DOCS_UPSERT_BODY_BYTES {
+            return Err(ClientError::InvalidArgument(format!(
+                "body is {} bytes; max {MAX_DOCS_UPSERT_BODY_BYTES}",
+                body.len()
+            )));
+        }
+        Ok(Self::DocsUpsert(v1::DocsUpsertRequest {
+            meta,
+            rel_path,
+            body,
+            expected_revision,
+        }))
+    }
+
+    pub fn docs_mark_verified(
+        meta: Option<v1::CommandMeta>,
+        doc_id: impl Into<String>,
+        commit: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        let doc_id = require_nonempty("doc_id", doc_id)?;
+        let valid_id = doc_id.len() <= 128
+            && doc_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !valid_id {
+            return Err(ClientError::InvalidArgument(
+                "doc_id must be 1..=128 bytes of [A-Za-z0-9._-]".into(),
+            ));
+        }
+        let commit = commit.into();
+        if !(4..=64).contains(&commit.len()) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ClientError::InvalidArgument(
+                "commit must be 4..=64 hex characters".into(),
+            ));
+        }
+        Ok(Self::DocsMarkVerified(v1::DocsMarkVerifiedRequest {
+            meta,
+            doc_id,
+            commit,
+        }))
+    }
+
+    pub fn docs_rebuild_index(meta: Option<v1::CommandMeta>) -> Self {
+        Self::DocsRebuildIndex(v1::DocsRebuildIndexRequest { meta })
+    }
+
+    pub fn set_project_repo(
+        meta: Option<v1::CommandMeta>,
+        project_id: impl Into<String>,
+        repo_root: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::SetProjectRepo(v1::SetProjectRepoRequest {
+            meta,
+            project_id: require_nonempty("project_id", project_id)?,
+            repo_root: require_nonempty("repo_root", repo_root)?,
+        }))
+    }
+
+    /// The inner `SendRequest` carries no meta: the daemon sends with the outer meta, and an inner target
+    /// that `bind` has not also filled in would make the daemon refuse the request.
+    pub fn send_with_attachments(
+        meta: Option<v1::CommandMeta>,
+        message_ref: v1::Ref,
+        attachment_refs: Vec<v1::Ref>,
+    ) -> Result<Self, ClientError> {
+        let message_ref = require_ref_id("message_ref", message_ref)?;
+        if attachment_refs.len() > akort_proto::MAX_ATTACHMENTS_PER_ITEM {
+            return Err(ClientError::InvalidArgument(format!(
+                "attachment_refs has {} entries; maximum is {}",
+                attachment_refs.len(),
+                akort_proto::MAX_ATTACHMENTS_PER_ITEM
+            )));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(attachment_refs.len());
+        for reference in &attachment_refs {
+            require_ref_kind("attachment_refs", reference.clone(), &["artifacts"])?;
+            if !seen.insert(reference.id.as_str()) {
+                return Err(ClientError::InvalidArgument(format!(
+                    "attachment_refs names {} twice",
+                    reference.id
+                )));
+            }
+        }
+        Ok(Self::SendWithAttachments(v1::SendWithAttachmentsRequest {
+            meta,
+            send: Some(v1::SendRequest {
+                meta: None,
+                message_ref: Some(message_ref),
+            }),
+            attachment_refs,
+        }))
+    }
+
+    pub fn register_push_token(
+        meta: Option<v1::CommandMeta>,
+        device_id: impl Into<String>,
+        platform: impl Into<String>,
+        token: impl Into<String>,
+        endpoint: Option<String>,
+        topic: Option<String>,
+        unregister: bool,
+    ) -> Result<Self, ClientError> {
+        let device_id = require_nonempty("device_id", device_id)?;
+        let platform = platform.into();
+        let token = token.into();
+        if !(platform.is_empty() && unregister) && !matches!(platform.as_str(), "ios" | "android") {
+            return Err(ClientError::InvalidArgument(
+                "platform must be \"ios\" or \"android\"".into(),
+            ));
+        }
+        if !unregister && token.is_empty() {
+            return Err(ClientError::InvalidArgument("token is required".into()));
+        }
+        Ok(Self::RegisterPushToken(v1::RegisterPushTokenRequest {
+            meta,
+            device_id,
+            platform,
+            token,
+            endpoint,
+            topic,
+            unregister,
+        }))
+    }
+
+    pub fn launch_local_account_login(
+        meta: Option<v1::CommandMeta>,
+        source_id: impl Into<String>,
+        provider_key: impl Into<String>,
+        login_profile: Option<String>,
+        callback_uri: Option<String>,
+    ) -> Result<Self, ClientError> {
+        let source_id = source_id.into();
+        let provider_key = provider_key.into();
+        if source_id.is_empty() && provider_key.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "source_id or provider_key is required".into(),
+            ));
+        }
+        if !provider_key.is_empty()
+            && !akort_proto::ACCOUNT_PROVIDERS.contains(&provider_key.as_str())
+        {
+            return Err(ClientError::InvalidArgument(format!(
+                "provider_key must be one of: {}",
+                akort_proto::ACCOUNT_PROVIDERS.join(", ")
+            )));
+        }
+        Ok(Self::LaunchLocalAccountLogin(
+            v1::LaunchLocalAccountLoginRequest {
+                meta,
+                source_id,
+                provider_key,
+                login_profile,
+                callback_uri,
+            },
+        ))
+    }
+
     /// The request identity: `meta.client_request_id`, or `idempotency_key` for keyed envelopes.
     pub fn client_request_id(&self) -> &str {
         match self {
@@ -1263,6 +1457,190 @@ mod tests {
         patch.plan_node_id = Some("node-1".into());
         assert!(Command::update_scope(meta(), 0, patch).is_ok());
         assert!(Command::update_scope(meta(), 0, v1::LeadScopePatch::default()).is_ok());
+    }
+
+    fn artifact_ref(id: &str) -> v1::Ref {
+        v1::Ref {
+            kind: "artifacts".into(),
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    fn remediation_commands() -> Vec<Command> {
+        vec![
+            Command::docs_upsert(meta(), "domain/overview.md", b"---\n".to_vec(), 2).unwrap(),
+            Command::docs_mark_verified(meta(), "doc-1", "ABCDEF1").unwrap(),
+            Command::docs_rebuild_index(meta()),
+            Command::set_project_repo(meta(), "project-1", "/srv/repo").unwrap(),
+            Command::send_with_attachments(
+                meta(),
+                import_ref(),
+                vec![artifact_ref("a-1"), artifact_ref("a-2")],
+            )
+            .unwrap(),
+            Command::register_push_token(
+                meta(),
+                "device-1",
+                "ios",
+                "tok",
+                Some("https://push.example".into()),
+                Some("topic".into()),
+                false,
+            )
+            .unwrap(),
+            Command::launch_local_account_login(meta(), "", "claude", Some("profile".into()), None)
+                .unwrap(),
+        ]
+    }
+
+    #[test]
+    fn every_extended_receipt_rpc_has_a_command_variant_and_path() {
+        let mut receipts = 0;
+        macro_rules! check {
+            ($( $module:ident :: $client:ident { $( $method:ident => $rpc:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+                $($(
+                    if stringify!($resp) == "Receipt" {
+                        let command = Command::decode(stringify!($method), &[])
+                            .unwrap_or_else(|| panic!("missing Command for {}", stringify!($method)));
+                        assert_eq!(command.method(), stringify!($method));
+                        let path = command.grpc_path();
+                        assert!(path.starts_with("/akort.v1."), "unexpected path {path}");
+                        assert_eq!(
+                            crate::client::grpc_path(stringify!($method)).as_deref(),
+                            Some(path.as_str())
+                        );
+                        receipts += 1;
+                    }
+                )*)*
+            };
+        }
+        crate::client::for_each_extended_unary_rpc!(check);
+        assert_eq!(receipts, 7);
+    }
+
+    #[test]
+    fn remediation_commands_round_trip_bind_and_are_not_resend_eligible() {
+        let commands = remediation_commands();
+        assert_eq!(commands.len(), 7);
+        for command in commands {
+            assert!(!command.resend_eligible(), "{}", command.method());
+            assert_round_trip(command);
+        }
+    }
+
+    #[test]
+    fn send_with_attachments_keeps_the_target_only_on_the_outer_meta() {
+        let command = Command::send_with_attachments(
+            entity_meta("entity-1"),
+            import_ref(),
+            vec![artifact_ref("a-1")],
+        )
+        .unwrap();
+        let Command::SendWithAttachments(request) = &command else {
+            panic!("wrong variant");
+        };
+        let send = request.send.as_ref().unwrap();
+        assert!(send.meta.is_none());
+        assert_eq!(send.message_ref, Some(import_ref()));
+        let mut bound = command.clone();
+        bound.bind("env-9", "dev-1");
+        let Command::SendWithAttachments(request) = &bound else {
+            panic!("wrong variant");
+        };
+        assert!(request.send.as_ref().unwrap().meta.is_none());
+        assert_eq!(
+            request
+                .meta
+                .as_ref()
+                .unwrap()
+                .target
+                .as_ref()
+                .unwrap()
+                .environment_id,
+            "env-1"
+        );
+    }
+
+    #[test]
+    fn remediation_builders_reject_bad_inputs() {
+        assert!(Command::docs_upsert(meta(), "", vec![], 0).is_err());
+        assert!(Command::docs_upsert(meta(), "/abs.md", vec![], 0).is_err());
+        assert!(Command::docs_upsert(meta(), "\\abs.md", vec![], 0).is_err());
+        assert!(Command::docs_upsert(meta(), "a/../b.md", vec![], 0).is_err());
+        assert!(Command::docs_upsert(meta(), "a//b.md", vec![], 0).is_err());
+        assert!(Command::docs_upsert(meta(), ".hidden/b.md", vec![], 0).is_err());
+        assert!(Command::docs_upsert(meta(), "notes.txt", vec![], 0).is_err());
+        assert!(Command::docs_upsert(meta(), "a/.md", vec![], 0).is_err());
+        assert!(Command::docs_upsert(meta(), "a".repeat(513) + ".md", vec![], 0).is_err());
+        assert!(Command::docs_upsert(meta(), "a.md", vec![0; 64 * 1024], 0).is_ok());
+        assert!(Command::docs_upsert(meta(), "a.md", vec![0; 64 * 1024 + 1], 0).is_err());
+
+        assert!(Command::docs_mark_verified(meta(), "doc-1", git_sha()).is_ok());
+        assert!(Command::docs_mark_verified(meta(), "doc-1", "abcd").is_ok());
+        assert!(Command::docs_mark_verified(meta(), "", git_sha()).is_err());
+        assert!(Command::docs_mark_verified(meta(), "doc/1", git_sha()).is_err());
+        assert!(Command::docs_mark_verified(meta(), "doc-1", "abc").is_err());
+        assert!(Command::docs_mark_verified(meta(), "doc-1", "g".repeat(40)).is_err());
+        assert!(Command::docs_mark_verified(meta(), "doc-1", "a".repeat(65)).is_err());
+
+        assert!(Command::set_project_repo(meta(), "", "/srv/repo").is_err());
+        assert!(Command::set_project_repo(meta(), "project-1", " ").is_err());
+
+        let message = import_ref();
+        assert!(Command::send_with_attachments(meta(), v1::Ref::default(), vec![]).is_err());
+        assert!(Command::send_with_attachments(meta(), message.clone(), vec![]).is_ok());
+        assert!(
+            Command::send_with_attachments(meta(), message.clone(), vec![artifact_ref(" ")])
+                .is_err()
+        );
+        assert!(
+            Command::send_with_attachments(
+                meta(),
+                message.clone(),
+                vec![artifact_ref("a-1"), artifact_ref("a-1")]
+            )
+            .is_err()
+        );
+        assert!(
+            Command::send_with_attachments(meta(), message.clone(), vec![import_ref()]).is_err()
+        );
+        let max = akort_proto::MAX_ATTACHMENTS_PER_ITEM;
+        let refs = |n: usize| (0..n).map(|i| artifact_ref(&format!("a-{i}"))).collect();
+        assert!(Command::send_with_attachments(meta(), message.clone(), refs(max)).is_ok());
+        assert!(Command::send_with_attachments(meta(), message, refs(max + 1)).is_err());
+
+        let push = |platform: &str, token: &str, unregister: bool| {
+            Command::register_push_token(
+                meta(),
+                "device-1",
+                platform,
+                token,
+                None,
+                None,
+                unregister,
+            )
+        };
+        assert!(push("android", "tok", false).is_ok());
+        assert!(push("web", "tok", false).is_err());
+        assert!(push("", "tok", false).is_err());
+        assert!(push("ios", "", false).is_err());
+        assert!(push("", "", true).is_ok());
+        assert!(push("ios", "", true).is_ok());
+        assert!(push("web", "", true).is_err());
+        assert!(
+            Command::register_push_token(meta(), " ", "ios", "tok", None, None, false).is_err()
+        );
+
+        let login = |source: &str, provider: &str| {
+            Command::launch_local_account_login(meta(), source, provider, None, None)
+        };
+        assert!(login("source-1", "").is_ok());
+        assert!(login("", "codex").is_ok());
+        assert!(login("source-1", "local_v1").is_ok());
+        assert!(login("", "").is_err());
+        assert!(login("", "unknown").is_err());
+        assert!(login("source-1", "unknown").is_err());
     }
 
     #[test]
