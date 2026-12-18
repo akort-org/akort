@@ -81,19 +81,190 @@
     "inbox.filter.blocking" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Blocking" } } } },
     "inbox.filter.other" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Other" } } } },
     "inbox.send_answer" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Send answer" } } } },
+    "missions.count" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld mission" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld missions" } }
+            }
+          }
+        }
+      }
+    },
     "missions.new" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "New mission" } } } },
     "missions.prompt_placeholder" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Describe mission objective..." } } } },
     "missions.search" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Search missions or hosts" } } } },
     "missions.start" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Start mission" } } } },
     "missions.title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Missions" } } } },
+    "needs_you.pending.count" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld approval waiting" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld approvals waiting" } }
+            }
+          }
+        }
+      }
+    },
     "now" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "now" } } } },
+    "plan_pr.adopt_sheet.agent_placeholder" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Agent ID" } } } },
+    "plan_pr.adopt_sheet.node_placeholder" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Plan node ID" } } } },
+    "plan_pr.adopt_sheet.title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Adopt plan lane" } } } },
+    "plan_pr.adoptions.adopt_action" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Adopt lane" } } } },
+    "plan_pr.adoptions.adopt_now" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Adopt" } } } },
+    "plan_pr.adoptions.count" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld adopted lane" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld adopted lanes" } }
+            }
+          }
+        }
+      }
+    },
+    "plan_pr.adoptions.empty" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "No plan adoptions or unadopted plan lanes on this host yet." } } } },
+    "plan_pr.adoptions.inspect" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Inspect" } } } },
+    "plan_pr.adoptions.inspection_metrics" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Verdict: %@ · %lld rounds · %lld blocking · %lld untriaged" } } } },
+    "plan_pr.adoptions.open_sheet" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Details" } } } },
+    "plan_pr.adoptions.title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Plan adoptions" } } } },
+    "plan_pr.adoptions.unadopted_title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Ready to adopt" } } } },
+    "plan_pr.adoptions.verdict_pending" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Pending" } } } },
+    "plan_pr.checks.count" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld review item" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld review items" } }
+            }
+          }
+        }
+      }
+    },
+    "plan_pr.checks.empty" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "No PR review or CI blockers waiting for this mission." } } } },
+    "plan_pr.checks.refresh_roi" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Refresh mission review metrics" } } } },
+    "plan_pr.checks.title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "PR checks & review" } } } },
+    "plan_pr.drafts.count" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld saved draft" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld saved drafts" } }
+            }
+          }
+        }
+      }
+    },
+    "plan_pr.drafts.discard" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Discard" } } } },
+    "plan_pr.drafts.title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Saved drafts" } } } },
+    "plan_pr.error.dismiss" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Dismiss error" } } } },
+    "plan_pr.focused_pr.title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Focused pull request" } } } },
+    "plan_pr.gates.count" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld design gate" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld design gates" } }
+            }
+          }
+        }
+      }
+    },
+    "plan_pr.gates.empty" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "No design gates for this mission yet." } } } },
+    "plan_pr.gates.scope_active" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Active mission" } } } },
+    "plan_pr.gates.scope_all" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "All missions" } } } },
+    "plan_pr.gates.title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Design & PR gates" } } } },
+    "plan_pr.nav_button" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Plan & PR" } } } },
+    "plan_pr.new_mission.dispatch" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Send to mission" } } } },
+    "plan_pr.new_mission.host_label" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Sovereign host" } } } },
+    "plan_pr.new_mission.no_missions" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "No missions are loaded on this host yet. Refresh after starting a mission on the host daemon." } } } },
+    "plan_pr.new_mission.refresh" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Refresh missions" } } } },
+    "plan_pr.new_mission.scope_note" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Dispatch an objective to an active mission's coordinator thread (or queue offline). Creating a brand-new root mission requires the host daemon CreateMission RPC." } } } },
+    "plan_pr.new_mission.target_label" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Target mission" } } } },
+    "plan_pr.new_mission.title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "New mission objective" } } } },
+    "plan_pr.open_action" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Open" } } } },
+    "plan_pr.queue.cancel_confirm_action" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Remove queued message" } } } },
+    "plan_pr.queue.cancel_confirm_message" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Remove this pending offline message queued for %@?" } } } },
+    "plan_pr.queue.cancel_confirm_title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Cancel queued message" } } } },
+    "plan_pr.queue.cancel_item" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Cancel" } } } },
+    "plan_pr.queue.count" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld queued message" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld queued messages" } }
+            }
+          }
+        }
+      }
+    },
+    "plan_pr.queue.edit" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Edit" } } } },
+    "plan_pr.queue.edit_placeholder" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Update queued message..." } } } },
+    "plan_pr.queue.edit_sheet_title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Edit queued message" } } } },
+    "plan_pr.queue.empty" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "No pending messages in the outbox queue." } } } },
+    "plan_pr.queue.flush" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Flush queue" } } } },
+    "plan_pr.queue.flushing" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Flushing…" } } } },
+    "plan_pr.queue.offline_hint" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Host is offline. Edit or cancel queued messages locally, then flush once reconnected." } } } },
+    "plan_pr.queue.retired_summary" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "%@ has %lld retired intents from a previous pairing." } } } },
+    "plan_pr.queue.title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Edit & outbox queue" } } } },
+    "plan_pr.roi.delta_savings" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Paired delta-review savings: %@" } } } },
+    "plan_pr.roi.metrics_line" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Observed %@ · %lld spec catches · %lld lock conflicts prevented" } } } },
+    "plan_pr.roi.summary_title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Mission ROI & review" } } } },
+    "plan_pr.section.edit_queue" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Edit queue" } } } },
+    "plan_pr.section.plan_pr" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Plan & PR" } } } },
+    "plan_pr.title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Plan & PR" } } } },
     "recovery.resume_all" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Resume all" } } } },
+    "settings.capability.columns.count" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld capability" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld capabilities" } }
+            }
+          }
+        }
+      }
+    },
+    "settings.capability.unknown_hint" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Unknown fields have not been probed yet. Tap refresh to query live harness capabilities." } } } },
     "settings.capability_matrix" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Capability Matrix" } } } },
+    "settings.device.revoke_confirm_action" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Revoke device" } } } },
+    "settings.device.revoke_confirm_message" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Revoke %@ (%@)? This device will immediately lose access to this sovereign host." } } } },
+    "settings.device.revoke_confirm_title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Revoke paired device" } } } },
+    "settings.device.revoke_failed" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Unable to revoke device on the host." } } } },
     "settings.environments" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Sovereign Machines" } } } },
     "settings.pair_confirm" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Pair" } } } },
     "settings.pair_machine" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Pair machine" } } } },
     "settings.pair_manual_hint" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Enter the short-lived one-use code from your host daemon. Host credentials remain on the owning machine." } } } },
     "settings.pair_manual_title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Pair sovereign machine" } } } },
+    "settings.paired_devices.count" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld paired device" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld paired devices" } }
+            }
+          }
+        }
+      }
+    },
+    "settings.paired_devices.empty" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "No paired devices reported for the current host session." } } } },
+    "settings.paired_devices.last_seen" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Last seen %@" } } } },
+    "settings.paired_devices.offline_hint" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Reconnect to this host to revoke paired devices." } } } },
+    "settings.paired_devices.refresh" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Refresh paired devices" } } } },
+    "settings.paired_devices.status_active" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Active" } } } },
+    "settings.paired_devices.status_revoked" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Revoked" } } } },
+    "settings.paired_devices.title" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Paired Devices" } } } },
     "settings.revoke_device" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Revoke" } } } },
     "settings.routing_accounts" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Routing & Accounts" } } } },
     "settings.routing_accounts_subtitle" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Pools, cache pins, fallback chain and failback policy" } } } },
