@@ -58,6 +58,8 @@ in
       RunAtLoad = true;
       KeepAlive = true;
       ProcessType = "Background";
+      # Keep akort-shim workers alive across daemon upgrades; akortd sweeps shims on operator stop.
+      AbandonProcessGroup = true;
     };
   };
 }

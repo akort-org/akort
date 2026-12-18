@@ -132,7 +132,7 @@ jobs:
         shell: bash
         run: |
           cargo build --release --locked --target "${{ matrix.rust_target }}" \
-            -p akort-daemon -p akort-mcp-bridge -p akort-desktop -p akort-browser-host
+            -p akort-daemon -p akort-mcp-bridge -p akort-desktop -p akort-browser-host -p akort-shim
       - name: Package ${{ matrix.target }}
         shell: bash
         env:
@@ -149,7 +149,7 @@ jobs:
             done
             7z a "dist/akort-${VERSION}-${{ matrix.target }}.zip" "$stage" >/dev/null
           else
-            for bin in akortd akort-mcp-bridge akort-browser-host akort-desktop; do
+            for bin in akortd akort-mcp-bridge akort-browser-host akort-desktop akort-shim; do
               test -f "$target_dir/$bin"
               cp "$target_dir/$bin" "$stage/$bin"
             done

@@ -72,6 +72,8 @@ in
         StateDirectoryMode = "0700";
         Restart = "on-failure";
         RestartSec = 5;
+        # Keep akort-shim workers alive across daemon upgrades; akortd sweeps shims on operator stop.
+        KillMode = "process";
       };
     };
   };
