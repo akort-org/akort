@@ -11,6 +11,19 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
+enum class PushPrivacy { Generic, Typed }
+
+data class CursorPage<T>(val rows: List<T>, val pageInfo: PageInfo)
+
+data class TranscriptPageRecord(
+    val messages: List<ThreadMessage>,
+    val pageInfo: PageInfo,
+    val truncated: Boolean,
+    val nextAfterOrdinal: Long?
+)
+
+data class DocsForFilesRecord(val rows: List<DocMetaRecord>, val truncated: Boolean)
+
 class UniFfiBridgeAdapter private constructor(
     initialMode: BackendMode,
     private val hosts: MobileHosts
@@ -730,6 +743,103 @@ class UniFfiBridgeAdapter private constructor(
 
     override suspend fun fetchRetiredIntents(envId: String): List<PendingOutboxItem> = hostsIo { it.retiredIntents(envId) }.map(::mapOutboxEntry)
 
+    suspend fun queueMessageFenced(threadId: String, text: String, expectedRevision: Long, ownerEpoch: Long): ReceiptRecord {
+        val mapped = mapReceipt(io { it.queueMessageFenced(threadId, text, expectedRevision.toWireULong(), ownerEpoch.toWireULong()) })
+        refreshCached()
+        return mapped
+    }
+
+    suspend fun revokeDevice(deviceId: String): ReceiptRecord = receipt("revokeDevice") { it.revokeDevice(deviceId) }
+
+    suspend fun registerPushToken(token: String, privacy: PushPrivacy): ReceiptRecord =
+        receipt("registerPushToken") {
+            it.registerPushToken(
+                MobilePushPlatform.ANDROID,
+                token,
+                when (privacy) {
+                    PushPrivacy.Generic -> MobilePushPrivacy.GENERIC
+                    PushPrivacy.Typed -> MobilePushPrivacy.TYPED
+                }
+            )
+        }
+
+    suspend fun unregisterPushToken(): ReceiptRecord = receipt("unregisterPushToken") { it.unregisterPushToken(MobilePushPlatform.ANDROID) }
+
+    suspend fun suspendSync() {
+        withContext(Dispatchers.IO) { activeSessionOrNull()?.suspend() }
+    }
+
+    suspend fun resumeSync() {
+        withContext(Dispatchers.IO) { activeSessionOrNull()?.resume() }
+        if (hasActiveSession()) refreshCached()
+    }
+
+    fun isSyncSuspended(): Boolean = activeSessionOrNull()?.isSuspended() ?: false
+
+    suspend fun listTranscriptPage(
+        threadId: String,
+        pageToken: String?,
+        afterOrdinal: Long? = null,
+        tail: Int? = null,
+        maxTokens: Int? = null,
+        maxItems: Int? = null
+    ): TranscriptPageRecord {
+        val page = io {
+            it.listTranscriptPage(
+                threadId,
+                PAGE_SIZE,
+                pageToken.orEmpty(),
+                afterOrdinal?.toWireULong(),
+                tail?.toWireUInt(),
+                maxTokens?.toWireUInt(),
+                maxItems?.toWireUInt()
+            )
+        }
+        return TranscriptPageRecord(
+            messages = page.items.map(::mapTranscriptItem),
+            pageInfo = PageInfo(page.nextPageToken.ifEmpty { null }, page.hasMore),
+            truncated = page.truncated,
+            nextAfterOrdinal = page.nextAfterOrdinal?.toSafeLong()
+        )
+    }
+
+    suspend fun listMissionsPage(projectId: String?, pageToken: String?): CursorPage<MissionRow> {
+        val page = io { it.listMissionsPage(projectId, PAGE_SIZE, pageToken.orEmpty()) }
+        val snapshot = current()
+        return CursorPage(
+            page.rows.filterNot { it.archived }.map { mapMission(it, snapshot) },
+            PageInfo(page.nextPageToken.ifEmpty { null }, page.hasMore)
+        )
+    }
+
+    suspend fun listRequestsPage(missionId: String?, pageToken: String?): CursorPage<NeedsYouItem> {
+        val page = io { it.listRequestsPage(missionId, PAGE_SIZE, pageToken.orEmpty()) }
+        return CursorPage(mapNeedsYouRows(page.rows, current()), PageInfo(page.nextPageToken.ifEmpty { null }, page.hasMore))
+    }
+
+    suspend fun listDevicesPage(pageToken: String?): CursorPage<MobilePairedDevice> {
+        val page = io { it.listDevicesPage(PAGE_SIZE, pageToken.orEmpty()) }
+        return CursorPage(page.rows, PageInfo(page.nextPageToken.ifEmpty { null }, page.hasMore))
+    }
+
+    suspend fun listMarkersPage(threadId: String, pageToken: String?): CursorPage<MobileMarker> {
+        val page = io { it.listMarkersPage(threadId, pageToken?.ifEmpty { null }) }
+        return CursorPage(page.rows, PageInfo(page.nextPageToken?.ifEmpty { null }, !page.complete))
+    }
+
+    suspend fun docsForFiles(projectId: String, paths: List<String>): DocsForFilesRecord {
+        val result = io { it.docsForFiles(projectId, paths) }
+        return DocsForFilesRecord(result.rows.map(::mapDocMeta), result.truncated)
+    }
+
+    suspend fun markDocVerified(projectId: String, docId: String, commit: String): Boolean =
+        confirmed("markDocVerified") { it.markDocVerified(projectId, docId, commit) }
+
+    suspend fun upsertDoc(projectId: String, relPath: String, markdown: String, expectedRevision: Long): ReceiptRecord =
+        receipt("upsertDoc") { it.upsertDoc(projectId, relPath, markdown, expectedRevision.toWireULong()) }
+
+    suspend fun rebuildDocsIndex(projectId: String): Boolean = confirmed("rebuildDocsIndex") { it.rebuildDocsIndex(projectId) }
+
     private fun toRecord(snapshot: MobileSnapshot): FfiSnapshotRecord {
         val names = snapshot.harnesses.associate { it.harnessKey to it.displayName }
         return FfiSnapshotRecord(
@@ -819,11 +929,14 @@ class UniFfiBridgeAdapter private constructor(
             truncated = false
         )
 
+        fun parseDeepLink(url: String): MobileDeepLinkTarget = dev.akort.ffi.parseDeepLink(url)
+
         suspend fun connect(
             mode: BackendMode,
             environmentId: String,
             principalId: String,
             deviceId: String,
+            secretStore: SecureSecretStore,
             storageDir: String? = null
         ): UniFfiBridgeAdapter = withContext(Dispatchers.IO) {
             val wireMode = when (mode) {
@@ -832,7 +945,7 @@ class UniFfiBridgeAdapter private constructor(
             }
             val session = MobileSession.connect(wireMode, environmentId, principalId, deviceId, storageDir)
             val hosts = try {
-                MobileHosts.open(storageDir, deviceId, principalId, deviceId)
+                MobileHosts.open(storageDir, deviceId, principalId, deviceId, secretStore)
             } catch (error: Throwable) {
                 session.closeSession()
                 session.close()
@@ -853,9 +966,10 @@ class UniFfiBridgeAdapter private constructor(
             deviceId: String,
             principalId: String,
             deviceLabel: String,
+            secretStore: SecureSecretStore,
             initialEnvId: String? = null
         ): UniFfiBridgeAdapter = withContext(Dispatchers.IO) {
-            val hosts = MobileHosts.open(storageDir, deviceId, principalId, deviceLabel)
+            val hosts = MobileHosts.open(storageDir, deviceId, principalId, deviceLabel, secretStore)
             val initialMode = BackendMode.Grpc(initialEnvId?.let { hosts.host(it)?.address ?: it }.orEmpty())
             val adapter = UniFfiBridgeAdapter(initialMode, hosts)
             if (initialEnvId != null) {
@@ -1168,9 +1282,11 @@ private fun mobileAccountSourceInput(input: AccountSourceInput): MobileAccountSo
     generation = input.generation.toWireULong()
 )
 
-private fun mapNeedsYouRequests(snapshot: MobileSnapshot): List<NeedsYouItem> {
+private fun mapNeedsYouRequests(snapshot: MobileSnapshot): List<NeedsYouItem> = mapNeedsYouRows(snapshot.needsYou, snapshot)
+
+private fun mapNeedsYouRows(rows: List<MobileNeedsYouRequest>, snapshot: MobileSnapshot): List<NeedsYouItem> {
     val projects = snapshot.missions.associate { it.id to it.projectId }
-    return snapshot.needsYou.map { request ->
+    return rows.map { request ->
         NeedsYouItem(
             requestId = request.requestId,
             project = request.missionId?.let { projects[it] }.orEmpty(),
