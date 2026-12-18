@@ -794,7 +794,7 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
         }
     });
 
-    // Real submit_create_project dispatch on Shadow surfaces the unimplemented rejection without panicking.
+    // Real submit_create_project dispatch on Shadow now succeeds with a daemon-parity project ref.
     let fresh_path = temp.path_str();
     session.update(cx, |s, cx| {
         let result = submit_create_project(s, &fresh_path, "workspace", cx);
@@ -805,20 +805,21 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
         cx.run_until_parked();
     }
     session.read_with(cx, |s, _| {
-        assert!(
-            s.last_error
-                .as_deref()
-                .is_some_and(|e| e.contains("create project")),
-            "Shadow's unimplemented create_project surfaces an error: {:?}",
+        assert_eq!(
+            s.last_error, None,
+            "Shadow create_project should succeed cleanly: {:?}",
             s.last_error
         );
-        assert_eq!(last_created_project_id(), None);
+        assert!(
+            last_created_project_id().is_some(),
+            "Shadow create_project should record the created project id"
+        );
         assert!(
             cached_projects_snapshot().iter().all(|p| p
                 .r#ref
                 .as_ref()
                 .is_none_or(|r| !r.id.starts_with("project-project-"))),
-            "failed create_project must not synthesize a project ref: {:?}",
+            "create_project must not synthesize a double-prefixed project ref: {:?}",
             cached_projects_snapshot()
         );
         assert!(should_offer_create_project(&s.snapshot, &[]));
