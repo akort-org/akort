@@ -35,6 +35,16 @@ fn canonical(path: &Path) -> String {
         .into_owned()
 }
 
+/// `base` joined with each `/`-separated segment of `rel`, so expected paths use the platform separator.
+fn under(base: &str, rel: &str) -> String {
+    rel.split('/')
+        .fold(std::path::PathBuf::from(base), |path, segment| {
+            path.join(segment)
+        })
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn meta_as(actor: &Actor, expected_revision: u64) -> Option<v1::CommandMeta> {
     Some(v1::CommandMeta {
         client_request_id: rid(),
@@ -2774,5 +2784,1265 @@ async fn session_import_json_ast_handles_braces_in_comments_and_strings() {
     );
     assert!(e_second.contains("[redacted]"), "{e_second}");
 
+    shutdown(daemon);
+}
+
+fn disposition_of(item: &v1::ImportItem) -> v1::ImportItemDisposition {
+    v1::ImportItemDisposition::try_from(item.disposition.expect("disposition")).expect("known")
+}
+
+fn import_items(daemon: &AkortDaemon, id: &str) -> Vec<v1::ImportItem> {
+    let conn = rusqlite::Connection::open_with_flags(daemon.database_path(), ledger())
+        .expect("open ledger");
+    akort_daemon::import::list_items(&conn, id, None)
+        .expect("items")
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect()
+}
+
+fn dispositions(
+    daemon: &AkortDaemon,
+    id: &str,
+) -> std::collections::BTreeMap<String, v1::ImportItemDisposition> {
+    import_items(daemon, id)
+        .iter()
+        .map(|item| (item.source_path.clone(), disposition_of(item)))
+        .collect()
+}
+
+fn thread_texts(daemon: &AkortDaemon, thread: &str) -> Vec<String> {
+    daemon.read(|s| {
+        let mut items: Vec<_> = s
+            .rows::<v1::TranscriptItem>()
+            .values()
+            .filter(|item| item.thread_id == thread)
+            .cloned()
+            .collect();
+        items.sort_by_key(|item| item.ordinal);
+        items
+            .into_iter()
+            .map(|item| match item.body {
+                Some(v1::transcript_item::Body::Text(text)) => text.text,
+                other => panic!("non-text import item {other:?}"),
+            })
+            .collect()
+    })
+}
+
+fn import_thread_rows(daemon: &AkortDaemon, id: &str) -> usize {
+    let thread = format!("{}{id}", akort_daemon::import::IMPORT_THREAD_PREFIX);
+    daemon.read(|s| {
+        s.rows::<v1::TranscriptItem>()
+            .values()
+            .filter(|item| item.thread_id == thread)
+            .count()
+    })
+}
+
+fn source_kind_column(daemon: &AkortDaemon, id: &str) -> String {
+    let conn = rusqlite::Connection::open_with_flags(daemon.database_path(), ledger())
+        .expect("open ledger");
+    conn.query_row(
+        "SELECT source_kind FROM import_sessions WHERE import_id = ?1",
+        [id],
+        |row| row.get(0),
+    )
+    .expect("import row")
+}
+
+async fn manifest_of(daemon: &Arc<AkortDaemon>, id: &str) -> v1::ImportManifest {
+    AkortService::new(daemon.clone())
+        .list_imports(owner_request(daemon, v1::ListImportsRequest::default()))
+        .await
+        .expect("list imports")
+        .into_inner()
+        .rows
+        .into_iter()
+        .find(|m| m.r#ref.as_ref().is_some_and(|r| r.id == id))
+        .expect("manifest")
+}
+
+/// Preview, stage (with `policy`) and commit as the owner; returns the import id and the commit receipt.
+async fn import_snapshot(
+    daemon: &AkortDaemon,
+    kind: &str,
+    path: &str,
+    policy: Option<v1::DuplicatePolicy>,
+) -> (String, v1::Receipt) {
+    let id = import_id(&preview_as(daemon, &owner(), kind, path).await);
+    assert_accepted(&stage_as(daemon, &owner(), &id, 1, policy).await);
+    let committed = commit(daemon, &id).await;
+    (id, committed)
+}
+
+/// Every file and directory under `root` with its bytes and mtime, to prove a scan never mutated the source.
+fn tree_state(
+    root: &Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, (Vec<u8>, std::time::SystemTime)> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let meta = std::fs::symlink_metadata(&dir).expect("meta");
+        out.insert(dir.clone(), (Vec::new(), meta.modified().expect("mtime")));
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.expect("entry").path();
+            let meta = std::fs::symlink_metadata(&path).expect("meta");
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                out.insert(path, (bytes, meta.modified().expect("mtime")));
+            }
+        }
+    }
+    out
+}
+
+fn bump_mtime(path: &Path) {
+    let file = std::fs::File::open(path).expect("open for touch");
+    let later = std::fs::metadata(path)
+        .expect("meta")
+        .modified()
+        .expect("mtime")
+        + std::time::Duration::from_secs(7);
+    file.set_modified(later).expect("touch");
+}
+
+const T3_SCHEMA: &str = "
+CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT, deleted_at TEXT);
+CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, model TEXT, branch TEXT,
+  latest_turn_id TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, turn_id TEXT, role TEXT, text TEXT,
+  is_streaming INTEGER, created_at TEXT, updated_at TEXT);
+CREATE TABLE projection_thread_sessions (thread_id TEXT PRIMARY KEY, status TEXT, active_turn_id TEXT);
+CREATE TABLE projection_turns (thread_id TEXT, turn_id TEXT, state TEXT);
+CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT,
+  default_provider TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT,
+  node_id TEXT, role TEXT NOT NULL, streaming INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL);
+CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, status TEXT, completed_at TEXT);
+CREATE TABLE orchestration_v2_projection_provider_sessions (thread_id TEXT, status TEXT);
+";
+
+const T3_SECRET: &str = "sk-ant-api03-t3snapshotsecret123456";
+
+/// A T3/Umcode `statev2.sqlite` with v1 and v2 projections, one eligible thread per schema and every live shape.
+fn write_t3_db(path: &Path, wal: bool) {
+    let conn = rusqlite::Connection::open(path).expect("create t3 db");
+    if wal {
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .expect("wal");
+    }
+    conn.execute_batch(T3_SCHEMA).expect("schema");
+    conn.execute_batch(&format!(
+        "
+INSERT INTO projection_projects VALUES ('p1', 'Proj', '/work/p1', NULL);
+INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, deleted_at) VALUES
+  ('t-ok', 'p1', 'ok', '2026-01-01', '2026-01-01', NULL),
+  ('t-live', 'p1', 'live', '2026-01-01', '2026-01-01', NULL),
+  ('t-turn', 'p1', 'turn', '2026-01-01', '2026-01-01', NULL),
+  ('t-deleted', 'p1', 'gone', '2026-01-01', '2026-01-01', '2026-02-01'),
+  ('t-sys', 'p1', 'sys', '2026-01-01', '2026-01-01', '');
+INSERT INTO projection_thread_messages VALUES
+  ('m2', 't-ok', 'u1', 'assistant', 'v1 answer', 0, '2026-01-01T00:00:02Z', '2026-01-01'),
+  ('m1', 't-ok', 'u1', 'user', 'v1 question key {T3_SECRET}', 0, '2026-01-01T00:00:01Z', '2026-01-01'),
+  ('m3', 't-live', 'u2', 'user', 'live question', 0, '2026-01-01T00:00:01Z', '2026-01-01'),
+  ('m4', 't-turn', 'u3', 'user', 'pending turn question', 0, '2026-01-01T00:00:01Z', '2026-01-01'),
+  ('m5', 't-deleted', 'u4', 'user', 'deleted question', 0, '2026-01-01T00:00:01Z', '2026-01-01'),
+  ('m6', 't-sys', 'u5', 'system', 'system only', 0, '2026-01-01T00:00:01Z', '2026-01-01');
+INSERT INTO projection_thread_sessions VALUES ('t-ok', 'stopped', NULL), ('t-live', 'running', 'u2');
+INSERT INTO projection_turns VALUES ('t-ok', 'u1', 'completed'), ('t-turn', 'u3', 'pending');
+INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, created_at, updated_at, payload_json) VALUES
+  ('v2-ok', 'p1', 'v2', '2026-01-01', '2026-01-01', '{{}}'),
+  ('v2-run', 'p1', 'run', '2026-01-01', '2026-01-01', '{{}}'),
+  ('v2-stream', 'p1', 'stream', '2026-01-01', '2026-01-01', '{{}}'),
+  ('v2-prov', 'p1', 'prov', '2026-01-01', '2026-01-01', '{{}}'),
+  ('v2-bad', 'p1', 'bad', '2026-01-01', '2026-01-01', '{{}}');
+INSERT INTO orchestration_v2_projection_messages VALUES
+  ('n1', 'v2-ok', 'r1', NULL, 'user', 0, '2026-01-01T00:00:01Z', '2026-01-01', '{{\"role\":\"user\",\"text\":\"v2 question\"}}'),
+  ('n2', 'v2-ok', 'r1', NULL, 'assistant', 0, '2026-01-01T00:00:02Z', '2026-01-01', '{{\"role\":\"assistant\",\"text\":\"v2 answer\"}}'),
+  ('n3', 'v2-run', 'r2', NULL, 'user', 0, '2026-01-01T00:00:01Z', '2026-01-01', '{{\"text\":\"running question\"}}'),
+  ('n4', 'v2-stream', 'r3', NULL, 'assistant', 1, '2026-01-01T00:00:01Z', '2026-01-01', '{{\"text\":\"partial\"}}'),
+  ('n5', 'v2-prov', 'r4', NULL, 'user', 0, '2026-01-01T00:00:01Z', '2026-01-01', '{{\"text\":\"provider live\"}}'),
+  ('n6', 'v2-bad', 'r5', NULL, 'user', 0, '2026-01-01T00:00:01Z', '2026-01-01', 'malformed payload text'),
+  ('n7', 'v2-bad', 'r5', NULL, 'assistant', 0, '2026-01-01T00:00:02Z', '2026-01-01', '{{\"text\":\"bad thread answer\"}}');
+INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 'v2-ok', 'completed', '2026-01-01'),
+  ('r2', 'v2-run', 'running', NULL);
+INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('v2-ok', 'stopped'), ('v2-prov', 'active');
+"
+    ))
+    .expect("rows");
+    drop(conn);
+}
+
+/// A quiesced T3 snapshot directory: `statev2.sqlite` plus MCP definitions in `settings.json` and `mcp.json`.
+fn t3_snapshot(dir: &Path, wal: bool) -> String {
+    write_t3_db(&dir.join("statev2.sqlite"), wal);
+    std::fs::write(
+        dir.join("settings.json"),
+        r#"{"mcpServers":{"github":{"command":"npx","args":["-y","gh-mcp","--token","ghp_settingsleak123456789"],"env":{"GITHUB_TOKEN":"ghp_envleak1234567890"}}}}"#,
+    )
+    .expect("settings");
+    std::fs::write(
+        dir.join("mcp.json"),
+        r#"{"servers":{"linear":{"url":"https://user:mcppass999@mcp.linear.app/sse","headers":{"Authorization":"Bearer headerleak123456"}}}}"#,
+    )
+    .expect("mcp");
+    canonical(dir)
+}
+
+fn sidecars(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("-wal") || name.contains("-shm") || name.contains("-journal"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn t3_code_snapshot_imports_quiesced_threads_and_inert_mcp_without_touching_the_source() {
+    let (_dir, daemon) = seeded("import-t3");
+    let source = TestDir::new("import-t3-src");
+    let root = t3_snapshot(source.path(), false);
+    let db = under(&root, "statev2.sqlite");
+    let before = tree_state(source.path());
+
+    let id = import_id(&preview_as(&daemon, &owner(), "t3_code", &root).await);
+    assert_eq!(
+        source_kind_column(&daemon, &id),
+        "session",
+        "the 0012 CHECK only admits repo|session"
+    );
+    let manifest = manifest_of(&daemon, &id).await;
+    let source_ref = manifest.source_ref.clone().expect("source ref");
+    assert_eq!(
+        (source_ref.kind.as_str(), source_ref.id.as_str()),
+        ("t3_code", root.as_str())
+    );
+    use v1::ImportItemDisposition::{New, Skipped};
+    let expected: std::collections::BTreeMap<String, v1::ImportItemDisposition> = [
+        (format!("{db}#thread:t-ok"), New),
+        (format!("{db}#thread:v2-ok"), New),
+        (format!("{db}#thread:t-live"), Skipped),
+        (format!("{db}#thread:t-turn"), Skipped),
+        (format!("{db}#thread:t-deleted"), Skipped),
+        (format!("{db}#thread:t-sys"), Skipped),
+        (format!("{db}#thread:v2-run"), Skipped),
+        (format!("{db}#thread:v2-stream"), Skipped),
+        (format!("{db}#thread:v2-prov"), Skipped),
+        (format!("{db}#thread:v2-bad"), Skipped),
+        (format!("{}#mcp:github", under(&root, "settings.json")), New),
+        (format!("{}#mcp:linear", under(&root, "mcp.json")), New),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(dispositions(&daemon, &id), expected);
+    assert_eq!(manifest.item_count, expected.len() as u64);
+    assert_eq!(manifest.duplicate_count, 0);
+
+    assert_accepted(&stage(&daemon, &id).await);
+    let committed = commit(&daemon, &id).await;
+    assert_accepted(&committed);
+    let thread = committed.result.clone().expect("thread ref");
+    assert_eq!(
+        (thread.kind.as_str(), thread.id.as_str()),
+        ("threads", format!("import-{id}").as_str())
+    );
+    let texts = thread_texts(&daemon, &thread.id);
+    let joined = texts.join("\n");
+    for kept in ["v1 question", "v1 answer", "v2 question", "v2 answer"] {
+        assert!(joined.contains(kept), "{kept} missing: {joined}");
+    }
+    let q = texts
+        .iter()
+        .position(|t| t.contains("v1 question"))
+        .expect("q");
+    let a = texts
+        .iter()
+        .position(|t| t.contains("v1 answer"))
+        .expect("a");
+    assert!(q < a, "turns follow created_at order: {texts:?}");
+    for excluded in [
+        "live question",
+        "pending turn question",
+        "deleted question",
+        "system only",
+        "running question",
+        "partial",
+        "provider live",
+        "malformed payload text",
+        "bad thread answer",
+    ] {
+        assert!(!joined.contains(excluded), "{excluded} leaked: {joined}");
+    }
+    for secret in [
+        T3_SECRET,
+        "ghp_settingsleak123456789",
+        "ghp_envleak1234567890",
+        "mcppass999",
+        "headerleak123456",
+        "GITHUB_TOKEN",
+    ] {
+        assert!(!joined.contains(secret), "{secret} leaked: {joined}");
+    }
+    let mcp: Vec<&String> = texts
+        .iter()
+        .filter(|t| t.contains("gh-mcp") || t.contains("mcp.linear.app"))
+        .collect();
+    assert_eq!(mcp.len(), 2, "both MCP servers kept as metadata: {texts:?}");
+    for def in mcp {
+        let value: serde_json::Value = serde_json::from_str(def).expect("mcp json");
+        assert_eq!(value["enabled"], serde_json::json!(false), "{def}");
+        assert_eq!(value["disabled"], serde_json::json!(true), "{def}");
+        assert_eq!(value["inert"], serde_json::json!(true), "{def}");
+        assert!(
+            value.get("env").is_none() && value.get("headers").is_none(),
+            "{def}"
+        );
+    }
+    let items = import_items(&daemon, &id);
+    for item in &items {
+        match disposition_of(item) {
+            v1::ImportItemDisposition::Imported => {
+                assert_eq!(item.copy_ref.as_ref(), Some(&thread))
+            }
+            v1::ImportItemDisposition::Skipped => assert!(item.copy_ref.is_none()),
+            other => panic!("unexpected disposition {other:?}"),
+        }
+    }
+    let agents = daemon.read(|s| {
+        s.rows::<v1::Agent>()
+            .values()
+            .any(|agent| agent.thread_id == thread.id)
+    });
+    assert!(
+        !agents,
+        "an imported snapshot is never a runnable ledger entry"
+    );
+    assert_eq!(
+        tree_state(source.path()),
+        before,
+        "the snapshot's bytes, mtimes and directory entries are untouched"
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn t3_code_aliases_and_a_direct_db_path_resolve_to_the_same_flavor() {
+    let (_dir, daemon) = seeded("import-t3-alias");
+    let source = TestDir::new("import-t3-alias-src");
+    let root = t3_snapshot(source.path(), false);
+    for alias in ["umcode", "t3"] {
+        let id = import_id(&preview_as(&daemon, &owner(), alias, &root).await);
+        let manifest = manifest_of(&daemon, &id).await;
+        assert_eq!(manifest.source_ref.expect("source").kind, "t3_code");
+        assert_accepted(&stage(&daemon, &id).await);
+    }
+    let db = under(&root, "statev2.sqlite");
+    let id = import_id(&preview_as(&daemon, &owner(), "t3_code", &db).await);
+    let items = dispositions(&daemon, &id);
+    assert_eq!(
+        items.get(&format!("{db}#thread:t-ok")),
+        Some(&v1::ImportItemDisposition::New)
+    );
+    assert!(
+        items.keys().all(|path| !path.contains("#mcp:")),
+        "a bare db path reads no sibling config: {items:?}"
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn t3_code_reads_older_schema_subsets_and_refuses_unrecognized_databases() {
+    let (_dir, daemon) = seeded("import-t3-subset");
+    let source = TestDir::new("import-t3-subset-src");
+    let old = source.path().join("old");
+    std::fs::create_dir_all(&old).expect("old dir");
+    let conn = rusqlite::Connection::open(old.join("statev2.sqlite")).expect("old db");
+    conn.execute_batch(
+        "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, title TEXT);
+         CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, text TEXT,
+           created_at TEXT);
+         INSERT INTO projection_threads VALUES ('legacy', 'legacy');
+         INSERT INTO projection_thread_messages VALUES ('a', 'legacy', 'user', 'old schema question', '1'),
+           ('b', 'legacy', 'assistant', 'old schema answer', '2');",
+    )
+    .expect("old schema");
+    drop(conn);
+    let root = canonical(&old);
+    let (_, committed) = import_snapshot(&daemon, "t3_code", &root, None).await;
+    assert_accepted(&committed);
+    let texts = thread_texts(&daemon, &committed.result.expect("thread").id);
+    assert_eq!(texts, vec!["old schema question", "old schema answer"]);
+
+    let foreign = source.path().join("foreign");
+    std::fs::create_dir_all(&foreign).expect("foreign dir");
+    let conn = rusqlite::Connection::open(foreign.join("statev2.sqlite")).expect("foreign db");
+    conn.execute_batch("CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('x');")
+        .expect("foreign schema");
+    drop(conn);
+    assert_rejected(
+        &preview_as(&daemon, &owner(), "t3_code", &canonical(&foreign)).await,
+        IssueCode::InvalidArgument,
+    );
+    let not_sqlite = source.path().join("bogus");
+    std::fs::create_dir_all(&not_sqlite).expect("bogus dir");
+    std::fs::write(not_sqlite.join("statev2.sqlite"), "not a database").expect("bogus");
+    assert_rejected(
+        &preview_as(&daemon, &owner(), "t3_code", &canonical(&not_sqlite)).await,
+        IssueCode::InvalidArgument,
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn t3_code_refuses_unquiesced_wal_copies_and_reads_quiesced_wal_and_delete_copies_read_only()
+{
+    let (_dir, daemon) = seeded("import-t3-wal");
+    let source = TestDir::new("import-t3-wal-src");
+
+    let dirty_wal = source.path().join("dirty-wal");
+    std::fs::create_dir_all(&dirty_wal).expect("dir");
+    let root = t3_snapshot(&dirty_wal, true);
+    std::fs::write(
+        dirty_wal.join("statev2.sqlite-wal"),
+        b"uncheckpointed frames",
+    )
+    .expect("wal");
+    assert_rejected(
+        &preview_as(&daemon, &owner(), "t3_code", &root).await,
+        IssueCode::InvalidArgument,
+    );
+
+    let shm = source.path().join("shm");
+    std::fs::create_dir_all(&shm).expect("dir");
+    let root = t3_snapshot(&shm, true);
+    std::fs::write(shm.join("statev2.sqlite-shm"), b"").expect("shm");
+    assert_rejected(
+        &preview_as(&daemon, &owner(), "t3_code", &root).await,
+        IssueCode::InvalidArgument,
+    );
+
+    let journal = source.path().join("journal");
+    std::fs::create_dir_all(&journal).expect("dir");
+    let root = t3_snapshot(&journal, false);
+    std::fs::write(journal.join("statev2.sqlite-journal"), b"hot journal").expect("journal");
+    assert_rejected(
+        &preview_as(&daemon, &owner(), "t3_code", &root).await,
+        IssueCode::InvalidArgument,
+    );
+
+    for (name, wal, header) in [
+        ("clean-wal", true, [2u8, 2]),
+        ("clean-delete", false, [1u8, 1]),
+    ] {
+        let dir = source.path().join(name);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let root = t3_snapshot(&dir, wal);
+        let bytes = std::fs::read(dir.join("statev2.sqlite")).expect("db");
+        assert_eq!(&bytes[18..20], &header, "{name} fixture header");
+        assert!(sidecars(&dir).is_empty(), "{name} fixture is quiesced");
+        let before = tree_state(&dir);
+        let (id, committed) = import_snapshot(&daemon, "t3_code", &root, None).await;
+        assert_accepted(&committed);
+        assert_eq!(state(&daemon, &id), "committed");
+        assert!(
+            sidecars(&dir).is_empty(),
+            "{name}: no -wal/-shm/-journal was created next to the source"
+        );
+        assert_eq!(
+            tree_state(&dir),
+            before,
+            "{name}: bytes and mtimes untouched"
+        );
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_env = "gnu", target_env = "musl"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let held = source.path().join("held-wal");
+        std::fs::create_dir_all(&held).expect("dir");
+        let root = t3_snapshot(&held, true);
+        let holder = rusqlite::Connection::open(held.join("statev2.sqlite")).expect("holder");
+        holder
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .expect("exclusive wal lock");
+        assert!(
+            !held.join("statev2.sqlite-shm").exists(),
+            "exclusive WAL locking keeps no -shm, so only the lock probe can see the writer"
+        );
+        assert_rejected(
+            &preview_as(&daemon, &owner(), "t3_code", &root).await,
+            IssueCode::InvalidArgument,
+        );
+        holder.execute_batch("ROLLBACK;").expect("release");
+        drop(holder);
+    }
+
+    let locked = source.path().join("locked");
+    std::fs::create_dir_all(&locked).expect("dir");
+    let root = t3_snapshot(&locked, false);
+    let writer = rusqlite::Connection::open(locked.join("statev2.sqlite")).expect("writer");
+    writer
+        .execute_batch("BEGIN EXCLUSIVE;")
+        .expect("exclusive lock");
+    assert_rejected(
+        &preview_as(&daemon, &owner(), "t3_code", &root).await,
+        IssueCode::InvalidArgument,
+    );
+    writer.execute_batch("ROLLBACK;").expect("release");
+    drop(writer);
+    shutdown(daemon);
+}
+
+fn claude_line(role: &str, text: &str) -> String {
+    serde_json::json!({"type": role, "message": {"role": role, "content": [{"type": "text", "text": text}]}})
+        .to_string()
+}
+
+/// `~/.claude`-shaped snapshot: two projects, a live one, an unsupported-only one and MCP defs.
+fn claude_snapshot(dir: &Path) -> String {
+    let p1 = dir.join("projects/-work-app");
+    let p2 = dir.join("projects/-work-live");
+    std::fs::create_dir_all(&p1).expect("p1");
+    std::fs::create_dir_all(&p2).expect("p2");
+    std::fs::write(
+        p1.join("a.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            claude_line("user", "claude question token=claudeleak123456789"),
+            claude_line("assistant", "claude answer"),
+            r#"{"type":"summary","summary":"s"}"#
+        ),
+    )
+    .expect("a");
+    std::fs::write(
+        p1.join("b.jsonl"),
+        "{\"role\":\"user\",\"content\":\"legacy shape question\"}\n",
+    )
+    .expect("b");
+    std::fs::write(
+        p1.join("c.jsonl"),
+        format!(
+            "{}\n{}\n",
+            claude_line("user", "in flight question"),
+            r#"{"type":"assistant","status":"in_progress","message":{"role":"assistant","content":"partial"}}"#
+        ),
+    )
+    .expect("c");
+    std::fs::write(
+        p1.join("d.jsonl"),
+        "{\"type\":\"summary\",\"summary\":\"only\"}\n",
+    )
+    .expect("d");
+    std::fs::write(
+        p2.join("e.jsonl"),
+        format!("{}\n", claude_line("user", "locked question")),
+    )
+    .expect("e");
+    std::fs::write(p2.join("e.jsonl.lock"), "").expect("lock");
+    std::fs::write(
+        dir.join(".claude.json"),
+        r#"{"mcpServers":{"fs":{"command":"mcp-fs","args":["--api-key","claudemcpleak987654"],"env":{"K":"v"}}},
+            "projects":{"/work/app":{"mcpServers":{"db":{"url":"https://db.example/mcp","headers":{"X-Api-Key":"hdrleak7777777"}}}}}}"#,
+    )
+    .expect("claude json");
+    canonical(dir)
+}
+
+#[tokio::test]
+async fn claude_code_snapshot_dir_and_single_file_import_inert_scrubbed_transcripts() {
+    let (_dir, daemon) = seeded("import-claude");
+    let source = TestDir::new("import-claude-src");
+    let root = claude_snapshot(source.path());
+    let before = tree_state(source.path());
+    let p1 = under(&root, "projects/-work-app");
+    let id = import_id(&preview_as(&daemon, &owner(), "claude_code", &root).await);
+    assert_eq!(source_kind_column(&daemon, &id), "session");
+    use v1::ImportItemDisposition::{New, Skipped};
+    let expected: std::collections::BTreeMap<String, v1::ImportItemDisposition> = [
+        (under(&p1, "a.jsonl"), New),
+        (under(&p1, "b.jsonl"), New),
+        (under(&p1, "c.jsonl"), Skipped),
+        (under(&p1, "d.jsonl"), Skipped),
+        (under(&root, "projects/-work-live/e.jsonl"), Skipped),
+        (format!("{}#mcp:fs", under(&root, ".claude.json")), New),
+        (
+            format!("{}#mcp:/work/app:db", under(&root, ".claude.json")),
+            New,
+        ),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(dispositions(&daemon, &id), expected);
+    assert_accepted(&stage(&daemon, &id).await);
+    let committed = commit(&daemon, &id).await;
+    assert_accepted(&committed);
+    let joined = thread_texts(&daemon, &committed.result.expect("thread").id).join("\n");
+    for kept in [
+        "claude question",
+        "claude answer",
+        "legacy shape question",
+        "mcp-fs",
+        "db.example",
+    ] {
+        assert!(joined.contains(kept), "{kept} missing: {joined}");
+    }
+    for leaked in [
+        "claudeleak123456789",
+        "claudemcpleak987654",
+        "hdrleak7777777",
+        "in flight question",
+        "partial",
+        "locked question",
+    ] {
+        assert!(!joined.contains(leaked), "{leaked} leaked: {joined}");
+    }
+    assert!(
+        joined.contains("\"disabled\":true") && joined.contains("\"inert\":true"),
+        "{joined}"
+    );
+    assert_eq!(tree_state(source.path()), before);
+
+    let single = under(&p1, "a.jsonl");
+    let id = import_id(&preview_as(&daemon, &owner(), "claude", &single).await);
+    let manifest = manifest_of(&daemon, &id).await;
+    assert_eq!(manifest.source_ref.expect("source").kind, "claude_code");
+    assert_eq!(
+        dispositions(&daemon, &id),
+        [(single.clone(), v1::ImportItemDisposition::Duplicate)]
+            .into_iter()
+            .collect(),
+        "the same session file was already copied by the directory import of this flavor"
+    );
+    shutdown(daemon);
+}
+
+fn codex_snapshot(dir: &Path) -> String {
+    let day = dir.join("sessions/2026/12/01");
+    std::fs::create_dir_all(&day).expect("day");
+    std::fs::write(
+        day.join("rollout-a.jsonl"),
+        concat!(
+            r#"{"type":"session_meta","payload":{"id":"a","cwd":"/work"}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"task_started"}}"#, "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"codex question OPENAI_API_KEY=sk-codexleak1234567890"}]}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"codex question duplicate event"}}"#, "\n",
+            r#"{"type":"response_item","payload":{"type":"reasoning","summary":[]}}"#, "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"codex answer"}]}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#, "\n",
+        ),
+    )
+    .expect("a");
+    std::fs::write(
+        day.join("rollout-b.jsonl"),
+        concat!(
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"event only question"}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"event only answer"}}"#, "\n",
+        ),
+    )
+    .expect("b");
+    std::fs::write(
+        day.join("rollout-c.jsonl"),
+        concat!(
+            r#"{"type":"event_msg","payload":{"type":"task_started"}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"executing question"}}"#, "\n",
+        ),
+    )
+    .expect("c");
+    std::fs::write(
+        day.join("rollout-d.jsonl"),
+        r#"{"type":"turn_context","payload":{"cwd":"/work"}}"#,
+    )
+    .expect("d");
+    std::fs::write(
+        dir.join("sessions/legacy.jsonl"),
+        concat!(
+            r#"{"id":"x","timestamp":"t"}"#, "\n",
+            r#"{"record_type":"state"}"#, "\n",
+            r#"{"role":"user","content":[{"type":"input_text","text":"legacy codex question"}]}"#, "\n",
+            r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"legacy codex answer"}]}"#, "\n",
+        ),
+    )
+    .expect("legacy");
+    std::fs::write(
+        dir.join("sessions/live-legacy.jsonl"),
+        concat!(
+            r#"{"record_type":"state","status":"running"}"#,
+            "\n",
+            r#"{"role":"user","content":"legacy live question"}"#,
+            "\n",
+        ),
+    )
+    .expect("live legacy");
+    std::fs::write(
+        dir.join("sessions/live-meta.jsonl"),
+        concat!(
+            r#"{"type":"session_meta","payload":{"id":"m","status":"running"}}"#, "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"meta live question"}}"#, "\n",
+        ),
+    )
+    .expect("live meta");
+    std::fs::write(
+        dir.join("sessions/partial.jsonl"),
+        r#"{"type":"response_item","payload":{"type":"message","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"partial codex"}]}}"#,
+    )
+    .expect("partial");
+    std::fs::write(
+        dir.join("sessions/fn-live.jsonl"),
+        concat!(
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"tool live question"}}"#, "\n",
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"shell","status":"in_progress"}}"#, "\n",
+        ),
+    )
+    .expect("fn live");
+    std::fs::write(
+        dir.join("sessions/legacy-live-msg.jsonl"),
+        concat!(
+            r#"{"role":"user","content":"legacy message question"}"#, "\n",
+            r#"{"type":"message","role":"assistant","status":"in_progress","content":"legacy streaming answer"}"#, "\n",
+        ),
+    )
+    .expect("legacy live message");
+    std::fs::write(
+        dir.join("config.toml"),
+        concat!(
+            "model = \"o3\"\n",
+            "[mcp_servers.docs]\n",
+            "command = \"docs-mcp\"\n",
+            "args = [\"--stdio\", \"--password\", \"tomlpassleak555\"]\n",
+            "env = { DOCS_TOKEN = \"ghp_tomlenvleak1234567\" }\n",
+            "bearer_token = \"tomlbearerleak4444\"\n",
+            "\n",
+            "[mcp_servers.\"remote.api\"]\n",
+            "url = 'https://remote.example/mcp'\n",
+            "[mcp_servers.\"remote.api\".http_headers]\n",
+            "Authorization = \"Bearer tomlheaderleak3333\"\n",
+            "[profiles.x]\n",
+            "command = \"not-an-mcp\"\n",
+        ),
+    )
+    .expect("config");
+    canonical(dir)
+}
+
+#[tokio::test]
+async fn codex_snapshot_dir_and_single_rollout_import_every_format_and_skip_executing_work() {
+    let (_dir, daemon) = seeded("import-codex");
+    let source = TestDir::new("import-codex-src");
+    let root = codex_snapshot(source.path());
+    let before = tree_state(source.path());
+    let day = under(&root, "sessions/2026/12/01");
+    let id = import_id(&preview_as(&daemon, &owner(), "codex", &root).await);
+    use v1::ImportItemDisposition::{New, Skipped};
+    let expected: std::collections::BTreeMap<String, v1::ImportItemDisposition> = [
+        (under(&day, "rollout-a.jsonl"), New),
+        (under(&day, "rollout-b.jsonl"), New),
+        (under(&day, "rollout-c.jsonl"), Skipped),
+        (under(&day, "rollout-d.jsonl"), Skipped),
+        (under(&root, "sessions/legacy.jsonl"), New),
+        (under(&root, "sessions/live-legacy.jsonl"), Skipped),
+        (under(&root, "sessions/live-meta.jsonl"), Skipped),
+        (under(&root, "sessions/partial.jsonl"), Skipped),
+        (under(&root, "sessions/fn-live.jsonl"), Skipped),
+        (under(&root, "sessions/legacy-live-msg.jsonl"), Skipped),
+        (format!("{}#mcp:docs", under(&root, "config.toml")), New),
+        (
+            format!("{}#mcp:remote.api", under(&root, "config.toml")),
+            New,
+        ),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(dispositions(&daemon, &id), expected);
+    assert_accepted(&stage(&daemon, &id).await);
+    let committed = commit(&daemon, &id).await;
+    assert_accepted(&committed);
+    let joined = thread_texts(&daemon, &committed.result.expect("thread").id).join("\n");
+    for kept in [
+        "codex question",
+        "codex answer",
+        "event only question",
+        "event only answer",
+        "legacy codex question",
+        "legacy codex answer",
+        "docs-mcp",
+        "remote.example",
+    ] {
+        assert!(joined.contains(kept), "{kept} missing: {joined}");
+    }
+    for leaked in [
+        "duplicate event",
+        "executing question",
+        "legacy live question",
+        "meta live question",
+        "partial codex",
+        "tool live question",
+        "legacy message question",
+        "legacy streaming answer",
+        "sk-codexleak1234567890",
+        "tomlpassleak555",
+        "ghp_tomlenvleak1234567",
+        "tomlbearerleak4444",
+        "tomlheaderleak3333",
+        "not-an-mcp",
+    ] {
+        assert!(!joined.contains(leaked), "{leaked} leaked: {joined}");
+    }
+    assert!(joined.contains("\"enabled\":false"), "{joined}");
+    assert_eq!(tree_state(source.path()), before);
+
+    for alias in ["codex_cli", "codex"] {
+        let single = under(&day, "rollout-c.jsonl");
+        let id = import_id(&preview_as(&daemon, &owner(), alias, &single).await);
+        assert_eq!(
+            manifest_of(&daemon, &id)
+                .await
+                .source_ref
+                .expect("source")
+                .kind,
+            "codex"
+        );
+        assert_eq!(
+            dispositions(&daemon, &id),
+            [(single, Skipped)].into_iter().collect()
+        );
+        assert_accepted(&stage(&daemon, &id).await);
+        let empty = commit(&daemon, &id).await;
+        assert_accepted(&empty);
+        assert_eq!(
+            empty.result.expect("manifest").kind,
+            "imports",
+            "an import with nothing eligible creates no thread"
+        );
+        assert_eq!(import_thread_rows(&daemon, &id), 0);
+    }
+    shutdown(daemon);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn credential_files_and_secrets_dirs_are_never_opened_or_imported() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, daemon) = seeded("import-deny");
+    let source = TestDir::new("import-deny-src");
+    let root = claude_snapshot(source.path());
+    let p1 = source.path().join("projects/-work-app");
+    let leak = "denylistleak-0451";
+    let line = format!("{}\n", claude_line("user", &format!("credential {leak}")));
+    let secrets = source.path().join("projects/secrets");
+    std::fs::create_dir_all(&secrets).expect("secrets dir");
+    std::fs::write(secrets.join("s.jsonl"), &line).expect("secret session");
+    let mut planted = Vec::new();
+    for name in [
+        ".credentials.json",
+        "auth.json",
+        "private.key",
+        "cert.pem",
+        ".env",
+        ".env.local",
+        ".env.local.jsonl",
+        "Cert.PEM.jsonl.key",
+    ] {
+        for dir in [source.path(), p1.as_path()] {
+            let path = dir.join(name);
+            std::fs::write(&path, &line).expect("planted");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+            planted.push(path);
+        }
+    }
+    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o000)).expect("chmod dir");
+
+    let previewed = preview_as(&daemon, &owner(), "claude_code", &root).await;
+    let id = import_id(&previewed);
+    let items = dispositions(&daemon, &id);
+    assert!(
+        items.keys().all(|path| !path.contains("secrets")
+            && !path.contains(".env")
+            && !path.contains("Cert")),
+        "denylisted entries are invisible: {items:?}"
+    );
+    assert_accepted(&stage(&daemon, &id).await);
+    let committed = commit(&daemon, &id).await;
+    assert_accepted(&committed);
+    let joined = thread_texts(&daemon, &committed.result.expect("thread").id).join("\n");
+    assert!(!joined.contains(leak), "{joined}");
+
+    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o700)).expect("chmod dir");
+    for path in &planted {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    let readable = source.path().join("projects/secrets/s.jsonl");
+    for (kind, path) in [
+        ("claude_code", readable.clone()),
+        ("codex", readable),
+        ("codex", p1.join(".env.local.jsonl")),
+        ("claude_code", source.path().join("auth.json")),
+        ("t3_code", source.path().join(".credentials.json")),
+        ("codex", source.path().join("private.key")),
+        ("claude", source.path().join("cert.pem")),
+        ("t3", source.path().join(".env")),
+    ] {
+        assert_rejected(
+            &preview_as(&daemon, &owner(), kind, &canonical(&path)).await,
+            IssueCode::InvalidArgument,
+        );
+    }
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn snapshot_fingerprints_follow_content_not_mtime() {
+    let (_dir, daemon) = seeded("import-fingerprint");
+    let source = TestDir::new("import-fingerprint-src");
+    let root = codex_snapshot(source.path());
+    let rollout = source.path().join("sessions/2026/12/01/rollout-a.jsonl");
+
+    let id = import_id(&preview_as(&daemon, &owner(), "codex", &root).await);
+    bump_mtime(&rollout);
+    bump_mtime(source.path());
+    assert_accepted(&stage(&daemon, &id).await);
+    bump_mtime(&rollout);
+    assert_accepted(&commit(&daemon, &id).await);
+
+    let original = std::fs::read_to_string(&rollout).expect("rollout");
+    let id = import_id(&preview_as(&daemon, &owner(), "codex", &root).await);
+    std::fs::write(
+        &rollout,
+        original.replace("codex answer", "codex answer v2"),
+    )
+    .expect("mutate");
+    assert_rejected(&stage(&daemon, &id).await, IssueCode::RevisionConflict);
+
+    let id = import_id(&preview_as(&daemon, &owner(), "codex", &root).await);
+    assert_accepted(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &id,
+            1,
+            Some(v1::DuplicatePolicy::KeepBoth),
+        )
+        .await,
+    );
+    std::fs::write(
+        &rollout,
+        original.replace("codex answer", "codex answer v3"),
+    )
+    .expect("mutate");
+    assert_rejected(&commit(&daemon, &id).await, IssueCode::RevisionConflict);
+    assert_eq!(import_thread_rows(&daemon, &id), 0);
+
+    let t3 = TestDir::new("import-fingerprint-t3");
+    let t3_root = t3_snapshot(t3.path(), false);
+    let db = t3.path().join("statev2.sqlite");
+    let id = import_id(&preview_as(&daemon, &owner(), "t3_code", &t3_root).await);
+    bump_mtime(&db);
+    assert_accepted(&stage(&daemon, &id).await);
+    let conn = rusqlite::Connection::open(&db).expect("mutate db");
+    conn.execute(
+        "UPDATE projection_thread_messages SET text = 'v1 answer edited' WHERE message_id = 'm2'",
+        [],
+    )
+    .expect("edit row");
+    drop(conn);
+    assert_rejected(&commit(&daemon, &id).await, IssueCode::RevisionConflict);
+    assert_eq!(import_thread_rows(&daemon, &id), 0);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn snapshot_caps_keep_500_items_skip_oversized_records_and_bound_preview_bytes() {
+    let (_dir, daemon) = seeded("import-caps");
+    let source = TestDir::new("import-caps-src");
+    let project = source.path().join("projects/-many");
+    std::fs::create_dir_all(&project).expect("project");
+    for n in 0..505 {
+        std::fs::write(
+            project.join(format!("s{n:04}.jsonl")),
+            format!("{}\n", claude_line("user", &format!("question {n}"))),
+        )
+        .expect("session");
+    }
+    let root = canonical(source.path());
+    let id = import_id(&preview_as(&daemon, &owner(), "claude_code", &root).await);
+    let service = AkortService::new(daemon.clone());
+    let mut listed = Vec::new();
+    let mut token = String::new();
+    loop {
+        let page = service
+            .list_import_items(owner_request(
+                &daemon,
+                v1::ListImportItemsRequest {
+                    manifest_ref: manifest(&id),
+                    window: Some(v1::Window {
+                        target: Some(local()),
+                        page: Some(v1::PageRequest {
+                            page_size: 200,
+                            page_token: token.clone(),
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            ))
+            .await
+            .expect("list items")
+            .into_inner();
+        listed.extend(page.rows);
+        let info = page.page.expect("page info");
+        if !info.has_more {
+            break;
+        }
+        token = info.next_page_token;
+    }
+    assert_eq!(listed.len(), 501);
+    let summary = listed.last().expect("summary");
+    assert_eq!(summary.source_path, format!("{root}#skipped:over_limit:5"));
+    assert_eq!(disposition_of(summary), v1::ImportItemDisposition::Skipped);
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|i| disposition_of(i) == v1::ImportItemDisposition::New)
+            .count(),
+        500
+    );
+    assert_eq!(manifest_of(&daemon, &id).await.item_count, 501);
+    assert_accepted(&stage(&daemon, &id).await);
+    let committed = commit(&daemon, &id).await;
+    assert_accepted(&committed);
+    assert_eq!(
+        thread_texts(&daemon, &committed.result.expect("thread").id).len(),
+        500
+    );
+
+    let big = TestDir::new("import-caps-big");
+    let huge = format!(
+        "{}\n{}\n",
+        claude_line("user", "small question"),
+        claude_line("assistant", &"x".repeat(4 * 1024 * 1024 + 16))
+    );
+    std::fs::write(big.path().join("huge.jsonl"), huge).expect("huge");
+    let huge_path = under(&canonical(big.path()), "huge.jsonl");
+    let id = import_id(&preview_as(&daemon, &owner(), "claude_code", &huge_path).await);
+    assert_eq!(
+        dispositions(&daemon, &id),
+        [(
+            format!("{huge_path}#skipped:record_too_large"),
+            v1::ImportItemDisposition::Skipped
+        )]
+        .into_iter()
+        .collect()
+    );
+
+    let wide = TestDir::new("import-caps-wide");
+    let chunk = "lorem ipsum ".repeat(65536 / 12);
+    for n in 0..3 {
+        let lines: String = (0..15)
+            .map(|_| claude_line("user", &chunk) + "\n")
+            .collect();
+        std::fs::write(wide.path().join(format!("w{n}.jsonl")), lines).expect("wide");
+    }
+    let wide_root = canonical(wide.path());
+    let id = import_id(&preview_as(&daemon, &owner(), "claude_code", &wide_root).await);
+    use v1::ImportItemDisposition::{New, Skipped};
+    assert_eq!(
+        dispositions(&daemon, &id),
+        [
+            (under(&wide_root, "w0.jsonl"), New),
+            (under(&wide_root, "w1.jsonl"), New),
+            (
+                format!("{wide_root}#skipped:preview_bytes_limit:1"),
+                Skipped
+            ),
+        ]
+        .into_iter()
+        .collect()
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn snapshot_duplicate_policies_and_flavors_never_collide() {
+    let (_dir, daemon) = seeded("import-dup");
+    let source = TestDir::new("import-dup-src");
+    let root = codex_snapshot(source.path());
+    let (first, committed) = import_snapshot(&daemon, "codex", &root, None).await;
+    assert_accepted(&committed);
+    let rows = import_thread_rows(&daemon, &first);
+    assert!(rows > 0);
+
+    let skip = import_id(&preview_as(&daemon, &owner(), "codex", &root).await);
+    let manifest = manifest_of(&daemon, &skip).await;
+    assert_eq!(
+        manifest.duplicate_count, 5,
+        "every importable item is a duplicate"
+    );
+    assert!(dispositions(&daemon, &skip).values().all(|d| matches!(
+        d,
+        v1::ImportItemDisposition::Duplicate | v1::ImportItemDisposition::Skipped
+    )));
+    assert_accepted(&stage_as(&daemon, &owner(), &skip, 1, Some(v1::DuplicatePolicy::Skip)).await);
+    let skipped = commit(&daemon, &skip).await;
+    assert_accepted(&skipped);
+    assert_eq!(skipped.result.expect("manifest").kind, "imports");
+    assert_eq!(import_thread_rows(&daemon, &skip), 0);
+    assert!(
+        dispositions(&daemon, &skip)
+            .values()
+            .all(|d| *d == v1::ImportItemDisposition::Skipped)
+    );
+
+    let (both, kept) =
+        import_snapshot(&daemon, "codex", &root, Some(v1::DuplicatePolicy::KeepBoth)).await;
+    assert_accepted(&kept);
+    assert_eq!(
+        import_thread_rows(&daemon, &both),
+        rows,
+        "keep-both copies again"
+    );
+
+    let replace = import_id(&preview_as(&daemon, &owner(), "codex", &root).await);
+    assert_rejected(
+        &stage_as(
+            &daemon,
+            &owner(),
+            &replace,
+            1,
+            Some(v1::DuplicatePolicy::Replace),
+        )
+        .await,
+        IssueCode::Unsupported,
+    );
+
+    let shared_dir = TestDir::new("import-dup-shared");
+    let shared = shared_dir.path().join("shared.jsonl");
+    std::fs::write(
+        &shared,
+        "{\"role\":\"user\",\"content\":\"shared question\"}\n",
+    )
+    .expect("shared");
+    let file = canonical(&shared);
+    let (_, session) = import_snapshot(&daemon, "session", &file, None).await;
+    assert_accepted(&session);
+    for flavor in ["codex", "claude_code"] {
+        let other = import_id(&preview_as(&daemon, &owner(), flavor, &file).await);
+        assert_eq!(
+            dispositions(&daemon, &other),
+            [(file.clone(), v1::ImportItemDisposition::New)]
+                .into_iter()
+                .collect(),
+            "a session copy of the same file is not a {flavor} duplicate"
+        );
+        assert_eq!(manifest_of(&daemon, &other).await.duplicate_count, 0);
+    }
+    let (_, claude) = import_snapshot(&daemon, "claude_code", &file, None).await;
+    assert_accepted(&claude);
+    let again = import_id(&preview_as(&daemon, &owner(), "session", &file).await);
+    assert_eq!(
+        manifest_of(&daemon, &again).await.duplicate_count,
+        1,
+        "the session flavor still sees only its own copy"
+    );
+    let codex = import_id(&preview_as(&daemon, &owner(), "codex", &file).await);
+    assert_eq!(manifest_of(&daemon, &codex).await.duplicate_count, 0);
+    let claude_again = import_id(&preview_as(&daemon, &owner(), "claude_code", &file).await);
+    assert_eq!(manifest_of(&daemon, &claude_again).await.duplicate_count, 1);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn snapshot_cancel_remove_and_visibility_stay_scoped() {
+    let (_dir, daemon) = seeded("import-snap-lifecycle");
+    let source = TestDir::new("import-snap-lifecycle-src");
+    let root = t3_snapshot(source.path(), false);
+    let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
+
+    let previewed = import_id(&preview_as(&daemon, &owner(), "t3_code", &root).await);
+    assert_accepted(&cancel_as(&daemon, &owner(), &previewed, 1).await);
+    let staged = import_id(&preview_as(&daemon, &owner(), "t3_code", &root).await);
+    assert_accepted(&stage(&daemon, &staged).await);
+    assert_accepted(&cancel_as(&daemon, &owner(), &staged, 2).await);
+    assert_eq!(state(&daemon, &staged), "cancelled");
+    assert_eq!(
+        import_thread_rows(&daemon, &previewed) + import_thread_rows(&daemon, &staged),
+        0
+    );
+
+    let (id, committed) = import_snapshot(&daemon, "t3_code", &root, None).await;
+    assert_accepted(&committed);
+    let thread = committed.result.expect("thread");
+    assert_rejected(
+        &remove_as(&daemon, &phone, Some(thread.clone()), 3).await,
+        IssueCode::NotFound,
+    );
+    let service = AkortService::new(daemon.clone());
+    let phone_rows = service
+        .list_transcript(phone_request(v1::ListTranscriptRequest {
+            window: transcript_window(None),
+            ..Default::default()
+        }))
+        .await
+        .expect("phone transcript")
+        .into_inner()
+        .rows;
+    assert!(phone_rows.iter().all(|item| item.thread_id != thread.id));
+    let owner_rows = service
+        .list_transcript(owner_request(
+            &daemon,
+            v1::ListTranscriptRequest {
+                window: transcript_window(Some(&thread.id)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("owner transcript")
+        .into_inner()
+        .rows;
+    assert_eq!(owner_rows.len(), import_thread_rows(&daemon, &id));
+
+    let (thread_id, extra) = (thread.id.clone(), format!("{}-local", thread.id));
+    daemon
+        .host(move |tx| {
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(v1::Ref {
+                    kind: "transcript".into(),
+                    id: extra,
+                    revision: 1,
+                    ..Default::default()
+                }),
+                thread_id,
+                ordinal: 99,
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("newer local work");
+    assert_rejected(&remove(&daemon, &thread).await, IssueCode::GateBlocked);
+    assert_eq!(state(&daemon, &id), "committed");
+
+    let (id, committed) = import_snapshot(
+        &daemon,
+        "t3_code",
+        &root,
+        Some(v1::DuplicatePolicy::KeepBoth),
+    )
+    .await;
+    let thread = committed.result.expect("thread");
+    assert_accepted(&remove(&daemon, &thread).await);
+    assert_eq!(state(&daemon, &id), "removed");
+    assert_eq!(import_thread_rows(&daemon, &id), 0);
+    assert!(source.path().join("statev2.sqlite").is_file());
     shutdown(daemon);
 }
