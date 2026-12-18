@@ -5,13 +5,15 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use crate::behavioral::{
-    BehavioralDriver, Case, REQUIRED_CASES, load_validated_cases, run_behavioral,
-    with_isolated_daemon,
+    BehavioralDriver, BehavioralResult, Case, REQUIRED_CASES, Transcript, load_validated_cases,
+    run_behavioral, with_isolated_daemon,
 };
 use crate::cases::all_cases;
 use crate::gate::{Cert, GateError, authorize, live_enabled};
 use crate::provider::Provider;
-use crate::red_first::{RedFirstRunner, run_red_first};
+use crate::red_first::{
+    CASE_ID as RED_FIRST_CASE_ID, RedFirstResult, RedFirstRunner, run_red_first,
+};
 use crate::report::{Mode, Redactor, Report, Status, run_cases};
 
 pub const EXIT_FAILED: u8 = 1;
@@ -117,6 +119,44 @@ fn behavioral_code(report: &Report) -> u8 {
     }
 }
 
+fn unavailable_behavioral(
+    required: &[Case],
+    models: &[String],
+    reason: &str,
+) -> Vec<BehavioralResult> {
+    let mut results = Vec::with_capacity(required.len() * models.len());
+    for case in required {
+        for model in models {
+            results.push(BehavioralResult {
+                case_id: case.name.clone(),
+                role: case.role.clone(),
+                model: model.clone(),
+                status: Status::Unavailable,
+                reason: reason.to_owned(),
+                failures: Vec::new(),
+                transcript: Transcript::default(),
+                evidence: None,
+            });
+        }
+    }
+    results
+}
+
+fn unavailable_red_first(models: &[String], reason: &str) -> Vec<RedFirstResult> {
+    models
+        .iter()
+        .map(|model| RedFirstResult {
+            case_id: RED_FIRST_CASE_ID.to_owned(),
+            model: model.clone(),
+            status: Status::Unavailable,
+            reason: reason.to_owned(),
+            failures: Vec::new(),
+            events: Vec::new(),
+            evidence: None,
+        })
+        .collect()
+}
+
 fn certify(
     cert: Cert,
     args: &Args,
@@ -133,8 +173,8 @@ fn certify(
         eprintln!("akort-evals live: BLOCKED: {reason}");
         let mut report = Report::new(Mode::Live, "unavailable", now, Vec::new());
         report.cert = cert.as_str().map(str::to_owned);
-        report.behavioral = run_behavioral(required, models, &*driver);
-        report.red_first = run_red_first(models, &*red_first);
+        report.behavioral = unavailable_behavioral(required, models, &reason);
+        report.red_first = unavailable_red_first(models, &reason);
         let _ = finish(&report, &path, &redactor);
         for gap in report.cert_gaps() {
             eprintln!("cert gap: {gap}");

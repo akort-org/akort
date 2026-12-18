@@ -11,8 +11,8 @@ use akort_daemon::authz::CanonicalRole;
 use akort_daemon::containment::egress::{EgressPolicy, SystemDnsResolver, spawn_egress_proxy};
 use akort_daemon::containment::{
     ContainmentError, ContainmentMode, ContainmentPolicy, ContainmentProbe, NetworkMode, SpawnIo,
-    WorkerSandboxSpec, ensure_agent_socket_dir, probe_containment_available, seal_agent_token,
-    spawn_contained,
+    WorkerSandboxSpec, ensure_agent_home_dir, ensure_agent_socket_dir, probe_containment_available,
+    seal_agent_token, spawn_contained,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,6 +41,18 @@ const RERUN_MAX_RSS: u64 = 1 << 30;
 const BRIDGE_BINARY: &str = "akort-mcp-bridge";
 /// Only what claude needs to authenticate to its provider crosses into the session's scrubbed env.
 const PROVIDER_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"];
+const CREDENTIALS_SECRET_KEY_PARTS: [&str; 9] = [
+    "token",
+    "secret",
+    "key",
+    "password",
+    "auth",
+    "credential",
+    "cookie",
+    "jwt",
+    "bearer",
+];
+const MAX_CREDENTIALS_BYTES: usize = 256 * 1024;
 /// The child fd containment hands a `with_inherited_fd` in at (its single inherited slot).
 const CREDENTIAL_FD: u8 = 9;
 
@@ -729,17 +741,26 @@ pub struct ClaudeRedFirst {
     network: Network,
     record: Option<PathBuf>,
     credential: Option<(String, String)>,
+    credentials_file: Option<PathBuf>,
 }
 
 impl ClaudeRedFirst {
     /// Contained on the host, with egress only through the daemon's proxy.
     pub fn new(binary: impl Into<PathBuf>) -> Self {
+        let lookup = |k: &str| std::env::var(k).ok();
+        let credential = provider_credential(&lookup);
+        let credentials_file = if credential.is_none() {
+            claude_credentials_file(&lookup)
+        } else {
+            None
+        };
         Self {
             binary: binary.into(),
             jail: Jail::host(),
             network: Network::Egress(bridge_binary()),
             record: None,
-            credential: provider_credential(&|k| std::env::var(k).ok()),
+            credential,
+            credentials_file,
         }
     }
 
@@ -747,6 +768,15 @@ impl ClaudeRedFirst {
     #[must_use]
     pub fn with_credential(mut self, name: &str, value: &str) -> Self {
         self.credential = (!value.is_empty()).then(|| (name.to_owned(), value.to_owned()));
+        self.credentials_file = None;
+        self
+    }
+
+    /// Explicit `.credentials.json` fallback path; copied `0600` into an isolated `0700` config dir per run.
+    #[must_use]
+    pub fn with_credentials_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.credential = None;
+        self.credentials_file = Some(path.into());
         self
     }
 
@@ -794,22 +824,37 @@ impl ClaudeRedFirst {
 
     /// The credential rides a sealed memfd into fd 9 and a wrapper exports it, so it never enters any argv.
     /// Built from the same credential the session seals, so whatever crosses into claude is scrubbed out of it.
-    fn redactor(&self) -> Redactor {
-        let env = Redactor::from_env();
-        match &self.credential {
-            Some((_, value)) => env.with_secret(value),
-            None => env,
+    fn redactor(&self, extra_secrets: &[String]) -> Redactor {
+        let mut redactor = Redactor::from_env();
+        if let Some((_, value)) = &self.credential {
+            redactor = redactor.with_secret(value);
         }
+        for secret in extra_secrets {
+            redactor = redactor.with_secret(secret);
+        }
+        redactor
     }
 
-    async fn session(&self, cell: &Cell, binary: &Path, model: &str) -> Result<Exec, RunError> {
+    async fn session(
+        &self,
+        cell: &Cell,
+        binary: &Path,
+        model: &str,
+        credentials_bytes: Option<&[u8]>,
+    ) -> Result<Exec, RunError> {
         let mut policy = self.jail.policy.clone();
         if let Some(dir) = binary.parent().filter(|d| !d.starts_with("/usr")) {
             policy = policy.with_extra_ro_path(dir);
         }
-        let mut spec = cell
-            .spec()
-            .with_extra_env("CLAUDE_CONFIG_DIR", "/tmp/claude-config");
+        let mut spec = if let Some(bytes) = credentials_bytes {
+            let config_dir = stage_credentials_dir(cell, bytes)?;
+            cell.spec()
+                .with_rw_path(&config_dir)
+                .with_extra_env("CLAUDE_CONFIG_DIR", config_dir.display().to_string())
+        } else {
+            cell.spec()
+                .with_extra_env("CLAUDE_CONFIG_DIR", "/tmp/claude-config")
+        };
         let (mut program, mut args) = (binary.to_owned(), Self::args(model));
         if let Some((name, value)) = &self.credential {
             if !PROVIDER_ENV.contains(&name.as_str()) {
@@ -866,9 +911,160 @@ pub fn provider_credential(lookup: &dyn Fn(&str) -> Option<String>) -> Option<(S
     })
 }
 
+/// Regular `$HOME/.claude/.credentials.json` fallback when live mode is on; symlinks and invalid JSON are rejected.
+pub fn claude_credentials_file(lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if !crate::gate::live_enabled(lookup) {
+        return None;
+    }
+    let home = lookup("HOME").filter(|h| !h.is_empty())?;
+    let path = PathBuf::from(home)
+        .join(".claude")
+        .join(".credentials.json");
+    let bytes = read_regular_credentials_file(&path).ok()?;
+    extract_credential_secrets(&bytes).ok()?;
+    Some(path)
+}
+
+fn read_regular_credentials_file(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let sym = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("stat credentials file {}: {e}", path.display()))?;
+    if sym.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlinked credentials file {}",
+            path.display()
+        ));
+    }
+    if !sym.file_type().is_file() {
+        return Err(format!(
+            "credentials path {} is not a regular file",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        let parent_meta = std::fs::symlink_metadata(parent)
+            .map_err(|e| format!("stat credentials directory {}: {e}", parent.display()))?;
+        if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+            return Err(format!(
+                "refusing symlinked or non-directory credentials parent {}",
+                parent.display()
+            ));
+        }
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("open credentials file {}: {e}", path.display()))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("stat opened credentials file {}: {e}", path.display()))?;
+    if !opened.file_type().is_file() {
+        return Err(format!(
+            "credentials path {} is not a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (sym.dev(), sym.ino()) != (opened.dev(), opened.ino()) {
+            return Err(format!(
+                "credentials file {} changed during open",
+                path.display()
+            ));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_CREDENTIALS_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read credentials file {}: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("credentials file {} is empty", path.display()));
+    }
+    if bytes.len() > MAX_CREDENTIALS_BYTES {
+        return Err(format!(
+            "credentials file {} exceeds {} bytes",
+            path.display(),
+            MAX_CREDENTIALS_BYTES
+        ));
+    }
+    Ok(bytes)
+}
+
+fn collect_json_secrets(value: &Value, key_is_secret: bool, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) if key_is_secret && !s.is_empty() => {
+            if !out.contains(s) {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_json_secrets(item, key_is_secret, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let lower = k.to_ascii_lowercase();
+                let secret_key = CREDENTIALS_SECRET_KEY_PARTS
+                    .iter()
+                    .any(|part| lower.contains(part));
+                let child_is_secret = !matches!(v, Value::Object(_)) && secret_key;
+                collect_json_secrets(v, child_is_secret, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_credential_secrets(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let doc: Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("credentials file is not valid JSON: {e}"))?;
+    let mut secrets = Vec::new();
+    collect_json_secrets(&doc, false, &mut secrets);
+    if secrets.is_empty() {
+        return Err("credentials JSON contains no token or secret values".to_owned());
+    }
+    Ok(secrets)
+}
+
+fn stage_credentials_dir(cell: &Cell, bytes: &[u8]) -> Result<PathBuf, RunError> {
+    use std::io::Write;
+    let agent_home =
+        ensure_agent_home_dir(&cell.root.join("state"), AGENT_ID).map_err(containment_error)?;
+    let config_dir = agent_home.join("claude-config");
+    let mut dir_builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir_builder, 0o700);
+    dir_builder
+        .create(&config_dir)
+        .map_err(|e| format!("create isolated claude config dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod isolated claude config dir: {e}"))?;
+    }
+    let target = config_dir.join(".credentials.json");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
+        .open(&target)
+        .map_err(|e| format!("create isolated credentials file: {e}"))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("write isolated credentials file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod isolated credentials file: {e}"))?;
+    }
+    Ok(config_dir)
+}
+
 fn no_credential() -> String {
     format!(
-        "BLOCKED: no non-empty provider credential ({}); a live session cannot authenticate",
+        "BLOCKED: no non-empty provider credential ({}) or regular ~/.claude/.credentials.json; a live session cannot authenticate",
         PROVIDER_ENV.join(" or ")
     )
 }
@@ -883,9 +1079,19 @@ impl ClaudeRedFirst {
     /// Why this session cannot start contained and authenticated; a live (egress) session needs a credential.
     fn blocked(&self) -> Result<(), String> {
         self.jail.available()?;
-        match (&self.network, &self.credential) {
-            (Network::Egress(_), None) => Err(no_credential()),
-            (Network::Egress(None), Some(_)) => Err(no_bridge()),
+        if self.credential.is_none()
+            && let Some(path) = &self.credentials_file
+        {
+            let bytes = read_regular_credentials_file(path)
+                .map_err(|why| format!("BLOCKED: invalid credentials file: {why}"))?;
+            extract_credential_secrets(&bytes)
+                .map_err(|why| format!("BLOCKED: invalid credentials file: {why}"))?;
+        }
+        match (&self.network, &self.credential, &self.credentials_file) {
+            (Network::Egress(_), None, None) => Err(no_credential()),
+            (Network::Egress(None), Some(_), _) | (Network::Egress(None), None, Some(_)) => {
+                Err(no_bridge())
+            }
             _ => Ok(()),
         }
     }
@@ -900,10 +1106,28 @@ impl RedFirstRunner for ClaudeRedFirst {
     fn run(&self, model: &str) -> Result<RedFirstRun, RunError> {
         self.blocked().map_err(RunError::Blocked)?;
         let binary = resolve_binary(&self.binary)?;
+        let (credentials_bytes, file_secrets) = if self.credential.is_none()
+            && let Some(path) = &self.credentials_file
+        {
+            let bytes = read_regular_credentials_file(path).map_err(|why| {
+                RunError::Blocked(format!("BLOCKED: invalid credentials file: {why}"))
+            })?;
+            let secrets = extract_credential_secrets(&bytes).map_err(|why| {
+                RunError::Blocked(format!("BLOCKED: invalid credentials file: {why}"))
+            })?;
+            (Some(bytes), secrets)
+        } else {
+            (None, Vec::new())
+        };
         let cell = Cell::new(&initial_tree())?;
-        let redactor = self.redactor();
+        let redactor = self.redactor(&file_secrets);
         let started = std::time::Instant::now();
-        let exec = runtime()?.block_on(self.session(&cell, &binary, model))?;
+        let exec = runtime()?.block_on(self.session(
+            &cell,
+            &binary,
+            model,
+            credentials_bytes.as_deref(),
+        ))?;
         let latency_ms = u64::try_from(started.elapsed().as_millis())
             .unwrap_or(u64::MAX)
             .max(1);

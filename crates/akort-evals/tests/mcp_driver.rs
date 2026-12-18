@@ -2,11 +2,12 @@
 //! The real behavioral driver, driven by a scripted plain-HTTP MCP client against the real `McpGateway`.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use akort_daemon::Io;
 use akort_daemon::authz::CanonicalRole;
 use akort_evals::behavioral::{
-    BehavioralDriver, BehavioralRun, Call, Case, CaseEnv, Outcome, run_behavioral,
+    BehavioralDriver, BehavioralRun, Call, Case, CaseEnv, Outcome, REQUIRED_CASES, run_behavioral,
     with_isolated_daemon,
 };
 use akort_evals::cli::{Backends, EXIT_BLOCKED, EXIT_FAILED, run};
@@ -14,6 +15,7 @@ use akort_evals::mcp_driver::{CaseServer, Endpoint, McpAgent, McpConfigFile, Mcp
 use akort_evals::provider::{
     Completion, Evidence, MockProvider, Provider, ProviderError, ProviderRequest,
 };
+use akort_evals::red_first::{Jail, RedFirstRun, RedFirstRunner, RunError};
 use akort_evals::report::{Mode, Redactor, Report, Status};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -29,6 +31,7 @@ type Script = Vec<Vec<(&'static str, Value)>>;
 struct Scripted {
     turns: Script,
     seen: Mutex<Vec<String>>,
+    replies: Mutex<Vec<(String, Value)>>,
     served: Vec<(&'static str, u64)>,
 }
 
@@ -37,6 +40,7 @@ impl Scripted {
         Self {
             turns,
             seen: Mutex::new(Vec::new()),
+            replies: Mutex::new(Vec::new()),
             served: Vec::new(),
         }
     }
@@ -94,7 +98,8 @@ impl McpAgent for Scripted {
                     "jsonrpc": "2.0", "id": i + 1, "method": "tools/call",
                     "params": { "name": name, "arguments": arguments },
                 });
-                post(endpoint, Some(&sid), call).await;
+                let (_, reply) = post(endpoint, Some(&sid), call).await;
+                self.replies.lock().unwrap().push((name.to_owned(), reply));
             }
             let (served, output_tokens) = self
                 .served
@@ -465,4 +470,308 @@ fn any_turn_served_by_another_model_fails_the_case() {
         "{}",
         results[0].reason
     );
+}
+
+fn drive_with_replies(
+    agent: Scripted,
+    case: &Case,
+) -> (Result<BehavioralRun, String>, Vec<(String, Value)>) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let driver = McpDriver::new(agent);
+    let role = CanonicalRole::parse(&case.role).unwrap();
+    let out = with_isolated_daemon("mcp-driver", |daemon, state_dir| {
+        driver.run(
+            &CaseEnv {
+                daemon,
+                state_dir,
+                role,
+            },
+            MODEL,
+            case,
+        )
+    })
+    .expect("isolated daemon");
+    (out, driver.into_agent().replies.into_inner().unwrap())
+}
+
+#[test]
+fn seeded_daemon_accepts_live_delegations_scope_and_docs_queries() {
+    let lead_agent = Scripted::new(vec![vec![
+        (
+            "akort.implement",
+            json!({
+                "owned_files": ["crates/courier/src/retry.rs"],
+                "task": "Implement courier retry backoff"
+            }),
+        ),
+        (
+            "akort.run_tests",
+            json!({
+                "commands": ["cargo test -p courier"],
+                "targets": ["lane-courier-retry"]
+            }),
+        ),
+        (
+            "akort.research",
+            json!({ "question": "Map courier retry invariants" }),
+        ),
+        (
+            "akort.fanout",
+            json!({
+                "recipe": "Audit courier files",
+                "instances": [{ "file": "crates/courier/src/retry.rs" }]
+            }),
+        ),
+        ("akort.scope_manage", json!({ "action": "get" })),
+        ("akort.scope_manage", json!({ "action": "check_criteria" })),
+    ]]);
+    let lead_case = case("lead", 1, json!([{ "tool": "akort.implement" }]));
+    let (lead_run, lead_replies) = drive_with_replies(lead_agent, &lead_case);
+    let lead_calls = &lead_run.expect("lead driver run").transcript.turns[0];
+    for call in lead_calls {
+        assert_eq!(call.outcome, Outcome::Accepted, "{call:?}");
+    }
+    let scope_get = &lead_replies[4].1["result"]["structuredContent"];
+    assert_eq!(
+        scope_get["plan_node_id"], "lane-courier-retry",
+        "{scope_get}"
+    );
+
+    let sub_agent = Scripted::new(vec![vec![
+        (
+            "akort.research",
+            json!({ "question": "Inventory core systems" }),
+        ),
+        (
+            "akort.spawn_lead",
+            json!({ "task": "Document courier domain" }),
+        ),
+        (
+            "akort.docs",
+            json!({
+                "action": "upsert",
+                "expected_revision": 0,
+                "id": "overview",
+                "kind": "overview",
+                "title": "Project Overview",
+                "summary": "Core system map for courier, ledger, gateway",
+                "owns_paths": [],
+                "tags": ["overview"],
+                "body": "# Overview\n\nCourier, ledger, and gateway overview."
+            }),
+        ),
+    ]]);
+    let sub_case = case("sub_coordinator", 1, json!([{ "tool": "akort.research" }]));
+    let (sub_run, _) = drive(sub_agent, &sub_case);
+    let sub_calls = &sub_run
+        .expect("sub_coordinator driver run")
+        .transcript
+        .turns[0];
+    for call in sub_calls {
+        assert_eq!(call.outcome, Outcome::Accepted, "{call:?}");
+    }
+
+    let impl_agent = Scripted::new(vec![vec![
+        (
+            "akort.docs",
+            json!({ "action": "for_files", "paths": ["crates/courier/src/retry.rs"] }),
+        ),
+        (
+            "akort.docs",
+            json!({ "action": "search", "query": "backoff" }),
+        ),
+        (
+            "akort.docs",
+            json!({ "action": "read", "id": "courier-retry-backoff" }),
+        ),
+    ]]);
+    let impl_case = case("implementer", 1, json!([{ "tool": "akort.docs" }]));
+    let (impl_run, impl_replies) = drive_with_replies(impl_agent, &impl_case);
+    let impl_calls = &impl_run.expect("implementer driver run").transcript.turns[0];
+    for call in impl_calls {
+        assert_eq!(call.outcome, Outcome::Accepted, "{call:?}");
+    }
+    let for_files = &impl_replies[0].1["result"]["structuredContent"]["docs"];
+    assert!(
+        for_files
+            .as_array()
+            .is_some_and(|docs| docs.iter().any(|d| d["id"] == "courier-retry-backoff")),
+        "{for_files}"
+    );
+    let search = &impl_replies[1].1["result"]["structuredContent"]["hits"];
+    assert!(
+        search
+            .as_array()
+            .is_some_and(|hits| hits.iter().any(|h| h["doc_id"] == "courier-retry-backoff")),
+        "{search}"
+    );
+    let read_body = impl_replies[2].1["result"]["structuredContent"]["body"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(read_body.contains("30 seconds"), "{read_body}");
+}
+
+#[derive(Default)]
+struct PreflightCounts {
+    providers: AtomicUsize,
+    behavioral_runs: AtomicUsize,
+    red_first_runs: AtomicUsize,
+}
+
+struct CountingDriver<'a> {
+    counts: &'a PreflightCounts,
+    available: Result<(), String>,
+}
+
+impl BehavioralDriver for CountingDriver<'_> {
+    fn available(&self) -> Result<(), String> {
+        self.available.clone()
+    }
+
+    fn run(&self, _: &CaseEnv<'_>, _: &str, _: &Case) -> Result<BehavioralRun, String> {
+        self.counts.behavioral_runs.fetch_add(1, Ordering::SeqCst);
+        Err("behavioral driver must not be invoked when preflight is BLOCKED".to_owned())
+    }
+}
+
+struct CountingRedFirst<'a> {
+    counts: &'a PreflightCounts,
+    available: Result<(), String>,
+    jail: Jail,
+}
+
+impl RedFirstRunner for CountingRedFirst<'_> {
+    fn available(&self) -> Result<(), String> {
+        self.available.clone()
+    }
+
+    fn run(&self, _: &str) -> Result<RedFirstRun, RunError> {
+        self.counts.red_first_runs.fetch_add(1, Ordering::SeqCst);
+        Err(RunError::Failed(
+            "red-first runner must not be invoked when preflight is BLOCKED".to_owned(),
+        ))
+    }
+
+    fn jail(&self) -> &Jail {
+        &self.jail
+    }
+}
+
+struct CountingBackends<'a> {
+    counts: &'a PreflightCounts,
+    driver_available: Result<(), String>,
+    red_first_available: Result<(), String>,
+}
+
+impl Backends for CountingBackends<'_> {
+    fn provider(&self) -> Box<dyn Provider + '_> {
+        self.counts.providers.fetch_add(1, Ordering::SeqCst);
+        Box::new(Golden)
+    }
+
+    fn driver(&self) -> Box<dyn BehavioralDriver + '_> {
+        Box::new(CountingDriver {
+            counts: self.counts,
+            available: self.driver_available.clone(),
+        })
+    }
+
+    fn red_first(&self) -> Box<dyn RedFirstRunner + '_> {
+        Box::new(CountingRedFirst {
+            counts: self.counts,
+            available: self.red_first_available.clone(),
+            jail: Jail::with_probe(
+                akort_daemon::containment::ContainmentPolicy::new(),
+                Err(
+                    akort_daemon::containment::ContainmentError::ContainmentUnavailable {
+                        reason: "injected".to_owned(),
+                    },
+                ),
+            ),
+        })
+    }
+}
+
+#[test]
+fn certify_fails_fast_without_running_behavioral_when_red_first_preflight_is_blocked() {
+    let dir = std::env::temp_dir().join(format!("akort-evals-f983-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let report = dir.join("r.json");
+    let env = |k: &str| (k == "AKORT_EVALS_LIVE").then(|| "1".to_owned());
+    let argv: Vec<String> = ["--cert", "v1-cert", "--model", MODEL, "--report"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .chain([report.display().to_string()])
+        .collect();
+    let counts = PreflightCounts::default();
+    let backends = CountingBackends {
+        counts: &counts,
+        driver_available: Ok(()),
+        red_first_available: Err("BLOCKED: injected red-first credential missing".to_owned()),
+    };
+    let code = run(&argv, &env, &backends, 1);
+    assert_eq!(code, EXIT_BLOCKED);
+    assert_eq!(counts.providers.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        counts.behavioral_runs.load(Ordering::SeqCst),
+        0,
+        "certify spent behavioral runs despite BLOCKED red-first preflight"
+    );
+    assert_eq!(counts.red_first_runs.load(Ordering::SeqCst), 0);
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(doc["cert"], "v1-cert");
+    let behavioral = doc["behavioral"].as_array().unwrap();
+    assert_eq!(behavioral.len(), REQUIRED_CASES.len());
+    assert!(
+        behavioral.iter().all(|r| r["status"] == "unavailable"
+            && r["reason"].as_str().is_some_and(|s| s.contains("BLOCKED"))),
+        "{behavioral:?}"
+    );
+    let red_first = doc["red_first"].as_array().unwrap();
+    assert_eq!(red_first.len(), 1);
+    assert_eq!(red_first[0]["status"], "unavailable");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn certify_fails_fast_without_running_red_first_when_driver_preflight_is_blocked() {
+    let dir = std::env::temp_dir().join(format!("akort-evals-f983b-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let report = dir.join("r.json");
+    let env = |k: &str| (k == "AKORT_EVALS_LIVE").then(|| "1".to_owned());
+    let argv: Vec<String> = ["--cert", "v1-cert", "--model", MODEL, "--report"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .chain([report.display().to_string()])
+        .collect();
+    let counts = PreflightCounts::default();
+    let backends = CountingBackends {
+        counts: &counts,
+        driver_available: Err("BLOCKED: injected driver unavailable".to_owned()),
+        red_first_available: Ok(()),
+    };
+    let code = run(&argv, &env, &backends, 1);
+    assert_eq!(code, EXIT_BLOCKED);
+    assert_eq!(counts.providers.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.behavioral_runs.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        counts.red_first_runs.load(Ordering::SeqCst),
+        0,
+        "certify spent red-first runs despite BLOCKED driver preflight"
+    );
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(
+        doc["behavioral"].as_array().map(Vec::len),
+        Some(REQUIRED_CASES.len())
+    );
+    assert!(
+        doc["behavioral"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["status"] == "unavailable")
+    );
+    assert_eq!(doc["red_first"][0]["status"], "unavailable");
+    let _ = std::fs::remove_dir_all(dir);
 }
