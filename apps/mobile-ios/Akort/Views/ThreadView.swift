@@ -9,6 +9,7 @@ public struct ThreadView: View {
 
     @State private var activeJumpFilter: ThreadJumpFilter = .latest
     @State private var isSteerConfirmPresented: Bool = false
+    @State private var isStopConfirmPresented: Bool = false
     @State private var isHandoffControlsPresented: Bool = false
     @State private var isGrantsSheetPresented: Bool = false
     @State private var inspectedSpawnTarget: SpawnInspectionTarget?
@@ -28,12 +29,28 @@ public struct ThreadView: View {
         self.focusNodeTitle = focusNodeTitle
     }
 
+    private var currentMission: MissionRow {
+        store.missions.first(where: { $0.id == mission.id }) ?? mission
+    }
+
     private var activeThreadId: String {
-        threadId ?? mission.rootThreadId
+        threadId ?? currentMission.rootThreadId
     }
 
     private var activeAgentId: String? {
         PlanNodeResolver.agentId(forThreadId: activeThreadId, in: store)
+    }
+
+    private var activeTurnId: String {
+        (store.messagesByThread[activeThreadId] ?? [])
+            .sorted { lhs, rhs in
+                if lhs.ordinal != rhs.ordinal {
+                    return lhs.ordinal < rhs.ordinal
+                }
+                return lhs.id < rhs.id
+            }
+            .last(where: { !$0.turnId.isEmpty })?
+            .turnId ?? ""
     }
 
     private var activePlanNodeId: String? {
@@ -42,7 +59,7 @@ public struct ThreadView: View {
     }
 
     private var navigationLabel: String {
-        focusNodeTitle ?? mission.title
+        focusNodeTitle ?? currentMission.title
     }
 
     private func computeSortedMessages() -> [ThreadMessage] {
@@ -108,8 +125,46 @@ public struct ThreadView: View {
             }
 
             HStack(spacing: 8) {
-                AgentStateBadge(state: mission.state, overlay: mission.overlay)
+                AgentStateBadge(state: currentMission.state, overlay: currentMission.overlay)
+                if currentMission.isPausedOrPausing {
+                    Text(LocalizedStringKey(currentMission.pausePhase.lowercased() == "paused" ? "thread.mission.paused_badge" : "thread.mission.pausing_badge"))
+                        .font(AkortTypography.badge)
+                        .foregroundStyle(AkortColor.reconnect)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(AkortColor.warn, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .accessibilityIdentifier("thread.mission.pause_badge")
+                }
                 Spacer()
+                Button {
+                    let missionId = currentMission.id
+                    let shouldResume = currentMission.isPausedOrPausing
+                    Task {
+                        if shouldResume {
+                            await store.resumeMission(missionId: missionId)
+                        } else {
+                            await store.pauseMission(missionId: missionId)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: currentMission.isPausedOrPausing ? "play.fill" : "pause.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(LocalizedStringKey(currentMission.isPausedOrPausing ? "thread.mission.resume" : "thread.mission.pause"))
+                            .font(AkortTypography.badge)
+                    }
+                    .foregroundStyle(
+                        store.isEnvironmentDisconnected
+                            ? AkortColor.disabled
+                            : (currentMission.isPausedOrPausing ? AkortColor.stateRunning : AkortColor.reconnect)
+                    )
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: AkortMetrics.minHitTarget)
+                    .background(AkortColor.panel, in: RoundedRectangle(cornerRadius: AkortMetrics.groupedPanelRadius, style: .continuous))
+                }
+                .disabled(store.isEnvironmentDisconnected)
+                .accessibilityIdentifier(currentMission.isPausedOrPausing ? "thread.mission.resume" : "thread.mission.pause")
+
                 HStack(spacing: 4) {
                     Image(systemName: store.isEnvironmentDisconnected ? "wifi.slash" : "dot.radiowaves.left.and.right")
                         .font(.system(size: 11, weight: .semibold))
@@ -315,42 +370,60 @@ public struct ThreadView: View {
                     .accessibilityIdentifier("thread.composer.input")
 
                 HStack(spacing: 8) {
-                    Button {
-                        store.queueMessage(threadId: activeThreadId, text: draftBinding.wrappedValue)
-                    } label: {
-                        Text(store.isEnvironmentDisconnected ? "composer.queue_offline" : "composer.queue")
-                            .font(AkortTypography.sectionTitle)
-                            .foregroundStyle(AkortColor.onPrimary)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: AkortMetrics.minHitTarget)
-                            .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    .accessibilityIdentifier("thread.composer.queue")
+                    let hasDraft = !draftBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if store.isEnvironmentDisconnected {
+                        Button {
+                            let text = draftBinding.wrappedValue
+                            Task { await store.queueMessageAsync(threadId: activeThreadId, text: text) }
+                        } label: {
+                            Text("composer.queue_offline")
+                                .font(AkortTypography.sectionTitle)
+                                .foregroundStyle(hasDraft ? AkortColor.onPrimary : AkortColor.disabled)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: AkortMetrics.minHitTarget)
+                                .background(hasDraft ? AkortColor.primary : AkortColor.tray, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .disabled(!hasDraft)
+                        .accessibilityIdentifier("thread.composer.queue")
+                    } else {
+                        Button {
+                            let text = draftBinding.wrappedValue
+                            Task { await store.sendMessage(threadId: activeThreadId, text: text) }
+                        } label: {
+                            Text("composer.send")
+                                .font(AkortTypography.sectionTitle)
+                                .foregroundStyle(hasDraft ? AkortColor.onPrimary : AkortColor.disabled)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: AkortMetrics.minHitTarget)
+                                .background(hasDraft ? AkortColor.primary : AkortColor.tray, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .disabled(!hasDraft)
+                        .accessibilityIdentifier("thread.composer.send")
 
-                    if !store.isEnvironmentDisconnected {
                         Button {
                             isSteerConfirmPresented = true
                         } label: {
                             Text("composer.steer")
                                 .font(AkortTypography.sectionTitle)
-                                .foregroundStyle(AkortColor.ink)
+                                .foregroundStyle(activeAgentId != nil && hasDraft ? AkortColor.ink : AkortColor.disabled)
                                 .padding(.horizontal, 12)
                                 .frame(minHeight: AkortMetrics.minHitTarget)
                                 .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
+                        .disabled(activeAgentId == nil || !hasDraft)
                         .accessibilityIdentifier("thread.composer.steer")
 
                         Button {
+                            isStopConfirmPresented = true
                         } label: {
                             Text("composer.stop")
                                 .font(AkortTypography.sectionTitle)
-                                .foregroundStyle(AkortColor.disabled)
+                                .foregroundStyle(activeAgentId != nil ? AkortColor.danger : AkortColor.disabled)
                                 .padding(.horizontal, 12)
                                 .frame(minHeight: AkortMetrics.minHitTarget)
                                 .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
-                        .disabled(true)
-                        .accessibilityHint(String(localized: "chat.thread.stop_unavailable_hint", table: "Chat"))
+                        .disabled(activeAgentId == nil)
                         .accessibilityIdentifier("thread.composer.stop")
                     }
 
@@ -383,8 +456,42 @@ public struct ThreadView: View {
             Task { await store.closeThread(threadId: closingId) }
         }
         .confirmationDialog("composer.steer_confirm", isPresented: $isSteerConfirmPresented) {
-            Button("composer.steer_apply") {
-                store.queueMessage(threadId: activeThreadId, text: draftBinding.wrappedValue)
+            Button("composer.steer_send_now") {
+                guard let agentId = activeAgentId else {
+                    store.lastBridgeError = String(localized: "error.agent_not_bound")
+                    return
+                }
+                let text = draftBinding.wrappedValue
+                let turnId = activeTurnId
+                let thread = activeThreadId
+                Task {
+                    await store.steerAgent(agentId: agentId, turnId: turnId, method: .sendNow, text: text, threadId: thread)
+                }
+            }
+            Button("composer.steer_safe_restart") {
+                guard let agentId = activeAgentId else {
+                    store.lastBridgeError = String(localized: "error.agent_not_bound")
+                    return
+                }
+                let text = draftBinding.wrappedValue
+                let turnId = activeTurnId
+                let thread = activeThreadId
+                Task {
+                    await store.steerAgent(agentId: agentId, turnId: turnId, method: .safeRestart, text: text, threadId: thread)
+                }
+            }
+            Button("common.cancel", role: .cancel) {}
+        }
+        .confirmationDialog("composer.stop_confirm", isPresented: $isStopConfirmPresented) {
+            Button("composer.stop_confirm_action", role: .destructive) {
+                guard let agentId = activeAgentId else {
+                    store.lastBridgeError = String(localized: "error.agent_not_bound")
+                    return
+                }
+                let turnId = activeTurnId
+                Task {
+                    await store.stopAgent(agentId: agentId, turnId: turnId)
+                }
             }
             Button("common.cancel", role: .cancel) {}
         }
