@@ -17,6 +17,7 @@ use crate::session::{
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme::{self, AgentState};
 use crate::v1;
+use crate::views::design_inspector;
 
 const SUB_VIEWS: [(DetailsSubView, &str, &str); 6] = [
     (DetailsSubView::Resources, "cpu", "Resources"),
@@ -35,6 +36,7 @@ struct DetailsUiState {
     files_granted: bool,
     escalation_acknowledged: bool,
     route_tab_active: bool,
+    design_tab_active: bool,
     last_details_sub_view: DetailsSubView,
     log_find_open: bool,
     log_follow: bool,
@@ -52,6 +54,7 @@ impl Default for DetailsUiState {
             files_granted: false,
             escalation_acknowledged: false,
             route_tab_active: false,
+            design_tab_active: false,
             last_details_sub_view: DetailsSubView::Resources,
             log_find_open: false,
             log_follow: true,
@@ -85,6 +88,24 @@ fn ensure_log_find_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> 
     input
 }
 
+/// Opens Design Inspector inside Details, optionally targeting a specific plan node.
+pub fn open_design_inspector(
+    session: &mut DesktopSession,
+    node_id: Option<String>,
+    cx: &mut Context<DesktopSession>,
+) {
+    if node_id.is_some() {
+        design_inspector::state::select_node(node_id, cx);
+    }
+    {
+        let ui = cx.default_global::<DetailsUiState>();
+        ui.design_tab_active = true;
+        ui.route_tab_active = false;
+    }
+    session.set_tab(PanelTab::Details, cx);
+    cx.notify();
+}
+
 /// Fills `layout.panel` (36px switcher toolbar + selected-agent scope strip + active Details sub-view).
 pub fn render_details(
     session: &DesktopSession,
@@ -94,13 +115,14 @@ pub fn render_details(
     let bump = layout.type_bump;
     let active = session.active_details;
 
-    let route_tab_active = {
+    let (route_tab_active, design_tab_active) = {
         let ui = cx.default_global::<DetailsUiState>();
         if ui.last_details_sub_view != active {
             ui.last_details_sub_view = active;
             ui.route_tab_active = false;
+            ui.design_tab_active = false;
         }
-        ui.route_tab_active
+        (ui.route_tab_active, ui.design_tab_active)
     };
 
     let selected_agent_id = session.composer_target_agent_id();
@@ -111,7 +133,7 @@ pub fn render_details(
         .items_center()
         .gap(px(4.0))
         .children(SUB_VIEWS.into_iter().map(|(sub, icon_name, label)| {
-            let is_active = !route_tab_active && active == sub;
+            let is_active = !route_tab_active && !design_tab_active && active == sub;
             let chip = div()
                 .id(SharedString::from(format!("details-tab-{label}")))
                 .font_family(theme::FONT_SANS)
@@ -140,6 +162,7 @@ pub fn render_details(
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                     let ui = cx.default_global::<DetailsUiState>();
                     ui.route_tab_active = false;
+                    ui.design_tab_active = false;
                     ui.last_details_sub_view = sub;
                     s.active_details = sub;
                     cx.notify();
@@ -185,7 +208,9 @@ pub fn render_details(
         ))
         .child("Route")
         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-            cx.default_global::<DetailsUiState>().route_tab_active = true;
+            let ui = cx.default_global::<DetailsUiState>();
+            ui.route_tab_active = true;
+            ui.design_tab_active = false;
             cx.notify();
         }));
     let route_chip = if route_tab_active {
@@ -200,6 +225,61 @@ pub fn render_details(
             .text_color(theme::MUTED)
     };
     tab_bar = tab_bar.child(route_chip);
+
+    let design_gate_count = session.snapshot.design_gates.len();
+    let design_label = if design_gate_count > 0 {
+        format!("Design ({design_gate_count})")
+    } else {
+        "Design".to_owned()
+    };
+    let design_chip = div()
+        .id("details-tab-Design")
+        .debug_selector(|| "design-tab-Design".to_owned())
+        .font_family(theme::FONT_SANS)
+        .text_size(px(theme::size::CHROME_SMALL))
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(24.0))
+        .px(px(10.0))
+        .rounded_full()
+        .border_1()
+        .cursor_pointer()
+        .font_weight(if design_tab_active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .child(components::icon(
+            "drafting-compass",
+            12.0,
+            if design_tab_active {
+                theme::INK
+            } else {
+                theme::MUTED
+            },
+        ))
+        .child(design_label)
+        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+            let ui = cx.default_global::<DetailsUiState>();
+            ui.design_tab_active = true;
+            ui.route_tab_active = false;
+            cx.notify();
+        }));
+    let design_chip = if design_tab_active {
+        design_chip
+            .bg(theme::TINT)
+            .border_color(theme::PRIMARY)
+            .text_color(theme::INK)
+    } else {
+        design_chip
+            .bg(theme::PANEL)
+            .border_color(theme::CARD_EDGE)
+            .text_color(theme::MUTED)
+    };
+    tab_bar = tab_bar.child(design_chip);
 
     let toolbar = div()
         .flex()
@@ -223,7 +303,9 @@ pub fn render_details(
 
     let scope_header = render_selected_agent_header(session, selected_agent_id.as_deref(), bump);
 
-    let body = if route_tab_active {
+    let body = if design_tab_active {
+        design_inspector::render_design_inspector_body(session, bump, cx)
+    } else if route_tab_active {
         render_route(session, selected_agent_id.as_deref(), bump, cx)
     } else {
         match active {
@@ -1146,6 +1228,15 @@ fn render_contracts(
                 )),
         );
     }
+    artifacts_card = artifacts_card.child(components::hairline_h()).child(
+        components::secondary_button("details-open-design-inspector", "Open Design Inspector")
+            .h(px(26.0))
+            .gap(px(5.0))
+            .child(components::icon("drafting-compass", 12.0, theme::MUTED))
+            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                open_design_inspector(s, None, cx);
+            })),
+    );
 
     let verification_note = card()
         .child(components::section_label("VERIFICATION NOTE"))

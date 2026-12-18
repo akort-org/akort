@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use super::glyphs::{count_visible_segments, write_text_path};
+use super::glyphs::{count_visible_segments, has_visible_segments, write_text_path};
 use super::layout::{Bounds, LayerNode, try_layout_artboard};
 use super::model::{Artboard, Design, Layer, Tokens};
 use super::png::raster_size;
@@ -208,7 +208,7 @@ fn layers(
     Ok(())
 }
 
-fn glyph_path(
+pub(super) fn glyph_path(
     out: &mut SvgBuf,
     id: &str,
     text: &str,
@@ -217,6 +217,9 @@ fn glyph_path(
     canvas: Bounds,
     fill: &str,
 ) -> Result<(), DesignError> {
+    if !has_visible_segments(text, b, font_size, canvas) {
+        return Ok(());
+    }
     let element = out.len();
     out.push("<path data-id=\"")?;
     esc(out, id)?;
@@ -302,11 +305,25 @@ fn prepare<'a>(doc: &'a Design, artboard: Option<&str>) -> Result<Prepared<'a>, 
 }
 
 fn emit(doc: &Design, p: &Prepared<'_>, mode: Mode) -> Result<String, DesignError> {
+    emit_bounded(
+        doc,
+        p,
+        mode,
+        match mode {
+            Mode::Semantic => usize::MAX,
+            Mode::Raster { .. } => MAX_RENDER_SVG_BYTES,
+        },
+    )
+}
+
+fn emit_bounded(
+    doc: &Design,
+    p: &Prepared<'_>,
+    mode: Mode,
+    limit: usize,
+) -> Result<String, DesignError> {
     let canvas = p.canvas;
-    let mut out = SvgBuf::new(match mode {
-        Mode::Semantic => usize::MAX,
-        Mode::Raster { .. } => MAX_RENDER_SVG_BYTES,
-    });
+    let mut out = SvgBuf::new(limit);
     out.fmt(format_args!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"{} {} {w} {h}\">\n",
         num(canvas.x)?,
@@ -640,6 +657,128 @@ mod tests {
         let first_two = first_two.into_string();
         assert!(wide.contains(&format!(" d=\"{first_two}\"")), "{wide}");
         assert!(wide.len() < 2048, "{} bytes", wide.len());
+    }
+
+    #[test]
+    fn glyph_path_with_no_visible_segments_leaves_a_full_buffer_unchanged() {
+        let canvas = Bounds {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        };
+        let inside = Bounds {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        };
+        let off_canvas = Bounds {
+            x: 500.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        };
+        let head = "<path data-id=\"empty-id\" d=\"";
+        let cases = [
+            ("", inside),
+            ("   ", inside),
+            ("\u{00A0}\u{00A0}", inside),
+            ("\u{2003}", inside),
+            ("visible text", off_canvas),
+            ("漢字", off_canvas),
+        ];
+        for (text, b) in cases {
+            for remaining in [0, head.len() - 1] {
+                let limit = 100 + remaining;
+                let mut out = SvgBuf::new(limit);
+                let prefix = "x".repeat(100);
+                out.push(&prefix).expect("prefix fits");
+                glyph_path(&mut out, "empty-id", text, 10.0, b, canvas, "#000000")
+                    .unwrap_or_else(|e| panic!("{text:?}, remaining {remaining}: {e:?}"));
+                assert_eq!(out.len(), 100, "{text:?}, remaining {remaining}");
+                assert_eq!(out.into_string(), prefix);
+            }
+        }
+        let mut out = SvgBuf::new(head.len() - 1);
+        assert!(matches!(
+            glyph_path(&mut out, "id", "A", 10.0, inside, canvas, "#000000"),
+            Err(DesignError::Limit {
+                what: "render_svg_bytes",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn trailing_empty_text_layers_fit_a_raster_svg_at_the_exact_byte_ceiling() {
+        let mut base = json!({"schema_version": 1, "artboards": [{"id": "b", "width": 10, "height": 10,
+            "children": [{"type": "rect", "id": "r", "width": 4, "height": 4, "fill": "#000000"}]}]});
+        let doc = parse(&base);
+        let prepared = prepare(&doc, None).expect("prepare");
+        let canvas = prepared.canvas;
+        let base_svg = emit_bounded(
+            &doc,
+            &prepared,
+            Mode::Raster { canvas },
+            MAX_RENDER_SVG_BYTES,
+        )
+        .expect("base svg");
+        let limit = base_svg.len();
+        let long_id = |i: usize| format!("{}{i}", "e".repeat(60));
+        base["artboards"][0]["children"]
+            .as_array_mut()
+            .expect("children")
+            .extend([
+                json!({"type": "text", "id": long_id(1), "text": "", "font_size": 10}),
+                json!({"type": "text", "id": long_id(2), "text": "   ", "font_size": 10}),
+                json!({"type": "text", "id": long_id(3), "text": "\u{00A0}\u{00A0}", "font_size": 10}),
+                json!({"type": "text", "id": long_id(4), "x": 500, "text": "visible", "font_size": 10}),
+            ]);
+        let with_empty = parse(&base);
+        let p = prepare(&with_empty, None).expect("prepare");
+        assert_eq!(
+            emit_bounded(&with_empty, &p, Mode::Raster { canvas: p.canvas }, limit)
+                .expect("exact ceiling ignores empty text"),
+            base_svg
+        );
+    }
+
+    #[test]
+    fn raster_svg_near_the_byte_ceiling_ignores_trailing_empty_text_layers() {
+        let base_value = |n: usize| {
+            json!({"schema_version": 1, "artboards": [{"id": "b", "width": 1, "height": 1,
+                "children": [{"type": "text", "id": "t", "text": "#".repeat(n), "font_size": 1e-300}]}]})
+        };
+        let (mut lo, mut hi) = (0_usize, 2730_usize);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if render_svg_for_raster(&parse(&base_value(mid)), None).is_ok() {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let n = lo.max(1);
+        let base = parse(&base_value(n));
+        let base_svg = render_svg_for_raster(&base, None).expect("base fits").svg;
+        let long_id = |i: usize| format!("{}{i}", "e".repeat(60));
+        let mut with_empty = base_value(n);
+        with_empty["artboards"][0]["children"]
+            .as_array_mut()
+            .expect("children")
+            .extend([
+                json!({"type": "text", "id": long_id(1), "text": "", "font_size": 10}),
+                json!({"type": "text", "id": long_id(2), "text": " ", "font_size": 10}),
+                json!({"type": "text", "id": long_id(3), "x": 50, "text": "off", "font_size": 10}),
+            ]);
+        let with_empty = parse(&with_empty);
+        assert_eq!(
+            render_svg_for_raster(&with_empty, None)
+                .expect("trailing empty text fits")
+                .svg,
+            base_svg
+        );
     }
 
     #[test]
