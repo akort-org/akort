@@ -3645,13 +3645,18 @@ fn artifact_linked_to_mission(state: &DaemonState, mission_id: &str, artifact_id
         }
     }
     for item in state.tables.transcript.values() {
-        let linked_here = match item.body.as_ref() {
+        let body_linked = match item.body.as_ref() {
             Some(v1::transcript_item::Body::Text(text)) => matches_ref(&text.continuation_ref),
             Some(v1::transcript_item::Body::Tool(tool)) => matches_ref(&tool.detail_ref),
             Some(v1::transcript_item::Body::Handoff(handoff)) => matches_ref(&handoff.artifact_ref),
             _ => false,
         };
-        if linked_here {
+        let attachment_linked = item.attachments.iter().any(|att| {
+            att.artifact
+                .as_ref()
+                .map_or(att.id == artifact_id, |_| matches_ref(&att.artifact))
+        });
+        if body_linked || attachment_linked {
             let thread_mission = canonical_thread_agent(state, &item.thread_id)
                 .and_then(|owner| canonical_agent_mission(state, owner));
             if !record(thread_mission) {
@@ -3709,8 +3714,16 @@ pub(crate) fn artifact_readable_by_mission(
     if !agent_id.is_empty() && artifact.author_id == agent_id {
         return true;
     }
-    if !artifact.author_id.is_empty() && !matches!(artifact.author_id.as_str(), "owner" | "host") {
-        return mission_from_identifier(state, &artifact.author_id) == Some(mission_id);
+    if let Some(author_mission) = mission_from_identifier(state, &artifact.author_id) {
+        return author_mission == mission_id;
+    }
+    let unattributed_author = artifact.author_id.is_empty()
+        || matches!(artifact.author_id.as_str(), "owner" | "host")
+        || state.rows::<v1::Device>().values().any(|device| {
+            device.principal_id == artifact.author_id || ref_id(&device.r#ref) == artifact.author_id
+        });
+    if !unattributed_author {
+        return false;
     }
     let artifact_id = ref_id(&artifact.r#ref);
     artifact_linked_to_mission(state, mission_id, &artifact_id)
@@ -5037,6 +5050,134 @@ mod tests {
                 tonic::Code::PermissionDenied
             );
         }
+    }
+
+    #[test]
+    fn owner_and_device_artifacts_are_readable_only_through_thread_attachments() {
+        let mut state = DaemonState::default();
+        for (id, mission, thread) in [
+            ("agent-m1", "m1", "thread-m1"),
+            ("agent-m2", "m2", "thread-m2"),
+        ] {
+            state.tables.agents.insert(
+                id.to_owned(),
+                v1::Agent {
+                    thread_id: thread.to_owned(),
+                    ..Default::default()
+                },
+            );
+            state.internal.agents.insert(
+                id.to_owned(),
+                crate::state::AgentMeta {
+                    mission_id: mission.to_owned(),
+                    ..Default::default()
+                },
+            );
+        }
+        state.tables.devices.insert(
+            "dev-a".to_owned(),
+            v1::Device {
+                r#ref: Some(v1::Ref {
+                    kind: "devices".into(),
+                    id: "dev-a".into(),
+                    ..Default::default()
+                }),
+                principal_id: "principal-a".into(),
+                ..Default::default()
+            },
+        );
+        let artifact = |id: &str, author: &str| v1::Artifact {
+            r#ref: Some(v1::Ref {
+                kind: "artifacts".into(),
+                id: id.into(),
+                ..Default::default()
+            }),
+            author_id: author.into(),
+            ..Default::default()
+        };
+        let authors = [
+            ("art-owner", "owner"),
+            ("art-principal", "principal-a"),
+            ("art-device", "dev-a"),
+            ("art-unknown", "retired-agent"),
+        ];
+        let artifacts: Vec<_> = authors.iter().map(|(id, a)| artifact(id, a)).collect();
+        for item in &artifacts {
+            state
+                .tables
+                .artifacts
+                .insert(ref_id(&item.r#ref), item.clone());
+        }
+        let readable = |state: &DaemonState, mission: &str, agent: &str, a: &v1::Artifact| {
+            artifact_readable_by_mission(state, mission, agent, a)
+        };
+
+        for item in &artifacts {
+            assert!(
+                !readable(&state, "m1", "agent-m1", item),
+                "unlinked {item:?}"
+            );
+        }
+
+        let attachment = |id: &str| v1::Attachment {
+            id: id.into(),
+            artifact: Some(v1::Ref {
+                kind: "artifacts".into(),
+                id: id.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.tables.transcript.insert(
+            "tx-1".to_owned(),
+            v1::TranscriptItem {
+                r#ref: Some(v1::Ref {
+                    kind: "transcript".into(),
+                    id: "tx-1".into(),
+                    ..Default::default()
+                }),
+                thread_id: "thread-m1".into(),
+                attachments: authors.iter().map(|(id, _)| attachment(id)).collect(),
+                ..Default::default()
+            },
+        );
+
+        for item in &artifacts[..3] {
+            assert!(readable(&state, "m1", "agent-m1", item), "linked {item:?}");
+            assert!(
+                !readable(&state, "m2", "agent-m2", item),
+                "foreign {item:?}"
+            );
+        }
+        assert!(!readable(&state, "m1", "agent-m1", &artifacts[3]));
+
+        let mut env_artifact = artifact("art-env", "owner");
+        env_artifact.r#ref.as_mut().unwrap().environment_id = "env-a".into();
+        state
+            .tables
+            .artifacts
+            .insert("art-env".to_owned(), env_artifact.clone());
+        state.tables.transcript.insert(
+            "tx-2".to_owned(),
+            v1::TranscriptItem {
+                thread_id: "thread-m1".into(),
+                attachments: vec![v1::Attachment {
+                    id: "art-env".into(),
+                    artifact: Some(v1::Ref {
+                        kind: "artifacts".into(),
+                        id: "art-env".into(),
+                        environment_id: "env-b".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(
+            !readable(&state, "m1", "agent-m1", &env_artifact),
+            "attachment ref from another environment must not link the artifact"
+        );
     }
 
     #[test]

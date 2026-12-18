@@ -2669,6 +2669,7 @@ pub(crate) fn retry_landing(tx: &mut Tx, request: &v1::RetryLandingRequest) -> D
         ("plan_nodes", &stage.lane_id),
         Vec::new(),
     );
+    tx.wake_outbox();
     let result = stage.r#ref.clone();
     tx.put(stage);
     Ok(Accepted::intent(rev, result))
@@ -2775,6 +2776,18 @@ pub(crate) fn approve_pr(tx: &mut Tx, request: &v1::ApprovePrRequest) -> Decisio
     let rev = bump(&mut pr.r#ref);
     let result = pr.r#ref.clone();
     tx.put(pr);
+    let payload = serde_json::to_vec(&crate::pr_sync::ForgeApprovePayload {
+        pr_id: pr_id.clone(),
+        head_sha: request.head_sha.clone(),
+    })
+    .map_err(|_| issue(IssueCode::Unsupported))?;
+    tx.enqueue(
+        format!("forge:approve:{pr_id}:{}:{rev}", request.head_sha),
+        crate::pr_sync::OUTBOX_KIND_FORGE_APPROVE,
+        ("prs", &pr_id),
+        payload,
+    );
+    tx.wake_outbox();
     Ok(Accepted::completed(rev, result))
 }
 
@@ -2822,15 +2835,61 @@ fn resolve_review_thread_and_pr(
     Ok((thread, pr))
 }
 
+const MAX_PR_REPLY_BYTES: usize = 64 * 1024;
+
 pub(crate) fn reply(tx: &mut Tx, request: &v1::ReplyRequest) -> Decision {
     let consumer = target(&request.meta)?.clone();
     let msg_ref = request.message_ref.as_ref().ok_or_else(invalid)?;
     if msg_ref.id.is_empty() {
         return Err(invalid());
     }
-    if msg_ref.kind == STAGED_BATCH_KIND {
-        read_sealed(tx, msg_ref, v1::StagePurpose::MessageBody, &consumer)?;
-    }
+    let body = if msg_ref.kind == STAGED_BATCH_KIND {
+        let bytes = read_sealed(tx, msg_ref, v1::StagePurpose::MessageBody, &consumer)?;
+        if bytes.len() > MAX_PR_REPLY_BYTES {
+            return Err(invalid());
+        }
+        String::from_utf8(bytes).map_err(|_| invalid())?
+    } else {
+        if !msg_ref.environment_id.is_empty() && msg_ref.environment_id != tx.env {
+            return Err(invalid());
+        }
+        let prefix = format!("{}/", msg_ref.id);
+        let mut chunks: Vec<&v1::Chunk> = tx
+            .rows::<v1::Chunk>()
+            .range(prefix.clone()..)
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, chunk)| chunk)
+            .collect();
+        let artifact_kind = matches!(msg_ref.kind.as_str(), "artifact" | "artifacts");
+        if let Some(mission) = crate::authz::canonical_agent_mission(tx.state(), tx.actor)
+            && (artifact_kind || !chunks.is_empty())
+        {
+            let readable = tx.get::<v1::Artifact>(&msg_ref.id).is_some_and(|artifact| {
+                crate::authz::artifact_readable_by_mission(tx.state(), mission, tx.actor, artifact)
+            });
+            if !readable {
+                return Err(issue(IssueCode::PermissionDenied));
+            }
+        }
+        if chunks.is_empty() {
+            if msg_ref.id.len() > MAX_PR_REPLY_BYTES {
+                return Err(invalid());
+            }
+            msg_ref.id.clone()
+        } else {
+            chunks.sort_by_key(|chunk| chunk.ordinal);
+            let total = chunks
+                .iter()
+                .try_fold(0usize, |acc, chunk| acc.checked_add(chunk.data.len()))
+                .filter(|total| *total <= MAX_PR_REPLY_BYTES)
+                .ok_or_else(invalid)?;
+            let mut bytes = Vec::with_capacity(total);
+            for chunk in &chunks {
+                bytes.extend_from_slice(&chunk.data);
+            }
+            String::from_utf8(bytes).map_err(|_| invalid())?
+        }
+    };
     let (mut thread, pr) = resolve_review_thread_and_pr(tx, &request.thread_id, &consumer)?;
     if request.head_sha != pr.head_sha {
         return Err(issue(IssueCode::StaleTurn));
@@ -2838,7 +2897,22 @@ pub(crate) fn reply(tx: &mut Tx, request: &v1::ReplyRequest) -> Decision {
     thread.comment_count += 1;
     let rev = bump(&mut thread.r#ref);
     let result = thread.r#ref.clone();
+    let payload = serde_json::to_vec(&crate::pr_sync::ForgeReplyPayload {
+        pr_id: thread.pr_id.clone(),
+        thread_id: request.thread_id.clone(),
+        head_sha: request.head_sha.clone(),
+        body,
+    })
+    .map_err(|_| issue(IssueCode::Unsupported))?;
+    let pr_id = thread.pr_id.clone();
     tx.put(thread);
+    tx.enqueue(
+        format!("forge:reply:{}:{rev}", request.thread_id),
+        crate::pr_sync::OUTBOX_KIND_FORGE_REPLY,
+        ("prs", &pr_id),
+        payload,
+    );
+    tx.wake_outbox();
     Ok(Accepted::completed(rev, result))
 }
 
@@ -2846,6 +2920,7 @@ pub(crate) fn resolve_thread(tx: &mut Tx, request: &v1::ResolveThreadRequest) ->
     let consumer = target(&request.meta)?;
     let (mut thread, mut pr) = resolve_review_thread_and_pr(tx, &request.thread_id, consumer)?;
     let was_resolved = thread.resolved;
+    let pr_id = thread.pr_id.clone();
     thread.resolved = request.resolved;
     let rev = bump(&mut thread.r#ref);
     let result = thread.r#ref.clone();
@@ -2859,6 +2934,22 @@ pub(crate) fn resolve_thread(tx: &mut Tx, request: &v1::ResolveThreadRequest) ->
         bump(&mut pr.r#ref);
         tx.put(pr);
     }
+    let payload = serde_json::to_vec(&crate::pr_sync::ForgeResolvePayload {
+        pr_id: pr_id.clone(),
+        thread_id: request.thread_id.clone(),
+        resolved: request.resolved,
+    })
+    .map_err(|_| issue(IssueCode::Unsupported))?;
+    tx.enqueue(
+        format!(
+            "forge:resolve:{}:{}:{rev}",
+            request.thread_id, request.resolved
+        ),
+        crate::pr_sync::OUTBOX_KIND_FORGE_RESOLVE,
+        ("prs", &pr_id),
+        payload,
+    );
+    tx.wake_outbox();
     Ok(Accepted::completed(rev, result))
 }
 
