@@ -8,6 +8,7 @@ import "akort/v1/common.proto";
 // Out-of-band artifact bytes; transcripts and events carry only Attachment metadata.
 service ArtifactService {
   rpc FetchArtifact(FetchArtifactRequest) returns (stream ArtifactChunk);
+  rpc UploadArtifact(UploadArtifactRequest) returns (UploadArtifactResponse);
 }
 
 // Metadata only, never inline bytes; bounded by akort_proto::validate_attachments.
@@ -38,4 +39,20 @@ message ArtifactChunk {
   bool final_chunk = 3;
   uint64 total_bytes = 4;
   string sha256 = 5;
+}
+
+// Bounded unary upload (<= 16 MiB); persisted content-addressed under artifacts/sha256.
+message UploadArtifactRequest {
+  Target target = 1;
+  string media_type = 2;
+  string filename = 3;
+  bytes data = 4;
+  optional string thread_id = 5;
+  optional string mission_id = 6;
+}
+
+message UploadArtifactResponse {
+  Ref artifact_ref = 1;
+  string sha256 = 2;
+  uint64 size_bytes = 3;
 }

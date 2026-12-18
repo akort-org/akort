@@ -65,6 +65,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         14,
         include_str!("../migrations/0014_rowid_sentinel_legacy.sql"),
     ),
+    (15, include_str!("../migrations/0015_remediation_v1.sql")),
 ];
 
 /// The newest schema version this binary ships; a database recording anything newer fails closed.

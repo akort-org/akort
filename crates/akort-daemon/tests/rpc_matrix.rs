@@ -418,6 +418,7 @@ async fn drive_missions(live: &Live, m: &mut Matrix) {
         create_mission(cmd!(CreateMissionRequest)),
         archive_mission(cmd!(ArchiveMissionRequest)),
         send(cmd!(SendRequest)),
+        send_with_attachments(cmd!(SendWithAttachmentsRequest)),
         queue(cmd!(QueueRequest)),
         edit_queue(cmd!(EditQueueRequest)),
         steer(cmd!(SteerRequest)),
@@ -586,6 +587,8 @@ async fn drive_environment(live: &Live, m: &mut Matrix) {
         begin_pairing(cmd!(BeginPairingRequest)),
         pair_device(cmd!(PairDeviceRequest)),
         revoke_device(cmd!(RevokeDeviceRequest)),
+        register_push_token(cmd!(RegisterPushTokenRequest)),
+        launch_local_account_login(cmd!(LaunchLocalAccountLoginRequest)),
         link_environment(cmd!(LinkEnvironmentRequest)),
         unlink_environment(cmd!(UnlinkEnvironmentRequest)),
         dispatch_branch(cmd!(DispatchBranchRequest)),
@@ -682,6 +685,12 @@ async fn drive_streams(live: &Live, m: &mut Matrix) {
     )
     .await;
     m.record("ArtifactService", "fetch_artifact", fetched);
+    let uploaded = observe(
+        "ArtifactService/UploadArtifact",
+        artifacts.upload_artifact(upload("text/plain", "matrix.txt", b"rpc-matrix".to_vec())),
+    )
+    .await;
+    m.record("ArtifactService", "upload_artifact", uploaded);
 
     let (frames, outbound) = tokio::sync::mpsc::channel::<v1::ClientFrame>(1);
     let mut events = EventStreamServiceClient::with_interceptor(ch.clone(), owner.clone());
@@ -749,7 +758,7 @@ async fn every_public_rpc_is_served_and_pending_rpcs_stay_truthful() {
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
     assert_eq!(services.len(), 12, "public services: {services:?}");
-    assert_eq!(declared.len(), 193, "public RPC count drifted");
+    assert_eq!(declared.len(), 197, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised
@@ -1460,5 +1469,1187 @@ async fn update_and_bridge_rpcs_are_owner_only_before_their_pending_stubs() {
             );
         }
     }
+    live.shutdown().await;
+}
+
+fn upload(media_type: &str, filename: &str, data: Vec<u8>) -> v1::UploadArtifactRequest {
+    v1::UploadArtifactRequest {
+        target: Some(local()),
+        media_type: media_type.into(),
+        filename: filename.into(),
+        data,
+        thread_id: None,
+        mission_id: None,
+    }
+}
+
+async fn upload_ok(live: &Live, data: &[u8]) -> v1::UploadArtifactResponse {
+    ArtifactServiceClient::with_interceptor(live.channel.clone(), live.owner())
+        .upload_artifact(upload("text/plain", "note.txt", data.to_vec()))
+        .await
+        .expect("owner uploads")
+        .into_inner()
+}
+
+async fn fetch_bytes(live: &Live, artifact_id: &str) -> (Vec<u8>, String) {
+    let mut stream = ArtifactServiceClient::with_interceptor(live.channel.clone(), live.owner())
+        .fetch_artifact(v1::FetchArtifactRequest {
+            target: Some(local()),
+            artifact_id: artifact_id.into(),
+            ..Default::default()
+        })
+        .await
+        .expect("owner fetches")
+        .into_inner();
+    let (mut bytes, mut sha) = (Vec::new(), String::new());
+    while let Some(chunk) = tokio::time::timeout(CALL_DEADLINE, stream.next())
+        .await
+        .expect("chunk within deadline")
+    {
+        let chunk = chunk.expect("chunk");
+        bytes.extend_from_slice(&chunk.data);
+        sha = chunk.sha256;
+    }
+    (bytes, sha)
+}
+
+/// Runs raw SQL in a host transaction on the daemon's own writer.
+async fn host_sql(daemon: &AkortDaemon, sql: &'static str) {
+    daemon
+        .host(move |tx| {
+            tx.sql()
+                .execute_batch(sql)
+                .map_err(|_| akort_daemon::error::invalid())
+        })
+        .await
+        .expect("host")
+        .expect("sql");
+}
+
+fn query_one<T: rusqlite::types::FromSql>(
+    daemon: &AkortDaemon,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Option<T> {
+    use rusqlite::OptionalExtension;
+    let conn = rusqlite::Connection::open_with_flags(
+        daemon.database_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open ledger");
+    conn.query_row(sql, params, |row| row.get(0))
+        .optional()
+        .expect("query")
+}
+
+fn assert_refused(
+    outcome: Result<tonic::Response<v1::Receipt>, tonic::Status>,
+    code: v1::IssueCode,
+    what: &str,
+) {
+    match outcome {
+        Ok(receipt) => {
+            let receipt = receipt.into_inner();
+            assert_eq!(
+                phase(&receipt),
+                v1::ReceiptPhase::Rejected,
+                "{what}: {receipt:?}"
+            );
+            assert_eq!(issue(&receipt), Some(code), "{what}: {receipt:?}");
+        }
+        Err(status) => {
+            assert_eq!(code, v1::IssueCode::PermissionDenied, "{what}: {status:?}");
+            assert_eq!(status.code(), Code::PermissionDenied, "{what}: {status:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn upload_artifact_round_trips_through_fetch_and_refuses_bad_input() {
+    let dir = TestDir::new("rpc-matrix-upload");
+    let live = Live::start(open_seeded(&dir, clock())).await;
+    let data = b"remediation upload payload".to_vec();
+    let uploaded = upload_ok(&live, &data).await;
+    assert_eq!(uploaded.sha256, sha256_hex(&data));
+    assert_eq!(uploaded.size_bytes, data.len() as u64);
+    let artifact_ref = uploaded.artifact_ref.expect("artifact ref");
+    assert_eq!(artifact_ref.kind, "artifacts");
+    #[cfg(unix)]
+    assert!(
+        dir.path()
+            .join("artifacts/sha256")
+            .join(&uploaded.sha256)
+            .is_file(),
+        "bytes are stored content-addressed"
+    );
+    let stored = live
+        .daemon
+        .read(|s| s.get::<v1::Artifact>(&artifact_ref.id).cloned())
+        .expect("artifact row");
+    assert_eq!(stored.digest, format!("sha256:{}", uploaded.sha256));
+    assert_eq!(stored.source_revision, "note.txt");
+    let (fetched, sha) = fetch_bytes(&live, &artifact_ref.id).await;
+    assert_eq!(fetched, data);
+    assert_eq!(sha, uploaded.sha256);
+
+    let mut artifacts = ArtifactServiceClient::with_interceptor(live.channel.clone(), live.owner());
+    for (media_type, filename, what) in [
+        ("plain", "a.txt", "media_type without a subtype"),
+        ("", "a.txt", "empty media_type"),
+        ("text/plain", "../escape.txt", "parent traversal filename"),
+        ("text/plain", "dir/a.txt", "slash filename"),
+        ("text/plain", "dir\\a.txt", "backslash filename"),
+        ("text/plain", "a\u{7}.txt", "control filename"),
+    ] {
+        assert_code(
+            artifacts
+                .upload_artifact(upload(media_type, filename, b"x".to_vec()))
+                .await,
+            Code::InvalidArgument,
+            what,
+        );
+    }
+    let oversized = vec![0u8; akort_daemon::artifacts::MAX_FETCH_ARTIFACT_BYTES as usize + 1];
+    assert_code(
+        live.daemon
+            .upload_artifact(
+                &owner(),
+                upload("application/octet-stream", "big.bin", oversized),
+            )
+            .await,
+        Code::ResourceExhausted,
+        "upload over the 16 MiB cap",
+    );
+    live.shutdown().await;
+}
+
+fn coordinator_target() -> v1::Target {
+    v1::Target {
+        mission_id: Some(ids::MISSION_LIVE.into()),
+        thread_id: Some(ids::THREAD_COORDINATOR.into()),
+        entity_id: Some(ids::AGENT_COORDINATOR.into()),
+        ..local()
+    }
+}
+
+async fn idle_coordinator(daemon: &AkortDaemon) {
+    daemon
+        .host(|tx| {
+            let backlog: Vec<String> = tx
+                .rows::<v1::QueueItem>()
+                .iter()
+                .filter(|(_, item)| item.thread_id == ids::THREAD_COORDINATOR)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in backlog {
+                tx.remove::<v1::QueueItem>(&id);
+            }
+            let waves: Vec<String> = tx
+                .rows::<v1::Wave>()
+                .iter()
+                .filter(|(_, wave)| wave.parent_id == ids::AGENT_COORDINATOR)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in waves {
+                tx.remove::<v1::Wave>(&id);
+            }
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("idle coordinator");
+}
+
+async fn stage_body(live: &Live, text: &str) -> v1::Ref {
+    live.daemon
+        .submit(
+            &owner(),
+            v1::StageBatchRequest {
+                meta: meta(coordinator_target(), 0),
+                batch_id: rid(),
+                purpose: Some(v1::StagePurpose::MessageBody as i32),
+                ordinal: 0,
+                digest: akort_daemon::staging::digest(text.as_bytes()),
+                chunk: text.as_bytes().to_vec(),
+                final_chunk: true,
+            },
+        )
+        .await
+        .expect("stage")
+        .result
+        .expect("staged ref")
+}
+
+fn thread_items(daemon: &AkortDaemon) -> usize {
+    daemon.read(|s| {
+        s.rows::<v1::TranscriptItem>()
+            .values()
+            .filter(|item| item.thread_id == ids::THREAD_COORDINATOR)
+            .count()
+    })
+}
+
+#[tokio::test]
+async fn send_with_attachments_links_uploaded_artifacts_to_the_transcript_item() {
+    let dir = TestDir::new("rpc-matrix-send-attachments");
+    let live = Live::start(open_seeded(&dir, clock())).await;
+    idle_coordinator(&live.daemon).await;
+    let data = b"screenshot bytes".to_vec();
+    let artifact_ref = upload_ok(&live, &data)
+        .await
+        .artifact_ref
+        .expect("artifact ref");
+    let mut missions = live.missions(&live.owner());
+    let send = |message_ref: v1::Ref, refs: Vec<v1::Ref>| v1::SendWithAttachmentsRequest {
+        meta: meta(coordinator_target(), 0),
+        send: Some(v1::SendRequest {
+            meta: None,
+            message_ref: Some(message_ref),
+        }),
+        attachment_refs: refs,
+    };
+
+    let before = thread_items(&live.daemon);
+    let missing = v1::Ref {
+        kind: "artifacts".into(),
+        id: "artifact-missing".into(),
+        ..Default::default()
+    };
+    let body = stage_body(&live, "with a missing attachment").await;
+    assert_refused(
+        missions
+            .send_with_attachments(send(body.clone(), vec![missing]))
+            .await,
+        v1::IssueCode::NotFound,
+        "missing artifact ref",
+    );
+    let wrong_kind = v1::Ref {
+        kind: "chunks".into(),
+        ..artifact_ref.clone()
+    };
+    assert_refused(
+        missions
+            .send_with_attachments(send(body.clone(), vec![wrong_kind]))
+            .await,
+        v1::IssueCode::InvalidArgument,
+        "non-artifact ref",
+    );
+    let mut mismatched = send(body.clone(), vec![artifact_ref.clone()]);
+    if let Some(inner) = mismatched.send.as_mut() {
+        inner.meta = meta(local(), 0);
+    }
+    assert_refused(
+        missions.send_with_attachments(mismatched).await,
+        v1::IssueCode::InvalidArgument,
+        "inner send target disagrees with meta.target",
+    );
+    assert_eq!(
+        thread_items(&live.daemon),
+        before,
+        "a refused send commits no transcript row"
+    );
+    assert_eq!(
+        count(&live.daemon, "SELECT COUNT(*) FROM transcript_attachments"),
+        0
+    );
+
+    let receipt = missions
+        .send_with_attachments(send(body, vec![artifact_ref.clone()]))
+        .await
+        .expect("send with attachments")
+        .into_inner();
+    assert_accepted(&receipt);
+    let item_id = receipt.result.expect("transcript ref").id;
+    assert_eq!(thread_items(&live.daemon), before + 1);
+    let item = live
+        .daemon
+        .read(|s| s.get::<v1::TranscriptItem>(&item_id).cloned())
+        .expect("item");
+    assert_eq!(item.attachments.len(), 1);
+    let attachment = &item.attachments[0];
+    assert_eq!(attachment.id, artifact_ref.id);
+    assert_eq!(attachment.sha256, sha256_hex(&data));
+    assert_eq!(attachment.byte_size, data.len() as u64);
+    assert_eq!(attachment.name, "note.txt");
+    assert_eq!(
+        attachment.artifact.as_ref().map(|r| r.id.as_str()),
+        Some(artifact_ref.id.as_str())
+    );
+    let row: Option<String> = query_one(
+        &live.daemon,
+        "SELECT sha256 FROM transcript_attachments WHERE item_id = ?1 AND ordinal = 0 AND artifact_id = ?2",
+        rusqlite::params![item_id, artifact_ref.id],
+    );
+    assert_eq!(row, Some(sha256_hex(&data)));
+    live.shutdown().await;
+}
+
+#[tokio::test]
+async fn register_push_token_upserts_redacts_and_unregisters() {
+    let dir = TestDir::new("rpc-matrix-push-token");
+    let live = Live::start(open_seeded(&dir, clock())).await;
+    let phone_meta = || {
+        meta(local(), 0).map(|mut m| {
+            m.device_id = ids::DEVICE_PHONE.into();
+            m
+        })
+    };
+    let register = |platform: &str, token: &str| v1::RegisterPushTokenRequest {
+        meta: phone_meta(),
+        device_id: ids::DEVICE_PHONE.into(),
+        platform: platform.into(),
+        token: token.into(),
+        endpoint: Some("https://push.example.test".into()),
+        topic: Some("dev.akort.app".into()),
+        unregister: false,
+    };
+    let token_of = |daemon: &AkortDaemon| -> Option<String> {
+        query_one(
+            daemon,
+            "SELECT platform || ':' || token_ciphertext_or_opaque FROM push_tokens WHERE device_id = ?1",
+            [ids::DEVICE_PHONE],
+        )
+    };
+    let mut env = EnvironmentServiceClient::with_interceptor(live.channel.clone(), Caller::phone());
+
+    let first = env
+        .register_push_token(register("ios", "push-secret-one"))
+        .await
+        .expect("register")
+        .into_inner();
+    assert_eq!(phase(&first), v1::ReceiptPhase::Completed, "{first:?}");
+    assert_eq!(
+        token_of(&live.daemon).as_deref(),
+        Some("ios:push-secret-one")
+    );
+
+    let second_request = register("android", "push-secret-two");
+    let request_id = second_request
+        .meta
+        .as_ref()
+        .expect("meta")
+        .client_request_id
+        .clone();
+    let second = env
+        .register_push_token(second_request)
+        .await
+        .expect("update")
+        .into_inner();
+    assert_eq!(phase(&second), v1::ReceiptPhase::Completed, "{second:?}");
+    assert_eq!(
+        token_of(&live.daemon).as_deref(),
+        Some("android:push-secret-two")
+    );
+    assert_eq!(count(&live.daemon, "SELECT COUNT(*) FROM push_tokens"), 1);
+
+    let ledger: Vec<u8> = query_one(
+        &live.daemon,
+        "SELECT request FROM receipts WHERE client_request_id = ?1",
+        [&request_id],
+    )
+    .expect("receipt row");
+    assert!(
+        !ledger
+            .windows(b"push-secret-two".len())
+            .any(|w| w == b"push-secret-two"),
+        "the ledger never stores the push token"
+    );
+    let stored = <v1::RegisterPushTokenRequest as prost::Message>::decode(ledger.as_slice())
+        .expect("ledger request");
+    assert_eq!(stored.device_id, ids::DEVICE_PHONE);
+    assert_ne!(stored.token, "push-secret-two");
+
+    assert_refused(
+        env.register_push_token(register("web", "push-secret-three"))
+            .await,
+        v1::IssueCode::InvalidArgument,
+        "unknown platform",
+    );
+    assert_refused(
+        env.register_push_token(register("ios", "")).await,
+        v1::IssueCode::InvalidArgument,
+        "empty token",
+    );
+    assert_eq!(
+        token_of(&live.daemon).as_deref(),
+        Some("android:push-secret-two")
+    );
+
+    let agent = Agent::mint(&live.daemon, ids::AGENT_COORDINATOR, "coordinator").await;
+    let agent_request = v1::RegisterPushTokenRequest {
+        meta: agent.meta(local()),
+        ..register("ios", "agent-token")
+    };
+    assert_refused(
+        EnvironmentServiceClient::with_interceptor(live.channel.clone(), agent.caller.clone())
+            .register_push_token(agent_request)
+            .await,
+        v1::IssueCode::PermissionDenied,
+        "agent RegisterPushToken",
+    );
+
+    let unregister = v1::RegisterPushTokenRequest {
+        token: String::new(),
+        platform: String::new(),
+        unregister: true,
+        ..register("", "")
+    };
+    let removed = env
+        .register_push_token(unregister)
+        .await
+        .expect("unregister")
+        .into_inner();
+    assert_eq!(phase(&removed), v1::ReceiptPhase::Completed, "{removed:?}");
+    assert_eq!(count(&live.daemon, "SELECT COUNT(*) FROM push_tokens"), 0);
+    live.shutdown().await;
+}
+
+#[tokio::test]
+async fn launch_local_account_login_is_owner_only_and_requires_a_local_source() {
+    let dir = TestDir::new("rpc-matrix-local-login");
+    let live = Live::start(open_seeded(&dir, clock())).await;
+    host_sql(
+        &live.daemon,
+        "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority, refresh_owner, home_path, created_at_ms, updated_at_ms)
+           VALUES ('src-local', 'claude', 'acct-local', 'local', 0, 'local_harness', '/home/akort/.claude', 0, 0);
+         INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms)
+           VALUES ('src-proxy', 'codex', 'acct-proxy', 'cliproxy', 1, 'cliproxy', 'https://proxy.example.test', 'vault:proxy', 0, 0);",
+    )
+    .await;
+    let login =
+        |source: &str, provider: &str, callback: Option<&str>| v1::LaunchLocalAccountLoginRequest {
+            meta: meta(local(), 0),
+            source_id: source.into(),
+            provider_key: provider.into(),
+            login_profile: None,
+            callback_uri: callback.map(str::to_owned),
+        };
+    let mut env = EnvironmentServiceClient::with_interceptor(live.channel.clone(), live.owner());
+    for request in [
+        login(
+            "src-local",
+            "claude",
+            Some("http://127.0.0.1:4567/callback"),
+        ),
+        login("src-local", "", None),
+        login("", "codex", Some("akort://login")),
+    ] {
+        let receipt = env
+            .launch_local_account_login(request)
+            .await
+            .expect("launch")
+            .into_inner();
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Accepted, "{receipt:?}");
+        assert_eq!(
+            receipt.result.as_ref().map(|r| r.kind.as_str()),
+            Some("local_account_login")
+        );
+    }
+    for (request, code, what) in [
+        (
+            login("src-proxy", "", None),
+            v1::IssueCode::InvalidArgument,
+            "non-local source",
+        ),
+        (
+            login("src-local", "codex", None),
+            v1::IssueCode::InvalidArgument,
+            "provider mismatch",
+        ),
+        (
+            login("src-absent", "", None),
+            v1::IssueCode::NotFound,
+            "unknown source",
+        ),
+        (
+            login("", "", None),
+            v1::IssueCode::InvalidArgument,
+            "neither source nor provider",
+        ),
+        (
+            login("", "gpt", None),
+            v1::IssueCode::InvalidArgument,
+            "unknown provider",
+        ),
+        (
+            login("", "claude", Some("https://evil.example/cb")),
+            v1::IssueCode::InvalidArgument,
+            "remote callback",
+        ),
+    ] {
+        assert_refused(env.launch_local_account_login(request).await, code, what);
+    }
+    for callback in [
+        "http://127.0.0.1:8080/cb",
+        "http://localhost/cb",
+        "http://localhost",
+        "http://localhost:65535",
+        "akort://oauth/cb",
+    ] {
+        let receipt = env
+            .launch_local_account_login(login("", "claude", Some(callback)))
+            .await
+            .expect("launch")
+            .into_inner();
+        assert_eq!(
+            phase(&receipt),
+            v1::ReceiptPhase::Accepted,
+            "{callback}: {receipt:?}"
+        );
+    }
+    for callback in [
+        "http://localhost.evil.com/cb",
+        "http://127.0.0.1.evil.com/cb",
+        "http://localhost@evil.com/cb",
+        "http://127.0.0.1:80@evil.com/cb",
+        "http://localhost:0/cb",
+        "http://localhost:70000/cb",
+        "http://localhost:/cb",
+        "http://localhost:8o/cb",
+        "http://localhost?a=b",
+        "http://localhost/c b",
+        "akort://",
+        "akort:///cb",
+        "akort://user@host/cb",
+    ] {
+        assert_refused(
+            env.launch_local_account_login(login("", "claude", Some(callback)))
+                .await,
+            v1::IssueCode::InvalidArgument,
+            callback,
+        );
+    }
+
+    let agent = Agent::mint(&live.daemon, ids::AGENT_COORDINATOR, "coordinator").await;
+    let phone_meta = meta(local(), 0).map(|mut m| {
+        m.device_id = ids::DEVICE_PHONE.into();
+        m
+    });
+    for (who, caller, meta) in [
+        ("device", Caller::phone(), phone_meta),
+        ("agent", agent.caller.clone(), agent.meta(local())),
+    ] {
+        assert_refused(
+            EnvironmentServiceClient::with_interceptor(live.channel.clone(), caller)
+                .launch_local_account_login(v1::LaunchLocalAccountLoginRequest {
+                    meta,
+                    ..login("src-local", "claude", None)
+                })
+                .await,
+            v1::IssueCode::PermissionDenied,
+            &format!("{who} LaunchLocalAccountLogin"),
+        );
+    }
+    live.shutdown().await;
+}
+
+fn ref_ids<'a>(refs: impl Iterator<Item = Option<&'a v1::Ref>>) -> Vec<String> {
+    refs.map(|r| r.map(|r| r.id.clone()).unwrap_or_default())
+        .collect()
+}
+
+#[tokio::test]
+async fn markers_changes_and_hunks_list_real_rows_within_scope() {
+    let dir = TestDir::new("rpc-matrix-pr-projections");
+    let live = Live::start(open_seeded(&dir, clock())).await;
+    live.daemon
+        .host(|tx| {
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", "transcript-marker-matrix", 1)),
+                thread_id: ids::THREAD_MAP_VIEW.into(),
+                turn_id: "turn-marker".into(),
+                ordinal: 9_000,
+                body: Some(v1::transcript_item::Body::Marker(v1::MarkerNotice {
+                    marker_id: "marker-matrix".into(),
+                    label: "Checkpoint".into(),
+                })),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("marker");
+    host_sql(
+        &live.daemon,
+        "INSERT INTO pr_changes (file_id, pr_id, path, old_path, change_kind, additions, deletions, hunk_count, revision, updated_at_ms) VALUES
+           ('file-193-a', 'pr-193', 'src/tiles/cache.rs', NULL, 'modified', 12, 3, 1, 2, 0),
+           ('file-92-a', 'pr-92', 'src/export.rs', 'src/old_export.rs', 'renamed', 1, 1, 1, 1, 0);
+         INSERT INTO pr_hunks (hunk_id, file_id, pr_id, ordinal, old_start, old_lines, new_start, new_lines, body_ref_kind, body_ref_id, revision, updated_at_ms) VALUES
+           ('hunk-193-a', 'file-193-a', 'pr-193', 0, 10, 3, 10, 12, 'artifacts', 'artifact-hunk', 1, 0),
+           ('hunk-92-a', 'file-92-a', 'pr-92', 0, 1, 1, 1, 1, '', '', 1, 0);",
+    )
+    .await;
+
+    let markers = live
+        .missions(&live.owner())
+        .list_markers(v1::ListMarkersRequest {
+            window: thread_window(Some(ids::THREAD_MAP_VIEW), None),
+        })
+        .await
+        .expect("owner lists markers")
+        .into_inner()
+        .rows;
+    assert_eq!(markers.len(), 1, "{markers:?}");
+    assert_eq!(markers[0].label, "Checkpoint");
+    assert_eq!(markers[0].ordinal, 9_000);
+    assert_eq!(
+        markers[0].r#ref.as_ref().map(|r| r.id.as_str()),
+        Some("marker-matrix")
+    );
+    let foreign = Agent::mint(&live.daemon, SR_ROOT, "coordinator").await;
+    let foreign_markers = live
+        .missions(&foreign.caller)
+        .list_markers(v1::ListMarkersRequest { window: win() })
+        .await
+        .map(|r| r.into_inner().rows)
+        .unwrap_or_default();
+    assert!(
+        foreign_markers
+            .iter()
+            .all(|m| m.thread_id != ids::THREAD_MAP_VIEW),
+        "{foreign_markers:?}"
+    );
+
+    let mut owner_pr = PrServiceClient::with_interceptor(live.channel.clone(), live.owner());
+    let changes = owner_pr
+        .list_changes(v1::ListChangesRequest {
+            window: win(),
+            pr_id: String::new(),
+        })
+        .await
+        .expect("owner changes")
+        .into_inner();
+    assert_eq!(
+        ref_ids(changes.rows.iter().map(|f| f.r#ref.as_ref())),
+        vec!["file-193-a", "file-92-a"]
+    );
+    let renamed = &changes.rows[1];
+    assert_eq!(renamed.change, Some(v1::FileChangeKind::Renamed as i32));
+    assert_eq!(renamed.old_path.as_deref(), Some("src/old_export.rs"));
+    assert!(changes.at.is_some() && changes.page.is_some());
+    let one_pr = owner_pr
+        .list_changes(v1::ListChangesRequest {
+            window: win(),
+            pr_id: ids::PR_193.into(),
+        })
+        .await
+        .expect("owner pr changes")
+        .into_inner();
+    assert_eq!(
+        ref_ids(one_pr.rows.iter().map(|f| f.r#ref.as_ref())),
+        vec!["file-193-a"]
+    );
+    assert_eq!(one_pr.rows[0].r#ref.as_ref().map(|r| r.revision), Some(2));
+
+    let hunks = owner_pr
+        .list_hunks(v1::ListHunksRequest {
+            window: win(),
+            file_id: "file-193-a".into(),
+        })
+        .await
+        .expect("owner hunks")
+        .into_inner();
+    assert_eq!(
+        ref_ids(hunks.rows.iter().map(|h| h.r#ref.as_ref())),
+        vec!["hunk-193-a"]
+    );
+    assert_eq!((hunks.rows[0].old_start, hunks.rows[0].new_lines), (10, 12));
+    assert_eq!(
+        hunks.rows[0].body_ref.as_ref().map(|r| r.id.as_str()),
+        Some("artifact-hunk")
+    );
+    let all_hunks = owner_pr
+        .list_hunks(v1::ListHunksRequest {
+            window: win(),
+            file_id: String::new(),
+        })
+        .await
+        .expect("all hunks")
+        .into_inner();
+    assert_eq!(all_hunks.rows.len(), 2);
+    assert!(
+        all_hunks
+            .rows
+            .iter()
+            .find(|h| h.file_id == "file-92-a")
+            .is_some_and(|h| h.body_ref.is_none())
+    );
+
+    let coordinator = Agent::mint(&live.daemon, ids::AGENT_COORDINATOR, "coordinator").await;
+    let mut agent_pr =
+        PrServiceClient::with_interceptor(live.channel.clone(), coordinator.caller.clone());
+    let agent_changes = agent_pr
+        .list_changes(v1::ListChangesRequest {
+            window: win(),
+            pr_id: String::new(),
+        })
+        .await
+        .expect("agent changes")
+        .into_inner();
+    assert_eq!(
+        ref_ids(agent_changes.rows.iter().map(|f| f.r#ref.as_ref())),
+        vec!["file-193-a"],
+        "a laneless PR stays hidden from agents"
+    );
+    let agent_hunks = agent_pr
+        .list_hunks(v1::ListHunksRequest {
+            window: win(),
+            file_id: String::new(),
+        })
+        .await
+        .expect("agent hunks")
+        .into_inner();
+    assert_eq!(
+        ref_ids(agent_hunks.rows.iter().map(|h| h.r#ref.as_ref())),
+        vec!["hunk-193-a"]
+    );
+    live.shutdown().await;
+}
+
+fn agent_mission_of(daemon: &AkortDaemon, agent_id: &str) -> String {
+    daemon
+        .read(|s| {
+            s.internal
+                .agents
+                .get(agent_id)
+                .map(|m| m.mission_id.clone())
+        })
+        .expect("seeded agent mission")
+}
+
+#[tokio::test]
+async fn upload_artifact_lifts_the_grpc_cap_and_refuses_degenerate_media_and_scope() {
+    let dir = TestDir::new("rpc-matrix-upload-edges");
+    let live = Live::start(open_seeded(&dir, clock())).await;
+    let big: Vec<u8> = (0..5 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let uploaded = upload_ok(&live, &big).await;
+    assert_eq!(uploaded.size_bytes, big.len() as u64);
+    let artifact_id = uploaded.artifact_ref.expect("artifact ref").id;
+    let (fetched, sha) = fetch_bytes(&live, &artifact_id).await;
+    assert_eq!(fetched.len(), big.len());
+    assert!(fetched == big, "5 MiB upload round-trips byte for byte");
+    assert_eq!(sha, sha256_hex(&big));
+
+    let empty = upload_ok(&live, &[]).await;
+    let (fetched, _) = fetch_bytes(&live, &empty.artifact_ref.expect("empty ref").id).await;
+    assert!(fetched.is_empty());
+
+    let mut artifacts = ArtifactServiceClient::with_interceptor(live.channel.clone(), live.owner());
+    for media_type in [
+        "/",
+        "text/",
+        "/plain",
+        "text/plain ",
+        " text/plain",
+        "text /plain",
+        "text/plain/extra",
+        MANIFEST_MEDIA_TYPE,
+    ] {
+        assert_code(
+            artifacts
+                .upload_artifact(upload(media_type, "a.txt", b"x".to_vec()))
+                .await,
+            Code::InvalidArgument,
+            &format!("media_type {media_type:?}"),
+        );
+    }
+
+    let foreign_mission = agent_mission_of(&live.daemon, SR_ROOT);
+    assert_ne!(foreign_mission, ids::MISSION_LIVE);
+    let scoped = |mission: Option<&str>, target_mission: Option<&str>| v1::UploadArtifactRequest {
+        mission_id: mission.map(str::to_owned),
+        target: Some(v1::Target {
+            mission_id: target_mission.map(str::to_owned),
+            ..local()
+        }),
+        ..upload("text/plain", "a.txt", b"x".to_vec())
+    };
+    assert_code(
+        artifacts
+            .upload_artifact(scoped(Some(ids::MISSION_LIVE), Some(&foreign_mission)))
+            .await,
+        Code::InvalidArgument,
+        "mission_id disagrees with target.mission_id",
+    );
+    let mut threaded = upload("text/plain", "a.txt", b"x".to_vec());
+    threaded.thread_id = Some(ids::THREAD_COORDINATOR.into());
+    threaded.target = Some(v1::Target {
+        thread_id: Some("thread-other".into()),
+        ..local()
+    });
+    assert_code(
+        artifacts.upload_artifact(threaded).await,
+        Code::InvalidArgument,
+        "thread_id disagrees with target.thread_id",
+    );
+
+    let coordinator = Agent::mint(&live.daemon, ids::AGENT_COORDINATOR, "coordinator").await;
+    let mut agent_artifacts =
+        ArtifactServiceClient::with_interceptor(live.channel.clone(), coordinator.caller.clone());
+    agent_artifacts
+        .upload_artifact(scoped(Some(""), Some(ids::MISSION_LIVE)))
+        .await
+        .expect("agent uploads into its own mission");
+    assert_code(
+        agent_artifacts
+            .upload_artifact(scoped(Some(""), Some(&foreign_mission)))
+            .await,
+        Code::PermissionDenied,
+        "empty mission_id no longer masks a foreign target.mission_id",
+    );
+    live.shutdown().await;
+}
+
+async fn agent_stage_body(live: &Live, agent: &Agent, text: &str) -> v1::Ref {
+    live.missions(&agent.caller)
+        .stage_batch(v1::StageBatchRequest {
+            meta: agent.meta(coordinator_target()),
+            batch_id: rid(),
+            purpose: Some(v1::StagePurpose::MessageBody as i32),
+            ordinal: 0,
+            digest: akort_daemon::staging::digest(text.as_bytes()),
+            chunk: text.as_bytes().to_vec(),
+            final_chunk: true,
+        })
+        .await
+        .expect("agent stages")
+        .into_inner()
+        .result
+        .expect("staged ref")
+}
+
+async fn put_artifact(daemon: &AkortDaemon, id: &'static str, author: &'static str) -> v1::Ref {
+    daemon
+        .host(move |tx| {
+            let artifact_ref = tx.make_ref("artifacts", id, 1);
+            tx.put(v1::Artifact {
+                r#ref: Some(artifact_ref.clone()),
+                source_revision: format!("{id}.txt"),
+                digest: format!("sha256:{}", sha256_hex(id.as_bytes())),
+                media_type: "text/plain".into(),
+                size_bytes: id.len() as u64,
+                author_id: author.into(),
+            });
+            Ok(artifact_ref)
+        })
+        .await
+        .expect("host")
+        .expect("artifact")
+}
+
+#[tokio::test]
+async fn send_with_attachments_refuses_unreadable_duplicate_and_offhost_refs() {
+    let dir = TestDir::new("rpc-matrix-send-attachment-scope");
+    let live = Live::start(open_seeded(&dir, clock())).await;
+    idle_coordinator(&live.daemon).await;
+    let owner_ref = upload_ok(&live, b"owner-only bytes")
+        .await
+        .artifact_ref
+        .expect("owner artifact");
+    let foreign_ref = put_artifact(&live.daemon, "artifact-foreign", SR_ROOT).await;
+    let own_ref = put_artifact(&live.daemon, "artifact-own", ids::AGENT_COORDINATOR).await;
+    let send = |meta: Option<v1::CommandMeta>, message_ref: v1::Ref, refs: Vec<v1::Ref>| {
+        v1::SendWithAttachmentsRequest {
+            meta,
+            send: Some(v1::SendRequest {
+                meta: None,
+                message_ref: Some(message_ref),
+            }),
+            attachment_refs: refs,
+        }
+    };
+    let before = thread_items(&live.daemon);
+
+    let coordinator = Agent::mint(&live.daemon, ids::AGENT_COORDINATOR, "coordinator").await;
+    let mut agent = live.missions(&coordinator.caller);
+    let missing = v1::Ref {
+        kind: "artifacts".into(),
+        id: "artifact-missing".into(),
+        ..Default::default()
+    };
+    for (reference, what) in [
+        (owner_ref.clone(), "owner artifact"),
+        (foreign_ref, "cross-mission artifact"),
+        (missing, "missing artifact answers like an unreadable one"),
+    ] {
+        let body = agent_stage_body(&live, &coordinator, what).await;
+        let outcome = agent
+            .send_with_attachments(send(
+                coordinator.meta(coordinator_target()),
+                body,
+                vec![reference],
+            ))
+            .await
+            .expect("agent send answers with a receipt")
+            .into_inner();
+        assert_eq!(
+            phase(&outcome),
+            v1::ReceiptPhase::Rejected,
+            "{what}: {outcome:?}"
+        );
+        assert_eq!(
+            issue(&outcome),
+            Some(v1::IssueCode::PermissionDenied),
+            "{what}"
+        );
+    }
+    assert_eq!(thread_items(&live.daemon), before);
+
+    let mut owner = live.missions(&live.owner());
+    let offhost = v1::Ref {
+        environment_id: "env-elsewhere".into(),
+        ..owner_ref.clone()
+    };
+    let too_many: Vec<v1::Ref> = (0..=akort_proto::MAX_ATTACHMENTS_PER_ITEM)
+        .map(|i| v1::Ref {
+            id: format!("artifact-{i}"),
+            ..owner_ref.clone()
+        })
+        .collect();
+    for (refs, what) in [
+        (vec![offhost], "non-local environment_id"),
+        (
+            vec![owner_ref.clone(), owner_ref.clone()],
+            "duplicate attachment refs",
+        ),
+        (too_many, "more than MAX_ATTACHMENTS_PER_ITEM refs"),
+    ] {
+        let body = stage_body(&live, what).await;
+        assert_refused(
+            owner
+                .send_with_attachments(send(meta(coordinator_target(), 0), body, refs))
+                .await,
+            v1::IssueCode::InvalidArgument,
+            what,
+        );
+    }
+    assert_eq!(thread_items(&live.daemon), before);
+    assert_eq!(
+        count(&live.daemon, "SELECT COUNT(*) FROM transcript_attachments"),
+        0
+    );
+
+    let body = agent_stage_body(&live, &coordinator, "agent attaches its own artifact").await;
+    let receipt = agent
+        .send_with_attachments(send(
+            coordinator.meta(coordinator_target()),
+            body,
+            vec![own_ref],
+        ))
+        .await
+        .expect("agent send")
+        .into_inner();
+    assert_accepted(&receipt);
+    assert_eq!(thread_items(&live.daemon), before + 1);
+    live.shutdown().await;
+}
+
+#[tokio::test]
+async fn register_push_token_binds_a_device_to_its_own_slot() {
+    let dir = TestDir::new("rpc-matrix-push-token-binding");
+    let live = Live::start(open_seeded(&dir, clock())).await;
+    let request =
+        |meta: Option<v1::CommandMeta>, device: &str, token: &str| v1::RegisterPushTokenRequest {
+            meta,
+            device_id: device.into(),
+            platform: "ios".into(),
+            token: token.into(),
+            endpoint: Some("https://relay.example.test/cap-secret-path".into()),
+            topic: Some("dev.akort.app".into()),
+            unregister: false,
+        };
+    let phone_meta = || {
+        meta(local(), 0).map(|mut m| {
+            m.device_id = ids::DEVICE_PHONE.into();
+            m
+        })
+    };
+    let token_of = |device: &str| -> Option<String> {
+        query_one(
+            &live.daemon,
+            "SELECT token_ciphertext_or_opaque FROM push_tokens WHERE device_id = ?1",
+            [device],
+        )
+    };
+    let mut owner = EnvironmentServiceClient::with_interceptor(live.channel.clone(), live.owner());
+    let mut phone =
+        EnvironmentServiceClient::with_interceptor(live.channel.clone(), Caller::phone());
+
+    let owner_request = request(meta(local(), 0), ids::DEVICE_PHONE, "owner-push-secret");
+    let owner_request_id = owner_request
+        .meta
+        .as_ref()
+        .expect("meta")
+        .client_request_id
+        .clone();
+    let registered = owner
+        .register_push_token(owner_request)
+        .await
+        .expect("owner registers the phone slot")
+        .into_inner();
+    assert_eq!(
+        phase(&registered),
+        v1::ReceiptPhase::Completed,
+        "{registered:?}"
+    );
+    let ledger: Vec<u8> = query_one(
+        &live.daemon,
+        "SELECT request FROM receipts WHERE client_request_id = ?1",
+        [&owner_request_id],
+    )
+    .expect("receipt row");
+    for secret in [&b"owner-push-secret"[..], b"cap-secret-path"] {
+        assert!(
+            !ledger.windows(secret.len()).any(|w| w == secret),
+            "the ledger never stores {}",
+            String::from_utf8_lossy(secret)
+        );
+    }
+
+    assert_refused(
+        phone
+            .register_push_token(request(phone_meta(), "device-other", "hijack"))
+            .await,
+        v1::IssueCode::PermissionDenied,
+        "device registers another device's slot",
+    );
+    assert_eq!(token_of("device-other"), None);
+
+    let updated = phone
+        .register_push_token(request(
+            phone_meta(),
+            ids::DEVICE_PHONE,
+            "phone-push-secret",
+        ))
+        .await
+        .expect("phone updates its own slot")
+        .into_inner();
+    assert_eq!(phase(&updated), v1::ReceiptPhase::Completed, "{updated:?}");
+    assert_eq!(
+        token_of(ids::DEVICE_PHONE).as_deref(),
+        Some("phone-push-secret")
+    );
+
+    let unregister = |device: &str| v1::RegisterPushTokenRequest {
+        platform: String::new(),
+        token: String::new(),
+        unregister: true,
+        ..request(phone_meta(), device, "")
+    };
+    owner
+        .register_push_token(request(meta(local(), 0), "device-other", "owner-other"))
+        .await
+        .expect("owner registers another slot");
+    assert_refused(
+        phone.register_push_token(unregister("device-other")).await,
+        v1::IssueCode::PermissionDenied,
+        "device unregisters another device's slot",
+    );
+    assert_eq!(token_of("device-other").as_deref(), Some("owner-other"));
+    let removed = phone
+        .register_push_token(unregister(ids::DEVICE_PHONE))
+        .await
+        .expect("phone unregisters its own slot")
+        .into_inner();
+    assert_eq!(phase(&removed), v1::ReceiptPhase::Completed, "{removed:?}");
+    assert_eq!(token_of(ids::DEVICE_PHONE), None);
+    live.shutdown().await;
+}
+
+fn page_window(page_token: String) -> Option<v1::Window> {
+    Some(v1::Window {
+        target: Some(local()),
+        page: Some(v1::PageRequest {
+            page_size: 1,
+            page_token,
+        }),
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn changes_and_hunks_page_one_row_at_a_time_without_dropping_prefix_siblings() {
+    let dir = TestDir::new("rpc-matrix-pr-paging");
+    let live = Live::start(open_seeded(&dir, clock())).await;
+    host_sql(
+        &live.daemon,
+        "INSERT INTO pr_changes (file_id, pr_id, path, old_path, change_kind, additions, deletions, hunk_count, revision, updated_at_ms) VALUES
+           ('f-1', 'pr-193', 'README', NULL, 'modified', 1, 0, 2, 1, 0),
+           ('f-1-a', 'pr-193', 'README.md', NULL, 'modified', 1, 0, 1, 1, 0),
+           ('file-readme-dir', 'pr-193', 'README/x', NULL, 'added', 1, 0, 1, 1, 0);
+         INSERT INTO pr_hunks (hunk_id, file_id, pr_id, ordinal, old_start, old_lines, new_start, new_lines, body_ref_kind, body_ref_id, revision, updated_at_ms) VALUES
+           ('hunk-f1-0', 'f-1', 'pr-193', 0, 1, 1, 1, 1, '', '', 1, 0),
+           ('hunk-f1-1', 'f-1', 'pr-193', 1, 5, 1, 5, 1, '', '', 1, 0),
+           ('hunk-f1a-0', 'f-1-a', 'pr-193', 0, 1, 1, 1, 1, '', '', 1, 0);",
+    )
+    .await;
+    let mut pr = PrServiceClient::with_interceptor(live.channel.clone(), live.owner());
+
+    let (mut files, mut token) = (Vec::new(), String::new());
+    for _ in 0..64 {
+        let page = pr
+            .list_changes(v1::ListChangesRequest {
+                window: page_window(token),
+                pr_id: ids::PR_193.into(),
+            })
+            .await
+            .expect("changes page")
+            .into_inner();
+        assert!(page.rows.len() <= 1);
+        files.extend(page.rows.iter().map(|f| f.path.clone()));
+        let info = page.page.expect("page info");
+        if !info.has_more {
+            break;
+        }
+        token = info.next_page_token;
+    }
+    let expected_files: Option<i64> = query_one(
+        &live.daemon,
+        "SELECT COUNT(*) FROM pr_changes WHERE pr_id = ?1",
+        [ids::PR_193],
+    );
+    assert_eq!(
+        files.len() as i64,
+        expected_files.expect("count"),
+        "{files:?}"
+    );
+    let readmes: Vec<&str> = files
+        .iter()
+        .map(String::as_str)
+        .filter(|p| p.starts_with("README"))
+        .collect();
+    assert_eq!(readmes, ["README", "README.md", "README/x"]);
+
+    let (mut hunks, mut token) = (Vec::new(), String::new());
+    for _ in 0..64 {
+        let page = pr
+            .list_hunks(v1::ListHunksRequest {
+                window: page_window(token),
+                file_id: String::new(),
+            })
+            .await
+            .expect("hunks page")
+            .into_inner();
+        assert!(page.rows.len() <= 1);
+        hunks.extend(ref_ids(page.rows.iter().map(|h| h.r#ref.as_ref())));
+        let info = page.page.expect("page info");
+        if !info.has_more {
+            break;
+        }
+        token = info.next_page_token;
+    }
+    let expected_hunks: Option<i64> = query_one(&live.daemon, "SELECT COUNT(*) FROM pr_hunks", []);
+    assert_eq!(
+        hunks.len() as i64,
+        expected_hunks.expect("count"),
+        "{hunks:?}"
+    );
+    let ours: Vec<&str> = hunks
+        .iter()
+        .map(String::as_str)
+        .filter(|id| id.starts_with("hunk-f1"))
+        .collect();
+    assert_eq!(ours, ["hunk-f1-0", "hunk-f1-1", "hunk-f1a-0"]);
     live.shutdown().await;
 }

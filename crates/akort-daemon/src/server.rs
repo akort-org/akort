@@ -287,10 +287,6 @@ fn import_creator(actor: &Actor) -> Option<String> {
     (!matches!(actor.kind, ActorKind::Owner)).then(|| actor.principal.clone())
 }
 
-fn empty<T>() -> Vec<(String, T)> {
-    Vec::new()
-}
-
 service! {
     MissionService;
     commands {
@@ -304,6 +300,7 @@ service! {
         create_mission(CreateMissionRequest);
         archive_mission(ArchiveMissionRequest);
         send(SendRequest);
+        send_with_attachments(SendWithAttachmentsRequest);
         queue(QueueRequest);
         edit_queue(EditQueueRequest);
         steer(SteerRequest);
@@ -388,7 +385,33 @@ service! {
         };
     }
     owned {
-        list_markers(ListMarkersRequest) -> ListMarkersResponse |_s, r, _env, _actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) ["markers".into()] empty::<v1::Marker>();
+        list_markers(ListMarkersRequest) -> ListMarkersResponse |s, r, env, actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) [format!("markers:{}", opt(&window_target(&r.window).thread_id))] {
+            let thread = window_target(&r.window).thread_id.unwrap_or_default();
+            let mut markers: Vec<(String, v1::Marker)> = s.rows::<v1::TranscriptItem>().values()
+                .filter(|item| (thread.is_empty() || item.thread_id == thread) && authz::agent_can_see_thread(s, actor, &item.thread_id))
+                .filter_map(|item| match &item.body {
+                    Some(v1::transcript_item::Body::Marker(marker)) => Some((
+                        format!("{}/{:012}/{}", item.thread_id, item.ordinal, marker.marker_id),
+                        v1::Marker {
+                            r#ref: Some(v1::Ref {
+                                kind: "markers".to_owned(),
+                                id: marker.marker_id.clone(),
+                                revision: item.r#ref.as_ref().map_or(0, |r| r.revision),
+                                environment_id: env.clone(),
+                            }),
+                            thread_id: item.thread_id.clone(),
+                            turn_id: item.turn_id.clone(),
+                            ordinal: item.ordinal,
+                            label: marker.label.clone(),
+                            occurred_at: item.occurred_at,
+                        },
+                    )),
+                    _ => None,
+                })
+                .collect();
+            markers.sort_by(|a, b| a.0.cmp(&b.0));
+            markers
+        };
     }
     custom {
         async fn list_transcript(&self, request: Request<v1::ListTranscriptRequest>) -> Result<Response<v1::ListTranscriptResponse>, Status> {
@@ -826,11 +849,23 @@ service! {
             })
         };
     }
-    owned {
-        list_changes(ListChangesRequest) -> ListChangesResponse |_s, r, _env, _actor| (ReadScope::PullRequests { pr_id: non_empty_owned(&r.pr_id) }) [format!("changes:{}", r.pr_id)] empty::<v1::ChangedFile>();
-        list_hunks(ListHunksRequest) -> ListHunksResponse |_s, r, _env, _actor| (ReadScope::PullRequests { pr_id: None }) [format!("hunks:{}", r.file_id)] empty::<v1::Hunk>();
+    owned {}
+    custom {
+        async fn list_changes(&self, request: Request<v1::ListChangesRequest>) -> Result<Response<v1::ListChangesResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let r = request.into_inner();
+            self.serves_environment(r.window.as_ref().and_then(|w| w.target.as_ref()))?;
+            self.daemon.read_pr_changes(&actor, r).await.map(Response::new)
+        }
+        async fn list_hunks(&self, request: Request<v1::ListHunksRequest>) -> Result<Response<v1::ListHunksResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let r = request.into_inner();
+            self.serves_environment(r.window.as_ref().and_then(|w| w.target.as_ref()))?;
+            self.daemon.read_pr_hunks(&actor, r).await.map(Response::new)
+        }
     }
-    custom {}
 }
 
 service! {
@@ -1007,6 +1042,13 @@ service! {
             let stream = self.daemon.read_artifact(&actor, &request.into_inner()).await?;
             Ok(Response::new(stream))
         }
+        async fn upload_artifact(&self, request: Request<v1::UploadArtifactRequest>) -> Result<Response<v1::UploadArtifactResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingCommand)?;
+            let r = request.into_inner();
+            self.serves_environment(r.target.as_ref())?;
+            self.daemon.upload_artifact(&actor, r).await.map(Response::new)
+        }
     }
 }
 
@@ -1016,6 +1058,8 @@ service! {
         begin_pairing(BeginPairingRequest);
         pair_device(PairDeviceRequest);
         revoke_device(RevokeDeviceRequest);
+        register_push_token(RegisterPushTokenRequest);
+        launch_local_account_login(LaunchLocalAccountLoginRequest);
         link_environment(LinkEnvironmentRequest);
         unlink_environment(UnlinkEnvironmentRequest);
         dispatch_branch(DispatchBranchRequest);

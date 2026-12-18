@@ -35,6 +35,9 @@ service EnvironmentService {
   rpc PairFinish(PairFinishRequest) returns (PairFinishResponse);
   rpc GetHostPins(GetHostPinsRequest) returns (GetHostPinsResponse);
   rpc IssueReadChallenge(IssueReadChallengeRequest) returns (IssueReadChallengeResponse);
+
+  rpc RegisterPushToken(RegisterPushTokenRequest) returns (Receipt);
+  rpc LaunchLocalAccountLogin(LaunchLocalAccountLoginRequest) returns (Receipt);
 }
 
 enum ConnectionRouteKind {
@@ -495,4 +498,26 @@ message PeerEnvelope {
   google.protobuf.Timestamp sent_at = 4;
   bytes payload = 5;
   bytes origin_ed25519_sig = 6;
+}
+
+// Registers or unregisters a mobile push notification token for a paired device.
+message RegisterPushTokenRequest {
+  CommandMeta meta = 1;
+  string device_id = 2;
+  // "ios" or "android".
+  string platform = 3;
+  // Opaque or encrypted device push token; may be empty only when unregister = true.
+  string token = 4;
+  optional string endpoint = 5;
+  optional string topic = 6;
+  bool unregister = 7;
+}
+
+// Launches an isolated local-account login flow for a configured account source or provider.
+message LaunchLocalAccountLoginRequest {
+  CommandMeta meta = 1;
+  string source_id = 2;
+  string provider_key = 3;
+  optional string login_profile = 4;
+  optional string callback_uri = 5;
 }

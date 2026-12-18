@@ -166,6 +166,35 @@ async fn boot_then_mode2<T>(
     start(daemon, config).map_err(|error| format!("cannot start Mode 2: {error}"))
 }
 
+/// Leaves adapters unwrapped: per-agent Unix domain sockets require Unix, and wrapping would fail every prepare (including `local-v1`).
+#[cfg(not(unix))]
+fn wrap_adapters_with_agent_sockets(
+    adapters: akort_daemon::harness::pool::AdapterRegistry,
+    agent_sockets: &Arc<akort_daemon::harness::agent_sockets::AgentSockets>,
+) -> akort_daemon::harness::pool::AdapterRegistry {
+    let _ = agent_sockets;
+    adapters
+}
+
+/// Wraps every registered adapter so its `prepare` ensures the agent's `mcp.sock` and egress proxy before any spawn or resume.
+#[cfg(unix)]
+fn wrap_adapters_with_agent_sockets(
+    adapters: akort_daemon::harness::pool::AdapterRegistry,
+    agent_sockets: &Arc<akort_daemon::harness::agent_sockets::AgentSockets>,
+) -> akort_daemon::harness::pool::AdapterRegistry {
+    let keys: Vec<&'static str> = adapters.adapter_keys().collect();
+    keys.into_iter()
+        .fold(adapters, |adapters, key| match adapters.get(key) {
+            Some(adapter) => adapters.with(Arc::new(
+                akort_daemon::harness::agent_sockets::WithAgentSockets::new(
+                    adapter,
+                    agent_sockets.clone(),
+                ),
+            )),
+            None => adapters,
+        })
+}
+
 /// Drains every task/resource started before boot, mirroring the normal shutdown path.
 async fn drain_boot_failure(
     daemon: &Arc<AkortDaemon>,
@@ -1504,7 +1533,7 @@ async fn run(
             .claude
             .state_dir
             .clone()
-            .expect("adapter_configs roots claude at the absolute state dir"),
+            .unwrap_or_else(|| args.state_dir.clone()),
         mcp_gateway.clone(),
         Some(egress_policy(&args.egress_trusted)),
     );
@@ -1525,15 +1554,7 @@ async fn run(
                 .with_observer(turn_observer),
         ));
     }
-    let adapters = match adapters.get("claude") {
-        Some(claude) => adapters.with(std::sync::Arc::new(
-            akort_daemon::harness::agent_sockets::WithAgentSockets::new(
-                claude,
-                agent_sockets.clone(),
-            ),
-        )),
-        None => adapters,
-    };
+    let adapters = wrap_adapters_with_agent_sockets(adapters, &agent_sockets);
     tracing::info!(
         adapters = ?adapters.adapter_keys().collect::<Vec<_>>(),
         "adapter turn events feed the advisory tracker and turn settlement"
@@ -3340,6 +3361,175 @@ mod tests {
             .unwrap();
         assert_eq!(runtime.take_restart(), None);
         runtime.daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const PRODUCTION_ADAPTER_KEYS: [&str; 5] =
+        ["antigravity", "claude", "codex", "local-v1", "opencode"];
+
+    struct StubAdapter(&'static str);
+
+    impl RuntimeAdapter for StubAdapter {
+        fn adapter_key(&self) -> &'static str {
+            self.0
+        }
+
+        fn runtime_class(&self) -> akort_daemon::harness::pool::RuntimeClass {
+            akort_daemon::harness::pool::RuntimeClass::InProcess
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            _key: &'a akort_daemon::harness::pool::SessionKey,
+            _spec: &'a akort_daemon::harness::pool::LaunchSpec,
+            _binding: &'a akort_daemon::harness::pool::SessionBinding,
+        ) -> akort_daemon::Io<
+            'a,
+            Result<
+                akort_daemon::harness::pool::SessionLaunch,
+                akort_daemon::harness::pool::PoolError,
+            >,
+        > {
+            Box::pin(async { Err(akort_daemon::harness::pool::PoolError::Unsupported("stub")) })
+        }
+
+        fn resume<'a>(
+            &'a self,
+            _key: &'a akort_daemon::harness::pool::SessionKey,
+            _spec: &'a akort_daemon::harness::pool::LaunchSpec,
+            _external_session_id: &'a str,
+            _binding: &'a akort_daemon::harness::pool::SessionBinding,
+        ) -> akort_daemon::Io<
+            'a,
+            Result<
+                akort_daemon::harness::pool::SessionLaunch,
+                akort_daemon::harness::pool::PoolError,
+            >,
+        > {
+            Box::pin(async { Err(akort_daemon::harness::pool::PoolError::Unsupported("stub")) })
+        }
+
+        fn reattach<'a>(
+            &'a self,
+            _key: &'a akort_daemon::harness::pool::SessionKey,
+            _binding: &'a akort_daemon::harness::pool::SessionBinding,
+        ) -> akort_daemon::Io<
+            'a,
+            Result<
+                akort_daemon::harness::pool::Reattached,
+                akort_daemon::harness::pool::ReattachRefused,
+            >,
+        > {
+            Box::pin(async { Err(akort_daemon::harness::pool::ReattachRefused::NotReconnectable) })
+        }
+
+        fn terminate<'a>(
+            &'a self,
+            _launch: &'a akort_daemon::harness::pool::SessionLaunch,
+        ) -> akort_daemon::Io<
+            'a,
+            Result<
+                akort_daemon::harness::pool::TerminateOutcome,
+                akort_daemon::harness::pool::PoolError,
+            >,
+        > {
+            Box::pin(async { Ok(akort_daemon::harness::pool::TerminateOutcome::NotRunning) })
+        }
+    }
+
+    fn agent_sockets_for_test(
+        daemon: &Arc<AkortDaemon>,
+    ) -> Arc<akort_daemon::harness::agent_sockets::AgentSockets> {
+        let gateway = akort_daemon::mcp::McpGateway::new(
+            daemon.clone(),
+            akort_daemon::mcp::McpTokenAuthority::new().unwrap(),
+            akort_daemon::mcp::ExternalMcpPool::new(),
+        );
+        akort_daemon::harness::agent_sockets::AgentSockets::new(
+            daemon.state_dir().to_path_buf(),
+            gateway,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn wrap_adapters_with_agent_sockets_preserves_every_production_adapter_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "akortd-wrap-keys-{}",
+            &uuid::Uuid::now_v7().simple().to_string()[20..]
+        ));
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
+        let agent_sockets = agent_sockets_for_test(&daemon);
+        let adapters = akort_daemon::harness::pool::AdapterRegistry::production(Arc::new(
+            akort_daemon::process::ProcfsHost,
+        ));
+        assert_eq!(
+            adapters.adapter_keys().collect::<Vec<_>>(),
+            PRODUCTION_ADAPTER_KEYS
+        );
+
+        let wrapped = wrap_adapters_with_agent_sockets(adapters, &agent_sockets);
+
+        assert_eq!(
+            wrapped.adapter_keys().collect::<Vec<_>>(),
+            PRODUCTION_ADAPTER_KEYS
+        );
+        agent_sockets.shutdown().await;
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wrap_adapters_with_agent_sockets_ensures_sockets_for_every_adapter_on_prepare() {
+        let id = uuid::Uuid::now_v7().to_string();
+        // Short root keeps agent-sockets/<agent>/mcp.sock under SUN_LEN.
+        let dir = PathBuf::from(format!("/tmp/akw-{}", &id[id.len() - 10..]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let daemon = AkortDaemon::open(DaemonConfig::new(dir.join("state"))).unwrap();
+        let agent_sockets = agent_sockets_for_test(&daemon);
+        let adapters = PRODUCTION_ADAPTER_KEYS.iter().fold(
+            akort_daemon::harness::pool::AdapterRegistry::empty(),
+            |adapters, key| adapters.with(Arc::new(StubAdapter(key))),
+        );
+        let wrapped = wrap_adapters_with_agent_sockets(adapters, &agent_sockets);
+        let spec = akort_daemon::harness::pool::LaunchSpec {
+            cwd: dir.clone(),
+            model: None,
+            env: BTreeMap::new(),
+            scope_join: None,
+        };
+
+        let mut sockets = Vec::new();
+        for (index, adapter_key) in PRODUCTION_ADAPTER_KEYS.iter().enumerate() {
+            let agent_id = format!("agent{index}");
+            let key = akort_daemon::harness::pool::SessionKey {
+                agent_id: agent_id.clone(),
+                harness_key: (*adapter_key).to_owned(),
+                provider_key: "provider".to_owned(),
+                account_key: "acct".to_owned(),
+            };
+            let socket = daemon
+                .state_dir()
+                .join("agent-sockets")
+                .join(&agent_id)
+                .join(akort_daemon::mcp::MCP_SOCKET_FILE);
+            assert!(!socket.exists(), "{adapter_key}: nothing pre-creates it");
+            wrapped
+                .get(adapter_key)
+                .expect("registered")
+                .prepare(&key, &spec)
+                .await
+                .unwrap_or_else(|error| panic!("{adapter_key}: prepare: {error}"));
+            assert!(socket.exists(), "{adapter_key}: prepare binds mcp.sock");
+            sockets.push((adapter_key, socket));
+        }
+
+        agent_sockets.shutdown().await;
+        for (adapter_key, socket) in sockets {
+            assert!(!socket.exists(), "{adapter_key}: shutdown removes mcp.sock");
+        }
+        daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
