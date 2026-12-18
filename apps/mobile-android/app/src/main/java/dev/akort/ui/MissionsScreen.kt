@@ -25,6 +25,7 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -41,12 +42,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import dev.akort.R
 import dev.akort.bridge.AkortUiState
+import dev.akort.bridge.DesignGateState
+import dev.akort.bridge.HandoffNoticeRecord
 import dev.akort.bridge.MissionRow
 import dev.akort.theme.AgentState
 import dev.akort.theme.AgentStateBadge
 import dev.akort.theme.AkortColors
 import dev.akort.theme.AkortDimens
 import dev.akort.theme.PinBlockMark
+import dev.akort.ui.chat.HandoffNoticeCard
 
 @Composable
 fun MissionsScreen(
@@ -54,9 +58,11 @@ fun MissionsScreen(
     onOpenMission: (MissionRow) -> Unit,
     onOpenNeedsYou: () -> Unit,
     onResumeAll: () -> Unit,
-    onDismissRecovery: () -> Unit
+    onDismissRecovery: () -> Unit,
+    onOpenTree: ((MissionRow) -> Unit)? = null
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
+
     val filtered = state.missions.filter {
         searchQuery.isBlank() ||
             it.project.contains(searchQuery, ignoreCase = true) ||
@@ -124,7 +130,7 @@ fun MissionsScreen(
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
-                                text = "Needs you · $unresolvedNeedsYou waiting",
+                                text = stringResource(R.string.missions_needs_you_waiting, unresolvedNeedsYou),
                                 style = MaterialTheme.typography.titleMedium,
                                 color = AkortColors.Ink,
                                 modifier = Modifier.weight(1f)
@@ -160,7 +166,28 @@ fun MissionsScreen(
             }
 
             items(filtered, key = { it.id }) { mission ->
-                MissionCard(mission = mission, onClick = { onOpenMission(mission) })
+                val pendingDesignCount = state.designGates.count {
+                    it.missionId == mission.id && it.state == DesignGateState.Pending
+                }
+                val latestHandoff = state.messagesByThread[mission.rootThreadId]
+                    ?.lastOrNull { it.handoff != null }
+                    ?.handoff
+                val savingsPct = state.missionRoiSummaries[mission.id]?.let { roi ->
+                    val baseline = roi.observedCostMicros + roi.routingSavingsMicros
+                    if (roi.routingSavingsMicros > 0L && baseline > 0L) {
+                        ((roi.routingSavingsMicros * 100L) / baseline).toInt()
+                    } else {
+                        null
+                    }
+                }
+                MissionCard(
+                    mission = mission,
+                    pendingDesignCount = pendingDesignCount,
+                    savingsPct = savingsPct,
+                    latestHandoff = latestHandoff,
+                    onOpenTree = onOpenTree?.let { open -> { open(mission) } },
+                    onClick = { onOpenMission(mission) }
+                )
             }
 
             item { Spacer(Modifier.height(84.dp)) }
@@ -184,7 +211,14 @@ fun MissionsScreen(
 }
 
 @Composable
-private fun MissionCard(mission: MissionRow, onClick: () -> Unit) {
+private fun MissionCard(
+    mission: MissionRow,
+    pendingDesignCount: Int,
+    savingsPct: Int?,
+    latestHandoff: HandoffNoticeRecord?,
+    onOpenTree: (() -> Unit)?,
+    onClick: () -> Unit
+) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -195,44 +229,116 @@ private fun MissionCard(mission: MissionRow, onClick: () -> Unit) {
         color = AkortColors.Panel,
         border = BorderStroke(1.dp, AkortColors.CardEdge)
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(AkortDimens.StatusBedSize)
-                    .background(AkortColors.Raised, RoundedCornerShape(12.dp)),
-                contentAlignment = Alignment.Center
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Icon(
-                    imageVector = mission.state.icon,
-                    contentDescription = mission.state.accessibleName,
-                    tint = mission.state.color,
-                    modifier = Modifier.size(20.dp)
+                Box(
+                    modifier = Modifier
+                        .size(AkortDimens.StatusBedSize)
+                        .background(AkortColors.Raised, RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = mission.state.icon,
+                        contentDescription = mission.state.accessibleName,
+                        tint = mission.state.color,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(
+                            text = "${mission.project} · ${mission.hostBadge}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AkortColors.Accent
+                        )
+                        Text(
+                            text = mission.updatedLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AkortColors.Tertiary
+                        )
+                    }
+                    Text(
+                        text = mission.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = AkortColors.Ink
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AgentStateBadge(state = mission.state, overlay = mission.overlay)
+                        Text(
+                            text = stringResource(R.string.missions_agents_count, mission.activeAgentCount),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AkortColors.Muted,
+                            modifier = Modifier
+                                .background(AkortColors.Raised, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                    if (pendingDesignCount > 0 || savingsPct != null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (pendingDesignCount > 0) {
+                                Text(
+                                    text = stringResource(R.string.missions_pending_designs, pendingDesignCount),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AkortColors.StateNeedsYou,
+                                    modifier = Modifier
+                                        .testTag("mission.designs.${mission.id}")
+                                        .background(AkortColors.Tray, RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                            if (savingsPct != null) {
+                                Text(
+                                    text = stringResource(R.string.missions_roi_savings, savingsPct),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AkortColors.StateRunning,
+                                    modifier = Modifier
+                                        .testTag("mission.roi.${mission.id}")
+                                        .background(AkortColors.Tray, RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (latestHandoff != null) {
+                HandoffNoticeCard(
+                    handoff = latestHandoff,
+                    compact = true,
+                    modifier = Modifier.testTag("mission.handoff.${mission.id}")
                 )
             }
 
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(
-                        text = "${mission.project} · ${mission.hostBadge}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = AkortColors.Accent
-                    )
-                    Text(
-                        text = mission.updatedLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = AkortColors.Tertiary
-                    )
+            if (onOpenTree != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onOpenTree,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = AkortDimens.MinTarget)
+                            .testTag("mission.open_tree.${mission.id}"),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(stringResource(R.string.missions_open_tree), color = AkortColors.Ink)
+                    }
                 }
-                Text(
-                    text = mission.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = AkortColors.Ink
-                )
-                AgentStateBadge(state = mission.state, overlay = mission.overlay)
             }
         }
     }

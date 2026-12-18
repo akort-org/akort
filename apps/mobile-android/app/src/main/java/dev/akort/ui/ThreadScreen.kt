@@ -2,8 +2,11 @@ package dev.akort.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,7 +16,9 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -28,26 +33,46 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.akort.R
 import dev.akort.bridge.AkortUiState
+import dev.akort.bridge.ArtifactBytesResult
+import dev.akort.bridge.DesignGateRecord
+import dev.akort.bridge.DesignGateState
 import dev.akort.bridge.MissionRow
+import dev.akort.bridge.PendingOutboxItem
+import dev.akort.bridge.ThreadMessage
+import dev.akort.theme.AgentState
 import dev.akort.theme.AkortColors
 import dev.akort.theme.AkortDimens
+import dev.akort.ui.chat.DesignPreviewCard
+import dev.akort.ui.chat.HandoffNoticeCard
+import dev.akort.ui.chat.InertAttachmentList
+import dev.akort.ui.chat.TranscriptRichBody
+import kotlinx.coroutines.launch
 
 private enum class ThreadFilter(val labelRes: Int) {
     Latest(R.string.thread_jump_latest),
     Decisions(R.string.thread_jump_decisions),
-    Errors(R.string.thread_jump_errors)
+    Errors(R.string.thread_jump_errors),
+    Handoffs(R.string.thread_jump_handoffs),
+    Designs(R.string.thread_jump_designs)
 }
 
 @Composable
@@ -58,16 +83,81 @@ fun ThreadScreen(
     onDraftChange: (String) -> Unit,
     onQueueMessage: (String) -> Unit,
     onResumeAll: () -> Unit,
-    onDismissRecovery: () -> Unit
+    onDismissRecovery: () -> Unit,
+    threadId: String = mission.rootThreadId,
+    onFetchArtifact: (suspend (artifactId: String, expectedSha256: String, maxBytes: Long) -> Result<ArtifactBytesResult>)? = null,
+    onOpenSubtree: ((nodeId: String) -> Unit)? = null,
+    onApproveDesign: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, contentDigest: String) -> Unit)? = null,
+    onReviseDesign: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, feedback: String) -> Unit)? = null,
+    onWaiveDesignGate: ((nodeId: String, reviewedStructuralRevision: Long, reason: String) -> Unit)? = null,
+    onRefreshDesignGate: ((nodeId: String) -> Unit)? = null,
+    onCancelOutboxEntry: ((clientRequestId: String) -> Unit)? = null,
+    onEditOutboxEntry: ((clientRequestId: String, newBody: String) -> Unit)? = null,
+    onFlushOutbox: (() -> Unit)? = null,
+    onOpenThreadLifecycle: ((threadId: String) -> Unit)? = null,
+    onCloseThreadLifecycle: ((threadId: String) -> Unit)? = null
 ) {
+    DisposableEffect(threadId) {
+        onOpenThreadLifecycle?.invoke(threadId)
+        onDispose { onCloseThreadLifecycle?.invoke(threadId) }
+    }
+
     var activeFilter by rememberSaveable { mutableStateOf(ThreadFilter.Latest) }
-    val draft = state.draftsByThread[mission.rootThreadId].orEmpty()
-    val allMessages = state.messagesByThread[mission.rootThreadId].orEmpty()
+    var editingOutboxId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editingOutboxBody by rememberSaveable { mutableStateOf("") }
+    var dismissedBridgeError by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val transcriptState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val draft = state.draftsByThread[threadId].orEmpty()
+    val allMessages = remember(state.messagesByThread[threadId]) {
+        state.messagesByThread[threadId].orEmpty()
+            .sortedBy { if (it.ordinal > 0L) it.ordinal else Long.MAX_VALUE }
+    }
+    val latestHandoff = allMessages.lastOrNull { it.handoff != null }?.handoff
     val visibleMessages = when (activeFilter) {
         ThreadFilter.Latest -> allMessages
         ThreadFilter.Decisions -> allMessages.filter { it.isDecision }
         ThreadFilter.Errors -> allMessages.filter { it.isError }
+        ThreadFilter.Handoffs -> allMessages.filter { it.handoff != null }
+        ThreadFilter.Designs -> emptyList()
     }
+    val missionDesignGates = state.designGates.filter { it.missionId == mission.id || it.missionId == null }
+    val pendingDesignGates = missionDesignGates.filter { it.state == DesignGateState.Pending }
+    val pendingForThread = state.pendingOutbox.filter { it.threadId == threadId }
+    val activeReadGrants = state.threadReadGrants.count { it.threadId == threadId && it.revokedAtMs == null }
+
+    val isAtLatest by remember {
+        derivedStateOf {
+            val info = transcriptState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            info.totalItemsCount == 0 || lastVisible >= info.totalItemsCount - 2
+        }
+    }
+    val latestItemCount = (if (latestHandoff != null) 1 else 0) +
+        visibleMessages.size +
+        pendingDesignGates.size +
+        pendingForThread.size +
+        (if (pendingForThread.isNotEmpty() && !state.isEnvironmentDisconnected && onFlushOutbox != null) 1 else 0) +
+        (if (visibleMessages.isEmpty()) 1 else 0)
+
+    LaunchedEffect(allMessages.size) {
+        if (activeFilter == ThreadFilter.Latest && allMessages.isNotEmpty() && isAtLatest) {
+            transcriptState.animateScrollToItem((latestItemCount - 1).coerceAtLeast(0))
+        }
+    }
+
+    val statusRes = when {
+        state.isEnvironmentDisconnected -> R.string.thread_status_offline
+        mission.state == AgentState.Running -> R.string.thread_status_streaming
+        else -> R.string.thread_status_live
+    }
+    val statusColor = when {
+        state.isEnvironmentDisconnected -> AkortColors.Danger
+        mission.state == AgentState.Running -> AkortColors.StateRunning
+        else -> AkortColors.StateDone
+    }
+    val bridgeError = state.lastBridgeError
 
     Column(
         modifier = Modifier
@@ -87,14 +177,50 @@ fun ThreadScreen(
                 onClick = onBack,
                 modifier = Modifier.testTag("thread.back")
             ) {
-                Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back", tint = AkortColors.Ink)
+                Icon(
+                    Icons.AutoMirrored.Outlined.ArrowBack,
+                    contentDescription = stringResource(R.string.thread_back_cd),
+                    tint = AkortColors.Ink
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = mission.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = AkortColors.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = mission.hostBadge,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = AkortColors.Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
             Text(
-                text = mission.title,
-                style = MaterialTheme.typography.titleLarge,
-                color = AkortColors.Ink,
-                modifier = Modifier.weight(1f)
+                text = stringResource(statusRes),
+                style = MaterialTheme.typography.labelMedium,
+                color = statusColor,
+                modifier = Modifier
+                    .background(AkortColors.Tray, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             )
+            if (activeReadGrants > 0) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.chat_read_grants_count, activeReadGrants),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = AkortColors.Accent,
+                    modifier = Modifier
+                        .background(AkortColors.Tray, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
         }
 
         if (state.confirmedRecoveryBannerCount > 0) {
@@ -107,17 +233,55 @@ fun ThreadScreen(
             )
         }
 
-        Row(
+        if (bridgeError != null && bridgeError != dismissedBridgeError) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = AkortDimens.SideGutter, vertical = 4.dp)
+                    .testTag("thread.bridge_error"),
+                shape = RoundedCornerShape(AkortDimens.CardRadius),
+                color = AkortColors.Warn,
+                border = BorderStroke(1.dp, AkortColors.Danger.copy(alpha = 0.45f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.chat_bridge_error_prefix, bridgeError),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AkortColors.Ink,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = { dismissedBridgeError = bridgeError },
+                        modifier = Modifier.testTag("thread.bridge_error.dismiss")
+                    ) {
+                        Icon(
+                            Icons.Outlined.Close,
+                            contentDescription = stringResource(R.string.chat_recovery_dismiss_cd),
+                            tint = AkortColors.Muted
+                        )
+                    }
+                }
+            }
+        }
+
+        LazyRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = AkortDimens.SideGutter, vertical = 8.dp),
+                .padding(vertical = 4.dp)
+                .testTag("thread.filters"),
+            contentPadding = PaddingValues(horizontal = AkortDimens.SideGutter),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            ThreadFilter.entries.forEach { filter ->
+            items(ThreadFilter.entries) { filter ->
                 val selected = activeFilter == filter
                 Button(
                     onClick = { activeFilter = filter },
-                    modifier = Modifier.heightIn(min = AkortDimens.MinTarget),
+                    modifier = Modifier
+                        .heightIn(min = AkortDimens.MinTarget)
+                        .testTag("thread.filter.${filter.name.lowercase()}"),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (selected) AkortColors.Raised else AkortColors.Panel,
                         contentColor = if (selected) AkortColors.Ink else AkortColors.Muted
@@ -129,58 +293,147 @@ fun ThreadScreen(
             }
         }
 
-        LazyColumn(
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = AkortDimens.SideGutter),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            items(visibleMessages, key = { it.id }) { msg ->
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(AkortDimens.CardRadius),
-                    color = AkortColors.Panel,
-                    border = BorderStroke(1.dp, AkortColors.CardEdge)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("${msg.author} · ${msg.roleBadge}", style = MaterialTheme.typography.titleMedium, color = AkortColors.Ink)
-                            Text(msg.timestamp, style = MaterialTheme.typography.labelMedium, color = AkortColors.Tertiary)
-                        }
-                        Text(msg.body, style = MaterialTheme.typography.bodyMedium, color = AkortColors.Body)
-                        if (msg.spawnLabel != null) {
+            LazyColumn(
+                state = transcriptState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = AkortDimens.SideGutter)
+                    .testTag("thread.transcript"),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (activeFilter == ThreadFilter.Latest && latestHandoff != null) {
+                    item(key = "handoff-latest") {
+                        HandoffNoticeCard(handoff = latestHandoff, compact = true)
+                    }
+                }
+
+                if (activeFilter == ThreadFilter.Designs) {
+                    if (missionDesignGates.isEmpty()) {
+                        item(key = "designs-empty") {
                             Text(
-                                text = msg.spawnLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = AkortColors.Accent,
-                                modifier = Modifier
-                                    .background(AkortColors.Raised, RoundedCornerShape(8.dp))
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                text = stringResource(R.string.chat_empty_designs),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = AkortColors.Muted,
+                                modifier = Modifier.padding(vertical = 24.dp)
                             )
                         }
+                    } else {
+                        items(missionDesignGates, key = { "design-${it.nodeId}" }) { gate ->
+                            DesignGateCard(
+                                gate = gate,
+                                isOffline = state.isEnvironmentDisconnected,
+                                onApproveDesign = onApproveDesign,
+                                onReviseDesign = onReviseDesign,
+                                onWaiveDesignGate = onWaiveDesignGate,
+                                onRefreshDesignGate = onRefreshDesignGate
+                            )
+                        }
+                    }
+                } else {
+                    if (visibleMessages.isEmpty()) {
+                        item(key = "empty-${activeFilter.name}") {
+                            val emptyRes = when (activeFilter) {
+                                ThreadFilter.Latest -> R.string.chat_empty_transcript
+                                ThreadFilter.Handoffs -> R.string.chat_empty_handoffs
+                                else -> R.string.chat_empty_filtered
+                            }
+                            Text(
+                                text = stringResource(emptyRes),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = AkortColors.Muted,
+                                modifier = Modifier.padding(vertical = 24.dp)
+                            )
+                        }
+                    }
+
+                    items(visibleMessages, key = { "msg-${it.id}" }) { msg ->
+                        ThreadMessageCard(
+                            msg = msg,
+                            isOffline = state.isEnvironmentDisconnected,
+                            onFetchArtifact = onFetchArtifact,
+                            onOpenSubtree = onOpenSubtree
+                        )
+                    }
+
+                    if (activeFilter == ThreadFilter.Latest) {
+                        items(pendingDesignGates, key = { "pending-design-${it.nodeId}" }) { gate ->
+                            DesignGateCard(
+                                gate = gate,
+                                isOffline = state.isEnvironmentDisconnected,
+                                onApproveDesign = onApproveDesign,
+                                onReviseDesign = onReviseDesign,
+                                onWaiveDesignGate = onWaiveDesignGate,
+                                onRefreshDesignGate = onRefreshDesignGate
+                            )
+                        }
+                    }
+
+                    if (!state.isEnvironmentDisconnected && pendingForThread.isNotEmpty() && onFlushOutbox != null) {
+                        item(key = "outbox-flush") {
+                            Button(
+                                onClick = { onFlushOutbox() },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = AkortDimens.MinTarget)
+                                    .testTag("thread.outbox.flush"),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AkortColors.Tray,
+                                    contentColor = AkortColors.Ink
+                                ),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text(stringResource(R.string.chat_outbox_flush))
+                            }
+                        }
+                    }
+
+                    items(pendingForThread, key = { "outbox-${it.clientRequestId}" }) { item ->
+                        OutboxCard(
+                            item = item,
+                            editing = editingOutboxId == item.clientRequestId,
+                            editingBody = editingOutboxBody,
+                            onEditingBodyChange = { editingOutboxBody = it },
+                            onStartEdit = {
+                                editingOutboxId = item.clientRequestId
+                                editingOutboxBody = item.body
+                            },
+                            onCancelEdit = { editingOutboxId = null },
+                            onSaveEdit = {
+                                onEditOutboxEntry?.invoke(item.clientRequestId, editingOutboxBody.trim())
+                                editingOutboxId = null
+                            },
+                            onCancelEntry = { onCancelOutboxEntry?.invoke(item.clientRequestId) },
+                            canEdit = onEditOutboxEntry != null,
+                            canCancel = onCancelOutboxEntry != null
+                        )
                     }
                 }
             }
 
-            items(state.pendingOutbox.filter { it.threadId == mission.rootThreadId }, key = { it.clientRequestId }) { item ->
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(AkortDimens.CardRadius),
-                    color = AkortColors.Tray
+            if (activeFilter == ThreadFilter.Latest && visibleMessages.isNotEmpty() && !isAtLatest) {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            transcriptState.animateScrollToItem((latestItemCount - 1).coerceAtLeast(0))
+                        }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 8.dp)
+                        .heightIn(min = AkortDimens.MinTarget)
+                        .testTag("thread.jump_latest"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AkortColors.Raised,
+                        contentColor = AkortColors.Ink
+                    ),
+                    shape = RoundedCornerShape(12.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(item.body, style = MaterialTheme.typography.bodyMedium, color = AkortColors.Body, modifier = Modifier.weight(1f))
-                        Spacer(Modifier.width(8.dp))
-                        Text(item.createdAtLabel, style = MaterialTheme.typography.labelMedium, color = AkortColors.StateQueued)
-                    }
+                    Text(stringResource(R.string.thread_jump_to_latest))
                 }
             }
         }
@@ -247,6 +500,192 @@ fun ThreadScreen(
 }
 
 @Composable
+private fun ThreadMessageCard(
+    msg: ThreadMessage,
+    isOffline: Boolean,
+    onFetchArtifact: (suspend (artifactId: String, expectedSha256: String, maxBytes: Long) -> Result<ArtifactBytesResult>)?,
+    onOpenSubtree: ((nodeId: String) -> Unit)?
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("thread.msg.${msg.id}"),
+        shape = RoundedCornerShape(AkortDimens.CardRadius),
+        color = AkortColors.Panel,
+        border = BorderStroke(1.dp, AkortColors.CardEdge)
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("${msg.author} · ${msg.roleBadge}", style = MaterialTheme.typography.titleMedium, color = AkortColors.Ink)
+                Text(msg.timestamp, style = MaterialTheme.typography.labelMedium, color = AkortColors.Tertiary)
+            }
+            TranscriptRichBody(body = msg.body)
+            InertAttachmentList(
+                attachments = msg.attachments,
+                isOffline = isOffline,
+                onFetchArtifact = onFetchArtifact
+            )
+            msg.handoff?.let { handoff ->
+                HandoffNoticeCard(handoff = handoff)
+            }
+            if (msg.spawnLabel != null) {
+                Surface(
+                    modifier = Modifier
+                        .clickable(enabled = msg.spawnSubtreeNodeId != null && onOpenSubtree != null) {
+                            msg.spawnSubtreeNodeId?.let { onOpenSubtree?.invoke(it) }
+                        }
+                        .testTag("thread.spawn.${msg.id}"),
+                    shape = RoundedCornerShape(8.dp),
+                    color = AkortColors.Raised
+                ) {
+                    Text(
+                        text = msg.spawnLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AkortColors.Accent,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesignGateCard(
+    gate: DesignGateRecord,
+    isOffline: Boolean,
+    onApproveDesign: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, contentDigest: String) -> Unit)?,
+    onReviseDesign: ((nodeId: String, reviewedStructuralRevision: Long, artifactRevision: Long, feedback: String) -> Unit)?,
+    onWaiveDesignGate: ((nodeId: String, reviewedStructuralRevision: Long, reason: String) -> Unit)?,
+    onRefreshDesignGate: ((nodeId: String) -> Unit)?
+) {
+    DesignPreviewCard(
+        gate = gate,
+        isOffline = isOffline,
+        onApprove = onApproveDesign,
+        onRevise = onReviseDesign,
+        onWaive = onWaiveDesignGate,
+        onRefresh = onRefreshDesignGate
+    )
+}
+
+@Composable
+private fun OutboxCard(
+    item: PendingOutboxItem,
+    editing: Boolean,
+    editingBody: String,
+    onEditingBodyChange: (String) -> Unit,
+    onStartEdit: () -> Unit,
+    onCancelEdit: () -> Unit,
+    onSaveEdit: () -> Unit,
+    onCancelEntry: () -> Unit,
+    canEdit: Boolean,
+    canCancel: Boolean
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("thread.outbox.${item.clientRequestId}"),
+        shape = RoundedCornerShape(AkortDimens.CardRadius),
+        color = AkortColors.Tray,
+        border = BorderStroke(1.dp, AkortColors.Line)
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = stringResource(R.string.chat_outbox_pending),
+                style = MaterialTheme.typography.labelMedium,
+                color = AkortColors.StateQueued
+            )
+            if (editing) {
+                OutlinedTextField(
+                    value = editingBody,
+                    onValueChange = onEditingBodyChange,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("thread.outbox.input.${item.clientRequestId}"),
+                    shape = RoundedCornerShape(AkortDimens.ComposerRadius),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = AkortColors.Composer,
+                        unfocusedContainerColor = AkortColors.Composer,
+                        focusedBorderColor = AkortColors.Focus,
+                        unfocusedBorderColor = AkortColors.InputEdge,
+                        focusedTextColor = AkortColors.Ink,
+                        unfocusedTextColor = AkortColors.Ink
+                    )
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onSaveEdit,
+                        enabled = editingBody.isNotBlank(),
+                        modifier = Modifier
+                            .heightIn(min = AkortDimens.MinTarget)
+                            .testTag("thread.outbox.save.${item.clientRequestId}"),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AkortColors.Raised,
+                            contentColor = AkortColors.Ink
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(stringResource(R.string.common_save))
+                    }
+                    TextButton(
+                        onClick = onCancelEdit,
+                        modifier = Modifier.heightIn(min = AkortDimens.MinTarget)
+                    ) {
+                        Text(stringResource(R.string.common_cancel), color = AkortColors.Muted)
+                    }
+                }
+            } else {
+                Text(
+                    text = item.body,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = AkortColors.Body
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = item.createdAtLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AkortColors.StateQueued,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = onStartEdit,
+                        enabled = canEdit,
+                        modifier = Modifier
+                            .heightIn(min = AkortDimens.MinTarget)
+                            .testTag("thread.outbox.edit.${item.clientRequestId}")
+                    ) {
+                        Text(stringResource(R.string.chat_outbox_edit), color = AkortColors.Accent)
+                    }
+                    TextButton(
+                        onClick = onCancelEntry,
+                        enabled = canCancel,
+                        modifier = Modifier
+                            .heightIn(min = AkortDimens.MinTarget)
+                            .testTag("thread.outbox.cancel.${item.clientRequestId}")
+                    ) {
+                        Text(stringResource(R.string.chat_outbox_cancel), color = AkortColors.Danger)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun RecoveryBanner(
     count: Int,
     isResuming: Boolean,
@@ -269,7 +708,7 @@ fun RecoveryBanner(
         ) {
             Icon(Icons.Outlined.Refresh, contentDescription = null, tint = AkortColors.Reconnect)
             Text(
-                text = "Connection restored · $count leads paused",
+                text = stringResource(R.string.chat_recovery_restored_count, count),
                 style = MaterialTheme.typography.labelMedium,
                 color = AkortColors.Ink,
                 modifier = Modifier.weight(1f)
@@ -286,7 +725,11 @@ fun RecoveryBanner(
                 Text(stringResource(R.string.recovery_resume_all))
             }
             IconButton(onClick = onDismiss) {
-                Icon(Icons.Outlined.Close, contentDescription = "Dismiss recovery banner", tint = AkortColors.Muted)
+                Icon(
+                    Icons.Outlined.Close,
+                    contentDescription = stringResource(R.string.chat_recovery_dismiss_cd),
+                    tint = AkortColors.Muted
+                )
             }
         }
     }
