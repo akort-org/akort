@@ -1,0 +1,263 @@
+import SwiftUI
+
+internal struct OfflineOutboxSection: View {
+    @Bindable var store: AkortMobileStore
+
+    @State private var isReconciling = false
+    @State private var editingItem: PendingOutboxItem?
+    @State private var editedBody: String = ""
+    @State private var cancelTarget: PendingOutboxItem?
+
+    private var hostsWithRetiredIntents: [PairedHostRecord] {
+        store.pairedHosts.filter { $0.retiredIntentCount > 0 }
+    }
+
+    private var outboxStateLabel: String {
+        if isReconciling {
+            return String(localized: "inbox.outbox.state_reconciling", table: "Inbox")
+        }
+        if store.lastBridgeError != nil, !store.pendingOutbox.isEmpty {
+            return String(localized: "inbox.outbox.state_failed", table: "Inbox")
+        }
+        if store.isEnvironmentDisconnected {
+            return String(localized: "inbox.outbox.state_offline", table: "Inbox")
+        }
+        if !store.pendingOutbox.isEmpty {
+            return String(localized: "inbox.outbox.state_queued", table: "Inbox")
+        }
+        return String(localized: "inbox.outbox.state_clear", table: "Inbox")
+    }
+
+    private var outboxStateColor: Color {
+        if isReconciling {
+            return AkortColor.stateWaiting
+        }
+        if store.lastBridgeError != nil, !store.pendingOutbox.isEmpty {
+            return AkortColor.stateFailed
+        }
+        if store.isEnvironmentDisconnected || !store.pendingOutbox.isEmpty {
+            return AkortColor.reconnect
+        }
+        return AkortColor.stateRunning
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: store.isEnvironmentDisconnected ? "wifi.slash" : "tray.full")
+                    .foregroundStyle(outboxStateColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(String(localized: "inbox.outbox.title", table: "Inbox"))
+                        .font(AkortTypography.sectionTitle)
+                        .foregroundStyle(AkortColor.ink)
+                    Text(
+                        InboxFormat.render(
+                            String(localized: "inbox.outbox.status_summary", table: "Inbox"),
+                            [
+                                "state": outboxStateLabel,
+                                "count": "\(store.pendingOutbox.count)"
+                            ]
+                        )
+                    )
+                    .font(AkortTypography.metadata)
+                    .foregroundStyle(outboxStateColor)
+                }
+                Spacer()
+                if !store.pendingOutbox.isEmpty {
+                    Button {
+                        Task {
+                            isReconciling = true
+                            await store.flushOutbox()
+                            isReconciling = false
+                        }
+                    } label: {
+                        Text(
+                            isReconciling
+                                ? String(localized: "inbox.outbox.reconciling_action", table: "Inbox")
+                                : String(localized: "inbox.outbox.flush_now", table: "Inbox")
+                        )
+                        .font(AkortTypography.badge)
+                        .foregroundStyle(AkortColor.ink)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: AkortMetrics.minHitTarget)
+                        .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .disabled(store.isEnvironmentDisconnected || isReconciling)
+                    .accessibilityIdentifier("inbox.outbox.flush")
+                }
+            }
+
+            if store.isEnvironmentDisconnected {
+                Text(String(localized: "inbox.outbox.offline_hint", table: "Inbox"))
+                    .font(AkortTypography.metadata)
+                    .foregroundStyle(AkortColor.reconnect)
+            }
+
+            if !store.pendingOutbox.isEmpty {
+                ForEach(store.pendingOutbox) { item in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("\(item.environmentId) · \(item.deviceId)")
+                                .font(AkortTypography.badge)
+                                .foregroundStyle(AkortColor.accent)
+                            Spacer()
+                            Text(item.createdAtLabel)
+                                .font(AkortTypography.metadata)
+                                .foregroundStyle(AkortColor.tertiary)
+                        }
+
+                        Text(item.threadId)
+                            .font(AkortTypography.mono)
+                            .foregroundStyle(AkortColor.muted)
+
+                        Text(item.body)
+                            .font(AkortTypography.body)
+                            .foregroundStyle(AkortColor.ink)
+
+                        HStack(spacing: 8) {
+                            Button {
+                                editedBody = item.body
+                                editingItem = item
+                            } label: {
+                                Text(String(localized: "inbox.outbox.edit", table: "Inbox"))
+                                    .font(AkortTypography.badge)
+                                    .foregroundStyle(AkortColor.ink)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: AkortMetrics.minHitTarget)
+                                    .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                            .accessibilityIdentifier("inbox.outbox.edit.\(item.clientRequestId)")
+
+                            Button {
+                                cancelTarget = item
+                            } label: {
+                                Text(String(localized: "inbox.outbox.cancel_entry", table: "Inbox"))
+                                    .font(AkortTypography.badge)
+                                    .foregroundStyle(AkortColor.danger)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: AkortMetrics.minHitTarget)
+                                    .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                            .accessibilityIdentifier("inbox.outbox.cancel.\(item.clientRequestId)")
+                        }
+                    }
+                    .padding(12)
+                    .background(AkortColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .accessibilityIdentifier("inbox.outbox.item.\(item.clientRequestId)")
+                }
+            }
+
+            ForEach(hostsWithRetiredIntents) { host in
+                HStack(spacing: 8) {
+                    Text(
+                        InboxFormat.render(
+                            String(localized: "inbox.outbox.retired_intents_summary", table: "Inbox"),
+                            [
+                                "host": host.envId,
+                                "count": "\(host.retiredIntentCount)"
+                            ]
+                        )
+                    )
+                    .font(AkortTypography.metadata)
+                    .foregroundStyle(AkortColor.reconnect)
+                    Spacer()
+                    Button {
+                        Task { await store.discardRetiredIntents(envId: host.envId, clientRequestIds: []) }
+                    } label: {
+                        Text(String(localized: "inbox.outbox.discard_retired", table: "Inbox"))
+                            .font(AkortTypography.badge)
+                            .foregroundStyle(AkortColor.danger)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: AkortMetrics.minHitTarget)
+                            .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .accessibilityIdentifier("inbox.outbox.discard_retired.\(host.envId)")
+                }
+                .padding(10)
+                .background(AkortColor.warn, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(14)
+        .background(AkortColor.panel, in: RoundedRectangle(cornerRadius: AkortMetrics.groupedPanelRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AkortMetrics.groupedPanelRadius, style: .continuous)
+                .stroke(store.isEnvironmentDisconnected ? AkortColor.reconnect : AkortColor.cardEdge, lineWidth: 1)
+        )
+        .accessibilityIdentifier("inbox.outbox.section")
+        .sheet(item: $editingItem) { item in
+            VStack(alignment: .leading, spacing: 14) {
+                Text(String(localized: "inbox.outbox.edit_sheet_title", table: "Inbox"))
+                    .font(AkortTypography.navTitle)
+                    .foregroundStyle(AkortColor.ink)
+                Text("\(item.environmentId) · \(item.threadId)")
+                    .font(AkortTypography.mono)
+                    .foregroundStyle(AkortColor.muted)
+
+                TextField(
+                    String(localized: "inbox.outbox.edit_placeholder", table: "Inbox"),
+                    text: $editedBody
+                )
+                .font(AkortTypography.editable)
+                .foregroundStyle(AkortColor.ink)
+                .padding(12)
+                .background(AkortColor.composer, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(AkortColor.inputEdge, lineWidth: 1)
+                )
+                .accessibilityIdentifier("inbox.outbox.edit_input")
+
+                HStack(spacing: 10) {
+                    Button("common.cancel") {
+                        editingItem = nil
+                    }
+                    .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
+                    .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .foregroundStyle(AkortColor.ink)
+
+                    Button("common.save") {
+                        let nextBody = editedBody.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let reqId = item.clientRequestId
+                        Task {
+                            await store.editOutboxEntry(clientRequestId: reqId, newBody: nextBody)
+                        }
+                        editingItem = nil
+                    }
+                    .disabled(editedBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
+                    .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .foregroundStyle(AkortColor.onPrimary)
+                    .accessibilityIdentifier("inbox.outbox.edit_save")
+                }
+                Spacer()
+            }
+            .padding(AkortMetrics.sideGutter)
+            .background(AkortColor.palette)
+            .presentationDetents([.medium])
+        }
+        .confirmationDialog(
+            String(localized: "inbox.outbox.cancel_confirm_title", table: "Inbox"),
+            isPresented: Binding(
+                get: { cancelTarget != nil },
+                set: { if !$0 { cancelTarget = nil } }
+            ),
+            presenting: cancelTarget
+        ) { item in
+            Button(String(localized: "inbox.outbox.cancel_confirm_action", table: "Inbox"), role: .destructive) {
+                let reqId = item.clientRequestId
+                Task { await store.cancelOutboxEntry(clientRequestId: reqId) }
+                cancelTarget = nil
+            }
+            Button("common.cancel", role: .cancel) {
+                cancelTarget = nil
+            }
+        } message: { item in
+            Text(
+                InboxFormat.render(
+                    String(localized: "inbox.outbox.cancel_confirm_message", table: "Inbox"),
+                    ["host": item.environmentId]
+                )
+            )
+        }
+    }
+}

@@ -3,8 +3,6 @@ import SwiftUI
 public struct SettingsView: View {
     @Bindable public var store: AkortMobileStore
 
-    @State private var searchQuery: String = ""
-    @State private var pairingCode: String = ""
     @State private var isPairingSheetPresented: Bool = false
 
     public init(store: AkortMobileStore) {
@@ -14,6 +12,28 @@ public struct SettingsView: View {
     public var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
+                if let errorMessage = store.lastBridgeError, !errorMessage.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(AkortColor.stateFailed)
+                        Text(errorMessage)
+                            .font(AkortTypography.metadata)
+                            .foregroundStyle(AkortColor.ink)
+                        Spacer()
+                        Button {
+                            store.lastBridgeError = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .foregroundStyle(AkortColor.muted)
+                                .frame(minWidth: AkortMetrics.minHitTarget, minHeight: AkortMetrics.minHitTarget)
+                        }
+                        .accessibilityLabel(String(localized: "inbox.error.dismiss", table: "Inbox"))
+                    }
+                    .padding(12)
+                    .background(AkortColor.warn, in: RoundedRectangle(cornerRadius: AkortMetrics.groupedPanelRadius, style: .continuous))
+                    .accessibilityIdentifier("settings.error.banner")
+                }
+
                 NavigationLink {
                     AccountsView(store: store)
                 } label: {
@@ -41,23 +61,13 @@ public struct SettingsView: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("settings.routing_accounts.link")
 
-                HStack {
-                    Text("settings.environments")
-                        .font(AkortTypography.sectionTitle)
-                        .foregroundStyle(AkortColor.ink)
-                    Spacer()
-                    Button {
-                        isPairingSheetPresented = true
-                    } label: {
-                        Text("settings.pair_machine")
-                            .font(AkortTypography.badge)
-                            .foregroundStyle(AkortColor.onPrimary)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: AkortMetrics.minHitTarget)
-                            .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .accessibilityIdentifier("settings.pair_machine.button")
+                ConnectPairingSection(store: store) {
+                    isPairingSheetPresented = true
                 }
+
+                Text("settings.environments")
+                    .font(AkortTypography.sectionTitle)
+                    .foregroundStyle(AkortColor.ink)
 
                 ForEach(store.machines) { machine in
                     VStack(alignment: .leading, spacing: 6) {
@@ -69,21 +79,49 @@ public struct SettingsView: View {
                                 .font(AkortTypography.badge)
                                 .foregroundStyle(AkortColor.accent)
                             Spacer()
-                            Text("\(machine.latencyMs)ms")
-                                .font(AkortTypography.metadata)
-                                .foregroundStyle(AkortColor.muted)
-                        }
-
-                        Text("\(machine.loadSummary) · \(machine.activeRoots) roots · last ok \(machine.lastContact)")
+                            Text(
+                                InboxFormat.render(
+                                    String(localized: "settings.machine.latency_ms", table: "Inbox"),
+                                    ["ms": "\(machine.latencyMs)"]
+                                )
+                            )
                             .font(AkortTypography.metadata)
                             .foregroundStyle(AkortColor.muted)
+                        }
+
+                        Text(
+                            InboxFormat.render(
+                                String(localized: "settings.machine.load_summary", table: "Inbox"),
+                                [
+                                    "load": machine.loadSummary,
+                                    "roots": "\(machine.activeRoots)",
+                                    "contact": machine.lastContact
+                                ]
+                            )
+                        )
+                        .font(AkortTypography.metadata)
+                        .foregroundStyle(AkortColor.muted)
 
                         HStack {
-                            Text("Stale after \(machine.staleInterval)")
-                                .font(AkortTypography.badge)
-                                .foregroundStyle(AkortColor.tertiary)
+                            Text(
+                                InboxFormat.render(
+                                    String(localized: "settings.machine.stale_after", table: "Inbox"),
+                                    ["interval": machine.staleInterval]
+                                )
+                            )
+                            .font(AkortTypography.badge)
+                            .foregroundStyle(AkortColor.tertiary)
                             Spacer()
+                            if !machine.isCurrent {
+                                Button(String(localized: "settings.host.connect", table: "Inbox")) {
+                                    Task { await store.connectHost(envId: machine.id) }
+                                }
+                                .font(AkortTypography.badge)
+                                .foregroundStyle(AkortColor.accent)
+                                .frame(minHeight: AkortMetrics.minHitTarget)
+                            }
                             Button("settings.revoke_device") {
+                                Task { await store.forgetHost(envId: machine.id) }
                             }
                             .font(AkortTypography.badge)
                             .foregroundStyle(AkortColor.danger)
@@ -99,6 +137,10 @@ public struct SettingsView: View {
                     .accessibilityIdentifier("settings.machine.\(machine.id)")
                 }
 
+                RoiUsageSection(store: store)
+                DocsMapSection(store: store)
+                DaemonUpdateSection(store: store)
+
                 Text("settings.capability_matrix")
                     .font(AkortTypography.sectionTitle)
                     .foregroundStyle(AkortColor.ink)
@@ -113,6 +155,14 @@ public struct SettingsView: View {
                             Text(row.statusLabel)
                                 .font(AkortTypography.badge)
                                 .foregroundStyle(AkortColor.muted)
+                            Button {
+                                Task { await store.refreshHarnessCapabilities(harnessKey: row.id) }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .foregroundStyle(AkortColor.muted)
+                                    .frame(minWidth: AkortMetrics.minHitTarget, minHeight: AkortMetrics.minHitTarget)
+                            }
+                            .accessibilityLabel(String(localized: "settings.capability.refresh", table: "Inbox"))
                         }
 
                         ForEach(Array(zip(HarnessCapabilityRow.orderedColumns, row.fields)), id: \.0) { col, support in
@@ -141,43 +191,9 @@ public struct SettingsView: View {
         .background(AkortColor.bg)
         .navigationTitle("tab.settings")
         .sheet(isPresented: $isPairingSheetPresented) {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("settings.pair_manual_title")
-                    .font(AkortTypography.navTitle)
-                    .foregroundStyle(AkortColor.ink)
-                Text("settings.pair_manual_hint")
-                    .font(AkortTypography.body)
-                    .foregroundStyle(AkortColor.muted)
-                TextField("XXXX-XXXX", text: $pairingCode)
-                    .font(AkortTypography.mono)
-                    .foregroundStyle(AkortColor.ink)
-                    .padding(12)
-                    .background(AkortColor.composer, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(AkortColor.inputEdge, lineWidth: 1)
-                    )
-                HStack(spacing: 10) {
-                    Button("common.cancel") {
-                        pairingCode = ""
-                        isPairingSheetPresented = false
-                    }
-                    .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
-                    .background(AkortColor.tray, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .foregroundStyle(AkortColor.ink)
-
-                    Button("settings.pair_confirm") {
-                        isPairingSheetPresented = false
-                    }
-                    .frame(maxWidth: .infinity, minHeight: AkortMetrics.minHitTarget)
-                    .background(AkortColor.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .foregroundStyle(AkortColor.onPrimary)
-                }
-                Spacer()
+            PairingFlowSheet(store: store) {
+                isPairingSheetPresented = false
             }
-            .padding(AkortMetrics.sideGutter)
-            .background(AkortColor.palette)
-            .presentationDetents([.medium])
         }
     }
 }
