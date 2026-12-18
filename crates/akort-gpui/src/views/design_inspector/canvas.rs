@@ -9,12 +9,9 @@ use gpui::{
     outline, point, prelude::FluentBuilder as _, px, size,
 };
 
-use super::model::{
-    Bounds, DesignDocument, FlatLayerRow, LayerKind, MAX_INSPECTOR_LAYERS, flatten_layer_tree,
-    parse_hex_color,
-};
+use super::model::{Bounds, DesignDocument, FlatLayerRow, LayerKind, parse_hex_color};
 use super::redline::{compute_redlines, hit_test_layer};
-use super::state::{DesignInspectorUiState, pending_pin_for_row};
+use super::state::{DesignInspectorUiState, cached_canvas_layers, pending_pin_for_row};
 use crate::components;
 use crate::session::DesktopSession;
 use crate::theme;
@@ -285,10 +282,9 @@ pub fn render_canvas(
             .into_any_element();
     };
 
-    let (collapsed, selected_layer_id, hovered_layer_id, pin_mode, pending_pin) = {
+    let (selected_layer_id, hovered_layer_id, pin_mode, pending_pin) = {
         let ui = cx.default_global::<DesignInspectorUiState>();
         (
-            ui.collapsed_layers.clone(),
             ui.selected_layer_id.clone(),
             ui.hovered_layer_id.clone(),
             ui.pin_mode,
@@ -296,8 +292,8 @@ pub fn render_canvas(
         )
     };
 
-    let flat = flatten_layer_tree(doc, Some(&artboard.id), &collapsed, MAX_INSPECTOR_LAYERS);
-    let rows = &flat.rows;
+    let flat = cached_canvas_layers(doc, &artboard.id, cx);
+    let rows = flat.rows.as_slice();
     let selected_row = selected_layer_id
         .as_deref()
         .and_then(|id| rows.iter().find(|row| row.id == id));
@@ -318,7 +314,7 @@ pub fn render_canvas(
     let preview_h = artboard_bounds.height.clamp(64.0, PREVIEW_MAX_H as f64) as f32;
     let fit = fit_artboard(artboard_bounds, preview_w, preview_h);
 
-    let paint_rows = rows.clone();
+    let paint_flat = Arc::clone(&flat);
     let paint_selected = selected_row.cloned();
     let paint_hovered = hovered_row.cloned();
     let paint_redlines = redline_measurement.clone();
@@ -336,7 +332,7 @@ pub fn render_canvas(
         move |bounds, (origin, fit), window, cx| {
             let origin = (f64::from(origin.x), f64::from(origin.y));
             paint_quad(window, bounds, theme::BG.hsla(), 0.0);
-            for row in &paint_rows {
+            for row in &paint_flat.rows {
                 paint_layer(window, cx, row, &fit, origin);
             }
             if let Some(selected) = &paint_selected {
@@ -384,11 +380,11 @@ pub fn render_canvas(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener({
-                let rows = rows.clone();
+                let flat = Arc::clone(&flat);
                 let artboard_id = hit_artboard_id.clone();
                 move |_, event: &MouseDownEvent, _, cx| {
                     handle_canvas_pointer(
-                        &rows,
+                        &flat.rows,
                         &artboard_id,
                         event.position.x,
                         event.position.y,
@@ -398,10 +394,16 @@ pub fn render_canvas(
             }),
         )
         .on_mouse_move(cx.listener({
-            let rows = rows.clone();
+            let flat = Arc::clone(&flat);
             let artboard_id = hit_artboard_id.clone();
             move |_, event: &MouseMoveEvent, _, cx| {
-                handle_canvas_hover(&rows, &artboard_id, event.position.x, event.position.y, cx);
+                handle_canvas_hover(
+                    &flat.rows,
+                    &artboard_id,
+                    event.position.x,
+                    event.position.y,
+                    cx,
+                );
             }
         }))
         .on_mouse_down_out(cx.listener(|_, _: &MouseDownEvent, _, cx| {

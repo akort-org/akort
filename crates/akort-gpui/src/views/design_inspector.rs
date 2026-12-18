@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, FontWeight, InteractiveElement,
-    IntoElement, ListAlignment, ListState, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, div, list, prelude::FluentBuilder as _, px,
+    IntoElement, ListAlignment, ListOffset, ListState, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, list, prelude::FluentBuilder as _, px,
 };
 
 use crate::components;
@@ -29,9 +29,10 @@ pub use model::{
 };
 pub use state::{
     ArtifactCacheKey, ArtifactFetchState, DesignInspectorUiState, GateFeedbackMode, PendingPin,
-    active_design_artifact, canonical_expected_sha256, ensure_artifact_loaded, reset_ui_state,
-    resolve_inspector_node_id, select_node, sync_selected_node, toggle_layer_collapse,
-    trigger_approve, trigger_revise, trigger_revoke_waiver, trigger_waive,
+    active_design_artifact, cached_canvas_layers, cached_tree_layers, canonical_expected_sha256,
+    ensure_artifact_loaded, reset_ui_state, resolve_inspector_node_id, retry_artifact_fetch,
+    select_node, sync_selected_node, toggle_layer_collapse, trigger_approve, trigger_revise,
+    trigger_revoke_waiver, trigger_waive,
 };
 
 const PIN_INPUT_KEY: &str = "design-inspector-pin-note";
@@ -86,9 +87,19 @@ fn sync_layer_list_state(ui: &mut DesignInspectorUiState, key: String, count: us
         return ui.layer_list_state.clone().expect("layer list state");
     }
     let state = ui.layer_list_state.clone().expect("layer list state");
-    if ui.layer_list_key != key || ui.layer_list_count != count {
+    if ui.layer_list_key != key {
         state.reset(count);
         ui.layer_list_key = key;
+        ui.layer_list_count = count;
+    } else if ui.layer_list_count != count {
+        let top = state.logical_scroll_top();
+        state.splice(0..ui.layer_list_count, count);
+        if count > 0 {
+            state.scroll_to(ListOffset {
+                item_ix: top.item_ix.min(count - 1),
+                offset_in_item: top.offset_in_item,
+            });
+        }
         ui.layer_list_count = count;
     }
     state
@@ -186,10 +197,18 @@ fn section_card() -> gpui::Div {
         .border_color(theme::CARD_EDGE)
 }
 
-fn select_layer_id(weak: &gpui::WeakEntity<DesktopSession>, layer_id: String, cx: &mut App) {
+fn select_layer_row(
+    weak: &gpui::WeakEntity<DesktopSession>,
+    layer_id: String,
+    pin: PendingPin,
+    cx: &mut App,
+) {
     let _ = weak.update(cx, |_, cx| {
         let ui = cx.default_global::<DesignInspectorUiState>();
         ui.selected_layer_id = Some(layer_id.clone());
+        if ui.pin_mode {
+            ui.pending_pin = Some(pin.clone());
+        }
         ui.last_status = None;
         cx.notify();
     });
@@ -273,11 +292,7 @@ fn render_gate_header(
                 }))
         }));
 
-    let state_for_click = gate_state;
     let approve_click_id = node_id.to_owned();
-    let revise_click_id = node_id.to_owned();
-    let waive_click_id = node_id.to_owned();
-    let revoke_click_id = node_id.to_owned();
     let refresh_click_id = node_id.to_owned();
 
     let mut actions = div().flex().flex_row().items_center().gap(px(6.0));
@@ -289,6 +304,7 @@ fn render_gate_header(
             .child(components::icon("rotate-cw", 12.0, theme::MUTED))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 s.refresh_design_gate(&refresh_click_id, cx);
+                retry_artifact_fetch(s, &refresh_click_id, cx);
             })),
     );
     let approve_enabled = !is_waived && artifact.is_some() && gate_state != vr_approved();
@@ -333,8 +349,7 @@ fn render_gate_header(
             components::secondary_button("design-revise", "Revise")
                 .debug_selector(|| "design-revise".to_owned())
                 .h(px(26.0))
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    let _ = s;
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                     let ui = cx.default_global::<DesignInspectorUiState>();
                     ui.feedback_mode = Some(GateFeedbackMode::Revise);
                     ui.last_status = None;
@@ -345,13 +360,11 @@ fn render_gate_header(
             components::secondary_button("design-waive", "Waive")
                 .debug_selector(|| "design-waive".to_owned())
                 .h(px(26.0))
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    let _ = s;
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                     let ui = cx.default_global::<DesignInspectorUiState>();
                     ui.feedback_mode = Some(GateFeedbackMode::Waive);
                     ui.last_status = None;
                     cx.notify();
-                    let _ = &waive_click_id;
                 })),
         );
     }
@@ -362,34 +375,37 @@ fn render_gate_header(
                 .h(px(26.0))
                 .gap(px(4.0))
                 .child(components::icon("rotate-ccw", 12.0, theme::MUTED))
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    let _ = s;
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                     let ui = cx.default_global::<DesignInspectorUiState>();
                     ui.feedback_mode = Some(GateFeedbackMode::RevokeWaiver);
                     ui.last_status = None;
                     cx.notify();
-                    let _ = &revoke_click_id;
                 })),
         );
     }
-    let _ = (state_for_click, revise_click_id);
 
     let feedback_bar = {
-        let ui = cx.default_global::<DesignInspectorUiState>();
-        let mode = ui.feedback_mode;
+        let (mode, mode_changed) = {
+            let ui = cx.default_global::<DesignInspectorUiState>();
+            let mode = ui.feedback_mode;
+            let changed = ui.last_feedback_mode != mode;
+            ui.last_feedback_mode = mode;
+            (mode, changed)
+        };
         match mode {
             None => None,
             Some(mode) => {
-                let input = ensure_design_input(GATE_INPUT_KEY, "Reason or feedback…", false, cx);
-                let _value = input.read(cx).text().to_owned();
                 let (placeholder, action_label) = match mode {
                     GateFeedbackMode::Revise => ("Revise feedback…", "Submit revise"),
                     GateFeedbackMode::Waive => ("Waiver reason…", "Submit waiver"),
                     GateFeedbackMode::RevokeWaiver => ("Revocation reason…", "Revoke waiver"),
                 };
-                input.update(cx, |input, cx| {
-                    input.set_config(TextInputConfig::single_line(placeholder), cx);
-                });
+                let input = ensure_design_input(GATE_INPUT_KEY, placeholder, false, cx);
+                if mode_changed {
+                    input.update(cx, |input, cx| {
+                        input.set_config(TextInputConfig::single_line(placeholder), cx);
+                    });
+                }
                 let submit_node = node_id.to_owned();
                 let submit_input = input.clone();
                 Some(
@@ -579,6 +595,7 @@ fn render_layer_row(
 
     let weak_row = weak.clone();
     let weak_hover = weak.clone();
+    let pin_for_click = state::pending_pin_for_row(row);
     let row = div()
         .id(SharedString::from(format!("design-layer-{row_id}")))
         .flex()
@@ -626,7 +643,7 @@ fn render_layer_row(
             });
         })
         .on_click(move |_: &ClickEvent, _, cx: &mut App| {
-            select_layer_id(&weak_row, row_id.clone(), cx);
+            select_layer_row(&weak_row, row_id.clone(), pin_for_click.clone(), cx);
         });
     row.into_any_element()
 }
@@ -635,31 +652,24 @@ fn render_layer_pane(
     session: &DesktopSession,
     doc: &Arc<DesignDocument>,
     artboard_id: Option<&str>,
-    flat: &FlatLayerList,
+    flat: &Arc<FlatLayerList>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let (collapsed, selected_layer_id, hovered_layer_id) = {
+    let (selected_layer_id, hovered_layer_id) = {
         let ui = cx.default_global::<DesignInspectorUiState>();
-        (
-            ui.collapsed_layers.clone(),
-            ui.selected_layer_id.clone(),
-            ui.hovered_layer_id.clone(),
-        )
+        (ui.selected_layer_id.clone(), ui.hovered_layer_id.clone())
     };
     let list_key = format!(
-        "{}::{}::{:?}",
+        "{}::{}",
         session.active_mission_id,
-        artboard_id.unwrap_or(""),
-        collapsed.iter().collect::<Vec<_>>()
+        artboard_id.unwrap_or("")
     );
-    let _ = &doc;
     let list_state = sync_layer_list_state(
         cx.default_global::<DesignInspectorUiState>(),
         list_key,
         flat.rows.len(),
     );
-    let rows = flat.rows.clone();
     let weak = cx.weak_entity();
     let truncated_flat = flat.truncated;
     let truncated_doc = doc.truncated_layers;
@@ -712,20 +722,20 @@ fn render_layer_pane(
                 )),
         );
     }
-    if rows.is_empty() {
+    if flat.rows.is_empty() {
         pane = pane.child(components::metadata(
             theme::size::CHROME_SMALL + bump,
             "No layers for this artboard.",
         ));
         return pane.into_any_element();
     }
-    let rows_for_list = rows.clone();
+    let flat_for_list = Arc::clone(flat);
     let list = div()
         .flex_1()
         .min_h(px(0.0))
         .child(
             list(list_state, move |ix, _window, _cx| {
-                let Some(row) = rows_for_list.get(ix) else {
+                let Some(row) = flat_for_list.rows.get(ix) else {
                     return div().into_any_element();
                 };
                 let selected = selected_layer_id.as_deref() == Some(row.id.as_str());
@@ -1253,14 +1263,6 @@ fn render_inspector_pane(
         }
     }
 
-    if let Some(flat) = flat
-        && let Some(row) = &held_layer
-        && let Some(target) = flat.rows.iter().find(|candidate| {
-            candidate.id != row.id && candidate.parent_id.as_deref() == Some(row.id.as_str())
-        })
-    {
-        let _ = target;
-    }
     if let Some(row) = held_layer.as_ref().cloned() {
         let ui = cx.default_global::<DesignInspectorUiState>();
         let hovered_id = ui.hovered_layer_id.clone();
@@ -1578,22 +1580,18 @@ pub fn render_design_inspector_body(
             cx.default_global::<DesignInspectorUiState>()
                 .selected_artboard_id = Some(id.clone());
         }
-        let collapsed = cx
-            .default_global::<DesignInspectorUiState>()
-            .collapsed_layers
-            .clone();
         artboard_id.as_deref().map(|artboard_id| {
-            let flat =
-                model::flatten_layer_tree(doc, Some(artboard_id), &collapsed, MAX_INSPECTOR_LAYERS);
-            (flat, artboard_id.to_owned())
+            let tree_flat = cached_tree_layers(doc, artboard_id, cx);
+            let canvas_flat = cached_canvas_layers(doc, artboard_id, cx);
+            (tree_flat, canvas_flat, artboard_id.to_owned())
         })
     });
 
     let header = render_gate_header(session, &node_id, artifact, bump, cx);
 
     let left = match (is_native, loaded_doc.as_ref(), flat_and_artboard.as_ref()) {
-        (true, Some(doc), Some((flat, artboard_id))) => {
-            render_layer_pane(session, doc, Some(artboard_id), flat, bump, cx)
+        (true, Some(doc), Some((tree_flat, _, artboard_id))) => {
+            render_layer_pane(session, doc, Some(artboard_id), tree_flat, bump, cx)
         }
         (true, _, _) => div()
             .flex_none()
@@ -1630,7 +1628,9 @@ pub fn render_design_inspector_body(
     );
     let right = render_inspector_pane(
         loaded_doc.as_ref(),
-        flat_and_artboard.as_ref().map(|(flat, _)| flat),
+        flat_and_artboard
+            .as_ref()
+            .map(|(_, canvas_flat, _)| canvas_flat.as_ref()),
         bump,
         cx,
     );

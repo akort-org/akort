@@ -7,8 +7,8 @@ use akort_client::StoreSnapshot;
 use gpui::{App, Context, Global, ListState, Subscription};
 
 use super::model::{
-    self, Bounds, DesignDocument, FlatLayerRow, LayerKind, MAX_INSPECTOR_ARTIFACT_BYTES,
-    parse_design_document,
+    self, Bounds, DesignDocument, FlatLayerList, FlatLayerRow, LayerKind,
+    MAX_INSPECTOR_ARTIFACT_BYTES, MAX_INSPECTOR_LAYERS, flatten_layer_tree, parse_design_document,
 };
 use super::steer::collect_artifact_bytes;
 use crate::session::DesktopSession;
@@ -83,11 +83,15 @@ pub struct DesignInspectorUiState {
     pub selected_layer_id: Option<String>,
     pub hovered_layer_id: Option<String>,
     pub collapsed_layers: BTreeSet<String>,
+    pub collapsed_revision: u64,
     pub pin_mode: bool,
     pub pending_pin: Option<PendingPin>,
     pub feedback_mode: Option<GateFeedbackMode>,
+    pub last_feedback_mode: Option<GateFeedbackMode>,
     pub fetch_state: ArtifactFetchState,
     pub fetch_generation: u64,
+    pub cached_tree_flat: Option<((u64, String, u64), Arc<FlatLayerList>)>,
+    pub cached_canvas_flat: Option<((u64, String), Arc<FlatLayerList>)>,
     pub layer_list_state: Option<ListState>,
     pub layer_list_key: String,
     pub layer_list_count: usize,
@@ -104,11 +108,15 @@ impl Default for DesignInspectorUiState {
             selected_layer_id: None,
             hovered_layer_id: None,
             collapsed_layers: BTreeSet::new(),
+            collapsed_revision: 0,
             pin_mode: false,
             pending_pin: None,
             feedback_mode: None,
+            last_feedback_mode: None,
             fetch_state: ArtifactFetchState::Idle,
             fetch_generation: 0,
+            cached_tree_flat: None,
+            cached_canvas_flat: None,
             layer_list_state: None,
             layer_list_key: String::new(),
             layer_list_count: 0,
@@ -242,16 +250,16 @@ pub fn ensure_artifact_loaded(
     let expected_sha256 = canonical_expected_sha256(&key.content_digest).to_owned();
     let artifact_id = key.artifact_id.clone();
     let rpc = session.fetch_design_artifact(node_id, &artifact_id, &expected_sha256);
-    let handle = session.rt.spawn(rpc);
+    let handle = session.rt.spawn(async move {
+        let stream = rpc.await.map_err(|error| error.to_string())?;
+        let bytes = collect_artifact_bytes(stream, MAX_INSPECTOR_ARTIFACT_BYTES)
+            .await
+            .map_err(|error| error.to_string())?;
+        parse_design_document(&bytes).map(Arc::new)
+    });
     cx.spawn(async move |this, cx| {
         let result: Result<Arc<DesignDocument>, String> = match handle.await {
-            Ok(Ok(stream)) => {
-                match collect_artifact_bytes(stream, MAX_INSPECTOR_ARTIFACT_BYTES).await {
-                    Ok(bytes) => parse_design_document(&bytes).map(Arc::new),
-                    Err(error) => Err(error.to_string()),
-                }
-            }
-            Ok(Err(error)) => Err(error.to_string()),
+            Ok(parsed) => parsed,
             Err(join) => Err(format!("artifact fetch task failed: {join}")),
         };
         this.update(cx, |_, cx| {
@@ -261,6 +269,79 @@ pub fn ensure_artifact_loaded(
         .ok();
     })
     .detach();
+}
+
+/// Clears a failed artifact fetch for `node_id` and starts a fresh authorized fetch if native.
+pub fn retry_artifact_fetch(
+    session: &DesktopSession,
+    node_id: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    let should_reset = matches!(
+        cx.default_global::<DesignInspectorUiState>().fetch_state,
+        ArtifactFetchState::Error { .. } | ArtifactFetchState::Idle
+    );
+    if should_reset {
+        let ui = cx.default_global::<DesignInspectorUiState>();
+        ui.fetch_generation = ui.fetch_generation.wrapping_add(1);
+        ui.fetch_state = ArtifactFetchState::Idle;
+        ui.cached_tree_flat = None;
+        ui.cached_canvas_flat = None;
+    }
+    if let Some(artifact) = active_design_artifact(session, node_id).cloned() {
+        ensure_artifact_loaded(session, node_id, &artifact, cx);
+    }
+}
+
+/// Cached flat layer rows for the virtualized tree pane, respecting `collapsed_layers`.
+pub fn cached_tree_layers(
+    doc: &DesignDocument,
+    artboard_id: &str,
+    cx: &mut App,
+) -> Arc<FlatLayerList> {
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    let cache_key = (
+        ui.fetch_generation,
+        artboard_id.to_owned(),
+        ui.collapsed_revision,
+    );
+    if let Some((existing_key, flat)) = &ui.cached_tree_flat
+        && *existing_key == cache_key
+    {
+        return Arc::clone(flat);
+    }
+    let flat = Arc::new(flatten_layer_tree(
+        doc,
+        Some(artboard_id),
+        &ui.collapsed_layers,
+        MAX_INSPECTOR_LAYERS,
+    ));
+    ui.cached_tree_flat = Some((cache_key, Arc::clone(&flat)));
+    flat
+}
+
+/// Cached flat layer rows for the canvas preview and hit-testing: never affected by tree collapse.
+pub fn cached_canvas_layers(
+    doc: &DesignDocument,
+    artboard_id: &str,
+    cx: &mut App,
+) -> Arc<FlatLayerList> {
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    let cache_key = (ui.fetch_generation, artboard_id.to_owned());
+    if let Some((existing_key, flat)) = &ui.cached_canvas_flat
+        && *existing_key == cache_key
+    {
+        return Arc::clone(flat);
+    }
+    let empty = BTreeSet::new();
+    let flat = Arc::new(flatten_layer_tree(
+        doc,
+        Some(artboard_id),
+        &empty,
+        MAX_INSPECTOR_LAYERS,
+    ));
+    ui.cached_canvas_flat = Some((cache_key, Arc::clone(&flat)));
+    flat
 }
 
 fn apply_fetch_outcome(
@@ -285,6 +366,8 @@ fn apply_fetch_outcome(
             ui.selected_layer_id = None;
             ui.hovered_layer_id = None;
             ui.fetch_state = ArtifactFetchState::Loaded { key, doc };
+            ui.cached_tree_flat = None;
+            ui.cached_canvas_flat = None;
             ui.layer_list_state = None;
             ui.layer_list_key.clear();
             ui.layer_list_count = 0;
@@ -395,11 +478,15 @@ fn reset_node_fields(ui: &mut DesignInspectorUiState) {
     ui.selected_layer_id = None;
     ui.hovered_layer_id = None;
     ui.collapsed_layers.clear();
+    ui.collapsed_revision = ui.collapsed_revision.wrapping_add(1);
     ui.pin_mode = false;
     ui.pending_pin = None;
     ui.feedback_mode = None;
+    ui.last_feedback_mode = None;
     ui.fetch_state = ArtifactFetchState::Idle;
     ui.fetch_generation = ui.fetch_generation.wrapping_add(1);
+    ui.cached_tree_flat = None;
+    ui.cached_canvas_flat = None;
     ui.layer_list_state = None;
     ui.layer_list_key.clear();
     ui.layer_list_count = 0;
@@ -426,8 +513,13 @@ pub fn sync_selected_node(
         .selected_node_id
         .clone();
     let resolved = resolve_inspector_node_id(session, current.as_deref());
-    let ui = cx.default_global::<DesignInspectorUiState>();
-    if ui.selected_node_id != resolved {
+    let changed = cx
+        .default_global::<DesignInspectorUiState>()
+        .selected_node_id
+        != resolved;
+    if changed {
+        text_input::prune_text_inputs(DESIGN_INPUT_PREFIX, None, cx);
+        let ui = cx.default_global::<DesignInspectorUiState>();
         ui.selected_node_id = resolved.clone();
         reset_node_fields(ui);
     }
@@ -439,9 +531,8 @@ pub fn toggle_layer_collapse_raw(layer_id: &str, cx: &mut App) -> bool {
     if !ui.collapsed_layers.remove(layer_id) {
         ui.collapsed_layers.insert(layer_id.to_owned());
     }
-    ui.layer_list_state = None;
-    ui.layer_list_key.clear();
-    ui.layer_list_count = 0;
+    ui.collapsed_revision = ui.collapsed_revision.wrapping_add(1);
+    ui.cached_tree_flat = None;
     true
 }
 

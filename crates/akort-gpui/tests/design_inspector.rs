@@ -30,8 +30,9 @@ use akort_gpui::views::design_inspector::tokens::{
 };
 use akort_gpui::views::design_inspector::{
     ArtifactCacheKey, ArtifactFetchState, Bounds, DesignDocument, DesignInspectorUiState, FigRef,
-    GateFeedbackMode, LayerKind, PendingPin, Tokens, ensure_artifact_loaded, reset_ui_state,
-    toggle_layer_collapse, trigger_approve, trigger_revise, trigger_revoke_waiver, trigger_waive,
+    GateFeedbackMode, LayerKind, PendingPin, Tokens, cached_canvas_layers, cached_tree_layers,
+    ensure_artifact_loaded, reset_ui_state, retry_artifact_fetch, toggle_layer_collapse,
+    trigger_approve, trigger_revise, trigger_revoke_waiver, trigger_waive,
 };
 use akort_gpui::views::details::{open_design_inspector, render_details};
 use gpui::{
@@ -1606,5 +1607,100 @@ fn headless_render_waived_gate_shows_revoke_waiver_action(cx: &mut TestAppContex
     draw_host(&host, vcx);
     assert!(vcx.debug_bounds("design-gate-submit").is_some());
     assert!(vcx.debug_bounds("design-gate-cancel").is_some());
+    store.close();
+}
+
+#[gpui::test]
+fn collapsing_layer_tree_leaves_canvas_preview_rows_unchanged(cx: &mut TestAppContext) {
+    let (_rt, session, store, _controls) = boot_session(cx);
+    let doc = loaded_design_doc();
+    let before_canvas = session.update(cx, |_, cx| {
+        reset_ui_state(cx);
+        let tree_before = cached_tree_layers(&doc, "home", cx);
+        let canvas_before = cached_canvas_layers(&doc, "home", cx);
+        assert!(tree_before.rows.iter().any(|r| r.id == "title"));
+        assert!(canvas_before.rows.iter().any(|r| r.id == "title"));
+
+        toggle_layer_collapse("card", cx);
+        let tree_after = cached_tree_layers(&doc, "home", cx);
+        let canvas_after = cached_canvas_layers(&doc, "home", cx);
+        assert!(
+            !tree_after.rows.iter().any(|r| r.id == "title"),
+            "collapsing parent hides descendants in the layer tree"
+        );
+        assert_eq!(
+            canvas_after.rows, canvas_before.rows,
+            "collapsing a layer tree node must never hide layers from the canvas preview"
+        );
+        assert!(
+            Arc::ptr_eq(&canvas_before, &canvas_after),
+            "canvas layer cache stays shared across tree collapse toggles"
+        );
+        // Second read of tree layers hits the Arc cache without re-flattening.
+        let tree_again = cached_tree_layers(&doc, "home", cx);
+        assert!(Arc::ptr_eq(&tree_after, &tree_again));
+        canvas_after
+    });
+    assert!(before_canvas.rows.iter().any(|r| r.id == "chip"));
+    store.close();
+}
+
+#[gpui::test]
+fn retry_artifact_fetch_recovers_from_failed_fetch(cx: &mut TestAppContext) {
+    let (rt, session, store, intercept, _mission_id) = fetch_session(cx);
+    let raw = digest('f');
+    let artifact = design_artifact(
+        NODE_MAP_VIEW,
+        v1::design_artifact::Source::Path("ui/map.akort.design.json".to_owned()),
+        format!("sha256:{raw}"),
+    );
+    session.update(cx, |s, cx| {
+        reset_ui_state(cx);
+        s.snapshot = Arc::new(snapshot_with_gate(
+            &s.snapshot,
+            NODE_MAP_VIEW,
+            gate_with(
+                NODE_MAP_VIEW,
+                Some(artifact.clone()),
+                DesignGateState::Pending,
+            ),
+        ));
+    });
+    intercept.respond(ArtifactReply::Error(ClientError::Transport(
+        "transient".to_owned(),
+    )));
+    session.update(cx, |s, cx| {
+        ensure_artifact_loaded(s, NODE_MAP_VIEW, &artifact, cx);
+    });
+    drive_fetch(&rt, cx, &session);
+    session.read_with(cx, |_, app| {
+        assert!(matches!(
+            app.try_global::<DesignInspectorUiState>()
+                .expect("ui state")
+                .fetch_state,
+            ArtifactFetchState::Error { .. }
+        ));
+    });
+
+    let bytes = sample_design_json(false);
+    intercept.respond(ArtifactReply::Chunks(vec![chunk(
+        0,
+        &bytes,
+        bytes.len() as u64,
+        true,
+    )]));
+    session.update(cx, |s, cx| {
+        retry_artifact_fetch(s, NODE_MAP_VIEW, cx);
+    });
+    drive_fetch(&rt, cx, &session);
+    assert_eq!(intercept.requests().len(), 2);
+    session.read_with(cx, |_, app| {
+        assert!(matches!(
+            app.try_global::<DesignInspectorUiState>()
+                .expect("ui state")
+                .fetch_state,
+            ArtifactFetchState::Loaded { .. }
+        ));
+    });
     store.close();
 }

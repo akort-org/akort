@@ -484,7 +484,13 @@ fn glyph(c: char) -> &'static [u8; 7] {
         return &table[i];
     }
     match c {
-        '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => &BLANK,
+        '\u{2000}'..='\u{200D}'
+        | '\u{202F}'
+        | '\u{205F}'
+        | '\u{3000}'
+        | '\u{FE0E}'
+        | '\u{FE0F}'
+        | '\u{FEFF}' => &BLANK,
         'Ș' => &[0x0F, 0x10, 0x0E, 0x01, 0x1E, 0x00, 0x04],
         'ș' => &[0x00, 0x0E, 0x10, 0x0E, 0x01, 0x1E, 0x04],
         'Ț' => &[0x1F, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
@@ -843,6 +849,10 @@ mod tests {
 
     #[test]
     fn non_ascii_strings_emit_distinct_non_tofu_paths() {
+        assert_eq!(
+            count_visible_segments("\u{200B}\u{FE0F}\u{FEFF}", at(0.0, 0.0), 10.0, ALL),
+            0
+        );
         let strings = [
             "Café — €12",
             "Türkçe: ğüşöçıİ",
