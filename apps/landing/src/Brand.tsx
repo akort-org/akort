@@ -1,25 +1,25 @@
-import type { SVGProps } from "react";
+/// <reference types="vite/client" />
+import type { ImgHTMLAttributes } from "react";
+import markAccentUrl from "../../../brand/mark-accent.svg";
 
-interface MarkProps extends Omit<SVGProps<SVGSVGElement>, "viewBox"> {
+interface MarkProps extends Omit<ImgHTMLAttributes<HTMLImageElement>, "src" | "alt" | "width" | "height"> {
   size?: number;
   decorative?: boolean;
+  label?: string;
 }
 
-export function PinBlockMark({ size = 24, decorative = true, className, ...rest }: MarkProps) {
+export function PinBlockMark({ size = 24, decorative = true, label = "Akort", className, ...rest }: MarkProps) {
   return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      viewBox="0 0 64 64"
+    <img
+      src={markAccentUrl}
       width={size}
       height={size}
-      className={className}
+      alt={decorative ? "" : label}
       aria-hidden={decorative ? "true" : undefined}
-      focusable="false"
+      decoding="async"
+      draggable={false}
+      className={className}
       {...rest}
-    >
-      <path fill="#F4F4F5" d="M32 8H56V32H44V20H20V24H9.373A24 24 0 0 1 32 8Z" />
-      <path fill="#F4F4F5" d="M32 56H8V32H20V44H44V40H54.627A24 24 0 0 1 32 56Z" />
-      <path fill="#E5A93B" d="M28 28H36V36H28Z" />
-    </svg>
+    />
   );
 }
