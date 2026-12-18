@@ -26,6 +26,8 @@ const MCP_HMAC_KEY_FILE: &str = "mcp.hmac.key";
 #[cfg(unix)]
 const SHIM_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(unix)]
+const BOOT_SHIM_REAP_BUDGET: Duration = Duration::from_secs(10);
+#[cfg(unix)]
 const OPERATOR_STOP_SHIM_BUDGET: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const SHIM_SWEEP_CONCURRENCY: usize = 8;
@@ -436,6 +438,7 @@ struct ShimReapSummary {
     reaped: usize,
     unlinked_stale: usize,
     failed: usize,
+    timed_out: bool,
 }
 
 #[cfg(unix)]
@@ -451,6 +454,7 @@ enum ReapOutcome {
 async fn reap_orphan_shims_with(
     state_dir: &std::path::Path,
     preserved: &std::collections::BTreeSet<akort_shim::ShimId>,
+    total_budget: Duration,
     rpc_timeout: Duration,
 ) -> ShimReapSummary {
     let shims_dir = state_dir.join(akort_shim::SHIMS_DIR);
@@ -461,6 +465,7 @@ async fn reap_orphan_shims_with(
             return ShimReapSummary::default();
         }
     };
+    let deadline = tokio::time::Instant::now() + total_budget;
     let mut summary = ShimReapSummary::default();
     let sem = Arc::new(tokio::sync::Semaphore::new(SHIM_SWEEP_CONCURRENCY));
     let mut tasks = tokio::task::JoinSet::new();
@@ -481,26 +486,43 @@ async fn reap_orphan_shims_with(
             }
             Some(true) => {}
         }
-        let Ok(permit) = sem.clone().acquire_owned().await else {
-            break;
+        let permit = match tokio::time::timeout_at(deadline, sem.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => break,
+            Err(_) => {
+                summary.timed_out = true;
+                break;
+            }
         };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            summary.timed_out = true;
+            break;
+        }
+        let inspect_timeout = remaining.min(rpc_timeout);
         tasks.spawn(async move {
             let _permit = permit;
-            match shim_inspect_bounded(&socket, rpc_timeout).await {
+            match shim_inspect_bounded(&socket, inspect_timeout).await {
                 Ok(status) if status.mode == akort_shim::StdioMode::Inherit => {
                     ReapOutcome::SkippedInherit
                 }
-                Ok(_) => match shim_admin_shutdown_bounded(&socket, rpc_timeout).await {
-                    Ok(()) => ReapOutcome::Reaped,
-                    Err(ShimCallError::Stale) => {
-                        let _ = std::fs::remove_file(&socket);
-                        ReapOutcome::UnlinkedStale
+                Ok(_) => {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return ReapOutcome::Failed;
                     }
-                    Err(error) => {
-                        tracing::warn!(socket = %socket.display(), ?error, "orphan Pipe shim shutdown failed");
-                        ReapOutcome::Failed
+                    match shim_admin_shutdown_bounded(&socket, remaining.min(rpc_timeout)).await {
+                        Ok(()) => ReapOutcome::Reaped,
+                        Err(ShimCallError::Stale) => {
+                            let _ = std::fs::remove_file(&socket);
+                            ReapOutcome::UnlinkedStale
+                        }
+                        Err(error) => {
+                            tracing::warn!(socket = %socket.display(), ?error, "orphan Pipe shim shutdown failed");
+                            ReapOutcome::Failed
+                        }
                     }
-                },
+                }
                 Err(ShimCallError::Stale) => {
                     let _ = std::fs::remove_file(&socket);
                     ReapOutcome::UnlinkedStale
@@ -512,13 +534,30 @@ async fn reap_orphan_shims_with(
             }
         });
     }
-    while let Some(joined) = tasks.join_next().await {
-        match joined {
-            Ok(ReapOutcome::SkippedInherit) => summary.skipped_inherit += 1,
-            Ok(ReapOutcome::Reaped) => summary.reaped += 1,
-            Ok(ReapOutcome::UnlinkedStale) => summary.unlinked_stale += 1,
-            Ok(ReapOutcome::Failed) | Err(_) => summary.failed += 1,
+    let drain = async {
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(ReapOutcome::SkippedInherit) => summary.skipped_inherit += 1,
+                Ok(ReapOutcome::Reaped) => summary.reaped += 1,
+                Ok(ReapOutcome::UnlinkedStale) => summary.unlinked_stale += 1,
+                Ok(ReapOutcome::Failed) | Err(_) => summary.failed += 1,
+            }
         }
+    };
+    if tokio::time::timeout_at(deadline, drain).await.is_err() {
+        tasks.abort_all();
+        summary.timed_out = true;
+    }
+    if summary.timed_out {
+        tracing::warn!(
+            preserved = summary.preserved,
+            skipped_inherit = summary.skipped_inherit,
+            reaped = summary.reaped,
+            unlinked_stale = summary.unlinked_stale,
+            failed = summary.failed,
+            budget_secs = total_budget.as_secs(),
+            "boot orphan shim reap exceeded its time budget"
+        );
     }
     summary
 }
@@ -541,7 +580,13 @@ async fn reap_orphan_shims_on_boot(
             )
         })?;
     let preserved = preserved_shim_ids(&handles);
-    Ok(reap_orphan_shims_with(state_dir, &preserved, SHIM_RPC_TIMEOUT).await)
+    Ok(reap_orphan_shims_with(
+        state_dir,
+        &preserved,
+        BOOT_SHIM_REAP_BUDGET,
+        SHIM_RPC_TIMEOUT,
+    )
+    .await)
 }
 
 #[cfg(unix)]
@@ -704,6 +749,7 @@ async fn drain_boot_failure(
     agent_sockets: &akort_daemon::harness::agent_sockets::AgentSockets,
     mcp_gateway: &akort_daemon::mcp::McpGateway,
     mcp_drain_consumer: akort_daemon::harness::McpDrainConsumer,
+    turn_ledger: &akort_daemon::harness::settle::TurnLedger,
     mesh_sweep: tokio::task::JoinHandle<()>,
 ) {
     let now = tokio::time::Instant::now();
@@ -720,6 +766,7 @@ async fn drain_boot_failure(
         .shutdown(tokio::time::Instant::now() + POOL_SHUTDOWN)
         .await;
     mcp_drain_consumer.stop().await;
+    turn_ledger.flush_durably().await;
     daemon.shutdown();
     let _ = mesh_sweep.await;
 }
@@ -2192,6 +2239,7 @@ async fn run(
             shims_reaped = shim_reap.reaped,
             shims_unlinked_stale = shim_reap.unlinked_stale,
             shims_failed = shim_reap.failed,
+            shims_timed_out = shim_reap.timed_out,
             "boot reconciliation"
         );
         #[cfg(not(unix))]
@@ -2216,13 +2264,13 @@ async fn run(
         Ok(mode2) => mode2,
         Err(message) => {
             drop(sockets);
-            turn_ledger.flush_durably().await;
             drain_boot_failure(
                 &daemon,
                 &hibernator,
                 &agent_sockets,
                 &mcp_gateway,
                 mcp_drain_consumer,
+                &turn_ledger,
                 mesh_sweep,
             )
             .await;
@@ -2995,12 +3043,14 @@ mod tests {
         );
         assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
 
+        let turn_ledger = akort_daemon::harness::settle::TurnLedger::new(daemon.clone());
         drain_boot_failure(
             &daemon,
             &hibernator,
             &agent_sockets,
             &gateway,
             drain_consumer,
+            &turn_ledger,
             mesh_sweep,
         )
         .await;
@@ -4528,7 +4578,13 @@ mod tests {
         }));
 
         let started = tokio::time::Instant::now();
-        let summary = reap_orphan_shims_with(&root, &preserved, Duration::from_millis(150)).await;
+        let summary = reap_orphan_shims_with(
+            &root,
+            &preserved,
+            Duration::from_secs(2),
+            Duration::from_millis(150),
+        )
+        .await;
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "bounded timeout prevents wedged shim from hanging boot"
@@ -4541,6 +4597,7 @@ mod tests {
                 reaped: 2,
                 unlinked_stale: 1,
                 failed: 1,
+                timed_out: false,
             }
         );
         assert_eq!(preserved_hits.load(Ordering::SeqCst), 0);
@@ -4550,6 +4607,47 @@ mod tests {
 
         pipe_task.await.unwrap();
         eof_task.await.unwrap();
+        for task in bg_tasks {
+            task.abort();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn boot_orphan_reaper_enforces_total_time_budget_across_many_wedged_shims() {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let root = PathBuf::from(format!("/tmp/akb-{}", &id[24..]));
+        let shims_dir = root.join(akort_shim::SHIMS_DIR);
+        std::fs::create_dir_all(&shims_dir).unwrap();
+
+        let mut bg_tasks = Vec::new();
+        for _ in 0..(SHIM_SWEEP_CONCURRENCY + 2) {
+            let sid = akort_shim::ShimId::new();
+            let sock = akort_shim::socket_path(&root, &sid).unwrap();
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            bg_tasks.push(tokio::spawn(async move {
+                let Ok((_held, _)) = listener.accept().await else {
+                    return;
+                };
+                std::future::pending::<()>().await;
+            }));
+        }
+
+        let started = tokio::time::Instant::now();
+        let summary = reap_orphan_shims_with(
+            &root,
+            &std::collections::BTreeSet::new(),
+            Duration::from_millis(120),
+            Duration::from_millis(500),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "total budget bounds N wedged sockets instead of waiting N/concurrency * rpc_timeout"
+        );
+        assert!(summary.timed_out);
+
         for task in bg_tasks {
             task.abort();
         }
