@@ -506,6 +506,9 @@ pub(crate) fn install_pin(
     };
     tx.put(pin.clone());
     if previous.is_none() {
+        if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+            meta.awaiting_repin = false;
+        }
         crate::mission::continue_pending_sends(
             tx,
             agent_id,
@@ -1029,6 +1032,34 @@ pub(crate) fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -
                         existing_pin.and_then(|pin| pin.r#ref),
                     ));
                 }
+            }
+            // Complete an unpinned resume like pin_initial_route so a waiting Send is not blocked or closed by handoff restart.
+            let awaiting_repin = existing_pin.is_none()
+                && context_policy != ContextPolicy::Fresh
+                && tx
+                    .internal_ref()
+                    .agents
+                    .get(&request.agent_id)
+                    .is_some_and(|meta| meta.awaiting_repin);
+            if awaiting_repin {
+                if restart_open || (apply_timing == RouteApplyTiming::Immediate && !turn_settled) {
+                    return Err(issue(IssueCode::OwnershipUncertain));
+                }
+                let next = install_pin(
+                    tx,
+                    &request.agent_id,
+                    target_route,
+                    &account_key,
+                    RouteEventKind::ManualSwitch,
+                    None,
+                    "manual_switch",
+                )?;
+                if mode == RouteExecutionMode::RemoteInferenceLocalExecution {
+                    crate::remote::enqueue_slot_reservation(tx, &request.agent_id, &next);
+                }
+                supersede_pending_route(tx, &request.agent_id, &next)?;
+                tx.wake_outbox();
+                return Ok(Accepted::completed(next.generation, next.r#ref));
             }
             use crate::handoff::Source;
             let released = existing_pin
