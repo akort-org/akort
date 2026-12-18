@@ -3070,8 +3070,7 @@ class AkortMobileViewModel(
             client.refreshSnapshot()
             val missions = client.fetchMissions()
             val firstMission = missions.firstOrNull()
-            val initialTreeMissionId = desiredMissionTreeId?.takeIf { id -> missions.any { it.id == id } } ?: firstMission?.id
-            val bootstrapTreeGen = missionTreeMutex.withLock {
+            val (bootstrapTreeGen, bootstrapTreeMissionId) = missionTreeMutex.withLock {
                 val currentDesired = desiredMissionTreeId
                 val targetId = currentDesired?.takeIf { id -> missions.any { it.id == id } } ?: firstMission?.id
                 val gen = if (currentDesired == null) {
@@ -3087,7 +3086,7 @@ class AkortMobileViewModel(
                 } else if (targetId == null) {
                     openedMissionTreeId = null
                 }
-                gen
+                gen to targetId
             }
             if (firstMission != null) {
                 client.openThreadTranscript(firstMission.rootThreadId)
@@ -3107,7 +3106,7 @@ class AkortMobileViewModel(
             }
             val batch = client.fetchRecoveryBatch()
             val leads = batch?.let { listAllRecoveryLeads(it.recoveryId) }.orEmpty()
-            val tree = initialTreeMissionId?.let { client.fetchTreeNodes(it) }.orEmpty()
+            val tree = bootstrapTreeMissionId?.let { client.fetchTreeNodes(it) }.orEmpty()
             val rootMessages = firstMission?.let { mapOf(it.rootThreadId to client.fetchThreadMessages(it.rootThreadId)) }.orEmpty()
             val pendingOutbox = client.fetchPendingOutbox()
             val accountSources = client.refreshAccountSources()
@@ -3165,7 +3164,13 @@ class AkortMobileViewModel(
             if (batch != null) {
                 applyConfirmedRecoveryBatch(batch)
             }
-            flushPendingPushToken()
+            try {
+                flushPendingPushToken()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                reportBridgeError(error)
+            }
 
             val projectId = firstMission?.project ?: return
             try {

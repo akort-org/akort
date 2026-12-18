@@ -202,13 +202,16 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(incoming: Intent?) {
         if (incoming == null) return
-        val pushToken = incoming.getStringExtra(EXTRA_PUSH_TOKEN)?.trim()
-        if (!pushToken.isNullOrEmpty()) {
-            val privacy = when (incoming.getStringExtra(EXTRA_PUSH_PRIVACY)?.lowercase()) {
-                "typed" -> PushPrivacy.Typed
-                else -> PushPrivacy.Generic
+        val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable) {
+            val pushToken = incoming.getStringExtra(EXTRA_PUSH_TOKEN)?.trim()
+            if (!pushToken.isNullOrEmpty()) {
+                val privacy = when (incoming.getStringExtra(EXTRA_PUSH_PRIVACY)?.lowercase()) {
+                    "typed" -> PushPrivacy.Typed
+                    else -> PushPrivacy.Generic
+                }
+                AkortPushTokenBridge.onTokenReceived(pushToken, privacy)
             }
-            AkortPushTokenBridge.onTokenReceived(pushToken, privacy)
         }
         if (incoming.action == Intent.ACTION_VIEW && incoming.data?.scheme.equals("akort", ignoreCase = true)) {
             incoming.dataString?.let { url -> viewModel.handleDeepLink(url) }
