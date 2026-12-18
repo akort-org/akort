@@ -375,9 +375,10 @@ fn push_bounded_sections(
 fn shared_protocol_rules() -> &'static str {
     "Use only authorized akort.* MCP tools exposed for your role; never attempt direct host sockets or out-of-scope mutations.\n\
      Stay strictly inside your mission, assigned lane, and granted file locks.\n\
-     Bind stage evidence to concrete verification artifacts matching current head_sha and evidence_revision.\n\
+     Bind stage evidence to each check's expected_kind (e.g. plan_nodes ref for plan_nodes transition checks, verification artifact for verification checks), or waive with waive_reason when authorized.\n\
      When a tool returns spilled=true, inspect the preview first and read chunks only when needed.\n\
-     Never claim completion while required stage checks, blocking findings, or untriaged obligations remain."
+     On akort.implement, ALWAYS omit wave_id unless you explicitly opened a wave with akort.wave_manage(open) in this session — never pass a lane or node id as wave_id.\n\
+     Never bypass server gates in prose; invoke akort.lane_complete(mark_done) as the server-enforced gate check (even when async children or verification attempts are newly queued), and whenever the server returns a stage_check_unmet nudge with next_step.recommended_tool=akort.stage_update, immediately call akort.stage_update with next_step.recommended_args (or waive_reason) and retry akort.lane_complete(mark_done) in the same turn."
 }
 
 fn role_contract_rules(role: CanonicalRole) -> &'static str {
