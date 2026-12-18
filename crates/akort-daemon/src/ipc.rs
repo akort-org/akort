@@ -813,6 +813,8 @@ impl<L, T> tokio_stream::Stream for AcceptStream<L, T> {
 #[cfg(windows)]
 pub use self::named_pipe::{NamedPipeIncoming, NamedPipeIo, NamedPipeListener};
 #[cfg(windows)]
+pub(crate) use self::win::create_pipe_instance;
+#[cfg(windows)]
 pub use self::win::current_user_sid;
 
 /// Minimal Win32 FFI wrappers; each `unsafe` is scoped to one call with its own SAFETY note.
@@ -983,7 +985,7 @@ mod win {
 
     /// One pipe instance restricted to `sddl`, local clients only.
     #[allow(unsafe_code)]
-    pub(super) fn create_pipe_instance(
+    pub(crate) fn create_pipe_instance(
         name: &str,
         sddl: &str,
         first: bool,

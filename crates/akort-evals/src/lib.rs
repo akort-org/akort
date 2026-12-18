@@ -20,7 +20,7 @@ use akort_daemon::mcp::{
 };
 
 pub const ADAPTERS: [&str; 5] = ["claude", "codex", "opencode", "antigravity", "local-v1"];
-pub const EXPECTED_COUNTS: [usize; 11] = [19, 18, 23, 10, 10, 11, 7, 11, 9, 10, 7];
+pub const EXPECTED_COUNTS: [usize; 11] = [20, 19, 24, 11, 11, 11, 8, 12, 9, 11, 7];
 
 pub const fn is_coordinator(role: CanonicalRole) -> bool {
     matches!(

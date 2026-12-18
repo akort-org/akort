@@ -1027,19 +1027,16 @@ async fn browser_reads_and_tools_deny_cross_mission_agents_before_the_stub() {
     };
 
     let coordinator = Agent::mint(&live.daemon, ids::AGENT_COORDINATOR, "coordinator").await;
-    assert_code(
-        live.browser(&coordinator.caller)
-            .list_tab_bindings(bindings())
-            .await,
-        Code::Unimplemented,
-        "a same-mission agent reaches the ListTabBindings stub",
-    );
+    live.browser(&coordinator.caller)
+        .list_tab_bindings(bindings())
+        .await
+        .expect("a same-mission agent lists its mission's tab bindings");
     assert_code(
         live.browser(&coordinator.caller)
             .invoke_browser_tool(tool())
             .await,
-        Code::Unimplemented,
-        "a same-mission agent reaches the InvokeBrowserTool stub",
+        Code::InvalidArgument,
+        "a same-mission agent reaches the InvokeBrowserTool handler",
     );
 
     let foreign = Agent::mint(&live.daemon, SR_ROOT, "coordinator").await;

@@ -394,7 +394,7 @@ impl std::fmt::Debug for LaunchSpec {
     }
 }
 
-/// `text` with every agent bearer replaced by `[redacted]`, for any sink that may carry child output.
+/// `text` with every agent or bridge bearer replaced by `[redacted]`, for any sink that may carry child output.
 pub fn redact_bearers(text: &str) -> std::borrow::Cow<'_, str> {
     let mut spans = bearer_spans(text).peekable();
     if spans.peek().is_none() {
@@ -411,18 +411,34 @@ pub fn redact_bearers(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Whether `c` can continue an agent bearer; the prefix itself is made only of such chars.
+/// Whether `c` can continue an agent or bridge bearer; both prefixes are made only of such chars.
 pub fn is_bearer_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == ':'
 }
 
-/// Byte ranges of every agent bearer in `text`, prefix included, in order and non-overlapping.
+/// Byte ranges of every agent or bridge bearer in `text`, prefix included, in order and non-overlapping.
 pub fn bearer_spans(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-    let prefix = crate::authz::AGENT_TOKEN_PREFIX;
+    let prefixes = [
+        crate::authz::AGENT_TOKEN_PREFIX,
+        crate::authz::BRIDGE_TOKEN_PREFIX,
+    ];
     let mut from = 0;
+    // Next match per prefix; `None` once a prefix is exhausted, so each prefix is scanned once overall.
+    let mut next = prefixes.map(|prefix| text.find(prefix));
     std::iter::from_fn(move || {
-        let start = from + text[from..].find(prefix)?;
-        let token = start + prefix.len();
+        for (slot, prefix) in next.iter_mut().zip(prefixes) {
+            if let Some(at) = *slot
+                && at < from
+            {
+                *slot = text[from..].find(prefix).map(|found| from + found);
+            }
+        }
+        let (start, prefix_len) = next
+            .iter()
+            .zip(prefixes)
+            .filter_map(|(at, prefix)| at.map(|at| (at, prefix.len())))
+            .min_by_key(|(at, _)| *at)?;
+        let token = start + prefix_len;
         let end = text[token..]
             .find(|c: char| !is_bearer_char(c))
             .map_or(text.len(), |end| token + end);
@@ -1460,6 +1476,7 @@ mod tests {
     use CapabilitySupport::{Supported, Unavailable};
 
     const BEARER: &str = "akort-agent:0198b1c0-7c2e-7a40-9d11-2a3b4c5d6e7f:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const BRIDGE: &str = "akort-bridge:0198b1c0-8d3f-7b51-ae22-3b4c5d6e7f80:ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
 
     #[test]
     fn launch_spec_debug_never_prints_env_values() {
@@ -1487,6 +1504,61 @@ mod tests {
         );
         assert_eq!(redact_bearers("plain output"), "plain output");
         assert!(!redact_bearers(&format!("{{\"token\":\"{BEARER}\"}}")).contains("0198b1c0"));
+    }
+
+    #[test]
+    fn redact_bearers_masks_agent_and_bridge_tokens_in_any_order() {
+        for line in [
+            format!("bridge {BRIDGE} end"),
+            format!("agent {BEARER} end"),
+            format!("mixed {BRIDGE} then {BEARER} end"),
+            format!("mixed {BEARER} then {BRIDGE} end"),
+        ] {
+            let redacted = redact_bearers(&line);
+            assert!(
+                !redacted.contains("0198b1c0")
+                    && !redacted.contains("ffeeddcc")
+                    && !redacted.contains("akort-agent:")
+                    && !redacted.contains("akort-bridge:"),
+                "{line}: {redacted}"
+            );
+        }
+        assert_eq!(
+            redact_bearers(&format!("mixed {BRIDGE} then {BEARER} end")),
+            "mixed [redacted] then [redacted] end"
+        );
+        assert_eq!(
+            redact_bearers(&format!("mixed {BEARER} then {BRIDGE} end")),
+            "mixed [redacted] then [redacted] end"
+        );
+        let spans: Vec<_> = bearer_spans(&format!("{BRIDGE} x {BEARER}"))
+            .map(|span| span.len())
+            .collect();
+        assert_eq!(spans, [BRIDGE.len(), BEARER.len()]);
+    }
+
+    #[test]
+    fn bearer_spans_scan_many_single_prefix_tokens_linearly() {
+        const COUNT: usize = 20_000;
+        let line = format!("{BEARER} ").repeat(COUNT);
+        let started = std::time::Instant::now();
+        let spans: Vec<_> = bearer_spans(&line).collect();
+        let elapsed = started.elapsed();
+        assert_eq!(spans.len(), COUNT);
+        let stride = BEARER.len() + 1;
+        for (index, span) in spans.iter().enumerate() {
+            assert_eq!(*span, index * stride..index * stride + BEARER.len());
+        }
+        // Rescanning the absent bridge prefix per token is quadratic (seconds at this size).
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "{elapsed:?}"
+        );
+        let mixed = format!("{BRIDGE} {BEARER} {BRIDGE} ").repeat(3);
+        let lens: Vec<_> = bearer_spans(&mixed).map(|span| span.len()).collect();
+        assert_eq!(lens, [BRIDGE.len(), BEARER.len(), BRIDGE.len()].repeat(3));
+        let ordered: Vec<_> = bearer_spans(&mixed).collect();
+        assert!(ordered.windows(2).all(|w| w[0].end < w[1].start));
     }
 
     fn key(account: &str) -> SessionKey {

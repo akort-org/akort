@@ -1153,10 +1153,12 @@ mod narrowing_tests {
                 role.as_str()
             );
             let granted = project_tools_for_role(role, &surface(Some(&every_capability)));
-            let ungated = baseline.iter().filter(|tool| tool.name != "akort.docs");
+            let ungated = baseline
+                .iter()
+                .filter(|tool| !matches!(tool.name.as_str(), "akort.docs" | "akort.browser"));
             assert!(
                 granted.iter().eq(ungated),
-                "{} keeps everything but the capability-less docs tool",
+                "{} keeps everything but the capability-less docs/browser tools",
                 role.as_str()
             );
         }
@@ -1180,7 +1182,7 @@ mod narrowing_tests {
                             cap.name()
                         ),
                         None => assert!(
-                            tool == McpTool::Docs,
+                            matches!(tool, McpTool::Docs | McpTool::Browser),
                             "{} {} {action:?} has no capability",
                             role.as_str(),
                             tool.name()

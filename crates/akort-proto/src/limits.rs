@@ -209,6 +209,56 @@ fn validate_secret_ref(secret_ref: &str) -> Result<(), ConversionError> {
     }
 }
 
+fn valid_port(port: &str) -> bool {
+    (1..=5).contains(&port.len())
+        && !port.starts_with('0')
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
+fn valid_host_name(host: &str) -> bool {
+    let dns = host.strip_suffix('.').unwrap_or(host);
+    !dns.is_empty()
+        && dns.len() <= 253
+        && dns.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn validate_authority(field: &'static str, authority: &str) -> Result<(), ConversionError> {
+    let valid = match authority.strip_prefix('[') {
+        Some(bracketed) => {
+            let (host, after) = bracketed
+                .split_once(']')
+                .ok_or(invalid(field, "the authority must be a plain host[:port]"))?;
+            let ipv6 = host.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
+                && host.parse::<std::net::Ipv6Addr>().is_ok();
+            let port_ok = match after {
+                "" => true,
+                _ => after.strip_prefix(':').is_some_and(valid_port),
+            };
+            ipv6 && port_ok
+        }
+        None => {
+            let (host, port) = match authority.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            };
+            valid_host_name(host) && port.is_none_or(valid_port)
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid(field, "the authority must be a plain host[:port]"))
+    }
+}
+
 /// An http(s) endpoint with a plain `host[:port]` authority and no userinfo, query or fragment, so a pasted credential cannot ride in userinfo or the port.
 fn validate_base_url(url: &str) -> Result<(), ConversionError> {
     let host = url
@@ -232,55 +282,48 @@ fn validate_base_url(url: &str) -> Result<(), ConversionError> {
         return Err(invalid("base_url", "longer than 2048 bytes"));
     }
     let authority = host.split('/').next().unwrap_or_default();
-    let valid_port = |port: &str| {
-        (1..=5).contains(&port.len())
-            && !port.starts_with('0')
-            && port.bytes().all(|b| b.is_ascii_digit())
-            && port.parse::<u16>().is_ok()
-    };
-    let valid_host_name = |host: &str| {
-        let dns = host.strip_suffix('.').unwrap_or(host);
-        !dns.is_empty()
-            && dns.len() <= 253
-            && dns.split('.').all(|label| {
-                (1..=63).contains(&label.len())
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-    };
-    let valid = match authority.strip_prefix('[') {
-        Some(bracketed) => {
-            let (host, after) = bracketed.split_once(']').ok_or(invalid(
-                "base_url",
-                "the authority must be a plain host[:port]",
-            ))?;
-            let ipv6 = host.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
-                && host.parse::<std::net::Ipv6Addr>().is_ok();
-            let port_ok = match after {
-                "" => true,
-                _ => after.strip_prefix(':').is_some_and(valid_port),
-            };
-            ipv6 && port_ok
-        }
-        None => {
-            let (host, port) = match authority.split_once(':') {
-                Some((host, port)) => (host, Some(port)),
-                None => (authority, None),
-            };
-            valid_host_name(host) && port.is_none_or(valid_port)
-        }
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err(invalid(
-            "base_url",
-            "the authority must be a plain host[:port]",
-        ))
+    validate_authority("base_url", authority)
+}
+
+/// A bare `http(s)://host[:port]` origin with no path, query, fragment, backslash or userinfo, so a credential-bearing URL cannot be stored as a binding origin.
+pub fn validate_browser_origin(field: &'static str, origin: &str) -> Result<(), ConversionError> {
+    if origin.is_empty() {
+        return Err(invalid(
+            field,
+            "must be a non-empty http:// or https:// origin",
+        ));
     }
+    if origin.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(invalid(
+            field,
+            "must not contain whitespace or control characters",
+        ));
+    }
+    let rest = if origin
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"https://"))
+    {
+        &origin[8..]
+    } else if origin
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"http://"))
+    {
+        &origin[7..]
+    } else {
+        return Err(invalid(field, "must be an http:// or https:// origin"));
+    };
+    if rest.is_empty() {
+        return Err(invalid(field, "must be an http:// or https:// origin"));
+    }
+    if rest.contains(['/', '?', '#', '@', '\\']) {
+        return Err(invalid(
+            field,
+            "must be a bare origin without userinfo, path, query or fragment",
+        ));
+    }
+    validate_authority(field, rest)
 }
 
 /// The one account-home rule: an absolute path on the serving host, 1..=4096 bytes with no NUL.
@@ -442,18 +485,34 @@ pub fn validate_create_thread_read_grant(
     require_enum::<v1::ThreadReadGranteeKind>("grantee_kind", request.grantee_kind).map(|_| ())
 }
 
-/// Mirrors `browser_tab_policies`: both closed states are required and known.
+/// Mirrors `browser_tab_policies` rows: canonical origin plus both closed states required and known.
+pub fn validate_tab_binding(binding: &v1::BrowserTabBinding) -> Result<(), ConversionError> {
+    validate_browser_origin("binding.origin", &binding.origin)?;
+    require_enum::<v1::BrowserTabAttachment>("binding.attachment", binding.attachment)?;
+    require_enum::<v1::ExternalOriginApproval>(
+        "binding.external_origin_approval",
+        binding.external_origin_approval,
+    )?;
+    Ok(())
+}
+
+/// Mirrors `browser_tab_policies_insert_initial`: the binding starts live, canonical and undecided.
 pub fn validate_bind_tab(request: &v1::BindTabRequest) -> Result<(), ConversionError> {
     let binding = request
         .binding
         .as_ref()
         .ok_or(ConversionError::Missing { field: "binding" })?;
-    require_enum::<v1::BrowserTabAttachment>("binding.attachment", binding.attachment)?;
-    require_enum::<v1::ExternalOriginApproval>(
+    validate_tab_binding(binding)?;
+    match require_enum::<v1::ExternalOriginApproval>(
         "binding.external_origin_approval",
         binding.external_origin_approval,
-    )
-    .map(|_| ())
+    )? {
+        v1::ExternalOriginApproval::NotRequired | v1::ExternalOriginApproval::Pending => Ok(()),
+        v1::ExternalOriginApproval::Approved | v1::ExternalOriginApproval::Denied => Err(invalid(
+            "binding.external_origin_approval",
+            "must not be pre-decided on bind (expected not_required or pending)",
+        )),
+    }
 }
 
 pub fn validate_approve_design(request: &v1::ApproveDesignRequest) -> Result<(), ConversionError> {

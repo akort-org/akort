@@ -396,10 +396,7 @@ pub fn invoke_browser_tool_request(
     arguments_json: impl Into<String>,
 ) -> Result<v1::BrowserToolRequest, ClientError> {
     let call_id = crate::command::require_nonempty("call_id", call_id)?;
-    akort_proto::validate_bind_tab(&v1::BindTabRequest {
-        meta: None,
-        binding: Some(binding.clone()),
-    })?;
+    akort_proto::validate_tab_binding(&binding)?;
     Ok(v1::BrowserToolRequest {
         target: Some(target),
         call_id,
@@ -727,6 +724,7 @@ mod tests {
 
     fn valid_binding() -> v1::BrowserTabBinding {
         v1::BrowserTabBinding {
+            origin: "https://example.test".into(),
             attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
             external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
             ..Default::default()

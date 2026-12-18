@@ -5431,27 +5431,6 @@ fn assert_served<T>(result: &Result<T, tonic::Status>, method: &str) {
     }
 }
 
-/// `ListTabBindings` and `InvokeBrowserTool` are wired in `server.rs` and delegate into `browser`, whose
-/// stub stays `Unimplemented` until `w4e-browser-host` lands.
-fn assert_browser_pending<T: std::fmt::Debug>(result: Result<T, tonic::Status>, method: &str) {
-    assert!(
-        akort_daemon::browser::PENDING_RPCS.contains(&method),
-        "{method} must be listed in browser::PENDING_RPCS"
-    );
-    assert_served(&result, method);
-    let status = result.expect_err(method);
-    assert_eq!(
-        status.code(),
-        tonic::Code::Unimplemented,
-        "{method}: {status:?}"
-    );
-    assert_eq!(
-        status.message(),
-        method,
-        "{method} reached the browser stub"
-    );
-}
-
 #[tokio::test]
 async fn wave4_rpcs_are_served_behind_authentication() {
     let dir = TestDir::new("wave4-served");
@@ -5493,22 +5472,26 @@ async fn wave4_rpcs_are_served_behind_authentication() {
     assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
 
     let mut browser = BrowserServiceClient::with_interceptor(channel.clone(), auth.clone());
-    assert_browser_pending(
-        browser
-            .invoke_browser_tool(v1::BrowserToolRequest {
-                target: Some(local()),
-                ..Default::default()
-            })
-            .await,
-        "InvokeBrowserTool",
-    );
-    assert_browser_pending(
-        browser
-            .list_tab_bindings(v1::ListTabBindingsRequest {
-                window: window(10, ""),
-            })
-            .await,
-        "ListTabBindings",
+    assert!(akort_daemon::browser::PENDING_RPCS.is_empty());
+    let invoke = browser
+        .invoke_browser_tool(v1::BrowserToolRequest {
+            target: Some(local()),
+            ..Default::default()
+        })
+        .await;
+    assert_served(&invoke, "InvokeBrowserTool");
+    let refused = invoke.expect_err("an empty browser tool call is refused");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+    let listed = browser
+        .list_tab_bindings(v1::ListTabBindingsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .expect("ListTabBindings is served")
+        .into_inner();
+    assert_eq!(
+        listed.at.map(|at| at.environment_id).as_deref(),
+        Some(ids::ENV_LOCAL)
     );
 
     let mut plan = PlanServiceClient::with_interceptor(channel.clone(), auth.clone());

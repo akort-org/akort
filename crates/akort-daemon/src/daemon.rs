@@ -5958,16 +5958,15 @@ mod tests {
             denied(daemon.get_receipt(&bridge, receipt).await.map(drop)),
             tonic::Code::PermissionDenied
         );
-        let bindings = daemon
+        daemon
             .read_tab_bindings(&bridge, v1::ListTabBindingsRequest::default())
             .await
-            .expect_err("stub");
-        assert_eq!(bindings.code(), tonic::Code::Unimplemented, "{bindings:?}");
+            .expect("bridge lists tab bindings");
         let tool = daemon
             .invoke_browser_tool(&bridge, v1::BrowserToolRequest::default())
             .await
-            .expect_err("stub");
-        assert_eq!(tool.code(), tonic::Code::Unimplemented, "{tool:?}");
+            .expect_err("empty tool call");
+        assert_eq!(tool.code(), tonic::Code::InvalidArgument, "{tool:?}");
         daemon.shutdown();
     }
 

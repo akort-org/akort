@@ -494,10 +494,14 @@ fn check_owner_request(req: &v1::OwnerRequest) -> Result<(), ClientError> {
             MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES
         }
         Some(Body::BrowserOrigin(body)) => {
-            akort_proto::validate_bind_tab(&v1::BindTabRequest {
-                meta: None,
-                binding: body.binding.clone(),
+            let binding = body.binding.as_ref().ok_or_else(|| {
+                ClientError::InvalidArgument("browser_origin.binding is required".into())
             })?;
+            akort_proto::validate_tab_binding(binding)?;
+            akort_proto::validate_browser_origin(
+                "browser_origin.target_origin",
+                &body.target_origin,
+            )?;
             akort_proto::optional_enum::<v1::BrowserTool>("browser_origin.tool", body.tool)?;
             require_text("browser_origin.target_origin", &body.target_origin)?;
             MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES
@@ -610,10 +614,7 @@ impl BoundedRow for v1::BrowserTabBinding {
         estimate_tab_binding_row_bytes(self)
     }
     fn validate_row(&self) -> Result<(), ClientError> {
-        Ok(akort_proto::validate_bind_tab(&v1::BindTabRequest {
-            meta: None,
-            binding: Some(self.clone()),
-        })?)
+        Ok(akort_proto::validate_tab_binding(self)?)
     }
 }
 
@@ -6345,6 +6346,7 @@ mod tests {
             r#ref: reference("tab_binding", id, 1),
             mission_id: mission_id.into(),
             actor_id: "actor".into(),
+            origin: "https://example.test".into(),
             attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
             external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
             ..Default::default()

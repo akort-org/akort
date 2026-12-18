@@ -28,7 +28,7 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 
-const COUNTS: [usize; 11] = [19, 18, 23, 10, 10, 11, 7, 11, 9, 10, 7];
+const COUNTS: [usize; 11] = [20, 19, 24, 11, 11, 11, 8, 12, 9, 11, 7];
 
 // Unix socket paths are capped near 108 bytes and the default temp dir can exceed that.
 struct ShortDir(PathBuf);
@@ -657,7 +657,7 @@ async fn delegate_custom_is_hidden_until_a_custom_role_config_exists() {
     let lead = rig.mint_role(CanonicalRole::Lead).await;
     let before = rig.tool_names(&lead).await;
     assert!(!before.iter().any(|n| n == "akort.delegate_custom"));
-    assert_eq!(before.len(), 23);
+    assert_eq!(before.len(), 24);
 
     rig.daemon
         .host(|tx| {
@@ -681,7 +681,7 @@ async fn delegate_custom_is_hidden_until_a_custom_role_config_exists() {
         after.iter().any(|n| n == "akort.delegate_custom"),
         "{after:?}"
     );
-    assert_eq!(after.len(), 24);
+    assert_eq!(after.len(), 25);
     let direct = list_configured_tools_for_actor(
         &rig.daemon,
         &rig.gateway
@@ -692,7 +692,7 @@ async fn delegate_custom_is_hidden_until_a_custom_role_config_exists() {
     )
     .await
     .expect("configured list");
-    assert_eq!(direct.len(), 24);
+    assert_eq!(direct.len(), 25);
     rig.stop().await;
 }
 
