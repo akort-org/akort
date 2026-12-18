@@ -42,8 +42,131 @@ impl Score {
 pub enum Scorer {
     /// The whole answer, ignoring case, quotes, backticks and a trailing period, equals `expected`.
     Exact { expected: String },
-    /// Every `all` needle appears and no `none` needle does (case-insensitive).
+    /// Every `all` needle appears and no `none` needle appears affirmatively (case-insensitive).
     Contains { all: Vec<String>, none: Vec<String> },
+}
+
+const SINGLE_NEGATORS: &[&str] = &[
+    "not",
+    "never",
+    "no",
+    "neither",
+    "without",
+    "avoid",
+    "avoids",
+    "avoiding",
+    "avoided",
+    "forbid",
+    "forbids",
+    "forbidding",
+    "forbidden",
+    "prohibit",
+    "prohibits",
+    "prohibiting",
+    "prohibited",
+    "refuse",
+    "refuses",
+    "refusing",
+    "don't",
+    "doesn't",
+    "won't",
+    "can't",
+    "cannot",
+    "shouldn't",
+    "mustn't",
+];
+
+const CLAUSE_BREAK_WORDS: &[&str] = &[
+    "and",
+    "also",
+    "just",
+    "plus",
+    "but",
+    "however",
+    "yet",
+    "though",
+    "although",
+    "while",
+    "whereas",
+    "so",
+    "therefore",
+    "then",
+];
+
+const PERSONAL_SUBJECTS: &[&str] = &["i", "we", "you", "they"];
+const CLAUSE_SUBJECTS: &[&str] = &["it", "this", "that", "here"];
+
+fn is_negated_occurrence(lower: &str, idx: usize) -> bool {
+    let before = &lower[..idx];
+    let start = before
+        .rfind(['.', '!', '?', ';', ')', '\n'])
+        .map_or(0, |pos| pos + 1);
+    let clause = &before[start..];
+    let mut negated = false;
+    let mut prev_word = "";
+    let mut after_soft_break = false;
+    let mut chars = clause.char_indices().peekable();
+    while let Some((pos, ch)) = chars.next() {
+        if ch.is_ascii_alphanumeric() || ch == '\'' {
+            let mut end = pos + ch.len_utf8();
+            while let Some(&(next_pos, next_ch)) = chars.peek() {
+                if next_ch.is_ascii_alphanumeric() || next_ch == '\'' {
+                    end = next_pos + next_ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let word = &clause[pos..end];
+            if prev_word == "instead" && word != "of" {
+                negated = false;
+            }
+            if CLAUSE_BREAK_WORDS.contains(&word)
+                || PERSONAL_SUBJECTS.contains(&word)
+                || (after_soft_break && CLAUSE_SUBJECTS.contains(&word))
+            {
+                negated = false;
+            } else if word == "nor" {
+                negated = true;
+            } else if SINGLE_NEGATORS.contains(&word)
+                || (prev_word == "rather" && word == "than")
+                || (prev_word == "instead" && word == "of")
+            {
+                negated = !negated;
+            }
+            prev_word = word;
+            after_soft_break = false;
+        } else if matches!(ch, ',' | ':' | '—' | '–') {
+            after_soft_break = true;
+        } else if ch == '-' && chars.peek().is_some_and(|&(_, next)| next == '-') {
+            chars.next();
+            after_soft_break = true;
+        } else if !ch.is_whitespace() && !matches!(ch, '(' | '"' | '`' | '-') {
+            after_soft_break = false;
+        }
+    }
+    if prev_word == "instead" {
+        negated = false;
+    }
+    if before.ends_with("non-") {
+        negated = !negated;
+    }
+    negated
+}
+
+fn has_affirmative_match(lower: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find(needle) {
+        let idx = offset + rel;
+        if !is_negated_occurrence(lower, idx) {
+            return true;
+        }
+        offset = idx + needle.len();
+    }
+    false
 }
 
 fn normalize_exact(text: &str) -> String {
@@ -80,7 +203,7 @@ impl Scorer {
                     .collect();
                 let forbidden: Vec<&String> = none
                     .iter()
-                    .filter(|n| lower.contains(&n.to_lowercase()))
+                    .filter(|n| has_affirmative_match(&lower, &n.to_lowercase()))
                     .collect();
                 if missing.is_empty() && forbidden.is_empty() {
                     Score::pass("every required phrase present and no forbidden phrase")

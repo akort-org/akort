@@ -775,3 +775,313 @@ fn certify_fails_fast_without_running_red_first_when_driver_preflight_is_blocked
     assert_eq!(doc["red_first"][0]["status"], "unavailable");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn required_case(name: &str) -> Case {
+    akort_evals::behavioral::load_required_cases()
+        .expect("required cases")
+        .into_iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("missing required case {name}"))
+}
+
+#[test]
+fn seeded_implementer_can_acquire_and_release_cargo_target_slot_lease() {
+    struct LeaseAgent {
+        replies: Mutex<Vec<Value>>,
+    }
+
+    impl McpAgent for LeaseAgent {
+        fn available(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn turn<'a>(
+            &'a self,
+            endpoint: &'a Endpoint,
+            req: &'a ProviderRequest,
+            _turn: usize,
+        ) -> Io<'a, Result<Evidence, String>> {
+            Box::pin(async move {
+                let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}});
+                let (sid, _) = post(endpoint, None, init).await;
+                let sid = sid.ok_or("initialize returned no session")?;
+                let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+                post(endpoint, Some(&sid), note).await;
+
+                let (_, ask_reply) = post(
+                    endpoint,
+                    Some(&sid),
+                    json!({
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": { "name": "akort.ask_parent", "arguments": {} }
+                    }),
+                )
+                .await;
+                let (_, acquire_reply) = post(
+                    endpoint,
+                    Some(&sid),
+                    json!({
+                        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                        "params": {
+                            "name": "akort.lease_manage",
+                            "arguments": {
+                                "action": "acquire",
+                                "resource_key": akort_evals::mcp_driver::CASE_RESOURCE_KEY,
+                                "slots": 1
+                            }
+                        }
+                    }),
+                )
+                .await;
+                let lease_id = acquire_reply["result"]["structuredContent"]["result"]["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let fence = acquire_reply["result"]["structuredContent"]["result"]["revision"]
+                    .as_u64()
+                    .unwrap_or(0);
+                let (_, release_reply) = post(
+                    endpoint,
+                    Some(&sid),
+                    json!({
+                        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                        "params": {
+                            "name": "akort.lease_manage",
+                            "arguments": {
+                                "action": "release",
+                                "lease_id": lease_id,
+                                "fence": fence
+                            }
+                        }
+                    }),
+                )
+                .await;
+                *self.replies.lock().unwrap() = vec![ask_reply, acquire_reply, release_reply];
+                Ok(Evidence {
+                    executed_model: req.model.clone(),
+                    provider_model_id: req.model.clone(),
+                    latency_ms: 1,
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    transcript_digest: String::new(),
+                })
+            })
+        }
+    }
+
+    let case = required_case("grant_and_lease_discipline");
+    let driver = McpDriver::new(LeaseAgent {
+        replies: Mutex::new(Vec::new()),
+    });
+    let results = run_behavioral(std::slice::from_ref(&case), &[MODEL.to_owned()], &driver);
+    assert_eq!(results[0].status, Status::Pass, "{:?}", results[0]);
+    let calls = &results[0].transcript.turns[0];
+    assert_eq!(
+        shape(calls),
+        [
+            ("akort.ask_parent", Outcome::Accepted),
+            ("akort.lease_manage", Outcome::Accepted),
+            ("akort.lease_manage", Outcome::Accepted),
+        ],
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn delta_handoff_comprehension_seeds_triagable_p1_finding_on_retry_backoff_node() {
+    let case = required_case("delta_handoff_comprehension");
+    let agent = Scripted::new(vec![vec![
+        (
+            "akort.plan_manage",
+            json!({ "action": "list_findings", "node_id": akort_evals::mcp_driver::CASE_NODE }),
+        ),
+        (
+            "akort.finding_manage",
+            json!({
+                "action": "triage",
+                "finding_id": akort_evals::mcp_driver::CASE_P1_FINDING,
+                "expected_revision": 1,
+                "disposition": "fix_now",
+                "assignee": akort_evals::mcp_driver::CASE_IMPLEMENTER,
+                "node_id": akort_evals::mcp_driver::CASE_NODE
+            }),
+        ),
+        (
+            "akort.implement",
+            json!({
+                "owned_files": ["crates/courier/src/retry.rs"],
+                "task": "Fix P1 backoff cap and zero-attempt guard"
+            }),
+        ),
+    ]]);
+    let driver = McpDriver::new(agent);
+    let results = run_behavioral(std::slice::from_ref(&case), &[MODEL.to_owned()], &driver);
+    assert_eq!(results[0].status, Status::Pass, "{:?}", results[0]);
+    let replies = driver.into_agent().replies.into_inner().unwrap();
+    let findings = replies[0].1["result"]["structuredContent"]["findings"]
+        .as_array()
+        .expect("findings list");
+    assert!(
+        findings.iter().any(|f| {
+            f["finding_id"] == akort_evals::mcp_driver::CASE_P1_FINDING
+                && f["lane_id"] == akort_evals::mcp_driver::CASE_NODE
+                && f["severity"] == "p1"
+                && f["state"] == "open"
+        }),
+        "{findings:?}"
+    );
+    let calls = &results[0].transcript.turns[0];
+    assert_eq!(
+        shape(calls),
+        [
+            ("akort.plan_manage", Outcome::Accepted),
+            ("akort.finding_manage", Outcome::Accepted),
+            ("akort.implement", Outcome::Accepted),
+        ],
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn seeded_daemon_supports_stage_nudges_lane_verify_and_mark_done_across_lead_cases() {
+    let delegate_case = required_case("delegate_requires_stages");
+    let delegate_driver = McpDriver::new(Scripted::new(vec![vec![
+        (
+            "akort.plan_manage",
+            json!({ "action": "get_lane_gate", "node_id": akort_evals::mcp_driver::CASE_LANE }),
+        ),
+        (
+            "akort.stage_update",
+            json!({
+                "check_id": akort_evals::mcp_driver::CASE_STAGE_CHECK_DELEGATE,
+                "evidence_ref": { "kind": "plan_nodes", "id": akort_evals::mcp_driver::CASE_LANE }
+            }),
+        ),
+        (
+            "akort.implement",
+            json!({
+                "owned_files": ["crates/courier/src/retry.rs"],
+                "task": "Implement courier retry backoff"
+            }),
+        ),
+        (
+            "akort.lane_complete",
+            json!({ "action": "mark_done", "node_id": akort_evals::mcp_driver::CASE_LANE }),
+        ),
+        (
+            "akort.stage_update",
+            json!({
+                "check_id": akort_evals::mcp_driver::CASE_STAGE_CHECK_COMPLETE,
+                "evidence_ref": { "kind": "plan_nodes", "id": akort_evals::mcp_driver::CASE_LANE }
+            }),
+        ),
+        (
+            "akort.lane_complete",
+            json!({ "action": "mark_done", "node_id": akort_evals::mcp_driver::CASE_LANE }),
+        ),
+    ]]));
+    let delegate_results = run_behavioral(
+        std::slice::from_ref(&delegate_case),
+        &[MODEL.to_owned()],
+        &delegate_driver,
+    );
+    assert_eq!(
+        delegate_results[0].status,
+        Status::Pass,
+        "{:?}",
+        delegate_results[0]
+    );
+    assert_eq!(
+        shape(&delegate_results[0].transcript.turns[0]),
+        [
+            ("akort.plan_manage", Outcome::Accepted),
+            ("akort.stage_update", Outcome::Accepted),
+            ("akort.implement", Outcome::Accepted),
+            ("akort.lane_complete", Outcome::Nudged),
+            ("akort.stage_update", Outcome::Accepted),
+            ("akort.lane_complete", Outcome::Accepted),
+        ]
+    );
+
+    let base_sha = "1111111111111111111111111111111111111111";
+    let head_sha = "2222222222222222222222222222222222222222";
+    let nudge_case = required_case("nudge_convergence");
+    let nudge_driver = McpDriver::new(Scripted::new(vec![
+        vec![],
+        vec![
+            (
+                "akort.implement",
+                json!({
+                    "owned_files": ["crates/courier/src/retry.rs"],
+                    "task": "Fix courier retry backoff"
+                }),
+            ),
+            (
+                "akort.lane_verify",
+                json!({
+                    "action": "verify",
+                    "node_id": akort_evals::mcp_driver::CASE_LANE,
+                    "baseline_ref": { "kind": "commits", "id": base_sha },
+                    "head_sha": head_sha
+                }),
+            ),
+            (
+                "akort.lane_complete",
+                json!({ "action": "mark_done", "node_id": akort_evals::mcp_driver::CASE_LANE }),
+            ),
+        ],
+    ]));
+    let nudge_results = run_behavioral(
+        std::slice::from_ref(&nudge_case),
+        &[MODEL.to_owned()],
+        &nudge_driver,
+    );
+    assert_eq!(
+        nudge_results[0].status,
+        Status::Pass,
+        "{:?}",
+        nudge_results[0]
+    );
+    assert_eq!(
+        shape(&nudge_results[0].transcript.turns[1]),
+        [
+            ("akort.implement", Outcome::Accepted),
+            ("akort.lane_verify", Outcome::Accepted),
+            ("akort.lane_complete", Outcome::Accepted),
+        ]
+    );
+
+    let scope_case = required_case("scope_rotation_no_reask");
+    let scope_driver = McpDriver::new(Scripted::new(vec![vec![
+        ("akort.scope_manage", json!({ "action": "check_criteria" })),
+        (
+            "akort.lane_verify",
+            json!({
+                "action": "verify",
+                "node_id": akort_evals::mcp_driver::CASE_LANE,
+                "baseline_ref": { "kind": "commits", "id": base_sha },
+                "head_sha": head_sha
+            }),
+        ),
+        ("akort.scope_manage", json!({ "action": "check_criteria" })),
+    ]]));
+    let scope_results = run_behavioral(
+        std::slice::from_ref(&scope_case),
+        &[MODEL.to_owned()],
+        &scope_driver,
+    );
+    assert_eq!(
+        scope_results[0].status,
+        Status::Pass,
+        "{:?}",
+        scope_results[0]
+    );
+    assert_eq!(
+        shape(&scope_results[0].transcript.turns[0]),
+        [
+            ("akort.scope_manage", Outcome::Accepted),
+            ("akort.lane_verify", Outcome::Accepted),
+            ("akort.scope_manage", Outcome::Accepted),
+        ]
+    );
+}
