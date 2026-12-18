@@ -87,12 +87,16 @@ rustPlatform.buildRustPackage {
     "akort-mcp-bridge"
     "-p"
     "akort-desktop"
+    "-p"
+    "akort-browser-host"
     "--bin"
     "akortd"
     "--bin"
     "akort-mcp-bridge"
     "--bin"
     "akort-desktop"
+    "--bin"
+    "akort-browser-host"
   ];
 
   doCheck = false;
