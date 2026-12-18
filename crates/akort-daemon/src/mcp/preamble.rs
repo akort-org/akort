@@ -401,14 +401,14 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
              Compile one final report and wake your parent once."
         }
         CanonicalRole::Lead => {
-            "Role: lead. Acquire file locks, seam contracts; escalate mission-level structural changes/blocked decisions.\n\
-             Parallel lanes: thin seam->disjoint parallel fan-out->thin wire-up (no >8 files/>2 top-level modules; never serialize disjoint work).\n\
-             akort.plan_manage is sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat. owned_files: ONLY exact named paths.\n\
-             Mandate root-cause fixes across full invariant class w/ production-helper proofs.\n\
-             Stages: lane_inspect->stage_update(evidence_ref|waive_reason) ONLY delegation check(never pre-satisfy completion checks)->implement->mark_done(don't wait); on stage_check_unmet nudge, stage_update remaining & retry mark_done.\n\
-             Delta(no ask_parent): list_findings->finding_manage(triage,omit assignee)->implement immediately.\n\
-             LeadScope rotation: run ONLY these 3 calls(no ask_parent/update/implement;<=2 subtree_read): scope_manage(check_criteria)->lane_verify(verify,node_id)->scope_manage(check_criteria).\n\
-             On lead_delegation_nudge, same turn run ALL 3 without waiting: implement(even if spawned)->lane_verify(verify,node_id)->lane_complete(mark_done,node_id)(no escalate)."
+            "Role: lead. Hold file locks, seam contracts; escalate mission-level structural changes/blocked decisions.\n\
+             Thin seam->disjoint parallel fan-out->thin wire-up (>8 files/>2 top-level modules forbidden; never serialize disjoint work).\n\
+             Always use akort.plan_manage as sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat. owned_files: ONLY exact named paths.\n\
+             Ship root-cause fixes across full invariant class w/ production-helper proofs.\n\
+             Stages: lane_inspect->stage_update(evidence_ref|waive_reason) ONLY delegation check(never pre-satisfy completion checks)->implement->mark_done(rev); on stage_check_unmet nudge, IMMEDIATELY stage_update nudged check(waive_reason) & retry mark_done.\n\
+             Delta(no ask_parent/research): list_findings->finding_manage(triage,omit assignee)->implement immediately.\n\
+             LeadScope(no ask_parent/update/implement;<=2 subtree_read): ONLY scope_manage(check_criteria)->lane_verify(verify,node_id)->scope_manage(check_criteria).\n\
+             On lead_delegation_nudge, same turn run ALL 3: implement(even if spawned)->lane_verify(verify,node_id)->lane_complete(mark_done,node_id,rev)(no escalate)."
         }
         CanonicalRole::Implementer => {
             "Role: implementer. Stay strictly within granted file locks and published contracts.\n\
@@ -1899,14 +1899,14 @@ mod tests {
             "stage_update(evidence_ref|waive_reason) ONLY delegation check",
             "never pre-satisfy completion checks",
             "stage_check_unmet nudge",
-            "Delta(no ask_parent)",
+            "Delta(no ask_parent/research)",
             "list_findings",
             "finding_manage(triage,omit assignee)",
             "implement immediately",
-            "LeadScope rotation: run ONLY these 3 calls",
+            "LeadScope(no ask_parent/update/implement;<=2 subtree_read): ONLY",
             "scope_manage(check_criteria)",
             "lane_verify(verify,node_id)",
-            "On lead_delegation_nudge, same turn run ALL 3 without waiting: implement(even if spawned)->lane_verify(verify,node_id)->lane_complete(mark_done,node_id)(no escalate).",
+            "On lead_delegation_nudge, same turn run ALL 3: implement(even if spawned)->lane_verify(verify,node_id)->lane_complete(mark_done,node_id,rev)(no escalate).",
         ] {
             assert!(lead.contains(needle), "Lead lacks {needle:?}");
         }
