@@ -24,7 +24,7 @@ pub use index::{for_files, index, list_stale, read, search};
 pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
 pub(crate) const LEAF_TOKEN_CAP: u64 = 1_500;
 pub(crate) const FOR_FILES_CAP: usize = 32;
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub(crate) const DOCS_DIR: [&str; 2] = [".akort", "docs"];
 const TMP_MAX_AGE: chrono::Duration = chrono::Duration::hours(1);
 const MAX_PATH_DEPTH: usize = 16;
@@ -146,12 +146,12 @@ pub(crate) enum DocBase {
 
 /// Stored `rel_path` prefix of external docs; `DocPath::parse` rejects a leading `/`, so upsert can never name one.
 pub(crate) const EXTERNAL_PREFIX: &str = "/docs/architecture/";
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 const EXTERNAL_DIR: [&str; 2] = ["docs", "architecture"];
 const MAX_EXTERNAL_BYTES: usize = 1024 * 1024;
 
 impl DocBase {
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     fn components(self) -> [&'static str; 2] {
         match self {
             Self::Local => DOCS_DIR,
@@ -159,7 +159,7 @@ impl DocBase {
         }
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     fn max_bytes(self) -> usize {
         match self {
             Self::Local => MAX_BODY_BYTES,
@@ -167,7 +167,7 @@ impl DocBase {
         }
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     fn stored_prefix(self) -> &'static str {
         match self {
             Self::Local => "",
@@ -206,7 +206,7 @@ impl DocPath {
         }
         let mut parts: Vec<String> = Vec::new();
         for part in raw.split('/') {
-            if part.is_empty() || part.starts_with('.') || part.contains(['\0', '\\']) {
+            if part.is_empty() || part.starts_with('.') || part.contains(['\0', '\\', ':']) {
                 return Err(bad(format!("rel_path component {part:?} is not allowed")));
             }
             parts.push(part.to_owned());
@@ -1509,7 +1509,7 @@ impl DocHintSource for DocHints {
 
 #[derive(Debug)]
 pub(crate) enum DiskError {
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     Escape(String),
     Io(std::io::Error),
 }
@@ -1542,11 +1542,11 @@ impl DiskError {
 
 pub(crate) struct Walk {
     pub docs: Vec<String>,
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     pub removed_temps: usize,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub(crate) fn is_temp_name(name: &str) -> bool {
     name.starts_with('.') && name.contains(".tmp-")
 }
@@ -1764,7 +1764,257 @@ mod disk {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod disk {
+    use std::fs::File;
+    use std::io::Read;
+    use std::path::{Component, Path, PathBuf};
+    use std::time::UNIX_EPOCH;
+
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+    use super::{DiskError, DocBase, DocPath, MAX_PATH_DEPTH, Walk, is_temp_name};
+    use crate::artifacts::win_fs::{self, WinFsError};
+
+    fn disk_error(error: WinFsError) -> DiskError {
+        match error {
+            WinFsError::NotFound => DiskError::Io(std::io::ErrorKind::NotFound.into()),
+            WinFsError::NotFile => DiskError::Escape("target path is not a regular file".into()),
+            WinFsError::Io(error) => DiskError::Io(error),
+            other => DiskError::Escape(format!("repo path refused: {other:?}")),
+        }
+    }
+
+    /// Pins `root` from its volume or share root down, holding every ancestor open (no `FILE_SHARE_DELETE`).
+    fn open_root_strict(root: &Path) -> Result<(PathBuf, Vec<File>), DiskError> {
+        if !root.is_absolute() {
+            return Err(DiskError::Escape("repo root must be absolute".into()));
+        }
+        if root
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+        {
+            return Err(DiskError::Escape("repo root must be normalized".into()));
+        }
+        win_fs::open_root_chain(root).map_err(disk_error)
+    }
+
+    /// The pinned chain from the volume root to `path`; `held[root_index]` is the repo root.
+    struct Pinned {
+        path: PathBuf,
+        held: Vec<File>,
+        root_index: usize,
+    }
+
+    /// Opens `<root>/<segments>` without following reparse points; with `create`, missing directories are made.
+    fn open_parent<'a>(
+        root: &Path,
+        segments: impl IntoIterator<Item = &'a str>,
+        create: bool,
+    ) -> Result<Option<Pinned>, DiskError> {
+        let (mut path, mut held) = open_root_strict(root)?;
+        let root_index = held.len() - 1;
+        for segment in segments {
+            if create {
+                path = win_fs::ensure_pinned_child_dir(&mut held, root_index, &path, segment)
+                    .map_err(disk_error)?;
+                continue;
+            }
+            win_fs::validate_single_segment(segment).map_err(disk_error)?;
+            let child = win_fs::verbatim_child(&path, segment.as_ref());
+            match win_fs::open_pinned_dir(&child) {
+                Ok(dir) => held.push(dir),
+                Err(WinFsError::NotFound) => return Ok(None),
+                Err(error) => return Err(disk_error(error)),
+            }
+            path = child;
+        }
+        Ok(Some(Pinned {
+            path,
+            held,
+            root_index,
+        }))
+    }
+
+    fn doc_segments(rel: &DocPath) -> impl Iterator<Item = &str> {
+        rel.base
+            .components()
+            .into_iter()
+            .chain(rel.parents.iter().map(String::as_str))
+    }
+
+    /// A real directory (reached without reparse points) that holds a `.git` directory or file.
+    pub(crate) fn is_repo(root: &Path) -> Result<bool, DiskError> {
+        let (root_path, held) = open_root_strict(root)?;
+        let root_index = held.len() - 1;
+        let git_path = win_fs::verbatim_child(&root_path, ".git".as_ref());
+        let git = match win_fs::open_pinned(&git_path, FILE_READ_ATTRIBUTES) {
+            Ok(git) => git,
+            Err(WinFsError::NotFound) => return Ok(false),
+            Err(error) => return Err(disk_error(error)),
+        };
+        if win_fs::is_reparse_point(&git).map_err(disk_error)? {
+            return Ok(false);
+        }
+        match win_fs::verify_contained(&held, root_index, &git) {
+            Ok(()) => {}
+            Err(WinFsError::Symlink) => return Ok(false),
+            Err(error) => return Err(disk_error(error)),
+        }
+        let meta = git.metadata().map_err(DiskError::Io)?;
+        Ok(meta.is_dir() || meta.is_file())
+    }
+
+    /// The doc's bytes (at most the base's cap + 1), `None` when absent; links or non-regular files are escapes.
+    pub(crate) fn read_doc(root: &Path, rel: &DocPath) -> Result<Option<Vec<u8>>, DiskError> {
+        let Some(parent) = open_parent(root, doc_segments(rel), false)? else {
+            return Ok(None);
+        };
+        win_fs::validate_single_segment(&rel.name).map_err(disk_error)?;
+        let leaf = win_fs::verbatim_child(&parent.path, rel.name.as_ref());
+        let file = match win_fs::open_pinned_file(&leaf) {
+            Ok(file) => file,
+            Err(WinFsError::NotFound) => return Ok(None),
+            Err(error) => return Err(disk_error(error)),
+        };
+        if win_fs::is_reparse_point(&file).map_err(disk_error)? {
+            return Err(DiskError::Escape("doc file is a symlink".into()));
+        }
+        if !file.metadata().map_err(DiskError::Io)?.is_file() {
+            return Err(DiskError::Escape("doc path is not a regular file".into()));
+        }
+        win_fs::verify_contained(&parent.held, parent.root_index, &file).map_err(disk_error)?;
+        let mut bytes = Vec::new();
+        (&file)
+            .take(rel.base.max_bytes() as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(DiskError::Io)?;
+        Ok(Some(bytes))
+    }
+
+    /// `.<name>.tmp-<uuid>` → fsync → replace `<name>`, all under one pinned ancestor chain.
+    pub(crate) fn atomic_write(root: &Path, rel: &DocPath, body: &[u8]) -> Result<(), DiskError> {
+        if rel.base != DocBase::Local {
+            return Err(DiskError::Escape("external docs are read-only".into()));
+        }
+        let parent = open_parent(root, doc_segments(rel), true)?
+            .ok_or_else(|| DiskError::Io(std::io::ErrorKind::NotFound.into()))?;
+        let temp = format!(".{}.tmp-{}", rel.name, uuid::Uuid::now_v7());
+        win_fs::atomic_write_in_pinned_dir(
+            &parent.held,
+            parent.root_index,
+            &parent.path,
+            &temp,
+            &rel.name,
+            body,
+        )
+        .map_err(disk_error)
+    }
+
+    struct Lister<'a> {
+        held: Vec<File>,
+        root_index: usize,
+        stored: &'static str,
+        gc_before: Option<i64>,
+        walk: &'a mut Walk,
+    }
+
+    impl Lister<'_> {
+        fn list(&mut self, dir: &Path, prefix: &str, depth: usize) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if win_fs::validate_single_segment(&name).is_err() {
+                    continue;
+                }
+                let child_path = win_fs::verbatim_child(dir, name.as_ref());
+                let Ok(handle) = win_fs::open_pinned(&child_path, FILE_READ_ATTRIBUTES) else {
+                    continue;
+                };
+                if !matches!(win_fs::is_reparse_point(&handle), Ok(false))
+                    || win_fs::verify_contained(&self.held, self.root_index, &handle).is_err()
+                {
+                    continue;
+                }
+                let Ok(meta) = handle.metadata() else {
+                    continue;
+                };
+                let rel = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if is_temp_name(&name) && meta.is_file() {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                        .and_then(|age| i64::try_from(age.as_secs()).ok());
+                    if let (Some(cutoff), Some(mtime)) = (self.gc_before, mtime)
+                        && mtime < cutoff
+                    {
+                        drop(handle);
+                        if self
+                            .held
+                            .iter()
+                            .any(|held| !matches!(win_fs::is_reparse_point(held), Ok(false)))
+                        {
+                            continue;
+                        }
+                        match std::fs::remove_file(&child_path) {
+                            Ok(()) => self.walk.removed_temps += 1,
+                            Err(error) => {
+                                tracing::warn!(%error, rel, "stale doc temp file not removed")
+                            }
+                        }
+                    }
+                } else if name.starts_with('.') {
+                    continue;
+                } else if meta.is_dir() && depth + 1 < MAX_PATH_DEPTH {
+                    drop(handle);
+                    let Ok(child) = win_fs::open_pinned_dir(&child_path) else {
+                        continue;
+                    };
+                    if win_fs::verify_contained(&self.held, self.root_index, &child).is_err() {
+                        continue;
+                    }
+                    self.held.push(child);
+                    self.list(&child_path, &rel, depth + 1);
+                    self.held.pop();
+                } else if meta.is_file() && name.ends_with(".md") {
+                    self.walk.docs.push(format!("{}{rel}", self.stored));
+                }
+            }
+        }
+    }
+
+    /// Stored rel paths of `base`'s docs, each directory pinned while listed; temps older than `gc_before` are removed.
+    pub(crate) fn walk(root: &Path, base: DocBase, gc_before: Option<i64>) -> Walk {
+        let mut walk = Walk {
+            docs: Vec::new(),
+            removed_temps: 0,
+        };
+        let Ok(Some(top)) = open_parent(root, base.components(), false) else {
+            return walk;
+        };
+        Lister {
+            held: top.held,
+            root_index: top.root_index,
+            stored: base.stored_prefix(),
+            gc_before,
+            walk: &mut walk,
+        }
+        .list(&top.path, "", 0);
+        walk.docs.sort();
+        walk
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod disk {
     use std::path::Path;
 

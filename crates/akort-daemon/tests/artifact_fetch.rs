@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use akort_daemon::fixture::ids;
 use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use akort_daemon::plan_engine::verify::MANIFEST_MEDIA_TYPE;
 use akort_daemon::storage::Tx;
 use akort_daemon::{Actor, AkortDaemon, v1};
@@ -22,6 +22,50 @@ const MAX_TEST_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+/// Plants a directory link (Unix symlink, Windows junction) at `link` pointing to `target`.
+#[cfg(any(unix, windows))]
+fn link_dir(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("symlink dir");
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("run mklink /J");
+        assert!(
+            out.status.success(),
+            "mklink /J failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// Plants a file symlink; returns `false` when Windows withholds the symlink privilege.
+#[cfg(any(unix, windows))]
+fn link_file(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("symlink file");
+        true
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        match std::os::windows::fs::symlink_file(target, link) {
+            Ok(()) => true,
+            Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                eprintln!("skipping file symlink check: symlinks need elevation or Developer Mode");
+                false
+            }
+            Err(error) => panic!("plant file symlink: {error}"),
+        }
+    }
 }
 
 fn seeded(name: &str) -> (TestDir, Arc<AkortDaemon>) {
@@ -461,7 +505,7 @@ async fn fetch_enforces_agent_and_mission_authorization() {
     shutdown(daemon);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn fetch_serves_canonical_disk_stores_and_blocks_traversal_and_symlinks() {
     let (dir, daemon) = seeded("art-fetch-disk");
@@ -499,7 +543,7 @@ async fn fetch_serves_canonical_disk_stores_and_blocks_traversal_and_symlinks() 
     // 2. Generic content-addressed blob at $STATE_DIR/artifacts/sha256/<hex>
     let blob_bytes = b"binary-png-bytes".to_vec();
     let blob_sha = sha256_hex(&blob_bytes);
-    let blob_dir = dir.path().join("artifacts/sha256");
+    let blob_dir = dir.path().join("artifacts").join("sha256");
     std::fs::create_dir_all(&blob_dir).expect("blob dir");
     std::fs::write(blob_dir.join(&blob_sha), &blob_bytes).expect("write blob");
 
@@ -545,29 +589,30 @@ async fn fetch_serves_canonical_disk_stores_and_blocks_traversal_and_symlinks() 
     let secret_bytes = b"outside secret payload".to_vec();
     std::fs::write(&secret_file, &secret_bytes).expect("write outside");
     let sym_sha = sha256_hex(&secret_bytes);
-    std::os::unix::fs::symlink(&secret_file, blob_dir.join(&sym_sha)).expect("symlink");
-    host(&daemon, {
-        let sha = sym_sha.clone();
-        let len = secret_bytes.len() as u64;
-        move |tx| {
-            tx.put(v1::Artifact {
-                r#ref: Some(tx.make_ref("artifacts", "art-symlink", 1)),
-                source_revision: "rev-1".into(),
-                digest: sha,
-                media_type: "text/plain".into(),
-                size_bytes: len,
-                author_id: "owner".into(),
-            });
-        }
-    })
-    .await;
-    let sym_err = collect_chunks(&daemon, &owner(), fetch_req("art-symlink"))
-        .await
-        .expect_err("symlink blob must be refused");
-    assert!(
-        matches!(sym_err.code(), Code::PermissionDenied | Code::DataLoss),
-        "unexpected symlink error: {sym_err:?}"
-    );
+    if link_file(&secret_file, &blob_dir.join(&sym_sha)) {
+        host(&daemon, {
+            let sha = sym_sha.clone();
+            let len = secret_bytes.len() as u64;
+            move |tx| {
+                tx.put(v1::Artifact {
+                    r#ref: Some(tx.make_ref("artifacts", "art-symlink", 1)),
+                    source_revision: "rev-1".into(),
+                    digest: sha,
+                    media_type: "text/plain".into(),
+                    size_bytes: len,
+                    author_id: "owner".into(),
+                });
+            }
+        })
+        .await;
+        let sym_err = collect_chunks(&daemon, &owner(), fetch_req("art-symlink"))
+            .await
+            .expect_err("symlink blob must be refused");
+        assert!(
+            matches!(sym_err.code(), Code::PermissionDenied | Code::DataLoss),
+            "unexpected symlink error: {sym_err:?}"
+        );
+    }
 
     // 5. Corrupted/tampered disk bytes fail with DataLoss.
     std::fs::write(blob_dir.join(&blob_sha), b"tampered-bytes!!").expect("tamper");
@@ -716,7 +761,7 @@ async fn fetch_rejects_over_cap_inline_chunks_even_when_metadata_size_is_small()
     shutdown(daemon);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn fetch_rejects_ancestor_symlink_in_artifact_store() {
     let (dir, daemon) = seeded("art-fetch-ancestor-sym");
@@ -729,8 +774,10 @@ async fn fetch_rejects_ancestor_symlink_in_artifact_store() {
 
     // Symlink the `artifacts/sha256` ancestor directory to outside.
     std::fs::create_dir_all(dir.path().join("artifacts")).expect("artifacts dir");
-    std::os::unix::fs::symlink(&outside_sha_dir, dir.path().join("artifacts/sha256"))
-        .expect("ancestor symlink");
+    link_dir(
+        &outside_sha_dir,
+        &dir.path().join("artifacts").join("sha256"),
+    );
 
     host(&daemon, {
         let sha = sha.clone();
@@ -756,7 +803,7 @@ async fn fetch_rejects_ancestor_symlink_in_artifact_store() {
     shutdown(daemon);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn fetch_resolves_verify_manifest_from_configured_manifest_root_with_containment() {
     let (_dir, daemon) = seeded("art-fetch-custom-verify");
@@ -807,7 +854,7 @@ async fn fetch_resolves_verify_manifest_from_configured_manifest_root_with_conta
     // Symlinked custom manifest_root is refused fail-closed.
     let link_parent = TestDir::new("art-fetch-verify-link");
     let sym_root = link_parent.path().join("manifest-link");
-    std::os::unix::fs::symlink(custom_root.path(), &sym_root).expect("symlink root");
+    link_dir(custom_root.path(), &sym_root);
     let sym_cfg = akort_daemon::plan_engine::verify::VerifyConfig {
         manifest_root: Some(sym_root),
         ..Default::default()
@@ -835,7 +882,7 @@ async fn fetch_resolves_verify_manifest_from_configured_manifest_root_with_conta
     )
     .expect("write nested manifest");
     let anc_link = link_parent.path().join("anc-symlink");
-    std::os::unix::fs::symlink(nested_target.path(), &anc_link).expect("ancestor symlink");
+    link_dir(nested_target.path(), &anc_link);
     let anc_cfg = akort_daemon::plan_engine::verify::VerifyConfig {
         manifest_root: Some(anc_link.join("manifests")),
         ..Default::default()
@@ -1209,4 +1256,223 @@ async fn design_artifact_authz_ignores_node_ids_that_collide_with_principals() {
         assert_eq!(denied.code(), Code::PermissionDenied, "{node_id}");
     }
     daemon.shutdown();
+}
+
+#[cfg(any(unix, windows))]
+mod blob_store {
+    use std::io::ErrorKind;
+    use std::path::Path;
+
+    use akort_daemon::artifacts::{
+        MAX_FETCH_ARTIFACT_BYTES, read_artifact_blob, write_artifact_blob,
+    };
+
+    use super::{TestDir, link_dir, link_file, sha256_hex};
+
+    fn temp_leftovers(state: &Path) -> usize {
+        std::fs::read_dir(state.join("artifacts/sha256"))
+            .map(|entries| {
+                entries
+                    .filter(|entry| {
+                        entry
+                            .as_ref()
+                            .is_ok_and(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn round_trips_and_rewrites_identical_content_without_temp_files() {
+        let state = TestDir::new("blob-roundtrip");
+        let payload = b"design snapshot bytes".to_vec();
+        let hex = write_artifact_blob(state.path(), &payload).expect("first write");
+        assert_eq!(hex, sha256_hex(&payload));
+        assert_eq!(hex.len(), 64);
+        assert_eq!(
+            write_artifact_blob(state.path(), &payload).expect("idempotent rewrite"),
+            hex
+        );
+        assert_eq!(
+            read_artifact_blob(state.path(), &hex).expect("read back"),
+            payload
+        );
+        assert_eq!(
+            std::fs::read(state.path().join("artifacts/sha256").join(&hex)).expect("on disk"),
+            payload
+        );
+        assert_eq!(temp_leftovers(state.path()), 0);
+
+        let empty_hex = write_artifact_blob(state.path(), b"").expect("empty blob");
+        assert_eq!(
+            read_artifact_blob(state.path(), &empty_hex).expect("read empty"),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn write_rejects_empty_state_dir_traversal_and_oversize_without_side_effects() {
+        let cwd_before = Path::new("artifacts").exists();
+        let err = write_artifact_blob(Path::new(""), b"payload").expect_err("empty state dir");
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(Path::new("artifacts").exists(), cwd_before);
+
+        let state = TestDir::new("blob-write-reject");
+        std::fs::create_dir(state.path().join("sub")).expect("sub dir");
+        let traversal = state.path().join("sub").join("..").join("elsewhere");
+        let err = write_artifact_blob(&traversal, b"payload").expect_err("`..` in state dir");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(!state.path().join("elsewhere").exists());
+
+        let oversize = vec![7u8; MAX_FETCH_ARTIFACT_BYTES as usize + 1];
+        let err = write_artifact_blob(state.path(), &oversize).expect_err("oversize write");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(!state.path().join("artifacts").exists());
+
+        let at_cap = vec![7u8; MAX_FETCH_ARTIFACT_BYTES as usize];
+        let hex = write_artifact_blob(state.path(), &at_cap).expect("write exactly at cap");
+        assert_eq!(
+            read_artifact_blob(state.path(), &hex)
+                .expect("read at cap")
+                .len() as u64,
+            MAX_FETCH_ARTIFACT_BYTES
+        );
+    }
+
+    #[test]
+    fn read_rejects_malformed_digests_and_reports_missing_blobs() {
+        let state = TestDir::new("blob-read-malformed");
+        let payload = b"present".to_vec();
+        let hex = write_artifact_blob(state.path(), &payload).expect("write");
+        let upper = hex.to_uppercase();
+        let nul = format!("{}\0", &hex[..63]);
+        for bad in [
+            "../x",
+            "abc",
+            "",
+            upper.as_str(),
+            nul.as_str(),
+            &format!("../{hex}"),
+            &format!("{hex}/"),
+            &format!("{}g", &hex[..63]),
+        ] {
+            let err = read_artifact_blob(state.path(), bad).expect_err(bad);
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad:?}");
+        }
+
+        let missing = sha256_hex(b"never written");
+        let err = read_artifact_blob(state.path(), &missing).expect_err("missing blob");
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+
+        let fresh = TestDir::new("blob-read-no-store");
+        let err = read_artifact_blob(fresh.path(), &missing).expect_err("no store at all");
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(
+            !fresh.path().join("artifacts").exists(),
+            "read never creates"
+        );
+
+        let err = read_artifact_blob(Path::new(""), &missing).expect_err("empty state dir");
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        std::fs::create_dir(state.path().join("sub")).expect("sub dir");
+        let traversal = state.path().join("sub").join("..");
+        let err = read_artifact_blob(&traversal, &hex).expect_err("`..` in state dir");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn read_rejects_oversized_blob_and_directory_leaf() {
+        let state = TestDir::new("blob-read-oversize");
+        let store = state.path().join("artifacts/sha256");
+        std::fs::create_dir_all(&store).expect("store dir");
+
+        let big = vec![1u8; MAX_FETCH_ARTIFACT_BYTES as usize + 1];
+        let big_hex = sha256_hex(&big);
+        std::fs::write(store.join(&big_hex), &big).expect("plant oversize blob");
+        let err = read_artifact_blob(state.path(), &big_hex).expect_err("oversize blob");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        let dir_hex = sha256_hex(b"directory at leaf");
+        std::fs::create_dir(store.join(&dir_hex)).expect("directory leaf");
+        let err = read_artifact_blob(state.path(), &dir_hex).expect_err("directory leaf");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn write_refuses_directory_leaf_and_leaves_no_temp_file() {
+        let state = TestDir::new("blob-write-dir-leaf");
+        let payload = b"payload blocked by a directory".to_vec();
+        let hex = sha256_hex(&payload);
+        std::fs::create_dir_all(state.path().join("artifacts/sha256").join(&hex))
+            .expect("directory leaf");
+        write_artifact_blob(state.path(), &payload).expect_err("directory leaf");
+        assert_eq!(temp_leftovers(state.path()), 0);
+    }
+
+    #[test]
+    fn write_refuses_redirected_store_without_writing_through_it() {
+        let payload = b"redirect payload".to_vec();
+
+        let state = TestDir::new("blob-write-link-artifacts");
+        let outside = TestDir::new("blob-write-link-outside");
+        link_dir(outside.path(), &state.path().join("artifacts"));
+        let err = write_artifact_blob(state.path(), &payload).expect_err("linked `artifacts`");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            std::fs::read_dir(outside.path()).expect("outside").count(),
+            0
+        );
+        let err = read_artifact_blob(state.path(), &sha256_hex(&payload))
+            .expect_err("linked `artifacts` read");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+
+        let state = TestDir::new("blob-write-link-sha256");
+        let outside = TestDir::new("blob-write-link-sha256-outside");
+        std::fs::create_dir_all(state.path().join("artifacts")).expect("artifacts dir");
+        link_dir(
+            outside.path(),
+            &state.path().join("artifacts").join("sha256"),
+        );
+        let err = write_artifact_blob(state.path(), &payload).expect_err("linked `sha256`");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            std::fs::read_dir(outside.path()).expect("outside").count(),
+            0
+        );
+
+        let state = TestDir::new("blob-write-file-artifacts");
+        std::fs::write(state.path().join("artifacts"), b"not a directory").expect("plant file");
+        let err = write_artifact_blob(state.path(), &payload).expect_err("file at `artifacts`");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn read_and_write_refuse_a_linked_leaf() {
+        let state = TestDir::new("blob-leaf-link");
+        let outside = TestDir::new("blob-leaf-link-outside");
+        let secret = b"outside secret".to_vec();
+        let secret_file = outside.path().join("secret.txt");
+        std::fs::write(&secret_file, &secret).expect("outside secret");
+        let payload = b"payload addressed by the link name".to_vec();
+        let hex = sha256_hex(&payload);
+        let store = state.path().join("artifacts").join("sha256");
+        std::fs::create_dir_all(&store).expect("store dir");
+        if !link_file(&secret_file, &store.join(&hex)) {
+            return;
+        }
+        let err = read_artifact_blob(state.path(), &hex).expect_err("linked leaf read");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        // Unix `rename` replaces the link itself while Windows refuses; neither may write through it.
+        let written = write_artifact_blob(state.path(), &payload);
+        #[cfg(windows)]
+        assert_eq!(
+            written.expect_err("windows refuses a linked leaf").kind(),
+            ErrorKind::PermissionDenied
+        );
+        #[cfg(unix)]
+        assert_eq!(written.expect("unix replaces the link itself"), hex);
+        assert_eq!(std::fs::read(&secret_file).expect("secret"), secret);
+        assert_eq!(temp_leftovers(state.path()), 0);
+    }
 }
