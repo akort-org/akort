@@ -43,8 +43,7 @@ data class InboxActions(
     val onRefreshThreadReadGrants: () -> Unit = {},
     val onEditOutboxEntry: (String, String) -> Unit = { _, _ -> },
     val onCancelOutboxEntry: (String) -> Unit = {},
-    val onFlushOutbox: () -> Unit = {},
-    val onDiscardRetiredIntents: (String) -> Unit = {}
+    val onFlushOutbox: () -> Unit = {}
 ) {
     companion object {
         fun from(viewModel: AkortMobileViewModel): InboxActions = InboxActions(
@@ -63,8 +62,7 @@ data class InboxActions(
             onRefreshThreadReadGrants = viewModel::refreshThreadReadGrants,
             onEditOutboxEntry = viewModel::editOutboxEntry,
             onCancelOutboxEntry = viewModel::cancelOutboxEntry,
-            onFlushOutbox = viewModel::flushOutbox,
-            onDiscardRetiredIntents = { envId -> viewModel.discardRetiredIntents(envId) }
+            onFlushOutbox = viewModel::flushOutbox
         )
     }
 }

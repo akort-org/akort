@@ -69,7 +69,6 @@ data class SettingsActions(
     val onEnableDirectPublic: (String, String, List<String>, Boolean) -> Unit = { _, _, _, _ -> },
     val onDisableDirectPublic: (String) -> Unit = {},
     val onSetRouteOrder: (String, List<RouteMode>) -> Unit = { _, _ -> },
-    val onDiscardRetiredIntents: (String) -> Unit = {},
     val onRefreshMissionRoi: (String) -> Unit = {},
     val onRefreshDocs: (String, DocKind?) -> Unit = { _, _ -> },
     val onSearchDocs: suspend (String, String, DocKind?) -> List<DocSectionHitRecord> = { _, _, _ -> emptyList() },
@@ -97,7 +96,6 @@ data class SettingsActions(
             onEnableDirectPublic = viewModel::enableDirectPublic,
             onDisableDirectPublic = viewModel::disableDirectPublic,
             onSetRouteOrder = viewModel::setRouteOrder,
-            onDiscardRetiredIntents = { envId -> viewModel.discardRetiredIntents(envId) },
             onRefreshMissionRoi = viewModel::refreshMissionRoi,
             onRefreshDocs = viewModel::refreshDocs,
             onSearchDocs = viewModel::searchDocs,
@@ -273,7 +271,6 @@ fun PairedHostCard(
     onRequestEnableTunnel: (PairedHostRecord) -> Unit,
     onDisableTunnel: (String) -> Unit,
     onSetRouteOrder: (String, List<RouteMode>) -> Unit,
-    onDiscardRetiredIntents: (String) -> Unit,
     onRequestForget: (PairedHostRecord) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -345,28 +342,24 @@ fun PairedHostCard(
             }
 
             if (host.retiredIntentCount > 0L) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(AkortColors.Warn, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("settings.host.retired.${host.envId}"),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
                         text = stringResource(R.string.settings_host_retired_intents, host.retiredIntentCount.toInt()),
                         style = MaterialTheme.typography.labelMedium,
-                        color = AkortColors.Reconnect,
-                        modifier = Modifier.weight(1f)
+                        color = AkortColors.Reconnect
                     )
-                    TextButton(
-                        onClick = { onDiscardRetiredIntents(host.envId) },
-                        modifier = Modifier
-                            .heightIn(min = AkortDimens.MinTarget)
-                            .testTag("settings.host.discard_retired.${host.envId}")
-                    ) {
-                        Text(stringResource(R.string.settings_host_discard_retired), color = AkortColors.Ink)
-                    }
+                    Text(
+                        text = stringResource(R.string.settings_host_retired_mobile_note),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AkortColors.Muted
+                    )
                 }
             }
 
@@ -777,6 +770,8 @@ fun EnableTunnelDialog(
     var endpoint by rememberSaveable(host.envId) { mutableStateOf(host.modes.publicEndpoint.orEmpty()) }
     var cidrsText by rememberSaveable(host.envId) { mutableStateOf(host.modes.publicAllowedCidrs.joinToString(", ")) }
     var riskAcknowledged by rememberSaveable(host.envId) { mutableStateOf(false) }
+    val parsedCidrs = cidrsText.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+    val allowsAnyCidr = parsedCidrs.any { it == "0.0.0.0/0" || it == "::/0" }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -806,6 +801,14 @@ fun EnableTunnelDialog(
                     placeholder = { Text(stringResource(R.string.settings_tunnel_cidrs_placeholder), color = AkortColors.Muted) },
                     colors = settingsFieldColors()
                 )
+                if (allowsAnyCidr) {
+                    Text(
+                        text = stringResource(R.string.settings_mode_tunnel_any_warning),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AkortColors.Danger,
+                        modifier = Modifier.testTag("settings.tunnel.any_cidr_warning")
+                    )
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -839,10 +842,9 @@ fun EnableTunnelDialog(
         },
         confirmButton = {
             Button(
-                enabled = endpoint.isNotBlank() && riskAcknowledged,
+                enabled = endpoint.isNotBlank() && parsedCidrs.isNotEmpty() && riskAcknowledged,
                 onClick = {
-                    val cidrs = cidrsText.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-                    onConfirm(host.envId, endpoint.trim(), cidrs, riskAcknowledged)
+                    onConfirm(host.envId, endpoint.trim(), parsedCidrs, riskAcknowledged)
                     onDismiss()
                 },
                 modifier = Modifier.testTag("settings.tunnel.confirm"),

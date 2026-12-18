@@ -85,7 +85,7 @@ class InboxAccountsTest {
             }
         }
 
-        // Offline guard disables approval controls and surfaces offline banner
+        // Offline guard disables approval controls and policy toggle, and surfaces offline banner
         viewModel.setEnvironmentDisconnected(true)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("inbox.offline_banner").assertIsDisplayed()
@@ -93,10 +93,15 @@ class InboxAccountsTest {
         composeRule.onNodeWithTag("inbox.filter.Models").performClick()
         composeRule.onNodeWithTag("inbox.model.approve.req-atlas-model-approval").assertIsNotEnabled()
         composeRule.onNodeWithTag("inbox.model.deny.req-atlas-model-approval").assertIsNotEnabled()
+        composeRule.onNodeWithTag("inbox.list")
+            .performScrollToNode(hasTestTag("inbox.model_policy.coordinator.claude-opus-4.1"))
+        composeRule.onNodeWithTag("inbox.model_policy.toggle.coordinator.claude-opus-4.1").assertIsNotEnabled()
 
         // Reconnect enables scarce-model approval and policy reverse-state toggle
         viewModel.setEnvironmentDisconnected(false)
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inbox.list")
+            .performScrollToNode(hasTestTag("inbox.card.req-atlas-model-approval"))
         composeRule.onNodeWithTag("inbox.model.approve.req-atlas-model-approval")
             .assertIsEnabled()
             .performClick()
@@ -106,6 +111,7 @@ class InboxAccountsTest {
         composeRule.onNodeWithTag("inbox.list")
             .performScrollToNode(hasTestTag("inbox.model_policy.coordinator.claude-opus-4.1"))
         composeRule.onNodeWithTag("inbox.model_policy.toggle.coordinator.claude-opus-4.1")
+            .assertIsEnabled()
             .performClick()
         composeRule.waitForIdle()
         assertEquals(false, toggledPolicyRequireApproval)
@@ -158,6 +164,7 @@ class InboxAccountsTest {
         assertNotNull(afterRevoke.revokedAtMs)
         assertTrue(client.createThreadReadGrant(grant.threadId, grant.granteeId, ThreadReadGranteeKind.Agent))
         assertTrue(client.refreshThreadReadGrants().any { it.threadId == grant.threadId && it.revokedAtMs == null })
+        viewModel.bootstrap()
 
         // Verify Compose UI renders Gates & Grants reverse controls
         var revokedGrantId: String? = null
@@ -183,11 +190,16 @@ class InboxAccountsTest {
         composeRule.onNodeWithTag("inbox.list").performScrollToNode(hasTestTag("inbox.design_gate.node-root"))
         composeRule.onNodeWithTag("inbox.design_gate.revise.node-root")
             .assertIsDisplayed()
+        // Revoked grant with an active duplicate must not offer Re-grant
         composeRule.onNodeWithTag("inbox.list").performScrollToNode(hasTestTag("inbox.grant.${grant.id}"))
-        composeRule.onNodeWithTag("inbox.grant.revoke.${grant.id}")
+        composeRule.onNodeWithTag("inbox.grant.regrant.${grant.id}").assertDoesNotExist()
+        // Active duplicate grant can be revoked
+        val activeGrant = viewModel.uiState.value.threadReadGrants.first { it.revokedAtMs == null }
+        composeRule.onNodeWithTag("inbox.list").performScrollToNode(hasTestTag("inbox.grant.${activeGrant.id}"))
+        composeRule.onNodeWithTag("inbox.grant.revoke.${activeGrant.id}")
             .performClick()
         composeRule.waitForIdle()
-        assertEquals(grant.id, revokedGrantId)
+        assertEquals(activeGrant.id, revokedGrantId)
     }
 
     @Test
@@ -204,6 +216,7 @@ class InboxAccountsTest {
 
         var editedPayload: Pair<String, String>? = null
         var cancelledId: String? = null
+        var flushed = false
 
         composeRule.setContent {
             val state by viewModel.uiState.collectAsState()
@@ -219,6 +232,10 @@ class InboxAccountsTest {
                         onCancelOutboxEntry = { id ->
                             cancelledId = id
                             viewModel.cancelOutboxEntry(id)
+                        },
+                        onFlushOutbox = {
+                            flushed = true
+                            viewModel.flushOutbox()
                         }
                     )
                 )
@@ -228,6 +245,7 @@ class InboxAccountsTest {
         composeRule.onNodeWithTag("inbox.outbox.panel").assertIsDisplayed()
         composeRule.onNodeWithTag("inbox.outbox.item.${queuedItem.clientRequestId}").assertIsDisplayed()
         composeRule.onNodeWithTag("inbox.outbox.flush").assertIsNotEnabled()
+        composeRule.onNodeWithTag("inbox.outbox.retired.env-north").assertIsDisplayed()
 
         // Edit queued message via dialog
         composeRule.onNodeWithTag("inbox.outbox.edit.${queuedItem.clientRequestId}").performClick()
@@ -236,14 +254,21 @@ class InboxAccountsTest {
         composeRule.waitForIdle()
         assertEquals(queuedItem.clientRequestId to "Updated queued command", editedPayload)
 
-        // Reconnect enables flush button; cancel removes the entry
-        viewModel.setEnvironmentDisconnected(false)
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("inbox.outbox.flush").assertIsEnabled()
-
+        // Cancel requires confirmation dialog (pre-confirm is a no-op)
         composeRule.onNodeWithTag("inbox.outbox.cancel.${queuedItem.clientRequestId}").performClick()
         composeRule.waitForIdle()
+        assertNull(cancelledId)
+        composeRule.onNodeWithTag("inbox.outbox.cancel_confirm").performClick()
+        composeRule.waitForIdle()
         assertEquals(queuedItem.clientRequestId, cancelledId)
+
+        // Queue another item offline, reconnect, and click Flush
+        viewModel.queueMessage(threadId, "Second queued command")
+        viewModel.setEnvironmentDisconnected(false)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inbox.outbox.flush").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertTrue(flushed)
     }
 
     @Test
@@ -313,9 +338,11 @@ class InboxAccountsTest {
         composeRule.waitForIdle()
         assertEquals("src-claude-team" to false, toggledSource)
 
-        // Force-migrate requires confirmation dialog
+        // Force-migrate requires confirmation dialog (pre-confirm is a no-op)
         composeRule.onNodeWithTag("account.force_migrate.acct-claude-team")
             .performClick()
+        composeRule.waitForIdle()
+        assertNull(statusUpdate)
         composeRule.onNodeWithTag("account.force_migrate_confirm").performClick()
         composeRule.waitForIdle()
         assertEquals(
@@ -383,9 +410,11 @@ class InboxAccountsTest {
         )
         assertEquals(UpdateChannel.Beta, policySaved?.policy?.channel)
 
-        // Verify Compose UI flows for QR pairing dialog, Tunnel risk gate, ROI, Docs, and Updates
+        // Verify Compose UI flows for QR pairing dialog, Tunnel CIDR+risk gate, Forget confirmation, ROI, Docs, and Updates
         var qrBeginArgs: Pair<String, String>? = null
-        var tunnelEnableArgs: Triple<String, String, Boolean>? = null
+        var tunnelEnableArgs: Triple<String, String, List<String>>? = null
+        var forgottenEnvId: String? = null
+        var appliedUpdateVersion: String? = null
 
         composeRule.setContent {
             val state by viewModel.uiState.collectAsState()
@@ -399,8 +428,16 @@ class InboxAccountsTest {
                             viewModel.beginPairingQr(qr, addr)
                         },
                         onEnableDirectPublic = { envId, endpoint, cidrs, ack ->
-                            tunnelEnableArgs = Triple(envId, endpoint, ack)
+                            if (ack) tunnelEnableArgs = Triple(envId, endpoint, cidrs)
                             viewModel.enableDirectPublic(envId, endpoint, cidrs, ack)
+                        },
+                        onForgetHost = { envId ->
+                            forgottenEnvId = envId
+                            viewModel.forgetHost(envId)
+                        },
+                        onApplyUpdate = { version, target, drain, grace ->
+                            appliedUpdateVersion = version
+                            viewModel.applyUpdate(version, target, drain, grace)
                         }
                     )
                 )
@@ -416,16 +453,31 @@ class InboxAccountsTest {
         composeRule.waitForIdle()
         assertEquals("akort://pair?env=env-qr" to "qr-host.local:443", qrBeginArgs)
 
-        // Tunnel dialog blocks submit until risk checkbox is acknowledged
+        // Tunnel dialog blocks submit until endpoint, >=1 CIDR, and risk checkbox are all set; warns on 0.0.0.0/0
         composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.host.env-studio"))
         composeRule.onNodeWithTag("settings.host.enable_tunnel.env-studio")
             .performClick()
         composeRule.onNodeWithTag("settings.tunnel.endpoint_input").performTextInput("tunnel.akort.example:443")
-        composeRule.onNodeWithTag("settings.tunnel.confirm").assertIsNotEnabled()
         composeRule.onNodeWithTag("settings.tunnel.risk_checkbox").performClick()
+        composeRule.onNodeWithTag("settings.tunnel.confirm").assertIsNotEnabled()
+        composeRule.onNodeWithTag("settings.tunnel.cidrs_input").performTextInput("0.0.0.0/0")
+        composeRule.onNodeWithTag("settings.tunnel.any_cidr_warning").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings.tunnel.cidrs_input").performTextReplacement("203.0.113.0/24")
         composeRule.onNodeWithTag("settings.tunnel.confirm").assertIsEnabled().performClick()
         composeRule.waitForIdle()
-        assertEquals(Triple("env-studio", "tunnel.akort.example:443", true), tunnelEnableArgs)
+        assertEquals(Triple("env-studio", "tunnel.akort.example:443", listOf("203.0.113.0/24")), tunnelEnableArgs)
+
+        // Forget host requires confirmation dialog (pre-confirm is a no-op)
+        composeRule.onNodeWithTag("settings.host.forget.env-studio").performClick()
+        composeRule.waitForIdle()
+        assertNull(forgottenEnvId)
+        composeRule.onNodeWithTag("settings.host.forget_confirm").performClick()
+        composeRule.waitForIdle()
+        assertEquals("env-studio", forgottenEnvId)
+
+        // Retired intents notice renders cleanly for env-north
+        composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.host.env-north"))
+        composeRule.onNodeWithTag("settings.host.retired.env-north").assertIsDisplayed()
 
         // ROI usage, Docs map, and Daemon updates sections render cleanly
         composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.roi.section"))
@@ -441,7 +493,17 @@ class InboxAccountsTest {
 
         composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.updates.section"))
         composeRule.onNodeWithTag("settings.updates.phase").assertIsDisplayed()
-        composeRule.onNodeWithTag("settings.updates.check").assertIsEnabled()
+        composeRule.onNodeWithTag("settings.updates.check").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+
+        // Apply update requires confirmation dialog (pre-confirm is a no-op)
+        composeRule.onNodeWithTag("settings.list").performScrollToNode(hasTestTag("settings.updates.section"))
+        composeRule.onNodeWithTag("settings.updates.apply").performClick()
+        composeRule.waitForIdle()
+        assertNull(appliedUpdateVersion)
+        composeRule.onNodeWithTag("settings.updates.apply_confirm").performClick()
+        composeRule.waitForIdle()
+        assertEquals("1.0.1", appliedUpdateVersion)
     }
 
     @Test

@@ -123,9 +123,12 @@
     <string name="inbox_outbox_item_thread">Thread: %1$s</string>
     <string name="inbox_outbox_edit">Edit</string>
     <string name="inbox_outbox_cancel_entry">Cancel entry</string>
+    <string name="inbox_outbox_cancel_dialog_title">Cancel queued message</string>
+    <string name="inbox_outbox_cancel_dialog_message">Discard this queued offline message? It will not be sent when the host reconnects.</string>
+    <string name="inbox_outbox_cancel_confirm">Discard message</string>
     <string name="inbox_outbox_edit_dialog_title">Edit queued message</string>
     <string name="inbox_outbox_retired">%1$d retired intents on %2$s</string>
-    <string name="inbox_outbox_discard_retired">Discard retired</string>
+    <string name="inbox_outbox_retired_mobile_note">Retired intents are retained on the host and cannot be cleared from mobile yet.</string>
 
     <string name="accounts_back">Back</string>
     <string name="accounts_refresh">Refresh</string>
@@ -214,7 +217,7 @@
     <string name="settings_host_spki">SPKI: %1$s</string>
     <string name="settings_host_scopes">Scopes: %1$s</string>
     <string name="settings_host_retired_intents">%1$d retired intents</string>
-    <string name="settings_host_discard_retired">Discard retired</string>
+    <string name="settings_host_retired_mobile_note">Retired intents cannot be cleared from mobile yet; clear them on the host.</string>
     <string name="settings_host_connect">Connect</string>
     <string name="settings_host_connected">Connected</string>
     <string name="settings_host_forget">Forget host</string>
@@ -255,7 +258,7 @@
 
     <string name="settings_pair_mode_qr">QR payload</string>
     <string name="settings_pair_mode_typed">Typed code</string>
-    <string name="settings_pair_qr_label">Scanned QR URI</string>
+    <string name="settings_pair_qr_label">Pairing QR URI (paste)</string>
     <string name="settings_pair_qr_placeholder">akort://pair?env=...</string>
     <string name="settings_pair_address_label">Host address (host:port)</string>
     <string name="settings_pair_address_placeholder">studio-mbp.local:443</string>
@@ -316,6 +319,7 @@
     <string name="settings_docs_reader_show_toc">Show TOC</string>
     <string name="settings_docs_reader_show_body">Show body</string>
     <string name="settings_docs_reader_close">Close</string>
+    <string name="settings_docs_reader_loading">Loading document...</string>
     <string name="settings_docs_reader_unavailable">Document content is unavailable on this host.</string>
     <string name="settings_docs_toc_entry">%1$s (~%2$d tok)</string>
 
@@ -336,6 +340,9 @@
     <string name="settings_updates_check">Check for update</string>
     <string name="settings_updates_stage">Stage update</string>
     <string name="settings_updates_apply">Apply update</string>
+    <string name="settings_updates_apply_dialog_title">Confirm update rollout</string>
+    <string name="settings_updates_apply_dialog_message">Apply v%1$s to %2$s using drain mode %3$s?</string>
+    <string name="settings_updates_apply_confirm">Confirm apply</string>
     <string name="settings_updates_cancel">Cancel update</string>
     <string name="settings_updates_refresh">Refresh status</string>
     <string name="settings_updates_target_label">Apply target</string>

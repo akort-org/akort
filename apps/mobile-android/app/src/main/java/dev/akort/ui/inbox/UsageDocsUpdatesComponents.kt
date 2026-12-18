@@ -336,6 +336,8 @@ fun DocsMapSection(
     var searchHits by remember { mutableStateOf<List<DocSectionHitRecord>?>(null) }
     var readerDocId by rememberSaveable { mutableStateOf<String?>(null) }
     var readerTocOnly by rememberSaveable { mutableStateOf(false) }
+    var readerRequestSeq by remember { mutableStateOf(0) }
+    var readerLoading by remember { mutableStateOf(false) }
     var readerResult by remember { mutableStateOf<DocReadResultRecord?>(null) }
     var readerUnavailable by remember { mutableStateOf(false) }
 
@@ -343,19 +345,36 @@ fun DocsMapSection(
         if (selectedKind == null) docsIndex else docsIndex.filter { it.kind == selectedKind }
     }
 
+    fun closeReader() {
+        readerRequestSeq += 1
+        readerDocId = null
+        readerLoading = false
+        readerResult = null
+        readerUnavailable = false
+    }
+
     fun openDoc(docId: String, tocOnly: Boolean, section: String? = null) {
+        val requestSeq = readerRequestSeq + 1
+        readerRequestSeq = requestSeq
         if (projectId.isBlank()) {
             readerDocId = docId
             readerTocOnly = tocOnly
+            readerLoading = false
             readerResult = null
             readerUnavailable = true
             return
         }
         readerDocId = docId
         readerTocOnly = tocOnly
+        readerLoading = true
+        readerResult = null
         readerUnavailable = false
         coroutineScope.launch {
             val loaded = onReadDoc(projectId, docId, tocOnly, section)
+            if (readerRequestSeq != requestSeq || readerDocId != docId || readerTocOnly != tocOnly) {
+                return@launch
+            }
+            readerLoading = false
             readerResult = loaded
             readerUnavailable = loaded == null
         }
@@ -623,11 +642,7 @@ fun DocsMapSection(
     if (openDocId != null) {
         val loaded = readerResult
         AlertDialog(
-            onDismissRequest = {
-                readerDocId = null
-                readerResult = null
-                readerUnavailable = false
-            },
+            onDismissRequest = { closeReader() },
             modifier = Modifier.testTag("settings.docs.reader"),
             containerColor = AkortColors.Palette,
             title = {
@@ -643,7 +658,25 @@ fun DocsMapSection(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (readerUnavailable || loaded == null) {
+                    if (readerLoading) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings.docs.reader.loading"),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth(),
+                                color = AkortColors.Accent,
+                                trackColor = AkortColors.Raised
+                            )
+                            Text(
+                                text = stringResource(R.string.settings_docs_reader_loading),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = AkortColors.Muted
+                            )
+                        }
+                    } else if (readerUnavailable || loaded == null) {
                         Text(
                             text = stringResource(R.string.settings_docs_reader_unavailable),
                             style = MaterialTheme.typography.bodyMedium,
@@ -711,11 +744,7 @@ fun DocsMapSection(
             },
             confirmButton = {
                 Button(
-                    onClick = {
-                        readerDocId = null
-                        readerResult = null
-                        readerUnavailable = false
-                    },
+                    onClick = { closeReader() },
                     colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Tray, contentColor = AkortColors.Ink)
                 ) {
                     Text(stringResource(R.string.settings_docs_reader_close))
@@ -739,6 +768,7 @@ fun DaemonUpdatesSection(
     var selectedTarget by rememberSaveable { mutableStateOf(UpdateApplyTarget.Daemon) }
     var selectedDrainMode by rememberSaveable { mutableStateOf(UpdateDrainMode.WaitActiveTurns) }
     var stagedPolicy by remember(updateStatus?.policy) { mutableStateOf(updateStatus?.policy) }
+    var confirmApplyVersion by rememberSaveable { mutableStateOf<String?>(null) }
 
     Column(
         modifier = modifier
@@ -983,14 +1013,7 @@ fun DaemonUpdatesSection(
 
                 if (candidate != null && updateStatus.phase != UpdatePhase.Applying) {
                     Button(
-                        onClick = {
-                            onApplyUpdate(
-                                candidate.version,
-                                selectedTarget,
-                                selectedDrainMode,
-                                updateStatus.policy?.drainGraceSecs
-                            )
-                        },
+                        onClick = { confirmApplyVersion = candidate.version },
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = AkortDimens.MinTarget)
@@ -1118,5 +1141,55 @@ fun DaemonUpdatesSection(
                 }
             }
         }
+    }
+
+    confirmApplyVersion?.let { version ->
+        val targetLabel = stringResource(
+            if (selectedTarget == UpdateApplyTarget.Daemon) R.string.settings_updates_target_daemon
+            else R.string.settings_updates_target_desktop
+        )
+        val drainLabel = stringResource(
+            if (selectedDrainMode == UpdateDrainMode.WaitActiveTurns) R.string.settings_updates_drain_wait
+            else R.string.settings_updates_drain_hibernate
+        )
+        AlertDialog(
+            onDismissRequest = { confirmApplyVersion = null },
+            containerColor = AkortColors.Palette,
+            title = { Text(stringResource(R.string.settings_updates_apply_dialog_title), color = AkortColors.Ink) },
+            text = {
+                Text(
+                    text = stringResource(
+                        R.string.settings_updates_apply_dialog_message,
+                        version,
+                        targetLabel,
+                        drainLabel
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = AkortColors.Body
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmApplyVersion = null }) {
+                    Text(stringResource(R.string.common_cancel), color = AkortColors.Muted)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onApplyUpdate(
+                            version,
+                            selectedTarget,
+                            selectedDrainMode,
+                            updateStatus.policy?.drainGraceSecs
+                        )
+                        confirmApplyVersion = null
+                    },
+                    modifier = Modifier.testTag("settings.updates.apply_confirm"),
+                    colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Primary, contentColor = AkortColors.OnPrimary)
+                ) {
+                    Text(stringResource(R.string.settings_updates_apply_confirm))
+                }
+            }
+        )
     }
 }

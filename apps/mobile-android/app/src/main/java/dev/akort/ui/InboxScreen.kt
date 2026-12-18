@@ -452,6 +452,7 @@ fun InboxScreen(
                                     onCheckedChange = { checked ->
                                         actions.onSaveModelApprovalPolicy(policy.copy(requireOwnerApproval = checked))
                                     },
+                                    enabled = !state.isEnvironmentDisconnected,
                                     modifier = Modifier.testTag("inbox.model_policy.toggle.${policy.roleKey}.${policy.modelKey}"),
                                     colors = SwitchDefaults.colors(
                                         checkedThumbColor = AkortColors.OnPrimary,
@@ -721,6 +722,7 @@ fun InboxScreen(
                                 grantKind = ThreadReadGranteeKind.Agent
                                 showGrantDialog = true
                             },
+                            enabled = !state.isEnvironmentDisconnected,
                             modifier = Modifier
                                 .heightIn(min = AkortDimens.MinTarget)
                                 .testTag("inbox.grant.create"),
@@ -778,6 +780,7 @@ fun InboxScreen(
                         if (active) {
                             Button(
                                 onClick = { actions.onRevokeThreadReadGrant(grant.id) },
+                                enabled = !state.isEnvironmentDisconnected,
                                 modifier = Modifier
                                     .heightIn(min = AkortDimens.MinTarget)
                                     .testTag("inbox.grant.revoke.${grant.id}"),
@@ -785,16 +788,25 @@ fun InboxScreen(
                                 shape = RoundedCornerShape(10.dp)
                             ) { Text(stringResource(R.string.inbox_grant_revoke)) }
                         } else {
-                            Button(
-                                onClick = {
-                                    actions.onCreateThreadReadGrant(grant.threadId, grant.granteeId, grant.granteeKind)
-                                },
-                                modifier = Modifier
-                                    .heightIn(min = AkortDimens.MinTarget)
-                                    .testTag("inbox.grant.regrant.${grant.id}"),
-                                colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Tray, contentColor = AkortColors.Ink),
-                                shape = RoundedCornerShape(10.dp)
-                            ) { Text(stringResource(R.string.inbox_grant_regrant)) }
+                            val hasActiveDuplicate = state.threadReadGrants.any { other ->
+                                other.revokedAtMs == null &&
+                                    other.threadId == grant.threadId &&
+                                    other.granteeId == grant.granteeId &&
+                                    other.granteeKind == grant.granteeKind
+                            }
+                            if (!hasActiveDuplicate) {
+                                Button(
+                                    onClick = {
+                                        actions.onCreateThreadReadGrant(grant.threadId, grant.granteeId, grant.granteeKind)
+                                    },
+                                    enabled = !state.isEnvironmentDisconnected,
+                                    modifier = Modifier
+                                        .heightIn(min = AkortDimens.MinTarget)
+                                        .testTag("inbox.grant.regrant.${grant.id}"),
+                                    colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Tray, contentColor = AkortColors.Ink),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) { Text(stringResource(R.string.inbox_grant_regrant)) }
+                            }
                         }
                     }
                 }
@@ -884,7 +896,7 @@ fun InboxScreen(
                             actions.onReviseDesign(gate.nodeId, structuralRev, artifact.revision, reviseFeedback.trim())
                             reviseTarget = null
                         },
-                        enabled = reviseFeedback.isNotBlank(),
+                        enabled = !state.isEnvironmentDisconnected && reviseFeedback.isNotBlank(),
                         modifier = Modifier.testTag("inbox.design_gate.revise_submit"),
                         colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Primary, contentColor = AkortColors.OnPrimary)
                     ) { Text(stringResource(R.string.common_save)) }
@@ -929,7 +941,7 @@ fun InboxScreen(
                             actions.onWaiveDesignGate(gate.nodeId, structuralRev, waiveReason.trim())
                             waiveTarget = null
                         },
-                        enabled = waiveReason.isNotBlank(),
+                        enabled = !state.isEnvironmentDisconnected && waiveReason.isNotBlank(),
                         modifier = Modifier.testTag("inbox.design_gate.waive_submit"),
                         colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Primary, contentColor = AkortColors.OnPrimary)
                     ) { Text(stringResource(R.string.common_save)) }
@@ -1014,7 +1026,7 @@ fun InboxScreen(
                         actions.onCreateThreadReadGrant(grantThreadId.trim(), grantGranteeId.trim(), grantKind)
                         showGrantDialog = false
                     },
-                    enabled = grantThreadId.isNotBlank() && grantGranteeId.isNotBlank(),
+                    enabled = !state.isEnvironmentDisconnected && grantThreadId.isNotBlank() && grantGranteeId.isNotBlank(),
                     modifier = Modifier.testTag("inbox.grant.create_submit"),
                     colors = ButtonDefaults.buttonColors(containerColor = AkortColors.Primary, contentColor = AkortColors.OnPrimary)
                 ) { Text(stringResource(R.string.inbox_grant_create_submit)) }

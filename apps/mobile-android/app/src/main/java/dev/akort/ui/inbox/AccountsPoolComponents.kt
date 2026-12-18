@@ -164,17 +164,13 @@ private fun PoolPill(
 @Composable
 fun QuotaWindowBar(
     window: QuotaWindowRecord,
+    slotLabel: String,
     resetHint: String?,
     modifier: Modifier = Modifier
 ) {
     val fraction = window.usedFraction.toFloat().coerceIn(0f, 1f)
     val usedPct = (window.usedFraction.coerceIn(0.0, 1.0) * 100).toInt()
     val remainingPct = 100 - usedPct
-    val label = when (window.windowKey) {
-        "5h" -> stringResource(R.string.accounts_quota_5h)
-        "7d" -> stringResource(R.string.accounts_quota_7d)
-        else -> window.windowKey
-    }
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -184,7 +180,7 @@ fun QuotaWindowBar(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(label, style = MaterialTheme.typography.labelSmall, color = AkortColors.Ink)
+            Text(slotLabel, style = MaterialTheme.typography.labelSmall, color = AkortColors.Ink)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = stringResource(R.string.accounts_quota_used, usedPct),
@@ -306,7 +302,8 @@ fun AccountSourceCard(
     val showCooldown = source.inCooldown == true || effectiveStatus == AccountLifecycleStatus.Cooldown
     val activePins = linkedAccount?.activePins?.toLong() ?: source.activePins
     val pinGeneration = linkedAccount?.pinGeneration ?: source.generation
-    val extraWindows = source.quotas.filter { it.windowKey != "5h" && it.windowKey != "7d" }
+    val dedicatedWindowIds = setOfNotNull(source.window5h?.id, source.window7d?.id)
+    val extraWindows = source.quotas.filter { it.id !in dedicatedWindowIds }
     val reset5h = linkedAccount?.resetFiveHour?.takeIf { it.isNotBlank() } ?: resetTimeLabel(source.window5h?.resetsAtMs)
     val reset7d = linkedAccount?.resetWeekly?.takeIf { it.isNotBlank() } ?: resetTimeLabel(source.window7d?.resetsAtMs)
 
@@ -394,6 +391,7 @@ fun AccountSourceCard(
             source.window5h?.let { window ->
                 QuotaWindowBar(
                     window = window,
+                    slotLabel = stringResource(R.string.accounts_quota_5h),
                     resetHint = reset5h,
                     modifier = Modifier.testTag("account_source.quota_5h.${source.id}")
                 )
@@ -401,6 +399,7 @@ fun AccountSourceCard(
             source.window7d?.let { window ->
                 QuotaWindowBar(
                     window = window,
+                    slotLabel = stringResource(R.string.accounts_quota_7d),
                     resetHint = reset7d,
                     modifier = Modifier.testTag("account_source.quota_7d.${source.id}")
                 )
@@ -408,6 +407,7 @@ fun AccountSourceCard(
             extraWindows.forEach { window ->
                 QuotaWindowBar(
                     window = window,
+                    slotLabel = window.windowKey,
                     resetHint = resetTimeLabel(window.resetsAtMs),
                     modifier = Modifier.testTag("account_source.quota_${window.windowKey}.${source.id}")
                 )

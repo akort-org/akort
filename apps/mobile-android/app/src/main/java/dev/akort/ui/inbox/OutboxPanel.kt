@@ -41,6 +41,7 @@ fun OutboxPanel(
 ) {
     var editingItem by remember { mutableStateOf<PendingOutboxItem?>(null) }
     var editBody by remember { mutableStateOf("") }
+    var cancellingItem by remember { mutableStateOf<PendingOutboxItem?>(null) }
     val retiredHosts = state.pairedHosts.filter { it.retiredIntentCount > 0 }
 
     Surface(
@@ -172,7 +173,7 @@ fun OutboxPanel(
                                 ) { Text(stringResource(R.string.inbox_outbox_edit)) }
 
                                 Button(
-                                    onClick = { actions.onCancelOutboxEntry(item.clientRequestId) },
+                                    onClick = { cancellingItem = item },
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = AkortDimens.MinTarget)
@@ -190,9 +191,49 @@ fun OutboxPanel(
             }
 
             retiredHosts.forEach { host ->
-                RetiredIntentsRow(host = host, onDiscard = { actions.onDiscardRetiredIntents(host.envId) })
+                RetiredIntentsRow(host = host)
             }
         }
+    }
+
+    cancellingItem?.let { item ->
+        AlertDialog(
+            onDismissRequest = { cancellingItem = null },
+            containerColor = AkortColors.Palette,
+            title = {
+                Text(
+                    text = stringResource(R.string.inbox_outbox_cancel_dialog_title),
+                    color = AkortColors.Ink
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.inbox_outbox_cancel_dialog_message),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = AkortColors.Body
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { cancellingItem = null }) {
+                    Text(stringResource(R.string.common_cancel), color = AkortColors.Muted)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        actions.onCancelOutboxEntry(item.clientRequestId)
+                        cancellingItem = null
+                    },
+                    modifier = Modifier.testTag("inbox.outbox.cancel_confirm"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AkortColors.Danger,
+                        contentColor = AkortColors.Bg
+                    )
+                ) {
+                    Text(stringResource(R.string.inbox_outbox_cancel_confirm))
+                }
+            }
+        )
     }
 
     editingItem?.let { item ->
@@ -250,8 +291,7 @@ fun OutboxPanel(
 
 @Composable
 private fun RetiredIntentsRow(
-    host: PairedHostRecord,
-    onDiscard: () -> Unit
+    host: PairedHostRecord
 ) {
     Surface(
         modifier = Modifier
@@ -261,30 +301,20 @@ private fun RetiredIntentsRow(
         color = AkortColors.Warn,
         border = BorderStroke(1.dp, AkortColors.Reconnect)
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
                 text = stringResource(R.string.inbox_outbox_retired, host.retiredIntentCount, host.envId),
                 style = MaterialTheme.typography.labelMedium,
-                color = AkortColors.Reconnect,
-                modifier = Modifier.weight(1f)
+                color = AkortColors.Reconnect
             )
-            Button(
-                onClick = onDiscard,
-                modifier = Modifier
-                    .heightIn(min = AkortDimens.MinTarget)
-                    .testTag("inbox.outbox.discard_retired.${host.envId}"),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = AkortColors.Tray,
-                    contentColor = AkortColors.Danger
-                ),
-                shape = RoundedCornerShape(10.dp)
-            ) {
-                Text(stringResource(R.string.inbox_outbox_discard_retired))
-            }
+            Text(
+                text = stringResource(R.string.inbox_outbox_retired_mobile_note),
+                style = MaterialTheme.typography.labelSmall,
+                color = AkortColors.Muted
+            )
         }
     }
 }
