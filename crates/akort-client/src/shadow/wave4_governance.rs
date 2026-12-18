@@ -1394,6 +1394,29 @@ impl Shared {
         )
     }
 
+    /// The daemon's `meta_identity` target check: every updater mutation must name this host's environment.
+    fn require_update_env(&self, meta: Option<&v1::CommandMeta>) -> R<()> {
+        let w = self.world.lock();
+        let meta = meta.ok_or_else(|| ClientError::InvalidArgument("meta is required".into()))?;
+        akort_proto::parse_request_id("meta.client_request_id", &meta.client_request_id)?;
+        if meta.device_id.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "meta.device_id is required".into(),
+            ));
+        }
+        let target = meta
+            .target
+            .as_ref()
+            .ok_or_else(|| ClientError::InvalidArgument("meta.target is required".into()))?;
+        if target.environment_id != w.env_id {
+            return Err(ClientError::NotFound(format!(
+                "environment {:?} is not served by this host",
+                target.environment_id
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn get_update_status(
         &self,
         request: v1::GetUpdateStatusRequest,
@@ -1429,6 +1452,7 @@ impl Shared {
     }
 
     pub(crate) fn check_for_update(&self, request: v1::CheckForUpdateRequest) -> R<v1::Receipt> {
+        self.require_update_env(request.meta.as_ref())?;
         self.command(
             "check_for_update",
             &request,
@@ -1448,17 +1472,20 @@ impl Shared {
     }
 
     pub(crate) fn stage_update(&self, request: v1::StageUpdateRequest) -> R<v1::Receipt> {
+        self.require_update_env(request.meta.as_ref())?;
         self.command("stage_update", &request, request.meta.as_ref(), |w, ctx| {
+            check_update_revision(ctx.expected_revision, w.governance.update.revision)?;
             if !valid_update_version(&request.version) {
                 return Err(issue(v1::IssueCode::InvalidArgument));
             }
-            check_update_revision(ctx.expected_revision, w.governance.update.revision)?;
             Err(issue(v1::IssueCode::NotFound))
         })
     }
 
     pub(crate) fn apply_update(&self, request: v1::ApplyUpdateRequest) -> R<v1::Receipt> {
+        self.require_update_env(request.meta.as_ref())?;
         self.command("apply_update", &request, request.meta.as_ref(), |w, ctx| {
+            check_update_revision(ctx.expected_revision, w.governance.update.revision)?;
             if !valid_update_version(&request.version) {
                 return Err(issue(v1::IssueCode::InvalidArgument));
             }
@@ -1478,23 +1505,23 @@ impl Shared {
             {
                 return Err(issue(v1::IssueCode::InvalidArgument));
             }
-            check_update_revision(ctx.expected_revision, w.governance.update.revision)?;
             Err(issue(v1::IssueCode::NotFound))
         })
     }
 
     pub(crate) fn cancel_update(&self, request: v1::CancelUpdateRequest) -> R<v1::Receipt> {
+        self.require_update_env(request.meta.as_ref())?;
         self.command(
             "cancel_update",
             &request,
             request.meta.as_ref(),
             |w, ctx| {
+                check_update_revision(ctx.expected_revision, w.governance.update.revision)?;
                 if let Some(version) = request.version.as_deref()
                     && !valid_update_version(version)
                 {
                     return Err(issue(v1::IssueCode::InvalidArgument));
                 }
-                check_update_revision(ctx.expected_revision, w.governance.update.revision)?;
                 if request.version.is_some() {
                     return Err(issue(v1::IssueCode::NotFound));
                 }
@@ -1511,11 +1538,13 @@ impl Shared {
     }
 
     pub(crate) fn set_update_policy(&self, request: v1::SetUpdatePolicyRequest) -> R<v1::Receipt> {
+        self.require_update_env(request.meta.as_ref())?;
         self.command(
             "set_update_policy",
             &request,
             request.meta.as_ref(),
             |w, ctx| {
+                check_update_revision(ctx.expected_revision, w.governance.update.revision)?;
                 let policy = request
                     .policy
                     .as_ref()
@@ -1534,7 +1563,6 @@ impl Shared {
                 {
                     return Err(issue(v1::IssueCode::InvalidArgument));
                 }
-                check_update_revision(ctx.expected_revision, w.governance.update.revision)?;
                 let revision = w.governance.update.revision + 1;
                 w.governance.update.revision = revision;
                 w.governance.update.policy = v1::UpdatePolicy {
@@ -2845,5 +2873,197 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after_policy.policy, Some(updated_policy));
+    }
+
+    #[tokio::test]
+    async fn updater_stale_revision_precedes_payload_validation_like_the_daemon() {
+        let (client, _) = ShadowBackend::atlas();
+        // An earlier mutation advances the revision to 1 so expected_revision=99 is stale.
+        let cancelled = client
+            .cancel_update(v1::CancelUpdateRequest {
+                meta: meta(&client),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(cancelled.revision, 1);
+
+        let stale = || {
+            let mut stale = meta(&client).unwrap();
+            stale.expected_revision = 99;
+            Some(stale)
+        };
+        let cases = vec![
+            client
+                .stage_update(v1::StageUpdateRequest {
+                    meta: stale(),
+                    version: "../1.2.3".into(),
+                })
+                .await
+                .unwrap(),
+            client
+                .apply_update(v1::ApplyUpdateRequest {
+                    meta: stale(),
+                    version: "1.2.3".into(),
+                    grace_secs: Some(MAX_DRAIN_GRACE_SECS + 1),
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+            client
+                .apply_update(v1::ApplyUpdateRequest {
+                    meta: stale(),
+                    version: "1.2.3".into(),
+                    apply_target: Some(99),
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+            client
+                .apply_update(v1::ApplyUpdateRequest {
+                    meta: stale(),
+                    version: "1.2.3".into(),
+                    drain_mode: Some(99),
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+            client
+                .cancel_update(v1::CancelUpdateRequest {
+                    meta: stale(),
+                    version: Some("../1.2.3".into()),
+                })
+                .await
+                .unwrap(),
+            client
+                .set_update_policy(v1::SetUpdatePolicyRequest {
+                    meta: stale(),
+                    policy: None,
+                })
+                .await
+                .unwrap(),
+            client
+                .set_update_policy(v1::SetUpdatePolicyRequest {
+                    meta: stale(),
+                    policy: Some(v1::UpdatePolicy {
+                        channel: Some(99),
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .unwrap(),
+            client
+                .set_update_policy(v1::SetUpdatePolicyRequest {
+                    meta: stale(),
+                    policy: Some(v1::UpdatePolicy {
+                        drain_grace_secs: MAX_DRAIN_GRACE_SECS + 1,
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .unwrap(),
+            client
+                .set_update_policy(v1::SetUpdatePolicyRequest {
+                    meta: stale(),
+                    policy: Some(v1::UpdatePolicy {
+                        manifest_url: Some("http://insecure.example/release.json".into()),
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .unwrap(),
+        ];
+        for (i, receipt) in cases.iter().enumerate() {
+            assert_eq!(
+                code(receipt),
+                Some(v1::IssueCode::RevisionConflict),
+                "stale+invalid case {i} matches the daemon's revision-first check"
+            );
+            assert_eq!(receipt.revision, 1);
+        }
+
+        // With a matching revision the invalid payload is still refused as InvalidArgument.
+        let invalid = client
+            .stage_update(v1::StageUpdateRequest {
+                meta: meta(&client),
+                version: "../1.2.3".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(code(&invalid), Some(v1::IssueCode::InvalidArgument));
+    }
+
+    #[tokio::test]
+    async fn updater_requires_this_host_environment_on_status_and_mutations() {
+        let (client, _) = ShadowBackend::atlas();
+        let empty = v1::Target::default();
+        let foreign = v1::Target {
+            environment_id: "env-nowhere".into(),
+            ..Default::default()
+        };
+        // GetUpdateStatus: empty means this host; foreign is InvalidArgument.
+        client
+            .get_update_status(v1::GetUpdateStatusRequest {
+                target: Some(empty.clone()),
+            })
+            .await
+            .expect("empty environment_id is this host");
+        assert!(matches!(
+            client
+                .get_update_status(v1::GetUpdateStatusRequest {
+                    target: Some(foreign.clone())
+                })
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+
+        for target in [empty, foreign] {
+            let m = || {
+                Some(v1::CommandMeta {
+                    target: Some(target.clone()),
+                    ..meta(&client).unwrap()
+                })
+            };
+            let receipts = vec![
+                client
+                    .check_for_update(v1::CheckForUpdateRequest {
+                        meta: m(),
+                        manifest_url: None,
+                    })
+                    .await,
+                client
+                    .stage_update(v1::StageUpdateRequest {
+                        meta: m(),
+                        version: "1.2.3".into(),
+                    })
+                    .await,
+                client
+                    .apply_update(v1::ApplyUpdateRequest {
+                        meta: m(),
+                        version: "1.2.3".into(),
+                        ..Default::default()
+                    })
+                    .await,
+                client
+                    .cancel_update(v1::CancelUpdateRequest {
+                        meta: m(),
+                        version: None,
+                    })
+                    .await,
+                client
+                    .set_update_policy(v1::SetUpdatePolicyRequest {
+                        meta: m(),
+                        policy: Some(v1::UpdatePolicy::default()),
+                    })
+                    .await,
+            ];
+            for (i, result) in receipts.into_iter().enumerate() {
+                assert!(
+                    matches!(result, Err(ClientError::NotFound(_))),
+                    "updater mutation {i} rejects environment {:?}: {result:?}",
+                    target.environment_id
+                );
+            }
+        }
     }
 }

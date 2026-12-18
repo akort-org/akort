@@ -2285,6 +2285,39 @@ async fn desktop_only_apply_signed_anchor_exclusive_claim_and_settle() {
     daemon.shutdown();
 }
 
+async fn submit_daemon_apply(daemon: &AkortDaemon, owner: &Actor) -> String {
+    let apply = daemon
+        .submit(
+            owner,
+            v1::ApplyUpdateRequest {
+                meta: cmd_meta(owner, daemon.environment_id()),
+                version: "1.8.0".into(),
+                apply_target: Some(v1::UpdateApplyTarget::Daemon as i32),
+                drain_mode: Some(v1::UpdateDrainMode::HibernateNow as i32),
+                grace_secs: Some(15),
+            },
+        )
+        .await
+        .expect("daemon apply intent");
+    assert_eq!(apply.phase, Some(v1::ReceiptPhase::Accepted as i32));
+    apply.result.expect("update ref").id
+}
+
+async fn assert_activation_failed(daemon: &AkortDaemon, owner: &Actor, update_id: &str) {
+    let status = daemon
+        .read_update_status(owner, v1::GetUpdateStatusRequest::default())
+        .await
+        .expect("status after a failed dispatch");
+    assert_eq!(
+        status.phase,
+        Some(v1::UpdatePhase::Failed as i32),
+        "update {update_id} must not stay Draining"
+    );
+    assert!(status.active_update_id.is_none());
+    assert!(status.pending_target.is_none());
+    assert!(status.last_error.is_some_and(|error| !error.is_empty()));
+}
+
 #[tokio::test]
 async fn daemon_apply_commits_verified_intent_and_dispatches_to_updater_activate() {
     let dir = TempDir::new("daemon-apply");
@@ -2362,28 +2395,22 @@ async fn daemon_apply_commits_verified_intent_and_dispatches_to_updater_activate
             .expect("stage");
         assert_eq!(stage.phase, Some(v1::ReceiptPhase::Completed as i32));
 
-        let apply = daemon
-            .submit(
-                &owner,
-                v1::ApplyUpdateRequest {
-                    meta: cmd_meta(&owner, daemon.environment_id()),
-                    version: "1.8.0".into(),
-                    apply_target: Some(v1::UpdateApplyTarget::Daemon as i32),
-                    drain_mode: Some(v1::UpdateDrainMode::HibernateNow as i32),
-                    grace_secs: Some(15),
-                },
-            )
-            .await
-            .expect("daemon apply intent");
-        assert_eq!(apply.phase, Some(v1::ReceiptPhase::Accepted as i32));
+        let first = submit_daemon_apply(&daemon, &owner).await;
 
-        // Real post-commit dispatch calls `updater::activate::begin_daemon_activation` (currently stub -> Unsupported).
+        // With no activation runtime installed, `begin_daemon_activation` fails and the intent is durably Failed.
         let stub_err = dispatch_pending_activation(&daemon)
             .await
-            .expect_err("real activate stub returns Unsupported");
+            .expect_err("no activation runtime returns Unsupported");
         assert!(matches!(stub_err, DaemonError::Unsupported(_)));
+        assert_activation_failed(&daemon, &owner, &first).await;
+        assert!(
+            dispatch_pending_activation(&daemon)
+                .await
+                .expect("a failed intent is not dispatched again")
+                .is_none()
+        );
 
-        apply.result.expect("update ref").id
+        submit_daemon_apply(&daemon, &owner).await
     };
 
     // Phase 2: Tampering artifact.bin before dispatch fails closed without invoking activation.
@@ -2399,7 +2426,7 @@ async fn daemon_apply_commits_verified_intent_and_dispatches_to_updater_activate
     tampered_bytes[0] ^= 0x80;
     std::fs::write(&artifact_path, &tampered_bytes).expect("tamper artifact");
 
-    {
+    let committed_update_id = {
         let _guard = install_runtime_overrides(
             daemon.state_dir(),
             UpdaterRuntimeOverrides {
@@ -2419,9 +2446,11 @@ async fn daemon_apply_commits_verified_intent_and_dispatches_to_updater_activate
             .expect_err("tampered artifact must fail before activation");
         assert!(matches!(tamper_err, DaemonError::QuarantineRejected(_)));
         assert!(handed_plans.lock().is_empty());
+        assert_activation_failed(&daemon, &owner, &committed_update_id).await;
 
-        // Restore genuine bytes -> post-commit dispatch fires ONCE and subsequent call is a no-op.
+        // Restore genuine bytes and apply afresh -> post-commit dispatch fires ONCE and a repeat is a no-op.
         std::fs::write(&artifact_path, &original_bytes).expect("restore artifact");
+        let committed_update_id = submit_daemon_apply(&daemon, &owner).await;
         let dispatched = dispatch_pending_activation(&daemon)
             .await
             .expect("dispatch activation");
@@ -2434,7 +2463,8 @@ async fn daemon_apply_commits_verified_intent_and_dispatches_to_updater_activate
             duplicate.is_none(),
             "post-commit activation dispatch must be idempotent per update_id"
         );
-    }
+        committed_update_id
+    };
 
     {
         let plans = handed_plans.lock();

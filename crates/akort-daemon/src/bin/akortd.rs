@@ -32,7 +32,7 @@ const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] 
 [--forge-token github=env:NAME|file:/abs]... \
 [--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
 [--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
-[--mesh-lanes [--mesh-work-root <dir>]] [--update-check-interval-secs <secs>] [--update-preflight] [--allow-insecure-plaintext-remote]\n\
+[--mesh-lanes [--mesh-work-root <dir>]] [--update-check-interval-secs <secs>] [--update-preflight [--preflight-update-id <id>]] [--allow-insecure-plaintext-remote]\n\
 The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.";
 
 #[cfg(not(feature = "dev-insecure-plaintext"))]
@@ -44,7 +44,7 @@ const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] 
 [--forge-token github=env:NAME|file:/abs]... \
 [--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
 [--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
-[--mesh-lanes [--mesh-work-root <dir>]] [--update-check-interval-secs <secs>] [--update-preflight]\n\
+[--mesh-lanes [--mesh-work-root <dir>]] [--update-check-interval-secs <secs>] [--update-preflight [--preflight-update-id <id>]]\n\
 The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.";
 
 /// Path-list (`:`-separated on unix) of `<id>=<dir>` entries, merged with `--workspace`.
@@ -75,6 +75,8 @@ struct Args {
     coord: Coord,
     /// Run only the write-free candidate preflight of `--state-dir` and exit.
     update_preflight: bool,
+    /// The supervisor's update this preflight belongs to; fenced against its live update lock.
+    preflight_update_id: Option<String>,
     /// Seconds between background update checks; zero disables them.
     update_check_interval_secs: u64,
     #[cfg(feature = "dev-insecure-plaintext")]
@@ -191,39 +193,39 @@ async fn drain_boot_failure(
     let _ = mesh_sweep.await;
 }
 
-/// The `(dev, ino)` of a socket file this process created; `None` where the OS has no such identity.
-type SocketIdentity = Option<(u64, u64)>;
-
-fn socket_identity(path: &std::path::Path) -> SocketIdentity {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(path)
-            .ok()
-            .map(|meta| (meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
+/// The `(dev, ino)` of a socket file this process created.
+#[cfg(unix)]
+fn socket_identity(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
 }
 
 /// Removes the socket files it created when dropped, never a successor's file that replaced one at the same path.
 #[derive(Default)]
-struct SocketFiles(Vec<(PathBuf, SocketIdentity)>);
+struct SocketFiles(Vec<(PathBuf, (u64, u64))>);
 
 impl SocketFiles {
-    fn track(&mut self, path: PathBuf) {
-        let identity = socket_identity(&path);
-        self.0.push((path, identity));
+    /// Records a just-bound socket; without its identity the file is removed now, since no later drop could tell it is ours.
+    #[cfg(unix)]
+    fn track(&mut self, path: PathBuf) -> std::io::Result<()> {
+        match socket_identity(&path) {
+            Ok(identity) => {
+                self.0.push((path, identity));
+                Ok(())
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&path);
+                Err(error)
+            }
+        }
     }
 }
 
 impl Drop for SocketFiles {
     fn drop(&mut self) {
+        #[cfg(unix)]
         for (path, created) in &self.0 {
-            if created.is_none() || socket_identity(path) == *created {
+            if socket_identity(path).is_ok_and(|current| current == *created) {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -288,7 +290,9 @@ async fn bind_listeners(
         let listener = akort_daemon::server::bind_uds(&path)
             .await
             .map_err(|error| format!("cannot bind unix socket {}: {error}", path.display()))?;
-        sockets.track(path.clone());
+        sockets
+            .track(path.clone())
+            .map_err(|error| format!("cannot identify unix socket {}: {error}", path.display()))?;
         (path, listener)
     };
     #[cfg(unix)]
@@ -297,7 +301,12 @@ async fn bind_listeners(
         let listener = akort_daemon::mcp::bind_mcp_uds(&path)
             .await
             .map_err(|error| format!("cannot bind MCP unix socket {}: {error}", path.display()))?;
-        sockets.track(path.clone());
+        sockets.track(path.clone()).map_err(|error| {
+            format!(
+                "cannot identify MCP unix socket {}: {error}",
+                path.display()
+            )
+        })?;
         (path, listener)
     };
     #[cfg(windows)]
@@ -651,6 +660,7 @@ fn parse(
     let mut mesh_lanes = false;
     let mut mesh_work_root = None;
     let mut update_preflight = false;
+    let mut preflight_update_id = None;
     let mut update_check_interval_secs = DEFAULT_UPDATE_CHECK_INTERVAL_SECS;
     let mut coord = Coord {
         url: env(COORD_URL_ENV)
@@ -683,6 +693,13 @@ fn parse(
             }
             "--state-dir" => state_dir = Some(value("--state-dir")?),
             "--update-preflight" => update_preflight = true,
+            akort_daemon::updater::activate::PREFLIGHT_UPDATE_ID_ARG => {
+                let id = value(akort_daemon::updater::activate::PREFLIGHT_UPDATE_ID_ARG)?;
+                if id.trim().is_empty() {
+                    return Err("--preflight-update-id needs a non-empty update id".to_owned());
+                }
+                preflight_update_id = Some(id);
+            }
             "--update-check-interval-secs" => {
                 update_check_interval_secs = value("--update-check-interval-secs")?
                     .parse()
@@ -771,6 +788,9 @@ fn parse(
             "--coord-operator-pub, --coord-generic-wake and --coord-ca need --coord-url".into(),
         );
     }
+    if preflight_update_id.is_some() && !update_preflight {
+        return Err("--preflight-update-id needs --update-preflight".to_owned());
+    }
     let mcp_bridge = match (bridge_command, bridge_args.is_empty()) {
         (Some(command), _) => Some(McpBridge {
             command,
@@ -800,6 +820,7 @@ fn parse(
         mesh_work_root,
         coord,
         update_preflight,
+        preflight_update_id,
         update_check_interval_secs,
         #[cfg(feature = "dev-insecure-plaintext")]
         allow_insecure_plaintext_remote,
@@ -822,7 +843,16 @@ async fn main() -> ExitCode {
     if let Ok(args) = &parsed
         && args.update_preflight
     {
-        return match run_update_preflight(args) {
+        let supervisor = args
+            .preflight_update_id
+            .is_some()
+            .then(watch_supervisor_stdin);
+        let alive = || {
+            supervisor
+                .as_ref()
+                .is_none_or(|alive| alive.load(std::sync::atomic::Ordering::Acquire))
+        };
+        return match run_update_preflight(args, &alive) {
             Ok(()) => ExitCode::SUCCESS,
             Err(StartupError::Usage(message)) => {
                 eprintln!("{message}");
@@ -834,12 +864,18 @@ async fn main() -> ExitCode {
             }
         };
     }
+    // Read once, before any update can swap the binary: afterwards Linux reports the unlinked inode as "<path> (deleted)".
+    let install_path = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("akortd: cannot locate the akortd binary: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let (args, adapter_configs) = match parsed
         .and_then(|mut args| {
             if args.mcp_bridge.is_none() {
-                args.mcp_bridge = std::env::current_exe()
-                    .ok()
-                    .and_then(|exe| sibling_bridge(&exe));
+                args.mcp_bridge = sibling_bridge(&install_path);
             }
             args.mcp_bridge = args.mcp_bridge.take().map(normalize_bridge).transpose()?;
             Ok(args)
@@ -857,7 +893,7 @@ async fn main() -> ExitCode {
             "no --mcp-bridge / {MCP_BRIDGE_ENV} and no {BRIDGE_BINARY} next to akortd: claude sessions refuse to launch"
         );
     }
-    match run(args, adapter_configs).await {
+    match run(args, adapter_configs, install_path).await {
         Ok(None) => ExitCode::SUCCESS,
         Ok(Some(binary)) => reexec(&binary),
         Err(StartupError::Usage(message)) => {
@@ -898,12 +934,52 @@ enum StartupError {
     Failed(String),
 }
 
+/// Resolves `path` as the OS would once it exists: the deepest existing ancestor canonicalized, the rest appended; creates nothing.
+fn resolve_without_creating(path: &std::path::Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut missing = Vec::new();
+    let mut existing = path.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            return missing
+                .iter()
+                .rev()
+                .fold(real, |resolved, part| resolved.join(part));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return path,
+        }
+    }
+}
+
+/// Contained git refuses sandbox paths overlapping the state dir, so neither may contain the other.
+fn paths_overlap(state_dir: &std::path::Path, root: &std::path::Path) -> bool {
+    let (state, root) = (
+        resolve_without_creating(state_dir),
+        resolve_without_creating(root),
+    );
+    state.starts_with(&root) || root.starts_with(&state)
+}
+
 /// Every config check that needs no state, run before any directory, lock, key, token or socket exists.
 fn validate_startup_config(args: &Args) -> Result<CoordConfig, StartupError> {
     if args.mesh_work_root.is_some() && !args.mesh_lanes {
         return Err(StartupError::Usage(
             "--mesh-work-root needs --mesh-lanes".into(),
         ));
+    }
+    if let Some(root) = &args.mesh_work_root
+        && paths_overlap(&args.state_dir, root)
+    {
+        return Err(StartupError::Usage(format!(
+            "--mesh-work-root {} overlaps --state-dir {}",
+            root.display(),
+            args.state_dir.display()
+        )));
     }
     let coord = args
         .coord
@@ -920,17 +996,35 @@ fn validate_startup_config(args: &Args) -> Result<CoordConfig, StartupError> {
     Ok(coord)
 }
 
-/// The candidate's write-free barrier: migrate, load and health-check the state DB; no token, socket or worker.
-fn run_update_preflight(args: &Args) -> Result<(), StartupError> {
+/// The candidate's write-free barrier under `akortd.lock`; with an update id it runs only while that live supervisor awaits it.
+fn run_update_preflight(
+    args: &Args,
+    supervisor_alive: &dyn Fn() -> bool,
+) -> Result<(), StartupError> {
     validate_startup_config(args)?;
+    let failed = |error: &dyn std::fmt::Display| {
+        StartupError::Failed(format!(
+            "akortd: update preflight of {} failed: {error}",
+            args.state_dir.display()
+        ))
+    };
+    let fence = || -> Result<(), StartupError> {
+        let Some(update_id) = args.preflight_update_id.as_deref() else {
+            return Ok(());
+        };
+        if !supervisor_alive() {
+            return Err(failed(&"the update supervisor exited"));
+        }
+        akort_daemon::updater::activate::verify_preflight_fence(&args.state_dir, update_id)
+            .map_err(|error| failed(&error))
+    };
+    let _state_lock = akort_daemon::daemon::acquire_preflight_state_lock(&args.state_dir)
+        .map_err(|error| failed(&error))?;
+    fence()?;
     let report =
         akort_daemon::storage::preflight_state_dir(&args.state_dir, args.environment_id.as_deref())
-            .map_err(|error| {
-                StartupError::Failed(format!(
-                    "akortd: update preflight of {} failed: {error}",
-                    args.state_dir.display()
-                ))
-            })?;
+            .map_err(|error| failed(&error))?;
+    fence()?;
     tracing::info!(
         schema_version = report.schema_version,
         head = report.head,
@@ -939,13 +1033,39 @@ fn run_update_preflight(args: &Args) -> Result<(), StartupError> {
     Ok(())
 }
 
+/// Flags the supervisor gone once stdin, the pipe it holds open for the preflight's lifetime, reaches EOF.
+fn watch_supervisor_stdin() -> Arc<std::sync::atomic::AtomicBool> {
+    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = alive.clone();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = [0u8; 64];
+        let mut stdin = std::io::stdin();
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        flag.store(false, std::sync::atomic::Ordering::Release);
+    });
+    alive
+}
+
 type HookFuture<'a, T> = akort_daemon::updater::activate::HookFuture<'a, T>;
 type ResumeEntry = akort_daemon::storage::UpdateResumeEntry;
 
 /// The live daemon's side of an activation: a two-phase stop (drain, then release) shared with `run`.
 struct UpdateRuntime {
     daemon: Arc<AkortDaemon>,
+    hibernator: Arc<akort_daemon::harness::hibernation::Hibernator>,
     stop: Arc<tokio::sync::watch::Sender<bool>>,
+    /// The binary path read at startup; `current_exe()` after a swap names an unlinked inode.
+    install_path: PathBuf,
+    /// Set by SIGTERM / Ctrl-C: the operator asked akortd to stop, so no activation outcome restarts it.
+    operator_shutdown: Arc<std::sync::atomic::AtomicBool>,
     activating: std::sync::atomic::AtomicBool,
     drain_grace: std::sync::Mutex<Option<Duration>>,
     drained: tokio::sync::watch::Sender<bool>,
@@ -955,10 +1075,19 @@ struct UpdateRuntime {
 }
 
 impl UpdateRuntime {
-    fn new(daemon: Arc<AkortDaemon>, stop: Arc<tokio::sync::watch::Sender<bool>>) -> Self {
+    fn new(
+        daemon: Arc<AkortDaemon>,
+        hibernator: Arc<akort_daemon::harness::hibernation::Hibernator>,
+        stop: Arc<tokio::sync::watch::Sender<bool>>,
+        install_path: PathBuf,
+        operator_shutdown: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         Self {
             daemon,
+            hibernator,
             stop,
+            install_path,
+            operator_shutdown,
             activating: std::sync::atomic::AtomicBool::new(false),
             drain_grace: std::sync::Mutex::new(None),
             drained: tokio::sync::watch::channel(false).0,
@@ -986,11 +1115,45 @@ impl UpdateRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(binary);
     }
 
+    /// The binary to re-exec once `run` released the state dir; none once the operator asked akortd to stop.
     fn take_restart(&self) -> Option<PathBuf> {
-        self.restart
+        let requested = self
+            .restart
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+            .take();
+        if self
+            .operator_shutdown
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if let Some(binary) = requested {
+                tracing::info!(binary = %binary.display(), "operator shutdown requested during the update; not restarting");
+            }
+            return None;
+        }
+        requested
+    }
+
+    /// Lets in-flight turns finish (`WaitActiveTurns` only), then checkpoints every live per-session runtime.
+    async fn hibernate_for_update(
+        &self,
+        mode: akort_daemon::v1::UpdateDrainMode,
+        candidates: &akort_daemon::daemon::UpdateResumeCandidates,
+        deadline: tokio::time::Instant,
+    ) {
+        if mode != akort_daemon::v1::UpdateDrainMode::HibernateNow
+            && !self
+                .daemon
+                .wait_turns_settled(&candidates.agent_ids(), deadline)
+                .await
+        {
+            tracing::warn!("active turns outlived the update drain grace; hibernating anyway");
+        }
+        for key in &candidates.per_session {
+            if let Err(error) = self.hibernator.hibernate(key).await {
+                tracing::warn!(agent_id = %key.agent_id, %error, "session not hibernated for the update; it is not resumed");
+            }
+        }
     }
 }
 
@@ -1003,20 +1166,26 @@ impl akort_daemon::updater::activate::ActivationRuntimeHooks for UpdateRuntime {
         self.activating
             .store(true, std::sync::atomic::Ordering::Release);
         self.daemon.set_draining_for_update(true);
+        self.hibernator.close_admission();
         Box::pin(async { Ok(()) })
     }
 
     fn drain(
         &self,
-        _mode: akort_daemon::v1::UpdateDrainMode,
+        mode: akort_daemon::v1::UpdateDrainMode,
         grace: Duration,
     ) -> HookFuture<'_, Vec<ResumeEntry>> {
         Box::pin(async move {
-            let entries = self.daemon.collect_active_resume_entries().await?;
+            let deadline = tokio::time::Instant::now() + grace;
+            let candidates = self.daemon.collect_update_resume_candidates().await?;
+            self.hibernate_for_update(mode, &candidates, deadline).await;
+            let entries = self.daemon.resume_entries_after_drain(&candidates).await?;
+            // Turns are settled and sessions checkpointed, so shutdown only waits out what is left of the grace.
             *self
                 .drain_grace
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(grace);
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(deadline.saturating_duration_since(tokio::time::Instant::now()));
             self.stop.send_replace(true);
             wait_true(self.drained.subscribe()).await;
             Ok(entries)
@@ -1051,10 +1220,27 @@ impl akort_daemon::updater::activate::ActivationRuntimeHooks for UpdateRuntime {
     fn resume_after_rollback(&self, _runtime_released: bool) -> HookFuture<'_, ()> {
         Box::pin(async move {
             // Admission and dispatch were closed for good, so the restored binary restarts and resumes from the handoff.
-            self.request_restart(std::env::current_exe()?);
+            self.request_restart(self.install_path.clone());
             self.stop.send_replace(true);
             Ok(())
         })
+    }
+
+    fn current_binary_path(&self) -> Result<PathBuf, akort_daemon::error::DaemonError> {
+        Ok(self.install_path.clone())
+    }
+}
+
+/// The binary a boot-time rollback restored and must relaunch: the recorded install path, never `current_exe()`.
+fn rolled_back_relaunch(
+    recovery: &akort_daemon::updater::activate::BootRecovery,
+) -> Option<PathBuf> {
+    match recovery {
+        akort_daemon::updater::activate::BootRecovery::RolledBack {
+            state,
+            relaunch_required: true,
+        } => Some(state.current_binary_path.clone()),
+        _ => None,
     }
 }
 
@@ -1081,9 +1267,17 @@ impl akort_daemon::updater::activate::BootRecoveryHooks for BootResume {
         Box::pin(self.daemon.list_pending_update_resume_agents(update_id))
     }
 
+    /// Wakes every parked session of the agent; anything short of a live session leaves the entry pending.
     fn resume_agent<'a>(&'a self, entry: &'a ResumeEntry) -> HookFuture<'a, ()> {
+        use akort_daemon::harness::hibernation::WakeOutcome;
         use akort_daemon::harness::session_store::{self, HandleState};
         Box::pin(async move {
+            let failed = |reason: String| {
+                akort_daemon::error::DaemonError::Invalid(format!(
+                    "resume of agent {} failed: {reason}",
+                    entry.agent_id
+                ))
+            };
             let agent_id = entry.agent_id.clone();
             let handles = self
                 .daemon
@@ -1093,19 +1287,18 @@ impl akort_daemon::updater::activate::BootRecoveryHooks for BootResume {
                     })
                 })
                 .await
-                .map_err(|status| {
-                    akort_daemon::error::DaemonError::Invalid(status.message().to_owned())
-                })?;
-            for handle in handles
-                .iter()
-                .filter(|handle| handle.state == HandleState::Hibernated)
-            {
-                self.hibernator.wake(&handle.key).await.map_err(|error| {
-                    akort_daemon::error::DaemonError::Invalid(format!(
-                        "resume of agent {} failed: {error}",
-                        entry.agent_id
-                    ))
-                })?;
+                .map_err(|status| failed(status.message().to_owned()))?;
+            for handle in handles.iter().filter(|handle| {
+                matches!(
+                    handle.state,
+                    HandleState::Hibernated | HandleState::RecoveryHold
+                )
+            }) {
+                match self.hibernator.wake(&handle.key).await {
+                    Ok(WakeOutcome::Resumed { .. } | WakeOutcome::AlreadyWarm) => {}
+                    Ok(outcome) => return Err(failed(format!("wake ended {outcome:?}"))),
+                    Err(error) => return Err(failed(error.to_string())),
+                }
             }
             Ok(())
         })
@@ -1168,25 +1361,24 @@ impl ListenerFailure {
 }
 
 /// Serves until shutdown; `Some(binary)` asks `main` to re-exec it after an update activation or rollback.
-async fn run(args: Args, adapter_configs: AdapterConfigs) -> Result<Option<PathBuf>, StartupError> {
+async fn run(
+    args: Args,
+    adapter_configs: AdapterConfigs,
+    install_path: PathBuf,
+) -> Result<Option<PathBuf>, StartupError> {
     let coord_config = validate_startup_config(&args)?;
     use akort_daemon::updater::activate::{self, BootRecovery};
     let boot_recovery = match activate::recover_interrupted_update_on_boot(
         &args.state_dir,
         env!("CARGO_PKG_VERSION"),
     ) {
-        Ok(BootRecovery::RolledBack {
-            relaunch_required: true,
-            state,
-        }) => {
-            tracing::warn!(update_id = %state.update_id, "interrupted update rolled back; restarting the restored binary");
-            return std::env::current_exe().map(Some).map_err(|error| {
-                StartupError::Failed(format!(
-                    "akortd: cannot locate the restored binary: {error}"
-                ))
-            });
+        Ok(recovery) => {
+            if let Some(restored) = rolled_back_relaunch(&recovery) {
+                tracing::warn!(binary = %restored.display(), "interrupted update rolled back; restarting the restored binary");
+                return Ok(Some(restored));
+            }
+            recovery
         }
-        Ok(recovery) => recovery,
         Err(error) => {
             return Err(StartupError::Failed(format!(
                 "akortd: cannot start {}: {error}",
@@ -1503,7 +1695,14 @@ async fn run(args: Args, adapter_configs: AdapterConfigs) -> Result<Option<PathB
     );
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let stop_tx = Arc::new(stop_tx);
-    let update_runtime = Arc::new(UpdateRuntime::new(daemon.clone(), stop_tx.clone()));
+    let operator_shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let update_runtime = Arc::new(UpdateRuntime::new(
+        daemon.clone(),
+        hibernator.clone(),
+        stop_tx.clone(),
+        install_path,
+        operator_shutdown.clone(),
+    ));
     let _activation_runtime =
         activate::install_activation_runtime(&args.state_dir, update_runtime.clone());
     let mut activation_dispatcher = daemon.spawn_activation_dispatcher(stop_rx.clone());
@@ -1534,9 +1733,11 @@ async fn run(args: Args, adapter_configs: AdapterConfigs) -> Result<Option<PathB
     };
     let hibernation_task = hibernator.clone().spawn_until(stop_rx.clone());
     let signal_stop = stop_tx.clone();
+    // Lives until `run` returns, so a stop signal during an activation is recorded instead of swallowed.
     let signal_task = tokio::spawn(async move {
         termination_signal().await;
         tracing::info!("shutdown requested");
+        operator_shutdown.store(true, std::sync::atomic::Ordering::Release);
         signal_stop.send_replace(true);
     });
 
@@ -1633,8 +1834,6 @@ async fn run(args: Args, adapter_configs: AdapterConfigs) -> Result<Option<PathB
     }
     drop(sockets);
 
-    signal_task.abort();
-    let _ = signal_task.await;
     supervisor.abort();
     mcp_drain_consumer.stop().await;
     let _ = hibernation_task.await;
@@ -1662,6 +1861,8 @@ async fn run(args: Args, adapter_configs: AdapterConfigs) -> Result<Option<PathB
     if !dispatcher_done {
         let _ = activation_dispatcher.await;
     }
+    signal_task.abort();
+    let _ = signal_task.await;
     match failure.take() {
         None => Ok(update_runtime.take_restart()),
         Some(error) => Err(StartupError::Failed(format!("akortd: {error}"))),
@@ -1696,6 +1897,24 @@ async fn termination_signal() {
 mod tests {
     use super::*;
 
+    /// Absolute on every platform: Windows refuses a root-relative `/s` state dir.
+    #[cfg(windows)]
+    const S_DIR: &str = r"C:\s";
+    #[cfg(not(windows))]
+    const S_DIR: &str = "/s";
+    #[cfg(windows)]
+    const TMP_S_DIR: &str = r"C:\tmp\s";
+    #[cfg(not(windows))]
+    const TMP_S_DIR: &str = "/tmp/s";
+    #[cfg(windows)]
+    const CGROUP_DIR: &str = r"C:\cgroup\akort";
+    #[cfg(not(windows))]
+    const CGROUP_DIR: &str = "/sys/fs/cgroup/akort";
+
+    fn test_install_path() -> PathBuf {
+        std::env::current_exe().expect("test binary path")
+    }
+
     fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
         let vars: Vec<(String, OsString)> = vars
             .iter()
@@ -1723,7 +1942,7 @@ mod tests {
     fn workspaces_merge_env_and_repeated_flags() {
         let joined = std::env::join_paths(["env-a=/srv/a", "", "env-b=/srv/b"]).unwrap();
         let parsed = parse(
-            args(&["--state-dir", "/s", "--workspace", "cli=/srv/c=d"]),
+            args(&["--state-dir", S_DIR, "--workspace", "cli=/srv/c=d"]),
             env(&[(WORKSPACES_ENV, joined.to_str().unwrap())]),
         )
         .unwrap();
@@ -1741,15 +1960,15 @@ mod tests {
     fn malformed_workspace_entries_are_startup_errors() {
         for bad in ["nodir", "=/srv/x", " =/srv/x", "id="] {
             assert!(
-                parse(args(&["--state-dir", "/s", "--workspace", bad]), no_env).is_err(),
+                parse(args(&["--state-dir", S_DIR, "--workspace", bad]), no_env).is_err(),
                 "{bad:?}"
             );
             assert!(
-                parse(args(&["--state-dir", "/s"]), env(&[(WORKSPACES_ENV, bad)])).is_err(),
+                parse(args(&["--state-dir", S_DIR]), env(&[(WORKSPACES_ENV, bad)])).is_err(),
                 "env {bad:?}"
             );
         }
-        assert!(parse(args(&["--state-dir", "/s", "--workspace"]), no_env).is_err());
+        assert!(parse(args(&["--state-dir", S_DIR, "--workspace"]), no_env).is_err());
     }
 
     #[test]
@@ -1800,7 +2019,7 @@ mod tests {
         let parsed = parse(
             args(&[
                 "--state-dir",
-                "/s",
+                S_DIR,
                 "--route-endpoint",
                 "acct-a=https://llm.example:8443/v1;secret=env:LLM_KEY",
                 "--route-endpoint",
@@ -1808,7 +2027,7 @@ mod tests {
                 "--route-endpoint",
                 "acct-c=http://127.0.0.1:8080",
                 "--cgroup-delegated",
-                "/sys/fs/cgroup/akort",
+                CGROUP_DIR,
             ]),
             no_env,
         )
@@ -1825,11 +2044,8 @@ mod tests {
             Some(SecretRef::File("/etc/akort/b.key".into()))
         );
         assert_eq!(parsed.route_endpoints["acct-c"].secret, None);
-        assert_eq!(
-            parsed.cgroup_delegated,
-            Some(PathBuf::from("/sys/fs/cgroup/akort"))
-        );
-        let bare = parse(args(&["--state-dir", "/s"]), no_env).unwrap();
+        assert_eq!(parsed.cgroup_delegated, Some(PathBuf::from(CGROUP_DIR)));
+        let bare = parse(args(&["--state-dir", S_DIR]), no_env).unwrap();
         assert!(bare.route_endpoints.is_empty() && bare.cgroup_delegated.is_none());
     }
 
@@ -1856,7 +2072,7 @@ mod tests {
     #[test]
     fn forge_token_flag_parses_and_rejects_bad_or_secret_shaped_input_without_echoing() {
         let env_token = parse(
-            args(&["--state-dir", "/s", "--forge-token", "github=env:GH_TOKEN"]),
+            args(&["--state-dir", S_DIR, "--forge-token", "github=env:GH_TOKEN"]),
             no_env,
         )
         .unwrap();
@@ -1867,7 +2083,7 @@ mod tests {
         let file_token = parse(
             args(&[
                 "--state-dir",
-                "/s",
+                S_DIR,
                 "--forge-token",
                 "github=file:/run/secrets/gh",
             ]),
@@ -1881,7 +2097,7 @@ mod tests {
         let duplicate = parse(
             args(&[
                 "--state-dir",
-                "/s",
+                S_DIR,
                 "--forge-token",
                 "github=env:A",
                 "--forge-token",
@@ -1897,7 +2113,7 @@ mod tests {
         );
 
         let unknown = parse(
-            args(&["--state-dir", "/s", "--forge-token", "gitlab=env:GH_TOKEN"]),
+            args(&["--state-dir", S_DIR, "--forge-token", "gitlab=env:GH_TOKEN"]),
             no_env,
         )
         .err()
@@ -1910,7 +2126,7 @@ mod tests {
         let secret_shaped = parse(
             args(&[
                 "--state-dir",
-                "/s",
+                S_DIR,
                 "--forge-token",
                 "github=ghp_supersecret123",
             ]),
@@ -1924,7 +2140,7 @@ mod tests {
         );
 
         let equals_env = parse(
-            args(&["--state-dir", "/s", "--forge-token=github=env:GH_TOKEN"]),
+            args(&["--state-dir", S_DIR, "--forge-token=github=env:GH_TOKEN"]),
             no_env,
         )
         .unwrap();
@@ -1935,7 +2151,7 @@ mod tests {
         let equals_secret = parse(
             args(&[
                 "--state-dir",
-                "/s",
+                S_DIR,
                 "--forge-token=github=ghp_supersecret456",
             ]),
             no_env,
@@ -1949,7 +2165,7 @@ mod tests {
         let bad_env_name = parse(
             args(&[
                 "--state-dir",
-                "/s",
+                S_DIR,
                 "--forge-token",
                 "github=env:GH_TOKEN=supersecret789",
             ]),
@@ -1973,7 +2189,7 @@ mod tests {
         ] {
             assert!(
                 parse(
-                    args(&["--state-dir", "/s", "--route-endpoint", bad]),
+                    args(&["--state-dir", S_DIR, "--route-endpoint", bad]),
                     no_env
                 )
                 .is_err(),
@@ -1982,14 +2198,14 @@ mod tests {
         }
         let twice = args(&[
             "--state-dir",
-            "/s",
+            S_DIR,
             "--route-endpoint",
             "a=https://x",
             "--route-endpoint",
             "a=https://y",
         ]);
         assert!(parse(twice, no_env).is_err());
-        let relative = args(&["--state-dir", "/s", "--cgroup-delegated", "cg"]);
+        let relative = args(&["--state-dir", S_DIR, "--cgroup-delegated", "cg"]);
         assert!(parse(relative, no_env).is_err());
     }
 
@@ -2025,11 +2241,11 @@ mod tests {
 
     #[test]
     fn without_coord_url_mode2_is_off() {
-        let parsed = coord_args(&["--state-dir", "/tmp/s"], None).expect("parse");
+        let parsed = coord_args(&["--state-dir", TMP_S_DIR], None).expect("parse");
         let config = parsed.coord.config().expect("config");
         assert!(!config.enabled);
         assert!(config.tls.is_none(), "no TLS config, no egress");
-        let blank = coord_args(&["--state-dir", "/tmp/s"], Some(" ")).expect("parse");
+        let blank = coord_args(&["--state-dir", TMP_S_DIR], Some(" ")).expect("parse");
         assert!(!blank.coord.config().expect("config").enabled);
     }
 
@@ -2038,7 +2254,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("akortd-mode2-boot-{}", std::process::id()));
         let daemon = Arc::new(AkortDaemon::open(DaemonConfig::new(&dir)).unwrap());
         let config = || {
-            coord_args(&["--state-dir", "/tmp/s"], None)
+            coord_args(&["--state-dir", TMP_S_DIR], None)
                 .expect("parse")
                 .coord
                 .config()
@@ -2100,7 +2316,7 @@ mod tests {
             akort_daemon::harness::spawn_mcp_drain_consumer(daemon.clone(), gateway.pool().clone());
         let mesh_sweep = akort_daemon::mesh::host_keys::start(&daemon);
         let config = || {
-            coord_args(&["--state-dir", "/tmp/s"], None)
+            coord_args(&["--state-dir", TMP_S_DIR], None)
                 .expect("parse")
                 .coord
                 .config()
@@ -2151,7 +2367,7 @@ mod tests {
     }
 
     fn temp_state_dir(label: &str) -> PathBuf {
-        PathBuf::from("/tmp").join(format!(
+        std::env::temp_dir().join(format!(
             "akortd-{label}-{}",
             &uuid::Uuid::now_v7().simple().to_string()[20..]
         ))
@@ -2238,13 +2454,13 @@ mod tests {
 
     #[test]
     fn update_flags_parse_with_a_six_hour_default_check() {
-        let bare = parse(args(&["--state-dir", "/s"]), no_env).unwrap();
+        let bare = parse(args(&["--state-dir", S_DIR]), no_env).unwrap();
         assert!(!bare.update_preflight);
         assert_eq!(bare.update_check_interval_secs, 21_600);
         let set = parse(
             args(&[
                 "--state-dir",
-                "/s",
+                S_DIR,
                 "--update-preflight",
                 "--update-check-interval-secs",
                 "0",
@@ -2255,12 +2471,12 @@ mod tests {
         assert!(set.update_preflight);
         assert_eq!(set.update_check_interval_secs, 0);
         for bad in ["-1", "soon", ""] {
-            let raw = ["--state-dir", "/s", "--update-check-interval-secs", bad];
+            let raw = ["--state-dir", S_DIR, "--update-check-interval-secs", bad];
             assert!(parse(args(&raw), no_env).is_err(), "{bad:?}");
         }
         assert!(
             parse(
-                args(&["--state-dir", "/s", "--update-check-interval-secs"]),
+                args(&["--state-dir", S_DIR, "--update-check-interval-secs"]),
                 no_env
             )
             .is_err()
@@ -2290,7 +2506,10 @@ mod tests {
             raw.extend(extra);
             let parsed = parse(args(&raw), no_env).expect("parse");
             let configs = adapter_configs(&parsed).expect("adapter configs");
-            assert!(run(parsed, configs).await.is_err(), "{label}");
+            assert!(
+                run(parsed, configs, test_install_path()).await.is_err(),
+                "{label}"
+            );
             assert!(
                 !dir.exists(),
                 "{label} created the state dir (DB, akortd.lock, session.token or sockets)"
@@ -2327,8 +2546,8 @@ mod tests {
         std::fs::write(&ours, b"").unwrap();
         std::fs::write(&replaced, b"").unwrap();
         let mut sockets = SocketFiles::default();
-        sockets.track(ours.clone());
-        sockets.track(replaced.clone());
+        sockets.track(ours.clone()).expect("identity");
+        sockets.track(replaced.clone()).expect("identity");
         let successor = dir.join("successor.sock");
         std::fs::write(&successor, b"successor").unwrap();
         std::fs::rename(&successor, &replaced).unwrap();
@@ -2351,7 +2570,7 @@ mod tests {
         )
         .expect("parse");
         assert!(
-            run_update_preflight(&preflight).is_err(),
+            run_update_preflight(&preflight, &|| true).is_err(),
             "no database is a failed preflight"
         );
         let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
@@ -2363,7 +2582,7 @@ mod tests {
         ] {
             let _ = std::fs::remove_file(dir.join(file));
         }
-        run_update_preflight(&preflight).expect("a healthy database passes");
+        run_update_preflight(&preflight, &|| true).expect("a healthy database passes");
         for file in [
             akort_daemon::daemon::SESSION_TOKEN_FILE,
             akort_daemon::ipc::BRIDGE_TOKEN_FILE,
@@ -2377,7 +2596,7 @@ mod tests {
 
     #[test]
     fn without_listen_the_local_api_is_ipc_only() {
-        let parsed = parse(args(&["--state-dir", "/s"]), no_env).unwrap();
+        let parsed = parse(args(&["--state-dir", S_DIR]), no_env).unwrap();
         assert_eq!(parsed.listen, None, "no implicit loopback TCP listener");
         assert_eq!(parsed.listen_tls, None);
     }
@@ -2439,7 +2658,7 @@ mod tests {
         let configs = adapter_configs(&parsed).expect("adapter configs");
         let metrics = tokio::runtime::Handle::current().metrics();
         let alive_before = metrics.num_alive_tasks();
-        let failed = run(parsed, configs).await;
+        let failed = run(parsed, configs, test_install_path()).await;
         assert!(
             matches!(&failed, Err(StartupError::Failed(message)) if message.contains("cannot listen")),
             "{failed:?}"
@@ -2575,7 +2794,7 @@ mod tests {
         let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).expect("daemon");
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let config = || {
-            coord_args(&["--state-dir", "/tmp/s"], None)
+            coord_args(&["--state-dir", TMP_S_DIR], None)
                 .expect("parse")
                 .coord
                 .config()
@@ -2635,7 +2854,7 @@ mod tests {
         let canonical = std::fs::canonicalize(&real).unwrap();
 
         let explicit = parse(
-            args(&["--state-dir", "/s", "--mcp-bridge", link.to_str().unwrap()]),
+            args(&["--state-dir", S_DIR, "--mcp-bridge", link.to_str().unwrap()]),
             no_env,
         )
         .unwrap();
@@ -2710,11 +2929,11 @@ mod tests {
             "https://r.example/?x",
         ] {
             assert!(
-                coord_args(&["--state-dir", "/tmp/s", "--coord-url", url], None).is_err(),
+                coord_args(&["--state-dir", TMP_S_DIR, "--coord-url", url], None).is_err(),
                 "{url}"
             );
             assert!(
-                coord_args(&["--state-dir", "/tmp/s"], Some(url)).is_err(),
+                coord_args(&["--state-dir", TMP_S_DIR], Some(url)).is_err(),
                 "env {url}"
             );
         }
@@ -2727,7 +2946,7 @@ mod tests {
         let parsed = parse(
             args(&[
                 "--state-dir",
-                "/s",
+                S_DIR,
                 "--egress-trusted",
                 "127.0.0.1:8080",
                 "--egress-trusted",
@@ -2754,7 +2973,7 @@ mod tests {
             "127.0.0.1:0",
             "localhost:80",
         ] {
-            let raw = ["--state-dir", "/s", "--egress-trusted", bad];
+            let raw = ["--state-dir", S_DIR, "--egress-trusted", bad];
             assert!(parse(args(&raw), no_env).is_err(), "{bad}");
         }
     }
@@ -2833,17 +3052,17 @@ mod tests {
 
     #[test]
     fn without_a_bridge_claude_stays_unconfigured_and_bad_adapter_flags_fail_startup() {
-        let parsed = parse(args(&["--state-dir", "/s"]), no_env).unwrap();
+        let parsed = parse(args(&["--state-dir", S_DIR]), no_env).unwrap();
         assert_eq!(adapter_configs(&parsed).unwrap().claude.mcp_bridge, None);
         assert!(
             parse(
-                args(&["--state-dir", "/s", "--mcp-bridge-arg", "x"]),
+                args(&["--state-dir", S_DIR, "--mcp-bridge-arg", "x"]),
                 no_env
             )
             .is_err()
         );
         let unknown = parse(
-            args(&["--state-dir", "/s", "--adapter-bin", "local-v1=/x"]),
+            args(&["--state-dir", S_DIR, "--adapter-bin", "local-v1=/x"]),
             no_env,
         )
         .unwrap();
@@ -2856,7 +3075,7 @@ mod tests {
         let parsed = coord_args(
             &[
                 "--state-dir",
-                "/tmp/s",
+                TMP_S_DIR,
                 "--coord-url",
                 "https://relay.example",
                 "--coord-operator-pub",
@@ -2876,12 +3095,12 @@ mod tests {
 
     #[test]
     fn coord_options_need_a_url_and_valid_values() {
-        assert!(coord_args(&["--state-dir", "/tmp/s", "--coord-generic-wake"], None).is_err());
+        assert!(coord_args(&["--state-dir", TMP_S_DIR, "--coord-generic-wake"], None).is_err());
         assert!(
             coord_args(
                 &[
                     "--state-dir",
-                    "/tmp/s",
+                    TMP_S_DIR,
                     "--coord-url",
                     "https://r.example",
                     "--coord-operator-pub",
@@ -2894,7 +3113,7 @@ mod tests {
         let missing = coord_args(
             &[
                 "--state-dir",
-                "/tmp/s",
+                TMP_S_DIR,
                 "--coord-url",
                 "https://r.example",
                 "--coord-ca",
@@ -2904,5 +3123,223 @@ mod tests {
         )
         .expect("parse");
         assert!(missing.coord.config().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_overlapping_mesh_work_root_fails_before_the_state_dir_exists() {
+        for nested in [true, false] {
+            let dir = temp_state_dir("overlap");
+            let state_dir = dir.to_string_lossy().into_owned();
+            let root = if nested {
+                dir.join("work")
+            } else {
+                dir.parent().expect("temp parent").to_path_buf()
+            };
+            let root = root.to_string_lossy().into_owned();
+            let parsed = parse(
+                args(&[
+                    "--state-dir",
+                    &state_dir,
+                    "--mesh-lanes",
+                    "--mesh-work-root",
+                    &root,
+                ]),
+                no_env,
+            )
+            .expect("parse");
+            assert!(
+                matches!(validate_startup_config(&parsed), Err(StartupError::Usage(message)) if message.contains("overlaps")),
+                "nested={nested}"
+            );
+            let configs = adapter_configs(&parsed).expect("adapter configs");
+            assert!(run(parsed, configs, test_install_path()).await.is_err());
+            assert!(
+                !dir.exists(),
+                "an overlapping work root created the state dir or akortd.lock"
+            );
+        }
+        let disjoint = temp_state_dir("disjoint");
+        assert!(!paths_overlap(
+            &temp_state_dir("state"),
+            &disjoint.join("work")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_files_fail_closed_without_an_identity_and_never_unlink_a_mismatch() {
+        let dir = temp_state_dir("inode-closed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sockets = SocketFiles::default();
+        assert!(
+            sockets.track(dir.join("vanished.sock")).is_err(),
+            "a socket without a (dev, ino) is refused"
+        );
+        assert!(sockets.0.is_empty(), "nothing is tracked by path alone");
+        let ours = dir.join("ours.sock");
+        std::fs::write(&ours, b"").unwrap();
+        sockets.track(ours.clone()).expect("identity");
+        std::fs::remove_file(&ours).unwrap();
+        std::fs::write(&ours, b"successor").unwrap();
+        drop(sockets);
+        assert!(ours.exists(), "a file with another inode is never unlinked");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_preflight_with_an_update_id_runs_only_under_its_live_supervisor() {
+        let id_arg = akort_daemon::updater::activate::PREFLIGHT_UPDATE_ID_ARG;
+        assert!(
+            parse(args(&["--state-dir", S_DIR, id_arg, "upd-1"]), no_env).is_err(),
+            "{id_arg} needs --update-preflight"
+        );
+        assert!(
+            parse(
+                args(&["--state-dir", S_DIR, "--update-preflight", id_arg, " "]),
+                no_env
+            )
+            .is_err()
+        );
+        let standalone =
+            parse(args(&["--state-dir", S_DIR, "--update-preflight"]), no_env).expect("parse");
+        assert_eq!(standalone.preflight_update_id, None);
+
+        let dir = temp_state_dir("preflight-fence");
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
+        daemon.shutdown();
+        drop(daemon);
+        let state_dir = dir.to_string_lossy().into_owned();
+        let fenced = parse(
+            args(&[
+                "--state-dir",
+                &state_dir,
+                "--update-preflight",
+                id_arg,
+                "upd-1",
+            ]),
+            no_env,
+        )
+        .expect("parse");
+        assert_eq!(fenced.preflight_update_id.as_deref(), Some("upd-1"));
+        let before = std::fs::read(dir.join(akort_daemon::storage::DATABASE_FILE)).unwrap();
+        let orphaned = run_update_preflight(&fenced, &|| true).expect_err("no supervisor");
+        assert!(
+            matches!(&orphaned, StartupError::Failed(message) if message.contains("no live update supervisor")),
+            "{orphaned:?}"
+        );
+        assert!(
+            run_update_preflight(&fenced, &|| false).is_err(),
+            "a closed supervisor pipe aborts the preflight"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(akort_daemon::storage::DATABASE_FILE)).unwrap(),
+            before,
+            "a fenced-out preflight never touches the database"
+        );
+        let standalone = parse(
+            args(&["--state-dir", &state_dir, "--update-preflight"]),
+            no_env,
+        )
+        .expect("parse");
+        run_update_preflight(&standalone, &|| false).expect("standalone needs no supervisor");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn lock_state(binary: &std::path::Path) -> akort_daemon::updater::activate::UpdateLockState {
+        akort_daemon::updater::activate::UpdateLockState {
+            schema_version: akort_daemon::updater::activate::UPDATE_LOCK_SCHEMA_VERSION,
+            update_id: "upd-1".into(),
+            from_version: "1.0.0".into(),
+            to_version: "2.0.0".into(),
+            pid: 1,
+            started_at_ms: 0,
+            activation_committed: false,
+            phase: Default::default(),
+            preflight_pid: None,
+            pre_update_db_path: PathBuf::new(),
+            pre_update_db_sha256: None,
+            pre_update_schema_version: None,
+            current_binary_path: binary.to_path_buf(),
+            prev_binary_path: binary.with_extension("prev"),
+            candidate_binary_path: PathBuf::new(),
+            binary_swapped: true,
+            prev_binary_sha256: None,
+            db_restored: true,
+            binary_restored: true,
+            handoff_path: PathBuf::new(),
+            handoff_sha256: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn a_boot_rollback_relaunches_the_recorded_install_path() {
+        use akort_daemon::updater::activate::BootRecovery;
+        let recorded = std::env::temp_dir().join("install").join("akortd");
+        assert_ne!(Some(&recorded), std::env::current_exe().ok().as_ref());
+        assert_eq!(
+            rolled_back_relaunch(&BootRecovery::RolledBack {
+                state: lock_state(&recorded),
+                relaunch_required: true,
+            }),
+            Some(recorded.clone())
+        );
+        assert_eq!(
+            rolled_back_relaunch(&BootRecovery::RolledBack {
+                state: lock_state(&recorded),
+                relaunch_required: false,
+            }),
+            None
+        );
+        assert_eq!(rolled_back_relaunch(&BootRecovery::NormalBoot), None);
+    }
+
+    fn update_runtime(
+        dir: &std::path::Path,
+        install_path: &std::path::Path,
+    ) -> (UpdateRuntime, Arc<std::sync::atomic::AtomicBool>) {
+        let daemon = AkortDaemon::open(DaemonConfig::new(dir)).unwrap();
+        let hibernator = Arc::new(akort_daemon::harness::hibernation::Hibernator::new(
+            daemon.clone(),
+            akort_daemon::harness::memory::default_sampler(),
+            Arc::new(akort_daemon::clock::SystemClock),
+            Arc::new(akort_daemon::process::ProcfsHost),
+        ));
+        let operator_shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runtime = UpdateRuntime::new(
+            daemon,
+            hibernator,
+            Arc::new(tokio::sync::watch::channel(false).0),
+            install_path.to_path_buf(),
+            operator_shutdown.clone(),
+        );
+        (runtime, operator_shutdown)
+    }
+
+    #[tokio::test]
+    async fn rollback_restarts_the_install_path_unless_the_operator_asked_to_stop() {
+        use akort_daemon::updater::activate::ActivationRuntimeHooks;
+        let dir = temp_state_dir("operator-stop");
+        let install = std::env::temp_dir().join("install").join("akortd");
+        let (runtime, operator_shutdown) = update_runtime(&dir, &install);
+        assert_eq!(runtime.current_binary_path().unwrap(), install);
+        runtime.resume_after_rollback(true).await.unwrap();
+        assert!(*runtime.stop.borrow());
+        assert_eq!(runtime.take_restart(), Some(install.clone()));
+
+        runtime.resume_after_rollback(true).await.unwrap();
+        operator_shutdown.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            runtime.take_restart(),
+            None,
+            "SIGTERM during an activation exits instead of re-executing"
+        );
+        runtime
+            .launch_committed_candidate(&install, &dir)
+            .await
+            .unwrap();
+        assert_eq!(runtime.take_restart(), None);
+        runtime.daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

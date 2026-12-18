@@ -277,8 +277,8 @@ pub async fn consume_desktop_handoff_with(
             return Ok(None);
         }
         reject_if_symlink(&updates_dir)?;
-        // The claim is recorded consumed under the lock so no concurrent recovery re-materializes it while unlocked.
-        let claimed = {
+        // Renaming into a flocked claim gives this consumer exclusive ownership while it verifies unlocked.
+        let (claim, raw) = {
             let _lock = acquire_desktop_handoff_lock(&state_dir)?;
             recover_pending_desktop_handoff_locked(&state_dir, &db_path)?;
 
@@ -295,14 +295,9 @@ pub async fn consume_desktop_handoff_with(
                 Err(err) => return Err(err.into()),
             }
             fsync_dir(&updates_dir)?;
-            let raw = read_file_bounded_nofollow_sync(&claim_path, MAX_METADATA_BYTES);
-            let _ = std::fs::remove_file(&claim_path);
-            let _ = fsync_dir(&updates_dir);
-            let record: DesktopHandoffRecord = serde_json::from_slice(&raw?).map_err(|err| {
-                DaemonError::QuarantineRejected(format!("corrupt desktop handoff record: {err}"))
-            })?;
-            record_consumed_handoff_id_locked(&state_dir, &record.update_id)?;
-            record
+            let claim = HandoffClaim::hold(claim_path)?;
+            let raw = claim.read_bounded();
+            (claim, raw)
         };
 
         let opts = DesktopHandoffVerifyOptions {
@@ -312,14 +307,21 @@ pub async fn consume_desktop_handoff_with(
             target: &target,
             allow_http_loopback,
         };
-        match verify_desktop_handoff_record_sync(&state_dir, &claimed, &opts) {
-            Ok(()) => Ok(Some(claimed)),
-            Err(err) => {
-                let _lock = acquire_desktop_handoff_lock(&state_dir)?;
-                forget_consumed_handoff_id_locked(&state_dir, &claimed.update_id)?;
-                Err(err)
-            }
+        let verified = raw.and_then(|raw| {
+            let record: DesktopHandoffRecord = serde_json::from_slice(&raw).map_err(|err| {
+                DaemonError::QuarantineRejected(format!("corrupt desktop handoff record: {err}"))
+            })?;
+            verify_desktop_handoff_record_sync(&state_dir, &record, &opts)?;
+            Ok(record)
+        });
+
+        let _lock = acquire_desktop_handoff_lock(&state_dir)?;
+        if let Ok(record) = &verified {
+            record_consumed_handoff_id_locked(&state_dir, &record.update_id)?;
         }
+        // A failed claim leaves no consumed id, so recovery re-materializes the committed handoff.
+        claim.release_locked(&updates_dir)?;
+        verified.map(Some)
     })
     .await
     .map_err(|err| DaemonError::Invalid(format!("desktop handoff consume task failed: {err}")))?
@@ -382,13 +384,6 @@ fn record_consumed_handoff_id_locked(state_dir: &Path, update_id: &str) -> Resul
     write_consumed_handoff_ids_locked(state_dir, &ids)
 }
 
-/// Returns a claim whose verification failed to the pool recovery may re-materialize from SQLite.
-fn forget_consumed_handoff_id_locked(state_dir: &Path, update_id: &str) -> Result<(), DaemonError> {
-    let mut ids = read_consumed_handoff_ids_locked(state_dir)?;
-    ids.retain(|existing| existing != update_id);
-    write_consumed_handoff_ids_locked(state_dir, &ids)
-}
-
 fn write_consumed_handoff_ids_locked(state_dir: &Path, ids: &[String]) -> Result<(), DaemonError> {
     let encoded = serde_json::to_vec(ids)?;
     let path = state_dir
@@ -397,24 +392,125 @@ fn write_consumed_handoff_ids_locked(state_dir: &Path, ids: &[String]) -> Result
     atomic_write_secure_file(&path, &encoded)
 }
 
-fn cleanup_orphaned_claim_files_locked(updates_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(updates_dir) else {
-        return;
-    };
-    let mut removed = false;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name
-            .to_str()
-            .is_some_and(|s| s.starts_with(DESKTOP_HANDOFF_CLAIM_PREFIX))
-        {
-            let _ = std::fs::remove_file(entry.path());
-            removed = true;
+/// A claimed handoff file whose OS lock marks its consumer as alive while it verifies.
+struct HandoffClaim {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl HandoffClaim {
+    /// Locks a claim just renamed under the handoff lock, so no recovery can see it unlocked first.
+    fn hold(path: PathBuf) -> Result<Self, DaemonError> {
+        let held = open_claim_file(&path).and_then(|file| {
+            if try_lock_file(&file)? {
+                Ok(file)
+            } else {
+                Err(DaemonError::Invalid(
+                    "a fresh desktop handoff claim is already locked".into(),
+                ))
+            }
+        });
+        match held {
+            Ok(file) => Ok(Self {
+                path,
+                file: Some(file),
+            }),
+            Err(err) => {
+                let _ = std::fs::remove_file(&path);
+                Err(err)
+            }
         }
     }
-    if removed {
-        let _ = fsync_dir(updates_dir);
+
+    /// Reads through the locked handle, which Windows byte-range locks require.
+    fn read_bounded(&self) -> Result<Vec<u8>, DaemonError> {
+        use std::io::Read;
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| DaemonError::Invalid("desktop handoff claim was released".into()))?;
+        let mut raw = Vec::new();
+        file.take(MAX_METADATA_BYTES + 1).read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_METADATA_BYTES {
+            return Err(DaemonError::QuarantineRejected(
+                "desktop handoff record exceeds its size bound".into(),
+            ));
+        }
+        Ok(raw)
     }
+
+    /// Removes the claim; the caller holds the handoff lock so no recovery observes the gap.
+    fn release_locked(mut self, updates_dir: &Path) -> Result<(), DaemonError> {
+        drop(self.file.take());
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        fsync_dir(updates_dir)
+    }
+}
+
+fn open_claim_file(path: &Path) -> Result<std::fs::File, DaemonError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    Ok(opts.open(path)?)
+}
+
+fn try_lock_file(file: &std::fs::File) -> Result<bool, DaemonError> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
+/// Removes claims whose consumer died and returns the update ids of claims still being verified (`None` if unreadable).
+fn sweep_handoff_claims_locked(updates_dir: &Path) -> Result<Vec<Option<String>>, DaemonError> {
+    let entries = match std::fs::read_dir(updates_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut live = Vec::new();
+    let mut removed = false;
+    for entry in entries {
+        let entry = entry?;
+        let is_claim = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(DESKTOP_HANDOFF_CLAIM_PREFIX));
+        if !is_claim {
+            continue;
+        }
+        let path = entry.path();
+        let file = match open_claim_file(&path) {
+            Ok(file) => file,
+            Err(DaemonError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if try_lock_file(&file)? {
+            drop(file);
+            std::fs::remove_file(&path)?;
+            removed = true;
+            continue;
+        }
+        live.push(
+            read_file_bounded_nofollow_sync(&path, MAX_METADATA_BYTES)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<DesktopHandoffRecord>(&raw).ok())
+                .map(|record| record.update_id),
+        );
+    }
+    if removed {
+        fsync_dir(updates_dir)?;
+    }
+    Ok(live)
 }
 
 /// Reconciles `$STATE_DIR/updates/desktop-handoff.json` against the committed SQLite intent:
@@ -426,7 +522,7 @@ fn recover_pending_desktop_handoff_locked(
     db_path: &Path,
 ) -> Result<bool, DaemonError> {
     let updates_dir = state_dir.join(UPDATES_DIR_NAME);
-    cleanup_orphaned_claim_files_locked(&updates_dir);
+    let live_claims = sweep_handoff_claims_locked(&updates_dir)?;
 
     if !db_path.is_file() {
         return Ok(false);
@@ -450,6 +546,12 @@ fn recover_pending_desktop_handoff_locked(
         return Ok(false);
     };
 
+    let in_flight = live_claims
+        .iter()
+        .any(|claim| claim.as_deref().is_none_or(|id| id == record.update_id));
+    if in_flight {
+        return Ok(false);
+    }
     let consumed = read_consumed_handoff_ids_locked(state_dir)?;
     if consumed.iter().any(|id| id == &record.update_id) {
         if handoff_path.exists() {
@@ -554,33 +656,23 @@ pub async fn dispatch_pending_activation(
     if persisted.pending_target != Some(v1::UpdateApplyTarget::Daemon as i32) {
         return Ok(None);
     }
-    let drain_mode = v1::UpdateDrainMode::try_from(pending.drain_mode).map_err(|_| {
-        DaemonError::Invalid(format!(
-            "pending daemon activation has unknown drain mode {}",
-            pending.drain_mode
-        ))
-    })?;
-
-    // Reserve this update_id so duplicate calls never invoke `begin_daemon_activation` twice.
-    {
-        let rt = runtime_for(&state_dir);
-        let mut guard = rt.inner.lock();
-        if !guard
-            .dispatched_activations
-            .insert(pending.update_id.clone())
-        {
-            return Ok(None);
-        }
-    }
+    let Some(claim) = ActivationClaim::reserve(&state_dir, &pending.update_id) else {
+        return Ok(None);
+    };
 
     let overrides = effective_overrides(&state_dir);
-    let target = current_target_for(&overrides)?;
-    let pubkey = overrides
-        .public_key_b64url
-        .as_deref()
-        .unwrap_or(RELEASE_SIGNING_PUBLIC_KEY_B64URL);
-
-    let verify_result: Result<StagedUpdate, DaemonError> = async {
+    let verify_result: Result<(v1::UpdateDrainMode, StagedUpdate), DaemonError> = async {
+        let drain_mode = v1::UpdateDrainMode::try_from(pending.drain_mode).map_err(|_| {
+            DaemonError::Invalid(format!(
+                "pending daemon activation has unknown drain mode {}",
+                pending.drain_mode
+            ))
+        })?;
+        let target = current_target_for(&overrides)?;
+        let pubkey = overrides
+            .public_key_b64url
+            .as_deref()
+            .unwrap_or(RELEASE_SIGNING_PUBLIC_KEY_B64URL);
         let verify_opts = ManifestVerifyOptions {
             public_key_b64url: pubkey,
             current_version: current_version_for(&overrides),
@@ -602,28 +694,39 @@ pub async fn dispatch_pending_activation(
                 "pending daemon activation does not match signed manifest".into(),
             ));
         }
-        verify_staged_update(
+        let staged = verify_staged_update(
             &state_dir,
             &verified.manifest.version,
             &verified.artifact.sha256,
             verified.artifact.size_bytes,
         )
-        .await
+        .await?;
+        Ok((drain_mode, staged))
     }
     .await;
 
-    let staged = match verify_result {
-        Ok(staged) => staged,
+    let (drain_mode, staged) = match verify_result {
+        Ok(verified) => verified,
         Err(err) => {
-            runtime_for(&state_dir)
-                .inner
-                .lock()
-                .dispatched_activations
-                .remove(&pending.update_id);
-            record_runtime_error(&state_dir, persisted.revision, err.to_string());
+            fail_daemon_activation(daemon, &pending.update_id, persisted.revision, &err).await;
             return Err(err);
         }
     };
+
+    // Re-checked in a writer transaction so a CancelUpdate either committed first or sees this claim.
+    let update_id = pending.update_id.clone();
+    let cancel_epoch = persisted.cancel_epoch;
+    let still_current = daemon
+        .host(move |tx| {
+            let state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
+            Ok(activation_still_current(&state, &update_id, cancel_epoch))
+        })
+        .await
+        .map_err(|status| DaemonError::Invalid(status.message().to_owned()))?
+        .map_err(DaemonError::from)?;
+    if !still_current {
+        return Ok(None);
+    }
 
     let plan = ActivationPlan {
         update_id: pending.update_id.clone(),
@@ -640,16 +743,93 @@ pub async fn dispatch_pending_activation(
         None => begin_daemon_activation(daemon, plan).await,
     };
     match dispatch_res {
-        Ok(()) => Ok(Some(pending.update_id)),
+        Ok(()) => {
+            claim.keep();
+            Ok(Some(pending.update_id))
+        }
         Err(err) => {
-            runtime_for(&state_dir)
+            fail_daemon_activation(daemon, &pending.update_id, persisted.revision, &err).await;
+            drop(claim);
+            Err(err)
+        }
+    }
+}
+
+/// Reserves an update_id in `dispatched_activations` so it is dispatched once; released on drop unless kept.
+struct ActivationClaim {
+    state_dir: PathBuf,
+    update_id: Option<String>,
+}
+
+impl ActivationClaim {
+    fn reserve(state_dir: &Path, update_id: &str) -> Option<Self> {
+        let rt = runtime_for(state_dir);
+        let fresh = rt
+            .inner
+            .lock()
+            .dispatched_activations
+            .insert(update_id.to_owned());
+        fresh.then(|| Self {
+            state_dir: state_dir.to_path_buf(),
+            update_id: Some(update_id.to_owned()),
+        })
+    }
+
+    fn keep(mut self) {
+        self.update_id = None;
+    }
+}
+
+impl Drop for ActivationClaim {
+    fn drop(&mut self) {
+        if let Some(update_id) = self.update_id.take() {
+            runtime_for(&self.state_dir)
                 .inner
                 .lock()
                 .dispatched_activations
-                .remove(&pending.update_id);
-            record_runtime_error(&state_dir, persisted.revision, err.to_string());
-            Err(err)
+                .remove(&update_id);
         }
+    }
+}
+
+/// Whether the committed intent a dispatcher claimed survived any concurrent `CancelUpdate`.
+fn activation_still_current(
+    state: &PersistedUpdateState,
+    update_id: &str,
+    cancel_epoch: u64,
+) -> bool {
+    state.cancel_epoch == cancel_epoch
+        && state.active_update_id.as_deref() == Some(update_id)
+        && state
+            .pending_daemon_activation
+            .as_ref()
+            .is_some_and(|pending| pending.update_id == update_id)
+}
+
+/// Durably fails an activation that never reached the update lock, so `phase` never sticks in `Draining`.
+async fn fail_daemon_activation(
+    daemon: &AkortDaemon,
+    update_id: &str,
+    base_revision: u64,
+    err: &DaemonError,
+) {
+    let state_dir = daemon.state_dir();
+    record_runtime_error(state_dir, base_revision, err.to_string());
+    // A lock naming this update owns its outcome: boot recovery rolls it back or forward.
+    match activate::read_update_lock_state(state_dir) {
+        Ok(None) => {}
+        Ok(Some(lock)) if lock.update_id != update_id => {}
+        _ => return,
+    }
+    if let Err(record) = daemon
+        .record_daemon_activation_outcome(
+            update_id,
+            DaemonActivationOutcome::Failed,
+            Some(err.to_string()),
+        )
+        .await
+    {
+        tracing::warn!(%update_id, error = %record, "could not record the failed daemon activation");
     }
 }
 
@@ -897,6 +1077,7 @@ struct RuntimeInner {
     completed_background: Option<CompletedBackgroundStage>,
     pending_dispatches: HashMap<u64, watch::Receiver<bool>>,
     dispatched_activations: HashSet<String>,
+    auto_check_requests: HashSet<String>,
     last_error_overlay: Option<(u64, String)>,
     overrides: Option<UpdaterRuntimeOverrides>,
 }
@@ -1099,18 +1280,66 @@ pub fn should_run_auto_check(
         return Ok(false);
     }
     let state = read_persisted_state(sql)?;
-    let busy = [
+    let interval_ms = i64::try_from(interval_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let due = state
+        .last_checked_at_ms
+        .is_none_or(|last| now_ms.saturating_sub(last) >= interval_ms);
+    Ok(auto_check_allowed(&state) && due)
+}
+
+/// A staging, applying or draining update owns `phase`; a check must not overwrite it.
+fn update_in_flight(state: &PersistedUpdateState) -> bool {
+    [
         v1::UpdatePhase::Staging,
         v1::UpdatePhase::Applying,
         v1::UpdatePhase::Draining,
     ]
     .iter()
-    .any(|phase| *phase as i32 == state.phase);
-    let interval_ms = i64::try_from(interval_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
-    let due = state
-        .last_checked_at_ms
-        .is_none_or(|last| now_ms.saturating_sub(last) >= interval_ms);
-    Ok(state.policy.auto_check && !busy && due)
+    .any(|phase| *phase as i32 == state.phase)
+}
+
+fn auto_check_allowed(state: &PersistedUpdateState) -> bool {
+    state.policy.auto_check && !update_in_flight(state)
+}
+
+/// Marks one in-flight auto-check request so its commit re-checks the policy; unmarked on drop.
+struct AutoCheckMark {
+    state_dir: PathBuf,
+    request_id: String,
+}
+
+impl AutoCheckMark {
+    fn new(state_dir: &Path, request_id: &str) -> Self {
+        runtime_for(state_dir)
+            .inner
+            .lock()
+            .auto_check_requests
+            .insert(request_id.to_owned());
+        Self {
+            state_dir: state_dir.to_path_buf(),
+            request_id: request_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for AutoCheckMark {
+    fn drop(&mut self) {
+        runtime_for(&self.state_dir)
+            .inner
+            .lock()
+            .auto_check_requests
+            .remove(&self.request_id);
+    }
+}
+
+fn is_auto_check_request(state_dir: &Path, meta: Option<&v1::CommandMeta>) -> bool {
+    meta.is_some_and(|meta| {
+        runtime_for(state_dir)
+            .inner
+            .lock()
+            .auto_check_requests
+            .contains(&meta.client_request_id)
+    })
 }
 
 /// Submits one owner `CheckForUpdate` when [`should_run_auto_check`] says it is due; `None` when skipped.
@@ -1128,9 +1357,11 @@ pub async fn run_auto_check_once(
         return Ok(None);
     }
     let owner = Actor::owner();
+    let request_id = akort_proto::new_request_id();
+    let _mark = AutoCheckMark::new(daemon.state_dir(), &request_id);
     let request = v1::CheckForUpdateRequest {
         meta: Some(v1::CommandMeta {
-            client_request_id: akort_proto::new_request_id(),
+            client_request_id: request_id.clone(),
             target: Some(v1::Target {
                 environment_id: daemon.environment_id().to_owned(),
                 ..Default::default()
@@ -1985,6 +2216,27 @@ pub(crate) fn check_for_update(
     let mut state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
     check_expected_revision(request.meta.as_ref(), state.revision)?;
 
+    let state_dir = match &admitted.0 {
+        AdmittedUpdateOpKind::CheckUpToDate { state_dir }
+        | AdmittedUpdateOpKind::CheckAvailable { state_dir, .. } => Some(state_dir.clone()),
+        _ => None,
+    };
+    if let Some(state_dir) = state_dir {
+        // The owner may have disabled auto-check, or an update started, while the manifest fetch was in flight.
+        if is_auto_check_request(&state_dir, request.meta.as_ref()) && !auto_check_allowed(&state) {
+            return Err(issue(IssueCode::GateBlocked));
+        }
+        if update_in_flight(&state) {
+            state.last_checked_at_ms = Some(tx.now.timestamp_millis());
+            state.revision += 1;
+            write_persisted_state(tx.sql, &state)?;
+            return Ok(Accepted::completed(
+                state.revision,
+                Some(update_ref(tx.env, "current", state.revision)),
+            ));
+        }
+    }
+
     match admitted.0 {
         AdmittedUpdateOpKind::Rejected(rej) => Err(rej),
         AdmittedUpdateOpKind::Replay => Err(revision_conflict(state.revision)),
@@ -2604,17 +2856,33 @@ pub(crate) fn cancel_update(
                 }
             }
 
-            let clears_activation = state.pending_daemon_activation.as_ref().is_some_and(|a| {
-                cancelled_version
+            let activation_version = state
+                .pending_daemon_activation
+                .as_ref()
+                .map(|a| a.version.clone());
+            let activation_active =
+                activation_version.is_some() || state.phase == v1::UpdatePhase::Draining as i32;
+            let clears_activation = activation_active
+                && cancelled_version
                     .as_deref()
-                    .is_none_or(|requested| a.version == requested)
-            });
+                    .is_none_or(|requested| activation_version.as_deref() == Some(requested));
             if clears_activation {
                 refuse_if_daemon_activation_in_progress(&state_dir, &state)?;
             }
+            // Cancelling another version must leave the active daemon update, its phase and its epoch intact.
+            let keeps_activation = activation_active && !clears_activation;
 
             let mut versions_to_clean = Vec::new();
             match cancelled_version.as_deref() {
+                Some(ver) if keeps_activation => {
+                    versions_to_clean.push(ver.to_owned());
+                    if state.available.as_ref().is_some_and(|c| c.version == ver) {
+                        state.available = None;
+                    }
+                    if state.staged.as_ref().is_some_and(|c| c.version == ver) {
+                        state.staged = None;
+                    }
+                }
                 None => {
                     if let Some(v) = active_version {
                         versions_to_clean.push(v);
@@ -2655,12 +2923,14 @@ pub(crate) fn cancel_update(
             versions_to_clean.sort();
             versions_to_clean.dedup();
 
-            state.phase = v1::UpdatePhase::Idle as i32;
-            state.progress = None;
-            state.active_update_id = None;
-            state.pending_target = None;
-            state.last_error = None;
-            state.cancel_epoch += 1;
+            if !keeps_activation {
+                state.phase = v1::UpdatePhase::Idle as i32;
+                state.progress = None;
+                state.active_update_id = None;
+                state.pending_target = None;
+                state.last_error = None;
+                state.cancel_epoch += 1;
+            }
             state.revision += 1;
             write_persisted_state(tx.sql, &state)?;
             clear_runtime_stage_state(&state_dir);
@@ -3047,6 +3317,8 @@ mod tests {
                 pid: std::process::id(),
                 started_at_ms: 1,
                 activation_committed: false,
+                phase: activate::UpdateLockPhase::Draining,
+                preflight_pid: None,
                 pre_update_db_path: dir.0.join(activate::PRE_UPDATE_DB_FILE),
                 pre_update_db_sha256: None,
                 pre_update_schema_version: None,
@@ -3054,6 +3326,9 @@ mod tests {
                 prev_binary_path: dir.0.join("akortd.prev"),
                 candidate_binary_path: dir.0.join("artifact.bin"),
                 binary_swapped: false,
+                prev_binary_sha256: None,
+                db_restored: false,
+                binary_restored: false,
                 handoff_path: dir.0.join(activate::UPDATE_RESUME_HANDOFF_FILE),
                 handoff_sha256: None,
                 last_error: None,
@@ -3130,6 +3405,267 @@ mod tests {
         off.policy.auto_check = false;
         seed_state(&daemon, off).await;
         assert!(!due(60, i64::MAX), "policy opt-out");
+        daemon.shutdown();
+    }
+
+    async fn persisted(daemon: &AkortDaemon) -> PersistedUpdateState {
+        daemon
+            .store
+            .read_sql(read_persisted_state)
+            .await
+            .expect("state")
+    }
+
+    fn candidate(version: &str) -> PersistedCandidate {
+        PersistedCandidate {
+            version: version.into(),
+            source_sha: "abc".into(),
+            min_schema_version: 14,
+            target: "x86_64-unknown-linux-gnu".into(),
+            sha256: "11".repeat(32),
+            size_bytes: 1,
+            changelog: String::new(),
+            url: "https://releases.akort.dev/a.tar.gz".into(),
+            signed_manifest_json: String::new(),
+        }
+    }
+
+    fn check_request(request_id: &str) -> v1::CheckForUpdateRequest {
+        v1::CheckForUpdateRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: request_id.into(),
+                ..Default::default()
+            }),
+            manifest_url: None,
+        }
+    }
+
+    async fn decide_up_to_date(
+        daemon: &AkortDaemon,
+        request_id: &str,
+    ) -> Result<Accepted, Rejection> {
+        let request = check_request(request_id);
+        let state_dir = daemon.state_dir().to_path_buf();
+        daemon
+            .host(move |tx| {
+                check_for_update(
+                    tx,
+                    &request,
+                    AdmittedUpdateOp(AdmittedUpdateOpKind::CheckUpToDate { state_dir }),
+                )
+            })
+            .await
+            .expect("host")
+    }
+
+    #[tokio::test]
+    async fn a_check_never_overwrites_an_in_flight_update_phase() {
+        let dir = TempDir::new("check-busy");
+        let daemon = open(&dir);
+        seed_state(&daemon, draining_state("upd-1")).await;
+        decide_up_to_date(&daemon, "manual-1")
+            .await
+            .expect("a check while draining still records the check");
+        let state = persisted(&daemon).await;
+        assert_eq!(state.phase, v1::UpdatePhase::Draining as i32);
+        assert_eq!(state.active_update_id.as_deref(), Some("upd-1"));
+        assert!(state.pending_daemon_activation.is_some());
+        assert!(state.last_checked_at_ms.is_some());
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_auto_check_commit_rechecks_the_policy_disabled_mid_fetch() {
+        let dir = TempDir::new("auto-check-race");
+        let daemon = open(&dir);
+        let mut off = PersistedUpdateState::default();
+        off.policy.auto_check = false;
+        seed_state(&daemon, off).await;
+        {
+            let _mark = AutoCheckMark::new(daemon.state_dir(), "auto-1");
+            assert!(decide_up_to_date(&daemon, "auto-1").await.is_err());
+        }
+        let state = persisted(&daemon).await;
+        assert_eq!(state.revision, 0, "the refused auto-check wrote nothing");
+        assert!(state.last_checked_at_ms.is_none());
+        assert!(
+            decide_up_to_date(&daemon, "auto-1").await.is_ok(),
+            "an unmarked (owner) check of the same shape still commits"
+        );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cancelling_another_version_keeps_the_active_daemon_update() {
+        let dir = TempDir::new("cancel-other");
+        let daemon = open(&dir);
+        let owner = Actor::owner();
+        let target = v1::Target {
+            environment_id: daemon.environment_id().to_owned(),
+            ..Default::default()
+        };
+        let mut state = draining_state("upd-1");
+        state.staged = Some(candidate("9.0.0"));
+        state.available = Some(candidate("9.1.0"));
+        seed_state(&daemon, state).await;
+        let before = persisted(&daemon).await.cancel_epoch;
+        let cancelled = daemon
+            .submit(
+                &owner,
+                v1::CancelUpdateRequest {
+                    meta: cmd_meta(&owner, target.clone()),
+                    version: Some("9.1.0".into()),
+                },
+            )
+            .await
+            .expect("receipt");
+        assert_eq!(cancelled.phase, Some(v1::ReceiptPhase::Completed as i32));
+        wait_for_post_commit(daemon.state_dir()).await;
+        let after = persisted(&daemon).await;
+        assert!(after.available.is_none());
+        assert_eq!(after.phase, v1::UpdatePhase::Draining as i32);
+        assert_eq!(after.active_update_id.as_deref(), Some("upd-1"));
+        assert!(after.pending_daemon_activation.is_some());
+        assert_eq!(
+            after.staged.as_ref().map(|c| c.version.as_str()),
+            Some("9.0.0")
+        );
+        assert_eq!(after.cancel_epoch, before, "the activation's epoch is kept");
+        assert!(activation_still_current(&after, "upd-1", before));
+
+        let _claim = ActivationClaim::reserve(daemon.state_dir(), "upd-1").expect("claim");
+        let refused = daemon
+            .submit(
+                &owner,
+                v1::CancelUpdateRequest {
+                    meta: cmd_meta(&owner, target),
+                    version: Some("9.0.0".into()),
+                },
+            )
+            .await
+            .expect("receipt");
+        assert_eq!(
+            refused.issue.and_then(|i| i.code),
+            Some(v1::IssueCode::GateBlocked as i32),
+            "a claimed activation cannot be cancelled"
+        );
+        daemon.shutdown();
+    }
+
+    #[test]
+    fn a_cancel_that_committed_first_aborts_a_claimed_dispatch() {
+        let state = draining_state("upd-1");
+        assert!(activation_still_current(&state, "upd-1", 0));
+        let cancelled = PersistedUpdateState {
+            cancel_epoch: 1,
+            ..draining_state("upd-1")
+        };
+        assert!(!activation_still_current(&cancelled, "upd-1", 0));
+        let cleared = PersistedUpdateState {
+            pending_daemon_activation: None,
+            ..draining_state("upd-1")
+        };
+        assert!(!activation_still_current(&cleared, "upd-1", 0));
+        assert!(!activation_still_current(&state, "upd-2", 0));
+    }
+
+    fn handoff_record(update_id: &str) -> DesktopHandoffRecord {
+        DesktopHandoffRecord {
+            schema_version: DESKTOP_HANDOFF_SCHEMA_VERSION,
+            update_id: update_id.into(),
+            version: "9.0.0".into(),
+            source_sha: "abc".into(),
+            min_schema_version: 14,
+            target: "x86_64-unknown-linux-gnu".into(),
+            sha256: "11".repeat(32),
+            size_bytes: 1,
+            artifact_path: PathBuf::from("/nonexistent/artifact.bin"),
+            requested_at_ms: 1,
+            daemon_disruption: false,
+            signed_manifest_json: "{}".into(),
+        }
+    }
+
+    #[test]
+    fn handoff_recovery_skips_live_claims_and_clears_dead_ones() {
+        let dir = TempDir::new("claims");
+        let updates = dir.0.join(UPDATES_DIR_NAME);
+        std::fs::create_dir_all(&updates).expect("updates");
+        let write_claim = |name: &str| {
+            let path = updates.join(format!("{DESKTOP_HANDOFF_CLAIM_PREFIX}{name}"));
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&handoff_record("upd-1")).expect("json"),
+            )
+            .expect("claim");
+            path
+        };
+        let live = HandoffClaim::hold(write_claim("live")).expect("hold");
+        let dead = write_claim("dead");
+        assert_eq!(
+            sweep_handoff_claims_locked(&updates).expect("sweep"),
+            [Some("upd-1".to_owned())]
+        );
+        assert!(live.path.exists(), "an in-flight claim is never stolen");
+        assert!(!dead.exists(), "a crashed consumer's claim is recovered");
+        drop(live.file);
+        assert!(
+            sweep_handoff_claims_locked(&updates)
+                .expect("sweep")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_fails_verification_is_not_recorded_consumed() {
+        let dir = TempDir::new("consume-fail");
+        let daemon = open(&dir);
+        seed_state(
+            &daemon,
+            PersistedUpdateState {
+                pending_desktop_handoff: Some(handoff_record("upd-d")),
+                ..Default::default()
+            },
+        )
+        .await;
+        let options = DesktopHandoffVerifyOptions {
+            public_key_b64url: RELEASE_SIGNING_PUBLIC_KEY_B64URL,
+            current_desktop_version: "1.0.0",
+            current_schema_version: 1,
+            target: "x86_64-unknown-linux-gnu",
+            allow_http_loopback: false,
+        };
+        assert!(
+            consume_desktop_handoff_with(daemon.state_dir(), &options)
+                .await
+                .is_err()
+        );
+        let state_dir = daemon.state_dir().to_path_buf();
+        assert!(
+            read_consumed_handoff_ids_locked(&state_dir)
+                .expect("consumed")
+                .is_empty()
+        );
+        let updates = state_dir.join(UPDATES_DIR_NAME);
+        let leftover_claims = std::fs::read_dir(&updates)
+            .expect("updates")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(DESKTOP_HANDOFF_CLAIM_PREFIX))
+            })
+            .count();
+        assert_eq!(leftover_claims, 0);
+        let _lock = acquire_desktop_handoff_lock(&state_dir).expect("lock");
+        let db = state_dir.join(DATABASE_FILE);
+        assert!(recover_pending_desktop_handoff_locked(&state_dir, &db).expect("recover"));
+        assert!(
+            desktop_handoff_path(&state_dir).exists(),
+            "the handoff is re-offered"
+        );
+        drop(_lock);
         daemon.shutdown();
     }
 }

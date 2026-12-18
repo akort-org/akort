@@ -28,17 +28,18 @@ use akort_daemon::storage::{
 };
 use akort_daemon::updater::activate::{
     ActivationFaultPoint, ActivationPlan, ActivationRuntimeHooks, BootRecovery, BootRecoveryHooks,
-    FaultAction, HookFuture, PRE_UPDATE_DB_FILE, UPDATE_LOCK_FILE, UPDATE_LOCK_GUARD_FILE,
-    UPDATE_LOCK_SCHEMA_VERSION, UPDATE_RESUME_HANDOFF_FILE, UpdateLaunchAction, UpdateLockState,
-    UpdateResumeHandoff, acquire_update_lock, check_update_lock_for_launch,
-    install_activation_runtime, is_activation_locked, mark_handoff_agent_resumed,
-    read_resume_handoff, read_update_lock_state, recover_forward_after_commit,
-    recover_interrupted_update_on_boot, resume_pending_handoff_after_rollback, run_activation,
-    spawn_candidate_preflight, write_resume_handoff,
+    FaultAction, HookFuture, PRE_UPDATE_DB_FILE, PREFLIGHT_UPDATE_ID_ARG, UPDATE_LOCK_FILE,
+    UPDATE_LOCK_GUARD_FILE, UPDATE_LOCK_SCHEMA_VERSION, UPDATE_RESUME_HANDOFF_FILE,
+    UpdateLaunchAction, UpdateLockPhase, UpdateLockState, UpdateResumeHandoff, acquire_update_lock,
+    check_update_lock_for_launch, install_activation_runtime, is_activation_locked,
+    mark_handoff_agent_resumed, read_resume_handoff, read_update_lock_state,
+    recover_forward_after_commit, recover_interrupted_update_on_boot,
+    resume_pending_handoff_after_rollback, run_activation, spawn_candidate_preflight,
+    write_resume_handoff,
 };
 use akort_daemon::updater::control::{
-    DaemonActivationOutcome, UpdaterRuntimeOverrides, install_runtime_overrides,
-    run_auto_check_once, should_run_auto_check, spawn_auto_check,
+    DaemonActivationOutcome, UpdaterRuntimeOverrides, dispatch_pending_activation,
+    install_runtime_overrides, run_auto_check_once, should_run_auto_check, spawn_auto_check,
 };
 use akort_daemon::updater::manifest::{
     KNOWN_TARGETS, ReleaseManifest, TargetArtifact, canonical_unsigned_bytes,
@@ -85,6 +86,9 @@ const RELEASED_CHECKSUMS: [(i64, &str); 11] = [
 ];
 
 type Rows = Vec<Vec<rusqlite::types::Value>>;
+
+/// A child forked by a concurrent test holds this test's `flock` fds until it execs, so lock-release checks would flake.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct TempDir(PathBuf);
 
@@ -164,6 +168,90 @@ impl Fixture {
             ..self.plan.clone()
         }
     }
+
+    fn with_artifact(&self, artifact: PathBuf) -> ActivationPlan {
+        ActivationPlan {
+            staged_sha256: sha256_file_hex(&artifact).expect("artifact sha"),
+            artifact_path: artifact,
+            ..self.plan.clone()
+        }
+    }
+}
+
+const RELEASE_TARGET: &str = "x86_64-unknown-linux-gnu";
+
+/// Packs `members` the way `.github/workflows/release.yml` does: `tar -C dist -czf <name>.tar.gz akort-<v>-<target>`.
+fn release_tar_gz(root: &Path, members: &[(&str, &[u8])]) -> PathBuf {
+    let dist = root.join("dist");
+    let stage_name = format!("akort-2.0.0-{RELEASE_TARGET}");
+    let stage = dist.join(&stage_name);
+    std::fs::create_dir_all(&stage).expect("stage dir");
+    for (name, bytes) in members {
+        std::fs::write(stage.join(name), bytes).expect("member");
+    }
+    let archive = dist.join(format!("{stage_name}.tar.gz"));
+    let status = std::process::Command::new("tar")
+        .arg("-C")
+        .arg(&dist)
+        .arg("-czf")
+        .arg(&archive)
+        .arg(&stage_name)
+        .status()
+        .expect("run tar");
+    assert!(status.success(), "tar: {status}");
+    archive
+}
+
+/// A `.tar.gz` whose only daemon member escapes its directory as `../payload/akortd`.
+fn traversal_tar_gz(root: &Path) -> PathBuf {
+    let work = root.join("traversal");
+    let payload = root.join("payload");
+    std::fs::create_dir_all(&work).expect("work dir");
+    std::fs::create_dir_all(&payload).expect("payload dir");
+    std::fs::write(payload.join("akortd"), candidate_launcher()).expect("payload");
+    let archive = root.join("traversal.tar.gz");
+    let status = std::process::Command::new("tar")
+        .arg("-C")
+        .arg(&work)
+        .arg("--absolute-names")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("../payload/akortd")
+        .status()
+        .expect("run tar");
+    assert!(status.success(), "tar: {status}");
+    let listed = std::process::Command::new("tar")
+        .arg("-tzf")
+        .arg(&archive)
+        .output()
+        .expect("list tar");
+    assert_eq!(
+        String::from_utf8_lossy(&listed.stdout).trim(),
+        "../payload/akortd",
+        "the archive really carries a traversal member"
+    );
+    archive
+}
+
+fn sibling_members() -> [(&'static str, &'static [u8]); 3] {
+    [
+        ("akort-mcp-bridge", b"#!/bin/sh\nexit 0\n"),
+        ("akort-browser-host", b"#!/bin/sh\nexit 0\n"),
+        ("akort-desktop", b"#!/bin/sh\nexit 0\n"),
+    ]
+}
+
+/// Rewrites `akortd.update.lock` as a crashed holder would have left it.
+fn rewrite_lock(state_dir: &Path, change: impl FnOnce(&mut UpdateLockState)) {
+    let mut state = read_update_lock_state(state_dir)
+        .expect("lock")
+        .expect("lock present");
+    change(&mut state);
+    std::fs::write(
+        state_dir.join(UPDATE_LOCK_FILE),
+        serde_json::to_vec_pretty(&state).expect("json"),
+    )
+    .expect("rewrite lock");
 }
 
 fn clock() -> Arc<ManualClock> {
@@ -275,17 +363,30 @@ fn updater_state(db: &Path) -> serde_json::Value {
     serde_json::from_str(&meta(db, UPDATER_STATE_KEY).expect("updater state")).expect("json")
 }
 
-/// Session handles of a multiplexed host agent, a hibernated per-session agent and a closed one.
+/// A live per-session agent, a multiplexed host agent, one hibernated before the update and a closed one.
 fn seed_live_sessions(db: &Path) {
     raw(db)
         .execute_batch(&format!(
             "INSERT INTO session_handles (agent_id, harness_key, provider_key, account_key, state,
                control_channel_uri, session_bind_token, last_activity_ms) VALUES
-             ('{AGENT_1}', 'claude', 'anthropic', 'acct-1', 'hibernated', NULL, NULL, 1),
+             ('{AGENT_1}', 'claude', 'anthropic', 'acct-1', 'warm', NULL, NULL, 1),
              ('{AGENT_2}', 'codex', 'openai', 'acct-2', 'warm', '{HOST_CHANNEL}', '{BIND_TOKEN}', 1),
+             ('agent-parked', 'claude', 'anthropic', 'acct-1', 'hibernated', NULL, NULL, 1),
              ('agent-closed', 'claude', 'anthropic', 'acct-1', 'closed', NULL, NULL, 1);"
         ))
         .expect("session handles");
+}
+
+/// Stands in for the per-session runtimes checkpointing as the real drain hibernates them.
+fn hibernate_per_session(db: &Path, candidates: &akort_daemon::daemon::UpdateResumeCandidates) {
+    let conn = raw(db);
+    for key in &candidates.per_session {
+        conn.execute(
+            "UPDATE session_handles SET state = 'hibernated' WHERE agent_id = ?1",
+            params![key.agent_id],
+        )
+        .expect("hibernate");
+    }
 }
 
 /// A latest-schema predecessor daemon with live sessions and an updater state draining for `plan.update_id`.
@@ -481,6 +582,12 @@ fn listing(state_dir: &Path) -> BTreeSet<String> {
         .collect()
 }
 
+/// `files` plus `akortd.lock`, which the predecessor always holds and a preflight takes to fence the state dir.
+fn with_state_lock(mut files: BTreeSet<String>) -> BTreeSet<String> {
+    files.insert(akort_daemon::daemon::LOCK_FILE.to_owned());
+    files
+}
+
 fn assert_no_runtime_artifacts(state_dir: &Path) {
     for name in [
         UNIX_SOCKET_FILE,
@@ -589,7 +696,15 @@ impl ActivationRuntimeHooks for LiveHooks {
         let daemon = self.daemon.lock().clone();
         Box::pin(async move {
             match daemon {
-                Some(daemon) => daemon.collect_active_resume_entries().await,
+                Some(daemon) => {
+                    let candidates = daemon.collect_update_resume_candidates().await?;
+                    assert!(
+                        !candidates.agent_ids().contains("agent-parked"),
+                        "a session parked before the update is not its to resume"
+                    );
+                    hibernate_per_session(&daemon.state_dir().join(DATABASE_FILE), &candidates);
+                    daemon.resume_entries_after_drain(&candidates).await
+                }
                 None => Ok(fixed_entries()),
             }
         })
@@ -652,6 +767,7 @@ impl ActivationRuntimeHooks for LiveHooks {
         &'a self,
         candidate: &'a Path,
         state_dir: &'a Path,
+        update_id: &'a str,
     ) -> HookFuture<'a, ()> {
         self.call("preflight");
         Box::pin(async move {
@@ -661,7 +777,13 @@ impl ActivationRuntimeHooks for LiveHooks {
                 !lock.activation_committed,
                 "preflight runs before the commit point"
             );
+            assert_eq!(lock.phase, UpdateLockPhase::Preflight);
+            assert_eq!(lock.update_id, update_id);
             assert!(lock.binary_swapped);
+            assert_eq!(
+                lock.prev_binary_sha256.as_deref(),
+                Some(sha256_file_hex(&lock.prev_binary_path)?.as_str())
+            );
             let snapshot = lock.pre_update_db_sha256.clone().expect("snapshot first");
             assert_eq!(
                 sha256_file_hex(&state_dir.join(PRE_UPDATE_DB_FILE))?,
@@ -674,14 +796,18 @@ impl ActivationRuntimeHooks for LiveHooks {
             );
             assert_eq!(
                 lock.handoff_sha256.as_deref(),
-                Some(handoff.digest.as_str())
+                Some(handoff.integrity_sha256.as_str())
             );
             *self.snapshot_sha256.lock() = Some(snapshot);
             let files = listing(state_dir);
             let session_token = std::fs::read(state_dir.join(SESSION_TOKEN_FILE)).ok();
             let receipts = count(&db, "SELECT COUNT(*) FROM receipts");
-            spawn_candidate_preflight(candidate, state_dir).await?;
-            assert_eq!(listing(state_dir), files, "preflight creates no file");
+            spawn_candidate_preflight(candidate, state_dir, update_id).await?;
+            assert_eq!(
+                listing(state_dir),
+                with_state_lock(files),
+                "preflight creates no file"
+            );
             assert_eq!(
                 std::fs::read(state_dir.join(SESSION_TOKEN_FILE)).ok(),
                 session_token,
@@ -857,6 +983,8 @@ fn lock_state(fx: &Fixture, update_id: &str, committed: bool) -> UpdateLockState
         pid: std::process::id(),
         started_at_ms: 1,
         activation_committed: committed,
+        phase: UpdateLockPhase::Draining,
+        preflight_pid: None,
         pre_update_db_path: fx.state_dir.join(PRE_UPDATE_DB_FILE),
         pre_update_db_sha256: None,
         pre_update_schema_version: None,
@@ -864,6 +992,9 @@ fn lock_state(fx: &Fixture, update_id: &str, committed: bool) -> UpdateLockState
         prev_binary_path: fx.prev(),
         candidate_binary_path: fx.plan.artifact_path.clone(),
         binary_swapped: false,
+        prev_binary_sha256: None,
+        db_restored: false,
+        binary_restored: false,
         handoff_path: fx.state_dir.join(UPDATE_RESUME_HANDOFF_FILE),
         handoff_sha256: None,
         last_error: None,
@@ -880,6 +1011,7 @@ fn status_of(status: &v1::UpdateStatus) -> (Option<i32>, Option<&str>, Option<i3
 
 #[tokio::test]
 async fn a_committed_activation_drains_snapshots_swaps_preflights_and_recovers_forward_once() {
+    let _serial = SERIAL.lock().await;
     let fx = Fixture::new("happy", "upd-happy");
     let daemon = open_predecessor(&fx, None);
     let session_token = std::fs::read(fx.state_dir.join(SESSION_TOKEN_FILE)).expect("token");
@@ -1014,6 +1146,7 @@ async fn a_committed_activation_drains_snapshots_swaps_preflights_and_recovers_f
 
 #[tokio::test]
 async fn a_post_migration_failure_before_commit_restores_db_binary_and_keeps_the_resume_journal() {
+    let _serial = SERIAL.lock().await;
     let fx = Fixture::new("precommit", "upd-pre");
     let daemon = open_predecessor(&fx, None);
     let session_token = std::fs::read(fx.state_dir.join(SESSION_TOKEN_FILE)).expect("token");
@@ -1106,7 +1239,8 @@ async fn a_post_migration_failure_before_commit_restores_db_binary_and_keeps_the
         UpdateLaunchAction::NormalBoot
     );
 
-    let boot = BootHooks::new(None);
+    let restarted = open_daemon(&fx.state_dir, None);
+    let boot = BootHooks::new(Some(restarted.clone()));
     assert_eq!(
         resume_pending_handoff_after_rollback(&fx.state_dir, &boot)
             .await
@@ -1124,8 +1258,9 @@ async fn a_post_migration_failure_before_commit_restores_db_binary_and_keeps_the
         [AGENT_1, AGENT_2],
         "each agent resumes exactly once"
     );
+    assert!(read_resume_handoff(&fx.state_dir).expect("read").is_none());
+    drop(boot);
 
-    let restarted = open_daemon(&fx.state_dir, None);
     let status = restarted
         .read_update_status(&Actor::owner(), v1::GetUpdateStatusRequest::default())
         .await
@@ -1139,6 +1274,7 @@ async fn a_post_migration_failure_before_commit_restores_db_binary_and_keeps_the
 
 #[tokio::test]
 async fn a_crash_before_commit_rolls_a_real_0011_db_and_binary_back_on_boot() {
+    let _serial = SERIAL.lock().await;
     let fx = Fixture::new("crash-precommit", "upd-crash-pre");
     let before = seed_0011_predecessor(&fx.db(), "upd-crash-pre");
     let hooks = LiveHooks::new(&fx, None, Preflight::PassLeavingWal)
@@ -1203,6 +1339,7 @@ async fn a_crash_before_commit_rolls_a_real_0011_db_and_binary_back_on_boot() {
 
 #[tokio::test]
 async fn a_crash_after_commit_recovers_forward_and_never_re_resumes_an_agent() {
+    let _serial = SERIAL.lock().await;
     let fx = Fixture::new("crash-postcommit", "upd-crash-post");
     let daemon = open_predecessor(&fx, None);
     let hooks = LiveHooks::new(&fx, Some(daemon), Preflight::Pass)
@@ -1231,7 +1368,16 @@ async fn a_crash_after_commit_recovers_forward_and_never_re_resumes_an_agent() {
             .await
             .expect("agent-1 resumed before the crash")
     );
-    assert!(mark_handoff_agent_resumed(&fx.state_dir, "upd-crash-post", AGENT_1, 7).expect("mark"));
+    let torn = read_resume_handoff(&fx.state_dir)
+        .expect("handoff")
+        .expect("kept");
+    assert_eq!(
+        torn.pending()
+            .map(|entry| entry.agent_id.as_str())
+            .collect::<Vec<_>>(),
+        [AGENT_1, AGENT_2],
+        "the crash hit between the SQLite mark and the handoff write"
+    );
     let boot = BootHooks::new(Some(candidate.clone()));
     assert_eq!(
         recover_forward_after_commit(&fx.state_dir, &state, &boot)
@@ -1265,6 +1411,7 @@ async fn a_crash_after_commit_recovers_forward_and_never_re_resumes_an_agent() {
 
 #[tokio::test]
 async fn a_real_0011_snapshot_rolls_back_exactly_and_its_handoff_resumes_each_agent_once() {
+    let _serial = SERIAL.lock().await;
     let fx = Fixture::new("f166", "upd-f166");
     let before = seed_0011_predecessor(&fx.db(), "upd-f166");
     let hooks = LiveHooks::new(&fx, None, Preflight::FailAfterMigration);
@@ -1342,6 +1489,7 @@ async fn a_real_0011_snapshot_rolls_back_exactly_and_its_handoff_resumes_each_ag
 
 #[tokio::test]
 async fn a_handoff_partly_resumed_on_0011_imports_into_the_upgraded_store_and_resumes_the_rest() {
+    let _serial = SERIAL.lock().await;
     let fx = Fixture::new("f166-import", "upd-import");
     let before = seed_0011_predecessor(&fx.db(), "upd-import");
     let hooks = LiveHooks::new(&fx, None, Preflight::FailAfterMigration);
@@ -1356,32 +1504,38 @@ async fn a_handoff_partly_resumed_on_0011_imports_into_the_upgraded_store_and_re
         .expect("read")
         .expect("kept");
     let agent_1_resumed_at = partial.entries[0].resumed_at_ms.expect("agent-1 resumed");
+    assert!(partial.entries[1].resumed_at_ms.is_none());
+    assert_eq!(storage::schema_version(&fx.db()).expect("schema"), 11);
 
-    let mut guard =
-        acquire_update_lock(&fx.state_dir, lock_state(&fx, "upd-import", false)).expect("lock");
-    guard
-        .update(|state| state.activation_committed = true)
-        .expect("commit");
-    drop(guard);
-    let state = match recover_interrupted_update_on_boot(&fx.state_dir, "2.0.0").expect("boot") {
-        BootRecovery::ForwardPending(state) => state,
-        other => panic!("expected forward recovery, got {other:?}"),
-    };
-    let candidate = open_daemon(&fx.state_dir, None);
+    assert!(
+        !fx.state_dir.join(UPDATE_LOCK_FILE).exists(),
+        "no update lock exists on this path"
+    );
+    assert_eq!(
+        recover_interrupted_update_on_boot(&fx.state_dir, "2.0.0").expect("boot"),
+        BootRecovery::NormalBoot
+    );
+    let upgraded = open_daemon(&fx.state_dir, None);
     assert_eq!(
         i64::from(storage::schema_version(&fx.db()).expect("schema")),
-        LATEST_SCHEMA_VERSION
+        LATEST_SCHEMA_VERSION,
+        "the upgraded daemon migrated 0011 to latest"
     );
-    let boot = BootHooks::new(Some(candidate.clone()));
+    assert!(!fx.state_dir.join(UPDATE_LOCK_FILE).exists());
+    let boot = BootHooks::new(Some(upgraded.clone()));
     assert_eq!(
-        recover_forward_after_commit(&fx.state_dir, &state, &boot)
+        resume_pending_handoff_after_rollback(&fx.state_dir, &boot)
             .await
             .expect("import without a trigger abort"),
         1
     );
-    assert_eq!(boot.resumed(), [AGENT_2]);
+    assert_eq!(boot.resumed(), [AGENT_2], "agent-1 is never resumed twice");
+    assert!(
+        read_resume_handoff(&fx.state_dir).expect("read").is_none(),
+        "the completed handoff is removed"
+    );
+    let candidate = upgraded;
     let listed = resume_list(&fx.db(), "upd-import");
-    assert!(listed.activation_committed_at_ms.is_some());
     assert_eq!(
         listed.agents[0],
         (AGENT_1.to_owned(), Some(agent_1_resumed_at))
@@ -1429,13 +1583,21 @@ async fn a_handoff_partly_resumed_on_0011_imports_into_the_upgraded_store_and_re
             .expect("lock")
             .is_none()
     );
+    assert_eq!(
+        resume_pending_handoff_after_rollback(&fx.state_dir, &boot)
+            .await
+            .expect("replay"),
+        0
+    );
+    assert_eq!(boot.resumed(), [AGENT_2]);
     shutdown(candidate);
 }
 
-#[test]
-fn a_tampered_or_foreign_handoff_fails_closed() {
+#[tokio::test]
+async fn a_tampered_or_foreign_handoff_fails_closed() {
+    let _serial = SERIAL.lock().await;
     let root = TempDir::new("tamper");
-    let handoff = UpdateResumeHandoff::new("upd-t", fixed_entries(), 3).expect("handoff");
+    let handoff = UpdateResumeHandoff::new("upd-t", ENV, fixed_entries(), 3).expect("handoff");
     write_resume_handoff(&root.0, &handoff).expect("write");
     let path = root.0.join(UPDATE_RESUME_HANDOFF_FILE);
     let genuine = std::fs::read_to_string(&path).expect("read");
@@ -1462,12 +1624,66 @@ fn a_tampered_or_foreign_handoff_fails_closed() {
     std::fs::write(&path, foreign.to_string()).expect("forge");
     assert!(read_resume_handoff(&root.0).is_err());
 
+    let mut resumed: serde_json::Value = serde_json::from_str(&genuine).expect("json");
+    resumed["entries"][1]["resumed_at_ms"] = 5.into();
+    std::fs::write(&path, resumed.to_string()).expect("forge");
+    assert!(
+        matches!(
+            read_resume_handoff(&root.0),
+            Err(DaemonError::QuarantineRejected(_))
+        ),
+        "a forged resume time fails integrity_sha256"
+    );
+
+    let mut moved: serde_json::Value = serde_json::from_str(&genuine).expect("json");
+    moved["environment_id"] = "env-foreign".into();
+    std::fs::write(&path, moved.to_string()).expect("forge");
+    assert!(
+        matches!(
+            read_resume_handoff(&root.0),
+            Err(DaemonError::QuarantineRejected(_))
+        ),
+        "an edited environment_id fails integrity_sha256"
+    );
+
     std::fs::write(&path, &genuine).expect("restore");
     assert_eq!(read_resume_handoff(&root.0).expect("read"), Some(handoff));
+
+    let state_dir = root.0.join("state");
+    let daemon = open_daemon(&state_dir, None);
+    let foreign =
+        UpdateResumeHandoff::new("upd-foreign", "env-foreign", fixed_entries(), 3).expect("sealed");
+    write_resume_handoff(&state_dir, &foreign).expect("write");
+    assert_eq!(
+        read_resume_handoff(&state_dir).expect("sealed and intact"),
+        Some(foreign)
+    );
+    let boot = BootHooks::new(Some(daemon.clone()));
+    assert!(
+        matches!(
+            resume_pending_handoff_after_rollback(&state_dir, &boot).await,
+            Err(DaemonError::QuarantineRejected(_))
+        ),
+        "a validly sealed handoff of another environment is rejected"
+    );
+    assert!(boot.resumed().is_empty());
+    assert!(state_dir.join(UPDATE_RESUME_HANDOFF_FILE).exists());
+
+    let own = UpdateResumeHandoff::new("upd-own", ENV, fixed_entries(), 3).expect("sealed");
+    write_resume_handoff(&state_dir, &own).expect("write");
+    assert_eq!(
+        resume_pending_handoff_after_rollback(&state_dir, &boot)
+            .await
+            .expect("the same handoff bound to this environment resumes"),
+        2
+    );
+    assert_eq!(boot.resumed(), [AGENT_1, AGENT_2]);
+    shutdown(daemon);
 }
 
 #[tokio::test]
 async fn the_resume_list_and_its_outbox_commit_atomically_and_settle_idempotently() {
+    let _serial = SERIAL.lock().await;
     let root = TempDir::new("f170");
     let state_dir = root.0.join("state");
     let daemon = open_daemon(&state_dir, None);
@@ -1585,6 +1801,7 @@ async fn the_resume_list_and_its_outbox_commit_atomically_and_settle_idempotentl
 
 #[tokio::test]
 async fn a_legacy_bare_forge_token_survives_rollback_and_is_upgraded_only_after_commit() {
+    let _serial = SERIAL.lock().await;
     let fx = Fixture::new("f425", "upd-f425-a");
     let vault = Arc::new(MemoryVault::new());
     vault
@@ -1963,6 +2180,7 @@ fn rpc_runtime(fx: &Fixture, daemon: &Arc<AkortDaemon>) -> Arc<RpcHooks> {
 
 #[tokio::test]
 async fn apply_update_daemon_over_rpc_reaches_the_activation_runtime_through_the_dispatcher() {
+    let _serial = SERIAL.lock().await;
     let fx = Fixture::new("f619-live", "unused");
     let (signing, public) = test_keypair();
     let server = start_release_server(&signing).await;
@@ -1986,6 +2204,7 @@ async fn apply_update_daemon_over_rpc_reaches_the_activation_runtime_through_the
 
 #[tokio::test]
 async fn a_daemon_apply_committed_without_a_dispatcher_runs_when_the_dispatcher_boots() {
+    let _serial = SERIAL.lock().await;
     let fx = Fixture::new("f619-boot", "unused");
     let (signing, public) = test_keypair();
     let server = start_release_server(&signing).await;
@@ -2027,6 +2246,7 @@ fn gate_blocked(receipt: &v1::Receipt) -> bool {
 
 #[tokio::test]
 async fn a_held_update_lock_excludes_opens_launches_recovery_and_apply_or_cancel() {
+    let _serial = SERIAL.lock().await;
     let fx = Fixture::new("lock", "upd-lock");
     let (signing, public) = test_keypair();
     let server = start_release_server(&signing).await;
@@ -2090,6 +2310,7 @@ async fn a_held_update_lock_excludes_opens_launches_recovery_and_apply_or_cancel
 
 #[tokio::test]
 async fn the_auto_check_scheduler_runs_only_when_enabled_provisioned_idle_and_due() {
+    let _serial = SERIAL.lock().await;
     let root = TempDir::new("f601");
     let state_dir = root.0.join("raw");
     std::fs::create_dir_all(&state_dir).expect("dir");
@@ -2182,6 +2403,7 @@ async fn the_auto_check_scheduler_runs_only_when_enabled_provisioned_idle_and_du
 
 #[test]
 fn the_akortd_update_preflight_migrates_a_real_0011_db_without_tokens_or_sockets() {
+    let _serial = SERIAL.blocking_lock();
     let root = TempDir::new("preflight-bin");
     let state_dir = root.0.join("state");
     akort_daemon::ipc::ensure_private_dir(&state_dir).expect("state dir");
@@ -2207,7 +2429,11 @@ fn the_akortd_update_preflight_migrates_a_real_0011_db_without_tokens_or_sockets
         before[2]
     );
     drop(conn);
-    assert_eq!(listing(&state_dir), files, "no file appears");
+    assert_eq!(
+        listing(&state_dir),
+        with_state_lock(files),
+        "no file appears"
+    );
     assert!(!state_dir.join(SESSION_TOKEN_FILE).exists());
     assert_no_runtime_artifacts(&state_dir);
 
@@ -2236,4 +2462,454 @@ fn the_akortd_update_preflight_migrates_a_real_0011_db_without_tokens_or_sockets
         Some(2),
         "an empty --state-dir is a usage error"
     );
+}
+
+#[tokio::test]
+async fn a_real_release_tar_gz_installs_its_extracted_akortd_and_preflights_it() {
+    let _serial = SERIAL.lock().await;
+    let fx = Fixture::new("f771-targz", "upd-targz");
+    seed_0011_predecessor(&fx.db(), "upd-targz");
+    let launcher = candidate_launcher();
+    let mut members = vec![("akortd", launcher.as_bytes())];
+    members.extend(sibling_members());
+    let archive = release_tar_gz(&fx.root.0, &members);
+    assert_eq!(
+        &std::fs::read(&archive).expect("archive")[..2],
+        [0x1f, 0x8b],
+        "the staged artifact is a gzip archive"
+    );
+    let hooks = LiveHooks::new(&fx, None, Preflight::Pass);
+
+    run_activation(&fx.with_artifact(archive.clone()), &hooks)
+        .await
+        .expect("the archive activation commits");
+    assert_eq!(
+        hooks.calls(),
+        [
+            "close_admission",
+            "drain:HibernateNow",
+            "record:2",
+            "release",
+            "preflight",
+            "launch",
+        ]
+    );
+    let installed = std::fs::read(&fx.binary).expect("binary");
+    assert_eq!(installed, launcher.as_bytes(), "akortd, not the archive");
+    assert_ne!(installed, std::fs::read(&archive).expect("archive"));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&fx.binary)
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+    assert_eq!(std::fs::read(fx.prev()).expect("prev"), PREDECESSOR_BINARY);
+    assert_eq!(
+        i64::from(storage::schema_version(&fx.db()).expect("schema")),
+        LATEST_SCHEMA_VERSION,
+        "the extracted akortd ran the real --update-preflight"
+    );
+    let lock = read_update_lock_state(&fx.state_dir)
+        .expect("lock")
+        .expect("committed lock");
+    assert!(lock.activation_committed && lock.binary_swapped);
+}
+
+#[tokio::test]
+async fn a_traversal_or_daemonless_tar_gz_fails_closed_before_the_swap() {
+    let _serial = SERIAL.lock().await;
+    for (label, build) in [
+        ("traversal", traversal_tar_gz as fn(&Path) -> PathBuf),
+        ("no-akortd", |root: &Path| {
+            release_tar_gz(root, &sibling_members())
+        }),
+    ] {
+        let update_id = format!("upd-{label}");
+        let fx = Fixture::new(label, &update_id);
+        let before = seed_0011_predecessor(&fx.db(), &update_id);
+        let archive = build(&fx.root.0);
+        let hooks = LiveHooks::new(&fx, None, Preflight::Pass);
+
+        let error = run_activation(&fx.with_artifact(archive), &hooks)
+            .await
+            .expect_err("the archive is refused");
+        assert!(
+            matches!(error, DaemonError::QuarantineRejected(_)),
+            "{label}: {error}"
+        );
+        assert!(
+            !hooks.calls().iter().any(|call| call == "preflight"),
+            "{label}: nothing ran"
+        );
+        assert_eq!(
+            std::fs::read(&fx.binary).expect("binary"),
+            PREDECESSOR_BINARY,
+            "{label}: akortd was never swapped"
+        );
+        assert!(!fx.prev().exists(), "{label}: no akortd.prev was cut");
+        let leftovers: Vec<_> = std::fs::read_dir(fx.binary.parent().expect("bin dir"))
+            .expect("bin dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| name != "akortd")
+            .collect();
+        assert!(leftovers.is_empty(), "{label}: {leftovers:?}");
+        assert_0011_restored(&fx, &before);
+        assert!(
+            read_update_lock_state(&fx.state_dir)
+                .expect("lock")
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_crash_after_rollback_wrote_rolled_back_but_before_the_lock_cleared_finishes_on_boot() {
+    let _serial = SERIAL.lock().await;
+    let fx = Fixture::new("f772", "upd-f772");
+    let before = seed_0011_predecessor(&fx.db(), "upd-f772");
+    let hooks = LiveHooks::new(&fx, None, Preflight::PassLeavingWal)
+        .with_fault(ActivationFaultPoint::AfterPreflight, FaultAction::Crash);
+    run_activation(&fx.plan, &hooks).await.expect_err("crashed");
+    let lock = read_update_lock_state(&fx.state_dir)
+        .expect("lock")
+        .expect("left behind");
+    let snapshot = lock.pre_update_db_sha256.clone().expect("snapshot");
+
+    std::fs::copy(fx.state_dir.join(PRE_UPDATE_DB_FILE), fx.db()).expect("restore db");
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(fx.sidecar(suffix));
+    }
+    std::fs::remove_file(fx.state_dir.join(PRE_UPDATE_DB_FILE)).expect("drop snapshot");
+    std::fs::copy(fx.prev(), &fx.binary).expect("restore binary");
+    std::fs::remove_file(fx.prev()).expect("drop prev");
+    let mut state = updater_state(&fx.db());
+    state["phase"] = (v1::UpdatePhase::RolledBack as i32).into();
+    state["active_update_id"] = serde_json::Value::Null;
+    state["pending_target"] = serde_json::Value::Null;
+    state["last_error"] = "candidate health check failed".into();
+    put_meta(&fx.db(), UPDATER_STATE_KEY, &state.to_string());
+    rewrite_lock(&fx.state_dir, |state| {
+        state.db_restored = true;
+        state.binary_restored = true;
+    });
+    let restored_sha = sha256_file_hex(&fx.db()).expect("db sha");
+    assert_ne!(
+        restored_sha, snapshot,
+        "the durable RolledBack write changed the restored database"
+    );
+
+    match recover_interrupted_update_on_boot(&fx.state_dir, "1.0.0").expect("boot finishes") {
+        BootRecovery::RolledBack {
+            relaunch_required,
+            state,
+        } => {
+            assert!(!relaunch_required);
+            assert_eq!(state.update_id, "upd-f772");
+        }
+        other => panic!("expected the rollback to finish, got {other:?}"),
+    }
+    assert!(
+        !fx.state_dir.join(UPDATE_LOCK_FILE).exists(),
+        "lock removed"
+    );
+    assert_eq!(
+        sha256_file_hex(&fx.db()).expect("db sha"),
+        restored_sha,
+        "the restored database is not touched again"
+    );
+    assert_0011_restored(&fx, &before);
+    assert_eq!(
+        updater_state(&fx.db())["phase"],
+        v1::UpdatePhase::RolledBack as i32
+    );
+    assert_eq!(
+        std::fs::read(&fx.binary).expect("binary"),
+        PREDECESSOR_BINARY
+    );
+    assert_eq!(
+        recover_interrupted_update_on_boot(&fx.state_dir, "1.0.0").expect("boot"),
+        BootRecovery::NormalBoot
+    );
+}
+
+/// A restored `VACUUM INTO` snapshot uses a rollback journal; the predecessor's next open puts it back in WAL.
+fn reopen_journal_as_predecessor(db: &Path) {
+    raw(db)
+        .pragma_update(None, "journal_mode", "WAL")
+        .expect("wal");
+}
+
+#[tokio::test]
+async fn a_stale_akortd_prev_is_never_restored_unless_it_is_the_recorded_predecessor() {
+    let _serial = SERIAL.lock().await;
+    const STALE: &[u8] = b"#!/bin/sh\n# akortd 0.9.0 stale leftover\nexit 0\n";
+    let fx = Fixture::new("f773", "upd-f773-a");
+    let before = seed_0011_predecessor(&fx.db(), "upd-f773-a");
+    std::fs::write(fx.prev(), STALE).expect("stale prev");
+
+    let crashed = LiveHooks::new(&fx, None, Preflight::Pass)
+        .with_fault(ActivationFaultPoint::AfterSnapshot, FaultAction::Crash);
+    run_activation(&fx.plan, &crashed)
+        .await
+        .expect_err("crashed");
+    assert!(
+        !read_update_lock_state(&fx.state_dir)
+            .expect("lock")
+            .expect("left")
+            .binary_swapped
+    );
+    assert!(matches!(
+        recover_interrupted_update_on_boot(&fx.state_dir, "1.0.0").expect("boot"),
+        BootRecovery::RolledBack { .. }
+    ));
+    assert_eq!(
+        std::fs::read(&fx.binary).expect("binary"),
+        PREDECESSOR_BINARY,
+        "an unswapped boot recovery never copies akortd.prev"
+    );
+    assert_eq!(std::fs::read(fx.prev()).expect("prev"), STALE);
+
+    reopen_journal_as_predecessor(&fx.db());
+    let failed = LiveHooks::new(&fx, None, Preflight::Pass).with_fault(
+        ActivationFaultPoint::AfterSnapshot,
+        FaultAction::Fail("before swap".into()),
+    );
+    run_activation(&fx.with_update("upd-f773-b"), &failed)
+        .await
+        .expect_err("failed");
+    assert_eq!(
+        std::fs::read(&fx.binary).expect("binary"),
+        PREDECESSOR_BINARY,
+        "an unswapped in-process rollback never copies akortd.prev"
+    );
+    assert_eq!(std::fs::read(fx.prev()).expect("prev"), STALE);
+    assert_0011_restored(&fx, &before);
+
+    std::fs::remove_file(fx.prev()).expect("clear stale");
+    reopen_journal_as_predecessor(&fx.db());
+    let swapped = LiveHooks::new(&fx, None, Preflight::Pass)
+        .with_fault(ActivationFaultPoint::AfterSwap, FaultAction::Crash);
+    let crash = run_activation(&fx.with_update("upd-f773-c"), &swapped)
+        .await
+        .expect_err("crashed");
+    assert!(crash.to_string().contains("AfterSwap"), "{crash}");
+    let lock = read_update_lock_state(&fx.state_dir)
+        .expect("lock")
+        .expect("left");
+    assert!(lock.binary_swapped);
+    assert_eq!(
+        lock.prev_binary_sha256.as_deref(),
+        Some(hex::encode(Sha256::digest(PREDECESSOR_BINARY)).as_str())
+    );
+    std::fs::write(fx.prev(), STALE).expect("prev replaced by a stale release");
+
+    let refused = recover_interrupted_update_on_boot(&fx.state_dir, "2.0.0")
+        .expect_err("a mismatched akortd.prev is refused");
+    assert!(
+        matches!(refused, DaemonError::QuarantineRejected(_)),
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read(&fx.binary).expect("binary"),
+        candidate_launcher().as_bytes(),
+        "the mismatched binary was not installed"
+    );
+    let lock = read_update_lock_state(&fx.state_dir)
+        .expect("lock")
+        .expect("kept for the next boot");
+    assert!(lock.db_restored && !lock.binary_restored);
+
+    std::fs::write(fx.prev(), PREDECESSOR_BINARY).expect("real predecessor back");
+    assert!(matches!(
+        recover_interrupted_update_on_boot(&fx.state_dir, "2.0.0").expect("boot"),
+        BootRecovery::RolledBack {
+            relaunch_required: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        std::fs::read(&fx.binary).expect("binary"),
+        PREDECESSOR_BINARY
+    );
+    assert!(!fx.prev().exists());
+    assert_0011_restored(&fx, &before);
+}
+
+/// Runs the real `akortd --update-preflight` for `update_id` with its supervisor pipe held open until it exits.
+fn run_fenced_preflight(state_dir: &Path, update_id: &str) -> std::process::ExitStatus {
+    let mut child = std::process::Command::new(AKORTD)
+        .args(["--update-preflight", "--state-dir"])
+        .arg(state_dir)
+        .arg(PREFLIGHT_UPDATE_ID_ARG)
+        .arg(update_id)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("run akortd");
+    let supervisor_pipe = child.stdin.take();
+    let status = child.wait().expect("wait");
+    drop(supervisor_pipe);
+    status
+}
+
+#[test]
+fn an_orphaned_or_fenced_update_preflight_refuses_and_never_migrates() {
+    let _serial = SERIAL.blocking_lock();
+    let fx = Fixture::new("f776", "upd-f776");
+    seed_0011_predecessor(&fx.db(), "upd-f776");
+    let schema = || storage::schema_version(&fx.db()).expect("schema");
+    let hold = |phase: UpdateLockPhase| {
+        let _ = std::fs::remove_file(fx.state_dir.join(UPDATE_LOCK_FILE));
+        let mut guard =
+            acquire_update_lock(&fx.state_dir, lock_state(&fx, "upd-f776", false)).expect("lock");
+        guard.update(|state| state.phase = phase).expect("phase");
+        guard
+    };
+
+    let status = run_fenced_preflight(&fx.state_dir, "upd-f776");
+    assert!(!status.success(), "no lock at all: {status}");
+    assert_eq!(schema(), 11);
+
+    drop(hold(UpdateLockPhase::Preflight));
+    assert!(fx.state_dir.join(UPDATE_LOCK_FILE).exists());
+    let status = run_fenced_preflight(&fx.state_dir, "upd-f776");
+    assert!(!status.success(), "dead supervisor: {status}");
+    assert_eq!(schema(), 11);
+
+    let guard = hold(UpdateLockPhase::RecoveringRollback);
+    let status = run_fenced_preflight(&fx.state_dir, "upd-f776");
+    assert!(!status.success(), "recovery fenced it: {status}");
+    assert_eq!(schema(), 11);
+    drop(guard);
+
+    let guard = hold(UpdateLockPhase::Preflight);
+    let status = run_fenced_preflight(&fx.state_dir, "upd-other");
+    assert!(!status.success(), "another update's preflight: {status}");
+    assert_eq!(schema(), 11);
+
+    let status = run_fenced_preflight(&fx.state_dir, "upd-f776");
+    assert!(
+        status.success(),
+        "the live supervisor's preflight runs: {status}"
+    );
+    assert_eq!(i64::from(schema()), LATEST_SCHEMA_VERSION);
+    guard.clear().expect("clear");
+}
+
+#[tokio::test]
+async fn cancelling_another_version_keeps_a_draining_daemon_update() {
+    let _serial = SERIAL.lock().await;
+    let fx = Fixture::new("f780", "unused");
+    let (signing, public) = test_keypair();
+    let server = start_release_server(&signing).await;
+    let daemon = open_daemon(&fx.state_dir, None);
+    let _overrides = install_runtime_overrides(&fx.state_dir, overrides(&public));
+    stage_signed_candidate(&daemon, &server).await;
+    let apply = apply_daemon(&daemon).await;
+    assert_eq!(apply.phase, Some(v1::ReceiptPhase::Accepted as i32));
+    let update_id = apply.result.expect("update ref").id;
+
+    let mut state = updater_state(&fx.db());
+    let mut other = state["staged"].clone();
+    assert!(other.is_object(), "1.8.0 is staged");
+    other["version"] = "1.9.0".into();
+    state["available"] = other;
+    put_meta(&fx.db(), UPDATER_STATE_KEY, &state.to_string());
+
+    let cancel = |version: Option<&str>| v1::CancelUpdateRequest {
+        meta: meta_for(&daemon),
+        version: version.map(str::to_owned),
+    };
+    let receipt = daemon
+        .submit(&Actor::owner(), cancel(Some("1.9.0")))
+        .await
+        .expect("cancel");
+    assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Completed as i32));
+    let after = updater_state(&fx.db());
+    assert!(after["available"].is_null(), "1.9.0 is cancelled");
+    assert_eq!(after["phase"], v1::UpdatePhase::Draining as i32);
+    assert_eq!(after["active_update_id"], update_id.as_str());
+    assert_eq!(
+        after["pending_daemon_activation"]["update_id"],
+        update_id.as_str()
+    );
+    assert_eq!(after["pending_daemon_activation"]["version"], "1.8.0");
+    assert_eq!(after["staged"]["version"], "1.8.0");
+
+    let receipt = daemon
+        .submit(&Actor::owner(), cancel(None))
+        .await
+        .expect("cancel");
+    assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Completed as i32));
+    let cleared = updater_state(&fx.db());
+    assert_eq!(cleared["phase"], v1::UpdatePhase::Idle as i32);
+    assert!(cleared["active_update_id"].is_null());
+    assert!(cleared["pending_daemon_activation"].is_null());
+    drop(server);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_failed_dispatch_reverification_durably_fails_the_draining_update() {
+    let _serial = SERIAL.lock().await;
+    let fx = Fixture::new("f785", "unused");
+    let (signing, public) = test_keypair();
+    let server = start_release_server(&signing).await;
+    let daemon = open_daemon(&fx.state_dir, None);
+    let _overrides = install_runtime_overrides(&fx.state_dir, overrides(&public));
+    stage_signed_candidate(&daemon, &server).await;
+    let apply = apply_daemon(&daemon).await;
+    assert_eq!(apply.phase, Some(v1::ReceiptPhase::Accepted as i32));
+    let update_id = apply.result.expect("update ref").id;
+
+    let mut state = updater_state(&fx.db());
+    assert_eq!(state["phase"], v1::UpdatePhase::Draining as i32);
+    state["pending_daemon_activation"]["sha256"] = "00".repeat(32).into();
+    put_meta(&fx.db(), UPDATER_STATE_KEY, &state.to_string());
+
+    let error = dispatch_pending_activation(&daemon)
+        .await
+        .expect_err("re-verification fails");
+    assert!(error.to_string().contains("does not match"), "{error}");
+    let after = updater_state(&fx.db());
+    assert_eq!(
+        after["phase"],
+        v1::UpdatePhase::Failed as i32,
+        "durably Failed"
+    );
+    assert!(after["active_update_id"].is_null());
+    assert!(after["pending_daemon_activation"].is_null());
+    assert!(after["pending_target"].is_null());
+    assert!(!is_activation_locked(&fx.state_dir));
+    let status = daemon
+        .read_update_status(&Actor::owner(), v1::GetUpdateStatusRequest::default())
+        .await
+        .expect("status");
+    assert_eq!(
+        status_of(&status),
+        (Some(v1::UpdatePhase::Failed as i32), None, None)
+    );
+    assert_eq!(
+        dispatch_pending_activation(&daemon)
+            .await
+            .expect("nothing left"),
+        None,
+        "the failed update is never dispatched again"
+    );
+    shutdown(daemon);
+    let restarted = open_daemon(&fx.state_dir, None);
+    let status = restarted
+        .read_update_status(&Actor::owner(), v1::GetUpdateStatusRequest::default())
+        .await
+        .expect("status");
+    assert_eq!(
+        status.phase,
+        Some(v1::UpdatePhase::Failed as i32),
+        "{update_id}"
+    );
+    drop(server);
+    shutdown(restarted);
 }

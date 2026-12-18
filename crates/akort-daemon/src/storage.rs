@@ -1344,12 +1344,17 @@ fn checkpoint_truncate(conn: &Connection) -> Result<(), DaemonError> {
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
-    if busy != 0 || log < 0 || checkpointed < 0 || log != checkpointed {
+    if !wal_truncated(busy, log, checkpointed) {
         return Err(DaemonError::Invalid(format!(
             "wal_checkpoint(TRUNCATE) incomplete (busy={busy}, log={log}, checkpointed={checkpointed})"
         )));
     }
     Ok(())
+}
+
+/// A TRUNCATE checkpoint only succeeded when nothing blocked it and the WAL it reports is empty.
+fn wal_truncated(busy: i64, log: i64, checkpointed: i64) -> bool {
+    busy == 0 && log == 0 && checkpointed == 0
 }
 
 /// SHA-256 hex digest of a file's bytes, streamed.
@@ -2446,6 +2451,30 @@ pub fn complete_update_agent_resume(
     Ok(first)
 }
 
+/// The agents of `update_id` the 0012+ resume list records as resumed.
+pub fn resumed_update_agents(
+    conn: &Connection,
+    update_id: &str,
+) -> Result<std::collections::HashSet<String>, DaemonError> {
+    conn.prepare(
+        "SELECT agent_id FROM update_resume_list WHERE update_id = ?1 AND resumed_at_ms IS NOT NULL",
+    )?
+    .query_map(params![update_id], |row| row.get(0))?
+    .collect::<Result<_, _>>()
+    .map_err(DaemonError::from)
+}
+
+/// The environment identity a state database belongs to; `None` before its first open.
+pub fn environment_id_of(conn: &Connection) -> Result<Option<String>, DaemonError> {
+    conn.query_row(
+        "SELECT environment_id FROM environment WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(DaemonError::from)
+}
+
 /// Whether the database has the 0012 update activation tables.
 pub fn has_update_activation_tables(conn: &Connection) -> Result<bool, DaemonError> {
     Ok(conn.query_row(
@@ -3155,6 +3184,31 @@ pub fn read_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_empty_unblocked_wal_counts_as_truncated() {
+        assert!(wal_truncated(0, 0, 0));
+        assert!(!wal_truncated(0, 7, 7), "remaining frames fail closed");
+        assert!(!wal_truncated(0, 7, 3));
+        assert!(!wal_truncated(1, 0, 0));
+        assert!(!wal_truncated(0, -1, -1), "a non-WAL database fails closed");
+    }
+
+    #[test]
+    fn a_truncate_checkpoint_of_a_written_wal_leaves_it_empty() {
+        let dir = std::env::temp_dir().join(format!("akort-wal-empty-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(DATABASE_FILE);
+        let mut conn = Connection::open(&path).expect("open");
+        configure(&conn).expect("configure");
+        migrate(&mut conn).expect("migrate");
+        set_meta(&conn, "wal.probe", "1").expect("write a frame");
+        checkpoint_truncate(&conn).expect("an unblocked truncate empties the WAL");
+        let wal = std::fs::metadata(dir.join(format!("{DATABASE_FILE}-wal"))).map(|m| m.len());
+        assert!(matches!(wal, Ok(0) | Err(_)), "WAL left {wal:?} bytes");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn blocked_wal_checkpoint_keeps_credential_scrub_pending() {

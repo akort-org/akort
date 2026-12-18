@@ -1028,7 +1028,6 @@ service! {
         declare_resource(DeclareResourceRequest);
     }
     lists {
-        list_environments(ListEnvironmentsRequest) -> ListEnvironmentsResponse |s, _r, _actor| (ReadScope::HostAdmin) ["environments".into()] all::<v1::Environment>(s);
         list_routes(ListRoutesRequest) -> ListRoutesResponse |s, _r, _actor| (ReadScope::HostAdmin) ["routes".into()] all::<v1::ConnectionRoute>(s);
         list_devices(ListDevicesRequest) -> ListDevicesResponse |s, _r, _actor| (ReadScope::HostAdmin) ["devices".into()] all::<v1::Device>(s);
         list_leases(ListLeasesRequest) -> ListLeasesResponse |s, r, actor| (ReadScope::Leases { resource_key: r.resource_key.clone() }) [format!("leases:{}", opt(&r.resource_key))] {
@@ -1053,17 +1052,25 @@ service! {
     }
     owned {}
     custom {
+        async fn list_environments(&self, request: Request<v1::ListEnvironmentsRequest>) -> Result<Response<v1::ListEnvironmentsResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            self.daemon.list_environments(&actor, request.into_inner()).await.map(Response::new)
+        }
         async fn create_pairing_offer(&self, request: Request<v1::CreatePairingOfferRequest>) -> Result<Response<v1::CreatePairingOfferResponse>, Status> {
+            self.daemon.refuse_while_updating()?;
             let (actor, _) = self.authorize(&request, Rpc::CreatePairingOffer).await?;
             let ctx = conn_ctx(&request);
             mesh::service::create_pairing_offer(&self.daemon, &actor, &ctx, request.into_inner()).await.map(Response::new)
         }
         async fn pair_start(&self, request: Request<v1::PairStartRequest>) -> Result<Response<v1::PairStartResponse>, Status> {
+            self.daemon.refuse_while_updating()?;
             let ctx = conn_ctx(&request);
             policy::pre_auth(Rpc::PairStart, &ctx).into_result()?;
             mesh::service::pair_start(&self.daemon, &ctx, request.into_inner()).await.map(Response::new)
         }
         async fn pair_finish(&self, request: Request<v1::PairFinishRequest>) -> Result<Response<v1::PairFinishResponse>, Status> {
+            self.daemon.refuse_while_updating()?;
             let ctx = conn_ctx(&request);
             policy::pre_auth(Rpc::PairFinish, &ctx).into_result()?;
             mesh::service::pair_finish(&self.daemon, &ctx, request.into_inner()).await.map(Response::new)
@@ -1079,6 +1086,7 @@ service! {
             mesh::service::issue_read_challenge(&self.daemon, &actor, &ctx, verdict, request.into_inner()).await.map(Response::new)
         }
         async fn deliver_peer_message(&self, request: Request<v1::DeliverPeerMessageRequest>) -> Result<Response<v1::Receipt>, Status> {
+            self.daemon.refuse_while_updating()?;
             let (actor, _) = self.authorize(&request, Rpc::DeliverPeerMessage).await?;
             let ctx = conn_ctx(&request);
             mesh::service::deliver_peer_message(&self.daemon, &actor, &ctx, request.into_inner()).await.map(Response::new)
@@ -1300,6 +1308,7 @@ impl AkortDaemon {
         if self.is_device_revoked(&actor.device) {
             return Err(Status::permission_denied("device revoked"));
         }
+        self.refuse_while_updating()?;
         let principal = actor.principal.clone();
         let req = request.clone();
         let outcomes = self

@@ -1029,6 +1029,104 @@ fn acquire_state_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
     Ok(file)
 }
 
+/// A session a multiplexed host keeps alive across a daemon restart, reattached through its channel and bind token.
+fn is_multiplexed_host(handle: &crate::harness::session_store::SessionHandle) -> bool {
+    handle.control_channel_uri.is_some() && handle.session_bind_token.is_some()
+}
+
+fn is_live_session(state: crate::harness::session_store::HandleState) -> bool {
+    use crate::harness::session_store::HandleState;
+    matches!(
+        state,
+        HandleState::Warm | HandleState::Hibernating | HandleState::Resuming
+    )
+}
+
+/// The sessions live when an update drain starts, split by how each survives the restart.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateResumeCandidates {
+    /// Per-session runtimes the drain must hibernate so each has a checkpoint before the restart.
+    pub per_session: Vec<crate::harness::pool::SessionKey>,
+    /// Multiplexed-host sessions that stay alive and resume through their persisted channel.
+    pub hosted: Vec<crate::harness::pool::SessionKey>,
+}
+
+impl UpdateResumeCandidates {
+    pub fn of(handles: &[crate::harness::session_store::SessionHandle]) -> Self {
+        let mut candidates = Self::default();
+        for handle in handles
+            .iter()
+            .filter(|handle| is_live_session(handle.state))
+        {
+            if is_multiplexed_host(handle) {
+                candidates.hosted.push(handle.key.clone());
+            } else {
+                candidates.per_session.push(handle.key.clone());
+            }
+        }
+        candidates
+    }
+
+    pub fn agent_ids(&self) -> std::collections::BTreeSet<String> {
+        self.per_session
+            .iter()
+            .chain(&self.hosted)
+            .map(|key| key.agent_id.clone())
+            .collect()
+    }
+
+    fn live_in<'a>(
+        &'a self,
+        handles: &'a [crate::harness::session_store::SessionHandle],
+    ) -> impl Iterator<Item = &'a crate::harness::session_store::SessionHandle> {
+        handles.iter().filter(|handle| {
+            self.per_session.contains(&handle.key) || self.hosted.contains(&handle.key)
+        })
+    }
+
+    /// Candidates the drain hibernated, plus hosted sessions still live; anything else did not survive.
+    fn after_drain<'a>(
+        &'a self,
+        handles: &'a [crate::harness::session_store::SessionHandle],
+    ) -> impl Iterator<Item = &'a crate::harness::session_store::SessionHandle> {
+        use crate::harness::session_store::HandleState;
+        handles.iter().filter(|handle| {
+            (self.per_session.contains(&handle.key) && handle.state == HandleState::Hibernated)
+                || (self.hosted.contains(&handle.key)
+                    && handle.state == HandleState::Warm
+                    && is_multiplexed_host(handle))
+        })
+    }
+}
+
+/// Holds `akortd.lock` for `akortd --update-preflight`, so a preflight never shares the state directory with a daemon or a recovery.
+pub fn acquire_preflight_state_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
+    crate::updater::activate::acquire_daemon_state_lock(state_dir)
+}
+
+/// Refuses an open while an activation holds the update lock or an interrupted one still awaits rollback.
+fn check_update_admits_open(state_dir: &Path) -> Result<(), DaemonError> {
+    use crate::updater::activate::{UpdateLaunchAction, check_update_lock_for_launch};
+    match check_update_lock_for_launch(state_dir)? {
+        UpdateLaunchAction::NormalBoot | UpdateLaunchAction::RecoverForward(_) => Ok(()),
+        UpdateLaunchAction::RecoverRollback(_) => Err(DaemonError::Invalid(
+            "an interrupted update must be rolled back before akortd opens the state directory"
+                .into(),
+        )),
+    }
+}
+
+/// Takes `akortd.lock` between two update-lock checks, so an activation that began while this open waited still wins.
+fn lock_state_dir_for_open(
+    state_dir: &Path,
+    acquire: impl FnOnce(&Path) -> Result<std::fs::File, DaemonError>,
+) -> Result<std::fs::File, DaemonError> {
+    check_update_admits_open(state_dir)?;
+    let lock = acquire(state_dir)?;
+    check_update_admits_open(state_dir)?;
+    Ok(lock)
+}
+
 /// Swaps the lock file's record of live daemon processes for `current` plus every predecessor not yet proven gone;
 /// the lock is released before its process exits, so the next holder must verify each one.
 fn record_store_owner(
@@ -1085,9 +1183,10 @@ impl AkortDaemon {
         let mesh_boot = mesh.clone();
         let (state_dir_pin, state_lock) = if !state_dir.as_os_str().is_empty() {
             let pin = crate::ipc::open_verified_state_dir(&state_dir)?;
-            // A live activation owns the state directory; neither a second daemon nor a desktop attach may open it.
-            crate::updater::activate::check_update_lock_for_launch(&state_dir)?;
-            (Some(pin), Some(acquire_state_lock(&state_dir)?))
+            (
+                Some(pin),
+                Some(lock_state_dir_for_open(&state_dir, acquire_state_lock)?),
+            )
         } else {
             (None, None)
         };
@@ -1948,6 +2047,8 @@ impl AkortDaemon {
         let replay_request_bytes = request.idempotency_bytes();
         let peer_command = mesh::policy::PeerCommand::extract(actor, ctx, &request);
         let fresh_peer_command = peer_command.clone();
+        let drain_admitted = admitted_while_draining(C::METHOD, actor);
+        let draining = self.draining_for_update.clone();
         let actor_for_guard = actor.clone();
         let target_for_guard = identity.target.clone();
         let clock = self.clock.clone();
@@ -2013,6 +2114,10 @@ impl AkortDaemon {
                     &envelope,
                     Some(guard),
                     |sql, state| {
+                        // Re-checked under the writer: a command admitted before the drain began must not commit after it.
+                        if !drain_admitted && draining.load(Ordering::Acquire) {
+                            return Err(Status::unavailable(DRAINING_FOR_UPDATE));
+                        }
                         request.validate()?;
                         mesh::policy::fresh_peer(sql, state, fresh_peer_command.as_ref())
                     },
@@ -2217,6 +2322,74 @@ impl AkortDaemon {
         self.draining_for_update.store(draining, Ordering::Release);
     }
 
+    /// `Unavailable` while this daemon drains for an update or any activation owns its state directory.
+    pub fn refuse_while_updating(&self) -> Result<(), Status> {
+        let locked = !self.state_dir.as_os_str().is_empty()
+            && crate::updater::activate::is_activation_locked(&self.state_dir);
+        if self.is_draining_for_update() || locked {
+            return Err(Status::unavailable(DRAINING_FOR_UPDATE));
+        }
+        Ok(())
+    }
+
+    /// The desktop's attach probe; it fails closed while an update owns the daemon so no UI attaches mid-activation.
+    pub async fn list_environments(
+        &self,
+        actor: &Actor,
+        request: v1::ListEnvironmentsRequest,
+    ) -> Result<v1::ListEnvironmentsResponse, Status> {
+        self.refuse_while_updating()?;
+        let cut = self.cut();
+        let cut_for_read = cut.clone();
+        let (rows, page) = self
+            .read_visible(actor, ReadScope::HostAdmin, move |state, _| {
+                let rows = state
+                    .rows::<v1::Environment>()
+                    .iter()
+                    .map(|(key, row)| (key.clone(), row))
+                    .collect();
+                crate::paging::page(&cut_for_read, request.window.as_ref(), "environments", rows)
+            })
+            .await??;
+        Ok(v1::ListEnvironmentsResponse {
+            rows,
+            page: Some(page),
+            at: Some(cut.cursor()),
+        })
+    }
+
+    /// Waits for every agent in `agent_ids` to leave its running turn; false when `deadline` passed first.
+    pub async fn wait_turns_settled(
+        &self,
+        agent_ids: &std::collections::BTreeSet<String>,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let mut commits = self.store.events.subscribe();
+        loop {
+            if !self.any_in_turn(agent_ids) {
+                return true;
+            }
+            match tokio::time::timeout_at(deadline, commits.recv()).await {
+                Err(_) => return false,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    return !self.any_in_turn(agent_ids);
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+
+    fn any_in_turn(&self, agent_ids: &std::collections::BTreeSet<String>) -> bool {
+        self.read(|state| {
+            agent_ids.iter().any(|agent_id| {
+                state
+                    .get::<v1::Agent>(agent_id)
+                    .and_then(crate::state::agent_state)
+                    == Some(v1::AgentState::Running)
+            })
+        })
+    }
+
     /// One host transaction around an update storage call that reports `DaemonError`.
     async fn host_update<R: Send + 'static>(
         &self,
@@ -2321,46 +2494,78 @@ impl AkortDaemon {
         .await
     }
 
-    /// Every agent with an open harness session, with the host channel a multiplexed session resumes through.
+    async fn session_handles(
+        &self,
+    ) -> Result<Vec<crate::harness::session_store::SessionHandle>, DaemonError> {
+        self.store
+            .read_sql(|sql| {
+                crate::harness::session_store::list(sql, None)
+                    .map_err(|error| DaemonError::Invalid(error.to_string()))
+            })
+            .await
+    }
+
+    /// The sessions live as an update drain starts; a session hibernated before it is no update's to resume.
+    pub async fn collect_update_resume_candidates(
+        &self,
+    ) -> Result<UpdateResumeCandidates, DaemonError> {
+        Ok(UpdateResumeCandidates::of(&self.session_handles().await?))
+    }
+
+    /// After the drain: agents this update hibernated plus multiplexed-host sessions still live behind their bind token.
+    pub async fn resume_entries_after_drain(
+        &self,
+        candidates: &UpdateResumeCandidates,
+    ) -> Result<Vec<storage::UpdateResumeEntry>, DaemonError> {
+        let handles = self.session_handles().await?;
+        Ok(self.resume_entries(candidates.after_drain(&handles)))
+    }
+
+    /// Every agent with a live (not already hibernated) session, as it stands before any drain.
     pub async fn collect_active_resume_entries(
         &self,
     ) -> Result<Vec<storage::UpdateResumeEntry>, DaemonError> {
-        use crate::harness::session_store::{self, HandleState};
-        let handles = self
-            .store
-            .read_sql(|sql| {
-                session_store::list(sql, None)
-                    .map_err(|error| DaemonError::Invalid(error.to_string()))
-            })
-            .await?;
+        let handles = self.session_handles().await?;
+        let candidates = UpdateResumeCandidates::of(&handles);
+        Ok(self.resume_entries(candidates.live_in(&handles)))
+    }
+
+    fn resume_entries<'a>(
+        &self,
+        survivors: impl IntoIterator<Item = &'a crate::harness::session_store::SessionHandle>,
+    ) -> Vec<storage::UpdateResumeEntry> {
+        use crate::harness::session_store::HandleState;
         let mut entries: std::collections::BTreeMap<String, storage::UpdateResumeEntry> =
             std::collections::BTreeMap::new();
-        for handle in handles
-            .into_iter()
-            .filter(|handle| handle.state != HandleState::Closed)
-        {
+        for handle in survivors {
             let agent_id = handle.key.agent_id.clone();
-            let mission_id = self.read(|state| {
-                state
-                    .internal
-                    .agents
-                    .get(&agent_id)
-                    .map(|meta| meta.mission_id.clone())
-            });
-            entries
-                .entry(agent_id.clone())
-                .or_insert_with(|| storage::UpdateResumeEntry {
+            let entry = entries.entry(agent_id.clone()).or_insert_with(|| {
+                let mission_id = self.read(|state| {
+                    state
+                        .internal
+                        .agents
+                        .get(&agent_id)
+                        .map(|meta| meta.mission_id.clone())
+                });
+                storage::UpdateResumeEntry {
                     agent_id,
                     mission_id,
                     thread_id: None,
                     runtime_kind: Some(handle.key.harness_key.clone()),
-                    control_channel_uri: handle.control_channel_uri.clone(),
-                    session_bind_token: handle.session_bind_token.clone(),
-                    hibernated: handle.state == HandleState::Hibernated,
+                    control_channel_uri: None,
+                    session_bind_token: None,
+                    hibernated: false,
                     resumed_at_ms: None,
-                });
+                }
+            });
+            if handle.state == HandleState::Hibernated {
+                entry.hibernated = true;
+            } else if is_multiplexed_host(handle) && entry.control_channel_uri.is_none() {
+                entry.control_channel_uri = handle.control_channel_uri.clone();
+                entry.session_bind_token = handle.session_bind_token.clone();
+            }
         }
-        Ok(entries.into_values().collect())
+        entries.into_values().collect()
     }
 
     /// Dispatches any committed activation once at boot, then again on each `ApplyUpdate(Daemon)` commit until `shutdown`.
@@ -6648,6 +6853,239 @@ mod tests {
         assert_eq!(replayed.expires_at, first.expires_at);
         assert_eq!(std::fs::read_to_string(&token_path).unwrap(), active);
         assert!(pending_bridge_files(&dir.0).is_empty());
+        daemon.shutdown();
+    }
+
+    fn update_lock_state(dir: &Path) -> crate::updater::activate::UpdateLockState {
+        crate::updater::activate::UpdateLockState {
+            schema_version: crate::updater::activate::UPDATE_LOCK_SCHEMA_VERSION,
+            update_id: "upd-race".into(),
+            from_version: "1.0.0".into(),
+            to_version: "2.0.0".into(),
+            pid: std::process::id(),
+            started_at_ms: 0,
+            activation_committed: false,
+            phase: Default::default(),
+            preflight_pid: None,
+            pre_update_db_path: dir.join("pre"),
+            pre_update_db_sha256: None,
+            pre_update_schema_version: None,
+            current_binary_path: dir.join("akortd"),
+            prev_binary_path: dir.join("akortd.prev"),
+            candidate_binary_path: dir.join("candidate"),
+            binary_swapped: false,
+            prev_binary_sha256: None,
+            db_restored: false,
+            binary_restored: false,
+            handoff_path: dir.join("handoff"),
+            handoff_sha256: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn an_activation_that_starts_while_an_open_waits_for_akortd_lock_wins() {
+        let dir = TempDir::new("open-race");
+        crate::ipc::open_verified_state_dir(&dir.0).expect("state dir");
+        let mut racing = None;
+        let refused = lock_state_dir_for_open(&dir.0, |state_dir| {
+            let lock = acquire_state_lock(state_dir)?;
+            racing = Some(crate::updater::activate::acquire_update_lock(
+                state_dir,
+                update_lock_state(state_dir),
+            )?);
+            Ok(lock)
+        })
+        .expect_err("the post-lock check refuses");
+        assert!(
+            refused
+                .to_string()
+                .contains("update activation is in progress"),
+            "{refused}"
+        );
+        assert!(
+            acquire_state_lock(&dir.0).is_ok(),
+            "the refused open released akortd.lock"
+        );
+        drop(racing);
+        let interrupted = AkortDaemon::open(DaemonConfig::new(&dir.0))
+            .err()
+            .expect("an unrecovered rollback refuses the open");
+        assert!(
+            interrupted.to_string().contains("must be rolled back"),
+            "{interrupted}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_desktop_attach_probe_and_resume_all_fail_closed_during_an_update() {
+        let dir = TempDir::new("attach-fence");
+        let daemon = open_seeded(&dir);
+        let owner = Actor::owner();
+        let listed = daemon
+            .list_environments(&owner, v1::ListEnvironmentsRequest::default())
+            .await
+            .expect("an idle daemon lists environments");
+        assert!(!listed.rows.is_empty());
+
+        daemon.set_draining_for_update(true);
+        for refused in [
+            daemon
+                .list_environments(&owner, v1::ListEnvironmentsRequest::default())
+                .await
+                .map(drop),
+            daemon
+                .resume_all(&owner, v1::ResumeAllRequest::default())
+                .await
+                .map(drop),
+        ] {
+            let refused = refused.expect_err("draining refuses");
+            assert_eq!(refused.code(), tonic::Code::Unavailable);
+            assert_eq!(refused.message(), DRAINING_FOR_UPDATE);
+        }
+        daemon
+            .read_update_status(&owner, v1::GetUpdateStatusRequest::default())
+            .await
+            .expect("update status stays readable while draining");
+        daemon.set_draining_for_update(false);
+
+        let guard =
+            crate::updater::activate::acquire_update_lock(&dir.0, update_lock_state(&dir.0))
+                .expect("activation holds the update lock");
+        let locked = daemon
+            .list_environments(&owner, v1::ListEnvironmentsRequest::default())
+            .await
+            .expect_err("a held update lock refuses the attach");
+        assert_eq!(locked.code(), tonic::Code::Unavailable);
+        guard.clear().expect("clear");
+        daemon
+            .list_environments(&owner, v1::ListEnvironmentsRequest::default())
+            .await
+            .expect("attach works again once the activation is gone");
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_command_admitted_before_the_drain_cannot_commit_after_it() {
+        let dir = TempDir::new("drain-in-writer");
+        let daemon = open_seeded(&dir);
+        let (release, parked) = park_writer(&daemon).await;
+        let queued = arm_enqueue_probe(&daemon);
+        let submitted = tokio::spawn({
+            let (daemon, owner) = (daemon.clone(), Actor::owner());
+            async move {
+                let request = mint_request(&owner, "default");
+                daemon.submit(&owner, request).await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), queued)
+            .await
+            .expect("bounded")
+            .expect("the command passed the early drain check and queued");
+        daemon.set_draining_for_update(true);
+        release.send(()).expect("release writer");
+        parked.await.expect("parked job");
+        let refused = submitted
+            .await
+            .expect("join")
+            .expect_err("the writer re-checks the drain");
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        assert_eq!(refused.message(), DRAINING_FOR_UPDATE);
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_update_resumes_only_sessions_it_found_live_and_drained() {
+        use crate::harness::session_store::HandleState;
+        use crate::harness::session_store::test_support::{handle, key, seed};
+        let dir = TempDir::new("resume-candidates");
+        let daemon = open_seeded(&dir);
+        let warm = key("agent-warm", "claude", "a");
+        let parked_before = key("agent-parked", "claude", "b");
+        let hosted = key("agent-hosted", "codex", "c");
+        let lost = key("agent-lost", "claude", "d");
+        seed(&daemon, handle(&warm, HandleState::Warm)).await;
+        seed(&daemon, handle(&parked_before, HandleState::Hibernated)).await;
+        seed(&daemon, handle(&lost, HandleState::Warm)).await;
+        let mut host = handle(&hosted, HandleState::Warm);
+        host.control_channel_uri = Some("unix:///host.sock".into());
+        host.session_bind_token = Some("bind-1".into());
+        seed(&daemon, host).await;
+
+        let before: Vec<String> = daemon
+            .collect_active_resume_entries()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.agent_id)
+            .collect();
+        assert_eq!(before, ["agent-hosted", "agent-lost", "agent-warm"]);
+
+        let candidates = daemon.collect_update_resume_candidates().await.unwrap();
+        assert_eq!(candidates.per_session, [lost.clone(), warm.clone()]);
+        assert_eq!(candidates.hosted, std::slice::from_ref(&hosted));
+        let mut drained = handle(&warm, HandleState::Hibernated);
+        drained.session_gen = 2;
+        seed(&daemon, drained).await;
+        seed(&daemon, handle(&lost, HandleState::RecoveryHold)).await;
+
+        let entries = daemon
+            .resume_entries_after_drain(&candidates)
+            .await
+            .unwrap();
+        let summary: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.agent_id.as_str(),
+                    entry.hibernated,
+                    entry.session_bind_token.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("agent-hosted", false, Some("bind-1")),
+                ("agent-warm", true, None),
+            ],
+            "a session hibernated before the update and one the drain lost are never resumed"
+        );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn the_drain_waits_for_running_turns_until_its_deadline() {
+        use crate::harness::session_store::test_support::seed_agent;
+        let dir = TempDir::new("drain-turns");
+        let daemon = open_seeded(&dir);
+        seed_agent(&daemon, "agent-busy", v1::AgentState::Running).await;
+        let agents: std::collections::BTreeSet<String> = ["agent-busy".to_owned()].into();
+        assert!(
+            !daemon
+                .wait_turns_settled(
+                    &agents,
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(50)
+                )
+                .await,
+            "a running turn outlives a short grace"
+        );
+        let settled = tokio::spawn({
+            let (daemon, agents) = (daemon.clone(), agents.clone());
+            async move {
+                daemon
+                    .wait_turns_settled(
+                        &agents,
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                    )
+                    .await
+            }
+        });
+        seed_agent(&daemon, "agent-busy", v1::AgentState::Waiting).await;
+        assert!(
+            settled.await.expect("join"),
+            "the settled turn's commit wakes the drain"
+        );
         daemon.shutdown();
     }
 }
