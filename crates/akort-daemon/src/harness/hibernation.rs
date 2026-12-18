@@ -161,8 +161,16 @@ pub enum Reconciled {
     RetireAbandoned,
     /// An acknowledged seed turn on a reattached shared-host session whose terminal tracking resumed.
     SeedTracked,
+    /// An acknowledged non-seed turn on a reattached live session whose terminal tracking resumed.
+    AttemptTracked,
     /// An acknowledged seed turn whose runtime provably ended with akortd: the turn settled as interrupted.
     SeedSettledInterrupted,
+}
+
+enum TrackAttempt {
+    Tracked,
+    Hold,
+    Refused(ReattachRefused),
 }
 
 /// Who drives a `recovery_hold` pass; only the Owner's request for exactly `hold_id` may signal or terminate a runtime.
@@ -2399,16 +2407,36 @@ impl Hibernator {
                 continue;
             };
             let key = handle.key.clone();
+            let reconnectable = adapter.reconnectable() && handle.control_channel_uri.is_some();
             let reconciled = match (open, adapter.runtime_class()) {
                 (Some(attempt), _) if is_acknowledged_seed(&attempt) => {
                     self.seed_after_ack(handle, adapter, process, attempt).await
                 }
-                // An attempt open with no settle (a crash before terminal, a quarantined ledger entry) is never released or resumed.
+                (Some(attempt), _)
+                    if reconnectable && matches!(attempt.phase, AttemptPhase::Accepted { .. }) =>
+                {
+                    match self
+                        .reattach_and_track(&handle, adapter.as_ref(), &attempt)
+                        .await
+                    {
+                        TrackAttempt::Tracked => Ok(Reconciled::AttemptTracked),
+                        TrackAttempt::Hold | TrackAttempt::Refused(_) => {
+                            self.hold(key.clone(), handle.fence()).await
+                        }
+                    }
+                }
+                // An attempt open with no settle (Reserved, non-reconnectable, or quarantined) is never released or resumed.
                 (Some(_), _) => self.hold(key.clone(), handle.fence()).await,
                 (None, RuntimeClass::Multiplexed) if handle.control_channel_uri.is_none() => {
                     continue;
                 }
                 (None, RuntimeClass::Multiplexed) => self.reattach_warm(handle, adapter).await,
+                (None, RuntimeClass::PerSessionSubprocess) if reconnectable => {
+                    match self.reattach_verified(&handle, adapter.as_ref()).await {
+                        Ok(_) => Ok(Reconciled::WarmReattached),
+                        Err(_) => self.release_dead_warm(handle, adapter, process).await,
+                    }
+                }
                 (None, RuntimeClass::PerSessionSubprocess | RuntimeClass::InProcess) => {
                     self.release_dead_warm(handle, adapter, process).await
                 }
@@ -2570,6 +2598,36 @@ impl Hibernator {
         .unwrap_or(false)
     }
 
+    /// Reattaches a live session and resumes terminal tracking for an acknowledged attempt in the ledger.
+    async fn reattach_and_track(
+        &self,
+        handle: &SessionHandle,
+        adapter: &dyn RuntimeAdapter,
+        attempt: &ActiveAttempt,
+    ) -> TrackAttempt {
+        let reattached = match self.reattach_verified(handle, adapter).await {
+            Ok(reattached) => reattached,
+            Err(refused) => return TrackAttempt::Refused(refused),
+        };
+        let Some(ledger) = &self.ledger else {
+            return TrackAttempt::Hold;
+        };
+        let turn = turn_of(attempt);
+        // Registered before adoption: a terminal callback for an unknown attempt is dropped, leaving the turn open forever.
+        ledger.expect(&handle.key.agent_id, &turn, attempt.pin_generation);
+        ledger.started(&turn.intent_key).await;
+        match adapter
+            .resume_tracking(&reattached.launch, &turn, provider_turn_id_of(attempt))
+            .await
+        {
+            Ok(()) => TrackAttempt::Tracked,
+            Err(_) => {
+                ledger.forget(&turn.intent_key);
+                TrackAttempt::Hold
+            }
+        }
+    }
+
     /// #5: an acknowledged seed resumes terminal tracking on its live session, settles as interrupted once its runtime is proven gone, else holds with the turn open.
     async fn seed_after_ack(
         &self,
@@ -2580,33 +2638,20 @@ impl Hibernator {
     ) -> Result<Reconciled, HibernationError> {
         let (key, fence) = (handle.key.clone(), handle.fence());
         let runtime_class = adapter.runtime_class();
-        let gone = match runtime_class {
-            RuntimeClass::Multiplexed => match self
-                .reattach_verified(&handle, adapter.as_ref())
+        let reattach_refused = if adapter.reconnectable() && handle.control_channel_uri.is_some() {
+            match self
+                .reattach_and_track(&handle, adapter.as_ref(), &attempt)
                 .await
             {
-                Ok(reattached) => {
-                    let Some(ledger) = &self.ledger else {
-                        return self.hold(key, fence).await;
-                    };
-                    let turn = turn_of(&attempt);
-                    // Registered before adoption: a terminal callback for an unknown attempt is dropped, leaving the seed open forever.
-                    ledger.expect(&key.agent_id, &turn, attempt.pin_generation);
-                    ledger.started(&turn.intent_key).await;
-                    return match adapter
-                        .resume_tracking(&reattached.launch, &turn, provider_turn_id_of(&attempt))
-                        .await
-                    {
-                        Ok(()) => Ok(Reconciled::SeedTracked),
-                        Err(_) => {
-                            ledger.forget(&turn.intent_key);
-                            self.hold(key, fence).await
-                        }
-                    };
-                }
-                Err(ReattachRefused::Absent) => true,
-                Err(_) => false,
-            },
+                TrackAttempt::Tracked => return Ok(Reconciled::SeedTracked),
+                TrackAttempt::Hold => return self.hold(key, fence).await,
+                TrackAttempt::Refused(refused) => Some(refused),
+            }
+        } else {
+            None
+        };
+        let gone = match runtime_class {
+            RuntimeClass::Multiplexed => matches!(reattach_refused, Some(ReattachRefused::Absent)),
             RuntimeClass::InProcess => {
                 let agent_id = key.agent_id.clone();
                 let instance = self.instance().to_owned();
@@ -5220,5 +5265,438 @@ mod tests {
         assert!(probe.launched.lock().is_empty(), "no process was started");
         assert_eq!(get(&rig.daemon, &k).await.state, HandleState::Hibernated);
         assert!(tokens(&rig.daemon, "a1").await.is_empty());
+    }
+
+    struct ReconnectableSubprocess {
+        inner: Arc<FakeAdapter>,
+        control_uri: String,
+        reattach: parking_lot::Mutex<Option<Result<Reattached, ReattachRefused>>>,
+        reattach_calls: parking_lot::Mutex<usize>,
+    }
+
+    impl ReconnectableSubprocess {
+        fn new(uri: &str) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(FakeAdapter::new(
+                    "claude",
+                    RuntimeClass::PerSessionSubprocess,
+                )),
+                control_uri: uri.to_owned(),
+                reattach: parking_lot::Mutex::new(None),
+                reattach_calls: parking_lot::Mutex::new(0),
+            })
+        }
+
+        fn script_reattach(&self, outcome: Result<Reattached, ReattachRefused>) {
+            *self.reattach.lock() = Some(outcome);
+        }
+
+        fn reattach_calls(&self) -> usize {
+            *self.reattach_calls.lock()
+        }
+    }
+
+    impl RuntimeAdapter for ReconnectableSubprocess {
+        fn adapter_key(&self) -> &'static str {
+            self.inner.adapter_key()
+        }
+
+        fn runtime_class(&self) -> RuntimeClass {
+            RuntimeClass::PerSessionSubprocess
+        }
+
+        fn reconnectable(&self) -> bool {
+            true
+        }
+
+        fn prepare<'a>(
+            &'a self,
+            _key: &'a SessionKey,
+            _spec: &'a LaunchSpec,
+        ) -> crate::Io<'a, Result<crate::harness::pool::Prepared, PoolError>> {
+            let uri = self.control_uri.clone();
+            Box::pin(async move {
+                Ok(crate::harness::pool::Prepared {
+                    control_channel_uri: Some(uri),
+                })
+            })
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+            binding: &'a SessionBinding,
+        ) -> crate::Io<'a, Result<SessionLaunch, PoolError>> {
+            self.inner.spawn(key, spec, binding)
+        }
+
+        fn resume<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+            external_session_id: &'a str,
+            binding: &'a SessionBinding,
+        ) -> crate::Io<'a, Result<SessionLaunch, PoolError>> {
+            self.inner.resume(key, spec, external_session_id, binding)
+        }
+
+        fn reattach<'a>(
+            &'a self,
+            _key: &'a SessionKey,
+            _binding: &'a SessionBinding,
+        ) -> crate::Io<'a, Result<Reattached, ReattachRefused>> {
+            *self.reattach_calls.lock() += 1;
+            let outcome = self
+                .reattach
+                .lock()
+                .clone()
+                .unwrap_or(Err(ReattachRefused::Mismatch));
+            Box::pin(async move { outcome })
+        }
+
+        fn terminate<'a>(
+            &'a self,
+            launch: &'a SessionLaunch,
+        ) -> crate::Io<'a, Result<TerminateOutcome, PoolError>> {
+            self.inner.terminate(launch)
+        }
+
+        fn resume_tracking<'a>(
+            &'a self,
+            launch: &'a SessionLaunch,
+            attempt: &'a TurnAttempt,
+            provider_turn_id: Option<&'a str>,
+        ) -> crate::Io<'a, Result<(), PoolError>> {
+            self.inner
+                .resume_tracking(launch, attempt, provider_turn_id)
+        }
+    }
+
+    async fn seed_warm_reconnectable(
+        daemon: &Arc<AkortDaemon>,
+        k: &SessionKey,
+        control_uri: &str,
+    ) -> SessionLaunch {
+        let launch = SessionLaunch {
+            pid: Some(4242),
+            start_identity: Some("fake:4242".into()),
+            external_session_id: "ext-claude-1".into(),
+            control_channel_uri: Some(control_uri.to_owned()),
+            session_bind_token: "bind-1".into(),
+            process_group_token: Some(crate::harness::pool::process_group_token(u32::MAX)),
+        };
+        let row = SessionHandle {
+            key: k.clone(),
+            state: HandleState::Warm,
+            session_gen: 1,
+            process_gen: 1,
+            launch_marker: LaunchMarker::Idle,
+            external_session_id: Some(launch.external_session_id.clone()),
+            control_channel_uri: launch.control_channel_uri.clone(),
+            resume_attempt_id: Some("fresh:1".into()),
+            session_bind_token: Some(launch.session_bind_token.clone()),
+            ..handle(k, HandleState::Warm)
+        };
+        seed(daemon, row).await;
+        let kk = k.clone();
+        let ll = launch.clone();
+        store::write(daemon, move |tx| {
+            store::put_session_process(tx, &kk, &ll, 1);
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", &kk.agent_id, 1)),
+                thread_id: format!("thread-{}", kk.agent_id),
+                state: Some(AgentState::Running as i32),
+                ..Default::default()
+            });
+            store::put_live_pin(tx, &kk);
+            let meta = tx.internal().agents.entry(kk.agent_id.clone()).or_default();
+            meta.turn_id = "turn-1".into();
+            meta.turn_generation = 1;
+            meta.turn_settled = false;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        launch
+    }
+
+    async fn seed_open_attempt(
+        daemon: &Arc<AkortDaemon>,
+        agent_id: &str,
+        kind: AttemptKind,
+        phase: AttemptPhase,
+    ) -> ActiveAttempt {
+        let attempt = ActiveAttempt {
+            intent_key: format!("intent-{agent_id}"),
+            turn_id: "turn-1".into(),
+            turn_generation: 1,
+            kind,
+            key: crate::state::AttemptKey {
+                harness_key: "claude".into(),
+                provider_key: "anthropic".into(),
+                account_key: "acct".into(),
+            },
+            session_gen: 1,
+            session_bind_token: "bind-1".into(),
+            pin_generation: 1,
+            phase,
+        };
+        let agent = agent_id.to_owned();
+        let a = attempt.clone();
+        store::write(daemon, move |tx| {
+            tx.internal()
+                .agents
+                .entry(agent)
+                .or_default()
+                .active_attempt = Some(a);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        attempt
+    }
+
+    #[tokio::test]
+    async fn boot_reattaches_live_reconnectable_subprocess_session() {
+        let rig = rig("hib-reattach-subproc");
+        let k = key("a1", "claude", "acct");
+        let adapter = ReconnectableSubprocess::new("unix:///tmp/shim-live.sock");
+        let launch = seed_warm_reconnectable(&rig.daemon, &k, "unix:///tmp/shim-live.sock").await;
+        adapter.script_reattach(Ok(Reattached {
+            launch,
+            session_gen: 1,
+        }));
+        let hibernator = Hibernator::new(
+            rig.daemon.clone(),
+            rig.sampler.clone(),
+            rig.clock.clone(),
+            Arc::new(FixedHost(Liveness::Alive)),
+        )
+        .with_launch_specs(test_specs())
+        .with_adapter("claude", adapter);
+        assert_eq!(
+            hibernator.reconcile_on_boot().await.unwrap(),
+            vec![(k.clone(), Reconciled::WarmReattached)]
+        );
+        assert_eq!(get(&rig.daemon, &k).await.state, HandleState::Warm);
+    }
+
+    #[tokio::test]
+    async fn boot_releases_reconnectable_subprocess_whose_shim_is_gone() {
+        let rig = rig("hib-release-dead-shim");
+        let k = key("a1", "claude", "acct");
+        let adapter = ReconnectableSubprocess::new("unix:///tmp/shim-dead.sock");
+        let _launch = seed_warm_reconnectable(&rig.daemon, &k, "unix:///tmp/shim-dead.sock").await;
+        adapter.script_reattach(Err(ReattachRefused::Mismatch));
+        let hibernator = Hibernator::new(
+            rig.daemon.clone(),
+            rig.sampler.clone(),
+            rig.clock.clone(),
+            Arc::new(FixedHost(Liveness::Exited)),
+        )
+        .with_launch_specs(test_specs())
+        .with_adapter("claude", adapter);
+        assert_eq!(
+            hibernator.reconcile_on_boot().await.unwrap(),
+            vec![(k.clone(), Reconciled::WarmReleased)]
+        );
+        assert_eq!(get(&rig.daemon, &k).await.state, HandleState::Hibernated);
+    }
+
+    #[tokio::test]
+    async fn boot_tracks_open_attempt_on_live_reattached_session() {
+        let rig = rig("hib-track-open-attempt");
+        let k = key("a1", "claude", "acct");
+        let adapter = ReconnectableSubprocess::new("unix:///tmp/shim-track.sock");
+        let launch = seed_warm_reconnectable(&rig.daemon, &k, "unix:///tmp/shim-track.sock").await;
+        let attempt = seed_open_attempt(
+            &rig.daemon,
+            "a1",
+            AttemptKind::Send,
+            AttemptPhase::Accepted {
+                provider_turn_id: Some("pt-send".into()),
+            },
+        )
+        .await;
+        let ledger = Arc::new(TurnLedger::manual(rig.daemon.clone()));
+        adapter.script_reattach(Ok(Reattached {
+            launch,
+            session_gen: 1,
+        }));
+        adapter.inner.script_resume_tracking(Ok(()));
+        let hibernator = Hibernator::new(
+            rig.daemon.clone(),
+            rig.sampler.clone(),
+            rig.clock.clone(),
+            Arc::new(FixedHost(Liveness::Alive)),
+        )
+        .with_launch_specs(test_specs())
+        .with_ledger(ledger.clone())
+        .with_adapter("claude", adapter.clone());
+        assert_eq!(
+            hibernator.reconcile_on_boot().await.unwrap(),
+            vec![(k.clone(), Reconciled::AttemptTracked)]
+        );
+        assert_eq!(get(&rig.daemon, &k).await.state, HandleState::Warm);
+        assert!(ledger.tracks(&attempt.intent_key));
+        let turn = turn_of(&attempt);
+        assert!(adapter.inner.calls().contains(&FakeCall::ResumeTracking {
+            attempt: turn.clone(),
+            provider_turn_id: Some("pt-send".into()),
+        }));
+        ledger.settled("a1", &turn, crate::harness::pool::TurnOutcome::Completed);
+        ledger.tick().await;
+        assert_eq!(
+            rig.daemon
+                .read(|s| s.internal.agents["a1"].active_attempt.clone()),
+            None
+        );
+        assert!(rig.daemon.read(|s| s.internal.agents["a1"].turn_settled));
+    }
+
+    #[tokio::test]
+    async fn boot_holds_open_attempt_when_resume_tracking_fails() {
+        let rig = rig("hib-hold-resume-fail");
+        let k = key("a1", "claude", "acct");
+        let adapter = ReconnectableSubprocess::new("unix:///tmp/shim-fail.sock");
+        let launch = seed_warm_reconnectable(&rig.daemon, &k, "unix:///tmp/shim-fail.sock").await;
+        let attempt = seed_open_attempt(
+            &rig.daemon,
+            "a1",
+            AttemptKind::Send,
+            AttemptPhase::Accepted {
+                provider_turn_id: Some("pt-send".into()),
+            },
+        )
+        .await;
+        let ledger = Arc::new(TurnLedger::manual(rig.daemon.clone()));
+        adapter.script_reattach(Ok(Reattached {
+            launch,
+            session_gen: 1,
+        }));
+        adapter
+            .inner
+            .script_resume_tracking(Err(PoolError::Launch("tracking failed".into())));
+        let hibernator = Hibernator::new(
+            rig.daemon.clone(),
+            rig.sampler.clone(),
+            rig.clock.clone(),
+            Arc::new(FixedHost(Liveness::Alive)),
+        )
+        .with_launch_specs(test_specs())
+        .with_ledger(ledger.clone())
+        .with_adapter("claude", adapter);
+        assert_eq!(
+            hibernator.reconcile_on_boot().await.unwrap(),
+            vec![(k.clone(), Reconciled::RecoveryHold)]
+        );
+        assert_eq!(get(&rig.daemon, &k).await.state, HandleState::RecoveryHold);
+        assert!(
+            !ledger.tracks(&attempt.intent_key),
+            "failed resume_tracking must forget the attempt from the ledger"
+        );
+    }
+
+    #[tokio::test]
+    async fn boot_keeps_reserved_attempt_in_recovery_hold() {
+        let rig = rig("hib-reserved-stays-held");
+        let k = key("a1", "claude", "acct");
+        let adapter = ReconnectableSubprocess::new("unix:///tmp/shim-reserved.sock");
+        let launch =
+            seed_warm_reconnectable(&rig.daemon, &k, "unix:///tmp/shim-reserved.sock").await;
+        let attempt =
+            seed_open_attempt(&rig.daemon, "a1", AttemptKind::Send, AttemptPhase::Reserved).await;
+        let ledger = Arc::new(TurnLedger::manual(rig.daemon.clone()));
+        adapter.script_reattach(Ok(Reattached {
+            launch,
+            session_gen: 1,
+        }));
+        adapter.inner.script_resume_tracking(Ok(()));
+        let hibernator = Hibernator::new(
+            rig.daemon.clone(),
+            rig.sampler.clone(),
+            rig.clock.clone(),
+            Arc::new(FixedHost(Liveness::Alive)),
+        )
+        .with_launch_specs(test_specs())
+        .with_ledger(ledger.clone())
+        .with_adapter("claude", adapter.clone());
+        assert_eq!(
+            hibernator.reconcile_on_boot().await.unwrap(),
+            vec![(k.clone(), Reconciled::RecoveryHold)]
+        );
+        assert_eq!(get(&rig.daemon, &k).await.state, HandleState::RecoveryHold);
+        assert!(!ledger.tracks(&attempt.intent_key));
+        assert!(
+            adapter.reattach_calls() == 0 && adapter.inner.calls().is_empty(),
+            "Reserved attempt must stay in RecoveryHold without reattaching"
+        );
+    }
+
+    #[tokio::test]
+    async fn seed_after_ack_reattaches_reconnectable_subprocess_and_returns_seed_tracked() {
+        let rig1 = rig("hib-seed-reattach-subproc");
+        let k = key("a1", "claude", "acct");
+        let adapter = ReconnectableSubprocess::new("unix:///tmp/shim-seed.sock");
+        let launch = seed_warm_reconnectable(&rig1.daemon, &k, "unix:///tmp/shim-seed.sock").await;
+        let attempt = seed_open_attempt(
+            &rig1.daemon,
+            "a1",
+            AttemptKind::Seed,
+            AttemptPhase::Accepted {
+                provider_turn_id: Some("pt-seed".into()),
+            },
+        )
+        .await;
+        let ledger = Arc::new(TurnLedger::manual(rig1.daemon.clone()));
+        adapter.script_reattach(Ok(Reattached {
+            launch,
+            session_gen: 1,
+        }));
+        adapter.inner.script_resume_tracking(Ok(()));
+        let hibernator = Hibernator::new(
+            rig1.daemon.clone(),
+            rig1.sampler.clone(),
+            rig1.clock.clone(),
+            Arc::new(FixedHost(Liveness::Alive)),
+        )
+        .with_launch_specs(test_specs())
+        .with_ledger(ledger.clone())
+        .with_adapter("claude", adapter);
+        assert_eq!(
+            hibernator.reconcile_on_boot().await.unwrap(),
+            vec![(k.clone(), Reconciled::SeedTracked)]
+        );
+        assert_eq!(get(&rig1.daemon, &k).await.state, HandleState::Warm);
+        assert!(ledger.tracks(&attempt.intent_key));
+
+        // When the shim is gone and process exited, seed_after_ack falls through to runtime_liveness.
+        let rig2 = rig("hib-seed-dead-subproc");
+        let adapter2 = ReconnectableSubprocess::new("unix:///tmp/shim-seed-dead.sock");
+        let _launch2 =
+            seed_warm_reconnectable(&rig2.daemon, &k, "unix:///tmp/shim-seed-dead.sock").await;
+        let _attempt2 = seed_open_attempt(
+            &rig2.daemon,
+            "a1",
+            AttemptKind::Seed,
+            AttemptPhase::Accepted {
+                provider_turn_id: Some("pt-seed".into()),
+            },
+        )
+        .await;
+        adapter2.script_reattach(Err(ReattachRefused::Mismatch));
+        let hibernator2 = Hibernator::new(
+            rig2.daemon.clone(),
+            rig2.sampler.clone(),
+            rig2.clock.clone(),
+            Arc::new(FixedHost(Liveness::Exited)),
+        )
+        .with_launch_specs(test_specs())
+        .with_adapter("claude", adapter2);
+        assert_eq!(
+            hibernator2.reconcile_on_boot().await.unwrap(),
+            vec![(k.clone(), Reconciled::SeedSettledInterrupted)]
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! Streamed agent output as canonical transcript rows: text segments rewritten in place up to [`SEGMENT_BYTES`], one `ToolSummary` per call.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use akort_proto::v1;
@@ -101,6 +101,22 @@ impl Ordinals {
     }
 }
 
+/// Highest numeric suffix among persisted `transcript-{intent_key}-<n>` rows, or `0` when none exist.
+pub fn max_persisted_row(items: &BTreeMap<String, v1::TranscriptItem>, intent_key: &str) -> u64 {
+    let prefix = format!("transcript-{intent_key}-");
+    items
+        .range(prefix.clone()..)
+        .take_while(|(id, _)| id.starts_with(&prefix))
+        .filter_map(|(id, _)| {
+            let suffix = id.strip_prefix(&prefix)?;
+            (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| suffix.parse::<u64>().ok())
+                .flatten()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// Writes `rows` for `agent_id`'s attempt, one put per touched segment and per tool call; returns the segment left open.
 pub fn write_in_tx(
     tx: &mut Tx,
@@ -121,7 +137,11 @@ pub fn write_in_tx(
             writes,
         ));
     };
-    let mut made = cursor.rows;
+    let mut made = if cursor.rows == 0 && cursor.open.is_none() {
+        max_persisted_row(tx.rows::<v1::TranscriptItem>(), &attempt.intent_key)
+    } else {
+        cursor.rows
+    };
     let latest = match (&cursor.open, rows.is_empty()) {
         (Some(_), false) => *ordinals.max(tx, &agent.thread_id),
         _ => 0,
@@ -287,6 +307,10 @@ impl TurnObserver for TranscriptBridge {
                 .push_output(agent_id, attempt, Output::tool(&call)),
         )
     }
+
+    fn flush_durably<'a>(&'a self) -> Io<'a, ()> {
+        Box::pin(self.ledger.flush_durably())
+    }
 }
 
 #[cfg(test)]
@@ -306,5 +330,23 @@ mod tests {
             (key.len(), summary.len()),
             (TOOL_KEY_BYTES, TOOL_SUMMARY_BYTES)
         );
+    }
+
+    #[test]
+    fn max_persisted_row_picks_highest_numeric_suffix_for_exact_intent() {
+        let mut items = BTreeMap::new();
+        for id in [
+            "transcript-k1-1",
+            "transcript-k1-2",
+            "transcript-k1-10",
+            "transcript-k1-extra-99",
+            "transcript-k1-notnum",
+            "transcript-k2-50",
+        ] {
+            items.insert(id.to_owned(), v1::TranscriptItem::default());
+        }
+        assert_eq!(max_persisted_row(&items, "k1"), 10);
+        assert_eq!(max_persisted_row(&items, "k2"), 50);
+        assert_eq!(max_persisted_row(&items, "missing"), 0);
     }
 }

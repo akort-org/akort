@@ -63,6 +63,10 @@ const COPY_CHUNK_BYTES: usize = 64 * 1024;
 const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 const DELETE_DEADLINE: Duration = Duration::from_secs(2);
 const FLUSH_DEADLINE: Duration = Duration::from_secs(5);
+const RECONNECT_DEADLINE: Duration = Duration::from_secs(120);
+const RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(25);
+const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_CACHED_INITIALIZE_BYTES: usize = 64 * 1024;
 const OUTPUT_QUEUE_MESSAGES: usize = 32;
 const MAX_INFLIGHT_REQUESTS: usize = 64;
 #[cfg(any(windows, test))]
@@ -244,7 +248,7 @@ fn ready_fd_path(fd: u32) -> PathBuf {
 #[cfg(unix)]
 async fn signal_ready(listener: TcpListener, ready_fd: u32, sock: Arc<Path>) -> io::Result<()> {
     signal_ready_at(&ready_fd_path(ready_fd))?;
-    serve_egress(listener, sock).await
+    serve_egress(listener, sock, RECONNECT_DEADLINE).await
 }
 
 #[cfg(not(unix))]
@@ -285,6 +289,7 @@ struct Limits {
     drain: Duration,
     delete: Duration,
     flush: Duration,
+    reconnect: Duration,
     queue: usize,
     spill_dirs: Option<&'static [&'static str]>,
 }
@@ -294,6 +299,7 @@ const DEFAULT_LIMITS: Limits = Limits {
     drain: DRAIN_DEADLINE,
     delete: DELETE_DEADLINE,
     flush: FLUSH_DEADLINE,
+    reconnect: RECONNECT_DEADLINE,
     queue: OUTPUT_QUEUE_MESSAGES,
     spill_dirs: None,
 };
@@ -590,11 +596,68 @@ impl<'de> DeserializeSeed<'de> for IdSeed<'_> {
     }
 }
 
-fn probe_request_id(line: &[u8]) -> io::Result<Option<RequestId>> {
+struct MethodIsInitialize(bool);
+
+impl<'de> Deserialize<'de> for MethodIsInitialize {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Check;
+
+        impl<'de> Visitor<'de> for Check {
+            type Value = bool;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
+                Ok(v == "initialize")
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<bool, E> {
+                Ok(false)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+                Ok(false)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+                Ok(false)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+                Ok(false)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+                Ok(false)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(false)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(false)
+            }
+        }
+
+        deserializer.deserialize_any(Check).map(Self)
+    }
+}
+
+struct ProbedRequest {
+    id: Option<RequestId>,
+    is_initialize: bool,
+}
+
+fn probe_request(line: &[u8]) -> io::Result<ProbedRequest> {
     struct Probe<'t>(&'t Tap);
 
     impl<'de> DeserializeSeed<'de> for Probe<'_> {
-        type Value = Option<RequestId>;
+        type Value = ProbedRequest;
 
         fn deserialize<D: Deserializer<'de>>(
             self,
@@ -603,7 +666,7 @@ fn probe_request_id(line: &[u8]) -> io::Result<Option<RequestId>> {
             struct Members<'t>(&'t Tap);
 
             impl<'de> Visitor<'de> for Members<'_> {
-                type Value = Option<RequestId>;
+                type Value = ProbedRequest;
 
                 fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                     f.write_str("a request object")
@@ -612,17 +675,24 @@ fn probe_request_id(line: &[u8]) -> io::Result<Option<RequestId>> {
                 fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                     let mut id = None;
                     let mut seen = false;
+                    let mut is_initialize = false;
                     while let Some(field) = map.next_key::<Field>()? {
-                        if matches!(field, Field::Id) {
-                            if std::mem::replace(&mut seen, true) {
-                                return Err(de::Error::custom("duplicate member"));
+                        match field {
+                            Field::Id => {
+                                if std::mem::replace(&mut seen, true) {
+                                    return Err(de::Error::custom("duplicate member"));
+                                }
+                                id = map.next_value_seed(IdSeed(self.0))?;
                             }
-                            id = map.next_value_seed(IdSeed(self.0))?;
-                        } else {
-                            map.next_value::<IgnoredAny>()?;
+                            Field::Method => {
+                                is_initialize = map.next_value::<MethodIsInitialize>()?.0;
+                            }
+                            _ => {
+                                map.next_value::<IgnoredAny>()?;
+                            }
                         }
                     }
-                    Ok(id)
+                    Ok(ProbedRequest { id, is_initialize })
                 }
             }
 
@@ -636,9 +706,9 @@ fn probe_request_id(line: &[u8]) -> io::Result<Option<RequestId>> {
         inner: line,
         tap: &tap,
     });
-    let id = Probe(&tap).deserialize(&mut de).map_err(rejected)?;
+    let probed = Probe(&tap).deserialize(&mut de).map_err(rejected)?;
     de.end().map_err(rejected)?;
-    Ok(id)
+    Ok(probed)
 }
 
 // Every frame bound for stdout is checked by validate_response; derived structs would accept arrays.
@@ -1180,6 +1250,9 @@ struct Shared {
     sock: PathBuf,
     token: Token,
     session: Mutex<Option<String>>,
+    cached_initialize: Mutex<Option<Vec<u8>>>,
+    reinit: tokio::sync::Mutex<()>,
+    reconnect: Duration,
     budget: Arc<Budget>,
     spill_dirs: Option<&'static [&'static str]>,
     out: mpsc::Sender<Outgoing>,
@@ -1209,6 +1282,27 @@ impl Shared {
 
     fn set_session(&self, sid: String) {
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = Some(sid);
+    }
+
+    fn cached_initialize(&self) -> Option<Vec<u8>> {
+        self.cached_initialize
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn has_cached_initialize(&self) -> bool {
+        self.cached_initialize
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn set_cached_initialize(&self, body: Vec<u8>) {
+        *self
+            .cached_initialize
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(body);
     }
 
     fn spill_file(&self) -> io::Result<File> {
@@ -1530,6 +1624,9 @@ where
         sock,
         token,
         session: Mutex::new(None),
+        cached_initialize: Mutex::new(None),
+        reinit: tokio::sync::Mutex::new(()),
+        reconnect: limits.reconnect,
         budget,
         spill_dirs: limits.spill_dirs,
         out: out_tx,
@@ -1580,7 +1677,7 @@ where
             }
             continue;
         }
-        let Ok(id) = probe_request_id(&line) else {
+        let Ok(ProbedRequest { id, is_initialize }) = probe_request(&line) else {
             if !gate
                 .reject(&shared, Some("null"), -32600, "invalid request id")
                 .await
@@ -1613,7 +1710,9 @@ where
                 let shared = shared.clone();
                 tasks.spawn(async move {
                     let _slot = slot;
-                    if let Err(error) = post(&shared, body, permit, id.as_ref()).await {
+                    if let Err(error) =
+                        post(&shared, body, permit, id.as_ref(), is_initialize).await
+                    {
                         let message = match error.kind() {
                             io::ErrorKind::InvalidData => {
                                 "akort gateway response rejected".to_owned()
@@ -1672,7 +1771,7 @@ async fn close_session(shared: &Shared) {
     let Some(sid) = shared.session() else { return };
     let request = http::build_request("DELETE", &shared.token, Some(&sid), None);
     let _ = async {
-        let mut stream = connect_gateway(&shared.sock).await?;
+        let mut stream = connect_gateway(&shared.sock, Duration::ZERO).await?;
         stream.write_all(&request).await?;
         stream.flush().await?;
         let mut sink = BufReader::new(stream);
@@ -1686,28 +1785,61 @@ type GatewayStream = UnixStream;
 #[cfg(windows)]
 type GatewayStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
-#[cfg(unix)]
-async fn connect_gateway(endpoint: &Path) -> io::Result<GatewayStream> {
-    UnixStream::connect(endpoint).await
+fn is_retryable_connect_error(error: &io::Error) -> bool {
+    let retryable_kind = matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+    );
+    #[cfg(windows)]
+    {
+        const FILE_NOT_FOUND: i32 = windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32;
+        const PIPE_BUSY: i32 = windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32;
+        retryable_kind || matches!(error.raw_os_error(), Some(FILE_NOT_FOUND | PIPE_BUSY))
+    }
+    #[cfg(not(windows))]
+    {
+        retryable_kind
+    }
 }
 
-#[cfg(windows)]
-async fn connect_gateway(endpoint: &Path) -> io::Result<GatewayStream> {
-    use tokio::net::windows::named_pipe::ClientOptions;
-    const PIPE_BUSY: i32 = windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32;
-    for _ in 0..16 {
-        match ClientOptions::new().open(endpoint) {
+async fn retry_connect<T, F, Fut>(max_wait: Duration, mut attempt: F) -> io::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<T>>,
+{
+    let deadline = Instant::now() + max_wait;
+    let mut backoff = RECONNECT_INITIAL_BACKOFF;
+    loop {
+        match attempt().await {
             Ok(stream) => return Ok(stream),
-            Err(error) if error.raw_os_error() == Some(PIPE_BUSY) => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            Err(error) if is_retryable_connect_error(&error) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(error);
+                }
+                let wait = backoff.min(deadline.saturating_duration_since(now));
+                tokio::time::sleep(wait).await;
+                backoff = (backoff * 2).min(RECONNECT_MAX_BACKOFF);
             }
             Err(error) => return Err(error),
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "gateway named pipe is busy",
-    ))
+}
+
+#[cfg(unix)]
+async fn connect_unix_with_retry(endpoint: &Path, max_wait: Duration) -> io::Result<UnixStream> {
+    retry_connect(max_wait, || UnixStream::connect(endpoint)).await
+}
+
+#[cfg(unix)]
+async fn connect_gateway(endpoint: &Path, max_wait: Duration) -> io::Result<GatewayStream> {
+    connect_unix_with_retry(endpoint, max_wait).await
+}
+
+#[cfg(windows)]
+async fn connect_gateway(endpoint: &Path, max_wait: Duration) -> io::Result<GatewayStream> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    retry_connect(max_wait, || async { ClientOptions::new().open(endpoint) }).await
 }
 
 type GatewayBody = BodyReader<BufReader<GatewayStream>>;
@@ -1716,26 +1848,89 @@ fn too_large() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "response too large")
 }
 
+async fn send_once(
+    shared: &Shared,
+    body: &[u8],
+    session: Option<&str>,
+) -> io::Result<(BufReader<GatewayStream>, http::ResponseHead)> {
+    // Only connect retries; once any byte is written, a reset is never retried.
+    let mut stream = BufReader::new(connect_gateway(&shared.sock, shared.reconnect).await?);
+    let request = http::build_request("POST", &shared.token, session, Some(body.len()));
+    stream.write_all(&request).await?;
+    stream.write_all(body).await?;
+    stream.flush().await?;
+    let head = http::parse_response_head(&http::read_head(&mut stream).await?)?;
+    Ok((stream, head))
+}
+
+async fn reinitialize_session(shared: &Shared, stale_sid: &str) -> io::Result<Option<String>> {
+    const INITIALIZED_NOTIFICATION: &[u8] =
+        br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let _guard = shared.reinit.lock().await;
+    if let Some(current) = shared.session()
+        && current != stale_sid
+    {
+        return Ok(Some(current));
+    }
+    let Some(init_body) = shared.cached_initialize() else {
+        return Ok(None);
+    };
+    let (init_stream, init_head) = send_once(shared, &init_body, None).await?;
+    drop(init_stream);
+    if !(200..300).contains(&init_head.status) {
+        return Ok(None);
+    }
+    let Some(new_sid) = init_head.session_id else {
+        return Ok(None);
+    };
+    let (notif_stream, notif_head) =
+        send_once(shared, INITIALIZED_NOTIFICATION, Some(&new_sid)).await?;
+    drop(notif_stream);
+    if !(200..300).contains(&notif_head.status) {
+        return Ok(None);
+    }
+    shared.set_session(new_sid.clone());
+    Ok(Some(new_sid))
+}
+
 async fn post(
     shared: &Shared,
     body: Vec<u8>,
     request_permit: OwnedSemaphorePermit,
     id: Option<&RequestId>,
+    is_initialize: bool,
 ) -> io::Result<()> {
-    let mut stream = BufReader::new(connect_gateway(&shared.sock).await?);
-    let session = shared.session();
-    let request = http::build_request("POST", &shared.token, session.as_deref(), Some(body.len()));
-    stream.write_all(&request).await?;
-    stream.write_all(&body).await?;
-    stream.flush().await?;
-    drop(request);
-    drop(body);
-    drop(request_permit);
-
-    let head = http::parse_response_head(&http::read_head(&mut stream).await?)?;
+    let sent_session = shared.session();
+    let (mut stream, mut head) = send_once(shared, &body, sent_session.as_deref()).await?;
+    if head.status == 404
+        && !is_initialize
+        && let Some(stale_sid) = sent_session
+        && (shared.has_cached_initialize()
+            || shared.session().as_deref() != Some(stale_sid.as_str()))
+    {
+        drop(stream);
+        match reinitialize_session(shared, &stale_sid).await? {
+            Some(new_sid) => {
+                (stream, head) = send_once(shared, &body, Some(&new_sid)).await?;
+            }
+            None => {
+                drop(body);
+                drop(request_permit);
+                return relay_http_error(shared, &[], id, head.status).await;
+            }
+        }
+    }
+    if is_initialize
+        && (200..300).contains(&head.status)
+        && body.len() <= MAX_CACHED_INITIALIZE_BYTES
+    {
+        shared.set_cached_initialize(body.clone());
+    }
     if let Some(sid) = head.session_id {
         shared.set_session(sid);
     }
+    drop(body);
+    drop(request_permit);
     let mut body = BodyReader::new(stream, head.framing);
     let failed = !(200..300).contains(&head.status);
     if head.is_sse {
@@ -2027,7 +2222,7 @@ mod egress {
         client.flush().await
     }
 
-    pub async fn tunnel(stream: TcpStream, sock: &Path) -> io::Result<()> {
+    pub async fn tunnel(stream: TcpStream, sock: &Path, reconnect: Duration) -> io::Result<()> {
         let mut client = BufReader::new(stream);
         let Ok(Ok(head)) = timeout(CLIENT_HEAD_TIMEOUT, http::read_head(&mut client)).await else {
             return Ok(());
@@ -2037,7 +2232,7 @@ mod egress {
             Err(http::ConnectError::NotConnect) => return reply(&mut client, 405).await,
             Err(http::ConnectError::Malformed) => return reply(&mut client, 400).await,
         };
-        let Ok(upstream) = UnixStream::connect(sock).await else {
+        let Ok(upstream) = connect_unix_with_retry(sock, reconnect).await else {
             return reply(&mut client, 502).await;
         };
         let mut upstream = BufReader::new(upstream);
@@ -2065,7 +2260,11 @@ mod egress {
 }
 
 #[cfg(unix)]
-async fn serve_egress(listener: TcpListener, sock: Arc<Path>) -> io::Result<()> {
+async fn serve_egress(
+    listener: TcpListener,
+    sock: Arc<Path>,
+    reconnect: Duration,
+) -> io::Result<()> {
     let permits = Arc::new(Semaphore::new(MAX_TUNNELS));
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -2086,7 +2285,7 @@ async fn serve_egress(listener: TcpListener, sock: Arc<Path>) -> io::Result<()> 
         let sock = sock.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = egress::tunnel(stream, &sock).await;
+            let _ = egress::tunnel(stream, &sock, reconnect).await;
         });
     }
 }
@@ -2288,7 +2487,10 @@ mod tests {
             token,
             BufReader::new(bridge_in),
             bridge_out,
-            DEFAULT_LIMITS,
+            Limits {
+                reconnect: Duration::ZERO,
+                ..DEFAULT_LIMITS
+            },
             std::future::pending(),
         )
         .await
@@ -2303,6 +2505,7 @@ mod tests {
         drain: Duration::from_millis(150),
         delete: Duration::from_millis(150),
         flush: Duration::from_millis(150),
+        reconnect: Duration::ZERO,
         queue: DEFAULT_LIMITS.queue,
         spill_dirs: None,
     };
@@ -4565,11 +4768,18 @@ mod tests {
         assert_eq!(budget.available(), total);
     }
 
-    async fn spawn_egress(sock: &Path) -> (SocketAddr, tokio::task::JoinHandle<io::Result<()>>) {
+    async fn spawn_egress_with_reconnect(
+        sock: &Path,
+        reconnect: Duration,
+    ) -> (SocketAddr, tokio::task::JoinHandle<io::Result<()>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let sock: Arc<Path> = sock.into();
-        (addr, tokio::spawn(serve_egress(listener, sock)))
+        (addr, tokio::spawn(serve_egress(listener, sock, reconnect)))
+    }
+
+    async fn spawn_egress(sock: &Path) -> (SocketAddr, tokio::task::JoinHandle<io::Result<()>>) {
+        spawn_egress_with_reconnect(sock, Duration::ZERO).await
     }
 
     async fn read_status_head(stream: &mut BufReader<TcpStream>) -> String {
@@ -4705,6 +4915,268 @@ mod tests {
             own.display()
         );
     }
+
+    #[tokio::test]
+    async fn post_waits_out_a_restarting_gateway() {
+        let sock = TempSock::new();
+        let path = sock.0.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let listener = UnixListener::bind(&path).unwrap();
+            serve_gateway(listener, |_, body| {
+                let req: Value = serde_json::from_slice(body).unwrap();
+                json_reply(
+                    "",
+                    &format!(
+                        r#"{{"jsonrpc":"2.0","id":{},"result":{{"ok":true}}}}"#,
+                        req["id"]
+                    ),
+                )
+            });
+        });
+        let limits = Limits {
+            reconnect: Duration::from_secs(5),
+            ..SLOW
+        };
+        let text = run_collect(
+            &sock,
+            vec![r#"{"jsonrpc":"2.0","id":11,"method":"tools/list"}"#.to_owned()],
+            limits,
+        )
+        .await;
+        let replies: Vec<Value> = output_lines(&text)
+            .into_iter()
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], 11);
+        assert_eq!(replies[0]["result"]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn unknown_session_404_reinitializes_once_and_retries() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::AsyncBufReadExt;
+
+        let sock = TempSock::new();
+        let listener = UnixListener::bind(&sock.0).unwrap();
+        let restarted = Arc::new(AtomicBool::new(false));
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let initialized_count = Arc::new(AtomicUsize::new(0));
+        let stale_404s = Arc::new(AtomicUsize::new(0));
+        let two_404s_barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let restarted_srv = restarted.clone();
+        let init_srv = init_count.clone();
+        let initialized_srv = initialized_count.clone();
+        let stale_srv = stale_404s.clone();
+        let barrier_srv = two_404s_barrier.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let restarted = restarted_srv.clone();
+                let init_count = init_srv.clone();
+                let initialized_count = initialized_srv.clone();
+                let stale_404s = stale_srv.clone();
+                let barrier = barrier_srv.clone();
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let Ok(head) = http::read_head(&mut stream).await else {
+                        return;
+                    };
+                    let head = String::from_utf8(head).unwrap();
+                    if head.starts_with("DELETE ") {
+                        let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+                        return;
+                    }
+                    let mut body = vec![0; read_head_and_body_len(&head)];
+                    stream.read_exact(&mut body).await.unwrap();
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let sid = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Mcp-Session-Id: "));
+                    let reply = match method {
+                        "initialize" => {
+                            let n = init_count.fetch_add(1, Ordering::SeqCst) + 1;
+                            let new_sid = format!("sid-{n}");
+                            json_reply(
+                                &format!("Mcp-Session-Id: {new_sid}\r\n"),
+                                &format!(
+                                    r#"{{"jsonrpc":"2.0","id":{},"result":{{"session":"{new_sid}"}}}}"#,
+                                    req["id"]
+                                ),
+                            )
+                        }
+                        "notifications/initialized" => {
+                            initialized_count.fetch_add(1, Ordering::SeqCst);
+                            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n".to_vec()
+                        }
+                        _ if restarted.load(Ordering::SeqCst) && sid == Some("sid-1") => {
+                            stale_404s.fetch_add(1, Ordering::SeqCst);
+                            // Hold both concurrent requests until both observe 404 on sid-1.
+                            barrier.wait().await;
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()
+                        }
+                        _ => json_reply(
+                            "",
+                            &format!(
+                                r#"{{"jsonrpc":"2.0","id":{},"result":{{"sid":"{}"}}}}"#,
+                                req["id"],
+                                sid.unwrap_or("none")
+                            ),
+                        ),
+                    };
+                    let _ = stream.write_all(&reply).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let (mut client_in, bridge_in) = duplex(1 << 16);
+        let (bridge_out, client_out) = duplex(1 << 16);
+        let mut out_lines = BufReader::new(client_out).lines();
+        let token = Token::parse(b"secret-bearer".to_vec()).unwrap();
+        let bridge = tokio::spawn(run_stdio(
+            sock.0.clone(),
+            token,
+            BufReader::new(bridge_in),
+            bridge_out,
+            SLOW,
+            std::future::pending(),
+        ));
+
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let init_reply: Value =
+            serde_json::from_str(&out_lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(init_reply["id"], 1);
+        assert_eq!(init_reply["result"]["session"], "sid-1");
+
+        // Simulate daemon restart losing sid-1, then send two concurrent requests.
+        restarted.store(true, Ordering::SeqCst);
+        client_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n",
+            )
+            .await
+            .unwrap();
+        let mut results = [
+            serde_json::from_str::<Value>(&out_lines.next_line().await.unwrap().unwrap()).unwrap(),
+            serde_json::from_str::<Value>(&out_lines.next_line().await.unwrap().unwrap()).unwrap(),
+        ];
+        results.sort_by_key(|v| v["id"].as_u64().unwrap());
+        assert_eq!(results[0]["id"], 2);
+        assert_eq!(results[0]["result"]["sid"], "sid-2");
+        assert_eq!(results[1]["id"], 3);
+        assert_eq!(results[1]["result"]["sid"], "sid-2");
+        assert_eq!(stale_404s.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            init_count.load(Ordering::SeqCst),
+            2,
+            "single-flight must re-initialize exactly once for both concurrent 404s"
+        );
+        assert_eq!(initialized_count.load(Ordering::SeqCst), 1);
+
+        drop(client_in);
+        bridge.await.unwrap().unwrap();
+
+        // A 404 to `initialize` itself must never re-initialize.
+        let init_404_sock = TempSock::new();
+        let init_404_listener = UnixListener::bind(&init_404_sock.0).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        serve_gateway(init_404_listener, move |_, _| {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()
+        });
+        let text = run_collect(
+            &init_404_sock,
+            vec![r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{}}"#.to_owned()],
+            SLOW,
+        )
+        .await;
+        let replies: Vec<Value> = output_lines(&text)
+            .into_iter()
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["error"]["code"], -32000);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn reset_after_send_is_not_retried() {
+        let sock = TempSock::new();
+        let listener = UnixListener::bind(&sock.0).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                let Ok(head) = http::read_head(&mut stream).await else {
+                    continue;
+                };
+                let head = String::from_utf8(head).unwrap();
+                let mut body = vec![0; read_head_and_body_len(&head)];
+                let _ = stream.read_exact(&mut body).await;
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let limits = Limits {
+            reconnect: Duration::from_secs(5),
+            ..SLOW
+        };
+        let text = run_collect(
+            &sock,
+            vec![r#"{"jsonrpc":"2.0","id":4,"method":"tools/call"}"#.to_owned()],
+            limits,
+        )
+        .await;
+        let replies: Vec<Value> = output_lines(&text)
+            .into_iter()
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], 4);
+        assert_eq!(replies[0]["error"]["code"], -32000);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "a reset after request bytes were sent must never retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn egress_forwarder_waits_out_a_restarting_proxy() {
+        let sock = TempSock::new();
+        let (addr, server) = spawn_egress_with_reconnect(&sock.0, Duration::from_secs(5)).await;
+        let path = sock.0.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let listener = UnixListener::bind(&path).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let _ = http::read_head(&mut stream).await.unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf).await.unwrap();
+            stream.write_all(&buf).await.unwrap();
+        });
+        let mut client = BufReader::new(TcpStream::connect(addr).await.unwrap());
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nping")
+            .await
+            .unwrap();
+        let head = read_status_head(&mut client).await;
+        assert!(head.starts_with("HTTP/1.1 200 Connection Established\r\n"));
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
+        server.abort();
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -4807,6 +5279,7 @@ mod windows_tests {
         drain: Duration::from_millis(150),
         delete: Duration::from_millis(500),
         flush: Duration::from_millis(500),
+        reconnect: Duration::ZERO,
         ..DEFAULT_LIMITS
     };
 
