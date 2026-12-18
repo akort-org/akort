@@ -1,8 +1,16 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use akort_daemon::clock::ManualClock;
+use akort_daemon::containment::{
+    ContainmentMode, ContainmentPolicy, ENV_AGENT_TOKEN, ENV_MCP_SOCK, probe_containment_available,
+};
+use akort_daemon::fixture::{at, ids};
+use akort_daemon::harness::adapters::claude::McpBridge;
+use akort_daemon::harness::agent_sockets::{AgentSockets, WithAgentSockets, agent_mcp_endpoint};
 use akort_daemon::harness::pool::{
     AdapterRegistry, CancelOutcome, CodexAppServer, CodexConfig, LaunchSpec, PoolError, Prepared,
     ReattachRefused, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
@@ -11,10 +19,13 @@ use akort_daemon::harness::pool::{
 };
 use akort_daemon::harness::{ProviderSignal, classify};
 use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
+use akort_daemon::mcp::auth::next_pin_generation;
+use akort_daemon::mcp::{ExternalMcpPool, McpGateway, McpTokenAuthority, MintTokenSpec};
 use akort_daemon::process::ProcfsHost;
 use akort_daemon::v1::ErrorClass;
-use akort_daemon::{Io, v1};
+use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
 use parking_lot::Mutex;
+use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 const ACCOUNT: &str = "acct-codex";
@@ -30,15 +41,40 @@ fn registered_in_production() {
     assert!(adapter.reconnectable());
 }
 
-/// A scratch root whose mock hosts are killed on drop; detached hosts would otherwise outlive the test.
+/// Real bubblewrap when this host has it, else the explicit override the claude e2e also falls back to.
+fn containment() -> (ContainmentPolicy, ContainmentMode) {
+    static PROBED: OnceLock<ContainmentMode> = OnceLock::new();
+    let policy = ContainmentPolicy::new();
+    let mode = *PROBED.get_or_init(|| match probe_containment_available(&policy) {
+        Ok(_) => ContainmentMode::Contained,
+        Err(reason) => {
+            println!(
+                "codex e2e: bwrap containment unavailable ({reason}); using the explicit allow-uncontained test policy"
+            );
+            ContainmentMode::UncontainedOverride
+        }
+    });
+    match mode {
+        ContainmentMode::Contained => (policy, mode),
+        ContainmentMode::UncontainedOverride => {
+            (policy.with_allow_uncontained_local_workers(true), mode)
+        }
+    }
+}
+
+/// A scratch root (`s` daemon state, `w` worktree) whose mock hosts are killed on drop; hosts would otherwise outlive the test.
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(label: &str) -> Self {
         let id = uuid::Uuid::now_v7().simple().to_string();
         let path = PathBuf::from(format!("/tmp/akx-{label}-{}", &id[id.len() - 10..]));
-        std::fs::create_dir_all(&path).unwrap();
+        std::fs::create_dir_all(path.join("w")).unwrap();
         Self(path)
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        self.0.join("s")
     }
 
     fn config(&self) -> CodexConfig {
@@ -46,9 +82,10 @@ impl Scratch {
             // Executed in place: writing a fresh executable races parallel tests' forks into ETXTBSY.
             binary: Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/provider_adapters_e2e/fixtures/codex/mock-app-server.py"),
-            state_dir: self.0.join("h"),
+            state_dir: self.state_dir().join("codex"),
             startup_timeout: Duration::from_secs(20),
             request_timeout: Duration::from_secs(10),
+            containment: containment().0,
             ..CodexConfig::default()
         }
     }
@@ -69,47 +106,77 @@ impl Scratch {
 
     fn spec(&self) -> LaunchSpec {
         LaunchSpec {
-            cwd: self.0.clone(),
+            cwd: self.0.join("w"),
             ..LaunchSpec::default()
         }
     }
 
+    /// Every host's daemon-private instance dir, `s/codex/<instance_id>`, across all agents.
     fn host_dirs(&self) -> Vec<PathBuf> {
-        match std::fs::read_dir(self.0.join("h")) {
-            Ok(entries) => entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.file_name().is_some_and(|name| name != "usage"))
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+        entries(self.state_dir().join("codex"))
+    }
+
+    /// Every sandbox-visible socket dir, `s/agent-home/<agent>/cx/<id>`, across all agents.
+    fn socket_dirs(&self) -> Vec<PathBuf> {
+        entries(self.state_dir().join("agent-home"))
+            .into_iter()
+            .flat_map(|agent| entries(agent.join("cx")))
+            .filter(|dir| dir.join("app.sock").exists())
+            .collect()
+    }
+
+    /// The daemon-private instance dir `uri`'s `#<instance_id>` names.
+    fn meta_dir(&self, uri: &str) -> PathBuf {
+        let (_, instance_id) = uri
+            .rsplit_once('#')
+            .expect("a codex host URI names its instance");
+        self.state_dir().join("codex").join(instance_id)
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
         for dir in self.host_dirs() {
-            if let Some(pid) = mock_pid_in(&dir) {
-                kill_mock(pid, &dir);
+            let record = host_record(&dir);
+            let socket = record["socket"].as_str().map(PathBuf::from);
+            if let (Some(pid), Some(socket)) = (host_pid_in(&dir), socket) {
+                kill_mock(pid, socket.parent().unwrap());
             }
         }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-fn instance_dir(uri: &str) -> PathBuf {
-    Path::new(uri.strip_prefix("unix://").unwrap())
+fn entries(dir: PathBuf) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// The sandbox-visible dir holding `uri`'s control socket, where the mock host writes its own logs.
+fn socket_dir(uri: &str) -> PathBuf {
+    let base = uri.split_once('#').map_or(uri, |(base, _)| base);
+    Path::new(base.strip_prefix("unix://").unwrap())
         .parent()
         .unwrap()
         .to_path_buf()
 }
 
-fn mock_pid_in(dir: &Path) -> Option<u32> {
-    std::fs::read_to_string(dir.join("mock.pid"))
-        .ok()?
-        .trim()
-        .parse()
+fn host_record(dir: &Path) -> serde_json::Value {
+    std::fs::read(dir.join("host.json"))
         .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// The host's own pid as akortd recorded it: the bubblewrap leader when contained, never a pid-namespace-local one.
+fn host_pid_in(dir: &Path) -> Option<u32> {
+    host_record(dir)["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
 }
 
 fn mock_alive(pid: u32) -> bool {
@@ -125,18 +192,34 @@ fn mock_alive(pid: u32) -> bool {
 
 /// SIGKILLs a mock this test started, only after its argv proves it serves `dir`'s socket.
 fn kill_mock(pid: u32, dir: &Path) {
+    signal_mock(pid, dir, rustix::process::Signal::KILL);
+}
+
+/// SIGSTOPs the host leader (this process's child) and blocks until it is stopped, so a later SIGTERM stays pending.
+fn stop_mock(pid: u32, dir: &Path) {
+    use rustix::process::{Pid, PidfdFlags, WaitId, WaitIdOptions, pidfd_open, waitid};
+    signal_mock(pid, dir, rustix::process::Signal::STOP);
+    let pidfd = pidfd_open(Pid::from_raw(pid as i32).unwrap(), PidfdFlags::empty()).unwrap();
+    waitid(
+        WaitId::PidFd(std::os::fd::AsFd::as_fd(&pidfd)),
+        WaitIdOptions::STOPPED | WaitIdOptions::NOWAIT,
+    )
+    .unwrap();
+}
+
+fn signal_mock(pid: u32, dir: &Path, signal: rustix::process::Signal) {
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let socket = dir.join("app.sock");
     if !String::from_utf8_lossy(&cmdline).contains(&*socket.to_string_lossy()) {
         return;
     }
     if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        let _ = rustix::process::kill_process(pid, signal);
     }
 }
 
 fn turn_starts(uri: &str, intent_key: &str) -> usize {
-    std::fs::read_to_string(instance_dir(uri).join("requests.jsonl"))
+    std::fs::read_to_string(socket_dir(uri).join("requests.jsonl"))
         .unwrap_or_default()
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -148,7 +231,7 @@ fn turn_starts(uri: &str, intent_key: &str) -> usize {
 }
 
 fn requests(uri: &str, method: &str) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(instance_dir(uri).join("requests.jsonl"))
+    std::fs::read_to_string(socket_dir(uri).join("requests.jsonl"))
         .unwrap_or_default()
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -415,14 +498,17 @@ fn expected_echo(text: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_sessions_multiplex_one_host_with_interleaved_streams() {
+async fn two_agents_run_in_separate_hosts_with_interleaved_streams() {
     let scratch = Scratch::new("cx-mux");
     let recorder = Arc::new(Recorder::default());
     let adapter = scratch.adapter(&recorder);
     let (a, b) = (key("agent-a"), key("agent-b"));
     let (binding_a, la) = spawn_session(&adapter, &scratch, &a, |b| b).await;
     let (_, lb) = spawn_session(&adapter, &scratch, &b, |b| b).await;
-    assert_eq!(la.control_channel_uri, lb.control_channel_uri);
+    assert_ne!(
+        la.control_channel_uri, lb.control_channel_uri,
+        "two agents never share one sandboxed host"
+    );
     assert_ne!(la.external_session_id, lb.external_session_id);
     assert_eq!(
         (
@@ -432,11 +518,22 @@ async fn concurrent_sessions_multiplex_one_host_with_interleaved_streams() {
         ),
         (None, None, None)
     );
+    assert_eq!(scratch.host_dirs().len(), 2, "one host per agent");
+    assert_eq!(adapter.containment_mode(&la), Some(containment().1));
+    let (_, la2) = spawn_session(&adapter, &scratch, &a, |b| b).await;
     assert_eq!(
-        scratch.host_dirs().len(),
-        1,
-        "one host process serves both sessions"
+        la2.control_channel_uri, la.control_channel_uri,
+        "one agent's sessions multiplex its own host"
     );
+    assert_ne!(la2.external_session_id, la.external_session_id);
+    assert_eq!(scratch.host_dirs().len(), 2);
+    for (agent, launch) in [("agent-a", &la), ("agent-b", &lb)] {
+        let dir = socket_dir(launch.control_channel_uri.as_deref().unwrap());
+        assert!(
+            dir.starts_with(scratch.state_dir().join("agent-home").join(agent)),
+            "{dir:?} is not in {agent}'s home"
+        );
+    }
 
     let text_a = "alpha beta gamma delta epsilon zeta eta theta tool";
     let text_b = "one two three four five six seven eight edit";
@@ -638,7 +735,7 @@ async fn fresh_adapter_reattaches_to_the_still_running_host() {
         TurnOutcome::Completed
     );
     let uri = launch.control_channel_uri.clone().unwrap();
-    let pid = mock_pid_in(&instance_dir(&uri)).unwrap();
+    let pid = host_pid_in(&scratch.meta_dir(&uri)).unwrap();
     drop(first);
     assert!(mock_alive(pid), "the detached host must outlive the daemon");
 
@@ -708,7 +805,7 @@ async fn fresh_adapter_reattaches_to_the_still_running_host() {
         1,
         "reattach must not start a second host"
     );
-    assert_eq!(mock_pid_in(&instance_dir(&uri)), Some(pid));
+    assert_eq!(host_pid_in(&scratch.meta_dir(&uri)), Some(pid));
 
     let after = attempt("after");
     fresh
@@ -747,8 +844,8 @@ async fn crashed_host_restarts_on_a_new_uri_and_refuses_the_old_binding() {
         .await
         .unwrap();
     recorder.first_text("turn-doomed").await;
-    let dir = instance_dir(&old_uri);
-    kill_mock(mock_pid_in(&dir).unwrap(), &dir);
+    let dir = socket_dir(&old_uri);
+    kill_mock(host_pid_in(&scratch.meta_dir(&old_uri)).unwrap(), &dir);
     assert!(matches!(
         recorder.settled("turn-doomed").await,
         TurnOutcome::Failed(_)
@@ -812,18 +909,19 @@ async fn a_replacement_never_starts_while_the_old_host_runs() {
     let scratch = Scratch::new("cx-stuck");
     let recorder = Arc::new(Recorder::default());
     let adapter = scratch.adapter_with(&recorder, |config| {
-        config.env.insert("MOCK_IGNORE_SIGTERM".into(), "1".into());
         config.exit_grace = Duration::from_millis(300);
     });
     let a = key("agent-a");
     let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
     let old_uri = launch.control_channel_uri.clone().unwrap();
-    let dir = instance_dir(&old_uri);
-    let old = mock_pid_in(&dir).unwrap();
+    let dir = socket_dir(&old_uri);
+    let old = host_pid_in(&scratch.meta_dir(&old_uri)).unwrap();
     let hung = adapter
         .deliver_turn(&launch, &turn(&attempt("hangup"), "hangup"))
         .await;
     assert!(hung.is_err(), "the host hung up without replying: {hung:?}");
+    // A contained host always dies on SIGTERM, so a stopped leader stands in for one that never exits.
+    stop_mock(old, &dir);
 
     let blocked = adapter.prepare(&a, &scratch.spec()).await;
     assert!(
@@ -833,7 +931,7 @@ async fn a_replacement_never_starts_while_the_old_host_runs() {
     assert_eq!(scratch.host_dirs().len(), 1);
     assert!(
         mock_alive(old),
-        "SIGTERM is ignored, so the old host still runs"
+        "the stopped host cannot act on SIGTERM, so it still runs"
     );
 
     kill_mock(old, &dir);
@@ -855,7 +953,7 @@ async fn reattach_after_a_dropped_socket_keeps_the_same_live_host() {
     let a = key("agent-a");
     let (binding, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
     let uri = launch.control_channel_uri.clone().unwrap();
-    let pid = mock_pid_in(&instance_dir(&uri)).unwrap();
+    let pid = host_pid_in(&scratch.meta_dir(&uri)).unwrap();
     let hung = adapter
         .deliver_turn(&launch, &turn(&attempt("hangup"), "hangup"))
         .await;
@@ -871,7 +969,7 @@ async fn reattach_after_a_dropped_socket_keeps_the_same_live_host() {
         mock_alive(pid),
         "reattach must never stop the host it relinked to"
     );
-    assert_eq!(mock_pid_in(&instance_dir(&uri)), Some(pid));
+    assert_eq!(host_pid_in(&scratch.meta_dir(&uri)), Some(pid));
     assert_eq!(scratch.host_dirs().len(), 1);
 
     adapter
@@ -914,7 +1012,7 @@ async fn a_detached_terminate_is_not_running_only_on_the_hosts_proof() {
         Err(ReattachRefused::Absent)
     );
     let uri = lb.control_channel_uri.clone().unwrap();
-    std::fs::remove_dir_all(instance_dir(&uri).join("bindings")).unwrap();
+    std::fs::remove_dir_all(scratch.meta_dir(&uri).join("bindings")).unwrap();
     assert!(
         matches!(
             detached.terminate(&lb).await,
@@ -925,8 +1023,8 @@ async fn a_detached_terminate_is_not_running_only_on_the_hosts_proof() {
 }
 
 /// The binding record file for `token` in the host's instance dir, found by its embedded token.
-fn record_path(uri: &str, token: &str) -> PathBuf {
-    std::fs::read_dir(instance_dir(uri).join("bindings"))
+fn record_path(scratch: &Scratch, uri: &str, token: &str) -> PathBuf {
+    std::fs::read_dir(scratch.meta_dir(uri).join("bindings"))
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
@@ -947,7 +1045,7 @@ async fn an_attached_terminate_never_turns_an_unlisted_thread_into_absence() {
     let a = key("agent-a");
     let (binding, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
     let uri = launch.control_channel_uri.clone().unwrap();
-    let path = record_path(&uri, &binding.session_bind_token);
+    let path = record_path(&scratch, &uri, &binding.session_bind_token);
     let original = std::fs::read(&path).unwrap();
     let mut unlisted: serde_json::Value = serde_json::from_slice(&original).unwrap();
     unlisted["thread_id"] = "thread-the-host-no-longer-lists".into();
@@ -985,7 +1083,7 @@ async fn a_session_rpc_error_after_creation_never_proves_absence() {
         adapter.spawn(&agent, &spec, &binding).await,
         Err(PoolError::Launch(detail)) if detail.contains("internal error after registration")
     ));
-    let marker = instance_dir(&uri).join("omit-thread-list");
+    let marker = socket_dir(&uri).join("omit-thread-list");
     let created = std::fs::read_to_string(&marker).unwrap();
 
     assert_eq!(
@@ -1007,16 +1105,16 @@ async fn a_record_whose_embedded_token_mismatches_is_never_absence() {
     let scratch = Scratch::new("cx-foreign");
     let recorder = Arc::new(Recorder::default());
     let adapter = scratch.adapter(&recorder);
-    let (a, b) = (key("agent-a"), key("agent-b"));
+    let a = key("agent-a");
     let (binding_a, la) = spawn_session(&adapter, &scratch, &a, |b| b).await;
-    let (_, lb) = spawn_session(&adapter, &scratch, &b, |b| b).await;
+    let (_, lb) = spawn_session(&adapter, &scratch, &a, |b| b).await;
     assert_eq!(
         adapter.terminate(&lb).await,
         Ok(TerminateOutcome::NotRunning)
     );
     let uri = la.control_channel_uri.clone().unwrap();
-    let foreign = std::fs::read(record_path(&uri, &lb.session_bind_token)).unwrap();
-    std::fs::write(record_path(&uri, &la.session_bind_token), foreign).unwrap();
+    let foreign = std::fs::read(record_path(&scratch, &uri, &lb.session_bind_token)).unwrap();
+    std::fs::write(record_path(&scratch, &uri, &la.session_bind_token), foreign).unwrap();
 
     let detached = scratch.adapter(&Arc::new(Recorder::default()));
     assert!(
@@ -1043,7 +1141,7 @@ async fn a_loaded_thread_without_its_binding_record_is_never_absent() {
     let a = key("agent-a");
     let (binding, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
     let uri = launch.control_channel_uri.clone().unwrap();
-    std::fs::remove_dir_all(instance_dir(&uri).join("bindings")).unwrap();
+    std::fs::remove_dir_all(scratch.meta_dir(&uri).join("bindings")).unwrap();
 
     assert!(
         matches!(
@@ -1065,17 +1163,21 @@ async fn terminate_unbinds_one_session_and_resume_reloads_its_thread() {
     let scratch = Scratch::new("cx-term");
     let recorder = Arc::new(Recorder::default());
     let adapter = scratch.adapter(&recorder);
-    let (a, b) = (key("agent-a"), key("agent-b"));
+    let a = key("agent-a");
     let (binding_a, la) = spawn_session(&adapter, &scratch, &a, |b| b).await;
-    let (binding_b, lb) = spawn_session(&adapter, &scratch, &b, |b| b).await;
+    let (binding_b, lb) = spawn_session(&adapter, &scratch, &a, |b| b).await;
     let uri = la.control_channel_uri.clone().unwrap();
-    let pid = mock_pid_in(&instance_dir(&uri)).unwrap();
+    assert_eq!(lb.control_channel_uri.as_deref(), Some(uri.as_str()));
+    let pid = host_pid_in(&scratch.meta_dir(&uri)).unwrap();
 
     assert_eq!(
         adapter.terminate(&la).await,
         Ok(TerminateOutcome::NotRunning)
     );
-    assert!(mock_alive(pid), "terminate must never stop the shared host");
+    assert!(
+        mock_alive(pid),
+        "terminate must never stop the agent's host"
+    );
     assert!(
         adapter
             .deliver_turn(&la, &turn(&attempt("gone"), "gone"))
@@ -1098,7 +1200,7 @@ async fn terminate_unbinds_one_session_and_resume_reloads_its_thread() {
         Err(ReattachRefused::Absent),
         "a verified unbind leaves the live host without the token"
     );
-    assert!(fresh.reattach(&b, &binding_b).await.is_ok());
+    assert!(fresh.reattach(&a, &binding_b).await.is_ok());
     drop(fresh);
 
     let prepared = adapter.prepare(&a, &scratch.spec()).await.unwrap();
@@ -1728,7 +1830,7 @@ async fn terminate_with_a_running_turn_reports_no_terminal() {
     let a = key("agent-a");
     let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
     let uri = launch.control_channel_uri.clone().unwrap();
-    let pid = mock_pid_in(&instance_dir(&uri)).unwrap();
+    let pid = host_pid_in(&scratch.meta_dir(&uri)).unwrap();
     let open = attempt("open");
     adapter
         .deliver_turn(&launch, &turn(&open, "slow stream"))
@@ -1841,5 +1943,515 @@ async fn a_rejected_turn_start_is_classified_before_acceptance() {
             .iter()
             .any(|(_, s)| matches!(s, Seen::ProviderError(id, _) if id == "turn-plain")),
         "a rejection without provider evidence is not a provider error"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_records_stay_outside_the_sandbox_and_decoys_there_change_nothing() {
+    let scratch = Scratch::new("cx-private");
+    let recorder = Arc::new(Recorder::default());
+    let adapter = scratch.adapter(&recorder);
+    let a = key("agent-a");
+    let (binding, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    let uri = launch.control_channel_uri.clone().unwrap();
+    let (meta, sandboxed) = (scratch.meta_dir(&uri), socket_dir(&uri));
+    let agent_home = scratch.state_dir().join("agent-home");
+    assert!(meta.join("host.json").is_file());
+    assert!(meta.join("bindings").is_dir());
+    assert!(meta.join("app-server.log").is_file());
+    assert!(
+        !meta.starts_with(&agent_home),
+        "{meta:?} is sandbox-reachable"
+    );
+    assert!(sandboxed.starts_with(agent_home.join("agent-a")));
+    assert_eq!(scratch.socket_dirs(), std::slice::from_ref(&sandboxed));
+    let mock_outputs = ["requests.jsonl", "cli.json", "mcp.jsonl", "bridge.stderr"];
+    for entry in entries(sandboxed.clone()) {
+        let name = entry.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(
+            name == "app.sock" || mock_outputs.contains(&name.as_str()),
+            "{name} in the sandbox-writable socket dir"
+        );
+    }
+    let real_record = std::fs::read(meta.join("host.json")).unwrap();
+
+    // What a compromised worker can do to the one dir it can write: forge records and plant symlinks.
+    let victim = scratch.0.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    let decoy = json!({
+        "socket": sandboxed.join("app.sock"),
+        "pid": std::process::id(),
+        "start_identity": "forged",
+        "account_key": ACCOUNT,
+        "agent_id": "agent-a",
+        "contained": false,
+        "worktree": "/",
+    });
+    std::fs::write(sandboxed.join("host.json"), decoy.to_string()).unwrap();
+    std::os::unix::fs::symlink(&victim, sandboxed.join("bindings")).unwrap();
+    let forged_unbind = json!({
+        "resume_attempt_id": binding.resume_attempt_id,
+        "session_gen": binding.session_gen,
+        "session_bind_token": binding.session_bind_token,
+        "control_channel_uri": uri,
+        "thread_id": launch.external_session_id,
+        "unbound": true,
+    });
+    for name in std::fs::read_dir(meta.join("bindings")).unwrap().flatten() {
+        std::fs::write(victim.join(name.file_name()), forged_unbind.to_string()).unwrap();
+    }
+    let planted: Vec<PathBuf> = entries(victim.clone());
+
+    let fresh = scratch.adapter(&Arc::new(Recorder::default()));
+    let reattached = fresh.reattach(&a, &binding).await.unwrap();
+    assert_eq!(
+        reattached.launch, launch,
+        "the forged unbind and host record are never read"
+    );
+    let unscoped = SessionBinding {
+        control_channel_uri: Some(uri.split_once('#').unwrap().0.to_owned()),
+        ..binding.clone()
+    };
+    assert_eq!(
+        fresh.reattach(&a, &unscoped).await,
+        Err(ReattachRefused::Mismatch),
+        "a URI without its instance id never reads records beside the socket"
+    );
+    drop(fresh);
+
+    let detached = scratch.adapter(&Arc::new(Recorder::default()));
+    assert_eq!(
+        detached.terminate(&launch).await,
+        Ok(TerminateOutcome::NotRunning)
+    );
+    assert_eq!(
+        scratch
+            .adapter(&Arc::new(Recorder::default()))
+            .reattach(&a, &binding)
+            .await,
+        Err(ReattachRefused::Absent)
+    );
+    let stored: Value = serde_json::from_slice(
+        &std::fs::read(record_path(&scratch, &uri, &binding.session_bind_token)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        stored["unbound"], true,
+        "the unbind landed in the private dir"
+    );
+    assert_eq!(
+        entries(victim.clone()),
+        planted,
+        "nothing was written through the symlink"
+    );
+    for planted in &planted {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(planted).unwrap()).unwrap(),
+            forged_unbind
+        );
+    }
+    assert_eq!(
+        std::fs::read(meta.join("host.json")).unwrap(),
+        real_record,
+        "the daemon's host record is untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sandboxed.join("host.json")).unwrap(),
+        decoy.to_string()
+    );
+    assert!(mock_alive(host_pid_in(&meta).unwrap()));
+}
+
+const MCP_AGENT: &str = "agent-cx-mcp";
+const MCP_ROLE: &str = "reviewer";
+
+fn canonical(path: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&path).unwrap_or_else(|error| panic!("canonicalize {path:?}: {error}"))
+}
+
+/// `AKORT_MCP_BRIDGE_BIN` wins; otherwise the executable path comes from cargo's own build artifact.
+fn bridge_binary() -> PathBuf {
+    static BRIDGE: OnceLock<PathBuf> = OnceLock::new();
+    BRIDGE
+        .get_or_init(|| {
+            if let Some(path) = std::env::var_os("AKORT_MCP_BRIDGE_BIN") {
+                let path = PathBuf::from(path);
+                assert!(
+                    path.is_file(),
+                    "AKORT_MCP_BRIDGE_BIN {path:?} is not a file"
+                );
+                return canonical(path);
+            }
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let output = std::process::Command::new(cargo)
+                .args(["build", "-p", "akort-mcp-bridge", "--message-format=json"])
+                .stderr(Stdio::inherit())
+                .output()
+                .expect("run cargo build for akort-mcp-bridge");
+            assert!(
+                output.status.success(),
+                "cargo build -p akort-mcp-bridge failed"
+            );
+            let built = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|msg| msg["reason"] == "compiler-artifact")
+                .filter(|msg| msg["target"]["name"] == "akort-mcp-bridge")
+                .filter_map(|msg| msg["executable"].as_str().map(PathBuf::from))
+                .next_back()
+                .expect("cargo reported no akort-mcp-bridge executable; set AKORT_MCP_BRIDGE_BIN");
+            canonical(built)
+        })
+        .clone()
+}
+
+async fn ensure_agent(daemon: &AkortDaemon, agent_id: &str) -> u64 {
+    let agent_id = agent_id.to_owned();
+    daemon
+        .host(move |tx| {
+            tx.remove::<v1::Pin>(&agent_id);
+            let generation = next_pin_generation(tx, &agent_id, 1)?;
+            tx.put(v1::Pin {
+                r#ref: Some(tx.make_ref("pins", &agent_id, generation)),
+                agent_id: agent_id.clone(),
+                generation,
+                ..Default::default()
+            });
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", &agent_id, 0)),
+                parent_id: None,
+                thread_id: format!("thread-{agent_id}"),
+                title: agent_id.clone(),
+                role_key: MCP_ROLE.into(),
+                state: Some(v1::AgentState::Running as i32),
+                overlay: None,
+                pin_ref: None,
+                stage_ref: None,
+                child_count: 0,
+                wave_id: None,
+                execution_environment_id: ids::ENV_LOCAL.into(),
+            });
+            tx.internal().agents.insert(
+                agent_id.clone(),
+                akort_daemon::state::AgentMeta {
+                    mission_id: ids::MISSION_LIVE.to_owned(),
+                    turn_id: format!("turn-{agent_id}"),
+                    ..Default::default()
+                },
+            );
+            Ok(generation)
+        })
+        .await
+        .expect("host")
+        .expect("insert agent")
+}
+
+/// A real daemon, gateway and per-agent `mcp.sock` in front of a contained codex host configured with the real `akort-mcp-bridge`.
+struct McpRig {
+    scratch: Scratch,
+    recorder: Arc<Recorder>,
+    daemon: Arc<AkortDaemon>,
+    sockets: Arc<AgentSockets>,
+    codex: Arc<CodexAppServer>,
+    adapter: Arc<WithAgentSockets>,
+    bridge: PathBuf,
+    bearer: String,
+}
+
+impl McpRig {
+    async fn new(label: &str) -> Self {
+        let scratch = Scratch::new(label);
+        let state_dir = scratch.state_dir();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&state_dir)
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .expect("open daemon");
+        let gateway = McpGateway::new(
+            daemon.clone(),
+            McpTokenAuthority::new().expect("authority"),
+            ExternalMcpPool::new(),
+        );
+        let pin_generation = ensure_agent(&daemon, MCP_AGENT).await;
+        let owner_epoch = daemon.read(|s| {
+            s.internal
+                .missions
+                .get(ids::MISSION_LIVE)
+                .expect("mission")
+                .owner_epoch
+        });
+        let bearer = gateway
+            .authority()
+            .mint_agent_token(
+                gateway.daemon(),
+                MintTokenSpec {
+                    agent_id: MCP_AGENT.into(),
+                    role_key: MCP_ROLE.into(),
+                    mission_id: ids::MISSION_LIVE.into(),
+                    owner_epoch,
+                    pin_generation,
+                },
+            )
+            .await
+            .expect("mint")
+            .bearer()
+            .to_owned();
+        let sockets = AgentSockets::new(state_dir, gateway, None);
+        let bridge = bridge_binary();
+        let recorder = Arc::new(Recorder::default());
+        let codex = Arc::new(scratch.adapter_with(&recorder, |config| {
+            config.mcp_bridge = Some(McpBridge {
+                command: bridge.display().to_string(),
+                args: vec!["stdio".into()],
+            });
+        }));
+        let adapter = Arc::new(WithAgentSockets::new(codex.clone(), sockets.clone()));
+        Self {
+            scratch,
+            recorder,
+            daemon,
+            sockets,
+            codex,
+            adapter,
+            bridge,
+            bearer,
+        }
+    }
+
+    /// The launch spec `spawn` and `resume` see: the agent's bearer, as hibernation injects it after `prepare`.
+    fn spec(&self) -> LaunchSpec {
+        LaunchSpec {
+            env: [(ENV_AGENT_TOKEN.to_owned(), self.bearer.clone())].into(),
+            ..self.scratch.spec()
+        }
+    }
+
+    async fn bind(&self, session_gen: i64) -> SessionBinding {
+        let prepared = self
+            .adapter
+            .prepare(&key(MCP_AGENT), &self.scratch.spec())
+            .await
+            .unwrap();
+        SessionBinding {
+            session_gen,
+            resume_attempt_id: format!("attempt-{session_gen}"),
+            ..SessionBinding::fresh(prepared)
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        let endpoint = agent_mcp_endpoint(&self.scratch.state_dir(), MCP_AGENT).unwrap();
+        canonical(PathBuf::from(endpoint)).display().to_string()
+    }
+
+    /// The host was started with `mcp_servers.akort` on its command line, never with the bearer in its environment.
+    fn assert_host_configured(&self, uri: &str) {
+        let cli: Value =
+            serde_json::from_slice(&std::fs::read(socket_dir(uri).join("cli.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            cli["overrides"],
+            json!({
+                "mcp_servers.akort.command": self.bridge.display().to_string(),
+                "mcp_servers.akort.args": ["stdio", self.endpoint()],
+            })
+        );
+        assert_eq!(
+            cli["host_env_has_agent_token"], false,
+            "the bearer reached the host's own environment"
+        );
+    }
+
+    /// Every `method` the host received handed the thread the real bridge on this agent's `mcp.sock` with its bearer.
+    fn assert_thread_configured(&self, uri: &str, method: &str) {
+        let calls = requests(uri, method);
+        assert!(!calls.is_empty(), "no {method} reached the host");
+        for call in calls {
+            assert_eq!(
+                call["params"]["config"],
+                json!({
+                    "mcp_servers.akort.command": self.bridge.display().to_string(),
+                    "mcp_servers.akort.args": ["stdio", self.endpoint()],
+                    "mcp_servers.akort.env": { ENV_AGENT_TOKEN: self.bearer },
+                }),
+                "{method}"
+            );
+            let sandbox = match containment().1 {
+                ContainmentMode::Contained => json!("danger-full-access"),
+                ContainmentMode::UncontainedOverride => Value::Null,
+            };
+            assert_eq!(call["params"]["sandbox"], sandbox, "{method}");
+        }
+    }
+
+    /// Drives one turn in which the host lists the tools and calls one through its own copy of the bridge.
+    async fn call_through_bridge(&self, launch: &SessionLaunch, name: &str) {
+        let request = turn(&attempt(name), r#"CALL_MCP:akort.docs:{"action":"index"}"#);
+        self.adapter.deliver_turn(launch, &request).await.unwrap();
+        assert_eq!(
+            self.recorder.settled(&format!("turn-{name}")).await,
+            TurnOutcome::Completed
+        );
+        let uri = launch.control_channel_uri.as_deref().unwrap();
+        let log = std::fs::read_to_string(socket_dir(uri).join("mcp.jsonl")).unwrap_or_default();
+        let result = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .rfind(|entry| entry["threadId"] == launch.external_session_id.as_str())
+            .expect("the host logged no MCP exchange")["result"]
+            .clone();
+        assert!(
+            result.get("error").is_none(),
+            "MCP exchange failed: {result}; bridge stderr: {}",
+            std::fs::read_to_string(socket_dir(uri).join("bridge.stderr")).unwrap_or_default()
+        );
+        assert_eq!(result["init"]["result"]["serverInfo"]["name"], "akortd");
+        let tools: Vec<&str> = result["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for tool in [
+            "akort.stage_update",
+            "akort.review_submit",
+            "akort.lane_verify",
+            "akort.browser",
+        ] {
+            assert!(tools.contains(&tool), "{tool} missing from {tools:?}");
+        }
+        assert!(
+            result["call"].get("error").is_none() && result["call"]["result"]["content"].is_array(),
+            "tools/call through the bridge did not execute: {}",
+            result["call"]
+        );
+    }
+
+    async fn finish(self) {
+        self.sockets.shutdown().await;
+        self.daemon.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spawn_and_resume_hand_the_contained_host_a_working_akort_bridge() {
+    let rig = McpRig::new("cx-mcp").await;
+    let k = key(MCP_AGENT);
+    let spec = rig.spec();
+    let binding = rig.bind(1).await;
+    let first = rig.adapter.spawn(&k, &spec, &binding).await.unwrap();
+    assert_eq!(rig.codex.containment_mode(&first), Some(containment().1));
+    let uri = first.control_channel_uri.clone().unwrap();
+    rig.assert_host_configured(&uri);
+    rig.assert_thread_configured(&uri, "thread/start");
+    rig.call_through_bridge(&first, "via-start").await;
+
+    assert_eq!(
+        rig.adapter.terminate(&first).await,
+        Ok(TerminateOutcome::NotRunning)
+    );
+    let binding = rig.bind(2).await;
+    let resumed = rig
+        .adapter
+        .resume(&k, &spec, &first.external_session_id, &binding)
+        .await
+        .unwrap();
+    assert_eq!(resumed.external_session_id, first.external_session_id);
+    assert_eq!(resumed.control_channel_uri.as_deref(), Some(uri.as_str()));
+    rig.assert_thread_configured(&uri, "thread/resume");
+    rig.call_through_bridge(&resumed, "via-resume").await;
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bridged_launch_without_a_bearer_or_socket_is_refused_before_any_thread_opens() {
+    let rig = McpRig::new("cx-mcp-refuse").await;
+    let k = key(MCP_AGENT);
+    let binding = rig.bind(1).await;
+    let uri = binding.control_channel_uri.clone().unwrap();
+    for bearer in [None, Some("")] {
+        let mut spec = rig.spec();
+        match bearer {
+            Some(bearer) => spec
+                .env
+                .insert(ENV_AGENT_TOKEN.to_owned(), bearer.to_owned()),
+            None => spec.env.remove(ENV_AGENT_TOKEN),
+        };
+        let spawned = rig.adapter.spawn(&k, &spec, &binding).await;
+        assert!(
+            matches!(&spawned, Err(PoolError::LaunchRefused(_))),
+            "{spawned:?}"
+        );
+        let resumed = rig.adapter.resume(&k, &spec, "any-thread", &binding).await;
+        assert!(
+            matches!(&resumed, Err(PoolError::LaunchRefused(_))),
+            "{resumed:?}"
+        );
+    }
+    assert!(requests(&uri, "thread/start").is_empty());
+    assert!(requests(&uri, "thread/resume").is_empty());
+    rig.finish().await;
+
+    let scratch = Scratch::new("cx-mcp-nosock");
+    let adapter = scratch.adapter_with(&Arc::new(Recorder::default()), |config| {
+        config.mcp_bridge = Some(McpBridge {
+            command: "/opt/akort-mcp-bridge".into(),
+            args: vec!["stdio".into()],
+        });
+    });
+    let mut spec = scratch.spec();
+    spec.env.insert(
+        ENV_MCP_SOCK.to_owned(),
+        scratch.0.join("absent/mcp.sock").display().to_string(),
+    );
+    let prepared = adapter.prepare(&key("agent-a"), &spec).await;
+    assert!(
+        matches!(&prepared, Err(PoolError::LaunchRefused(reason)) if reason.contains("MCP socket")),
+        "{prepared:?}"
+    );
+    assert!(
+        scratch.host_dirs().is_empty(),
+        "no host starts without its agent's socket"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unavailable_sandbox_refuses_the_host_unless_explicitly_overridden() {
+    let scratch = Scratch::new("cx-nobwrap");
+    let recorder = Arc::new(Recorder::default());
+    let a = key("agent-a");
+    let missing = ContainmentPolicy::new().with_bwrap_binary("/nonexistent/bwrap");
+    let closed = scratch.adapter_with(&recorder, |config| {
+        config.containment = missing.clone();
+    });
+    let refused = closed.prepare(&a, &scratch.spec()).await;
+    assert!(
+        matches!(&refused, Err(PoolError::LaunchRefused(reason)) if reason.contains("containment")),
+        "{refused:?}"
+    );
+    assert!(
+        scratch
+            .host_dirs()
+            .iter()
+            .all(|dir| host_pid_in(dir).is_none()),
+        "no host process was started"
+    );
+
+    let no_forwarder = scratch.adapter_with(&recorder, |config| config.egress_proxy = true);
+    let refused = no_forwarder.prepare(&a, &scratch.spec()).await;
+    assert!(
+        matches!(&refused, Err(PoolError::LaunchRefused(reason)) if reason.contains("bridge_path")),
+        "{refused:?}"
+    );
+
+    let overridden = scratch.adapter_with(&recorder, |config| {
+        config.containment = missing.with_allow_uncontained_local_workers(true);
+    });
+    let (_, launch) = spawn_session(&overridden, &scratch, &a, |b| b).await;
+    assert_eq!(
+        overridden.containment_mode(&launch),
+        Some(ContainmentMode::UncontainedOverride)
     );
 }

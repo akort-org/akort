@@ -17,12 +17,15 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::Observed;
+use super::claude::McpBridge;
 use super::replay::render_replay;
 use super::shared_host::{
     HostBinding, HostLauncher, HostLookup, HostProof, SharedHostSupervisor, StartedHost,
     UnbindProof,
 };
 use crate::Io;
+use crate::containment::{ENV_AGENT_TOKEN, ENV_MCP_SOCK};
+use crate::harness::agent_sockets::agent_mcp_endpoint;
 use crate::harness::pool::{
     CancelOutcome, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached, RuntimeAdapter,
     RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent,
@@ -140,6 +143,8 @@ pub struct AcpConfig {
     pub env: BTreeMap<String, String>,
     /// Daemon state dir that owns `acp-hosts/`; `prepare` refuses without it.
     pub state_dir: Option<PathBuf>,
+    /// The stdio MCP bridge handed to every session as `mcpServers`; `None` gives sessions no MCP server.
+    pub mcp_bridge: Option<McpBridge>,
     /// Bound on handshake, `session/new` and `session/load`; prompts are unbounded.
     pub request_timeout: Duration,
     /// How long a SIGTERMed host this daemon started may take to exit before it is SIGKILLed.
@@ -156,6 +161,7 @@ impl Default for AcpConfig {
             args: vec!["acp".into()],
             env: BTreeMap::new(),
             state_dir: None,
+            mcp_bridge: None,
             request_timeout: Duration::from_secs(30),
             term_grace: Duration::from_secs(5),
             cancel_deadline: Duration::from_secs(10),
@@ -686,6 +692,7 @@ impl AcpLauncher {
             .args(&self.config.args)
             .envs(&self.config.env)
             .envs(spec.iter().flat_map(|spec| &spec.env))
+            .env_remove(ENV_AGENT_TOKEN)
             .current_dir(cwd)
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
@@ -1606,14 +1613,53 @@ impl AcpRuntime {
             .push(tokio::spawn(pump(host.conn.clone(), session, rx)));
     }
 
-    fn session_params(&self, spec: &LaunchSpec) -> Result<Value, PoolError> {
+    fn session_params(&self, key: &SessionKey, spec: &LaunchSpec) -> Result<Value, PoolError> {
         if !spec.cwd.is_absolute() {
             return Err(PoolError::LaunchRefused(format!(
                 "acp: session cwd {} is not absolute",
                 spec.cwd.display()
             )));
         }
-        Ok(json!({ "cwd": spec.cwd, "mcpServers": [] }))
+        let config = self.config();
+        let mcp_servers = match &config.mcp_bridge {
+            None => json!([]),
+            Some(bridge) => {
+                let refused = |reason: &str| {
+                    PoolError::LaunchRefused(format!("acp: {reason}; refusing an MCP-less session"))
+                };
+                let endpoint = match spec
+                    .env
+                    .get(ENV_MCP_SOCK)
+                    .map(|endpoint| endpoint.trim())
+                    .filter(|endpoint| !endpoint.is_empty())
+                {
+                    Some(endpoint) => endpoint.to_owned(),
+                    None => {
+                        let state_dir = config
+                            .state_dir
+                            .as_deref()
+                            .ok_or_else(|| refused("no MCP endpoint and no daemon state_dir"))?;
+                        agent_mcp_endpoint(state_dir, &key.agent_id)
+                            .map_err(|error| refused(&error.to_string()))?
+                    }
+                };
+                let bearer = spec
+                    .env
+                    .get(ENV_AGENT_TOKEN)
+                    .map(|bearer| bearer.trim())
+                    .filter(|bearer| !bearer.is_empty())
+                    .ok_or_else(|| refused("launch carries no agent bearer"))?;
+                let mut args = bridge.args.clone();
+                args.push(endpoint);
+                json!([{
+                    "name": "akort",
+                    "command": bridge.command,
+                    "args": args,
+                    "env": [{ "name": ENV_AGENT_TOKEN, "value": bearer }],
+                }])
+            }
+        };
+        Ok(json!({ "cwd": spec.cwd, "mcpServers": mcp_servers }))
     }
 
     async fn reserve(
@@ -1692,7 +1738,7 @@ impl RuntimeAdapter for AcpRuntime {
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
         Box::pin(async move {
-            let mut params = self.session_params(spec)?;
+            let mut params = self.session_params(key, spec)?;
             let host = self.reserve(key, binding).await?;
             let token = &binding.session_bind_token;
             params["_meta"] = json!({ META_BIND_TOKEN: token });
@@ -1739,7 +1785,7 @@ impl RuntimeAdapter for AcpRuntime {
                     self.adapter_key()
                 )));
             }
-            let mut params = self.session_params(spec)?;
+            let mut params = self.session_params(key, spec)?;
             self.reserve(key, binding).await?;
             let token = &binding.session_bind_token;
             params["sessionId"] = json!(external_session_id);

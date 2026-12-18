@@ -145,6 +145,8 @@ enum Script {
     /// Send the first chunks, hold the stream until the gate opens (`notify_one`), then send the rest.
     Gated(Vec<String>, Arc<Notify>, Vec<String>),
     Status(StatusCode, &'static str),
+    /// A non-streaming `application/json` completion body.
+    Json(Value),
     /// Read the request, then never send response headers.
     Stall,
 }
@@ -207,6 +209,12 @@ async fn completions(
             return Response::builder()
                 .status(status)
                 .body(Body::from(text))
+                .unwrap();
+        }
+        Script::Json(body) => {
+            return Response::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
                 .unwrap();
         }
         Script::Chunks(chunks) => (chunks, false, None),
@@ -1874,5 +1882,862 @@ fn probe_target(account: &str) -> akort_daemon::harness::pool::ProbeTarget {
         account_key: account.into(),
         endpoint: None,
         epoch: 0,
+    }
+}
+
+#[tokio::test]
+async fn an_mcp_endpoint_without_an_agent_token_refuses_the_launch() {
+    use akort_daemon::containment::{ENV_AGENT_TOKEN, ENV_MCP_SOCK};
+
+    let (base, server) = serve(vec![]).await;
+    let state_dir = std::env::temp_dir().join("akort-local-v1-no-token");
+    let with_state_dir = LocalV1Config {
+        state_dir: Some(state_dir),
+        ..config(&base)
+    };
+    let sock = (ENV_MCP_SOCK, "/tmp/akort-local-v1/mcp.sock");
+    let cases: [(LocalV1Config, Vec<(&str, &str)>); 4] = [
+        (config(&base), vec![sock]),
+        (config(&base), vec![sock, (ENV_AGENT_TOKEN, "  ")]),
+        (with_state_dir.clone(), vec![]),
+        (with_state_dir.clone(), vec![(ENV_AGENT_TOKEN, "")]),
+    ];
+    for (index, (config, env)) in cases.into_iter().enumerate() {
+        let spec = LaunchSpec {
+            env: env
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            ..LaunchSpec::default()
+        };
+        let launched = LocalOpenAiV1::new(config)
+            .spawn(
+                &session_key(),
+                &spec,
+                &SessionBinding::fresh(Prepared::default()),
+            )
+            .await;
+        assert!(
+            matches!(launched, Err(PoolError::LaunchRefused(_))),
+            "case {index}: {launched:?}"
+        );
+    }
+    let spec = LaunchSpec {
+        env: [(ENV_AGENT_TOKEN.to_owned(), "agent-token".to_owned())].into(),
+        ..LaunchSpec::default()
+    };
+    LocalOpenAiV1::new(with_state_dir)
+        .spawn(
+            &session_key(),
+            &spec,
+            &SessionBinding::fresh(Prepared::default()),
+        )
+        .await
+        .expect("a bearer with the endpoint launches; the gateway is reached lazily");
+    assert!(server.requests.lock().is_empty());
+}
+
+#[cfg(unix)]
+mod mcp {
+    use std::path::PathBuf;
+
+    use akort_daemon::clock::ManualClock;
+    use akort_daemon::containment::{ENV_AGENT_TOKEN, ENV_MCP_SOCK};
+    use akort_daemon::fixture::{at, ids};
+    use akort_daemon::harness::agent_sockets::{AgentSockets, WithAgentSockets};
+    use akort_daemon::mcp::{ExternalMcpPool, McpGateway, McpTokenAuthority, MintTokenSpec};
+    use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+
+    use super::*;
+
+    struct Rig {
+        dir: PathBuf,
+        daemon: Arc<AkortDaemon>,
+        gateway: Arc<McpGateway>,
+        sockets: Arc<AgentSockets>,
+    }
+
+    struct Agent {
+        adapter: WithAgentSockets,
+        recorder: Arc<Recorder>,
+        launch: SessionLaunch,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let id = uuid::Uuid::now_v7().simple().to_string();
+            // Short root keeps agent-sockets/<agent>/mcp.sock under SUN_LEN.
+            let dir = PathBuf::from(format!("/tmp/aklv-{}", &id[20..]));
+            std::fs::create_dir_all(&dir).unwrap();
+            let daemon = AkortDaemon::open(
+                DaemonConfig::new(dir.join("s"))
+                    .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                    .with_atlas_seed(),
+            )
+            .expect("open seeded daemon");
+            let gateway = McpGateway::new(
+                daemon.clone(),
+                McpTokenAuthority::new().unwrap(),
+                ExternalMcpPool::new(),
+            );
+            let sockets =
+                AgentSockets::new(daemon.state_dir().to_path_buf(), gateway.clone(), None);
+            Self {
+                dir,
+                daemon,
+                gateway,
+                sockets,
+            }
+        }
+
+        async fn mint(&self, agent_id: &str, role: &str) -> String {
+            let (id, role_key) = (agent_id.to_owned(), role.to_owned());
+            let pin_generation = self
+                .daemon
+                .host(move |tx| {
+                    if tx.get::<v1::Agent>(&id).is_none() {
+                        tx.internal().agents.insert(
+                            id.clone(),
+                            akort_daemon::state::AgentMeta {
+                                mission_id: ids::MISSION_LIVE.into(),
+                                turn_id: format!("turn-{id}"),
+                                ..Default::default()
+                            },
+                        );
+                        tx.put(v1::Agent {
+                            r#ref: Some(tx.make_ref("agents", &id, 0)),
+                            thread_id: format!("thread-{id}"),
+                            title: id.clone(),
+                            role_key,
+                            state: Some(v1::AgentState::Running as i32),
+                            execution_environment_id: ids::ENV_LOCAL.into(),
+                            ..Default::default()
+                        });
+                    }
+                    let generation = akort_daemon::mcp::auth::next_pin_generation(tx, &id, 1)?;
+                    let pin_ref = tx.make_ref("pins", &id, generation);
+                    tx.put(v1::Pin {
+                        r#ref: Some(pin_ref.clone()),
+                        agent_id: id.clone(),
+                        generation,
+                        ..Default::default()
+                    });
+                    if let Some(mut agent) = tx.get::<v1::Agent>(&id).cloned() {
+                        agent.pin_ref = Some(pin_ref);
+                        tx.put(agent);
+                    }
+                    Ok(generation)
+                })
+                .await
+                .expect("host")
+                .expect("seed agent and pin");
+            let owner_epoch = self.daemon.read(|s| {
+                s.internal
+                    .missions
+                    .get(ids::MISSION_LIVE)
+                    .expect("mission")
+                    .owner_epoch
+            });
+            self.gateway
+                .authority()
+                .mint_agent_token(
+                    &self.daemon,
+                    MintTokenSpec {
+                        agent_id: agent_id.into(),
+                        role_key: role.into(),
+                        mission_id: ids::MISSION_LIVE.into(),
+                        owner_epoch,
+                        pin_generation,
+                    },
+                )
+                .await
+                .expect("mint token")
+                .bearer()
+                .to_owned()
+        }
+
+        async fn launch(&self, base: &str, agent_id: &str, role: &str, rounds: usize) -> Agent {
+            let bearer = self.mint(agent_id, role).await;
+            let recorder = Arc::new(Recorder::default());
+            let inner = LocalOpenAiV1::new(LocalV1Config {
+                max_tool_rounds: rounds,
+                ..config(base)
+            })
+            .with_observer(recorder.clone());
+            let adapter = WithAgentSockets::new(Arc::new(inner), self.sockets.clone());
+            let key = SessionKey {
+                agent_id: agent_id.into(),
+                ..session_key()
+            };
+            let spec = LaunchSpec {
+                env: [(ENV_AGENT_TOKEN.to_owned(), bearer)].into(),
+                ..LaunchSpec::default()
+            };
+            let prepared = adapter.prepare(&key, &spec).await.expect("prepare");
+            let launch = adapter
+                .spawn(&key, &spec, &SessionBinding::fresh(prepared))
+                .await
+                .expect("spawn");
+            Agent {
+                adapter,
+                recorder,
+                launch,
+            }
+        }
+
+        async fn stop(self) {
+            self.sockets.shutdown().await;
+            self.daemon.shutdown();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn openai_safe(name: &str) -> bool {
+        (1..=64).contains(&name.len())
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    }
+
+    fn sent_tool_names(body: &Value) -> Vec<String> {
+        body["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no tools attached: {body}"))
+            .iter()
+            .map(|tool| {
+                assert_eq!(tool["type"], "function", "{tool}");
+                assert!(tool["function"]["parameters"].is_object(), "{tool}");
+                assert!(tool["function"]["description"].is_string(), "{tool}");
+                tool["function"]["name"].as_str().expect("name").to_owned()
+            })
+            .collect()
+    }
+
+    fn tool_chunk(calls: Value) -> String {
+        sse(json!({"choices":[{"index":0,"delta":{"tool_calls":calls}}]}))
+    }
+
+    fn call_plan_nodes(id: &str) -> Vec<String> {
+        vec![
+            tool_chunk(json!([{
+                "index": 0, "id": id, "type": "function",
+                "function": {"name": "akort__plan_manage", "arguments": ""}
+            }])),
+            tool_chunk(json!([{"index":0,"function":{"arguments":"{\"action\":\"list_nodes\"}"}}])),
+            finish("tool_calls"),
+            usage(10, 2),
+            done(),
+        ]
+    }
+
+    /// The gateway's own result: JSON text carrying `next_step`, never an error.
+    fn assert_gateway_result(message: &Value, call_id: &str) {
+        assert_eq!(message["role"], "tool", "{message}");
+        assert_eq!(message["tool_call_id"], call_id, "{message}");
+        let content = message["content"].as_str().expect("tool content is text");
+        let result: Value = serde_json::from_str(content)
+            .unwrap_or_else(|err| panic!("tool content is the gateway's JSON ({err}): {content}"));
+        assert!(result["next_step"].is_object(), "{result}");
+        assert!(result.get("error").is_none(), "{result}");
+    }
+
+    #[tokio::test]
+    async fn completions_receive_role_scoped_akort_tools_under_openai_safe_names() {
+        let rig = Rig::new();
+        let stop = || Script::Chunks(vec![delta("ok"), finish("stop"), done()]);
+        let (base, server) = serve(vec![stop(), stop()]).await;
+        let implementer = rig.launch(&base, "agent-lv-impl", "implementer", 4).await;
+        let reviewer = rig.launch(&base, "agent-lv-rev", "reviewer", 4).await;
+        for agent in [&implementer, &reviewer] {
+            agent
+                .adapter
+                .deliver_turn(&agent.launch, &turn(1, "list your tools"))
+                .await
+                .unwrap();
+            assert_eq!(
+                agent.recorder.settled("turn-1").await,
+                TurnOutcome::Completed
+            );
+        }
+        let requests = server.requests.lock().clone();
+        let implementer_tools = sent_tool_names(&requests[0].1);
+        let reviewer_tools = sent_tool_names(&requests[1].1);
+        for names in [&implementer_tools, &reviewer_tools] {
+            assert!(names.iter().all(|name| openai_safe(name)), "{names:?}");
+            let unique: std::collections::BTreeSet<_> = names.iter().collect();
+            assert_eq!(unique.len(), names.len(), "{names:?}");
+            for tool in [
+                "akort__stage_update",
+                "akort__lane_verify",
+                "akort__browser",
+            ] {
+                assert!(names.iter().any(|name| name == tool), "{tool} in {names:?}");
+            }
+        }
+        assert!(
+            reviewer_tools
+                .iter()
+                .any(|name| name == "akort__review_submit")
+        );
+        assert!(
+            !implementer_tools
+                .iter()
+                .any(|name| name == "akort__review_submit"),
+            "an implementer is never offered review_submit: {implementer_tools:?}"
+        );
+        assert!(
+            !implementer_tools
+                .iter()
+                .any(|name| name == "akort__spawn_lead")
+        );
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_streamed_tool_call_runs_on_the_real_gateway_and_its_result_is_sent_back() {
+        let rig = Rig::new();
+        let (base, server) = serve(vec![
+            Script::Chunks(call_plan_nodes("call_1")),
+            Script::Chunks(vec![
+                delta("all "),
+                delta("done"),
+                finish("stop"),
+                usage(30, 4),
+                done(),
+            ]),
+        ])
+        .await;
+        let agent = rig.launch(&base, "agent-lv-stream", "implementer", 4).await;
+        agent
+            .adapter
+            .deliver_turn(&agent.launch, &turn(1, "inspect the plan"))
+            .await
+            .unwrap();
+        assert_eq!(
+            agent.recorder.settled("turn-1").await,
+            TurnOutcome::Completed
+        );
+
+        let requests = server.requests.lock().clone();
+        assert_eq!(requests.len(), 2, "one model round trip per tool round");
+        let messages = requests[1].1["messages"].as_array().unwrap().clone();
+        assert_eq!(
+            messages[0],
+            json!({"role":"user","content":"inspect the plan"})
+        );
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(
+            messages[1]["tool_calls"][0]["function"]["name"],
+            "akort__plan_manage"
+        );
+        assert_gateway_result(&messages[2], "call_1");
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            sent_tool_names(&requests[1].1),
+            sent_tool_names(&requests[0].1)
+        );
+
+        let events = agent.recorder.events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::Tool(call) if call.name == "akort.plan_manage" && call.id == "call_1"
+            )),
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>(),
+            "all done"
+        );
+        assert_eq!(agent.recorder.settled_count("turn-1"), 1);
+        let usage = agent.recorder.usage.lock().clone();
+        let last = usage.last().expect("usage reported");
+        // Rounds report usage (10, 2) then (30, 4): context is what the model last saw, input tokens add up.
+        assert_eq!(
+            (last.context_tokens, last.cumulative_input_tokens),
+            (30 + 4, 10 + 30),
+            "context_tokens is the last round's prompt + completion, never prompts summed across rounds"
+        );
+
+        assert_eq!(
+            rig.gateway.session_count(),
+            1,
+            "one MCP session per agent session"
+        );
+        agent.adapter.terminate(&agent.launch).await.unwrap();
+        assert_eq!(
+            rig.gateway.session_count(),
+            0,
+            "terminate closes the MCP session"
+        );
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_non_streaming_tool_call_round_trips_through_the_gateway() {
+        let rig = Rig::new();
+        let (base, server) = serve(vec![
+            Script::Json(json!({
+                "model": "served-model",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_json",
+                            "type": "function",
+                            "function": {"name": "akort__plan_manage", "arguments": "{\"action\":\"list_nodes\"}"}
+                        }]
+                    }
+                }],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1}
+            })),
+            Script::Json(json!({
+                "model": "served-model",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "final answer"}
+                }],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 2}
+            })),
+        ])
+        .await;
+        let agent = rig.launch(&base, "agent-lv-json", "implementer", 4).await;
+        agent
+            .adapter
+            .deliver_turn(&agent.launch, &turn(1, "inspect the plan"))
+            .await
+            .unwrap();
+        assert_eq!(
+            agent.recorder.settled("turn-1").await,
+            TurnOutcome::Completed
+        );
+        let requests = server.requests.lock().clone();
+        assert_eq!(requests.len(), 2);
+        let messages = requests[1].1["messages"].as_array().unwrap().clone();
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call_json");
+        assert_gateway_result(&messages[2], "call_json");
+        assert!(
+            agent
+                .recorder
+                .events()
+                .contains(&Event::Text("final answer".into()))
+        );
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn unknown_tools_and_non_object_arguments_get_structured_error_results() {
+        let rig = Rig::new();
+        let (base, server) = serve(vec![
+            Script::Chunks(vec![
+                tool_chunk(json!([
+                    {"index":0,"id":"c_unknown","type":"function","function":{"name":"no_such_tool","arguments":"{}"}},
+                    {"index":1,"id":"c_args","type":"function","function":{"name":"akort__plan_manage","arguments":"[1]"}}
+                ])),
+                finish("tool_calls"),
+                done(),
+            ]),
+            Script::Chunks(vec![delta("noted"), finish("stop"), done()]),
+        ])
+        .await;
+        let agent = rig.launch(&base, "agent-lv-err", "implementer", 4).await;
+        agent
+            .adapter
+            .deliver_turn(&agent.launch, &turn(1, "try"))
+            .await
+            .unwrap();
+        assert_eq!(
+            agent.recorder.settled("turn-1").await,
+            TurnOutcome::Completed
+        );
+        let requests = server.requests.lock().clone();
+        let messages = requests[1].1["messages"].as_array().unwrap().clone();
+        for (message, id) in [(&messages[2], "c_unknown"), (&messages[3], "c_args")] {
+            assert_eq!(message["role"], "tool");
+            assert_eq!(message["tool_call_id"], id);
+            let result: Value =
+                serde_json::from_str(message["content"].as_str().unwrap()).expect("json error");
+            assert!(result["error"]["message"].is_string(), "{result}");
+        }
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_model_that_keeps_calling_tools_stops_at_the_round_cap() {
+        let rig = Rig::new();
+        let (base, server) = serve(vec![
+            Script::Chunks(call_plan_nodes("r1")),
+            Script::Chunks(call_plan_nodes("r2")),
+            Script::Chunks(call_plan_nodes("r3")),
+            Script::Chunks(call_plan_nodes("r4")),
+        ])
+        .await;
+        let agent = rig.launch(&base, "agent-lv-cap", "implementer", 2).await;
+        agent
+            .adapter
+            .deliver_turn(&agent.launch, &turn(1, "loop forever"))
+            .await
+            .unwrap();
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(20), agent.recorder.settled("turn-1"))
+                .await
+                .expect("a capped tool loop settles");
+        assert!(
+            matches!(&outcome, TurnOutcome::Failed(reason) if reason.contains("tool round")),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            server.requests.lock().len(),
+            3,
+            "the first POST plus two tool rounds"
+        );
+        assert_eq!(agent.recorder.settled_count("turn-1"), 1);
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_follow_up_round_settles_cancelled_once() {
+        let rig = Rig::new();
+        let (base, server) = serve(vec![
+            Script::Chunks(call_plan_nodes("c1")),
+            Script::Hang(vec![delta("partial")]),
+        ])
+        .await;
+        let agent = rig.launch(&base, "agent-lv-cancel", "implementer", 4).await;
+        let request = turn(1, "work");
+        agent
+            .adapter
+            .deliver_turn(&agent.launch, &request)
+            .await
+            .unwrap();
+        while server.requests.lock().len() < 2 {
+            tokio::time::timeout(Duration::from_secs(10), server.arrived.notified())
+                .await
+                .expect("follow-up round posted");
+        }
+        agent
+            .adapter
+            .cancel_turn(&agent.launch, &request.attempt)
+            .await
+            .unwrap();
+        assert_eq!(
+            agent.recorder.settled("turn-1").await,
+            TurnOutcome::Cancelled
+        );
+        assert_eq!(agent.recorder.settled_count("turn-1"), 1);
+        rig.stop().await;
+    }
+
+    /// A scripted agent MCP endpoint that can stall or fail one protocol step, logging `method session` per request.
+    #[derive(Default)]
+    struct FakeMcp {
+        log: Mutex<Vec<String>>,
+        stall: Mutex<Option<&'static str>>,
+        fail_once: Mutex<Option<&'static str>>,
+        sessions: Mutex<u32>,
+        arrived: Notify,
+    }
+
+    impl FakeMcp {
+        fn log(&self) -> Vec<String> {
+            self.log.lock().clone()
+        }
+
+        async fn reached(&self, method: &str) {
+            loop {
+                let notified = self.arrived.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.log().iter().any(|line| line.starts_with(method)) {
+                    return;
+                }
+                tokio::time::timeout(Duration::from_secs(10), notified)
+                    .await
+                    .unwrap_or_else(|_| panic!("{method} never reached the MCP endpoint"));
+            }
+        }
+    }
+
+    async fn fake_mcp(
+        State(mcp): State<Arc<FakeMcp>>,
+        method: axum::http::Method,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let session = headers
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("-")
+            .to_owned();
+        let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let rpc = match method {
+            axum::http::Method::DELETE => "DELETE".to_owned(),
+            _ => request["method"].as_str().unwrap_or_default().to_owned(),
+        };
+        mcp.log.lock().push(format!("{rpc} {session}"));
+        mcp.arrived.notify_waiters();
+        if *mcp.stall.lock() == Some(rpc.as_str()) {
+            std::future::pending::<()>().await;
+        }
+        if mcp.fail_once.lock().take_if(|step| *step == rpc).is_some() {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::empty())
+                .unwrap();
+        }
+        let mut response = Response::builder().header("content-type", "application/json");
+        let result = match rpc.as_str() {
+            "initialize" => {
+                let minted = {
+                    let mut sessions = mcp.sessions.lock();
+                    *sessions += 1;
+                    *sessions
+                };
+                response = response.header("mcp-session-id", format!("session-{minted}"));
+                json!({"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "fake"}})
+            }
+            "tools/list" => json!({"tools": [{
+                "name": "slow", "description": "never answers", "inputSchema": {"type": "object"}
+            }]}),
+            "tools/call" => json!({"content": [{"type": "text", "text": "ran"}]}),
+            _ => {
+                return Response::builder()
+                    .status(StatusCode::ACCEPTED)
+                    .body(Body::empty())
+                    .unwrap();
+            }
+        };
+        response
+            .body(Body::from(
+                json!({"jsonrpc": "2.0", "id": request["id"], "result": result}).to_string(),
+            ))
+            .unwrap()
+    }
+
+    struct FakeAgent {
+        adapter: LocalOpenAiV1,
+        recorder: Arc<Recorder>,
+        launch: SessionLaunch,
+        mcp: Arc<FakeMcp>,
+        socket: PathBuf,
+    }
+
+    impl Drop for FakeAgent {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+
+    /// An adapter bound to a `FakeMcp`; a 30 s request timeout makes any wait on it unmistakable.
+    async fn fake_agent(base: &str, mcp: FakeMcp) -> FakeAgent {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let socket = PathBuf::from(format!("/tmp/aklv-mcp-{}.sock", &id[20..]));
+        let mcp = Arc::new(mcp);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let app = Router::new()
+            .route("/mcp", axum::routing::any(fake_mcp))
+            .with_state(mcp.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let recorder = Arc::new(Recorder::default());
+        let adapter = LocalOpenAiV1::new(LocalV1Config {
+            max_tool_rounds: 4,
+            request_timeout: Duration::from_secs(30),
+            ..config(base)
+        })
+        .with_observer(recorder.clone());
+        let spec = LaunchSpec {
+            env: [
+                (ENV_MCP_SOCK.to_owned(), socket.display().to_string()),
+                (ENV_AGENT_TOKEN.to_owned(), "agent-token".to_owned()),
+            ]
+            .into(),
+            ..LaunchSpec::default()
+        };
+        let launch = adapter
+            .spawn(
+                &session_key(),
+                &spec,
+                &SessionBinding::fresh(Prepared::default()),
+            )
+            .await
+            .expect("spawn");
+        FakeAgent {
+            adapter,
+            recorder,
+            launch,
+            mcp,
+            socket,
+        }
+    }
+
+    fn call_slow() -> Vec<String> {
+        vec![
+            tool_chunk(json!([{
+                "index": 0, "id": "s1", "type": "function",
+                "function": {"name": "slow", "arguments": "{}"}
+            }])),
+            finish("tool_calls"),
+            usage(10, 2),
+            done(),
+        ]
+    }
+
+    const PROMPT: Duration = Duration::from_secs(2);
+
+    #[tokio::test]
+    async fn cancel_and_terminate_interrupt_a_stalled_tool_call() {
+        for terminate in [false, true] {
+            let (base, server) = serve(vec![Script::Chunks(call_slow())]).await;
+            let agent = fake_agent(
+                &base,
+                FakeMcp {
+                    stall: Mutex::new(Some("tools/call")),
+                    ..FakeMcp::default()
+                },
+            )
+            .await;
+            let request = turn(1, "run the slow tool");
+            agent
+                .adapter
+                .deliver_turn(&agent.launch, &request)
+                .await
+                .unwrap();
+            agent.mcp.reached("tools/call").await;
+            let stop = async {
+                match terminate {
+                    true => agent.adapter.terminate(&agent.launch).await.map(drop),
+                    false => {
+                        agent
+                            .adapter
+                            .cancel_turn(&agent.launch, &request.attempt)
+                            .await
+                    }
+                }
+            };
+            tokio::time::timeout(PROMPT, stop)
+                .await
+                .unwrap_or_else(|_| panic!("terminate={terminate}: stop waited on the tool call"))
+                .unwrap();
+            let outcome = tokio::time::timeout(PROMPT, agent.recorder.settled("turn-1"))
+                .await
+                .unwrap_or_else(|_| panic!("terminate={terminate}: the turn never settled"));
+            assert_eq!(outcome, TurnOutcome::Cancelled, "terminate={terminate}");
+            assert_eq!(agent.recorder.settled_count("turn-1"), 1);
+            assert_eq!(
+                server.requests.lock().len(),
+                1,
+                "a cancelled tool round is never posted back"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn terminate_interrupts_a_stalled_tool_listing_and_the_intent_stays_unsent() {
+        for step in ["initialize", "tools/list"] {
+            let (base, server) = serve(vec![]).await;
+            let agent = fake_agent(
+                &base,
+                FakeMcp {
+                    stall: Mutex::new(Some(step)),
+                    ..FakeMcp::default()
+                },
+            )
+            .await;
+            let request = turn(1, "list first");
+            let (delivered, terminated) =
+                tokio::join!(agent.adapter.deliver_turn(&agent.launch, &request), async {
+                    agent.mcp.reached(step).await;
+                    tokio::time::timeout(PROMPT, agent.adapter.terminate(&agent.launch)).await
+                });
+            terminated
+                .unwrap_or_else(|_| panic!("{step}: terminate waited on the stalled listing"))
+                .unwrap();
+            assert!(
+                matches!(delivered, Err(PoolError::TurnRejected(_))),
+                "{step}: {delivered:?}"
+            );
+            assert!(server.requests.lock().is_empty(), "{step}: nothing posted");
+            assert_eq!(agent.recorder.settled_count("turn-1"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_handshake_step_restarts_the_mcp_session_on_the_next_delivery() {
+        for step in ["notifications/initialized", "tools/list"] {
+            let (base, server) = serve(vec![Script::Chunks(vec![
+                delta("ok"),
+                finish("stop"),
+                usage(3, 1),
+                done(),
+            ])])
+            .await;
+            let agent = fake_agent(
+                &base,
+                FakeMcp {
+                    fail_once: Mutex::new(Some(step)),
+                    ..FakeMcp::default()
+                },
+            )
+            .await;
+            let request = turn(1, "hello");
+            let failed = agent.adapter.deliver_turn(&agent.launch, &request).await;
+            assert!(
+                matches!(&failed, Err(PoolError::Launch(reason)) if reason.contains("MCP tools unavailable")),
+                "{step}: {failed:?}"
+            );
+            assert!(server.requests.lock().is_empty(), "{step}: nothing posted");
+            assert!(
+                matches!(
+                    agent
+                        .adapter
+                        .reconcile_turn(&agent.launch, &request.attempt.intent_key)
+                        .await,
+                    TurnReconcile::NotExecuted
+                ),
+                "{step}: a failed listing is provably unsent, never uncertain"
+            );
+
+            agent
+                .adapter
+                .deliver_turn(&agent.launch, &request)
+                .await
+                .unwrap_or_else(|err| panic!("{step}: the retry stayed wedged: {err:?}"));
+            assert_eq!(
+                tokio::time::timeout(PROMPT, agent.recorder.settled("turn-1"))
+                    .await
+                    .expect("settled"),
+                TurnOutcome::Completed
+            );
+            let first: &[&str] = match step {
+                "tools/list" => &[
+                    "initialize -",
+                    "notifications/initialized session-1",
+                    "tools/list session-1",
+                ],
+                _ => &["initialize -", "notifications/initialized session-1"],
+            };
+            let retry = [
+                "DELETE session-1",
+                "initialize -",
+                "notifications/initialized session-2",
+                "tools/list session-2",
+            ];
+            assert_eq!(
+                agent.mcp.log(),
+                [first, &retry[..]].concat(),
+                "{step}: the retry closes the half-open session and re-runs the whole handshake"
+            );
+        }
     }
 }

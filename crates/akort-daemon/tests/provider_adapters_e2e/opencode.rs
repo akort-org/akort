@@ -24,7 +24,7 @@ use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use base64::Engine;
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -72,6 +72,10 @@ struct HostState {
     deliver_on_inbox_drop: bool,
     /// Holds one chosen request until the test releases it.
     gate: Option<Gate>,
+    /// Every MCP server registration: server name, `location` directory and config.
+    mcp: Vec<(String, String, Value)>,
+    /// What each `CALL_MCP:` turn's exchange with the registered `akort` server returned.
+    mcp_results: Vec<Value>,
 }
 
 /// Lets `skip` matching requests through, then announces the next on `entered` and answers it only after `release`.
@@ -402,8 +406,119 @@ async fn prompt(
             json!({ "sessionID": id, "inboxID": message_id }),
         );
     }
+    if let Some(call) = text.strip_prefix("CALL_MCP:") {
+        tokio::spawn(run_mcp_turn(host.clone(), id.clone(), call.to_owned()));
+    }
     host.changed.notify_waiters();
     ok(item)
+}
+
+/// Runs the session directory's registered `akort` server the way opencode would, then ends the execution.
+async fn run_mcp_turn(host: Host, session: String, call: String) {
+    let config = {
+        let state = host.state.lock();
+        let directory = state.sessions[&session]["location"]["directory"].clone();
+        state
+            .mcp
+            .iter()
+            .rev()
+            .find(|(name, location, _)| name == "akort" && directory == location.as_str())
+            .map(|(_, _, config)| config.clone())
+    };
+    let (tool, arguments) = call.split_once(':').expect("CALL_MCP:<tool>:<json>");
+    let result = match config {
+        Some(config) => mcp_exchange(&config, tool, serde_json::from_str(arguments).unwrap()).await,
+        None => json!({ "error": "no akort server registered for the session's directory" }),
+    };
+    host.state.lock().mcp_results.push(result);
+    host.finish(&session, "succeeded", None);
+}
+
+/// `initialize`, `tools/list` and one `tools/call` against a local MCP server config, as an MCP client.
+async fn mcp_exchange(config: &Value, tool: &str, arguments: Value) -> Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let command: Vec<String> = serde_json::from_value(config["command"].clone()).unwrap();
+    let environment: BTreeMap<String, String> =
+        serde_json::from_value(config["environment"].clone()).unwrap_or_default();
+    let mut child = tokio::process::Command::new(&command[0])
+        .args(&command[1..])
+        .envs(&environment)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn the registered MCP server");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let exchange = async {
+        let mut results = Vec::new();
+        let requests = [
+            (
+                Some(1),
+                "initialize",
+                json!({ "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "mock-opencode", "version": "0" } }),
+            ),
+            (None, "notifications/initialized", json!({})),
+            (Some(2), "tools/list", json!({})),
+            (
+                Some(3),
+                "tools/call",
+                json!({ "name": tool, "arguments": arguments }),
+            ),
+        ];
+        for (id, method, params) in requests {
+            let mut message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+            if let Some(id) = id {
+                message["id"] = json!(id);
+            }
+            stdin.write_all(format!("{message}\n").as_bytes()).await?;
+            stdin.flush().await?;
+            let Some(id) = id else { continue };
+            loop {
+                let line = lines
+                    .next_line()
+                    .await?
+                    .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+                let reply: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                if reply["id"] == id {
+                    results.push(reply);
+                    break;
+                }
+            }
+        }
+        std::io::Result::Ok(results)
+    };
+    match tokio::time::timeout(WAIT * 2, exchange).await {
+        Ok(Ok(results)) => {
+            let tools: Vec<Value> = results[1]["result"]["tools"]
+                .as_array()
+                .map(|tools| tools.iter().map(|tool| tool["name"].clone()).collect())
+                .unwrap_or_default();
+            json!({ "init": results[0], "tools": tools, "call": results[2] })
+        }
+        Ok(Err(error)) => json!({ "error": error.to_string() }),
+        Err(_) => json!({ "error": "MCP exchange timed out" }),
+    }
+}
+
+async fn put_mcp(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(server): UrlPath<String>,
+    Query(query): Query<BTreeMap<String, String>>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let location = query.get("location").cloned().unwrap_or_default();
+    host.state
+        .lock()
+        .mcp
+        .push((server, location, body["config"].clone()));
+    host.changed.notify_waiters();
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn interrupt(
@@ -661,6 +776,7 @@ impl ServeBackend for MockBackend {
                 .route("/api/session/{id}/message", get(list_messages))
                 .route("/api/session/{id}/message/{message}", get(get_message))
                 .route("/api/event", get(events))
+                .route("/api/experimental/mcp/{server}", put(put_mcp))
                 .with_state(host.clone());
             let mut dead = host.dead.subscribe();
             tokio::spawn(async move {
@@ -2115,5 +2231,745 @@ async fn a_stream_lost_at_any_point_of_adoption_discards_the_turn_silently() {
         });
         assert!(!heard_of_a, "{kind} {skip}: {:?}", recorder.seen.lock());
         assert!(recorder.attempt_usage.lock().is_empty());
+    }
+}
+
+/// A real daemon, MCP gateway and per-agent `mcp.sock` behind the opencode adapter, with the real `akort-mcp-bridge`.
+#[cfg(target_os = "linux")]
+mod mcp {
+    use std::process::Stdio;
+    use std::sync::OnceLock;
+
+    use akort_daemon::clock::ManualClock;
+    use akort_daemon::containment::{
+        ContainmentPolicy, ENV_AGENT_TOKEN, probe_containment_available,
+    };
+    use akort_daemon::fixture::{at, ids};
+    use akort_daemon::harness::adapters::claude::McpBridge;
+    use akort_daemon::harness::agent_sockets::{
+        AgentSockets, WithAgentSockets, agent_mcp_endpoint,
+    };
+    use akort_daemon::mcp::auth::next_pin_generation;
+    use akort_daemon::mcp::{ExternalMcpPool, McpGateway, McpTokenAuthority, MintTokenSpec};
+    use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+
+    use super::*;
+
+    const AGENT: &str = "agent-oc-mcp";
+    const ROLE: &str = "reviewer";
+    const ROLE_TOOLS: [&str; 4] = [
+        "akort.stage_update",
+        "akort.review_submit",
+        "akort.lane_verify",
+        "akort.browser",
+    ];
+
+    /// `AKORT_MCP_BRIDGE_BIN` wins; otherwise the executable path comes from cargo's own build artifact.
+    fn bridge_binary() -> PathBuf {
+        static BRIDGE: OnceLock<PathBuf> = OnceLock::new();
+        BRIDGE
+            .get_or_init(|| {
+                if let Some(path) = std::env::var_os("AKORT_MCP_BRIDGE_BIN") {
+                    return std::fs::canonicalize(path).expect("AKORT_MCP_BRIDGE_BIN is a file");
+                }
+                let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+                let output = std::process::Command::new(cargo)
+                    .args(["build", "-p", "akort-mcp-bridge", "--message-format=json"])
+                    .stderr(Stdio::inherit())
+                    .output()
+                    .expect("run cargo build for akort-mcp-bridge");
+                assert!(
+                    output.status.success(),
+                    "cargo build -p akort-mcp-bridge failed"
+                );
+                let built = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .filter(|msg| msg["reason"] == "compiler-artifact")
+                    .filter(|msg| msg["target"]["name"] == "akort-mcp-bridge")
+                    .filter_map(|msg| msg["executable"].as_str().map(PathBuf::from))
+                    .next_back()
+                    .expect("cargo reported no akort-mcp-bridge executable");
+                std::fs::canonicalize(built).unwrap()
+            })
+            .clone()
+    }
+
+    fn fake_opencode() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/provider_adapters_e2e/fixtures/opencode/fake-opencode.py")
+    }
+
+    fn bridge() -> McpBridge {
+        McpBridge {
+            command: bridge_binary().display().to_string(),
+            args: vec!["stdio".into()],
+        }
+    }
+
+    async fn ensure_agent(daemon: &AkortDaemon, agent_id: &str) -> u64 {
+        let agent_id = agent_id.to_owned();
+        daemon
+            .host(move |tx| {
+                tx.remove::<v1::Pin>(&agent_id);
+                let generation = next_pin_generation(tx, &agent_id, 1)?;
+                tx.put(v1::Pin {
+                    r#ref: Some(tx.make_ref("pins", &agent_id, generation)),
+                    agent_id: agent_id.clone(),
+                    generation,
+                    ..Default::default()
+                });
+                tx.put(v1::Agent {
+                    r#ref: Some(tx.make_ref("agents", &agent_id, 0)),
+                    parent_id: None,
+                    thread_id: format!("thread-{agent_id}"),
+                    title: agent_id.clone(),
+                    role_key: ROLE.into(),
+                    state: Some(v1::AgentState::Running as i32),
+                    overlay: None,
+                    pin_ref: None,
+                    stage_ref: None,
+                    child_count: 0,
+                    wave_id: None,
+                    execution_environment_id: ids::ENV_LOCAL.into(),
+                });
+                tx.internal().agents.insert(
+                    agent_id.clone(),
+                    akort_daemon::state::AgentMeta {
+                        mission_id: ids::MISSION_LIVE.to_owned(),
+                        turn_id: format!("turn-{agent_id}"),
+                        ..Default::default()
+                    },
+                );
+                Ok(generation)
+            })
+            .await
+            .expect("host")
+            .expect("insert agent")
+    }
+
+    /// A short root, so `control.sock` and `mcp.sock` paths fit `sun_path`.
+    struct Rig {
+        root: PathBuf,
+        daemon: Arc<AkortDaemon>,
+        sockets: Arc<AgentSockets>,
+        bearer: String,
+    }
+
+    impl Rig {
+        async fn new() -> Self {
+            let id = uuid::Uuid::now_v7().simple().to_string();
+            let root = PathBuf::from(format!("/tmp/aoc-{}", &id[id.len() - 10..]));
+            std::fs::create_dir_all(root.join("state")).unwrap();
+            std::fs::create_dir_all(root.join("ws")).unwrap();
+            let root = std::fs::canonicalize(root).unwrap();
+            let daemon = AkortDaemon::open(
+                DaemonConfig::new(root.join("state"))
+                    .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                    .with_atlas_seed(),
+            )
+            .expect("open daemon");
+            let gateway = McpGateway::new(
+                daemon.clone(),
+                McpTokenAuthority::new().expect("authority"),
+                ExternalMcpPool::new(),
+            );
+            let pin_generation = ensure_agent(&daemon, AGENT).await;
+            let owner_epoch = daemon.read(|s| {
+                s.internal
+                    .missions
+                    .get(ids::MISSION_LIVE)
+                    .expect("mission")
+                    .owner_epoch
+            });
+            let bearer = gateway
+                .authority()
+                .mint_agent_token(
+                    gateway.daemon(),
+                    MintTokenSpec {
+                        agent_id: AGENT.into(),
+                        role_key: ROLE.into(),
+                        mission_id: ids::MISSION_LIVE.into(),
+                        owner_epoch,
+                        pin_generation,
+                    },
+                )
+                .await
+                .expect("mint")
+                .bearer()
+                .to_owned();
+            let sockets = AgentSockets::new(root.join("state"), gateway, None);
+            Self {
+                root,
+                daemon,
+                sockets,
+                bearer,
+            }
+        }
+
+        fn state(&self) -> PathBuf {
+            self.root.join("state")
+        }
+
+        fn workspace(&self) -> PathBuf {
+            self.root.join("ws")
+        }
+
+        fn spec(&self, bearer: Option<&str>) -> LaunchSpec {
+            LaunchSpec {
+                cwd: self.workspace(),
+                env: bearer
+                    .map(|bearer| (ENV_AGENT_TOKEN.to_owned(), bearer.to_owned()))
+                    .into_iter()
+                    .collect(),
+                ..LaunchSpec::default()
+            }
+        }
+
+        fn config(&self, mcp_bridge: Option<McpBridge>) -> OpenCodeConfig {
+            OpenCodeConfig {
+                state_dir: self.state().join("opencode"),
+                request_timeout: Duration::from_secs(10),
+                startup_timeout: Duration::from_secs(20),
+                mcp_bridge,
+                ..OpenCodeConfig::default()
+            }
+        }
+
+        /// The `akort` server config a launch must register: the bridge on this agent's own `mcp.sock`, with its bearer.
+        fn registered_server(&self) -> Value {
+            let endpoint = agent_mcp_endpoint(&self.state(), AGENT).unwrap();
+            json!({
+                "type": "local",
+                "command": [bridge_binary().display().to_string(), "stdio", endpoint],
+                "environment": { (ENV_AGENT_TOKEN): self.bearer },
+                "enabled": true,
+            })
+        }
+
+        async fn finish(self) {
+            self.sockets.shutdown().await;
+            self.daemon.shutdown();
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn assert_working_exchange(result: &Value) {
+        assert!(
+            result.get("error").is_none(),
+            "MCP exchange failed: {result}"
+        );
+        assert_eq!(result["init"]["result"]["serverInfo"]["name"], "akortd");
+        let tools: Vec<&str> = result["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for tool in ROLE_TOOLS {
+            assert!(tools.contains(&tool), "{tool} missing from {tools:?}");
+        }
+        assert!(
+            result["call"].get("error").is_none() && result["call"]["result"]["content"].is_array(),
+            "tools/call through the bridge did not execute: {}",
+            result["call"]
+        );
+    }
+
+    const CALL_DOCS: &str = r#"CALL_MCP:akort.docs:{"action":"index"}"#;
+
+    async fn call_through_bridge(
+        adapter: &WithAgentSockets,
+        host: &MockHost,
+        recorder: &Recorder,
+        launch: &SessionLaunch,
+        intent: &str,
+    ) {
+        let before = host.state.lock().mcp_results.len();
+        adapter
+            .deliver_turn(launch, &turn(intent, intent, CALL_DOCS))
+            .await
+            .unwrap();
+        assert_eq!(recorder.settled(intent).await, TurnOutcome::Completed);
+        let results = host.state.lock().mcp_results.clone();
+        assert_eq!(results.len(), before + 1);
+        assert_working_exchange(&results[before]);
+    }
+
+    #[tokio::test]
+    async fn spawn_and_resume_register_a_working_akort_bridge_on_the_agents_socket() {
+        let rig = Rig::new().await;
+        let world = Arc::new(World::default());
+        let recorder = Arc::new(Recorder::default());
+        let inner = OpenCodeServe::with_backend(
+            rig.config(Some(bridge())),
+            Arc::new(MockBackend(world.clone())),
+        )
+        .with_observer(recorder.clone());
+        let adapter = WithAgentSockets::new(Arc::new(inner), rig.sockets.clone());
+        let (k, spec) = (key(AGENT), rig.spec(Some(&rig.bearer)));
+        let location = rig.workspace().display().to_string();
+
+        let binding = SessionBinding::fresh(adapter.prepare(&k, &spec).await.unwrap());
+        let first = adapter.spawn(&k, &spec, &binding).await.unwrap();
+        let host = world.only_host();
+        assert_eq!(
+            host.state.lock().mcp,
+            vec![(
+                "akort".to_owned(),
+                location.clone(),
+                rig.registered_server()
+            )]
+        );
+        call_through_bridge(&adapter, &host, &recorder, &first, "via-spawn").await;
+
+        assert_eq!(
+            adapter.terminate(&first).await,
+            Ok(TerminateOutcome::NotRunning)
+        );
+        let binding = SessionBinding {
+            session_gen: 2,
+            resume_attempt_id: "attempt-2".into(),
+            ..SessionBinding::fresh(adapter.prepare(&k, &spec).await.unwrap())
+        };
+        let resumed = adapter
+            .resume(&k, &spec, &first.external_session_id, &binding)
+            .await
+            .unwrap();
+        assert_eq!(resumed.external_session_id, first.external_session_id);
+        assert_eq!(
+            host.state.lock().mcp,
+            vec![
+                (
+                    "akort".to_owned(),
+                    location.clone(),
+                    rig.registered_server()
+                ),
+                ("akort".to_owned(), location, rig.registered_server()),
+            ]
+        );
+        call_through_bridge(&adapter, &host, &recorder, &resumed, "via-resume").await;
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_bridged_launch_without_its_bearer_or_endpoint_is_refused_before_any_session() {
+        let rig = Rig::new().await;
+        let world = Arc::new(World::default());
+        let recorder = Arc::new(Recorder::default());
+        let inner = Arc::new(
+            OpenCodeServe::with_backend(
+                rig.config(Some(bridge())),
+                Arc::new(MockBackend(world.clone())),
+            )
+            .with_observer(recorder.clone()),
+        );
+        let adapter = WithAgentSockets::new(inner.clone(), rig.sockets.clone());
+        let k = key(AGENT);
+        let good = rig.spec(Some(&rig.bearer));
+        let binding = SessionBinding::fresh(adapter.prepare(&k, &good).await.unwrap());
+        for spec in [rig.spec(None), rig.spec(Some(""))] {
+            let refused = adapter.spawn(&k, &spec, &binding).await;
+            assert!(
+                matches!(&refused, Err(PoolError::LaunchRefused(m)) if m.contains(ENV_AGENT_TOKEN)),
+                "{refused:?}"
+            );
+            let refused = adapter.resume(&k, &spec, "ses_any", &binding).await;
+            assert!(
+                matches!(&refused, Err(PoolError::LaunchRefused(m)) if m.contains(ENV_AGENT_TOKEN)),
+                "{refused:?}"
+            );
+        }
+        let unresolvable = key("..");
+        let binding = SessionBinding::fresh(inner.prepare(&unresolvable, &good).await.unwrap());
+        let refused = inner.spawn(&unresolvable, &good, &binding).await;
+        assert!(
+            matches!(&refused, Err(PoolError::LaunchRefused(m)) if m.contains("MCP endpoint")),
+            "{refused:?}"
+        );
+        let host = world.only_host();
+        assert!(host.state.lock().mcp.is_empty());
+        assert!(host.state.lock().sessions.is_empty());
+
+        let unbridged =
+            OpenCodeServe::with_backend(rig.config(None), Arc::new(MockBackend(world.clone())));
+        let other = Fixture::new();
+        let (_, launch) = open(&unbridged, &other, "agent-plain", "ws-a").await;
+        assert!(!launch.external_session_id.is_empty());
+        let hosts: Vec<Host> = world.hosts.lock().values().cloned().collect();
+        assert!(hosts.iter().all(|host| host.state.lock().mcp.is_empty()));
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_contained_host_fails_closed_without_bubblewrap() {
+        let rig = Rig::new().await;
+        let adapter = OpenCodeServe::new(
+            Arc::new(ProcfsHost),
+            OpenCodeConfig {
+                binary: fake_opencode(),
+                containment: ContainmentPolicy::new().with_bwrap_binary("/nonexistent/bwrap"),
+                ..rig.config(None)
+            },
+        );
+        let refused = adapter.prepare(&key(AGENT), &rig.spec(None)).await;
+        assert!(
+            matches!(&refused, Err(PoolError::LaunchRefused(m)) if m.contains("bwrap")),
+            "{refused:?}"
+        );
+        assert!(
+            !rig.workspace().join(".fake-opencode.jsonl").exists(),
+            "opencode ran uncontained"
+        );
+        rig.finish().await;
+    }
+
+    fn fake_log(rig: &Rig) -> Vec<Value> {
+        std::fs::read_to_string(rig.workspace().join(".fake-opencode.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_contained_host_serves_sessions_and_the_agents_mcp_over_its_control_socket() {
+        let rig = Rig::new().await;
+        let contained = probe_containment_available(&ContainmentPolicy::new()).is_ok();
+        eprintln!(
+            "opencode containment mode: {}",
+            if contained {
+                "bwrap + ingress-exec"
+            } else {
+                "uncontained override"
+            }
+        );
+        let recorder = Arc::new(Recorder::default());
+        let inner = Arc::new(
+            OpenCodeServe::new(
+                Arc::new(ProcfsHost),
+                OpenCodeConfig {
+                    binary: fake_opencode(),
+                    containment: ContainmentPolicy::new()
+                        .with_allow_uncontained_local_workers(!contained),
+                    bridge_path: Some(bridge_binary()),
+                    env: [(
+                        "FAKE_PROBE_PATH".to_owned(),
+                        rig.state().join("session.token").display().to_string(),
+                    )]
+                    .into(),
+                    ..rig.config(Some(bridge()))
+                },
+            )
+            .with_observer(recorder.clone()),
+        );
+        let adapter = WithAgentSockets::new(inner.clone(), rig.sockets.clone());
+        let (k, spec) = (key(AGENT), rig.spec(Some(&rig.bearer)));
+
+        let prepared = adapter.prepare(&k, &spec).await.unwrap();
+        let uri = prepared.control_channel_uri.clone().unwrap();
+        assert!(
+            uri.starts_with(if contained {
+                "unix:///"
+            } else {
+                "http://127.0.0.1:"
+            }),
+            "{uri}"
+        );
+        let binding = SessionBinding::fresh(prepared);
+        let launch = adapter.spawn(&k, &spec, &binding).await.unwrap();
+        adapter
+            .deliver_turn(&launch, &turn("contained", "contained", CALL_DOCS))
+            .await
+            .unwrap();
+        assert_eq!(recorder.settled("contained").await, TurnOutcome::Completed);
+        assert_eq!(recorder.text_of("contained"), "done");
+        assert_eq!(
+            adapter.terminate(&launch).await,
+            Ok(TerminateOutcome::NotRunning)
+        );
+
+        let log = fake_log(&rig);
+        let started = log
+            .iter()
+            .find(|entry| entry["started"] == true)
+            .expect("host started");
+        let mut host_server = rig.registered_server();
+        host_server.as_object_mut().unwrap().remove("environment");
+        assert_eq!(started["config"]["mcp"]["akort"], host_server);
+        assert_eq!(
+            started["env_has_agent_token"], false,
+            "the bearer reached the host env"
+        );
+        assert_eq!(started["password_in_env"], true);
+        assert_eq!(
+            started["probe_visible"], !contained,
+            "session.token visibility"
+        );
+        let put = log
+            .iter()
+            .find(|entry| entry.get("mcp_put").is_some())
+            .expect("registration");
+        assert_eq!(put["config"], rig.registered_server());
+        assert_eq!(put["location"], rig.workspace().display().to_string());
+        let result = log
+            .iter()
+            .find_map(|entry| entry.get("mcp_result"))
+            .expect("the host ran no MCP exchange");
+        assert_working_exchange(result);
+
+        let slot = format!("acct\u{0}{AGENT}");
+        assert_eq!(inner.supervisor().remove(&slot).await, Ok(true));
+        rig.finish().await;
+    }
+
+    fn uncontained(rig: &Rig, binary: PathBuf) -> OpenCodeConfig {
+        OpenCodeConfig {
+            binary,
+            containment: ContainmentPolicy::new()
+                .with_bwrap_binary("/nonexistent/bwrap")
+                .with_allow_uncontained_local_workers(true),
+            ..rig.config(None)
+        }
+    }
+
+    fn files_under(root: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return Vec::new();
+        };
+        entries
+            .map(|entry| entry.unwrap().path())
+            .flat_map(|path| match path.is_dir() {
+                true => files_under(&path),
+                false => vec![path],
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_uncontained_host_reattaches_only_for_its_own_agent_and_account() {
+        let rig = Rig::new().await;
+        let config = uncontained(&rig, fake_opencode());
+        let recorder = Arc::new(Recorder::default());
+        let first = OpenCodeServe::new(Arc::new(ProcfsHost), config.clone())
+            .with_observer(recorder.clone());
+        let (k, spec) = (key(AGENT), rig.spec(None));
+        let prepared = first.prepare(&k, &spec).await.unwrap();
+        let uri = prepared.control_channel_uri.clone().unwrap();
+        assert!(uri.starts_with("http://127.0.0.1:"), "{uri}");
+        let binding = SessionBinding::fresh(prepared);
+        let launch = first.spawn(&k, &spec, &binding).await.unwrap();
+        first
+            .deliver_turn(&launch, &turn("before", "before", "hello"))
+            .await
+            .unwrap();
+        assert_eq!(recorder.settled("before").await, TurnOutcome::Completed);
+        assert!(
+            !rig.state()
+                .join("agent-home")
+                .join(AGENT)
+                .join("oc")
+                .exists(),
+            "an uncontained host made a sandbox socket dir"
+        );
+        drop(first);
+
+        let fresh = OpenCodeServe::new(Arc::new(ProcfsHost), config.clone())
+            .with_observer(recorder.clone());
+        let other_account = SessionKey {
+            account_key: "other-acct".into(),
+            ..key(AGENT)
+        };
+        for foreign in [key("agent-other"), other_account] {
+            assert!(
+                matches!(
+                    fresh.reattach(&foreign, &binding).await,
+                    Err(ReattachRefused::Mismatch)
+                ),
+                "reattached for {foreign:?}"
+            );
+        }
+        let reattached = fresh.reattach(&k, &binding).await.unwrap();
+        assert_eq!(reattached.launch, launch);
+        fresh
+            .deliver_turn(&reattached.launch, &turn("after", "after", "hello"))
+            .await
+            .unwrap();
+        assert_eq!(recorder.settled("after").await, TurnOutcome::Completed);
+
+        let slot = format!("acct\u{0}{AGENT}");
+        assert_eq!(fresh.supervisor().remove(&slot).await, Ok(true));
+        assert!(files_under(&rig.state().join("opencode")).is_empty());
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_host_that_never_gets_ready_is_stopped_not_orphaned() {
+        let rig = Rig::new().await;
+        let hang = rig.root.join("hang-opencode");
+        std::fs::write(
+            &hang,
+            "#!/bin/sh\necho $$ > \"$(pwd)/.hang.pid\"\nexec /bin/sleep 300\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hang, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let adapter = OpenCodeServe::new(
+            Arc::new(ProcfsHost),
+            OpenCodeConfig {
+                startup_timeout: Duration::from_secs(1),
+                ..uncontained(&rig, hang)
+            },
+        );
+        let refused = adapter.prepare(&key(AGENT), &rig.spec(None)).await;
+        assert!(
+            matches!(&refused, Err(PoolError::Launch(m)) if m.contains("not ready")),
+            "{refused:?}"
+        );
+        let pid = std::fs::read_to_string(rig.workspace().join(".hang.pid")).unwrap();
+        let state = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+            .ok()
+            .and_then(|stat| stat.rsplit_once(')')?.1.trim_start().chars().next());
+        assert!(
+            matches!(state, None | Some('Z')),
+            "opencode serve {} outlived its failed startup in state {state:?}",
+            pid.trim()
+        );
+        assert!(files_under(&rig.state().join("opencode")).is_empty());
+        rig.finish().await;
+    }
+
+    const SANDBOX_PROBE: &str = r#"    home = os.environ["FAKE_HOME_OC"]
+    log({
+        "sandbox_probe": True,
+        "oc_files": sorted(os.path.relpath(os.path.join(d, f), home) for d, _, fs in os.walk(home) for f in fs),
+        "private_visible": os.path.exists(os.environ["FAKE_PRIVATE_DIR"]),
+        "fd9_open": os.path.exists("/proc/self/fd/9"),
+    })
+"#;
+
+    #[tokio::test]
+    async fn a_sandboxed_host_sees_only_its_control_socket_and_never_its_password_file() {
+        let rig = Rig::new().await;
+        if probe_containment_available(&ContainmentPolicy::new()).is_err() {
+            eprintln!("skipping: bubblewrap is unavailable");
+            return rig.finish().await;
+        }
+        let serve_line = "    ThreadingHTTPServer((\"127.0.0.1\", port), Handler).serve_forever()";
+        let source = std::fs::read_to_string(fake_opencode()).unwrap();
+        assert!(source.contains(serve_line));
+        let probe = rig.root.join("probe-opencode.py");
+        std::fs::write(
+            &probe,
+            source.replace(serve_line, &format!("{SANDBOX_PROBE}{serve_line}")),
+        )
+        .unwrap();
+        std::fs::set_permissions(&probe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let private = rig.state().join("opencode");
+        let homes = rig.state().join("agent-home");
+        let recorder = Arc::new(Recorder::default());
+        let adapter = OpenCodeServe::new(
+            Arc::new(ProcfsHost),
+            OpenCodeConfig {
+                binary: probe,
+                bridge_path: Some(bridge_binary()),
+                env: [
+                    (
+                        "FAKE_HOME_OC".to_owned(),
+                        homes.join(AGENT).join("oc").display().to_string(),
+                    ),
+                    ("FAKE_PRIVATE_DIR".to_owned(), private.display().to_string()),
+                    (
+                        "FAKE_PROBE_PATH".to_owned(),
+                        rig.state().join("session.token").display().to_string(),
+                    ),
+                ]
+                .into(),
+                ..rig.config(None)
+            },
+        )
+        .with_observer(recorder.clone());
+        let (k, spec) = (key(AGENT), rig.spec(None));
+        let prepared = adapter.prepare(&k, &spec).await.unwrap();
+        let uri = prepared.control_channel_uri.clone().unwrap();
+        let (sock, instance_id) = uri
+            .strip_prefix("unix://")
+            .and_then(|uri| uri.rsplit_once('#'))
+            .expect("a contained host answers on a control socket");
+        let launch = adapter
+            .spawn(&k, &spec, &SessionBinding::fresh(prepared))
+            .await
+            .unwrap();
+        adapter
+            .deliver_turn(&launch, &turn("probe", "probe", "hello"))
+            .await
+            .unwrap();
+        assert_eq!(recorder.settled("probe").await, TurnOutcome::Completed);
+
+        let log = fake_log(&rig);
+        let started = log.iter().find(|e| e["started"] == true).unwrap();
+        assert_eq!(started["password_in_env"], true);
+        assert_eq!(started["probe_visible"], false, "session.token is visible");
+        let seen = log.iter().find(|e| e["sandbox_probe"] == true).unwrap();
+        assert_eq!(
+            seen["private_visible"], false,
+            "the private state dir is visible"
+        );
+        assert_eq!(
+            seen["fd9_open"], false,
+            "the password pipe reached opencode"
+        );
+        let oc_files: Vec<&str> = seen["oc_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(oc_files.len(), 1, "{oc_files:?}");
+        assert!(oc_files[0].ends_with("/control.sock"), "{oc_files:?}");
+
+        let socket_dir = Path::new(sock).parent().unwrap().to_path_buf();
+        assert!(socket_dir.starts_with(homes.join(AGENT)));
+        assert_eq!(files_under(&socket_dir), vec![PathBuf::from(sock)]);
+        let instance = private.join(instance_id);
+        for name in ["password", "host.json", "bindings.json", "serve.log"] {
+            assert!(instance.join(name).is_file(), "{name} missing");
+            assert!(
+                files_under(&homes).iter().all(|f| !f.ends_with(name)),
+                "{name} is in a sandbox-mountable agent home"
+            );
+        }
+        let password = std::fs::read_to_string(instance.join("password")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(instance.join("password"))
+                .unwrap()
+                .permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(instance.join("host.json")).unwrap()).unwrap();
+        assert_eq!(record["agent_id"], AGENT);
+        assert_eq!(record["account_key"], "acct");
+        let launcher = record["launcher"]["pid"].as_u64().unwrap();
+        let argv = std::fs::read(format!("/proc/{launcher}/cmdline")).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&argv).contains(password.trim()),
+            "the password is on the launcher's argv"
+        );
+
+        let slot = format!("acct\u{0}{AGENT}");
+        assert_eq!(adapter.supervisor().remove(&slot).await, Ok(true));
+        assert!(
+            !instance.exists(),
+            "the private instance dir outlived its host"
+        );
+        assert!(!socket_dir.exists(), "the socket dir outlived its host");
+        rig.finish().await;
     }
 }

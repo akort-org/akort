@@ -166,8 +166,8 @@ async fn boot_then_mode2<T>(
     start(daemon, config).map_err(|error| format!("cannot start Mode 2: {error}"))
 }
 
-/// Leaves adapters unwrapped: per-agent Unix domain sockets require Unix, and wrapping would fail every prepare (including `local-v1`).
-#[cfg(not(unix))]
+/// Leaves adapters unwrapped: per-agent sockets need Unix sockets or Windows named pipes, and wrapping would fail every prepare (including `local-v1`).
+#[cfg(not(any(unix, windows)))]
 fn wrap_adapters_with_agent_sockets(
     adapters: akort_daemon::harness::pool::AdapterRegistry,
     agent_sockets: &Arc<akort_daemon::harness::agent_sockets::AgentSockets>,
@@ -177,7 +177,7 @@ fn wrap_adapters_with_agent_sockets(
 }
 
 /// Wraps every registered adapter so its `prepare` ensures the agent's `mcp.sock` and egress proxy before any spawn or resume.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn wrap_adapters_with_agent_sockets(
     adapters: akort_daemon::harness::pool::AdapterRegistry,
     agent_sockets: &Arc<akort_daemon::harness::agent_sockets::AgentSockets>,
@@ -560,20 +560,34 @@ fn windows_component_refusal(component: &str) -> Option<&'static str> {
 fn adapter_configs(args: &Args) -> Result<AdapterConfigs, String> {
     let state_dir = &args.state_dir;
     let mut configs = AdapterConfigs::default();
-    configs.claude.state_dir = Some(state_dir.clone());
-    configs.claude.mcp_bridge = args.mcp_bridge.clone();
-    configs.claude.containment = ContainmentPolicy::new()
+    let containment = ContainmentPolicy::new()
         .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers);
-    configs.claude.egress_proxy = true;
-    configs.claude.bridge_path = args.mcp_bridge.as_ref().and_then(|bridge| {
+    let bridge_path = args.mcp_bridge.as_ref().and_then(|bridge| {
         let path = PathBuf::from(&bridge.command);
         (path.components().count() > 1)
             .then(|| std::path::absolute(path).ok())
             .flatten()
     });
+    configs.claude.state_dir = Some(state_dir.clone());
+    configs.claude.mcp_bridge = args.mcp_bridge.clone();
+    configs.claude.containment = containment.clone();
+    configs.claude.egress_proxy = true;
+    configs.claude.bridge_path = bridge_path.clone();
     configs.acp.state_dir = Some(state_dir.clone());
+    configs.acp.mcp_bridge = args.mcp_bridge.clone();
     configs.codex.state_dir = state_dir.join("codex");
+    configs.codex.daemon_state_dir = Some(state_dir.clone());
+    configs.codex.mcp_bridge = args.mcp_bridge.clone();
+    configs.codex.containment = containment.clone();
+    configs.codex.egress_proxy = true;
+    configs.codex.bridge_path = bridge_path.clone();
     configs.opencode.state_dir = state_dir.join("opencode");
+    configs.opencode.daemon_state_dir = Some(state_dir.clone());
+    configs.opencode.mcp_bridge = args.mcp_bridge.clone();
+    configs.opencode.containment = containment;
+    configs.opencode.egress_proxy = true;
+    configs.opencode.bridge_path = bridge_path;
+    configs.local_v1.state_dir = Some(state_dir.clone());
     for (adapter, binary) in &args.adapter_bins {
         let slot = match adapter.as_str() {
             "claude" => &mut configs.claude.binary,
@@ -2033,6 +2047,62 @@ mod tests {
             "the egress forwarder is the same bridge binary"
         );
         assert_eq!(configs.acp.binary, PathBuf::from("/opt/ag/bin/antigravity"));
+    }
+
+    #[test]
+    fn every_adapter_gets_the_bridge_state_dir_and_containment_wiring() {
+        for allow in [false, true] {
+            let mut flags = vec![
+                "--state-dir",
+                "/var/akort",
+                "--mcp-bridge",
+                "/usr/bin/akort-mcp",
+                "--mcp-bridge-arg",
+                "--stdio",
+            ];
+            if allow {
+                flags.push("--allow-uncontained-local-workers");
+            }
+            let parsed = parse(args(&flags), no_env).unwrap();
+            let configs = adapter_configs(&parsed).unwrap();
+            let root = PathBuf::from("/var/akort");
+            let bridge = parsed.mcp_bridge.clone();
+            assert!(bridge.is_some());
+            let bridge_path = configs.claude.bridge_path.clone();
+            assert_eq!(bridge_path, Some(PathBuf::from("/usr/bin/akort-mcp")));
+
+            assert_eq!(configs.claude.mcp_bridge, bridge);
+            assert_eq!(configs.acp.mcp_bridge, bridge);
+            assert_eq!(configs.codex.mcp_bridge, bridge);
+            assert_eq!(configs.opencode.mcp_bridge, bridge);
+
+            assert_eq!(
+                configs.claude.containment.allow_uncontained_local_workers,
+                allow
+            );
+            assert_eq!(
+                configs.codex.containment.allow_uncontained_local_workers,
+                allow
+            );
+            assert_eq!(
+                configs.opencode.containment.allow_uncontained_local_workers,
+                allow
+            );
+
+            assert!(configs.claude.egress_proxy);
+            assert!(configs.codex.egress_proxy);
+            assert!(configs.opencode.egress_proxy);
+            assert_eq!(configs.codex.bridge_path, bridge_path);
+            assert_eq!(configs.opencode.bridge_path, bridge_path);
+
+            assert_eq!(configs.claude.state_dir, Some(root.clone()));
+            assert_eq!(configs.acp.state_dir, Some(root.clone()));
+            assert_eq!(configs.local_v1.state_dir, Some(root.clone()));
+            assert_eq!(configs.codex.state_dir, root.join("codex"));
+            assert_eq!(configs.codex.daemon_state_dir, Some(root.clone()));
+            assert_eq!(configs.opencode.state_dir, root.join("opencode"));
+            assert_eq!(configs.opencode.daemon_state_dir, Some(root));
+        }
     }
 
     #[test]
