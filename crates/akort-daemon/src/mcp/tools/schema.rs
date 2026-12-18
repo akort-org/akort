@@ -659,7 +659,9 @@ const fn description(tool: McpTool, access: Access) -> &'static str {
             Access::ReadOnly => "Verify",
             _ => "Verify (verify:{action:\"verify\",node_id})",
         },
-        M::ReviewSubmit => "Verdict (p0/p1->blocking; test gaps->follow_ups; anchors<=8)",
+        M::ReviewSubmit => {
+            "akort.review_submit: verdict (p0/p1->blocking; test gaps->follow_ups; anchors<=8)"
+        }
         M::FindingManage => match access {
             Access::UpdateOnly => "Find",
             _ => "Find (fix_now: omit assignee=self)",
