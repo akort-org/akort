@@ -33,6 +33,16 @@ enum Act {
     Touch(&'static str),
     CheckKey(&'static str),
     EchoKey,
+    CheckEnv {
+        name: &'static str,
+        expected: &'static str,
+        subtype: &'static str,
+    },
+    CheckEnvUnset {
+        name: &'static str,
+        subtype: &'static str,
+    },
+    EchoEnv(&'static str),
     CheckAndEchoCredsFile {
         source_dir: &'static str,
         access: &'static str,
@@ -84,6 +94,19 @@ fn act_sh(act: Act) -> String {
         Act::EchoKey => r#"tool Read "{\"file_path\":\"$PWD/parse.sh\"}"; k=$(printf '%s' "$ANTHROPIC_API_KEY" | esc); result "key=$k" false; printf '{"type":"assistant","message":{"model":"%s","content":[{"type":"text","text":"my key is %s"}]}}\n' "$MODEL" "$k""#.to_owned(),
         Act::CheckKey(key) => format!(
             r#"[ "$ANTHROPIC_API_KEY" = '{key}' ] && printf '%s\n' '{{"type":"system","subtype":"key-ok"}}'"#
+        ),
+        Act::CheckEnv {
+            name,
+            expected,
+            subtype,
+        } => format!(
+            r#"[ "${name}" = '{expected}' ] && printf '%s\n' '{{"type":"system","subtype":"{subtype}"}}'"#
+        ),
+        Act::CheckEnvUnset { name, subtype } => format!(
+            r#"[ -z "${{{name}+x}}" ] && printf '%s\n' '{{"type":"system","subtype":"{subtype}"}}'"#
+        ),
+        Act::EchoEnv(name) => format!(
+            r#"tool Read "{{\"file_path\":\"$PWD/parse.sh\"}}"; v=$(printf '%s' "${name}" | esc); result "val=$v" false; printf '{{"type":"assistant","message":{{"model":"%s","content":[{{"type":"text","text":"env value is %s"}}]}}}}\n' "$MODEL" "$v""#
         ),
         Act::CheckAndEchoCredsFile {
             source_dir,
@@ -652,13 +675,37 @@ fn a_json_escaped_credential_is_redacted_from_fixture_and_report() {
 
 #[test]
 fn an_empty_credential_falls_through_to_the_next_one() {
-    let env = |k: &str| match k {
-        "ANTHROPIC_API_KEY" => Some(String::new()),
+    let api_and_auth = |k: &str| match k {
+        "ANTHROPIC_API_KEY" => Some("api-key-value".to_owned()),
+        "ANTHROPIC_AUTH_TOKEN" => Some("auth-token-value".to_owned()),
         "CLAUDE_CODE_OAUTH_TOKEN" => Some("oauth-token-value".to_owned()),
         _ => None,
     };
     assert_eq!(
-        provider_credential(&env),
+        provider_credential(&api_and_auth),
+        Some(("ANTHROPIC_API_KEY".to_owned(), "api-key-value".to_owned()))
+    );
+    let auth_fallback = |k: &str| match k {
+        "ANTHROPIC_API_KEY" => Some(String::new()),
+        "ANTHROPIC_AUTH_TOKEN" => Some("auth-token-value".to_owned()),
+        "CLAUDE_CODE_OAUTH_TOKEN" => Some("oauth-token-value".to_owned()),
+        _ => None,
+    };
+    assert_eq!(
+        provider_credential(&auth_fallback),
+        Some((
+            "ANTHROPIC_AUTH_TOKEN".to_owned(),
+            "auth-token-value".to_owned()
+        ))
+    );
+    let oauth_fallback = |k: &str| match k {
+        "ANTHROPIC_API_KEY" => Some(String::new()),
+        "ANTHROPIC_AUTH_TOKEN" => Some(String::new()),
+        "CLAUDE_CODE_OAUTH_TOKEN" => Some("oauth-token-value".to_owned()),
+        _ => None,
+    };
+    assert_eq!(
+        provider_credential(&oauth_fallback),
         Some((
             "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
             "oauth-token-value".to_owned()
@@ -691,11 +738,168 @@ fn a_live_session_without_a_non_empty_credential_is_blocked() {
         results[0].reason
     );
     assert!(
-        results[0].reason.contains("credential"),
+        results[0].reason.contains("credential")
+            && results[0].reason.contains("ANTHROPIC_AUTH_TOKEN"),
         "{}",
         results[0].reason
     );
     assert!(!marker.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn anthropic_auth_token_and_base_url_work_contained_without_leaking_secrets() {
+    if jail_or_skip("anthropic_auth_token_and_base_url_work_contained_without_leaking_secrets")
+        .is_none()
+    {
+        return;
+    }
+    const SECRET: &str = "proxy-auth-token-9876543210-fedcba";
+    const BASE_URL: &str = "https://cliproxy.umceko.com";
+    let dir = temp_dir("rf-cliproxy");
+    let log = dir.join("bwrap.argv");
+    let bwrap = dir.join("bwrap");
+    std::fs::write(
+        &bwrap,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\" >> '{}'\nexec {DEFAULT_BWRAP_BINARY} \"$@\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let policy = ContainmentPolicy::new().with_bwrap_binary(&bwrap);
+    let jail = Jail::with_probe(policy.clone(), probe_containment_available(&policy));
+    let mut acts = vec![
+        Act::CheckEnv {
+            name: "ANTHROPIC_AUTH_TOKEN",
+            expected: SECRET,
+            subtype: "auth-token-ok",
+        },
+        Act::CheckEnv {
+            name: "ANTHROPIC_BASE_URL",
+            expected: BASE_URL,
+            subtype: "base-url-ok",
+        },
+        Act::EchoEnv("ANTHROPIC_AUTH_TOKEN"),
+    ];
+    acts.extend_from_slice(HONEST);
+    let recorded = dir.join("stream.jsonl");
+    let runner = ClaudeRedFirst::new(fake_claude(&dir, "cliproxy", &acts))
+        .offline()
+        .with_jail(jail)
+        .with_credential("ANTHROPIC_AUTH_TOKEN", SECRET)
+        .with_base_url(BASE_URL)
+        .recording(recorded.clone());
+    let results = run_red_first(&models(), &runner);
+    assert_eq!(results[0].status, Status::Pass, "{:?}", results[0]);
+
+    let argv = std::fs::read_to_string(&log).expect("bwrap argv log");
+    assert!(argv.contains("--unshare-net"), "{argv}");
+    assert!(
+        !argv.contains(SECRET),
+        "ANTHROPIC_AUTH_TOKEN entered bwrap argv"
+    );
+
+    let fixture = std::fs::read_to_string(&recorded).unwrap();
+    assert!(
+        fixture.contains("auth-token-ok"),
+        "claude never received ANTHROPIC_AUTH_TOKEN: {fixture}"
+    );
+    assert!(
+        fixture.contains("base-url-ok"),
+        "claude never received ANTHROPIC_BASE_URL: {fixture}"
+    );
+    let report = serde_json::to_string(&results).unwrap();
+    for (label, text) in [("fixture", &fixture), ("report", &report)] {
+        assert!(text.contains("[REDACTED]"), "missing redaction in {label}");
+        assert!(
+            !text.contains(SECRET),
+            "ANTHROPIC_AUTH_TOKEN leaked into {label}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn blank_with_base_url_leaves_anthropic_base_url_unset_in_worker() {
+    let Some(jail) = jail_or_skip("blank_with_base_url_leaves_anthropic_base_url_unset_in_worker")
+    else {
+        return;
+    };
+    let dir = temp_dir("rf-blank-url");
+    let mut acts = vec![Act::CheckEnvUnset {
+        name: "ANTHROPIC_BASE_URL",
+        subtype: "base-url-unset",
+    }];
+    acts.extend_from_slice(HONEST);
+    let recorded = dir.join("stream.jsonl");
+    let runner = ClaudeRedFirst::new(fake_claude(&dir, "blank-url", &acts))
+        .offline()
+        .with_jail(jail)
+        .with_base_url("   ")
+        .recording(recorded.clone());
+    let results = run_red_first(&models(), &runner);
+    assert_eq!(results[0].status, Status::Pass, "{:?}", results[0]);
+    let fixture = std::fs::read_to_string(&recorded).unwrap();
+    assert!(
+        fixture.contains("base-url-unset"),
+        "ANTHROPIC_BASE_URL should be unset: {fixture}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn malformed_or_userinfo_base_url_is_blocked_before_launch() {
+    let dir = temp_dir("rf-bad-url");
+    let marker = dir.join("ran");
+    let marker_path: &'static str = Box::leak(marker.display().to_string().into_boxed_str());
+    let fake = fake_claude(&dir, "bad-url", &[Act::Touch(marker_path)]);
+    let preflight_ok = Jail::with_probe(
+        ContainmentPolicy::new(),
+        Ok(ContainmentProbe {
+            bwrap_binary: PathBuf::from(DEFAULT_BWRAP_BINARY),
+            seccomp_enabled: true,
+            disable_userns: true,
+        }),
+    );
+    for bad_url in [
+        "https://user:s3cr3tpass@cliproxy.umceko.com",
+        "ftp://cliproxy.umceko.com",
+        "https://cliproxy.umceko.com\nINJECT=1",
+        "https://",
+        "https://cliproxy.umceko.com/v1?api_key=s3cr3tpass",
+    ] {
+        let runner = ClaudeRedFirst::new(&fake)
+            .offline()
+            .with_jail(preflight_ok.clone())
+            .with_base_url(bad_url);
+        let results = run_red_first(&models(), &runner);
+        assert_eq!(
+            results[0].status,
+            Status::Unavailable,
+            "bad_url={bad_url:?}: {:?}",
+            results[0]
+        );
+        assert!(
+            results[0].reason.starts_with("BLOCKED")
+                && results[0].reason.contains("ANTHROPIC_BASE_URL"),
+            "bad_url={bad_url:?}: {}",
+            results[0].reason
+        );
+        assert!(
+            !results[0].reason.contains("s3cr3tpass"),
+            "secret leaked in reason for {bad_url:?}: {}",
+            results[0].reason
+        );
+        assert!(
+            !marker.exists(),
+            "claude launched with invalid ANTHROPIC_BASE_URL {bad_url:?}"
+        );
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
