@@ -593,6 +593,12 @@ async fn seed_case(
             );
             if seed_p1_finding {
                 seed_delta_p1_finding(tx);
+                put_lock(
+                    tx,
+                    "evals-courier-lock-00",
+                    CASE_NODE,
+                    "crates/courier/src/retry.rs",
+                );
             }
             if seed_stages {
                 seed_delegate_stages(tx);
