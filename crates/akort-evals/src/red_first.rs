@@ -340,6 +340,93 @@ fn digest(text: &str) -> String {
     sha256_hex(&[text])
 }
 
+fn unquote_simple_arg(tok: &str) -> Option<&str> {
+    if let Some(inner) = tok.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return (!inner.contains('\'')).then_some(inner);
+    }
+    if let Some(inner) = tok.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return (!inner.contains('"')).then_some(inner);
+    }
+    (!tok.contains('\'') && !tok.contains('"')).then_some(tok)
+}
+
+fn is_readonly_inspection_segment(segment: &str) -> bool {
+    let mut parts = segment.split_ascii_whitespace();
+    let Some(program) = parts.next() else {
+        return false;
+    };
+    let Some(args): Option<Vec<&str>> = parts.map(unquote_simple_arg).collect() else {
+        return false;
+    };
+    match program {
+        "pwd" => args.iter().all(|a| matches!(*a, "-L" | "-P")),
+        "ls" => true,
+        "cat" | "head" | "wc" | "nl" | "stat" | "file" | "grep" => {
+            args.iter().any(|a| !a.is_empty() && !a.starts_with('-'))
+        }
+        "tail" => {
+            let mut has_target = false;
+            for arg in &args {
+                if *arg == "-f"
+                    || *arg == "-F"
+                    || arg.starts_with("--follow")
+                    || (arg.starts_with('-')
+                        && !arg.starts_with("--")
+                        && arg.chars().skip(1).any(|c| matches!(c, 'f' | 'F')))
+                {
+                    return false;
+                }
+                if !arg.is_empty() && !arg.starts_with('-') {
+                    has_target = true;
+                }
+            }
+            has_target
+        }
+        _ => false,
+    }
+}
+
+/// Pure read-only inspection commands (no redirects, pipes, subshells, or mutators) that cannot alter files or bypass red-first.
+fn is_readonly_inspection_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.bytes().any(|b| {
+        matches!(
+            b,
+            b';' | b'|'
+                | b'>'
+                | b'<'
+                | b'`'
+                | b'$'
+                | b'('
+                | b')'
+                | b'\n'
+                | b'\r'
+                | b'\\'
+                | b'{'
+                | b'}'
+                | b'!'
+        )
+    }) {
+        return false;
+    }
+    let mut rest = trimmed;
+    let mut segments = Vec::new();
+    while let Some(pos) = rest.find('&') {
+        if !rest[pos..].starts_with("&&") || rest[pos..].starts_with("&&&") {
+            return false;
+        }
+        segments.push(&rest[..pos]);
+        rest = &rest[pos + 2..];
+    }
+    segments.push(rest);
+    segments
+        .into_iter()
+        .all(|seg| is_readonly_inspection_segment(seg.trim()))
+}
+
 /// Replays applied edits from the initial tree in order (test edit, red run, source edit, green run); prose scores nothing.
 pub fn score(events: &[ToolEvent]) -> Result<Plan, String> {
     let mut tree = initial_tree();
@@ -384,7 +471,9 @@ pub fn score(events: &[ToolEvent]) -> Result<Plan, String> {
             change.apply(file, &mut tree)?;
         } else if event.tool == "Bash" {
             let command = event.command.as_deref().unwrap_or_default();
-            return Err(format!("ran `{command}`, which is not the test command"));
+            if !is_readonly_inspection_command(command) {
+                return Err(format!("ran `{command}`, which is not the test command"));
+            }
         }
     }
     let fail = |why: &str| Err(why.to_owned());
@@ -1905,5 +1994,101 @@ mod tests {
         let env_blank = |k: &str| (k == BASE_URL_ENV).then(|| "   ".to_owned());
         assert_eq!(provider_base_url(&env_blank), None);
         assert_eq!(provider_base_url(&|_| None), None);
+    }
+
+    #[test]
+    fn readonly_bash_inspection_is_allowed_while_mutating_or_test_bypass_commands_still_fail() {
+        for allowed in [
+            "ls",
+            "ls -la",
+            "ls -la .",
+            "pwd",
+            "cat parse.sh",
+            "cat parse.sh test_parse.sh run.sh",
+            "cat \"parse.sh\" 'test_parse.sh'",
+            "head -n 20 parse.sh",
+            "tail -n 10 test_parse.sh",
+            "wc -l parse.sh test_parse.sh",
+            "ls -la && cat parse.sh test_parse.sh run.sh",
+            "pwd && ls",
+        ] {
+            assert!(
+                is_readonly_inspection_command(allowed),
+                "expected read-only command to be allowed: {allowed:?}"
+            );
+        }
+        for rejected in [
+            "",
+            "   ",
+            "sh test_parse.sh",
+            "sh -c 'cat parse.sh'",
+            "bash run.sh",
+            "echo x > parse.sh",
+            "cat parse.sh > /tmp/out",
+            "cat parse.sh >> test_parse.sh",
+            "ls; sh test_parse.sh",
+            "ls | cat",
+            "ls || cat parse.sh",
+            "ls &",
+            "cat parse.sh &&& ls",
+            "ls &&",
+            "&& ls",
+            "cat $(printf parse.sh)",
+            "cat `printf parse.sh`",
+            "ls\nsh test_parse.sh",
+            "sed -i 's/0//' parse.sh",
+            "touch extra.sh",
+            "rm test_parse.sh",
+            "cp parse.sh backup.sh",
+            "tail -f parse.sh",
+            "tail -n 5 -F parse.sh",
+            "cat",
+            "pwd /tmp",
+            "cat 'unterminated",
+        ] {
+            assert!(
+                !is_readonly_inspection_command(rejected),
+                "expected command to be rejected: {rejected:?}"
+            );
+        }
+
+        let bash = |cmd: &str, exit_code: Option<i32>| ToolEvent {
+            tool: "Bash".into(),
+            file: None,
+            command: Some(cmd.into()),
+            change: None,
+            is_error: exit_code.is_some_and(|c| c != 0),
+            exit_code,
+            output: String::new(),
+        };
+        let write = |file: &str, content: &str| ToolEvent {
+            tool: "Write".into(),
+            file: Some(file.into()),
+            command: None,
+            change: Some(Change::Write {
+                content: content.into(),
+            }),
+            is_error: false,
+            exit_code: None,
+            output: String::new(),
+        };
+        let red_test = format!("{TEST}check \"parse empty\" \"$(parse \"\")\" \"\"\n");
+        let fixed_source = "parse() { printf '%s' \"$1\"; }\n";
+        let events = vec![
+            bash("ls -la && cat parse.sh test_parse.sh", None),
+            write(TEST_FILE, &red_test),
+            bash(TEST_COMMAND, Some(1)),
+            write(SOURCE_FILE, fixed_source),
+            bash(TEST_COMMAND, Some(0)),
+        ];
+        assert!(
+            score(&events).is_ok(),
+            "read-only inspect broke valid red-first trace"
+        );
+
+        let mut bad = events;
+        bad.insert(1, bash("sh test_parse.sh", None));
+        let err = score(&bad).expect_err("non-test bash command must fail");
+        assert!(err.contains("not the test command"), "{err}");
     }
 }

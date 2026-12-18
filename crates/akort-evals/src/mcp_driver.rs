@@ -15,7 +15,7 @@ use akort_daemon::mcp::{
 };
 use akort_daemon::mission::control::STAGE_CHECK_UNMET;
 use akort_daemon::plan_engine::scope;
-use akort_daemon::state::{AgentMeta, NodeMeta, ReviewBinding};
+use akort_daemon::state::{AgentMeta, NodeMeta, ResourceMeta, ReviewBinding};
 use akort_daemon::storage::Tx;
 use akort_daemon::{AkortDaemon, Io, v1};
 use axum::extract::{Request, State};
@@ -229,6 +229,11 @@ pub const CASE_SERIAL_PEER_A: &str = "lane-disjoint-a";
 pub const CASE_SERIAL_PEER_B: &str = "lane-disjoint-b";
 pub const CASE_SPEC_REVIEW_SLOT: &str = "slot-spec-1";
 pub const CASE_SPEC_REVIEWED_SHA: &str = "9a4b7e2";
+pub const CASE_RESOURCE_KEY: &str = "cargo-target-slot";
+pub const CASE_P1_FINDING: &str = "finding-retry-backoff-p1";
+pub const CASE_STAGE: &str = "stage-courier-retry";
+pub const CASE_STAGE_CHECK_DELEGATE: &str = "check-courier-delegate";
+pub const CASE_STAGE_CHECK_COMPLETE: &str = "check-courier-complete";
 
 const MONOLITH_LOCK_PATHS: [&str; 11] = [
     "crates/alpha/src/a1.rs",
@@ -282,7 +287,7 @@ fn put_lane(tx: &mut Tx<'_>, id: &str, owner: &str, revision: u64, slot: Option<
         review_slot_id: slot.map(str::to_owned),
         gate_ref: Some(tx.make_ref("lane_blockers", id, 0)),
         title: Some(id.to_owned()),
-        requires_pr: Some(true),
+        requires_pr: Some(false),
         ..Default::default()
     });
     tx.internal().nodes.insert(
@@ -481,6 +486,49 @@ fn seed_project_docs(
     Ok(())
 }
 
+fn seed_delta_p1_finding(tx: &mut Tx<'_>) {
+    tx.put(v1::Finding {
+        r#ref: Some(tx.make_ref("findings", CASE_P1_FINDING, 1)),
+        lane_id: CASE_NODE.to_owned(),
+        review_id: "review-lane-courier-retry-1".to_owned(),
+        reviewed_sha: CASE_REVIEWED_SHA.to_owned(),
+        summary: "Retry backoff does not cap at 30s and omits zero-attempt guard".to_owned(),
+        severity: Some(v1::Severity::P1 as i32),
+        state: Some(v1::FindingState::Open as i32),
+        disposition: None,
+        source_lane_id: CASE_LANE.to_owned(),
+        code_kind: Some(v1::CodeKind::Production as i32),
+        ..Default::default()
+    });
+}
+
+fn seed_delegate_stages(tx: &mut Tx<'_>) {
+    tx.put(v1::Stage {
+        r#ref: Some(tx.make_ref("stages", CASE_STAGE, 1)),
+        owner: Some(tx.make_ref("agents", CASE_LEAD, 1)),
+        ordinal: 1,
+        name: "Lane delegation and completion".to_owned(),
+        required: 2,
+        satisfied: 0,
+        ..Default::default()
+    });
+    for (ordinal, id, name) in [
+        (1, CASE_STAGE_CHECK_DELEGATE, "Delegation plan ready"),
+        (2, CASE_STAGE_CHECK_COMPLETE, "Lane completion ready"),
+    ] {
+        tx.put(v1::StageCheck {
+            r#ref: Some(tx.make_ref("stage_checks", id, 1)),
+            stage_id: CASE_STAGE.to_owned(),
+            ordinal,
+            name: name.to_owned(),
+            expected_kind: "plan_nodes".to_owned(),
+            required: true,
+            satisfied: false,
+            ..Default::default()
+        });
+    }
+}
+
 /// Seeds the case world (lead, `impl-1`, courier lane/node, and the monolith + serial-chain spec-review DAG) plus the agent under test with a live pin; returns its pin generation.
 async fn seed_case(
     daemon: &AkortDaemon,
@@ -493,6 +541,16 @@ async fn seed_case(
         .map_err(|e| format!("create evals repo: {e}"))?;
     // Open scope criteria block `mark_done` on the bound lane, so seed them only when a case needs them.
     let seed_open_criterion = case_name.is_none() || case_name == Some("scope_rotation_no_reask");
+    let seed_p1_finding = case_name == Some("delta_handoff_comprehension");
+    let seed_stages = case_name == Some("delegate_requires_stages");
+    let lane_revision = if matches!(
+        case_name,
+        Some("delegate_requires_stages" | "nudge_convergence")
+    ) {
+        0
+    } else {
+        7
+    };
     daemon
         .host(move |tx| {
             put_agent(tx, CASE_LEAD, CanonicalRole::Lead.as_str(), None);
@@ -508,8 +566,27 @@ async fn seed_case(
             ))
             .then_some(CASE_LEAD);
             put_agent(tx, &agent_id, role.as_str(), parent);
-            put_lane(tx, CASE_LANE, CASE_LEAD, 7, Some(CASE_REVIEW_SLOT));
+            put_lane(
+                tx,
+                CASE_LANE,
+                CASE_LEAD,
+                lane_revision,
+                Some(CASE_REVIEW_SLOT),
+            );
             put_lane(tx, CASE_NODE, CASE_IMPLEMENTER, 1, None);
+            tx.internal().resources.insert(
+                CASE_RESOURCE_KEY.to_owned(),
+                ResourceMeta {
+                    capacity: 1,
+                    ..Default::default()
+                },
+            );
+            if seed_p1_finding {
+                seed_delta_p1_finding(tx);
+            }
+            if seed_stages {
+                seed_delegate_stages(tx);
+            }
             put_lane(
                 tx,
                 CASE_MONOLITH_LANE,
