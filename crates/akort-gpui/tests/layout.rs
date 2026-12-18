@@ -1,20 +1,30 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_client::{AkortStore, BackendMode, DeviceScope, MemoryDeviceStorage, connect};
+use akort_client::{
+    AkortClient, AkortStore, ArtifactStream, BackendMode, DeviceScope, Inbound,
+    MemoryDeviceStorage, Rpc, connect,
+};
 use akort_gpui::RootView;
+use akort_gpui::components;
 use akort_gpui::layout::{
     LayoutMode, LayoutRects, PORTRAIT_SPLIT_MAX, PORTRAIT_SPLIT_MIN, PORTRAIT_TOP_FRACTION, Rect,
     compute_layout, compute_layout_with_split, portrait_fraction_from_pointer_y,
 };
 use akort_gpui::session::{DesktopSession, ManagementView, OnboardingStep, SettingsTab};
+use akort_gpui::theme;
 use akort_gpui::v1;
 use akort_gpui::views::onboarding::reset_onboarding_ui_state;
 use akort_gpui::views::shell::{
     footer_update_pill, grouped_projects, open_update_settings, should_auto_enter_create_project,
 };
 use akort_gpui::views::shortcuts::register_keybindings;
-use gpui::{AppContext as _, TestAppContext, px, size};
+use gpui::{
+    Animation, AnimationExt as _, AppContext as _, Context, IntoElement, ParentElement, Render,
+    TestAppContext, Window, div, px, size,
+};
+use parking_lot::Mutex;
+use tokio_stream::wrappers::ReceiverStream;
 
 fn at(w: f32, h: f32) -> LayoutRects {
     compute_layout(w, h, false, false)
@@ -532,6 +542,383 @@ fn footer_update_pill_reflects_live_phases_and_navigates_to_updates_settings(
     });
 }
 
+struct ProjectsInterceptClient {
+    inner: Arc<dyn AkortClient>,
+    rows: Arc<Mutex<Vec<v1::Project>>>,
+}
+
+macro_rules! forward_projects_client {
+    ($( $method:ident ( $req:ident ) -> $resp:ident ; )*) => {
+        impl AkortClient for ProjectsInterceptClient {
+            $(
+                fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
+                    self.inner.$method(request)
+                }
+            )*
+
+            fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
+                self.inner.sync_events(outbound)
+            }
+
+            fn fetch_artifact(&self, request: v1::FetchArtifactRequest) -> Rpc<ArtifactStream> {
+                self.inner.fetch_artifact(request)
+            }
+
+            fn list_projects(
+                &self,
+                _request: v1::ListProjectsRequest,
+            ) -> Rpc<v1::ListProjectsResponse> {
+                let rows = self.rows.lock().clone();
+                Box::pin(async move {
+                    Ok(v1::ListProjectsResponse {
+                        rows,
+                        page: Some(v1::PageInfo::default()),
+                        at: None,
+                    })
+                })
+            }
+
+            fn shutdown(&self) {
+                self.inner.shutdown();
+            }
+        }
+    };
+}
+
+forward_projects_client! {
+    list_imports(ListImportsRequest) -> ListImportsResponse;
+    list_import_items(ListImportItemsRequest) -> ListImportItemsResponse;
+    list_missions(ListMissionsRequest) -> ListMissionsResponse;
+    list_waves(ListWavesRequest) -> ListWavesResponse;
+    list_transcript(ListTranscriptRequest) -> ListTranscriptResponse;
+    list_markers(ListMarkersRequest) -> ListMarkersResponse;
+    list_queue(ListQueueRequest) -> ListQueueResponse;
+    list_stages(ListStagesRequest) -> ListStagesResponse;
+    list_checks(ListChecksRequest) -> ListChecksResponse;
+    list_todos(ListTodosRequest) -> ListTodosResponse;
+    list_requests(ListRequestsRequest) -> ListRequestsResponse;
+    list_blockers(ListBlockersRequest) -> ListBlockersResponse;
+    list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
+    get_receipt(ReceiptQuery) -> ReceiptLookup;
+    create_project(CreateProjectRequest) -> Receipt;
+    preview_import(PreviewImportRequest) -> Receipt;
+    stage_import(StageImportRequest) -> Receipt;
+    commit_import(CommitImportRequest) -> Receipt;
+    cancel_import(CancelImportRequest) -> Receipt;
+    remove_import(RemoveImportRequest) -> Receipt;
+    create_mission(CreateMissionRequest) -> Receipt;
+    archive_mission(ArchiveMissionRequest) -> Receipt;
+    send(SendRequest) -> Receipt;
+    queue(QueueRequest) -> Receipt;
+    edit_queue(EditQueueRequest) -> Receipt;
+    steer(SteerRequest) -> Receipt;
+    answer_request(AnswerRequestRequest) -> Receipt;
+    update_stage(UpdateStageRequest) -> Receipt;
+    update_todo(UpdateTodoRequest) -> Receipt;
+    ask_parent(AskParentRequest) -> Receipt;
+    escalate(EscalateRequest) -> Receipt;
+    set_permissions(SetPermissionsRequest) -> Receipt;
+    create_thread_read_grant(CreateThreadReadGrantRequest) -> Receipt;
+    revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt;
+    list_subtree(ListSubtreeRequest) -> ListSubtreeResponse;
+    list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;
+    list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse;
+    list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse;
+    list_watchers(ListWatchersRequest) -> ListWatchersResponse;
+    list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse;
+    list_processes(ListProcessesRequest) -> ListProcessesResponse;
+    list_logs(ListLogsRequest) -> ListLogsResponse;
+    spawn(SpawnRequest) -> Receipt;
+    stop_agent(StopAgentRequest) -> Receipt;
+    stop_subtree(StopSubtreeRequest) -> Receipt;
+    stop_all(StopAllRequest) -> Receipt;
+    resume_agent(ResumeAgentRequest) -> Receipt;
+    restart_agent(RestartAgentRequest) -> Receipt;
+    pause_tree(PauseTreeRequest) -> Receipt;
+    resume_tree(ResumeTreeRequest) -> Receipt;
+    set_watcher(SetWatcherRequest) -> Receipt;
+    kill_process(KillProcessRequest) -> Receipt;
+    open_wave(OpenWaveRequest) -> Receipt;
+    seal_wave(SealWaveRequest) -> Receipt;
+    notify_watcher_parent(NotifyWatcherParentRequest) -> Receipt;
+    list_recovery_batches(ListRecoveryBatchesRequest) -> ListRecoveryBatchesResponse;
+    list_recovery_leads(ListRecoveryLeadsRequest) -> ListRecoveryLeadsResponse;
+    resume_all(ResumeAllRequest) -> ResumeAllResponse;
+    list_recovery_outcomes(ListRecoveryOutcomesRequest) -> ResumeAllResponse;
+    list_nodes(ListNodesRequest) -> ListNodesResponse;
+    list_edges(ListEdgesRequest) -> ListEdgesResponse;
+    list_delta(ListDeltaRequest) -> ListDeltaResponse;
+    list_findings(ListFindingsRequest) -> ListFindingsResponse;
+    list_milestones(ListMilestonesRequest) -> ListMilestonesResponse;
+    list_milestone_range(ListMilestoneRangeRequest) -> ListMilestoneRangeResponse;
+    list_file_locks(ListFileLocksRequest) -> ListFileLocksResponse;
+    list_contracts(ListContractsRequest) -> ListContractsResponse;
+    list_landing_stages(ListLandingStagesRequest) -> ListLandingStagesResponse;
+    get_lane_gate(Target) -> LaneGate;
+    lane_inspect(Target) -> LaneInspection;
+    get_scope(Target) -> LeadScope;
+    check_scope_criteria(Target) -> ScopeCriteriaReport;
+    edit_node(EditNodeRequest) -> Receipt;
+    review_delta(ReviewDeltaRequest) -> Receipt;
+    run_ready(RunReadyRequest) -> Receipt;
+    grant_files(GrantFilesRequest) -> Receipt;
+    release_files(ReleaseFilesRequest) -> Receipt;
+    publish_contract(PublishContractRequest) -> Receipt;
+    plan_verify_lane(PlanVerifyLaneRequest) -> Receipt;
+    review_submit(ReviewSubmitRequest) -> Receipt;
+    triage_finding(TriageFindingRequest) -> Receipt;
+    update_finding(UpdateFindingRequest) -> Receipt;
+    mark_done(MarkDoneRequest) -> Receipt;
+    land_lane(LandLaneRequest) -> Receipt;
+    retry_landing(RetryLandingRequest) -> Receipt;
+    compact_plan(CompactPlanRequest) -> Receipt;
+    update_scope(UpdateScopeRequest) -> Receipt;
+    adopt_agent(AdoptAgentRequest) -> Receipt;
+    attach_design(AttachDesignRequest) -> Receipt;
+    get_design_gate(Target) -> DesignGate;
+    approve_design(ApproveDesignRequest) -> Receipt;
+    revise_design(ReviseDesignRequest) -> Receipt;
+    waive_design_gate(WaiveDesignGateRequest) -> Receipt;
+    list_prs(ListPrsRequest) -> ListPrsResponse;
+    list_pr_checks(ListPrChecksRequest) -> ListPrChecksResponse;
+    list_threads(ListThreadsRequest) -> ListThreadsResponse;
+    list_changes(ListChangesRequest) -> ListChangesResponse;
+    list_hunks(ListHunksRequest) -> ListHunksResponse;
+    list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse;
+    list_chunks(ListChunksRequest) -> ListChunksResponse;
+    list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse;
+    link_pr(LinkPrRequest) -> Receipt;
+    unlink_pr(UnlinkPrRequest) -> Receipt;
+    watch_pr(WatchPrRequest) -> Receipt;
+    generate_guide(GenerateGuideRequest) -> Receipt;
+    approve_pr(ApprovePrRequest) -> Receipt;
+    withdraw_merge(WithdrawMergeRequest) -> Receipt;
+    reply(ReplyRequest) -> Receipt;
+    resolve_thread(ResolveThreadRequest) -> Receipt;
+    stage_batch(StageBatchRequest) -> Receipt;
+    list_harnesses(ListHarnessesRequest) -> ListHarnessesResponse;
+    list_models(ListModelsRequest) -> ListModelsResponse;
+    list_pools(ListPoolsRequest) -> ListPoolsResponse;
+    list_accounts(ListAccountsRequest) -> ListAccountsResponse;
+    list_pins(ListPinsRequest) -> ListPinsResponse;
+    list_quotas(ListQuotasRequest) -> ListQuotasResponse;
+    list_usage(ListUsageRequest) -> ListUsageResponse;
+    get_mission_roi_summary(Target) -> MissionRoiSummary;
+    list_capabilities(ListCapabilitiesRequest) -> ListCapabilitiesResponse;
+    list_policies(ListPoliciesRequest) -> ListPoliciesResponse;
+    list_fallback_entries(ListFallbackEntriesRequest) -> ListFallbackEntriesResponse;
+    list_route_history(ListRouteHistoryRequest) -> ListRouteHistoryResponse;
+    list_roles(ListRolesRequest) -> ListRolesResponse;
+    list_mcp_servers(ListMcpServersRequest) -> ListMcpServersResponse;
+    register_harness(RegisterHarnessRequest) -> Receipt;
+    discover_models(DiscoverModelsRequest) -> Receipt;
+    connect_account(ConnectAccountRequest) -> Receipt;
+    set_fallback_policy(SetFallbackPolicyRequest) -> Receipt;
+    failback(FailbackRequest) -> Receipt;
+    update_role(UpdateRoleRequest) -> Receipt;
+    set_mcp_server(SetMcpServerRequest) -> Receipt;
+    set_account_status(SetAccountStatusRequest) -> Receipt;
+    set_agent_route(SetAgentRouteRequest) -> Receipt;
+    get_model_approval_policy(GetModelApprovalPolicyRequest) -> ModelApprovalPolicy;
+    set_model_approval_policy(SetModelApprovalPolicyRequest) -> Receipt;
+    approve_model(ApproveModelRequest) -> Receipt;
+    deny_model(DenyModelRequest) -> Receipt;
+    list_account_sources(ListAccountSourcesRequest) -> ListAccountSourcesResponse;
+    add_account_source(AddAccountSourceRequest) -> Receipt;
+    update_account_source(UpdateAccountSourceRequest) -> Receipt;
+    remove_account_source(RemoveAccountSourceRequest) -> Receipt;
+    reorder_account_sources(ReorderAccountSourcesRequest) -> Receipt;
+    list_environments(ListEnvironmentsRequest) -> ListEnvironmentsResponse;
+    list_routes(ListRoutesRequest) -> ListRoutesResponse;
+    list_devices(ListDevicesRequest) -> ListDevicesResponse;
+    list_leases(ListLeasesRequest) -> ListLeasesResponse;
+    list_waiters(ListWaitersRequest) -> ListWaitersResponse;
+    list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse;
+    list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse;
+    begin_pairing(BeginPairingRequest) -> Receipt;
+    pair_device(PairDeviceRequest) -> Receipt;
+    revoke_device(RevokeDeviceRequest) -> Receipt;
+    link_environment(LinkEnvironmentRequest) -> Receipt;
+    unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
+    dispatch_branch(DispatchBranchRequest) -> Receipt;
+    handoff_mission(HandoffMissionRequest) -> Receipt;
+    prepare_transfer(PrepareTransferRequest) -> Receipt;
+    deliver_peer_message(DeliverPeerMessageRequest) -> Receipt;
+    acquire_lease(AcquireLeaseRequest) -> Receipt;
+    release_lease(ReleaseLeaseRequest) -> Receipt;
+    cancel_wait(CancelWaitRequest) -> Receipt;
+    force_release(ForceReleaseRequest) -> Receipt;
+    declare_resource(DeclareResourceRequest) -> Receipt;
+    search(SearchRequest) -> SearchResponse;
+    list_tab_bindings(ListTabBindingsRequest) -> ListTabBindingsResponse;
+    bind_tab(BindTabRequest) -> Receipt;
+    unbind_tab(UnbindTabRequest) -> Receipt;
+    invoke_browser_tool(BrowserToolRequest) -> BrowserToolResponse;
+    mint_bridge_token(MintBridgeTokenRequest) -> MintBridgeTokenResponse;
+    revoke_bridge_token(RevokeBridgeTokenRequest) -> Receipt;
+    get_update_status(GetUpdateStatusRequest) -> UpdateStatus;
+    check_for_update(CheckForUpdateRequest) -> Receipt;
+    stage_update(StageUpdateRequest) -> Receipt;
+    apply_update(ApplyUpdateRequest) -> Receipt;
+    cancel_update(CancelUpdateRequest) -> Receipt;
+    set_update_policy(SetUpdatePolicyRequest) -> Receipt;
+}
+
+fn open_unloaded_root_with_projects(
+    cx: &mut TestAppContext,
+    rows: Vec<v1::Project>,
+) -> (
+    Arc<tokio::runtime::Runtime>,
+    gpui::Entity<DesktopSession>,
+    gpui::Entity<RootView>,
+    gpui::VisualTestContext,
+) {
+    reset_onboarding_ui_state();
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime"),
+    );
+    let connected = rt
+        .block_on(connect(BackendMode::Shadow))
+        .expect("shadow connects");
+    let client: Arc<dyn AkortClient> = Arc::new(ProjectsInterceptClient {
+        inner: connected.client.clone(),
+        rows: Arc::new(Mutex::new(rows)),
+    });
+    let scope = DeviceScope {
+        environment_id: "env-fresh-test".to_owned(),
+        principal_id: "owner-test".to_owned(),
+        device_id: "desktop-fresh".to_owned(),
+    };
+    let store = AkortStore::with_storage(client, scope, Arc::new(MemoryDeviceStorage::new()));
+    cx.update(register_keybindings);
+    let session = cx
+        .new(|cx| DesktopSession::new(rt.clone(), store, None, "Local", String::new(), false, cx));
+    let (root, vcx) = cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
+    let vcx = vcx.clone();
+    vcx.simulate_resize(size(px(1440.0), px(900.0)));
+    (rt, session, root, vcx)
+}
+
+#[gpui::test]
+fn f972_async_projects_load_with_existing_project_never_traps_dense_user_in_onboarding(
+    cx: &mut TestAppContext,
+) {
+    let real_project = v1::Project {
+        r#ref: Some(v1::Ref {
+            kind: "projects".to_owned(),
+            id: "project-acme".to_owned(),
+            revision: 1,
+            environment_id: "env-fresh-test".to_owned(),
+        }),
+        name: "Acme".to_owned(),
+        workspace_ref: None,
+        created_at: None,
+    };
+    let (rt, session, _root, vcx) = open_unloaded_root_with_projects(cx, vec![real_project]);
+
+    // Before async list_projects completes, RootView must NOT dump the user into Create Project.
+    session.read_with(&vcx, |s, _| {
+        assert!(!s.projects_loaded);
+        assert_eq!(s.active_management, None);
+        assert!(!should_auto_enter_create_project(s));
+    });
+
+    for _ in 0..16 {
+        rt.block_on(tokio::task::yield_now());
+        vcx.run_until_parked();
+    }
+
+    // After async list_projects resolves with a real project and 0 threads, active_management stays None.
+    session.read_with(&vcx, |s, _| {
+        assert!(s.projects_loaded);
+        assert_eq!(s.projects.len(), 1);
+        assert!(s.snapshot.missions.is_empty());
+        assert_eq!(
+            s.active_management, None,
+            "Dense-mode user with real projects and 0 threads must never be pushed into Create Project"
+        );
+        let groups = grouped_projects(s, false);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "Acme");
+    });
+}
+
+#[gpui::test]
+fn f972_async_projects_load_with_zero_projects_auto_enters_onboarding_once(
+    cx: &mut TestAppContext,
+) {
+    let (rt, session, _root, mut vcx) = open_unloaded_root_with_projects(cx, vec![]);
+
+    // Before list_projects resolves, onboarding waits for projects_loaded.
+    session.read_with(&vcx, |s, _| {
+        assert!(!s.projects_loaded);
+        assert_eq!(s.active_management, None);
+    });
+
+    for _ in 0..16 {
+        rt.block_on(tokio::task::yield_now());
+        vcx.run_until_parked();
+    }
+
+    // Once list_projects resolves empty (0 projects + 0 missions), RootView auto-enters Onboarding(Project).
+    session.read_with(&vcx, |s, _| {
+        assert!(s.projects_loaded);
+        assert!(s.projects.is_empty());
+        assert!(s.snapshot.missions.is_empty());
+        assert_eq!(
+            s.active_management,
+            Some(ManagementView::Onboarding(OnboardingStep::Project))
+        );
+    });
+
+    // After dismissal, subsequent refreshes/notifications must NEVER re-open onboarding.
+    session.update(&mut vcx, |s, cx| {
+        s.open_management(None, cx);
+        s.refresh_projects(cx);
+    });
+    for _ in 0..16 {
+        rt.block_on(tokio::task::yield_now());
+        vcx.run_until_parked();
+    }
+    session.read_with(&vcx, |s, _| {
+        assert_eq!(s.active_management, None);
+        assert!(s.fresh_onboarding_dismissed);
+    });
+}
+
+struct LoopingFrameControl {
+    renders: u64,
+}
+
+impl Render for LoopingFrameControl {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders = self.renders.saturating_add(1);
+        div().child(div().with_animation(
+            "neg-ctrl-frame-loop",
+            Animation::new(Duration::from_millis(400)).repeat(),
+            |el, _| el,
+        ))
+    }
+}
+
+struct LoopingSteppedControl {
+    renders: u64,
+}
+
+impl Render for LoopingSteppedControl {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders = self.renders.saturating_add(1);
+        div().child(components::running_icon(
+            "neg-ctrl-stepped-spinner",
+            12.0,
+            theme::RUNNING_DOT,
+        ))
+    }
+}
+
 #[gpui::test]
 fn idle_shell_has_zero_continuous_repaints_over_ten_seconds(cx: &mut TestAppContext) {
     let (session, root, mut vcx) = open_fresh_empty_root(cx);
@@ -554,6 +941,11 @@ fn idle_shell_has_zero_continuous_repaints_over_ten_seconds(cx: &mut TestAppCont
     assert!(settled_frames >= 1, "shell must render at least once");
 
     for _ in 0..20 {
+        let scheduled = vcx.update(|window, cx| window.simulate_next_frame(cx));
+        assert_eq!(
+            scheduled, 0,
+            "idle shell must schedule zero animation / next-frame callbacks"
+        );
         vcx.executor().advance_clock(Duration::from_millis(500));
         vcx.run_until_parked();
     }
@@ -572,6 +964,11 @@ fn idle_shell_has_zero_continuous_repaints_over_ten_seconds(cx: &mut TestAppCont
         "deliberate state change must render"
     );
     for _ in 0..20 {
+        let scheduled = vcx.update(|window, cx| window.simulate_next_frame(cx));
+        assert_eq!(
+            scheduled, 0,
+            "settled shell must schedule zero animation / next-frame callbacks"
+        );
         vcx.executor().advance_clock(Duration::from_millis(500));
         vcx.run_until_parked();
     }
@@ -579,5 +976,40 @@ fn idle_shell_has_zero_continuous_repaints_over_ten_seconds(cx: &mut TestAppCont
         root.read_with(&vcx, |r, _| r.render_count()),
         after_toggle,
         "shell must remain completely idle after state change settles"
+    );
+
+    // Negative control 1: unthrottled repeating with_animation schedules next-frame callbacks caught by simulate_next_frame().
+    let (frame_loop, frame_vcx) = cx.add_window_view(|_, _| LoopingFrameControl { renders: 0 });
+    let mut frame_vcx = frame_vcx.clone();
+    frame_vcx.run_until_parked();
+    let initial_frame_renders = frame_loop.read_with(&frame_vcx, |v, _| v.renders);
+    let mut detected_callbacks = 0usize;
+    for _ in 0..3 {
+        detected_callbacks += frame_vcx.update(|window, cx| window.simulate_next_frame(cx));
+        frame_vcx.run_until_parked();
+    }
+    assert!(
+        detected_callbacks > 0,
+        "negative control: simulate_next_frame must detect per-frame looping animation callbacks"
+    );
+    assert!(
+        frame_loop.read_with(&frame_vcx, |v, _| v.renders) > initial_frame_renders,
+        "negative control: per-frame looping animation must advance render count"
+    );
+
+    // Negative control 2: timer-driven stepped spinner (running_icon) is caught by advance_clock().
+    let (stepped, stepped_vcx) = cx.add_window_view(|_, _| LoopingSteppedControl { renders: 0 });
+    let stepped_vcx = stepped_vcx.clone();
+    stepped_vcx.run_until_parked();
+    let initial_stepped_renders = stepped.read_with(&stepped_vcx, |v, _| v.renders);
+    for _ in 0..4 {
+        stepped_vcx
+            .executor()
+            .advance_clock(Duration::from_millis(100));
+        stepped_vcx.run_until_parked();
+    }
+    assert!(
+        stepped.read_with(&stepped_vcx, |v, _| v.renders) > initial_stepped_renders,
+        "negative control: stepped timer-driven spinner must advance render count"
     );
 }

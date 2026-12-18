@@ -159,7 +159,8 @@ pub fn open_update_settings(session: &mut DesktopSession, cx: &mut Context<Deskt
 }
 
 pub fn should_auto_enter_create_project(session: &DesktopSession) -> bool {
-    session.is_fresh_empty_state()
+    session.projects_loaded
+        && session.is_fresh_empty_state()
         && !session.fresh_onboarding_dismissed
         && !session.settings_open
         && matches!(
@@ -213,6 +214,7 @@ pub struct RootView {
     splitter_hovered: bool,
     focused_region: ShellRegion,
     render_count: u64,
+    fresh_onboarding_evaluated: bool,
     _observe_session: Subscription,
     _observe_shell: Subscription,
     _observe_coordinator: Subscription,
@@ -228,7 +230,17 @@ impl RootView {
     ) -> Self {
         let shell_ui = cx.new(|_| ShellUiState::default());
         let coordinator_ui = cx.new(|_| CoordinatorUiState::default());
-        let observe_session = cx.observe(&session, |_, _, cx| cx.notify());
+        let observe_session = cx.observe(&session, |this, session, cx| {
+            if !this.fresh_onboarding_evaluated && session.read(cx).projects_loaded {
+                this.fresh_onboarding_evaluated = true;
+                session.update(cx, |s, cx| {
+                    if should_auto_enter_create_project(s) {
+                        onboarding::open_create_project_flow(s, cx);
+                    }
+                });
+            }
+            cx.notify();
+        });
         let observe_shell = cx.observe(&shell_ui, |_, _, cx| cx.notify());
         let observe_coordinator = cx.observe(&coordinator_ui, |_, _, cx| cx.notify());
         let observe_activation = cx.observe_window_activation(window, |this, window, cx| {
@@ -244,13 +256,16 @@ impl RootView {
             }
         });
         let main_window_id = window.window_handle().window_id();
-        session.update(cx, |s, cx| {
+        let fresh_onboarding_evaluated = session.update(cx, |s, cx| {
             s.main_window_id = Some(main_window_id);
             if !s.projects_loaded {
                 s.refresh_projects(cx);
-            }
-            if should_auto_enter_create_project(s) {
-                onboarding::open_create_project_flow(s, cx);
+                false
+            } else {
+                if should_auto_enter_create_project(s) {
+                    onboarding::open_create_project_flow(s, cx);
+                }
+                true
             }
         });
         let (
@@ -290,6 +305,7 @@ impl RootView {
             splitter_hovered: false,
             focused_region: ShellRegion::Panel,
             render_count: 0,
+            fresh_onboarding_evaluated,
             _observe_session: observe_session,
             _observe_shell: observe_shell,
             _observe_coordinator: observe_coordinator,

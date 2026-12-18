@@ -1460,6 +1460,8 @@ impl DesktopSession {
         self.palette_search_loading = false;
         self.palette_search_error = None;
         self.palette_search_last_query = None;
+        self.palette_search_hits.clear();
+        self.palette_doc_hits.clear();
     }
 
     /// Single-flight SearchService (+ DocsService) query tracker for the ⌘K Command Palette.

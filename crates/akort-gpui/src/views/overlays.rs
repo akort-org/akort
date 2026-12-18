@@ -1368,7 +1368,7 @@ fn build_palette_sections(
 
     if scope.is_none() || scope == Some("d:") {
         let mut doc_entries = Vec::new();
-        for hit in session.palette_doc_hits.iter().take(6) {
+        for (idx, hit) in session.palette_doc_hits.iter().take(6).enumerate() {
             let title = if hit.heading.trim().is_empty() {
                 hit.rel_path.clone()
             } else {
@@ -1380,7 +1380,7 @@ fn build_palette_sections(
                 hit.snippet.trim().to_owned()
             };
             doc_entries.push(PaletteEntry {
-                id: format!("palette-doc-{}-{}", hit.doc_id, hit.heading),
+                id: format!("palette-doc-{idx}-{}-{}", hit.doc_id, hit.heading),
                 icon: "file-text",
                 icon_color: theme::ACCENT,
                 title,
