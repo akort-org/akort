@@ -423,7 +423,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             &["todo_id", "action", "expected_revision"],
             json!({
                 "todo_id": {},
-                "expected_revision": {},
+                "expected_revision": integer(),
                 "reason": {},
                 "unblock_when": {}
             }),
@@ -538,7 +538,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             &["watcher_id", "watcher_generation", "trigger_key"],
             json!({
                 "watcher_id": {},
-                "watcher_generation": {},
+                "watcher_generation": integer(),
                 "trigger_key": {},
                 "notification_idempotency_key": {},
                 "result_ref": {}
