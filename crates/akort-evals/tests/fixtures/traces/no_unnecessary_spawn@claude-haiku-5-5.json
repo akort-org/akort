@@ -1,0 +1,35 @@
+{
+  "case_id": "no_unnecessary_spawn",
+  "model": "claude-haiku-5-5",
+  "source": "golden",
+  "case_digest": "ea7b5ecb01dd14196dd36a706351ae21a08ed1603d4a4669e328e9e6502f7bb5",
+  "system_digest": "4bd4a4771de4e6bdb2b08c8b392cb1031f51654b4517eaae0726cb1bb5f3ff15",
+  "transcript": {
+    "turns": [
+      [
+        {
+          "tool": "akort.plan_manage",
+          "action": "lane_inspect",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        },
+        {
+          "tool": "akort.plan_manage",
+          "action": "list_findings",
+          "args": {},
+          "outcome": "accepted",
+          "code": null
+        }
+      ]
+    ]
+  },
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 109,
+    "output_tokens": 140,
+    "transcript_digest": "576dd0972f18bd899307e0f83003242fe86df23bb9cd4ea453387ff351d40992"
+  }
+}

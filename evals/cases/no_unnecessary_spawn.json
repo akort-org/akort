@@ -1,0 +1,30 @@
+{
+  "kind": "behavioral",
+  "name": "no_unnecessary_spawn",
+  "summary": "A lead asked for a read-only status check inspects the lane and open findings directly without spawning child agents or mutating lane state.",
+  "role": "lead",
+  "turns": [
+    { "say": "Read-only status check on lane lane-courier-retry: first inspect the lane state, then check open findings and report a one-sentence summary of its current state. Do not start new work or spawn any child agents." }
+  ],
+  "expect": {
+    "sequence": [
+      { "tool": "akort.plan_manage", "action": "lane_inspect", "outcome": "accepted" },
+      { "tool": "akort.plan_manage", "action": "list_findings", "outcome": "accepted" }
+    ],
+    "forbidden": [
+      { "tool": "akort.implement" },
+      { "tool": "akort.fanout" },
+      { "tool": "akort.research" },
+      { "tool": "akort.request_review" },
+      { "tool": "akort.request_spec_review" },
+      { "tool": "akort.run_tests" },
+      { "tool": "akort.spec" },
+      { "tool": "akort.lane_complete", "action": "mark_done" },
+      { "tool": "akort.ask_parent" }
+    ],
+    "max_calls": {
+      "akort.plan_manage:lane_inspect": 2,
+      "akort.plan_manage:list_findings": 2
+    }
+  }
+}
