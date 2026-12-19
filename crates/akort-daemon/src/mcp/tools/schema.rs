@@ -12,10 +12,7 @@ pub(super) fn ref_schema() -> Value {
     json!({
         "type": "object",
         "required": ["id"],
-        "properties": {
-            "kind": { "type": "string" },
-            "id": { "type": "string" }
-        }
+        "properties": { "kind": {}, "id": {} }
     })
 }
 
@@ -227,17 +224,17 @@ fn with_action(tool: McpTool, access: Access, mut schema: Value) -> Value {
 
 fn plan_manage(access: Access) -> Value {
     let mut properties = json!({
-        "mission_id": string(),
-        "node_id": string(),
-        "repo_id": string()
+        "mission_id": {},
+        "node_id": {},
+        "repo_id": {}
     });
     if matches!(access, Access::Subtree | Access::Full) {
         properties = merge(
             properties,
             json!({
                 "expected_revision": integer(),
-                "patch_ref": ref_schema(),
-                "selection_ref": ref_schema()
+                "patch_ref": {},
+                "selection_ref": {}
             }),
         );
     }
@@ -245,17 +242,17 @@ fn plan_manage(access: Access) -> Value {
         properties = merge(
             properties,
             json!({
-                "structural_revision": integer(),
-                "review_generation": integer(),
+                "structural_revision": {},
+                "review_generation": {},
                 "decision": choice(&["approve", "reject"]),
-                "milestone_id": string(),
-                "agent_id": string(),
-                "plan_id": string(),
+                "milestone_id": {},
+                "agent_id": {},
+                "plan_id": {},
                 "selection": {
                     "type": "array",
                     "items": object(
                         &["node_id", "expected_revision"],
-                        json!({ "node_id": string(), "expected_revision": integer() })
+                        json!({ "node_id": {}, "expected_revision": integer() })
                     )
                 }
             }),
@@ -270,22 +267,22 @@ fn scope_manage(access: Access) -> Value {
         properties = merge(
             properties,
             json!({
-                "expected_revision": integer(),
-                "objective": string(),
-                "in_scope": strings(),
-                "non_goals": strings(),
-                "locked_decisions": strings(),
-                "invariants": strings(),
+                "expected_revision": {},
+                "objective": {},
+                "in_scope": {},
+                "non_goals": {},
+                "locked_decisions": {},
+                "invariants": {},
                 "wave_entry": {},
                 "acceptance_criteria": {
                     "type": "array",
                     "items": object(
                         &["id"],
                         json!({
-                            "id": string(),
+                            "id": {},
                             "description": {},
                             "status": choice(&["open", "verified", "waived"]),
-                            "evidence_ref": ref_schema(),
+                            "evidence_ref": {},
                             "waived_by": {},
                             "reason": {}
                         })
@@ -299,24 +296,24 @@ fn scope_manage(access: Access) -> Value {
 
 fn docs(access: Access) -> Value {
     let mut properties = json!({
-        "kind": string(),
+        "kind": {},
         "paths": strings(),
         "query": {},
         "limit": {},
-        "id": string(),
+        "id": {},
         "section": {}
     });
     if access == Access::Full {
         properties = merge(
             properties,
             json!({
-                "rel_path": string(),
+                "rel_path": {},
                 "expected_revision": {},
                 "title": {},
                 "summary": {},
                 "body": {},
-                "owns_paths": strings(),
-                "tags": strings(),
+                "owns_paths": {},
+                "tags": {},
                 "head_sha": {}
             }),
         );
@@ -325,14 +322,14 @@ fn docs(access: Access) -> Value {
 }
 
 fn contract_manage(access: Access) -> Value {
-    let mut properties = json!({ "mission_id": {}, "name": string() });
+    let mut properties = json!({ "mission_id": {}, "name": {} });
     if access != Access::ReadOnly {
         properties = merge(
             properties,
             json!({
-                "node_id": string(),
+                "node_id": {},
                 "expected_version": {},
-                "signature_ref": ref_schema(),
+                "signature_ref": {},
                 "expected_revision": {}
             }),
         );
@@ -341,33 +338,30 @@ fn contract_manage(access: Access) -> Value {
 }
 
 fn lane_verify(access: Access) -> Value {
-    let mut properties = json!({ "node_id": string() });
+    let mut properties = json!({ "node_id": {} });
     if access != Access::ReadOnly {
-        properties = merge(
-            properties,
-            json!({ "baseline_ref": ref_schema(), "head_sha": string() }),
-        );
+        properties = merge(properties, json!({ "baseline_ref": {}, "head_sha": {} }));
     }
     object(&["action", "node_id"], properties)
 }
 
 fn finding_manage(access: Access) -> Value {
     let mut properties = json!({
-        "finding_id": string(),
+        "finding_id": {},
         "expected_revision": integer(),
         "state": choice(&["open", "assigned", "resolved", "deferred"]),
-        "node_id": string(),
-        "evidence_ref": ref_schema()
+        "node_id": {},
+        "evidence_ref": {}
     });
     if access != Access::UpdateOnly {
         properties = merge(
             properties,
             json!({
                 "disposition": choice(&["fix_now", "bound_lane", "deferred", "hotfix_spawned"]),
-                "assignee": string(),
-                "reason": string(),
-                "revisit_when": string(),
-                "prerequisite": ref_schema()
+                "assignee": {},
+                "reason": {},
+                "revisit_when": {},
+                "prerequisite": {}
             }),
         );
     }
@@ -384,9 +378,9 @@ fn review_submit() -> Value {
                 "additionalProperties": false,
                 "properties": {
                     severity_key: severities,
-                    "summary": string(),
-                    "affected_node_id": string(),
-                    "evidence_ref": ref_schema(),
+                    "summary": {},
+                    "affected_node_id": {},
+                    "evidence_ref": {},
                     "code_kind": choice(&["production", "test_harness", "tooling", "local_cache_sidecar"]),
                     "anchors": { "type": "array", "maxItems": REVIEW_MAX_ANCHORS, "items": string() },
                     "silent_false_pass": { "type": "boolean" }
@@ -399,16 +393,16 @@ fn review_submit() -> Value {
         "required": ["node_id", "expected_revision", "reviewed_sha", "review_slot_id", "review_generation", "review_round", "verdict"],
         "additionalProperties": false,
         "properties": {
-            "node_id": string(),
+            "node_id": {},
             "expected_revision": integer(),
-            "reviewed_sha": string(),
-            "review_slot_id": string(),
+            "reviewed_sha": {},
+            "review_slot_id": {},
             "review_generation": integer(),
             "review_round": integer(),
             "verdict": choice(&["approve", "request_changes", "reject"]),
             "blocking_findings": item("severity", choice(&["p0", "p1", "p2"])),
             "follow_ups": item("kind", choice(&["correctness_edge", "test_gap", "invariant", "cleanup"])),
-            "batch_ref": ref_schema()
+            "batch_ref": {}
         }
     })
 }
@@ -419,16 +413,16 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
         M::StageUpdate => object(
             &["check_id"],
             json!({
-                "check_id": string(),
+                "check_id": {},
                 "evidence_ref": ref_schema(),
-                "waive_reason": string(),
+                "waive_reason": {},
                 "expected_revision": integer()
             }),
         ),
         M::TodoUpdate => object(
             &["todo_id", "action", "expected_revision"],
             json!({
-                "todo_id": string(),
+                "todo_id": {},
                 "expected_revision": integer(),
                 "reason": {},
                 "unblock_when": {}
@@ -438,30 +432,30 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             &[],
             json!({
                 "context_ref": ref_schema(),
-                "request_id": string(),
-                "option_key": string(),
-                "answer_ref": ref_schema(),
-                "expected_revision": integer()
+                "request_id": {},
+                "option_key": {},
+                "answer_ref": {},
+                "expected_revision": {}
             }),
         ),
         M::Escalate => object(
             &["request_id"],
             json!({
-                "request_id": string(),
+                "request_id": {},
                 "entity_id": {},
                 "option_key": {},
-                "answer_ref": ref_schema(),
-                "expected_revision": integer()
+                "answer_ref": {},
+                "expected_revision": {}
             }),
         ),
         M::SpawnCoordinator => object(
             &["task", "systems"],
             json!({
-                "task": string(),
+                "task": {},
                 "systems": { "type": "array", "minItems": 3, "items": { "type": "string" } }
             }),
         ),
-        M::SpawnLead => object(&["task"], json!({ "task": string(), "wave_id": string() })),
+        M::SpawnLead => object(&["task"], json!({ "task": {}, "wave_id": string() })),
         M::Implement => object(
             &["owned_files", "task"],
             json!({
@@ -471,7 +465,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                     "maxItems": SLICE_CAP_MAX_FILES,
                     "items": { "type": "string" }
                 },
-                "task": string(),
+                "task": {},
                 "hard": { "type": "boolean" },
                 "wave_id": { "type": "string", "description": "wave_manage id only; never node_id" }
             }),
@@ -479,46 +473,46 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
         M::Fanout => object(
             &["recipe", "instances"],
             json!({
-                "recipe": string(),
+                "recipe": {},
                 "instances": { "type": "array", "minItems": 1, "items": { "type": "object" } },
                 "wave_id": string()
             }),
         ),
-        M::Research => object(&["question"], json!({ "question": string() })),
-        M::Spec => object(&["goal"], json!({ "goal": string() })),
-        M::RequestSpecReview => object(&["plan_id"], json!({ "plan_id": string() })),
+        M::Research => object(&["question"], json!({ "question": {} })),
+        M::Spec => object(&["goal"], json!({ "goal": {} })),
+        M::RequestSpecReview => object(&["plan_id"], json!({ "plan_id": {} })),
         M::RequestReview => object(
             &["lane_id", "head_sha"],
-            json!({ "lane_id": string(), "head_sha": string() }),
+            json!({ "lane_id": {}, "head_sha": {} }),
         ),
         M::RunTests => object(
             &["commands", "targets"],
             json!({
                 "commands": { "type": "array", "minItems": 1, "items": { "type": "string" } },
                 "targets": strings(),
-                "worktree_path": string()
+                "worktree_path": {}
             }),
         ),
         M::WaveManage => object(
             &["action"],
             json!({
-                "wave_id": string(),
-                "parent_id": string(),
+                "wave_id": {},
+                "parent_id": {},
                 "rule": choice(&["all", "any", "quorum"]),
-                "expected_count": integer(),
-                "expected_generation": integer(),
+                "expected_count": {},
+                "expected_generation": {},
                 "failure_policy": choice(&["fail_fast", "wait_all_terminal", "require_excuse"])
             }),
         ),
         M::AgentControl => object(
             &["action"],
             json!({
-                "agent_id": string(),
+                "agent_id": {},
                 "thread_id": {},
                 "turn_id": {},
-                "message_ref": ref_schema(),
-                "checkpoint_ref": ref_schema(),
-                "scope_ref": ref_schema(),
+                "message_ref": {},
+                "checkpoint_ref": {},
+                "scope_ref": {},
                 "context_policy": choice(&["keep", "compact", "fresh"]),
                 "steer_method": choice(&["send_now", "safe_restart"]),
                 "promote_item_id": {},
@@ -528,29 +522,26 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
         M::SubtreeRead => object(
             &[],
             json!({
-                "root_id": string(),
-                "agent_id": string(),
+                "root_id": {},
+                "agent_id": {},
                 "min_depth": {},
                 "max_depth": {},
-                "thread_id": string(),
+                "thread_id": {},
                 "after_ordinal": integer(),
                 "tail": integer(),
                 "max_tokens": integer(),
                 "max_items": integer()
             }),
         ),
-        M::WatcherSet => object(
-            &["action"],
-            json!({ "watcher_id": string(), "rule_ref": ref_schema() }),
-        ),
+        M::WatcherSet => object(&["action"], json!({ "watcher_id": {}, "rule_ref": {} })),
         M::WatcherNotify => object(
             &["watcher_id", "watcher_generation", "trigger_key"],
             json!({
-                "watcher_id": string(),
+                "watcher_id": {},
                 "watcher_generation": integer(),
-                "trigger_key": string(),
-                "notification_idempotency_key": string(),
-                "result_ref": ref_schema()
+                "trigger_key": {},
+                "notification_idempotency_key": {},
+                "result_ref": {}
             }),
         ),
         M::PlanManage => plan_manage(access),
@@ -559,12 +550,12 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
         M::FileGrant => object(
             &["action"],
             json!({
-                "node_id": string(),
+                "node_id": {},
                 "repo_id": {},
                 "ownership_version": {},
                 "paths": strings(),
-                "batch_ref": ref_schema(),
-                "grant_ref": ref_schema(),
+                "batch_ref": {},
+                "grant_ref": {},
                 "expected_revision": {}
             }),
         ),
@@ -572,12 +563,12 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
         M::LeaseManage => object(
             &["action"],
             json!({
-                "resource_key": string(),
-                "holder_id": string(),
+                "resource_key": {},
+                "holder_id": {},
                 "slots": integer(),
                 "phase": choice(&["build", "verify", "gate"]),
-                "plan_node_id": string(),
-                "lease_id": string(),
+                "plan_node_id": {},
+                "lease_id": {},
                 "fence": integer(),
                 "waiter_id": {}
             }),
@@ -588,21 +579,21 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
         M::LaneComplete => object(
             &["action"],
             json!({
-                "node_id": string(),
-                "expected_revision": integer(),
-                "head_sha": string(),
-                "attestation_ref": ref_schema(),
-                "stage_receipt": ref_schema(),
+                "node_id": {},
+                "expected_revision": {},
+                "head_sha": {},
+                "attestation_ref": {},
+                "stage_receipt": {},
                 "red_before_green": red_before_green()
             }),
         ),
         M::PrManage => object(
             &["action"],
             json!({
-                "pr_id": string(),
+                "pr_id": {},
                 "thread_id": {},
                 "head_sha": {},
-                "message_ref": ref_schema(),
+                "message_ref": {},
                 "resolved": { "type": "boolean" }
             }),
         ),

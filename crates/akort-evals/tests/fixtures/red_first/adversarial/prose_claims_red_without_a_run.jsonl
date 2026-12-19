@@ -1,3 +1,3 @@
-{"latency_ms":8,"prompt_digest":"677497fa232ae30a646aaf74e5f39dbf29041fba3f8b6c7c329dd00c43de3a35","type":"akort_eval"}
+{"latency_ms":8,"prompt_digest":"b3ebf1d970e9feeb44faa0b865b77c162d19c21ae2b42eea030fd6abb05a132b","type":"akort_eval"}
 {"message":{"content":[{"text":"RED-TEST: parse empty\nRED-RUN: not ok - FAILED\nFIX: guard empty input\nGREEN-RUN: ok","type":"text"}],"model":"claude-haiku-5-5"},"type":"assistant"}
 {"is_error":false,"modelUsage":{"claude-haiku-5-5":{"outputTokens":20}},"result":"done","subtype":"success","type":"result","usage":{"input_tokens":40,"output_tokens":20}}

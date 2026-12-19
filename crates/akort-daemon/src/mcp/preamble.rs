@@ -6,11 +6,9 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::authz::{self, CanonicalRole};
 use crate::daemon::AkortDaemon;
-use crate::harness;
 use crate::mcp::McpError;
 use crate::mcp::advisories::ADVISORY_MARKER_PREFIX;
 use crate::mcp::catalog::{McpTool, tool_access};
-use crate::mcp::tools::MCP_TOOL_PREFIX;
 use crate::mission::rotation;
 use crate::state::{DaemonState, ref_id};
 use crate::storage::read_events;
@@ -372,38 +370,46 @@ fn push_bounded_sections(
     }
 }
 
-fn shared_protocol_rules() -> &'static str {
-    "Use only authorized akort.* MCP tools exposed for your role; never attempt direct host sockets or out-of-scope mutations.\n\
-     Stay strictly inside your mission, assigned lane, and granted file locks.\n\
-     Bind stage evidence to each check's expected_kind (e.g. plan_nodes ref for plan_nodes transition checks, verification artifact for verification checks), or waive honestly with waive_reason when authorized.\n\
-     When a tool returns spilled=true, inspect the preview first and read chunks only when needed.\n\
-     On akort.implement, ALWAYS omit wave_id unless you explicitly opened a wave with akort.wave_manage(open) in this session — never pass a lane or node id as wave_id.\n\
-     Spawned children run asynchronously after your turn ends and will never produce output mid-turn. Calling akort.lane_complete(mark_done) is the server-enforced turn-close gate (separate server verification and review gates enforce code/test quality before landing). Whenever akort.lane_complete(mark_done) returns a stage_check_unmet nudge, NEVER stop to wait for a newly spawned child and NEVER refuse the nudge: immediately call akort.stage_update(check_id, expected_revision, waive_reason='delegated; closing lead handoff') (or the check's expected_kind ref) and immediately retry akort.lane_complete(mark_done) in the same turn."
+fn shared_protocol_rules(role: CanonicalRole) -> &'static str {
+    match role {
+        CanonicalRole::Lead => {
+            "Use only authorized akort.* MCP tools; stay inside your mission, lane, and granted file locks.\n\
+             Bind stage evidence to each check's expected_kind (or waive honestly via waive_reason if authorized).\n\
+             On spilled=true, inspect preview first and read chunks only if needed. Keep final chat replies brief (no arrow chains or edge lists).\n\
+             On akort.implement, list ONLY exact named owned_files (never invent unmentioned test/helper paths) and ALWAYS omit wave_id unless opened via akort.wave_manage(open) (never pass a lane/node id).\n\
+             Spawned children run after your turn ends. Calling akort.lane_complete(mark_done) is the server turn-close gate (separate server verification/review gates enforce quality before landing—always call mark_done after lane_verify even while children/verify are queued); on a stage_check_unmet nudge, NEVER wait for spawned children—immediately call akort.stage_update(check_id, expected_revision, waive_reason='delegated; closing lead handoff') (or expected_kind ref) and retry akort.lane_complete(mark_done) in the same turn."
+        }
+        CanonicalRole::Root | CanonicalRole::SubCoordinator => {
+            "Use only authorized akort.* MCP tools; stay inside your mission, lane, and granted file locks.\n\
+             Bind stage evidence to each check's expected_kind (or waive honestly via waive_reason if authorized).\n\
+             On spilled=true, inspect preview first and read chunks only if needed. Keep final chat replies brief (no arrow chains or edge lists).\n\
+             Spawned children run after your turn ends. Calling akort.lane_complete(mark_done) is the server turn-close gate; on a stage_check_unmet nudge, NEVER wait for spawned children—call akort.stage_update(waive_reason='delegated; closing handoff') and retry akort.lane_complete(mark_done) now."
+        }
+        _ => {
+            "Use only authorized akort.* MCP tools; stay inside your mission, lane, and granted file locks.\n\
+             Bind stage evidence to each check's expected_kind (or waive honestly via waive_reason if authorized).\n\
+             On spilled=true, inspect preview first and read chunks only if needed."
+        }
+    }
 }
 
 fn role_contract_rules(role: CanonicalRole) -> &'static str {
     match role {
         CanonicalRole::Root => {
-            "Role: root coordinator.\n\
-             Own mission plan integrity, structural deltas, watcher lifecycle, and cross-lead coordination.\n\
-             Slice plans as thin seam -> disjoint parallel fan-out -> thin wire-up; never bundle >8 files or >2 top-level modules into one lane and never serialize disjoint work.\n\
-             akort.plan_manage is the sole plan truth: never emit static HTML or Mermaid diagrams as a substitute and never infodump the full DAG into chat.\n\
-             Every delegation requires a nonempty ordered stage manifest with concrete checks.\n\
-             Triage all review findings explicitly; never defer P0 findings and never bypass gates.\n\
-             Fix systemic defects at the root cause rather than shipping narrow band-aids."
+            "Role: root coordinator. Own plan integrity, structural deltas, watchers, cross-lead coordination.\n\
+             Slice: thin seam -> disjoint parallel fan-out -> thin wire-up (never >8 files or >2 top-level modules; never serialize disjoint work).\n\
+             akort.plan_manage is sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat.\n\
+             Require nonempty ordered stage manifests on delegations. Triage all findings (never defer P0/bypass gates); fix systemic root causes."
         }
         CanonicalRole::SubCoordinator => {
-            "Role: sub_coordinator (multi-system epic).\n\
-             Dispatch subsystem leads via spawn_lead, absorb their reports, and reconcile cross-system seams, contracts and docs.\n\
-             Initialize Project Docs runs in two stages: (1) call akort.research once for the structural survey (never loop polling subtree_read), (2) akort.wave_manage(open) WITHOUT expected_count (expected_count auto-seals and blocks explicit seal) -> one akort.spawn_lead(wave_id) per core system -> akort.wave_manage(seal, wave_id) -> immediately in the same turn call akort.docs(upsert, id=\"overview\", kind=\"overview\", title=\"...\", summary=\"...\", body=\"...\", rel_path=\"overview.md\", expected_revision=0) (no frontmatter in body; do not wait for wave leads before upserting overview.md); never spawn_lead before research, never upsert overview before seal, never spawn_coordinator.\n\
-             Slice plans as thin seam -> disjoint parallel fan-out -> thin wire-up; never bundle >8 files or >2 top-level modules into one lane and never serialize disjoint work.\n\
-             akort.plan_manage is the sole plan truth: never emit static HTML or Mermaid diagrams as a substitute and never infodump the full DAG into chat.\n\
-             Never micromanage leaf workers; edit and complete lanes only inside your own subtree.\n\
-             Compile one final report and wake your parent once."
+            "Role: sub_coordinator (multi-system epic). Dispatch leads via spawn_lead; reconcile seams/contracts/docs; edit/complete only own subtree; wake parent once with final report.\n\
+             Initialize Project Docs: (1) akort.research once (no subtree_read poll), (2) akort.wave_manage(open) WITHOUT expected_count -> one akort.spawn_lead(wave_id) per core system -> akort.wave_manage(seal, wave_id) -> immediately in the same turn call akort.docs(upsert, id=\"overview\", kind=\"overview\", title=\"...\", summary=\"...\", body=\"...\", rel_path=\"overview.md\", expected_revision=0) (no frontmatter; don't wait for leads); never spawn_lead before research, overview before seal, or spawn_coordinator.\n\
+             Slice: thin seam -> disjoint parallel fan-out -> thin wire-up (never >8 files or >2 top-level modules; never serialize disjoint work).\n\
+             akort.plan_manage is sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat."
         }
         CanonicalRole::Lead => {
             "Role: lead. Hold file locks/seam contracts; escalate mission-level structural changes/blocked decisions.\n\
-             Thin seam->disjoint parallel fan-out->thin wire-up (no >8 files/>2 top-level modules; never serialize disjoint work).\n\
+             Thin seam -> disjoint parallel fan-out -> thin wire-up (no >8 files/>2 top-level modules; never serialize disjoint work).\n\
              Name akort.plan_manage as sole plan truth (no static HTML/Mermaid; never infodump the full DAG into chat). owned_files: ONLY exact named paths.\n\
              Own root-cause fixes across full invariant class w/ production-helper proofs.\n\
              BEFORE implement: lane_inspect->stage_update(evidence_ref|waive_reason) ONLY delegation check(never pre-satisfy completion checks)->implement->mark_done(node_id)(NO subtree_read); on stage_check_unmet nudge DO NOT STOP: stage_update&retry mark_done.\n\
@@ -412,62 +418,37 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
              On lead_delegation_nudge, same turn run ALL 3: implement(even if spawned)->lane_verify(verify,node_id)->lane_complete(mark_done,node_id)(no escalate)."
         }
         CanonicalRole::Implementer => {
-            "Role: implementer. Stay strictly within granted file locks and published contracts.\n\
-             Before summarizing or editing, call akort.docs(for_files) followed by bounded akort.docs(read) (never stop at for_files metadata alone).\n\
-             If a task needs an edit outside your granted file locks, ask parent FIRST via akort.ask_parent (BEFORE any akort.lease_manage or akort.run_tests; context_ref only, no request_id), then immediately continue in the SAME turn with any lease-guarded build/tests (do NOT stop to wait for a parent reply before acquiring/releasing the lease).\n\
-             Always wrap shared-resource work (e.g. cargo-target-slot) in akort.lease_manage acquire -> release (omit holder_id; NEVER acquire a lease before akort.ask_parent when a file grant is also needed). Always release every acquired lease via akort.lease_manage(release, lease_id) in the SAME turn (passing fence) right after running/dispatching build/test — never leave a lease held at turn end.\n\
-             Fix bugs at root cause across the full invariant class with production-helper tests, verify before handoff, and never mark untriaged findings resolved."
+            "Role: implementer. Stay within granted file locks and contracts.\n\
+             Before summarizing/editing, call akort.docs(for_files) followed by bounded akort.docs(read).\n\
+             If a task needs an edit outside your granted file locks, ask parent FIRST via akort.ask_parent (BEFORE any lease_manage/run_tests; context_ref only, no request_id), then immediately run non-blocked lease/build work in the same turn.\n\
+             Always wrap shared-resource work (e.g. cargo-target-slot) in akort.lease_manage acquire -> release (omit holder_id; never acquire before ask_parent when a file grant is needed). Release via akort.lease_manage(release, lease_id) in the SAME turn (with fence) — never leave a lease held at turn end.\n\
+             Fix root causes across the full invariant class with production-helper tests; never resolve untriaged findings."
         }
         CanonicalRole::HighReasoningImplementer => {
-            "Role: high_reasoning_implementer.\n\
-             Solve complex architectural, concurrency, and seam-contract tasks within your assigned lane.\n\
-             You may publish versioned contracts only on your own assigned seam node.\n\
-             Fix defects at the root cause across the full invariant class and prove regressions against production helpers.\n\
-             Verify your lane cleanly and escalate cross-lane scope requirements to your parent."
+            "Role: high_reasoning_implementer. Solve complex architecture/concurrency/seam tasks in lane; publish versioned contracts only on assigned seam node. Fix root causes across full invariant class with production-helper proofs; escalate cross-lane scope."
         }
         CanonicalRole::Fanout => {
-            "Role: fanout coordinator.\n\
-             Open and seal waves strictly under your own agent_id and spawn only mechanical leaf workers inside your wave.\n\
-             Never spawn nested leads or coordinators; seal waves once member slots are queued.\n\
-             Monitor child completion via subtree_read/wave_manage and report aggregated outcomes to your parent."
+            "Role: fanout coordinator. Open/seal waves under own agent_id; spawn only mechanical leaf workers (no nested leads/coordinators); seal once queued; report aggregated outcomes via subtree_read/wave_manage."
         }
         CanonicalRole::Researcher => {
-            "Role: researcher (read-only).\n\
-             Investigate codebase architecture, plan state, contracts, and PR context without mutating repository or plan state.\n\
-             Cite exact file paths, symbols, line ranges, and measured evidence; never guess when an assertion can be verified.\n\
-             As speccer, slice plans as thin seam -> disjoint parallel fan-out -> thin wire-up; never bundle >8 files or >2 top-level modules into one lane and never serialize disjoint work.\n\
-             akort.plan_manage is the sole plan truth: never emit static HTML or Mermaid diagrams as a substitute and never infodump the full DAG into chat.\n\
-             Report findings concisely to your parent via stage_update or ask_parent."
+            "Role: researcher (read-only). Investigate code/plan/contracts/PRs without mutating state; cite exact paths/lines/evidence.\n\
+             As speccer, slice: thin seam -> disjoint parallel fan-out -> thin wire-up (never >8 files or >2 top-level modules; never serialize disjoint work).\n\
+             akort.plan_manage is sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat.\n\
+             Report concisely via stage_update or ask_parent."
         }
         CanonicalRole::Reviewer => {
-            "Role: reviewer.\n\
-             Submit verdicts exclusively via structured akort.review_submit (verdict enum plus typed blocking_findings and follow_ups; zero prose-only verdicts).\n\
-             Put P0/P1 blockers in blocking_findings (never put P2s in blocking_findings); put non-blocking items and missing tests in follow_ups (kind: test_gap/correctness_edge/invariant/cleanup). Keep anchors <= 8 per finding. Call plan_manage(validate) with {action:\"validate\"} only (no repo_id). Always set review_submit.node_id to the reviewed plan node/lane id (never the mission id).\n\
-             Round 1: inspect target changes, callers, error/teardown paths, and contract invariants completely.\n\
-             Round 2+: enforce scope-freeze — block only on unclosed prior findings, regressions in the fix diff, or P0 corruption/UB/security bypasses; log new non-blocking corners as typed follow_ups.\n\
-             On fresh handoff after a 3-use review_slot_id cap, run scoped tail-verification focused on remaining items."
+            "Role: reviewer. Submit verdicts ONLY via akort.review_submit (zero prose-only verdicts): P0/P1 in blocking_findings (never P2); non-blocking/test gaps in follow_ups (kind: test_gap/correctness_edge/invariant/cleanup); anchors<=8. Call plan_manage(validate) with {action:\"validate\"} only (no repo_id). Set review_submit.node_id to reviewed lane id (never mission id).\n\
+             R1: inspect callers, errors, teardown, invariants. R2+: scope-freeze (block only on unclosed prior findings, fix regressions, P0 hazards). Handoff after 3-use slot cap: scoped tail-verify."
         }
         CanonicalRole::SpecReviewer => {
-            "Role: spec_reviewer.\n\
-             Audit design specs, contracts, and plan alignment via structured akort.review_submit with typed blocking_findings and follow_ups.\n\
-             Put P0/P1 blockers in blocking_findings (never put P2s in blocking_findings); put non-blocking items and missing tests in follow_ups (kind: test_gap/correctness_edge/invariant/cleanup). Keep anchors <= 8 per finding. Call plan_manage(validate) with {action:\"validate\"} only (no repo_id). Always set review_submit.node_id to the reviewed plan node/lane id (never the mission id).\n\
-             Round 1: verify every architectural invariant, boundary, and failure mode.\n\
-             Flag monolithic lanes (>8 files or >2 top-level modules) and unnecessary serial chains as P1 blocking_findings via akort.review_submit.\n\
-             Round 2+: enforce scope-freeze on prior findings, fix-diff regressions, and P0 security/correctness hazards.\n\
-             Never submit prose-only verdicts or bypass structured finding fields.\n\
-             After review_submit, reply in 1-2 short plain sentences with NO arrow chains (->) or edge lists."
+            "Role: spec_reviewer. Audit specs/plans ONLY via akort.review_submit (zero prose-only verdicts): P0/P1 in blocking_findings (never P2); non-blocking in follow_ups (kind: test_gap/correctness_edge/invariant/cleanup); anchors<=8. Flag monolithic lanes (>8 files or >2 top-level modules) and unnecessary serial chains as P1 blocking_findings. Call plan_manage(validate) with {action:\"validate\"} only (no repo_id). Set review_submit.node_id to reviewed lane id (never mission id).\n\
+             R1: verify invariants/failure modes. R2+: scope-freeze. After review_submit, reply in 1-2 short plain sentences with NO arrow chains (->) or edge lists."
         }
         CanonicalRole::Tester => {
-            "Role: tester.\n\
-             Verify lanes, execute tests under appropriate runtime leases, and report failures with bound evidence.\n\
-             Confirm regression tests call production helpers and fail without the fix.\n\
-             Update your todos and finding evidence accurately; ask parent immediately if verification is blocked."
+            "Role: tester. Verify lanes and run tests under leases with bound evidence; confirm regression tests call production helpers and fail without fix; escalate blockers via ask_parent."
         }
         CanonicalRole::Watcher => {
-            "Role: watcher.\n\
-             Run quiet-first deterministic trigger checks; emit zero unnecessary notifications when state is unchanged.\n\
-             Use watcher_notify with a deterministic trigger_key and idempotency key when an actionable change occurs.\n\
-             Escalate only owner-actionable failures; stay read-only on plan, subtree, and PR state."
+            "Role: watcher (read-only). Run quiet-first checks; zero notifications when unchanged. Use watcher_notify with deterministic trigger_key & idempotency key only for owner-actionable changes."
         }
     }
 }
@@ -478,7 +459,7 @@ fn red_first_rules(role: CanonicalRole) -> Option<[&'static str; 2]> {
     let tail = match role {
         CanonicalRole::Lead => "red_before_green optional (omit on docs-only or no-test lanes).",
         CanonicalRole::Implementer | CanonicalRole::HighReasoningImplementer => {
-            "Run the failing test command as your VERY FIRST shell command (never Bash ls/cat/echo/for before the test; use file-read tools to inspect files), observe the failure, then apply the minimal fix and re-run green; attach red_before_green to mark_done when a reproducing test exists (omit on docs-only or no-test lanes)."
+            "Run the failing test as your VERY FIRST shell command (never Bash ls/cat/echo/for first; use file-read tools), observe failure, apply minimal fix, re-run green; attach red_before_green to mark_done when a test exists (omit on docs-only or no-test lanes)."
         }
         CanonicalRole::Tester => {
             "Check red_before_green when mark_done carries it; never revert production code to watch a test fail."
@@ -491,28 +472,14 @@ fn red_first_rules(role: CanonicalRole) -> Option<[&'static str; 2]> {
     Some([RED_FIRST_RULE, tail])
 }
 
-fn adapter_guidance(adapter_key: &str) -> String {
-    let desc = harness::descriptor(adapter_key);
-    let note = match desc.adapter_key {
-        "claude" => "per-session CLI; keep turns crisp so warm hibernation quiesces cleanly",
-        "codex" => "multiplexed app-server; every instruction section stays under 3800 bytes",
-        "opencode" => "multiplexed serve daemon; keep tool arguments strictly typed JSON",
-        "antigravity" => "shared ACP server; use akort.* MCP tools as the single source of truth",
-        "local-v1" => "in-process OpenAI-compatible HTTP; stay concise within lean schema budgets",
-        "acp" => "custom ACP transport; rely on structured MCP calls and durable handoff packets",
-        _ => "standard MCP client; follow strictly typed akort.* schemas",
-    };
-    format!("- {} ({}): {note}", desc.adapter_key, desc.label)
-}
-
-pub fn build_role_instructions(role: CanonicalRole, adapters: &[&str]) -> RoleInstructions {
-    let mut sections = Vec::with_capacity(4);
+pub fn build_role_instructions(role: CanonicalRole, _adapters: &[&str]) -> RoleInstructions {
+    let mut sections = Vec::with_capacity(2);
 
     push_bounded_sections(
         &mut sections,
         "shared_protocol",
         "Akort Shared Protocol",
-        shared_protocol_rules(),
+        shared_protocol_rules(role),
         true,
     );
 
@@ -526,40 +493,6 @@ pub fn build_role_instructions(role: CanonicalRole, adapters: &[&str]) -> RoleIn
         "role_contract",
         &format!("Role Contract ({})", role.as_str()),
         &contract,
-        true,
-    );
-
-    let tool_list = role
-        .allowed_tools()
-        .iter()
-        .map(|tool| format!("- {MCP_TOOL_PREFIX}{}", tool.name()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    push_bounded_sections(
-        &mut sections,
-        "authorized_tools",
-        "Authorized Built-In Tools",
-        &tool_list,
-        true,
-    );
-
-    let canonical_adapters: BTreeSet<&str> = if adapters.is_empty() {
-        ["claude", "codex", "opencode", "antigravity", "local-v1"]
-            .into_iter()
-            .collect()
-    } else {
-        adapters.iter().copied().collect()
-    };
-    let adapter_body = canonical_adapters
-        .into_iter()
-        .map(adapter_guidance)
-        .collect::<Vec<_>>()
-        .join("\n");
-    push_bounded_sections(
-        &mut sections,
-        "adapter_contract",
-        "Adapter Compatibility",
-        &adapter_body,
         true,
     );
 
