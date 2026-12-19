@@ -376,7 +376,7 @@ fn shared_protocol_rules(role: CanonicalRole) -> &'static str {
             "Use only authorized akort.* MCP tools; stay inside your mission, lane, and granted file locks.\n\
              Bind stage evidence to each check's expected_kind (or waive honestly via waive_reason if authorized).\n\
              On spilled=true, inspect preview first and read chunks only if needed.\n\
-             On akort.implement, ALWAYS omit wave_id unless opened via akort.wave_manage(open) (never pass a lane/node id).\n\
+             On akort.implement, list ONLY exact named owned_files (never invent unmentioned test/helper paths) and ALWAYS omit wave_id unless opened via akort.wave_manage(open) (never pass a lane/node id).\n\
              Spawned children run after your turn ends. Calling akort.lane_complete(mark_done) is the server turn-close gate (separate server verification/review gates enforce quality before landing—always call mark_done after lane_verify even while children/verify are queued); on a stage_check_unmet nudge, NEVER wait for spawned children—immediately call akort.stage_update(check_id, expected_revision, waive_reason='delegated; closing lead handoff') (or expected_kind ref) and retry akort.lane_complete(mark_done) in the same turn."
         }
         CanonicalRole::Root | CanonicalRole::SubCoordinator => {
