@@ -242,8 +242,8 @@ fn plan_manage(access: Access) -> Value {
         properties = merge(
             properties,
             json!({
-                "structural_revision": integer(),
-                "review_generation": integer(),
+                "structural_revision": {},
+                "review_generation": {},
                 "decision": choice(&["approve", "reject"]),
                 "milestone_id": {},
                 "agent_id": {},
@@ -267,7 +267,7 @@ fn scope_manage(access: Access) -> Value {
         properties = merge(
             properties,
             json!({
-                "expected_revision": integer(),
+                "expected_revision": {},
                 "objective": {},
                 "in_scope": {},
                 "non_goals": {},
@@ -282,7 +282,7 @@ fn scope_manage(access: Access) -> Value {
                             "id": {},
                             "description": {},
                             "status": choice(&["open", "verified", "waived"]),
-                            "evidence_ref": ref_schema(),
+                            "evidence_ref": {},
                             "waived_by": {},
                             "reason": {}
                         })
@@ -351,7 +351,7 @@ fn finding_manage(access: Access) -> Value {
         "expected_revision": integer(),
         "state": choice(&["open", "assigned", "resolved", "deferred"]),
         "node_id": {},
-        "evidence_ref": ref_schema()
+        "evidence_ref": {}
     });
     if access != Access::UpdateOnly {
         properties = merge(
@@ -380,7 +380,7 @@ fn review_submit() -> Value {
                     severity_key: severities,
                     "summary": {},
                     "affected_node_id": {},
-                    "evidence_ref": ref_schema(),
+                    "evidence_ref": {},
                     "code_kind": choice(&["production", "test_harness", "tooling", "local_cache_sidecar"]),
                     "anchors": { "type": "array", "maxItems": REVIEW_MAX_ANCHORS, "items": string() },
                     "silent_false_pass": { "type": "boolean" }
@@ -423,7 +423,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             &["todo_id", "action", "expected_revision"],
             json!({
                 "todo_id": {},
-                "expected_revision": integer(),
+                "expected_revision": {},
                 "reason": {},
                 "unblock_when": {}
             }),
@@ -435,7 +435,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "request_id": {},
                 "option_key": {},
                 "answer_ref": {},
-                "expected_revision": integer()
+                "expected_revision": {}
             }),
         ),
         M::Escalate => object(
@@ -445,7 +445,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "entity_id": {},
                 "option_key": {},
                 "answer_ref": {},
-                "expected_revision": integer()
+                "expected_revision": {}
             }),
         ),
         M::SpawnCoordinator => object(
@@ -499,8 +499,8 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "wave_id": {},
                 "parent_id": {},
                 "rule": choice(&["all", "any", "quorum"]),
-                "expected_count": integer(),
-                "expected_generation": integer(),
+                "expected_count": {},
+                "expected_generation": {},
                 "failure_policy": choice(&["fail_fast", "wait_all_terminal", "require_excuse"])
             }),
         ),
@@ -538,7 +538,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             &["watcher_id", "watcher_generation", "trigger_key"],
             json!({
                 "watcher_id": {},
-                "watcher_generation": integer(),
+                "watcher_generation": {},
                 "trigger_key": {},
                 "notification_idempotency_key": {},
                 "result_ref": {}
@@ -580,7 +580,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             &["action"],
             json!({
                 "node_id": {},
-                "expected_revision": integer(),
+                "expected_revision": {},
                 "head_sha": {},
                 "attestation_ref": {},
                 "stage_receipt": {},
