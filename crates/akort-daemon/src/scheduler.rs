@@ -1940,7 +1940,7 @@ pub fn implement_slice_fits(owned_files: usize) -> bool {
 
 /// Maximum concurrent non-terminal (`running`, `waiting`, `needs_you`, `queued`) agents in one mission.
 /// Terminal (`done`, `failed`, `stopped`) agents release their slot; reusing a warm review slot does not consume one.
-pub const MAX_ACTIVE_AGENTS_PER_MISSION: u64 = 32;
+pub const MAX_ACTIVE_AGENTS_PER_MISSION: u64 = 64;
 
 pub(crate) fn mission_active_agent_count(state: &DaemonState, mission_id: &str) -> u64 {
     let counts = state.agent_counts(mission_id);
