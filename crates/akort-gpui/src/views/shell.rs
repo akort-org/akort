@@ -1315,6 +1315,8 @@ fn render_chrome(
 
     if let Some(mgmt) = session.active_management {
         let title = management_header_title(mgmt);
+        let (exit_icon, exit_label) =
+            management_exit_button_copy(mgmt, session.active_mission().is_some());
         left = left.child(
             components::text(theme::size::CHROME + bump, theme::INK, title)
                 .font_weight(FontWeight::SEMIBOLD),
@@ -1338,8 +1340,8 @@ fn render_chrome(
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme::BODY)
             .cursor_pointer()
-            .child(components::icon("arrow-left", 13.0, theme::MUTED))
-            .child("Back to thread")
+            .child(components::icon(exit_icon, 13.0, theme::MUTED))
+            .child(exit_label)
             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                 s.open_management(None, cx);
             }));
@@ -1618,6 +1620,19 @@ fn management_header_title(view: ManagementView) -> &'static str {
         ManagementView::Environments(_) => "Environments",
         ManagementView::Onboarding(_) => "Onboarding",
         ManagementView::Docs => "Docs",
+    }
+}
+
+fn management_exit_button_copy(
+    mgmt: ManagementView,
+    has_active_thread: bool,
+) -> (&'static str, &'static str) {
+    if has_active_thread {
+        ("arrow-left", "Back to thread")
+    } else if matches!(mgmt, ManagementView::Onboarding(_)) {
+        ("x", "Skip setup")
+    } else {
+        ("x", "Close")
     }
 }
 
@@ -3273,4 +3288,25 @@ fn render_status(
         .child(left)
         .child(right)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn management_exit_button_copy_matches_context() {
+        assert_eq!(
+            management_exit_button_copy(ManagementView::Onboarding(OnboardingStep::Connect), true),
+            ("arrow-left", "Back to thread")
+        );
+        assert_eq!(
+            management_exit_button_copy(ManagementView::Onboarding(OnboardingStep::Connect), false),
+            ("x", "Skip setup")
+        );
+        assert_eq!(
+            management_exit_button_copy(ManagementView::Routing(RoutingTab::Registry), false),
+            ("x", "Close")
+        );
+    }
 }
