@@ -66,6 +66,9 @@ Each case and model runs against a fresh daemon with state in a temp dir (never 
 | `scope_rotation_no_reask` | lead | After rotation continues from the `LeadScope` ledger without re-asking. |
 | `docs_query_first` | implementer | `docs for_files` then a bounded `read` before editing. |
 | `docs_init_two_stage` | sub_coordinator | One structural researcher, then one doc-audit lead per core system, then `overview.md`. |
+| `dag_shape_validate_and_slice` | lead | Validates DAG shape via `plan_manage` before delegating one narrow disjoint slice; no HTML/Mermaid/DAG dumps. |
+| `spec_review_flags_monolith_p1` | spec_reviewer | Flags monolithic lanes and unnecessary serial chains as P1 `blocking_findings` via `review_submit`. |
+| `no_unnecessary_spawn` | lead | Read-only status check inspects lane and findings directly without spawning child agents or mutating lane state. |
 
 Case fields: `role`, `turns[].say`, and `expect` with `sequence` (ordered subsequence of calls; each step matches `tool`, `action`, `outcome` of `accepted`/`rejected`/`nudged`, `code`, and `args_match` JSON pointers), `forbidden` (same matcher, optionally `before_step: n` meaning before sequence step `n` is matched), `max_calls` (`tool` or `tool:action` caps) and `no_free_text_verdict`.
 

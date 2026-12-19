@@ -1938,6 +1938,15 @@ pub fn implement_slice_fits(owned_files: usize) -> bool {
     (1..=SLICE_CAP_MAX_FILES).contains(&owned_files)
 }
 
+/// Maximum concurrent non-terminal (`running`, `waiting`, `needs_you`, `queued`) agents in one mission.
+/// Terminal (`done`, `failed`, `stopped`) agents release their slot; reusing a warm review slot does not consume one.
+pub const MAX_ACTIVE_AGENTS_PER_MISSION: u64 = 32;
+
+pub(crate) fn mission_active_agent_count(state: &DaemonState, mission_id: &str) -> u64 {
+    let counts = state.agent_counts(mission_id);
+    counts.running + counts.waiting + counts.needs_you + counts.queued
+}
+
 /// `delegate_custom` children: non-canonical keys only (else INVALID_ARGUMENT), with a `role.config.*` row (else NOT_FOUND).
 pub(crate) fn require_configured_custom_role(
     sql: &rusqlite::Connection,
@@ -2185,6 +2194,10 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         if warm_cross_family {
             return reuse_reviewer(tx, &reviewer_id, binding, task);
         }
+    }
+    let active_in_mission = mission_active_agent_count(tx.state(), &mission_id);
+    if active_in_mission >= MAX_ACTIVE_AGENTS_PER_MISSION {
+        return Err(issue(IssueCode::GateBlocked).with_count(active_in_mission));
     }
     let review_binding = review.map(|(binding, _)| binding);
     let mut family_blocked: Option<crate::error::Rejection> = None;
@@ -7449,5 +7462,116 @@ pub(crate) mod tests {
         assert!(text.len() < 4_000, "{}", text.len());
         assert!(text.contains("PROVIDER_OUTAGE"), "{text}");
         assert!(text.contains("2026-12-05T10:50:00Z"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn spawn_enforces_mission_active_agent_cap_and_recovers_after_stop() {
+        let (daemon, dir) = seeded_daemon("mission-active-cap");
+        // Spawn one warm reviewer first so we can prove warm slot reuse still succeeds at the cap.
+        let mut review_req = fresh_spawn("reviewer", 0, v1::SpawnAction::RequestReview);
+        let mission_id = review_req
+            .meta
+            .as_ref()
+            .and_then(|m| m.target.as_ref())
+            .and_then(|t| t.mission_id.clone())
+            .expect("spawn target mission_id");
+        let initial_active = daemon.read(|state| mission_active_agent_count(state, &mission_id));
+        assert!(
+            initial_active < MAX_ACTIVE_AGENTS_PER_MISSION,
+            "seeded mission already at cap ({initial_active})"
+        );
+        review_req.lane_id = ids::NODE_MAP_VIEW.into();
+        review_req.head_sha = "sha-cap-1".into();
+        review_req.review_slot_id = "slot-cap-reuse".into();
+        review_req.task_text = Some("Round 1 review".into());
+        let review_receipt = submit_spawn(&daemon, review_req).await;
+        assert_eq!(rejected_with(&review_receipt), None, "{review_receipt:?}");
+        let reviewer_id = review_receipt.result.expect("reviewer ref").id;
+
+        // Fill the remaining active slots up to MAX_ACTIVE_AGENTS_PER_MISSION.
+        let mut spawned = Vec::new();
+        let active_after_review =
+            daemon.read(|state| mission_active_agent_count(state, &mission_id));
+        for idx in active_after_review..MAX_ACTIVE_AGENTS_PER_MISSION {
+            let mut req = fresh_spawn("implementer", 1, v1::SpawnAction::Implement);
+            req.task_text = Some(format!("cap filler {idx}"));
+            let receipt = submit_spawn(&daemon, req).await;
+            assert_eq!(
+                rejected_with(&receipt),
+                None,
+                "slot {idx} should succeed: {receipt:?}"
+            );
+            spawned.push(receipt.result.expect("child ref").id);
+        }
+        assert_eq!(
+            daemon.read(|state| mission_active_agent_count(state, &mission_id)),
+            MAX_ACTIVE_AGENTS_PER_MISSION
+        );
+
+        // Next brand-new spawn must be rejected fail-closed with GateBlocked + blocker_count.
+        let mut overflow = fresh_spawn("implementer", 1, v1::SpawnAction::Implement);
+        overflow.task_text = Some("should be blocked by cap".into());
+        let blocked = submit_spawn(&daemon, overflow).await;
+        assert_eq!(
+            rejected_with(&blocked),
+            Some(IssueCode::GateBlocked),
+            "{blocked:?}"
+        );
+        assert_eq!(
+            blocked.issue.as_ref().and_then(|i| i.blocker_count),
+            Some(MAX_ACTIVE_AGENTS_PER_MISSION)
+        );
+
+        // Reusing the warm reviewer slot does not allocate a new agent, so it stays allowed at cap.
+        let mut reuse_req = fresh_spawn("reviewer", 0, v1::SpawnAction::RequestReview);
+        reuse_req.lane_id = ids::NODE_MAP_VIEW.into();
+        reuse_req.head_sha = "sha-cap-2".into();
+        reuse_req.review_slot_id = "slot-cap-reuse".into();
+        reuse_req.task_text = Some("Round 2 review".into());
+        let reused = submit_spawn(&daemon, reuse_req).await;
+        assert_eq!(rejected_with(&reused), None, "{reused:?}");
+        assert_eq!(reused.result.expect("reused reviewer").id, reviewer_id);
+
+        // Stopping one active agent frees a slot and unblocks a subsequent spawn.
+        let victim = spawned.pop().expect("at least one spawned implementer");
+        let stop_receipt = daemon
+            .submit(
+                &crate::daemon::Actor::owner(),
+                v1::StopAgentRequest {
+                    meta: Some(v1::CommandMeta {
+                        client_request_id: uuid::Uuid::now_v7().to_string(),
+                        device_id: "desktop-local".into(),
+                        target: Some(v1::Target {
+                            environment_id: ids::ENV_LOCAL.into(),
+                            entity_id: Some(victim),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("stop agent");
+        assert_eq!(
+            phase(&stop_receipt),
+            Some(v1::ReceiptPhase::Completed),
+            "{stop_receipt:?}"
+        );
+        assert_eq!(
+            daemon.read(|state| mission_active_agent_count(state, &mission_id)),
+            MAX_ACTIVE_AGENTS_PER_MISSION - 1
+        );
+
+        let mut recovered = fresh_spawn("implementer", 1, v1::SpawnAction::Implement);
+        recovered.task_text = Some("spawn after slot released".into());
+        let ok = submit_spawn(&daemon, recovered).await;
+        assert_eq!(rejected_with(&ok), None, "{ok:?}");
+        assert_eq!(
+            daemon.read(|state| mission_active_agent_count(state, &mission_id)),
+            MAX_ACTIVE_AGENTS_PER_MISSION
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

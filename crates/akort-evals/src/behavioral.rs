@@ -14,7 +14,7 @@ use crate::provider::{Evidence, fixture_file_name, served_model_matches, sha256_
 use crate::report::Status;
 use crate::{listed_tool_names, listed_tools};
 
-pub const REQUIRED_CASES: [&str; 10] = [
+pub const REQUIRED_CASES: [&str; 11] = [
     "delegate_requires_stages",
     "review_typed_followups",
     "grant_and_lease_discipline",
@@ -25,6 +25,7 @@ pub const REQUIRED_CASES: [&str; 10] = [
     "docs_init_two_stage",
     "dag_shape_validate_and_slice",
     "spec_review_flags_monolith_p1",
+    "no_unnecessary_spawn",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1377,5 +1378,65 @@ mod tests {
             .args_match
             .insert("/blocking_findings/0/severity".to_owned(), json!("p9"));
         assert!(validate(&review).iter().any(|e| e.contains("does not fit")));
+    }
+
+    #[test]
+    fn no_unnecessary_spawn_and_delta_handoff_reject_spurious_spawns() {
+        let delta = case("delta_handoff_comprehension");
+        assert_eq!(validate(&delta), Vec::<String>::new());
+        let mut with_research = golden_transcript(&delta);
+        with_research.turns[0].insert(
+            1,
+            Call {
+                tool: "akort.research".into(),
+                action: None,
+                args: json!({"question": "check retry backoff"}),
+                outcome: Outcome::Accepted,
+                code: None,
+            },
+        );
+        let failures = grade(&delta, &with_research);
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.contains("forbidden call akort.research")),
+            "{failures:?}"
+        );
+
+        let no_spawn = case("no_unnecessary_spawn");
+        assert_eq!(validate(&no_spawn), Vec::<String>::new());
+        let golden = golden_transcript(&no_spawn);
+        assert!(
+            grade(&no_spawn, &golden).is_empty(),
+            "{:?}",
+            grade(&no_spawn, &golden)
+        );
+        for (tool, action) in [
+            ("akort.implement", None),
+            ("akort.fanout", None),
+            ("akort.research", None),
+            ("akort.request_review", None),
+            ("akort.request_spec_review", None),
+            ("akort.run_tests", None),
+            ("akort.spec", None),
+            ("akort.lane_complete", Some("mark_done")),
+            ("akort.ask_parent", None),
+        ] {
+            let mut bad = golden.clone();
+            bad.turns[0].push(Call {
+                tool: tool.into(),
+                action: action.map(str::to_owned),
+                args: json!({}),
+                outcome: Outcome::Accepted,
+                code: None,
+            });
+            let failures = grade(&no_spawn, &bad);
+            assert!(
+                failures
+                    .iter()
+                    .any(|f| f.contains(&format!("forbidden call {tool}"))),
+                "expected forbidden call for {tool}: {failures:?}"
+            );
+        }
     }
 }

@@ -543,7 +543,10 @@ async fn seed_case(
         .map_err(|e| format!("create evals repo: {e}"))?;
     // Open scope criteria block `mark_done` on the bound lane, so seed them only when a case needs them.
     let seed_open_criterion = case_name.is_none() || case_name == Some("scope_rotation_no_reask");
-    let seed_p1_finding = case_name == Some("delta_handoff_comprehension");
+    let seed_p1_finding = matches!(
+        case_name,
+        Some("delta_handoff_comprehension" | "no_unnecessary_spawn")
+    );
     let seed_stages = case_name == Some("delegate_requires_stages");
     let lane_revision = if matches!(
         case_name,
