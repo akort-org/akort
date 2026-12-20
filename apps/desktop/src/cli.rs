@@ -500,7 +500,7 @@ mod tests {
     fn accepts_inline_agent_chat_and_all_view_stems() {
         let inline = args(&["--view", "131-inline-agent-chat"]).unwrap();
         assert_eq!(inline.view.as_deref(), Some("131-inline-agent-chat"));
-        assert_eq!(VIEW_STEMS.len(), 35);
+        assert_eq!(VIEW_STEMS.len(), 39);
         for w2 in [
             "w2-tree",
             "w2-new-thread-popover",
@@ -509,6 +509,10 @@ mod tests {
             "w2-environments-3mode",
             "w2-portrait",
             "w2-4k",
+            "w2-onboarding-connect",
+            "w2-onboarding-project",
+            "w2-onboarding-stages",
+            "w2-onboarding-launch",
         ] {
             assert!(VIEW_STEMS.contains(&w2), "missing Wave 2 stem `{w2}`");
         }

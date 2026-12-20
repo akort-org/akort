@@ -329,7 +329,7 @@ pub enum WindowSlot {
 }
 
 /// Every view stem the capture harness accepts, matching board numbers without `-dark`.
-pub const VIEW_STEMS: [&str; 35] = [
+pub const VIEW_STEMS: [&str; 39] = [
     "101-focused",
     "102-veteran",
     "103-grid",
@@ -365,6 +365,10 @@ pub const VIEW_STEMS: [&str; 35] = [
     "w2-environments-3mode",
     "w2-portrait",
     "w2-4k",
+    "w2-onboarding-connect",
+    "w2-onboarding-project",
+    "w2-onboarding-stages",
+    "w2-onboarding-launch",
 ];
 
 const TOAST_INFO_MS: u64 = 3_500;
@@ -3114,6 +3118,26 @@ impl DesktopSession {
                 tab = PanelTab::Tree;
                 self.portrait_fraction = 0.45;
             }
+            "w2-onboarding-connect" => {
+                self.dev_mode = false;
+                self.active_mission_id.clear();
+                management = Some(Onboarding(OnboardingStep::Connect));
+            }
+            "w2-onboarding-project" => {
+                self.dev_mode = false;
+                self.active_mission_id.clear();
+                management = Some(Onboarding(OnboardingStep::Project));
+            }
+            "w2-onboarding-stages" => {
+                self.dev_mode = false;
+                self.active_mission_id.clear();
+                management = Some(Onboarding(OnboardingStep::Stages));
+            }
+            "w2-onboarding-launch" => {
+                self.dev_mode = false;
+                self.active_mission_id.clear();
+                management = Some(Onboarding(OnboardingStep::Launch));
+            }
             _ => {}
         }
         self.previous_tab = PanelTab::Tree;
@@ -4660,7 +4684,7 @@ mod tests {
             "akort://mission/mission-live-courier/agent/agent-map-view/thread/thread-map-view"
         );
         assert_eq!(AgentAction::ALL.len(), 10);
-        assert_eq!(VIEW_STEMS.len(), 35);
+        assert_eq!(VIEW_STEMS.len(), 39);
         assert!(VIEW_STEMS.contains(&"131-inline-agent-chat"));
         assert!(VIEW_STEMS.contains(&"102-veteran"));
         assert!(VIEW_STEMS.contains(&"130-agent-menu"));
@@ -4671,6 +4695,10 @@ mod tests {
         assert!(VIEW_STEMS.contains(&"w2-environments-3mode"));
         assert!(VIEW_STEMS.contains(&"w2-portrait"));
         assert!(VIEW_STEMS.contains(&"w2-4k"));
+        assert!(VIEW_STEMS.contains(&"w2-onboarding-connect"));
+        assert!(VIEW_STEMS.contains(&"w2-onboarding-project"));
+        assert!(VIEW_STEMS.contains(&"w2-onboarding-stages"));
+        assert!(VIEW_STEMS.contains(&"w2-onboarding-launch"));
     }
 
     #[test]
