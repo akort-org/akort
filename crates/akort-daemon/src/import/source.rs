@@ -22,14 +22,21 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Rejection, invalid, issue, not_found};
 
+#[allow(unused_imports)]
+pub use super::snapshots::{
+    ImportError, LoadedThreadTurns, MigrationItemMeta, MigrationMcpServer, MigrationMcpTransport,
+    MigrationPlan, MigrationPreferences, MigrationProject, MigrationThread, MigrationTurn,
+    load_snapshot_threads_turns,
+};
+
 pub(super) const MAX_DEPTH: usize = 32;
 pub(super) const MAX_ENTRIES: usize = 20_000;
 const MAX_SESSION_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) const MAX_SESSION_TURNS: usize = 5_000;
-const MAX_TURN_BYTES: usize = 64 * 1024;
+pub(super) const MAX_TURN_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SourceKind {
+pub enum SourceKind {
     Repo,
     Session,
     T3Code,
@@ -92,7 +99,7 @@ impl SourceKind {
 
 /// Identity of a source as previewed; stage and commit refuse once it no longer matches.
 #[derive(Clone, PartialEq, Message)]
-pub(super) struct Fingerprint {
+pub struct Fingerprint {
     #[prost(uint64, tag = "1")]
     pub dev: u64,
     #[prost(uint64, tag = "2")]
@@ -106,26 +113,31 @@ pub(super) struct Fingerprint {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SessionTurn {
+pub struct SessionTurn {
     pub assistant: bool,
     pub text: String,
     pub scrubbed: bool,
 }
 
-/// One importable (or explicitly skipped) unit of a snapshot: a thread, a session file or an MCP definition.
+/// One importable (or explicitly skipped) unit of a snapshot: a project, thread, MCP server or preference.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ScannedItem {
+pub struct ScannedItem {
     pub source_path: String,
     pub skipped: bool,
     pub turns: Vec<SessionTurn>,
 }
 
-pub(super) struct Scan {
+pub struct Scan {
     pub path: String,
     pub fingerprint: Fingerprint,
     pub turns: Vec<SessionTurn>,
     pub items: Vec<ScannedItem>,
+    #[allow(dead_code)]
+    pub migration: Option<MigrationPlan>,
 }
+
+#[allow(dead_code)]
+pub type ScannedSource = Scan;
 
 /// Why a path failed containment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,14 +222,15 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
         fingerprint: fingerprint(&stat, digest),
         turns,
         items: Vec::new(),
+        migration: None,
     })
 }
 
-/// O(1) writer re-check of the fingerprinted root inode; snapshots defer to their content fingerprint.
+/// O(1) writer re-check of the fingerprinted root inode; snapshots defer to their live-safe root check.
 #[cfg(unix)]
 pub(super) fn unchanged(kind: SourceKind, path: &str, expected: &Fingerprint) -> bool {
     if kind.is_snapshot() {
-        return super::snapshots::unchanged(kind, Path::new(path));
+        return super::snapshots::unchanged(kind, Path::new(path), expected);
     }
     open_source(kind, Path::new(path))
         .is_ok_and(|(_, stat)| fingerprint(&stat, expected.digest.clone()) == *expected)
@@ -353,13 +366,14 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
         fingerprint: portable_fingerprint(&metadata, dev, ino, digest),
         turns,
         items: Vec::new(),
+        migration: None,
     })
 }
 
 #[cfg(not(unix))]
 pub(super) fn unchanged(kind: SourceKind, path: &str, expected: &Fingerprint) -> bool {
     if kind.is_snapshot() {
-        return super::snapshots::unchanged(kind, Path::new(path));
+        return super::snapshots::unchanged(kind, Path::new(path), expected);
     }
     #[cfg(windows)]
     {
@@ -611,7 +625,7 @@ pub(super) fn content_text(content: Option<&serde_json::Value>) -> String {
     }
 }
 
-fn clip(mut text: String, max: usize) -> String {
+pub(super) fn clip(mut text: String, max: usize) -> String {
     if text.len() > max {
         let mut end = max;
         while !text.is_char_boundary(end) {

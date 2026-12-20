@@ -31,6 +31,7 @@ pub const SECRET_REF_SCHEMES: [&str; 2] = ["keychain:", "vault:"];
 pub const MAX_QUOTA_PCT: u32 = 100;
 pub const MAX_DESIGN_WAIVER_REASON_BYTES: usize = 1_024;
 pub const DESIGN_FILE_SUFFIX: &str = ".akort.design.json";
+pub const MAX_STAGE_IMPORT_SELECTED_ITEMS: usize = 500;
 
 fn invalid(field: &'static str, reason: &'static str) -> ConversionError {
     ConversionError::Invalid { field, reason }
@@ -522,4 +523,16 @@ pub fn validate_approve_design(request: &v1::ApproveDesignRequest) -> Result<(),
 
 pub fn validate_revise_design(request: &v1::ReviseDesignRequest) -> Result<(), ConversionError> {
     at_least_one("artifact_revision", request.artifact_revision)
+}
+
+pub fn validate_stage_import(request: &v1::StageImportRequest) -> Result<(), ConversionError> {
+    above(
+        "selected_item_ids",
+        request.selected_item_ids.len(),
+        MAX_STAGE_IMPORT_SELECTED_ITEMS,
+    )?;
+    for id in &request.selected_item_ids {
+        required("selected_item_ids", id)?;
+    }
+    Ok(())
 }

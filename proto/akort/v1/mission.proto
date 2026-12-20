@@ -182,6 +182,12 @@ message ImportItem {
   string source_path = 3;
   optional ImportItemDisposition disposition = 4;
   Ref copy_ref = 5;
+  optional string item_kind = 6;
+  optional string title = 7;
+  optional string detail = 8;
+  optional string project_key = 9;
+  optional uint32 message_count = 10;
+  optional bool selected = 11;
 }
 
 message AgentCounts {
@@ -667,6 +673,7 @@ message StageImportRequest {
   CommandMeta meta = 1;
   Ref manifest_ref = 2;
   optional DuplicatePolicy duplicate_policy = 3;
+  repeated string selected_item_ids = 4;
 }
 
 message CommitImportRequest {

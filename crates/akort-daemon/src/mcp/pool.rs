@@ -357,7 +357,7 @@ pub fn validate_transport(transport: &ExternalMcpTransport) -> Result<(), Config
             let uri: Uri = url
                 .parse()
                 .map_err(|_| ConfigFieldError::invalid(URL, "is not a valid URL"))?;
-            let Some(authority) = uri.authority() else {
+            let Some(authority) = uri.authority().filter(|a| !a.host().is_empty()) else {
                 return Err(ConfigFieldError::invalid(URL, "must include a host"));
             };
             if authority.as_str().contains('@') {
@@ -373,14 +373,7 @@ pub fn validate_transport(transport: &ExternalMcpTransport) -> Result<(), Config
                 ));
             }
             match uri.scheme_str() {
-                Some("http") => {}
-                Some("https") => {
-                    return Err(ConfigFieldError {
-                        field: URL.into(),
-                        reason: "https needs a TLS-capable HTTP client, which akortd lacks",
-                        unsupported: true,
-                    });
-                }
+                Some("http" | "https") => {}
                 _ => {
                     return Err(ConfigFieldError::invalid(
                         URL,
@@ -3407,13 +3400,45 @@ mod tests {
         assert_eq!(denied.allowed_external_mcp_servers, Some(Vec::new()));
     }
 
-    #[test]
-    fn https_transport_is_unsupported_at_config_validation() {
+    #[tokio::test]
+    async fn https_transport_is_allowed_in_config_storage_and_rejected_at_plain_connect() {
         let https = br#"{"transport":{"kind":"streamable_http","url":"https://mcp.example.com/mcp"},"allowed_roles":["lead"]}"#;
-        let err = ExternalMcpServerConfig::parse("remote", https).expect_err("no TLS client");
-        assert_eq!(err.code(), "UNSUPPORTED");
+        let parsed = ExternalMcpServerConfig::parse("remote", https)
+            .expect("https config storage is allowed");
+        assert_eq!(parsed.transport_key(), "streamable_http");
         let http = br#"{"transport":{"kind":"streamable_http","url":"http://127.0.0.1:1/mcp"}}"#;
         ExternalMcpServerConfig::parse("local", http).expect("plain http is servable");
+
+        for bad in [
+            http_transport("https://user:hunter2@mcp.example.com/mcp", &[]),
+            http_transport("https://mcp.example.com/mcp?token=hunter2", &[]),
+            http_transport("https://mcp.example.com/mcp#hunter2", &[]),
+            http_transport("https:///mcp", &[]),
+            http_transport("ftp://mcp.example.com/mcp", &[]),
+        ] {
+            let err = validate_transport(&bad).expect_err("unsafe https url rejected");
+            assert_eq!(err.field, "config.http.url");
+            assert!(!err.to_string().contains("hunter2"));
+        }
+        rejects(
+            http_transport(
+                "https://mcp.example.com/mcp",
+                &[("authorization", "Bearer secret123".into())],
+            ),
+            "config.http.headers[authorization]",
+            "secret123",
+        );
+
+        let err = HyperStreamableHttpClient
+            .send(ExternalHttpRequest {
+                method: Method::POST,
+                url: "https://mcp.example.com/mcp".into(),
+                headers: BTreeMap::new(),
+                body: None,
+            })
+            .await
+            .expect_err("plain hyper client lacks TLS");
+        assert_eq!(err.code(), "UNSUPPORTED");
     }
 
     fn secret(id: &str) -> ConfigValue {

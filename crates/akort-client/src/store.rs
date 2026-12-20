@@ -435,6 +435,10 @@ pub fn estimate_import_item_row_bytes(item: &v1::ImportItem) -> usize {
         + item.manifest_id.len()
         + item.source_path.len()
         + ref_bytes(&item.copy_ref)
+        + item.item_kind.as_ref().map_or(0, String::len)
+        + item.title.as_ref().map_or(0, String::len)
+        + item.detail.as_ref().map_or(0, String::len)
+        + item.project_key.as_ref().map_or(0, String::len)
 }
 
 fn quote_bytes(quote: &Option<v1::CodeQuote>) -> usize {
@@ -5406,13 +5410,23 @@ impl AkortStore {
         manifest_ref: v1::Ref,
         duplicate_policy: v1::DuplicatePolicy,
     ) -> Rpc<v1::Receipt> {
+        self.stage_import_selected(manifest_ref, duplicate_policy, Vec::new())
+    }
+
+    pub fn stage_import_selected(
+        &self,
+        manifest_ref: v1::Ref,
+        duplicate_policy: v1::DuplicatePolicy,
+        selected_item_ids: Vec<String>,
+    ) -> Rpc<v1::Receipt> {
         self.submit_built(
             self.import_manifest_revision(&manifest_ref)
                 .and_then(|revision| {
-                    Command::stage_import(
+                    Command::stage_import_selected(
                         self.meta(self.target(), revision),
                         manifest_ref,
                         duplicate_policy,
+                        selected_item_ids,
                     )
                 }),
         )

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,10 +21,11 @@ use akort_gpui::views::docs::{
     render_docs_with_meta, stale_reaudit_targets,
 };
 use akort_gpui::views::import_wizard::{
-    DISABLED_MCP_INERT_COPY_NOTICE, ImportCapReason, ImportPreviewCounts, ImportSourceKind,
-    SkippedCapSummary, available_import_actions, build_import_source_ref,
+    DISABLED_MCP_INERT_COPY_NOTICE, ImportCapReason, ImportItemGroup, ImportPreviewCounts,
+    ImportSourceKind, SkippedCapSummary, available_import_actions, build_import_source_ref,
+    classify_import_item_group, compute_selected_item_ids, detect_local_sources,
     import_item_disposition_label, import_status_presentation, is_mcp_definition_item,
-    item_skip_reason_label, parse_skipped_cap_summary, render_import_wizard,
+    item_skip_reason_label, openable_mission_id, parse_skipped_cap_summary, render_import_wizard,
     reset_import_wizard_ui_state, resolve_selected_manifest_id, should_show_disabled_mcp_notice,
     step_pill_active, summarize_import_preview,
 };
@@ -1475,16 +1476,10 @@ fn import_source_kind_covers_all_five_flavors_and_backend_aliases() {
             "t3_code",
             "T3 Code / Umcode",
             true,
-            "/path/to/statev2-snapshot.sqlite",
+            "~/.t3/userdata",
         ),
-        (
-            ClaudeCode,
-            "claude_code",
-            "Claude Code",
-            true,
-            "/path/to/claude-snapshot",
-        ),
-        (Codex, "codex", "Codex CLI", true, "/path/to/codex-snapshot"),
+        (ClaudeCode, "claude_code", "Claude Code", true, "~/.claude"),
+        (Codex, "codex", "Codex CLI", true, "~/.codex"),
     ];
     for (kind, ref_kind, label, snapshot, placeholder) in table {
         assert_eq!(kind.as_ref_kind(), ref_kind);
@@ -1492,44 +1487,32 @@ fn import_source_kind_covers_all_five_flavors_and_backend_aliases() {
         assert_eq!(kind.is_snapshot(), snapshot);
         assert_eq!(kind.placeholder(), placeholder);
         assert_eq!(ImportSourceKind::from_ref_kind(ref_kind), Some(kind));
-        assert!(!kind.helper_copy().is_empty(), "{ref_kind} helper copy");
+        let helper = kind.helper_copy().to_lowercase();
+        assert!(!helper.is_empty(), "{ref_kind} helper copy");
+        for forbidden in [
+            "quiesced",
+            "inert",
+            "stopped",
+            "never added to the runnable ledger",
+        ] {
+            assert!(
+                !helper.contains(forbidden),
+                "{ref_kind} helper must not contain {forbidden:?}: {helper}"
+            );
+        }
+        if snapshot {
+            assert!(helper.contains("read-only"), "{ref_kind} helper: {helper}");
+        }
         let built = build_import_source_ref(kind, "  /snap/x  ", ENV_LOCAL).expect("valid ref");
         assert_eq!(built.kind, ref_kind);
         assert_eq!(built.id, "/snap/x");
         assert_eq!(built.environment_id, ENV_LOCAL);
-        match (snapshot, kind.snapshot_warning()) {
-            (false, None) => {}
-            (true, Some(warning)) => {
-                let lower = warning.to_lowercase();
-                assert!(lower.contains("stopped"), "{ref_kind}: {warning}");
-                assert!(lower.contains("quiesced"), "{ref_kind}: {warning}");
-                assert!(lower.contains("live"), "{ref_kind}: {warning}");
-            }
-            (snapshot, warning) => panic!("{ref_kind}: snapshot={snapshot} warning={warning:?}"),
-        }
+        assert_eq!(
+            kind.snapshot_warning(),
+            None,
+            "{ref_kind} must not show a hostile snapshot warning"
+        );
     }
-    let t3_warning = T3Code.snapshot_warning().expect("t3 warning");
-    for needle in [
-        "statev2.sqlite",
-        "-wal",
-        "-shm",
-        "-journal",
-        "~/.t3/userdata/statev2.sqlite",
-    ] {
-        assert!(t3_warning.contains(needle), "t3 warning mentions {needle}");
-    }
-    assert!(
-        ClaudeCode
-            .snapshot_warning()
-            .expect("claude warning")
-            .contains("~/.claude")
-    );
-    assert!(
-        Codex
-            .snapshot_warning()
-            .expect("codex warning")
-            .contains("~/.codex")
-    );
 
     for (alias, expected) in [
         ("umcode", T3Code),
@@ -1730,15 +1713,25 @@ fn disabled_mcp_notice_covers_snapshots_manifests_and_mcp_items() {
     let notice = DISABLED_MCP_INERT_COPY_NOTICE.to_lowercase();
     for needle in [
         "read-only",
-        "inert",
-        "ledger",
+        "projects",
+        "threads",
         "mcp",
-        "disabled",
+        "continuable",
         "secrets",
-        "credentials",
-        "live sessions",
+        "scrubbed",
     ] {
         assert!(notice.contains(needle), "notice mentions {needle}");
+    }
+    for forbidden in [
+        "quiesced",
+        "inert",
+        "never added to the runnable ledger",
+        "disabled",
+    ] {
+        assert!(
+            !notice.contains(forbidden),
+            "notice must not contain {forbidden:?}: {notice}"
+        );
     }
 
     for kind in [ImportSourceKind::Repo, ImportSourceKind::Session] {
@@ -1787,6 +1780,33 @@ fn disabled_mcp_notice_covers_snapshots_manifests_and_mcp_items() {
 fn snapshot_turn_entry(path: &str, text: &str) -> String {
     serde_json::json!({
         "source_path": path,
+        "turns": [{"assistant": false, "text": text}],
+    })
+    .to_string()
+}
+
+fn snapshot_project_entry(path: &str, title: &str, detail: &str) -> String {
+    serde_json::json!({
+        "source_path": path,
+        "item_kind": "project",
+        "title": title,
+        "detail": detail,
+        "project_key": title,
+    })
+    .to_string()
+}
+
+fn snapshot_turn_entry_for_project(
+    path: &str,
+    title: &str,
+    project_key: &str,
+    text: &str,
+) -> String {
+    serde_json::json!({
+        "source_path": path,
+        "item_kind": "thread",
+        "title": title,
+        "project_key": project_key,
         "turns": [{"assistant": false, "text": text}],
     })
     .to_string()
@@ -1928,6 +1948,21 @@ impl ImportRig {
         )
     }
 
+    fn stage_selected(
+        &mut self,
+        manifest: &v1::Ref,
+        policy: v1::DuplicatePolicy,
+        selected_item_ids: Vec<String>,
+    ) -> v1::Ref {
+        let target = manifest.clone();
+        self.drive(
+            &manifest.id,
+            v1::ImportStatus::Staged,
+            "stage selected",
+            move |s, cx| s.stage_import_selected(target, policy, selected_item_ids, cx),
+        )
+    }
+
     fn commit(&mut self, manifest: &v1::Ref) -> v1::Ref {
         let target = manifest.clone();
         let manifest_id = manifest.id.clone();
@@ -2014,8 +2049,23 @@ fn t3_code_snapshot_previews_with_mcp_and_skips_then_commits_dedupes_and_removes
         &path,
         "fp-t3",
         vec![
-            snapshot_turn_entry(&format!("{path}#thread-a"), "plan the migration"),
-            snapshot_turn_entry(&format!("{path}#thread-b"), "review the diff"),
+            snapshot_project_entry(
+                &format!("{path}#project:umcode"),
+                "umcode",
+                "/projects/umcode",
+            ),
+            snapshot_turn_entry_for_project(
+                &format!("{path}#thread-a"),
+                "Plan the migration",
+                "umcode",
+                "plan the migration",
+            ),
+            snapshot_turn_entry_for_project(
+                &format!("{path}#thread-b"),
+                "Review the diff",
+                "umcode",
+                "review the diff",
+            ),
             snapshot_turn_entry(&format!("{path}#mcp:filesystem"), "mcp server filesystem"),
             snapshot_skipped_entry(&format!("{path}#thread-unsupported")),
         ],
@@ -2029,8 +2079,8 @@ fn t3_code_snapshot_previews_with_mcp_and_skips_then_commits_dedupes_and_removes
     assert_eq!(source_kind.as_deref(), Some("t3_code"));
     let counts = rig.counts(&previewed.id);
     assert!(counts.hydrated);
-    assert_eq!(counts.total, 4);
-    assert_eq!(counts.new, 3);
+    assert_eq!(counts.total, 5);
+    assert_eq!(counts.new, 4);
     assert_eq!(counts.skipped, 1);
     assert_eq!(counts.mcp_definitions, 1);
     assert_eq!(counts.duplicate, 0);
@@ -2048,20 +2098,82 @@ fn t3_code_snapshot_previews_with_mcp_and_skips_then_commits_dedupes_and_removes
 
     let committed = rig.commit(&staged);
     let counts = rig.counts(&committed.id);
-    assert_eq!(counts.imported, 3);
+    assert_eq!(counts.imported, 4);
     assert_eq!(counts.skipped, 1);
     assert_eq!(counts.mcp_definitions, 1);
     let actions = rig.actions(&committed.id);
     assert!(actions.can_remove && !actions.can_commit && !actions.can_cancel);
-    assert_eq!(actions.removable_copies.len(), 1, "one deduplicated copy");
-    assert_eq!(actions.removable_copies[0].kind, "threads");
+    assert_eq!(
+        actions.removable_copies.len(),
+        4,
+        "one real copy ref per migrated project, mission, and mcp_server"
+    );
+    let kinds: Vec<&str> = actions
+        .removable_copies
+        .iter()
+        .map(|r| r.kind.as_str())
+        .collect();
+    assert_eq!(
+        kinds.iter().filter(|&&k| k == "projects").count(),
+        1,
+        "{kinds:?}"
+    );
+    assert_eq!(
+        kinds.iter().filter(|&&k| k == "missions").count(),
+        2,
+        "{kinds:?}"
+    );
+    assert_eq!(
+        kinds.iter().filter(|&&k| k == "mcp_servers").count(),
+        1,
+        "{kinds:?}"
+    );
+    assert!(
+        !kinds.contains(&"threads"),
+        "no inert thread blob: {kinds:?}"
+    );
+    let migrated_mission_ids: Vec<String> = actions
+        .removable_copies
+        .iter()
+        .filter(|r| r.kind == "missions")
+        .map(|r| r.id.clone())
+        .collect();
+    wait_for_store_vcx(
+        &rig.rt,
+        &rig.store,
+        &mut rig.vcx,
+        "migrated missions hydrated",
+        {
+            let ids = migrated_mission_ids.clone();
+            move |s| ids.iter().all(|id| s.missions.contains_key(id))
+        },
+    );
+    let snap = rig.store.snapshot();
+    for id in &migrated_mission_ids {
+        let mission = snap.missions.get(id).expect("migrated mission exists");
+        let root_agent = snap
+            .agents
+            .get(&mission.root_id)
+            .expect("migrated mission root agent exists");
+        assert_eq!(
+            root_agent.state,
+            Some(v1::AgentState::Waiting as i32),
+            "mission {id} has a Waiting root agent"
+        );
+        assert!(
+            snap.transcript
+                .values()
+                .any(|t| t.thread_id == root_agent.thread_id),
+            "mission {id} has transcript items"
+        );
+    }
     rig.render_cleanly();
 
     let again = rig.preview(ImportSourceKind::T3Code, &path);
     assert_ne!(again.id, committed.id);
     let counts = rig.counts(&again.id);
     assert_eq!(
-        counts.duplicate, 3,
+        counts.duplicate, 4,
         "committed items re-preview as duplicates"
     );
     assert_eq!(counts.new, 0);
@@ -2074,6 +2186,16 @@ fn t3_code_snapshot_previews_with_mcp_and_skips_then_commits_dedupes_and_removes
     let removed = rig.remove(&committed, copy);
     let actions = rig.actions(&removed.id);
     assert!(!actions.can_remove && actions.removable_copies.is_empty());
+    wait_for_store_vcx(
+        &rig.rt,
+        &rig.store,
+        &mut rig.vcx,
+        "removed missions cleared",
+        {
+            let ids = migrated_mission_ids.clone();
+            move |s| ids.iter().all(|id| !s.missions.contains_key(id))
+        },
+    );
     rig.render_cleanly();
 }
 
@@ -2130,8 +2252,13 @@ fn claude_code_snapshot_cancels_after_keep_both_stage_and_also_commits_and_remov
     let staged = rig.stage(&previewed, v1::DuplicatePolicy::Skip);
     let committed = rig.commit(&staged);
     let actions = rig.actions(&committed.id);
-    assert_eq!(actions.removable_copies.len(), 1);
-    assert_eq!(actions.removable_copies[0].kind, "threads");
+    assert_eq!(actions.removable_copies.len(), 2);
+    let kinds: BTreeSet<&str> = actions
+        .removable_copies
+        .iter()
+        .map(|r| r.kind.as_str())
+        .collect();
+    assert_eq!(kinds, BTreeSet::from(["missions", "mcp_servers"]));
     rig.render_cleanly();
     let removed = rig.remove(&committed, actions.removable_copies[0].clone());
     assert!(!rig.actions(&removed.id).can_remove);
@@ -2177,7 +2304,14 @@ fn codex_snapshot_over_the_item_cap_reports_the_skipped_summary_and_completes(
     assert_eq!(counts.imported, 500);
     assert_eq!(counts.skipped, 1);
     let actions = rig.actions(&committed.id);
-    assert_eq!(actions.removable_copies.len(), 1);
+    assert_eq!(actions.removable_copies.len(), 500);
+    assert!(
+        actions
+            .removable_copies
+            .iter()
+            .all(|copy| copy.kind == "missions"),
+        "codex snapshot commits real missions"
+    );
     rig.render_cleanly();
     let removed = rig.remove(&committed, actions.removable_copies[0].clone());
     assert!(!rig.actions(&removed.id).can_remove);
@@ -2199,6 +2333,321 @@ fn codex_snapshot_over_the_item_cap_reports_the_skipped_summary_and_completes(
     let actions = rig.actions(&cancelled.id);
     assert!(!actions.can_stage && !actions.can_commit && !actions.can_cancel);
     rig.render_cleanly();
+}
+
+#[test]
+fn import_auto_detection_and_grouped_selection_cover_all_groups() {
+    for detected in detect_local_sources() {
+        assert!(
+            detected.kind.is_snapshot(),
+            "detected source must be a snapshot kind: {detected:?}"
+        );
+        assert_eq!(detected.display_path, detected.kind.placeholder());
+        assert!(
+            PathBuf::from(&detected.full_path).exists(),
+            "detected source path must exist: {}",
+            detected.full_path
+        );
+    }
+
+    let make = |id: &str, kind: Option<&str>, path: &str, disp: v1::ImportItemDisposition| {
+        v1::ImportItem {
+            r#ref: Some(v1::Ref {
+                kind: "import_items".to_owned(),
+                id: id.to_owned(),
+                revision: 1,
+                environment_id: ENV_LOCAL.to_owned(),
+            }),
+            manifest_id: "import-groups".to_owned(),
+            source_path: path.to_owned(),
+            disposition: Some(disp as i32),
+            item_kind: kind.map(str::to_owned),
+            ..Default::default()
+        }
+    };
+
+    let proj = make(
+        "item-proj",
+        Some("project"),
+        "/src#project:akort",
+        v1::ImportItemDisposition::New,
+    );
+    let thread = make(
+        "item-thread",
+        Some("thread"),
+        "/src#thread-1",
+        v1::ImportItemDisposition::New,
+    );
+    let mcp = make(
+        "item-mcp",
+        Some("mcp_server"),
+        "/src#mcp:github",
+        v1::ImportItemDisposition::New,
+    );
+    let mcp_fallback = make(
+        "item-mcp-fallback",
+        None,
+        "/src#mcp:fs",
+        v1::ImportItemDisposition::New,
+    );
+    let setting = make(
+        "item-setting",
+        Some("setting"),
+        "/src#setting:theme",
+        v1::ImportItemDisposition::New,
+    );
+    let other = make(
+        "item-other",
+        None,
+        "/src/readme.md",
+        v1::ImportItemDisposition::Skipped,
+    );
+
+    assert_eq!(classify_import_item_group(&proj), ImportItemGroup::Projects);
+    assert_eq!(
+        classify_import_item_group(&thread),
+        ImportItemGroup::Threads
+    );
+    assert_eq!(
+        classify_import_item_group(&mcp),
+        ImportItemGroup::McpServers
+    );
+    assert_eq!(
+        classify_import_item_group(&mcp_fallback),
+        ImportItemGroup::McpServers
+    );
+    assert_eq!(
+        classify_import_item_group(&setting),
+        ImportItemGroup::Settings
+    );
+    assert_eq!(classify_import_item_group(&other), ImportItemGroup::Other);
+
+    let all = [&proj, &thread, &mcp, &other];
+    assert_eq!(
+        compute_selected_item_ids(&all, None).expect("all checked"),
+        Vec::<String>::new()
+    );
+    let mut deselected = HashSet::from(["item-thread".to_owned()]);
+    assert_eq!(
+        compute_selected_item_ids(&all, Some(&deselected)).expect("subset checked"),
+        vec!["item-proj".to_owned(), "item-mcp".to_owned()]
+    );
+    deselected.insert("item-proj".to_owned());
+    deselected.insert("item-mcp".to_owned());
+    assert!(compute_selected_item_ids(&all, Some(&deselected)).is_err());
+}
+
+#[gpui::test]
+fn selective_staging_skips_unchecked_items_and_commits_checked_real_entities(
+    cx: &mut TestAppContext,
+) {
+    let mut rig = ImportRig::new(cx);
+    let temp = TempDir::new("import-selective");
+    let path = format!("{}/statev2.sqlite", temp.path_str());
+    rig.seed(
+        ImportSourceKind::T3Code,
+        &path,
+        "fp-selective",
+        vec![
+            snapshot_project_entry(&format!("{path}#project:akort"), "akort", "/projects/akort"),
+            snapshot_turn_entry_for_project(
+                &format!("{path}#thread-keep"),
+                "Keep this thread",
+                "akort",
+                "keep me",
+            ),
+            snapshot_turn_entry_for_project(
+                &format!("{path}#thread-drop"),
+                "Drop this thread",
+                "akort",
+                "drop me",
+            ),
+            snapshot_turn_entry(&format!("{path}#mcp:linear"), "mcp server linear"),
+        ],
+    );
+
+    let previewed = rig.preview(ImportSourceKind::T3Code, &path);
+    let (drop_id, selected_ids) = rig.session.read_with(&rig.vcx, |s, _| {
+        let items = s.import_items(&previewed.id);
+        let drop_id = items
+            .iter()
+            .find(|item| item.source_path.ends_with("#thread-drop"))
+            .and_then(|item| item.r#ref.as_ref())
+            .map(|r| r.id.clone())
+            .expect("drop item id");
+        let deselected = HashSet::from([drop_id.clone()]);
+        let selected = compute_selected_item_ids(&items, Some(&deselected)).expect("selected ids");
+        (drop_id, selected)
+    });
+    assert_eq!(selected_ids.len(), 3);
+    assert!(!selected_ids.contains(&drop_id));
+
+    let staged = rig.stage_selected(&previewed, v1::DuplicatePolicy::Skip, selected_ids);
+    wait_for_store_vcx(
+        &rig.rt,
+        &rig.store,
+        &mut rig.vcx,
+        "unchecked item marked skipped on stage",
+        {
+            let manifest_id = staged.id.clone();
+            let drop_id = drop_id.clone();
+            move |s| {
+                s.import_items_for_manifest(&manifest_id).iter().any(|i| {
+                    i.r#ref.as_ref().is_some_and(|r| r.id == drop_id)
+                        && i.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+                })
+            }
+        },
+    );
+    let staged_counts = rig.counts(&staged.id);
+    assert_eq!(staged_counts.new, 3);
+    assert_eq!(staged_counts.skipped, 1);
+    rig.render_cleanly();
+
+    let committed = rig.commit(&staged);
+    let committed_counts = rig.counts(&committed.id);
+    assert_eq!(committed_counts.imported, 3);
+    assert_eq!(committed_counts.skipped, 1);
+
+    let (dropped_item_skipped, copy_kinds, mission_id) = rig.session.read_with(&rig.vcx, |s, _| {
+        let items = s.import_items(&committed.id);
+        let dropped = items
+            .iter()
+            .find(|item| item.r#ref.as_ref().is_some_and(|r| r.id == drop_id))
+            .expect("dropped item");
+        let dropped_ok = dropped.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+            && dropped.copy_ref.is_none();
+        let kinds: BTreeSet<String> = items
+            .iter()
+            .filter_map(|item| item.copy_ref.as_ref().map(|r| r.kind.clone()))
+            .collect();
+        let mission_id = items
+            .iter()
+            .filter_map(|item| item.copy_ref.as_ref())
+            .find(|r| r.kind == "missions")
+            .map(|r| r.id.clone())
+            .expect("committed mission ref");
+        (dropped_ok, kinds, mission_id)
+    });
+    assert!(dropped_item_skipped, "unchecked item omitted on commit");
+    assert_eq!(
+        copy_kinds,
+        BTreeSet::from([
+            "projects".to_owned(),
+            "missions".to_owned(),
+            "mcp_servers".to_owned(),
+        ])
+    );
+
+    wait_for_store_vcx(
+        &rig.rt,
+        &rig.store,
+        &mut rig.vcx,
+        "selected mission hydrated",
+        {
+            let mission_id = mission_id.clone();
+            move |s| s.missions.contains_key(&mission_id)
+        },
+    );
+    let snap = rig.store.snapshot();
+    assert_eq!(
+        snap.missions.get(&mission_id).map(|m| m.title.as_str()),
+        Some("Keep this thread")
+    );
+    assert!(
+        !snap
+            .missions
+            .values()
+            .any(|m| m.title == "Drop this thread"),
+        "unchecked thread must not be created as a mission"
+    );
+
+    let actions = rig.actions(&committed.id);
+    assert_eq!(actions.removable_copies.len(), 3);
+    let removed = rig.remove(&committed, actions.removable_copies[0].clone());
+    assert!(!rig.actions(&removed.id).can_remove);
+    rig.render_cleanly();
+}
+
+#[gpui::test]
+fn opening_committed_migrated_thread_switches_active_mission_and_closes_modal(
+    cx: &mut TestAppContext,
+) {
+    let mut rig = ImportRig::new(cx);
+    rig.session
+        .update(&mut rig.vcx, |s, cx| s.open_import_modal(cx));
+    assert!(rig.session.read_with(&rig.vcx, |s, _| s.import_modal_open));
+
+    let temp = TempDir::new("import-open-thread");
+    let path = format!("{}/statev2.sqlite", temp.path_str());
+    rig.seed(
+        ImportSourceKind::T3Code,
+        &path,
+        "fp-open-thread",
+        vec![snapshot_turn_entry_for_project(
+            &format!("{path}#thread-open"),
+            "Continuable migrated thread",
+            "akort",
+            "continue from here",
+        )],
+    );
+
+    let previewed = rig.preview(ImportSourceKind::T3Code, &path);
+    let staged = rig.stage(&previewed, v1::DuplicatePolicy::Skip);
+    let committed = rig.commit(&staged);
+    let mission_id = rig
+        .actions(&committed.id)
+        .removable_copies
+        .into_iter()
+        .find(|r| r.kind == "missions")
+        .map(|r| r.id)
+        .expect("committed mission copy_ref");
+    wait_for_store_vcx(
+        &rig.rt,
+        &rig.store,
+        &mut rig.vcx,
+        "committed thread ready in store",
+        {
+            let mission_id = mission_id.clone();
+            move |s| {
+                s.missions
+                    .get(&mission_id)
+                    .and_then(|m| s.agents.get(&m.root_id))
+                    .is_some_and(|a| a.state == Some(v1::AgentState::Waiting as i32))
+            }
+        },
+    );
+
+    rig.session.update(&mut rig.vcx, |s, cx| {
+        s.select_mission(mission_id.clone(), cx);
+    });
+    rig.vcx.run_until_parked();
+
+    rig.session.read_with(&rig.vcx, |s, _| {
+        assert_eq!(s.active_mission_id, mission_id);
+        assert!(
+            !s.import_modal_open,
+            "opening a committed thread closes the import modal"
+        );
+    });
+}
+
+#[gpui::test]
+fn apply_initial_view_imports_opens_import_modal_cleanly(cx: &mut TestAppContext) {
+    let mut rig = ImportRig::new(cx);
+    assert!(!rig.session.read_with(&rig.vcx, |s, _| s.import_modal_open));
+    rig.session.update(&mut rig.vcx, |s, cx| {
+        s.apply_initial_view("imports")
+            .expect("imports view opens import modal");
+        cx.notify();
+    });
+    rig.render_cleanly();
+    assert!(rig.session.read_with(&rig.vcx, |s, _| s.import_modal_open));
+
+    rig.session
+        .update(&mut rig.vcx, |s, cx| s.close_import_modal(cx));
+    rig.vcx.run_until_parked();
+    assert!(!rig.session.read_with(&rig.vcx, |s, _| s.import_modal_open));
 }
 
 #[test]
@@ -2568,6 +3017,170 @@ fn docs_initialize_is_disabled_honestly_and_reaudit_targets_only_stale_rows_with
         ..model
     };
     assert!(stale_reaudit_targets(&fresh_only).is_empty());
+}
+
+#[test]
+fn build_import_source_ref_expands_leading_tilde_to_canonical_home() {
+    let Some(raw_home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let canonical_home =
+        std::fs::canonicalize(&raw_home).unwrap_or_else(|_| std::path::PathBuf::from(&raw_home));
+
+    let bare = build_import_source_ref(ImportSourceKind::T3Code, "~", ENV_LOCAL)
+        .expect("bare tilde expands");
+    assert_eq!(bare.id, canonical_home.to_string_lossy());
+
+    let t3 = build_import_source_ref(ImportSourceKind::T3Code, "~/.t3/userdata", ENV_LOCAL)
+        .expect("~/.t3/userdata expands");
+    assert_eq!(
+        t3.id,
+        canonical_home
+            .join(".t3/userdata")
+            .to_string_lossy()
+            .into_owned()
+    );
+
+    let claude = build_import_source_ref(ImportSourceKind::ClaudeCode, "  ~/.claude  ", ENV_LOCAL)
+        .expect("~/.claude expands");
+    assert_eq!(
+        claude.id,
+        canonical_home
+            .join(".claude")
+            .to_string_lossy()
+            .into_owned()
+    );
+
+    assert!(
+        build_import_source_ref(ImportSourceKind::Codex, "~/../escape", ENV_LOCAL).is_err(),
+        "parent traversal after tilde must still be rejected"
+    );
+}
+
+#[test]
+fn preferences_items_classify_into_settings_group() {
+    let make = |id: &str, kind: Option<&str>, source_path: &str| v1::ImportItem {
+        r#ref: Some(v1::Ref {
+            kind: "import_items".to_owned(),
+            id: id.to_owned(),
+            revision: 1,
+            environment_id: ENV_LOCAL.to_owned(),
+        }),
+        manifest_id: "import-pref".to_owned(),
+        source_path: source_path.to_owned(),
+        disposition: Some(v1::ImportItemDisposition::New as i32),
+        item_kind: kind.map(str::to_owned),
+        ..Default::default()
+    };
+
+    for item in [
+        make("p-1", Some("preferences"), "preferences:theme"),
+        make("p-2", Some("preference"), "preference:font"),
+        make("p-3", Some("settings"), "/src#setting:keymap"),
+        make("p-4", None, "preferences:theme"),
+        make("p-5", None, "preference:font"),
+        make("p-6", None, "/src#setting:keymap"),
+    ] {
+        assert_eq!(
+            classify_import_item_group(&item),
+            ImportItemGroup::Settings,
+            "item {:?} ({}) should classify into Settings",
+            item.item_kind,
+            item.source_path
+        );
+    }
+}
+
+#[gpui::test]
+fn remove_submits_manifest_ref_even_with_reused_project_and_hides_open_thread_after_remove(
+    cx: &mut TestAppContext,
+) {
+    let mut rig = ImportRig::new(cx);
+    let temp = TempDir::new("import-reused-project-remove");
+    let first_path = format!("{}/first.sqlite", temp.path_str());
+    let second_path = format!("{}/second.sqlite", temp.path_str());
+    let shared_repo = format!("{}/shared-repo", temp.path_str());
+
+    // First import creates the project at `shared_repo`.
+    rig.seed(
+        ImportSourceKind::T3Code,
+        &first_path,
+        "fp-first",
+        vec![snapshot_project_entry(
+            &format!("{first_path}#project:shared"),
+            "shared",
+            &shared_repo,
+        )],
+    );
+    let first_previewed = rig.preview(ImportSourceKind::T3Code, &first_path);
+    let first_staged = rig.stage(&first_previewed, v1::DuplicatePolicy::Skip);
+    let _first_committed = rig.commit(&first_staged);
+
+    // Second import reuses that project as its first item and imports a new thread.
+    rig.seed(
+        ImportSourceKind::T3Code,
+        &second_path,
+        "fp-second",
+        vec![
+            snapshot_project_entry(
+                &format!("{second_path}#project:shared"),
+                "shared",
+                &shared_repo,
+            ),
+            snapshot_turn_entry_for_project(
+                &format!("{second_path}#thread-1"),
+                "Migrated thread on reused project",
+                "shared",
+                "hello from reused project",
+            ),
+        ],
+    );
+    let previewed = rig.preview(ImportSourceKind::T3Code, &second_path);
+    let staged = rig.stage(&previewed, v1::DuplicatePolicy::Skip);
+    let committed = rig.commit(&staged);
+
+    let actions = rig.actions(&committed.id);
+    assert!(actions.can_remove);
+    let remove_target = actions
+        .remove_ref
+        .clone()
+        .expect("committed manifest exposes manifest remove_ref");
+    assert_eq!(remove_target.kind, "imports");
+    assert_eq!(remove_target.id, committed.id);
+
+    let committed_openable = rig.session.read_with(&rig.vcx, |s, _| {
+        let manifest = s
+            .import_manifest(&committed.id)
+            .expect("committed manifest");
+        s.import_items(&committed.id)
+            .into_iter()
+            .filter_map(|item| openable_mission_id(manifest, item))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        committed_openable.len(),
+        1,
+        "committed manifest exposes Open thread for its imported mission"
+    );
+
+    // Removing via `actions.remove_ref` (`imports/<manifest_id>`) succeeds even when item 0 is a reused project.
+    let removed = rig.remove(&committed, remove_target);
+    let removed_actions = rig.actions(&removed.id);
+    assert!(!removed_actions.can_remove);
+    assert!(removed_actions.remove_ref.is_none());
+
+    let removed_openable = rig.session.read_with(&rig.vcx, |s, _| {
+        let manifest = s.import_manifest(&removed.id).expect("removed manifest");
+        s.import_items(&removed.id)
+            .into_iter()
+            .filter_map(|item| openable_mission_id(manifest, item))
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        removed_openable.is_empty(),
+        "removed manifest must never expose Open thread for deleted missions"
+    );
+    rig.render_cleanly();
 }
 
 #[allow(dead_code)]

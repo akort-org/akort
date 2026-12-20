@@ -312,11 +312,14 @@ fn zero_cut_hygiene_check_forbids_banned_ui_copy() {
 
 #[test]
 fn view_stems_and_overlay_geometry_contracts() {
-    assert_eq!(VIEW_STEMS.len(), 39);
+    assert_eq!(VIEW_STEMS.len(), 40);
     let unique: BTreeSet<&str> = VIEW_STEMS.iter().copied().collect();
-    assert_eq!(unique.len(), 39, "all 39 board stems must be unique");
+    assert_eq!(unique.len(), 40, "all 40 view stems must be unique");
     for stem in VIEW_STEMS {
         assert!(!stem.ends_with("-dark"), "stem `{stem}` must omit -dark");
+        if stem == "imports" {
+            continue;
+        }
         let (prefix, suffix) = stem.split_once('-').expect("each stem has prefix and slug");
         let is_board_num = prefix.len() == 3 && prefix.chars().all(|c| c.is_ascii_digit());
         let is_wave2 = prefix == "w2";
