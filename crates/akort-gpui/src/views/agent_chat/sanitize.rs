@@ -216,16 +216,14 @@ fn host_file_prefix(norm: &str) -> Option<&'static str> {
 }
 
 fn app_bridge_token(norm: &str) -> Option<&'static str> {
-    const BRIDGE: [&str; 12] = [
+    const BRIDGE: [&str; 10] = [
         "akort://",
-        "t3://",
         "app://",
         "vscode://",
         "ipc://",
         "tauri://",
         "chrome://",
         "window.akort",
-        "window.t3",
         "window.webkit",
         "acquirevscodeapi",
         "postmessage(",
@@ -1121,7 +1119,7 @@ pub fn sanitize_mermaid_source(source: &str) -> Result<(), SanitizeViolation> {
             "file://".to_owned(),
         ));
     }
-    for token in ["akort://", "t3://", "app://", "ipc://"] {
+    for token in ["akort://", "app://", "ipc://"] {
         if norm.contains(token) {
             return Err(SanitizeViolation::AppBridgeAccessDenied(token.to_owned()));
         }
@@ -1129,11 +1127,6 @@ pub fn sanitize_mermaid_source(source: &str) -> Result<(), SanitizeViolation> {
     if norm.contains("window.akort") {
         return Err(SanitizeViolation::AppBridgeAccessDenied(
             "window.akort".to_owned(),
-        ));
-    }
-    if norm.contains("window.t3") {
-        return Err(SanitizeViolation::AppBridgeAccessDenied(
-            "window.t3".to_owned(),
         ));
     }
     if norm.contains("<iframe") {

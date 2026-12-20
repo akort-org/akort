@@ -318,9 +318,8 @@ fn svg_sanitizer_denies_network_host_file_and_app_bridge_access() {
         );
     }
 
-    let bridge_cases: [(&[u8], &str); 6] = [
+    let bridge_cases: [(&[u8], &str); 5] = [
         (br#"<svg><a href="akort://open">x</a></svg>"#, "akort://"),
-        (br#"<svg><a href="t3://open">x</a></svg>"#, "t3://"),
         (br#"<svg><a href="app://open">x</a></svg>"#, "app://"),
         (br#"<svg><a href="ipc://open">x</a></svg>"#, "ipc://"),
         (

@@ -16,7 +16,6 @@ export function Lightbox({
 }) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- showModal and the page scroll lock are browser APIs, not React state
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;

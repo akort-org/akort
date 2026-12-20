@@ -352,7 +352,7 @@ fn check_disallowed_scheme(raw: &str) -> Result<(), LinkError> {
     if lower.starts_with("//") {
         return Err(LinkError::DisallowedScheme("//".to_owned()));
     }
-    const SCHEMES: [&str; 14] = [
+    const SCHEMES: [&str; 13] = [
         "http://",
         "https://",
         "file://",
@@ -360,7 +360,6 @@ fn check_disallowed_scheme(raw: &str) -> Result<(), LinkError> {
         "vbscript:",
         "data:",
         "akort://",
-        "t3://",
         "app://",
         "vscode://",
         "ipc://",

@@ -54,7 +54,7 @@ Prefix cargo with `RUSTUP_TOOLCHAIN=1.100.1` in this repo.
 
 Exit codes: `0` all pass or dry-run ok, `1` a case failed or is invalid, `2` gate or usage error, `3` blocked because the behavioral driver is unavailable (for example the `claude` CLI is missing), so no behavioral case ran. Any non-zero exit blocks shipping. A run writes `target/akort-evals/live-<ts>.json`.
 
-Each case and model runs against a fresh daemon with state in a temp dir (never `~/.t3/userdata` or a user state dir) and is graded by typed assertions:
+Each case and model runs against a fresh daemon with state in a temp dir (never a live user state dir) and is graded by typed assertions:
 
 | Case | Role | Checks |
 | --- | --- | --- |
