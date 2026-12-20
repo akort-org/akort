@@ -1,0 +1,36 @@
+# Akort Desktop design-parity manifest for comparing OpenPencil exports against live captures.
+
+[defaults]
+scale = 1.0
+backend = "shadow"
+seed_atlas = false
+mode = "dense"
+max_diff_pct = 2.0
+color_threshold = 0.10
+min_ssim = 0.95
+ignore_aa = true
+font_policy = "warn"
+enabled = true
+
+# Screens remain disabled until their .fig source files are checked in under design/screens/.
+
+[[screen]]
+id = "dashboard"
+fig = "design/screens/dashboard.fig"
+view = "102-veteran"
+mode = "dense"
+enabled = false
+
+[[screen]]
+id = "onboarding-connect"
+fig = "design/screens/onboarding-connect.fig"
+view = "w2-onboarding-connect"
+mode = "guided"
+enabled = false
+
+[[screen]]
+id = "imports"
+fig = "design/screens/imports.fig"
+view = "imports"
+mode = "dense"
+enabled = false
