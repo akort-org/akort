@@ -10,6 +10,8 @@ use crate::authz::CanonicalRole;
 use crate::docs::REPO_BINDING_KIND;
 use crate::state::DaemonState;
 
+pub const DIR_BINDING_KIND: &str = "dir_binding";
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WorkspaceError {
     #[error("unknown workspace {0:?}")]
@@ -82,32 +84,52 @@ impl WorkspaceResolver {
     ) -> Result<PathBuf, WorkspaceError> {
         let (project_id, workspace) = agent_workspace(state, agent_id)
             .ok_or_else(|| WorkspaceError::NoWorkspace(agent_id.to_owned()))?;
-        if self.dirs.contains_key(&workspace.id) || workspace.kind != REPO_BINDING_KIND {
+        if self.dirs.contains_key(&workspace.id) {
             return self.resolve(&workspace.id);
         }
-        self.resolve_repo_binding(project_id, &workspace.id)
+        match workspace.kind.as_str() {
+            REPO_BINDING_KIND => self.resolve_repo_binding(project_id, &workspace.id),
+            DIR_BINDING_KIND => self.resolve_dir_binding(project_id, &workspace.id),
+            _ => self.resolve(&workspace.id),
+        }
     }
 
-    /// Honours a `repo_binding` mirror only when it is the project's stored binding, re-fenced by import containment.
-    fn resolve_repo_binding(
-        &self,
+    fn verify_stored_binding<'a>(
+        &'a self,
         project_id: &str,
-        root: &str,
-    ) -> Result<PathBuf, WorkspaceError> {
+        root: &'a str,
+        label: &str,
+    ) -> Result<(&'a Path, &'a Path), WorkspaceError> {
         let path = Path::new(root);
-        let state_dir = self
-            .state_dir
-            .as_deref()
-            .ok_or_else(|| invalid(root, path, "no daemon state dir to fence a repo binding"))?;
+        let state_dir = self.state_dir.as_deref().ok_or_else(|| {
+            invalid(
+                root,
+                path,
+                &format!("no daemon state dir to fence a {label} binding"),
+            )
+        })?;
         let stored = rusqlite::Connection::open_with_flags(
             state_dir.join(crate::storage::DATABASE_FILE),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .and_then(|ledger| crate::docs::bound_root(&ledger, project_id))
-        .map_err(|error| invalid(root, path, &format!("repo binding unreadable: {error}")))?;
+        .map_err(|error| invalid(root, path, &format!("{label} binding unreadable: {error}")))?;
         if stored.as_deref() != Some(path) {
-            return Err(invalid(root, path, "not the project's stored repo binding"));
+            return Err(invalid(
+                root,
+                path,
+                &format!("not the project's stored {label} binding"),
+            ));
         }
+        Ok((path, state_dir))
+    }
+
+    fn resolve_repo_binding(
+        &self,
+        project_id: &str,
+        root: &str,
+    ) -> Result<PathBuf, WorkspaceError> {
+        let (path, state_dir) = self.verify_stored_binding(project_id, root, "repo")?;
         crate::import::contained_repo(path, state_dir).map_err(|reason| {
             invalid(
                 root,
@@ -115,6 +137,21 @@ impl WorkspaceResolver {
                 &format!("repo binding is not contained: {reason:?}"),
             )
         })
+    }
+
+    fn resolve_dir_binding(&self, project_id: &str, root: &str) -> Result<PathBuf, WorkspaceError> {
+        let (path, state_dir) = self.verify_stored_binding(project_id, root, "dir")?;
+        let canonical = crate::import::contained_path(path, state_dir).map_err(|reason| {
+            invalid(
+                root,
+                path,
+                &format!("dir binding is not contained: {reason:?}"),
+            )
+        })?;
+        if !std::fs::symlink_metadata(&canonical).is_ok_and(|meta| meta.is_dir()) {
+            return Err(invalid(root, path, "dir binding is not a directory"));
+        }
+        Ok(canonical)
     }
 }
 
@@ -371,6 +408,136 @@ mod tests {
                 .unwrap();
             assert_eq!(spec.role(), expected);
         }
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn dir_binding_resolves_non_git_dir_and_enforces_containment() {
+        use std::sync::Arc;
+
+        use crate::clock::ManualClock;
+        use crate::daemon::{AkortDaemon, DaemonConfig};
+        use crate::fixture::at;
+
+        let dir = TempDir::new("workspace-dir-binding");
+        let base = std::fs::canonicalize(&dir.0).unwrap();
+        let state_dir = base.join("state");
+        let plain_dir = base.join("plain-workspace");
+        std::fs::create_dir(&plain_dir).unwrap();
+        let plain_str = plain_dir.to_str().unwrap().to_owned();
+
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&state_dir)
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .unwrap();
+        let (agent_id, project_id) = daemon.read(|state| {
+            state
+                .rows::<v1::Agent>()
+                .keys()
+                .find_map(|id| {
+                    let (pid, _) = agent_workspace(state, id)?;
+                    Some((id.clone(), pid.to_owned()))
+                })
+                .expect("atlas seed has an agent with a project")
+        });
+
+        let bind_project = |kind: &'static str, root: String, store_root: Option<String>| {
+            let daemon = daemon.clone();
+            let project_id = project_id.clone();
+            async move {
+                crate::harness::session_store::write(&daemon, move |tx| {
+                    let mut project = tx.get::<v1::Project>(&project_id).cloned().unwrap();
+                    project.workspace_ref = Some(tx.make_ref(kind, &root, 0));
+                    tx.put(project);
+                    if let Some(bound) = store_root {
+                        crate::docs::bind_repo(tx, &project_id, &bound).expect("store bound root");
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        };
+
+        bind_project(DIR_BINDING_KIND, plain_str.clone(), Some(plain_str.clone())).await;
+
+        let no_state_resolver = WorkspaceResolver::new([]).unwrap();
+        assert!(matches!(
+            daemon.read(|state| no_state_resolver.resolve_agent(state, &agent_id)),
+            Err(WorkspaceError::Invalid { reason, .. }) if reason.contains("no daemon state dir")
+        ));
+
+        let resolver = WorkspaceResolver::new([])
+            .unwrap()
+            .with_state_dir(&state_dir);
+        assert_eq!(
+            daemon.read(|state| resolver.resolve_agent(state, &agent_id)),
+            Ok(plain_dir.clone())
+        );
+
+        bind_project(
+            REPO_BINDING_KIND,
+            plain_str.clone(),
+            Some(plain_str.clone()),
+        )
+        .await;
+        assert!(matches!(
+            daemon.read(|state| resolver.resolve_agent(state, &agent_id)),
+            Err(WorkspaceError::Invalid { reason, .. }) if reason.contains("repo binding is not contained")
+        ));
+
+        let other_dir = base.join("other-workspace");
+        std::fs::create_dir(&other_dir).unwrap();
+        bind_project(
+            DIR_BINDING_KIND,
+            other_dir.to_str().unwrap().to_owned(),
+            Some(plain_str.clone()),
+        )
+        .await;
+        assert!(matches!(
+            daemon.read(|state| resolver.resolve_agent(state, &agent_id)),
+            Err(WorkspaceError::Invalid { reason, .. }) if reason.contains("not the project's stored dir binding")
+        ));
+
+        let dotted = format!("{}/../plain-workspace", plain_dir.display());
+        bind_project(DIR_BINDING_KIND, dotted.clone(), Some(dotted)).await;
+        assert!(matches!(
+            daemon.read(|state| resolver.resolve_agent(state, &agent_id)),
+            Err(WorkspaceError::Invalid { reason, .. }) if reason.contains("dir binding is not contained")
+        ));
+
+        let regular_file = base.join("just-a-file");
+        std::fs::write(&regular_file, b"hello").unwrap();
+        let file_str = regular_file.to_str().unwrap().to_owned();
+        bind_project(DIR_BINDING_KIND, file_str.clone(), Some(file_str)).await;
+        assert!(matches!(
+            daemon.read(|state| resolver.resolve_agent(state, &agent_id)),
+            Err(WorkspaceError::Invalid { reason, .. }) if reason.contains("not a directory")
+        ));
+
+        let inside_state = state_dir.join("nested");
+        std::fs::create_dir_all(&inside_state).unwrap();
+        let inside_str = inside_state.to_str().unwrap().to_owned();
+        bind_project(DIR_BINDING_KIND, inside_str.clone(), Some(inside_str)).await;
+        assert!(matches!(
+            daemon.read(|state| resolver.resolve_agent(state, &agent_id)),
+            Err(WorkspaceError::Invalid { reason, .. }) if reason.contains("dir binding is not contained")
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = base.join("symlink-workspace");
+            std::os::unix::fs::symlink(&plain_dir, &link).unwrap();
+            let link_str = link.to_str().unwrap().to_owned();
+            bind_project(DIR_BINDING_KIND, link_str.clone(), Some(link_str)).await;
+            assert!(matches!(
+                daemon.read(|state| resolver.resolve_agent(state, &agent_id)),
+                Err(WorkspaceError::Invalid { reason, .. }) if reason.contains("dir binding is not contained")
+            ));
+        }
+
         daemon.shutdown();
     }
 }

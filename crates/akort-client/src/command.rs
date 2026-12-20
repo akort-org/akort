@@ -733,6 +733,15 @@ impl Command {
         manifest_ref: v1::Ref,
         duplicate_policy: v1::DuplicatePolicy,
     ) -> Result<Self, ClientError> {
+        Self::stage_import_selected(meta, manifest_ref, duplicate_policy, Vec::new())
+    }
+
+    pub fn stage_import_selected(
+        meta: Option<v1::CommandMeta>,
+        manifest_ref: v1::Ref,
+        duplicate_policy: v1::DuplicatePolicy,
+        selected_item_ids: Vec<String>,
+    ) -> Result<Self, ClientError> {
         Ok(Self::StageImport(v1::StageImportRequest {
             meta,
             manifest_ref: Some(require_ref_kind(
@@ -741,6 +750,7 @@ impl Command {
                 &["imports"],
             )?),
             duplicate_policy: Some(duplicate_policy as i32),
+            selected_item_ids,
         }))
     }
 
@@ -781,7 +791,7 @@ impl Command {
             copy_ref: Some(require_ref_kind(
                 "copy_ref",
                 copy_ref,
-                &["projects", "threads"],
+                &["projects", "threads", "missions", "mcp_servers", "imports"],
             )?),
         }))
     }
@@ -1285,6 +1295,9 @@ mod tests {
         assert_round_trip(Command::cancel_import(meta(), import_ref()).unwrap());
         assert_round_trip(Command::remove_import(meta(), copy_ref("projects")).unwrap());
         assert_round_trip(Command::remove_import(meta(), copy_ref("threads")).unwrap());
+        assert_round_trip(Command::remove_import(meta(), copy_ref("missions")).unwrap());
+        assert_round_trip(Command::remove_import(meta(), copy_ref("mcp_servers")).unwrap());
+        assert_round_trip(Command::remove_import(meta(), copy_ref("imports")).unwrap());
         assert_round_trip(Command::unlink_pr(entity_meta("pr-1")).unwrap());
         assert_round_trip(Command::withdraw_merge(entity_meta("pr-1"), git_sha()).unwrap());
         assert_round_trip(Command::create_project(meta(), workspace_ref()).unwrap());
@@ -1391,7 +1404,7 @@ mod tests {
         assert!(Command::commit_import(meta(), wrong_kind_import.clone()).is_err());
         assert!(Command::cancel_import(meta(), wrong_kind_import).is_err());
         let wrong_kind_copy = v1::Ref {
-            kind: "imports".into(),
+            kind: "prs".into(),
             id: "copy-1".into(),
             ..Default::default()
         };

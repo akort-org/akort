@@ -796,6 +796,209 @@ pub fn format_send_payload_with_attachments(
     }
 }
 
+fn canonical_migrated_harness(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "claude" | "claudeagent" | "claude-agent" | "claude_agent" | "claude-code"
+        | "claude_code" | "claudecliproxy" | "claude-cliproxy" | "claude_cliproxy"
+        | "anthropic" => "claude",
+        "codex" | "codex_2" | "codex-2" | "codex2" | "openai" => "codex",
+        "antigravity" | "antigravity-acp" | "antigravity_acp" => "antigravity",
+        "cursor" => "cursor",
+        "grok" => "grok",
+        "kiro" => "kiro",
+        "pi" => "pi",
+        "muse-code" | "muse_code" | "musecode" => "muse-code",
+        "local-v1" | "local_v1" | "localv1" | "ollama" | "vllm" => "local-v1",
+        _ if lower.starts_with("opencode") => "opencode",
+        _ if lower.starts_with("claude") => "claude",
+        _ if lower.starts_with("codex") => "codex",
+        _ => return Some(trimmed.to_owned()),
+    };
+    Some(mapped.to_owned())
+}
+
+fn is_connected_harness(state: &DaemonState, harness_key: &str) -> bool {
+    state
+        .get::<v1::Harness>(harness_key)
+        .is_some_and(|h| h.connection == Some(v1::HarnessConnection::Connected as i32))
+}
+
+fn candidate_routes_for_harness(
+    state: &DaemonState,
+    exec_env: &str,
+    harness_key: &str,
+    preferred_model: Option<&str>,
+) -> Vec<v1::RouteTarget> {
+    if !is_connected_harness(state, harness_key) {
+        return Vec::new();
+    }
+    let mut pools = std::collections::BTreeSet::new();
+    for pool in state.rows::<v1::Pool>().values() {
+        if pool.harness_key == harness_key && !pool.pool_key.is_empty() {
+            pools.insert(pool.pool_key.clone());
+        }
+    }
+    for (account_id, meta) in &state.internal.accounts {
+        if !meta.pool_key.is_empty()
+            && state
+                .get::<v1::Account>(account_id)
+                .is_some_and(|acct| acct.harness_key == harness_key)
+        {
+            pools.insert(meta.pool_key.clone());
+        }
+    }
+    if pools.is_empty() {
+        return Vec::new();
+    }
+    let pref = preferred_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    let pref_tail = pref.and_then(|model| model.rsplit_once('/').map(|(_, tail)| tail));
+
+    let mut models: Vec<(u8, u8, String, String, v1::RouteExecutionMode)> = state
+        .rows::<v1::Model>()
+        .values()
+        .filter(|model| model.harness_key == harness_key && !model.model_key.trim().is_empty())
+        .map(|model| {
+            let local =
+                model.host_environment_id.is_empty() || model.host_environment_id == exec_env;
+            let (env_id, mode) = if local {
+                (exec_env.to_owned(), v1::RouteExecutionMode::LocalExecution)
+            } else {
+                (
+                    model.host_environment_id.clone(),
+                    v1::RouteExecutionMode::RemoteInferenceLocalExecution,
+                )
+            };
+            let match_rank = match pref {
+                Some(wanted) if model.model_key == wanted => 0,
+                Some(wanted)
+                    if model.model_key.eq_ignore_ascii_case(wanted)
+                        || pref_tail
+                            .is_some_and(|tail| model.model_key.eq_ignore_ascii_case(tail)) =>
+                {
+                    1
+                }
+                _ => 2,
+            };
+            let locality_rank = if local { 0 } else { 1 };
+            (
+                match_rank,
+                locality_rank,
+                model.model_key.clone(),
+                env_id,
+                mode,
+            )
+        })
+        .collect();
+    models.sort_by(|a, b| (a.0, a.1, &a.2, &a.3).cmp(&(b.0, b.1, &b.2, &b.3)));
+    if models.is_empty()
+        && let Some(wanted) = pref
+    {
+        models.push((
+            0,
+            0,
+            wanted.to_owned(),
+            exec_env.to_owned(),
+            v1::RouteExecutionMode::LocalExecution,
+        ));
+    }
+
+    let mut routes = Vec::new();
+    for (_, _, model_key, environment_id, mode) in models {
+        for pool_key in &pools {
+            routes.push(v1::RouteTarget {
+                environment_id: environment_id.clone(),
+                harness_key: harness_key.to_owned(),
+                model_key: model_key.clone(),
+                pool_key: pool_key.clone(),
+                effort_key: None,
+                execution_mode: Some(mode as i32),
+            });
+        }
+    }
+    routes
+}
+
+pub(crate) fn try_pin_migrated_route(
+    tx: &mut Tx<'_>,
+    agent_id: &str,
+    preferred_provider: Option<&str>,
+    preferred_model: Option<&str>,
+) -> bool {
+    if tx.get::<v1::Pin>(agent_id).is_some() {
+        return false;
+    }
+    let exec_env = tx
+        .get::<v1::Agent>(agent_id)
+        .map(|agent| agent.execution_environment_id.clone())
+        .filter(|env| !env.is_empty())
+        .unwrap_or_else(|| tx.env.to_owned());
+
+    if let Some(harness_key) = preferred_provider.and_then(canonical_migrated_harness) {
+        let candidates =
+            candidate_routes_for_harness(tx.state(), &exec_env, &harness_key, preferred_model);
+        for route in candidates {
+            if scheduler::pin_initial_route(tx, agent_id, &route).is_ok() {
+                return true;
+            }
+        }
+    }
+
+    let mission_id = mission_of_agent(tx.state(), agent_id).unwrap_or_default();
+    let role_key = tx
+        .get::<v1::Agent>(agent_id)
+        .map(|agent| agent.role_key.clone())
+        .filter(|role| !role.is_empty())
+        .unwrap_or_else(|| "coordinator".to_owned());
+    let policy = scheduler::resolve_policy(tx.state(), &mission_id, &role_key, "").or_else(|| {
+        (role_key != "coordinator")
+            .then(|| scheduler::resolve_policy(tx.state(), &mission_id, "coordinator", ""))
+            .flatten()
+    });
+    if let Some(mut primary) = policy.and_then(|p| p.primary)
+        && is_connected_harness(tx.state(), &primary.harness_key)
+    {
+        if primary.effort_key.as_deref() == Some("") {
+            primary.effort_key = None;
+        }
+        if scheduler::pin_initial_route(tx, agent_id, &primary).is_ok() {
+            return true;
+        }
+    }
+
+    let connected_harnesses: Vec<String> = tx
+        .rows::<v1::Harness>()
+        .values()
+        .filter(|h| h.connection == Some(v1::HarnessConnection::Connected as i32))
+        .map(|h| h.harness_key.clone())
+        .collect();
+    let mut local_routes = Vec::new();
+    let mut remote_routes = Vec::new();
+    for harness_key in connected_harnesses {
+        for route in
+            candidate_routes_for_harness(tx.state(), &exec_env, &harness_key, preferred_model)
+        {
+            if route.execution_mode == Some(v1::RouteExecutionMode::LocalExecution as i32) {
+                local_routes.push(route);
+            } else {
+                remote_routes.push(route);
+            }
+        }
+    }
+    for route in local_routes.into_iter().chain(remote_routes) {
+        if scheduler::pin_initial_route(tx, agent_id, &route).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     send_with_attachments(tx, request, Vec::new())
 }
@@ -827,6 +1030,17 @@ pub(crate) fn send_with_attachments(
     let body_bytes =
         crate::staging::read_sealed(tx, &message, v1::StagePurpose::MessageBody, &stored_target)?;
     let full_text = String::from_utf8(body_bytes).map_err(|_| invalid())?;
+    if agent.pin_ref.is_none()
+        && let Some(mig) =
+            crate::harness::session_store::read_migrated_thread_meta(tx.sql(), &agent_id)
+    {
+        try_pin_migrated_route(
+            tx,
+            &agent_id,
+            mig.source_provider.as_deref(),
+            mig.source_model.as_deref(),
+        );
+    }
     let (text, continuation_ref) = if full_text.len() > MAX_INLINE_EXCERPT {
         (
             truncate_utf8(&full_text, MAX_INLINE_EXCERPT).to_owned(),
@@ -5260,13 +5474,19 @@ pub fn build_guide(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{
-        AgentOutboxPayload, ENVELOPE_ROTATION, RestartEnvelopes, RestartPhase, RestartProgress,
-        RestartRotation, SeedAck, SeedDelivery, format_send_payload_with_attachments,
-        restart_intent_key, steer_intent_key, with_envelope,
+        AgentOutboxPayload, ENVELOPE_ORIGIN, ENVELOPE_ROTATION, OUTBOX_KIND_SEND, RestartEnvelopes,
+        RestartPhase, RestartProgress, RestartRotation, SeedAck, SeedDelivery,
+        canonical_migrated_harness, envelope, format_send_payload_with_attachments,
+        restart_intent_key, steer_intent_key, try_pin_migrated_route, with_envelope,
     };
-    use crate::state::{ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase};
-    use akort_proto::v1;
+    use crate::harness::session_store::TurnFence;
+    use crate::state::{ActiveAttempt, AgentMeta, AttemptKey, AttemptKind, AttemptPhase};
+    use crate::storage::Tx;
+    use akort_proto::v1::{self, AgentState};
+    use rusqlite::params;
 
     const LEGACY_RESTART: &str = r#"{"kind":"restart_agent","agent_id":"a1","thread_id":"t1","turn_id":"turn-1","turn_generation":1,"context_policy":0,"command_id":"cid-1","actor":"principal-shared","target_bytes":[],"result_ref_bytes":[],"revision":1}"#;
 
@@ -5415,5 +5635,292 @@ mod tests {
         assert!(attachment_only.starts_with("[Attachments"));
         assert!(attachment_only.contains("name=(unnamed)"));
         assert_eq!(attachment_only.lines().count(), 2, "{attachment_only:?}");
+    }
+
+    #[test]
+    fn canonical_migrated_harness_maps_known_provider_aliases() {
+        for (raw, expected) in [
+            ("claudeAgent", "claude"),
+            ("claudeCliproxy", "claude"),
+            ("claude", "claude"),
+            ("codex", "codex"),
+            ("codex_2", "codex"),
+            ("antigravity", "antigravity"),
+            ("opencode", "opencode"),
+            ("opencode-serve", "opencode"),
+            ("custom-acp", "custom-acp"),
+        ] {
+            assert_eq!(
+                canonical_migrated_harness(raw).as_deref(),
+                Some(expected),
+                "{raw}"
+            );
+        }
+        assert_eq!(canonical_migrated_harness("   "), None);
+    }
+
+    #[tokio::test]
+    async fn try_pin_migrated_route_prefers_matching_harness_then_policy_then_first_ready() {
+        use crate::clock::ManualClock;
+        use crate::daemon::{AkortDaemon, DaemonConfig};
+        use crate::fixture::at;
+
+        let dir = crate::harness::session_store::test_support::TempDir::new("mission-mig-route");
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(dir.0.join("state"))
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .unwrap();
+
+        let seed_unpinned_agent = |tx: &mut Tx<'_>, id: &str| {
+            let mission_id = tx
+                .rows::<v1::Mission>()
+                .keys()
+                .next()
+                .cloned()
+                .expect("atlas seed mission");
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", id, 1)),
+                thread_id: format!("thread-{id}"),
+                title: "Migrated".into(),
+                role_key: "coordinator".into(),
+                state: Some(AgentState::Waiting as i32),
+                execution_environment_id: tx.env.to_owned(),
+                ..Default::default()
+            });
+            tx.internal().agents.insert(
+                id.to_owned(),
+                AgentMeta {
+                    mission_id,
+                    turn_id: format!("turn-{id}-0"),
+                    turn_settled: true,
+                    ..Default::default()
+                },
+            );
+        };
+
+        // Tier 1: preferred provider alias + preferred model matches connected Claude harness.
+        crate::harness::session_store::write(&daemon, move |tx| {
+            seed_unpinned_agent(tx, "mig-1");
+            assert!(try_pin_migrated_route(
+                tx,
+                "mig-1",
+                Some("claudeAgent"),
+                Some("claude-sonnet"),
+            ));
+            let pin = tx.get::<v1::Pin>("mig-1").expect("pinned tier 1");
+            let route = pin.route.as_ref().unwrap();
+            assert_eq!(route.harness_key, "claude");
+            assert_eq!(route.model_key, "claude-sonnet");
+            assert_eq!(route.effort_key, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Tier 2: preferred provider unavailable -> falls back to coordinator FallbackPolicy primary.
+        crate::harness::session_store::write(&daemon, move |tx| {
+            seed_unpinned_agent(tx, "mig-2");
+            tx.put(v1::FallbackPolicy {
+                r#ref: Some(tx.make_ref("policies", "policy-coord", 1)),
+                scope: Some(v1::fallback_policy::Scope::RoleKey("coordinator".into())),
+                primary: Some(v1::RouteTarget {
+                    environment_id: tx.env.to_owned(),
+                    harness_key: "codex".into(),
+                    model_key: crate::fixture::ids::MODEL_GPT5.into(),
+                    pool_key: crate::fixture::ids::POOL_CODEX_ATLAS.into(),
+                    effort_key: None,
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                }),
+                ..Default::default()
+            });
+            assert!(try_pin_migrated_route(
+                tx,
+                "mig-2",
+                Some("cursor"),
+                Some("cursor-fast"),
+            ));
+            let pin = tx.get::<v1::Pin>("mig-2").expect("pinned tier 2");
+            let route = pin.route.as_ref().unwrap();
+            assert_eq!(route.harness_key, "codex");
+            assert_eq!(route.model_key, crate::fixture::ids::MODEL_GPT5);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Tier 3: no matching provider and no policy -> falls back to first ready connected harness.
+        crate::harness::session_store::write(&daemon, move |tx| {
+            tx.remove::<v1::FallbackPolicy>("policy-coord");
+            seed_unpinned_agent(tx, "mig-3");
+            assert!(try_pin_migrated_route(tx, "mig-3", Some("cursor"), None));
+            let pin = tx.get::<v1::Pin>("mig-3").expect("pinned tier 3");
+            assert!(!pin.account_key.is_empty());
+            assert!(!pin.route.as_ref().unwrap().model_key.is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // No connected harnesses -> returns false cleanly without error or pin.
+        crate::harness::session_store::write(&daemon, move |tx| {
+            let keys: Vec<String> = tx.rows::<v1::Harness>().keys().cloned().collect();
+            for key in keys {
+                let mut h = tx.get::<v1::Harness>(&key).cloned().unwrap();
+                h.connection = Some(v1::HarnessConnection::Available as i32);
+                tx.put(h);
+            }
+            seed_unpinned_agent(tx, "mig-4");
+            assert!(!try_pin_migrated_route(tx, "mig-4", Some("claude"), None));
+            assert!(tx.get::<v1::Pin>("mig-4").is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn send_auto_pins_unpinned_migrated_agent_and_stamps_origin_pin_gen() {
+        use crate::clock::ManualClock;
+        use crate::daemon::{Actor, AkortDaemon, DaemonConfig};
+        use crate::fixture::at;
+
+        let dir = crate::harness::session_store::test_support::TempDir::new("mission-mig-send");
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(dir.0.join("state"))
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .unwrap();
+
+        let env_id = daemon.environment_id().to_owned();
+        let mission_id = daemon.read(|state| {
+            state
+                .rows::<v1::Mission>()
+                .keys()
+                .next()
+                .cloned()
+                .expect("atlas seed mission")
+        });
+        let agent_id = "mig-send-agent";
+        let thread_id = format!("thread-{agent_id}");
+
+        crate::harness::session_store::write(&daemon, {
+            let mission_id = mission_id.clone();
+            let thread_id = thread_id.clone();
+            move |tx| {
+                tx.put(v1::Agent {
+                    r#ref: Some(tx.make_ref("agents", agent_id, 1)),
+                    thread_id,
+                    title: "Migrated Chat".into(),
+                    role_key: "coordinator".into(),
+                    state: Some(AgentState::Waiting as i32),
+                    execution_environment_id: tx.env.to_owned(),
+                    ..Default::default()
+                });
+                tx.internal().agents.insert(
+                    agent_id.to_owned(),
+                    AgentMeta {
+                        mission_id,
+                        turn_id: format!("turn-{agent_id}-0"),
+                        turn_settled: true,
+                        ..Default::default()
+                    },
+                );
+                crate::harness::session_store::write_migrated_thread_meta(
+                    tx.sql(),
+                    agent_id,
+                    &crate::harness::session_store::MigratedThreadMeta {
+                        source_flavor: "t3code".into(),
+                        source_thread_id: "src-send-1".into(),
+                        source_provider: Some("codex_2".into()),
+                        source_model: Some(crate::fixture::ids::MODEL_GPT5.into()),
+                        native_session_id: None,
+                        imported_through_ordinal: 1,
+                    },
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let target = v1::Target {
+            environment_id: env_id,
+            mission_id: Some(mission_id),
+            thread_id: Some(thread_id),
+            entity_id: Some(agent_id.into()),
+            ..Default::default()
+        };
+        let owner = Actor::owner();
+        let body = b"Continue migrated thread";
+        let stage = daemon
+            .submit(
+                &owner,
+                v1::StageBatchRequest {
+                    meta: Some(v1::CommandMeta {
+                        client_request_id: akort_proto::new_request_id(),
+                        device_id: owner.device.clone(),
+                        target: Some(target.clone()),
+                        ..Default::default()
+                    }),
+                    batch_id: "batch-mig-send".into(),
+                    purpose: Some(v1::StagePurpose::MessageBody as i32),
+                    ordinal: 0,
+                    digest: crate::staging::digest(body),
+                    chunk: body.to_vec(),
+                    final_chunk: true,
+                },
+            )
+            .await
+            .expect("stage message");
+
+        let receipt = daemon
+            .submit(
+                &owner,
+                v1::SendRequest {
+                    meta: Some(v1::CommandMeta {
+                        client_request_id: akort_proto::new_request_id(),
+                        device_id: owner.device.clone(),
+                        target: Some(target),
+                        ..Default::default()
+                    }),
+                    message_ref: stage.result,
+                },
+            )
+            .await
+            .expect("send accepted");
+        assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Accepted as i32));
+
+        let (pin, agent_pin_ref) = daemon.read(|state| {
+            (
+                state.get::<v1::Pin>(agent_id).cloned(),
+                state
+                    .get::<v1::Agent>(agent_id)
+                    .and_then(|a| a.pin_ref.clone()),
+            )
+        });
+        let pin = pin.expect("auto-pinned on Send");
+        assert_eq!(pin.generation, 1);
+        assert_eq!(pin.route.as_ref().unwrap().harness_key, "codex");
+        assert_eq!(agent_pin_ref, pin.r#ref);
+
+        let origin_pin_gen = daemon
+            .query_ledger(move |sql| {
+                let payload: Vec<u8> = sql.query_row(
+                    "SELECT payload FROM outbox WHERE kind = ?1 AND target_id = ?2",
+                    params![OUTBOX_KIND_SEND, agent_id],
+                    |row| row.get(0),
+                )?;
+                Ok(envelope::<TurnFence>(&payload, ENVELOPE_ORIGIN).map(|f| f.pin_gen))
+            })
+            .await
+            .unwrap();
+        assert_eq!(origin_pin_gen, Some(1));
+
+        daemon.shutdown();
     }
 }

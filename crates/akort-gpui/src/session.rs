@@ -329,7 +329,7 @@ pub enum WindowSlot {
 }
 
 /// Every view stem the capture harness accepts, matching board numbers without `-dark`.
-pub const VIEW_STEMS: [&str; 35] = [
+pub const VIEW_STEMS: [&str; 36] = [
     "101-focused",
     "102-veteran",
     "103-grid",
@@ -358,6 +358,7 @@ pub const VIEW_STEMS: [&str; 35] = [
     "130-agent-menu",
     "131-inline-agent-chat",
     "201-portrait",
+    "imports",
     "w2-tree",
     "w2-new-thread-popover",
     "w2-context-handoff",
@@ -3075,6 +3076,9 @@ impl DesktopSession {
                     });
                 self.open_agent_inline_headless(target);
             }
+            "imports" => {
+                self.import_modal_open = true;
+            }
             "w2-tree" | "w2-4k" => {
                 self.dev_mode = false;
                 tab = PanelTab::Tree;
@@ -3671,6 +3675,10 @@ impl DesktopSession {
             if let Some(manifest_ref) = refresh_ref {
                 s.refresh_import_items(manifest_ref, cx);
             }
+            if matches!(label, "commit import" | "remove import") {
+                s.refresh_projects(cx);
+                crate::views::routing::invalidate_mcp_cache(cx.entity_id());
+            }
         });
     }
 
@@ -3688,6 +3696,21 @@ impl DesktopSession {
         let rpc = self
             .store
             .stage_import(manifest_ref.clone(), duplicate_policy);
+        self.run_import_receipt("stage import", Some(manifest_ref), rpc, cx);
+    }
+
+    pub fn stage_import_selected(
+        &mut self,
+        manifest_ref: v1::Ref,
+        duplicate_policy: v1::DuplicatePolicy,
+        selected_item_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self.store.stage_import_selected(
+            manifest_ref.clone(),
+            duplicate_policy,
+            selected_item_ids,
+        );
         self.run_import_receipt("stage import", Some(manifest_ref), rpc, cx);
     }
 
@@ -4660,7 +4683,8 @@ mod tests {
             "akort://mission/mission-live-courier/agent/agent-map-view/thread/thread-map-view"
         );
         assert_eq!(AgentAction::ALL.len(), 10);
-        assert_eq!(VIEW_STEMS.len(), 35);
+        assert_eq!(VIEW_STEMS.len(), 36);
+        assert!(VIEW_STEMS.contains(&"imports"));
         assert!(VIEW_STEMS.contains(&"131-inline-agent-chat"));
         assert!(VIEW_STEMS.contains(&"102-veteran"));
         assert!(VIEW_STEMS.contains(&"130-agent-menu"));

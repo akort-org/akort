@@ -81,6 +81,8 @@ pub(super) struct ImportRecord {
     /// The snapshot migrator flavor behind a `session` row; absent for plain `repo` and `session` imports.
     #[prost(string, optional, tag = "7")]
     pub snapshot_flavor: Option<String>,
+    #[prost(string, repeated, tag = "8")]
+    pub selected_item_ids: Vec<String>,
 }
 
 impl ImportRecord {
@@ -89,6 +91,38 @@ impl ImportRecord {
             .as_ref()
             .and_then(|m| m.r#ref.as_ref())
             .map_or(0, |r| r.revision)
+    }
+
+    pub(super) fn contains_item_id(&self, id: &str) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.source_path == id || item.r#ref.as_ref().is_some_and(|r| r.id == id))
+    }
+
+    pub(super) fn apply_selection(&mut self, selected_item_ids: &[String]) {
+        if selected_item_ids.is_empty() {
+            for item in &mut self.items {
+                let is_skipped =
+                    item.disposition == Some(v1::ImportItemDisposition::Skipped as i32);
+                item.selected = Some(!is_skipped);
+            }
+            return;
+        }
+        let chosen: std::collections::HashSet<&str> =
+            selected_item_ids.iter().map(String::as_str).collect();
+        for item in &mut self.items {
+            let ref_id = item.r#ref.as_ref().map(|r| r.id.as_str());
+            let matched = chosen.contains(item.source_path.as_str())
+                || ref_id.is_some_and(|id| chosen.contains(id));
+            item.selected = Some(matched);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn selected_items(&self) -> impl Iterator<Item = &v1::ImportItem> {
+        self.items
+            .iter()
+            .filter(|item| item.selected != Some(false))
     }
 }
 
@@ -192,21 +226,47 @@ pub(super) fn source_of(
     }))
 }
 
-/// `actor`'s committed import whose items copied into `copy`.
+/// Another actor's committed import is indistinguishable from a missing one.
+pub(super) fn load_committed(
+    sql: &Connection,
+    id: &str,
+    actor: &str,
+) -> Result<ImportRow, Rejection> {
+    query(
+        sql,
+        "WHERE import_id = ?1 AND actor = ?2 AND state = 'committed'",
+        [id, actor],
+    )
+    .map_err(storage_failed)?
+    .pop()
+    .ok_or_else(not_found)
+}
+
+/// `actor`'s committed import owning `copy` (`imports`, `threads`, or any created entity ref).
 pub(super) fn find_by_copy(
     sql: &Connection,
     copy: &v1::Ref,
     actor: &str,
 ) -> Result<ImportRow, Rejection> {
+    if copy.kind == "imports" {
+        return load_committed(sql, &copy.id, actor);
+    }
     query(sql, "WHERE state = 'committed' AND actor = ?1", [actor])
         .map_err(storage_failed)?
         .into_iter()
         .find(|row| {
-            row.record.items.iter().any(|item| {
-                item.copy_ref
-                    .as_ref()
-                    .is_some_and(|c| c.kind == copy.kind && c.id == copy.id)
-            })
+            if copy.kind == "threads" {
+                row.record.items.iter().any(|item| {
+                    item.copy_ref
+                        .as_ref()
+                        .is_some_and(|c| c.kind == copy.kind && c.id == copy.id)
+                })
+            } else {
+                row.record
+                    .created
+                    .iter()
+                    .any(|c| c.kind == copy.kind && c.id == copy.id)
+            }
         })
         .ok_or_else(not_found)
 }
@@ -417,5 +477,210 @@ mod tests {
             .encode_to_vec();
             assert_eq!(raw("session", &record), None, "{bogus} fails closed");
         }
+    }
+
+    #[test]
+    fn apply_selection_filters_by_item_ref_or_source_path() {
+        let mut record = ImportRecord {
+            items: vec![
+                v1::ImportItem {
+                    r#ref: Some(v1::Ref {
+                        kind: "import_items".into(),
+                        id: "imp-1:000000".into(),
+                        revision: 1,
+                        ..Default::default()
+                    }),
+                    source_path: "project:p1".into(),
+                    disposition: Some(v1::ImportItemDisposition::New as i32),
+                    ..Default::default()
+                },
+                v1::ImportItem {
+                    r#ref: Some(v1::Ref {
+                        kind: "import_items".into(),
+                        id: "imp-1:000001".into(),
+                        revision: 1,
+                        ..Default::default()
+                    }),
+                    source_path: "thread:t1".into(),
+                    disposition: Some(v1::ImportItemDisposition::New as i32),
+                    ..Default::default()
+                },
+                v1::ImportItem {
+                    r#ref: Some(v1::Ref {
+                        kind: "import_items".into(),
+                        id: "imp-1:000002".into(),
+                        revision: 1,
+                        ..Default::default()
+                    }),
+                    source_path: "mcp:figma".into(),
+                    disposition: Some(v1::ImportItemDisposition::Skipped as i32),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        record.apply_selection(&[]);
+        let selected: Vec<&str> = record
+            .selected_items()
+            .map(|item| item.source_path.as_str())
+            .collect();
+        assert_eq!(selected, vec!["project:p1", "thread:t1"]);
+
+        record.apply_selection(&["imp-1:000001".into(), "project:p1".into()]);
+        let selected: Vec<&str> = record
+            .selected_items()
+            .map(|item| item.source_path.as_str())
+            .collect();
+        assert_eq!(selected, vec!["project:p1", "thread:t1"]);
+
+        record.apply_selection(&["thread:t1".into()]);
+        let selected: Vec<&str> = record
+            .selected_items()
+            .map(|item| item.source_path.as_str())
+            .collect();
+        assert_eq!(selected, vec!["thread:t1"]);
+        assert!(record.contains_item_id("thread:t1"));
+        assert!(record.contains_item_id("imp-1:000001"));
+        assert!(!record.contains_item_id("missing"));
+    }
+
+    #[test]
+    fn selected_item_ids_tag_8_is_additive_and_backward_compatible() {
+        let legacy = ImportRecord {
+            mission_id: Some("m1".into()),
+            ..Default::default()
+        };
+        let decoded = ImportRecord::decode(legacy.encode_to_vec().as_slice()).expect("decode");
+        assert!(decoded.selected_item_ids.is_empty());
+
+        let with_sel = ImportRecord {
+            selected_item_ids: vec!["project:p1".into(), "thread:t1".into()],
+            ..legacy
+        };
+        let decoded = ImportRecord::decode(with_sel.encode_to_vec().as_slice()).expect("decode");
+        assert_eq!(decoded.selected_item_ids, vec!["project:p1", "thread:t1"]);
+    }
+
+    #[test]
+    fn find_by_copy_and_load_committed_handle_all_kinds_and_ignore_reused_refs() {
+        let sql = Connection::open_in_memory().expect("mem db");
+        sql.execute_batch(
+            "CREATE TABLE import_sessions (
+                import_id TEXT PRIMARY KEY,
+                actor TEXT NOT NULL,
+                source_kind TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                state TEXT NOT NULL,
+                preview BLOB,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );",
+        )
+        .expect("schema");
+
+        let mk_ref = |kind: &str, id: &str| v1::Ref {
+            kind: kind.into(),
+            id: id.into(),
+            revision: 1,
+            ..Default::default()
+        };
+
+        let row = ImportRow {
+            id: "import-000001".into(),
+            actor: "owner".into(),
+            kind: SourceKind::T3Code,
+            path: "/src".into(),
+            state: State::Committed,
+            record: ImportRecord {
+                manifest: Some(v1::ImportManifest {
+                    r#ref: Some(mk_ref("imports", "import-000001")),
+                    ..Default::default()
+                }),
+                items: vec![
+                    v1::ImportItem {
+                        source_path: "project:reused".into(),
+                        copy_ref: Some(mk_ref("projects", "project-reused")),
+                        ..Default::default()
+                    },
+                    v1::ImportItem {
+                        source_path: "thread:t1".into(),
+                        copy_ref: Some(mk_ref("missions", "mission-000001")),
+                        ..Default::default()
+                    },
+                ],
+                created: vec![
+                    mk_ref("projects", "project-created"),
+                    mk_ref("missions", "mission-000001"),
+                    mk_ref("mcp_servers", "github"),
+                ],
+                snapshot_flavor: Some("t3_code".into()),
+                ..Default::default()
+            },
+        };
+        insert(&sql, &row, 1).expect("insert committed");
+
+        let thread_row = ImportRow {
+            id: "import-000002".into(),
+            actor: "owner".into(),
+            kind: SourceKind::Session,
+            path: "/src/session.jsonl".into(),
+            state: State::Committed,
+            record: ImportRecord {
+                manifest: Some(v1::ImportManifest {
+                    r#ref: Some(mk_ref("imports", "import-000002")),
+                    ..Default::default()
+                }),
+                items: vec![v1::ImportItem {
+                    source_path: "/src/session.jsonl".into(),
+                    copy_ref: Some(mk_ref("threads", "import-import-000002")),
+                    ..Default::default()
+                }],
+                created: vec![mk_ref("transcript", "transcript-000001")],
+                ..Default::default()
+            },
+        };
+        insert(&sql, &thread_row, 2).expect("insert session");
+
+        assert_eq!(
+            load_committed(&sql, "import-000001", "owner")
+                .expect("owner")
+                .id,
+            "import-000001"
+        );
+        assert!(load_committed(&sql, "import-000001", "other").is_err());
+        assert_eq!(
+            find_by_copy(&sql, &mk_ref("imports", "import-000001"), "owner")
+                .expect("imports")
+                .id,
+            "import-000001"
+        );
+        assert_eq!(
+            find_by_copy(&sql, &mk_ref("projects", "project-created"), "owner")
+                .expect("projects")
+                .id,
+            "import-000001"
+        );
+        assert_eq!(
+            find_by_copy(&sql, &mk_ref("missions", "mission-000001"), "owner")
+                .expect("missions")
+                .id,
+            "import-000001"
+        );
+        assert_eq!(
+            find_by_copy(&sql, &mk_ref("mcp_servers", "github"), "owner")
+                .expect("mcp_servers")
+                .id,
+            "import-000001"
+        );
+        assert_eq!(
+            find_by_copy(&sql, &mk_ref("threads", "import-import-000002"), "owner")
+                .expect("threads")
+                .id,
+            "import-000002"
+        );
+        assert!(
+            find_by_copy(&sql, &mk_ref("projects", "project-reused"), "owner").is_err(),
+            "reused copy_ref not in record.created must not match"
+        );
     }
 }

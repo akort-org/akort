@@ -1222,6 +1222,7 @@ fn import_item(id: &str, manifest_id: &str) -> v1::ImportItem {
         source_path: format!("docs/{id}.md"),
         disposition: Some(v1::ImportItemDisposition::New as i32),
         copy_ref: None,
+        ..Default::default()
     }
 }
 

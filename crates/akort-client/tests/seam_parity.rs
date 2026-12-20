@@ -8615,6 +8615,7 @@ async fn stage(
                 meta: import_meta(None, expected),
                 manifest_ref: manifest,
                 duplicate_policy: policy.map(|p| p as i32),
+                selected_item_ids: Vec::new(),
             })
             .await,
     )
@@ -9071,69 +9072,82 @@ async fn wave4_import_pipeline_parity() {
 // --- 6b. Snapshot migrators: t3_code, claude_code, codex ---
 
 /// A canonical scratch directory outside every daemon state dir; removed on drop.
-struct SnapDir(PathBuf);
+struct SnapDir {
+    base: PathBuf,
+    source: PathBuf,
+}
 
 impl SnapDir {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("akort-snap-{tag}-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).expect("snapshot dir");
-        Self(std::fs::canonicalize(&dir).expect("canonical snapshot dir"))
+        let base = std::env::temp_dir().join(format!("akort-snap-{tag}-{}", uuid::Uuid::now_v7()));
+        let source = base.join("source");
+        std::fs::create_dir_all(&source).expect("snapshot dir");
+        let base = std::fs::canonicalize(&base).expect("canonical snapshot base");
+        let source = std::fs::canonicalize(&source).expect("canonical snapshot dir");
+        Self { base, source }
     }
 
     fn root(&self) -> String {
-        self.0.to_str().expect("utf8 snapshot").to_owned()
+        self.source.to_str().expect("utf8 snapshot").to_owned()
     }
 
     fn write(&self, rel: &str, text: &str) {
-        let path = self.0.join(rel);
+        let path = self.source.join(rel);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("snapshot subdir");
         std::fs::write(path, text).expect("snapshot file");
+    }
+
+    fn replace_root(&self) {
+        std::fs::rename(&self.source, self.base.join("replaced")).expect("move snapshot root");
+        std::fs::create_dir_all(&self.source).expect("recreate snapshot root");
     }
 }
 
 impl Drop for SnapDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.base);
     }
 }
 
-/// One item the daemon's scan lists; no turns means it is skipped.
+/// One item the daemon's scan lists for real-entity migration.
 struct SnapItem {
     path: String,
+    kind: &'static str,
+    title: String,
     turns: Vec<(bool, String)>,
 }
 
 impl SnapItem {
-    fn new(path: String, turns: &[(bool, &str)]) -> Self {
+    fn thread(path: impl Into<String>, title: impl Into<String>, turns: &[(bool, &str)]) -> Self {
         Self {
-            path,
+            path: path.into(),
+            kind: "thread",
+            title: title.into(),
             turns: turns.iter().map(|(a, t)| (*a, (*t).to_owned())).collect(),
+        }
+    }
+
+    fn mcp(path: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            kind: "mcp_server",
+            title: key.into(),
+            turns: Vec::new(),
         }
     }
 
     fn entry(&self) -> String {
         serde_json::json!({
             "source_path": self.path,
-            "skipped": self.turns.is_empty(),
+            "item_kind": self.kind,
+            "title": self.title,
+            "skipped": false,
             "turns": self.turns.iter()
                 .map(|(assistant, text)| serde_json::json!({"assistant": assistant, "text": text}))
                 .collect::<Vec<_>>(),
         })
         .to_string()
     }
-}
-
-fn mcp_text(name: &str, command: &str, args: &[&str]) -> String {
-    serde_json::json!({
-        "kind": "mcp_server",
-        "name": name,
-        "command": command,
-        "args": args,
-        "enabled": false,
-        "disabled": true,
-        "inert": true,
-    })
-    .to_string()
 }
 
 /// Shadow has no disk: it records the entries the daemon's scan of the snapshot would produce.
@@ -9153,6 +9167,32 @@ async fn seed_snapshot(b: &Backend, kind: &str, path: &str, generation: u32, ent
 }
 
 type SnapItems = Result<Vec<(String, Option<i32>, Option<String>, bool)>, String>;
+type MissionTurns = Result<Vec<(u64, Option<i32>, String)>, String>;
+
+/// `(ordinal, author_role, text)` for a migrated mission's root thread, or empty if removed.
+async fn mission_turns(b: &Backend, mission_id: &str) -> MissionTurns {
+    let missions = read(
+        b.client
+            .list_missions(v1::ListMissionsRequest {
+                window: common::window(50, ""),
+            })
+            .await,
+    )?;
+    let Some(mission) = missions
+        .rows
+        .into_iter()
+        .find(|m| rid(&m.r#ref) == mission_id)
+    else {
+        return Ok(Vec::new());
+    };
+    let thread_id = format!("thread-{}", mission.root_id);
+    let (turns, _) = session_turns(b, &thread_id).await;
+    turns.map(|rows| {
+        rows.into_iter()
+            .map(|(ord, role, _label, text)| (ord, role, text))
+            .collect()
+    })
+}
 
 /// `(path under <root>, disposition, copy_ref kind, copy_ref is `copy`)` per item.
 async fn snap_items(
@@ -9214,9 +9254,7 @@ struct SnapObs {
     staged: W4,
     committed: W4,
     committed_items: SnapItems,
-    turns: SessionTurns,
-    scope_matches_manifest: bool,
-    scope: Option<(String, Option<String>, bool)>,
+    turns: MissionTurns,
     again_listed: ImportRows,
     again_items: SnapItems,
     skip_staged: W4,
@@ -9225,16 +9263,16 @@ struct SnapObs {
     keep_staged: W4,
     keep_committed: W4,
     keep_items: SnapItems,
-    keep_turns: SessionTurns,
+    keep_turns: MissionTurns,
     keep_is_separate_copy: bool,
     removed_keep: W4,
     removed: W4,
-    after_remove: SessionTurns,
-    keep_after_remove: SessionTurns,
+    after_remove: MissionTurns,
+    keep_after_remove: MissionTurns,
     mutated_stage: W4,
 }
 
-/// Preview -> stage -> commit -> transcript, then the duplicate policies, removal and a fenced source change.
+/// Preview -> stage -> commit -> real missions + MCP servers, duplicate policies, removal and root-replace fencing.
 async fn snapshot_flow(
     b: &Backend,
     seed_kind: &str,
@@ -9254,19 +9292,7 @@ async fn snapshot_flow(
     let committed_raw = commit(b, first.clone(), 2).await;
     let copy = manifest(&committed_raw).unwrap_or_default();
     let committed_items = snap_items(b, first.clone(), root, Some(&copy.id)).await;
-    let (turns, authors) = session_turns(b, &copy.id).await;
-    let scope = authors.first().and_then(|author| {
-        serde_json::from_str::<serde_json::Value>(author.strip_prefix("import:v1:")?).ok()
-    });
-    let scope_matches_manifest = authors.iter().all(|a| Some(a) == authors.first())
-        && scope.as_ref().and_then(|s| s["import_id"].as_str()) == Some(ours.as_str());
-    let scope = scope.map(|s| {
-        (
-            s["creator"].as_str().unwrap_or_default().to_owned(),
-            s["mission_id"].as_str().map(str::to_owned),
-            s["scrubbed"].as_bool().unwrap_or_default(),
-        )
-    });
+    let turns = mission_turns(b, &copy.id).await;
 
     let again = manifest(&preview(b, request_kind, root, None).await);
     let again_listed = imports(b, &rid(&again)).await;
@@ -9280,12 +9306,12 @@ async fn snapshot_flow(
     let keep_raw = commit(b, keep.clone(), 2).await;
     let keep_copy = manifest(&keep_raw).unwrap_or_default();
     let keep_items = snap_items(b, keep, root, Some(&keep_copy.id)).await;
-    let (keep_turns, _) = session_turns(b, &keep_copy.id).await;
+    let keep_turns = mission_turns(b, &keep_copy.id).await;
 
     let removed_keep = remove_import(b, keep_copy.clone(), 3).await;
     let removed = remove_import(b, copy.clone(), 3).await;
-    let (after_remove, _) = session_turns(b, &copy.id).await;
-    let (keep_after_remove, _) = session_turns(b, &keep_copy.id).await;
+    let after_remove = mission_turns(b, &copy.id).await;
+    let keep_after_remove = mission_turns(b, &keep_copy.id).await;
 
     let pending = manifest(&preview(b, request_kind, root, None).await);
     mutate();
@@ -9300,8 +9326,6 @@ async fn snapshot_flow(
         committed: w4_anon(&committed_raw),
         committed_items,
         turns,
-        scope_matches_manifest,
-        scope,
         again_listed,
         again_items,
         skip_staged,
@@ -9320,55 +9344,46 @@ async fn snapshot_flow(
     }
 }
 
-/// `rows` are `(path under <root>, eligible)`; `turns` the transcript every eligible item contributes in order.
+/// `rows` are `(source_path, copy_kind, is_primary_copy)`; `turns` are the primary migrated mission's turns.
 fn assert_snapshot_flow(
     seen: &SnapObs,
     kind: &str,
-    rows: &[(String, bool)],
-    turns: &[(bool, String)],
+    rows: &[(&str, &str, bool)],
+    turns: &[(bool, &str)],
 ) {
     use v1::ImportItemDisposition as D;
     let issue = |rc: &W4| rc.as_ref().ok().and_then(|r| r.issue);
     let rev = |rc: &W4| rc.as_ref().map_or(0, |r| r.revision);
-    let eligible = rows.iter().filter(|(_, ok)| *ok).count() as u64;
-    let expect = |on: D, copy: Option<&str>| -> SnapItems {
+    let expect_pre = |on: D| -> SnapItems {
         Ok(rows
             .iter()
-            .map(|(path, ok)| match (ok, copy) {
-                (true, Some(kind)) => (
-                    path.clone(),
+            .map(|(path, _, _)| ((*path).to_owned(), Some(on as i32), None, false))
+            .collect())
+    };
+    let expect_committed = || -> SnapItems {
+        Ok(rows
+            .iter()
+            .map(|(path, copy_kind, is_primary)| {
+                (
+                    (*path).to_owned(),
                     Some(D::Imported as i32),
-                    Some(kind.into()),
-                    true,
-                ),
-                (true, None) => (path.clone(), Some(on as i32), None, false),
-                (false, _) => (path.clone(), Some(D::Skipped as i32), None, false),
+                    Some((*copy_kind).to_owned()),
+                    *is_primary,
+                )
             })
             .collect())
     };
-    let transcript = |count: usize| -> SessionTurns {
+    let transcript = || -> MissionTurns {
         Ok(turns
             .iter()
-            .take(count)
             .enumerate()
             .map(|(i, (assistant, text))| {
-                let (role, label) = if *assistant {
-                    (
-                        v1::TranscriptSpeakerRole::TranscriptSpeakerAgent,
-                        "Imported assistant",
-                    )
+                let role = if *assistant {
+                    v1::TranscriptSpeakerRole::TranscriptSpeakerAgent
                 } else {
-                    (
-                        v1::TranscriptSpeakerRole::TranscriptSpeakerOwner,
-                        "Imported user",
-                    )
+                    v1::TranscriptSpeakerRole::TranscriptSpeakerOwner
                 };
-                (
-                    i as u64 + 1,
-                    Some(role as i32),
-                    Some(label.to_owned()),
-                    text.clone(),
-                )
+                (i as u64 + 1, Some(role as i32), (*text).to_owned())
             })
             .collect())
     };
@@ -9387,27 +9402,22 @@ fn assert_snapshot_flow(
                     && (r.2, r.3) == (rows.len() as u64, 0)
             }))
     );
-    assert_eq!(seen.items, expect(D::New, None));
+    assert_eq!(seen.items, expect_pre(D::New));
     assert_eq!((issue(&seen.staged), rev(&seen.staged)), (None, 2));
     assert_eq!((issue(&seen.committed), rev(&seen.committed)), (None, 3));
     assert_eq!(
         seen.committed.as_ref().ok().and_then(|r| r.result.clone()),
-        Some(("threads".into(), String::new(), 0))
+        Some(("missions".into(), String::new(), 1))
     );
-    assert_eq!(seen.committed_items, expect(D::New, Some("threads")));
-    assert_eq!(seen.turns, transcript(turns.len()));
-    assert!(seen.scope_matches_manifest);
-    assert_eq!(
-        seen.scope,
-        Some(("owner".into(), Some(MISSION_LIVE.into()), true))
-    );
+    assert_eq!(seen.committed_items, expect_committed());
+    assert_eq!(seen.turns, transcript());
 
     assert!(seen.again_listed.as_ref().is_ok_and(|rows_| {
         rows_
             .iter()
-            .any(|r| r.0 && (r.2, r.3) == (rows.len() as u64, eligible))
+            .any(|r| r.0 && (r.2, r.3) == (rows.len() as u64, rows.len() as u64))
     }));
-    assert_eq!(seen.again_items, expect(D::Duplicate, None));
+    assert_eq!(seen.again_items, expect_pre(D::Duplicate));
     assert_eq!(
         (issue(&seen.skip_staged), rev(&seen.skip_staged)),
         (None, 2)
@@ -9421,9 +9431,9 @@ fn assert_snapshot_flow(
             .as_ref()
             .ok()
             .and_then(|r| r.result.as_ref())
-            .is_some_and(|r| r.0 != "threads")
+            .is_some_and(|r| r.0 == "imports")
     );
-    assert_eq!(seen.skip_items, expect(D::Skipped, None));
+    assert_eq!(seen.skip_items, expect_pre(D::Skipped));
 
     assert_eq!(
         (issue(&seen.keep_staged), rev(&seen.keep_staged)),
@@ -9434,10 +9444,10 @@ fn assert_snapshot_flow(
             .as_ref()
             .ok()
             .and_then(|r| r.result.clone()),
-        Some(("threads".into(), String::new(), 0))
+        Some(("missions".into(), String::new(), 1))
     );
-    assert_eq!(seen.keep_items, expect(D::New, Some("threads")));
-    assert_eq!(seen.keep_turns, transcript(turns.len()));
+    assert_eq!(seen.keep_items, expect_committed());
+    assert_eq!(seen.keep_turns, transcript());
     assert!(seen.keep_is_separate_copy);
     assert_eq!(
         (issue(&seen.removed_keep), rev(&seen.removed_keep)),
@@ -9477,21 +9487,18 @@ fn under(base: &str, rel: &str) -> String {
         .into_owned()
 }
 
-fn t3_snapshot_items(root: &str) -> Vec<SnapItem> {
-    let db = under(root, "statev2.sqlite");
+fn t3_snapshot_items() -> Vec<SnapItem> {
     vec![
-        SnapItem::new(format!("{db}#thread:t-live"), &[]),
-        SnapItem::new(
-            format!("{db}#thread:t-ok"),
+        SnapItem::thread("thread:t-live", "busy", &[(false, "still typing")]),
+        SnapItem::thread(
+            "thread:t-ok",
+            "done",
             &[
                 (false, "What is parity?"),
                 (true, "Identical observations."),
             ],
         ),
-        SnapItem::new(
-            format!("{}#mcp:docs", under(root, "mcp.json")),
-            &[(false, &mcp_text("docs", "npx", &["-y", "docs-mcp"]))],
-        ),
+        SnapItem::mcp("mcp:docs", "docs"),
     ]
 }
 
@@ -9499,14 +9506,11 @@ async fn t3_snapshot_scenario(b: Backend) -> SnapObs {
     let dir = SnapDir::new("t3");
     let root = dir.root();
     dir.write("mcp.json", T3_MCP);
-    akort_daemon::import::seed_t3_snapshot_db(&dir.0.join("statev2.sqlite"), T3_SQL)
+    akort_daemon::import::seed_t3_snapshot_db(&dir.source.join("statev2.sqlite"), T3_SQL)
         .expect("t3 db");
-    let entries: Vec<String> = t3_snapshot_items(&root)
-        .iter()
-        .map(SnapItem::entry)
-        .collect();
+    let entries: Vec<String> = t3_snapshot_items().iter().map(SnapItem::entry).collect();
     seed_snapshot(&b, "t3", &root, 1, entries.clone()).await;
-    let mutate = || dir.write("mcp.json", &T3_MCP.replace("docs-mcp", "docs-mcp2"));
+    let mutate = || dir.replace_root();
     let obs = snapshot_flow(&b, "t3", "umcode", &root, entries, &mutate).await;
     b.close();
     obs
@@ -9515,40 +9519,31 @@ async fn t3_snapshot_scenario(b: Backend) -> SnapObs {
 #[tokio::test]
 async fn wave4_import_t3_code_snapshot_migrator_parity() {
     let seen = parity(t3_snapshot_scenario).await;
-    let mcp = mcp_text("docs", "npx", &["-y", "docs-mcp"]);
     assert_snapshot_flow(
         &seen,
         "t3_code",
         &[
-            (
-                format!("{}#thread:t-live", under("<root>", "statev2.sqlite")),
-                false,
-            ),
-            (
-                format!("{}#thread:t-ok", under("<root>", "statev2.sqlite")),
-                true,
-            ),
-            (format!("{}#mcp:docs", under("<root>", "mcp.json")), true),
+            ("thread:t-live", "missions", true),
+            ("thread:t-ok", "missions", false),
+            ("mcp:docs", "mcp_servers", false),
         ],
-        &[
-            (false, "What is parity?".into()),
-            (true, "Identical observations.".into()),
-            (false, mcp),
-        ],
+        &[(false, "still typing")],
     );
 }
 
-fn claude_snapshot_items(root: &str) -> Vec<SnapItem> {
+fn claude_snapshot_items() -> Vec<SnapItem> {
     vec![
-        SnapItem::new(
-            format!("{}#mcp:fs", under(root, ".claude.json")),
-            &[(false, &mcp_text("fs", "mcp-fs", &["--root", "/srv"]))],
+        SnapItem::thread(
+            "thread:projects/demo/live.jsonl",
+            "typing",
+            &[(false, "typing"), (true, "working")],
         ),
-        SnapItem::new(under(root, "projects/demo/live.jsonl"), &[]),
-        SnapItem::new(
-            under(root, "projects/demo/s1.jsonl"),
+        SnapItem::thread(
+            "thread:projects/demo/s1.jsonl",
+            "Plan the map view",
             &[(false, "Plan the map view"), (true, "Start with tiles")],
         ),
+        SnapItem::mcp("mcp:fs", "fs"),
     ]
 }
 
@@ -9576,20 +9571,12 @@ async fn claude_snapshot_scenario(b: Backend) -> SnapObs {
             "\n",
         ),
     );
-    let entries: Vec<String> = claude_snapshot_items(&root)
+    let entries: Vec<String> = claude_snapshot_items()
         .iter()
         .map(SnapItem::entry)
         .collect();
     seed_snapshot(&b, "claude_code", &root, 1, entries.clone()).await;
-    let mutate = || {
-        dir.write(
-            "projects/demo/s1.jsonl",
-            &format!(
-                "{CLAUDE_SESSION}{}\n",
-                r#"{"type":"user","message":{"role":"user","content":"more"}}"#
-            ),
-        )
-    };
+    let mutate = || dir.replace_root();
     let obs = snapshot_flow(&b, "claude_code", "claude", &root, entries, &mutate).await;
     b.close();
     obs
@@ -9602,29 +9589,27 @@ async fn wave4_import_claude_code_snapshot_migrator_parity() {
         &seen,
         "claude_code",
         &[
-            (format!("{}#mcp:fs", under("<root>", ".claude.json")), true),
-            (under("<root>", "projects/demo/live.jsonl"), false),
-            (under("<root>", "projects/demo/s1.jsonl"), true),
+            ("thread:projects/demo/live.jsonl", "missions", true),
+            ("thread:projects/demo/s1.jsonl", "missions", false),
+            ("mcp:fs", "mcp_servers", false),
         ],
-        &[
-            (false, mcp_text("fs", "mcp-fs", &["--root", "/srv"])),
-            (false, "Plan the map view".into()),
-            (true, "Start with tiles".into()),
-        ],
+        &[(false, "typing"), (true, "working")],
     );
 }
 
-fn codex_snapshot_items(root: &str) -> Vec<SnapItem> {
+fn codex_snapshot_items() -> Vec<SnapItem> {
     vec![
-        SnapItem::new(
-            format!("{}#mcp:docs", under(root, "config.toml")),
-            &[(false, &mcp_text("docs", "docs-mcp", &["--stdio"]))],
+        SnapItem::thread(
+            "thread:sessions/2026/live.jsonl",
+            "pending",
+            &[(false, "pending")],
         ),
-        SnapItem::new(under(root, "sessions/2026/live.jsonl"), &[]),
-        SnapItem::new(
-            under(root, "sessions/2026/rollout-1.jsonl"),
+        SnapItem::thread(
+            "thread:sessions/2026/rollout-1.jsonl",
+            "Codex question",
             &[(false, "Codex question"), (true, "Codex answer")],
         ),
+        SnapItem::mcp("mcp:docs", "docs"),
     ]
 }
 
@@ -9637,7 +9622,7 @@ struct FlavorObs {
     claude_preview_items: SnapItems,
     codex_again_items: SnapItems,
     claude_committed: W4,
-    claude_turns: SessionTurns,
+    claude_turns: MissionTurns,
     claude_again_items: SnapItems,
     denied: Vec<W4>,
 }
@@ -9645,13 +9630,21 @@ struct FlavorObs {
 async fn flavor_scenario(b: &Backend, root: &str) -> FlavorObs {
     let dir = SnapDir::new("flavor");
     let file = under(&dir.root(), "shared.jsonl");
-    let lines = vec![
+    let lines = [
         r#"{"role":"user","content":"Shared question"}"#.to_owned(),
         r#"{"role":"assistant","content":"Shared answer"}"#.to_owned(),
     ];
     dir.write("shared.jsonl", &lines.join("\n"));
+    let shared_entry = vec![
+        SnapItem::thread(
+            "thread:shared.jsonl",
+            "Shared question",
+            &[(false, "Shared question"), (true, "Shared answer")],
+        )
+        .entry(),
+    ];
     for kind in ["codex", "claude_code"] {
-        seed_snapshot(b, kind, &file, 1, lines.clone()).await;
+        seed_snapshot(b, kind, &file, 1, shared_entry.clone()).await;
     }
     let first = manifest(&preview(b, "codex", &file, None).await);
     stage(b, first.clone(), 1, None).await.expect("stage");
@@ -9663,7 +9656,7 @@ async fn flavor_scenario(b: &Backend, root: &str) -> FlavorObs {
     stage(b, claude.clone(), 1, None).await.expect("stage");
     let claude_raw = commit(b, claude.clone(), 2).await;
     let claude_copy = manifest(&claude_raw).unwrap_or_default();
-    let (claude_turns, _) = session_turns(b, &claude_copy.id).await;
+    let claude_turns = mission_turns(b, &claude_copy.id).await;
     let claude_again = manifest(&preview(b, "claude_code", &file, None).await);
     let claude_again_items = snap_items(b, claude_again, &dir.root(), None).await;
     let mut denied = Vec::new();
@@ -9719,12 +9712,9 @@ async fn codex_snapshot_scenario(b: Backend) -> CodexObs {
             "\n",
         ),
     );
-    let entries: Vec<String> = codex_snapshot_items(&root)
-        .iter()
-        .map(SnapItem::entry)
-        .collect();
+    let entries: Vec<String> = codex_snapshot_items().iter().map(SnapItem::entry).collect();
     seed_snapshot(&b, "codex", &root, 1, entries.clone()).await;
-    let mutate = || dir.write("config.toml", &CODEX_TOML.replace("--stdio", "--http"));
+    let mutate = || dir.replace_root();
     let flow = snapshot_flow(&b, "codex", "codex_cli", &root, entries, &mutate).await;
     let flavors = flavor_scenario(&b, &root).await;
     b.close();
@@ -9738,15 +9728,11 @@ async fn wave4_import_codex_snapshot_migrator_parity() {
         &seen.flow,
         "codex",
         &[
-            (format!("{}#mcp:docs", under("<root>", "config.toml")), true),
-            (under("<root>", "sessions/2026/live.jsonl"), false),
-            (under("<root>", "sessions/2026/rollout-1.jsonl"), true),
+            ("thread:sessions/2026/live.jsonl", "missions", true),
+            ("thread:sessions/2026/rollout-1.jsonl", "missions", false),
+            ("mcp:docs", "mcp_servers", false),
         ],
-        &[
-            (false, mcp_text("docs", "docs-mcp", &["--stdio"])),
-            (false, "Codex question".into()),
-            (true, "Codex answer".into()),
-        ],
+        &[(false, "pending")],
     );
     use v1::ImportItemDisposition as D;
     let flavors = &seen.flavors;
@@ -9774,7 +9760,7 @@ async fn wave4_import_codex_snapshot_migrator_parity() {
         flavors
             .claude_turns
             .as_ref()
-            .map(|t| t.iter().map(|t| t.3.clone()).collect::<Vec<_>>()),
+            .map(|t| t.iter().map(|t| t.2.clone()).collect::<Vec<_>>()),
         Ok(vec![
             "Shared question".to_owned(),
             "Shared answer".to_owned()

@@ -19,8 +19,66 @@ use crate::storage::Tx;
 
 /// `OwnedProcess` ids for harness session processes; other agent processes are background commands.
 pub const SESSION_PROCESS_PREFIX: &str = "harness-session:";
+pub const MIGRATED_THREAD_META_PREFIX: &str = "migrated_thread:";
 const RETRY_ATTEMPT_PREFIX: &str = "retry:";
 const FRESH_ATTEMPT_PREFIX: &str = "launch:";
+const MIGRATION_REPLAY_MAX_TOKENS: usize = 2_000;
+const MIGRATION_REPLAY_MAX_BYTES: usize = 8_000;
+const MIGRATION_TAIL_MSG_MAX_BYTES: usize = 1_200;
+const MIGRATION_SUMMARY_EXCERPT_BYTES: usize = 200;
+const MIGRATION_MIN_MSG_BYTES: usize = 64;
+const MIGRATION_MIN_MSG_TOKENS: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MigratedThreadMeta {
+    pub source_flavor: String,
+    pub source_thread_id: String,
+    #[serde(default)]
+    pub source_provider: Option<String>,
+    #[serde(default)]
+    pub source_model: Option<String>,
+    #[serde(default)]
+    pub native_session_id: Option<String>,
+    pub imported_through_ordinal: u64,
+}
+
+pub fn migrated_thread_meta_key(agent_id: &str) -> String {
+    format!("{MIGRATED_THREAD_META_PREFIX}{agent_id}")
+}
+
+pub fn read_migrated_thread_meta(
+    sql: &rusqlite::Connection,
+    agent_id: &str,
+) -> Option<MigratedThreadMeta> {
+    let key = migrated_thread_meta_key(agent_id);
+    let raw = crate::storage::read_meta(sql, &key).ok()??;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn write_migrated_thread_meta(
+    sql: &rusqlite::Connection,
+    agent_id: &str,
+    meta: &MigratedThreadMeta,
+) -> Result<(), rusqlite::Error> {
+    let key = migrated_thread_meta_key(agent_id);
+    let encoded = serde_json::to_string(meta)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    sql.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![key, encoded],
+    )?;
+    Ok(())
+}
+
+pub fn delete_migrated_thread_meta(
+    sql: &rusqlite::Connection,
+    agent_id: &str,
+) -> Result<(), rusqlite::Error> {
+    let key = migrated_thread_meta_key(agent_id);
+    sql.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HandleState {
@@ -2342,6 +2400,7 @@ pub struct PreparedDelivery {
     pub replay: Option<HandoffReplay>,
     /// Pass to `commit_turn_accepted` once the runtime accepts; never recomputed from the transcript later.
     pub delivered_through: i64,
+    pub is_migration_continuation: bool,
 }
 
 /// Transcript `key`'s session must replay before `attempt`'s input, without the delivery cursor.
@@ -2377,18 +2436,275 @@ pub fn prepare_delivery(
         .max()
         .unwrap_or(0);
     let delivered_through = input.iter().copied().max().unwrap_or(newest);
-    let replay = replay_before(
-        tx,
-        &handle,
-        &thread_id,
-        &items,
-        input.iter().copied().min(),
-        newest,
-    )?;
+    let current_input = input.iter().copied().min();
+    let replay = replay_before(tx, &handle, &thread_id, &items, current_input, newest)?;
+    let (replay, is_migration_continuation) = match replay {
+        Some(existing) => (Some(existing), false),
+        None if handle.last_delivered_ordinal == 0 => {
+            match migrated_continuation_replay(
+                tx,
+                &handle,
+                &thread_id,
+                &items,
+                current_input,
+                newest,
+            )? {
+                Some(migrated) => (Some(migrated), true),
+                None => (None, false),
+            }
+        }
+        None => (None, false),
+    };
     Ok(PreparedDelivery {
         replay,
         delivered_through,
+        is_migration_continuation,
     })
+}
+
+#[derive(Clone, Copy)]
+struct ReplayBudget {
+    bytes: usize,
+    tokens: usize,
+}
+
+impl ReplayBudget {
+    fn can_spend(self, bytes: usize, tokens: usize) -> bool {
+        bytes <= self.bytes && tokens <= self.tokens
+    }
+
+    fn spend(&mut self, bytes: usize, tokens: usize) -> bool {
+        if !self.can_spend(bytes, tokens) {
+            return false;
+        }
+        self.bytes -= bytes;
+        self.tokens -= tokens;
+        true
+    }
+}
+
+fn clip_inline(text: &str, max_bytes: usize) -> String {
+    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.len() <= max_bytes {
+        return clean;
+    }
+    let ellipsis = '…'.len_utf8();
+    let mut end = max_bytes.saturating_sub(ellipsis).min(clean.len());
+    while end > 0 && !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = clean[..end].to_owned();
+    out.push('…');
+    out
+}
+
+fn fit_text_to_budget(text: &str, max_bytes: usize, max_tokens: usize) -> String {
+    use crate::mcp::preamble::estimate_tokens;
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes && estimate_tokens(trimmed) <= max_tokens {
+        return trimmed.to_owned();
+    }
+    let ellipsis = "…";
+    let ellipsis_bytes = ellipsis.len();
+    let ellipsis_tokens = estimate_tokens(ellipsis);
+    if max_bytes <= ellipsis_bytes || max_tokens <= ellipsis_tokens {
+        return String::new();
+    }
+    let mut end = trimmed.len().min(max_bytes - ellipsis_bytes);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    while end > 0 && estimate_tokens(&trimmed[..end]) + ellipsis_tokens > max_tokens {
+        let excess = (estimate_tokens(&trimmed[..end]) + ellipsis_tokens) - max_tokens;
+        end = end.saturating_sub(excess.max(1));
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    if end == 0 {
+        return String::new();
+    }
+    let mut out = trimmed[..end].to_owned();
+    out.push('…');
+    out
+}
+
+fn rendered_message_cost(ordinal: i64, role: ReplayRole, text: &str) -> (usize, usize) {
+    use crate::mcp::preamble::estimate_tokens;
+    let rendered = format!("<message ordinal=\"{ordinal}\" role=\"{role}\">\n{text}\n</message>\n");
+    (rendered.len(), estimate_tokens(&rendered))
+}
+
+fn rendered_message_overhead(ordinal: i64, role: ReplayRole) -> (usize, usize) {
+    rendered_message_cost(ordinal, role, "")
+}
+
+fn migrated_continuation_replay(
+    tx: &Tx,
+    handle: &SessionHandle,
+    thread_id: &str,
+    items: &[&v1::TranscriptItem],
+    current_input: Option<i64>,
+    newest: i64,
+) -> Result<Option<HandoffReplay>, StoreError> {
+    use crate::mcp::preamble::estimate_tokens;
+    let Some(mig) = read_migrated_thread_meta(tx.sql, &handle.key.agent_id) else {
+        return Ok(None);
+    };
+    if mig.imported_through_ordinal == 0 {
+        return Ok(None);
+    }
+    let covered_from = handle
+        .checkpoint()
+        .fresh
+        .map_or(1, |watermark| watermark + 1);
+    let input_ceiling = current_input.map_or(newest, |input| input.saturating_sub(1));
+    let covered_to = ordinal(mig.imported_through_ordinal).min(input_ceiling);
+    if covered_to < covered_from || covered_to <= 0 {
+        return Ok(None);
+    }
+    let all_messages = replay_messages(
+        tx,
+        &handle.key.agent_id,
+        thread_id,
+        items,
+        covered_from,
+        covered_to,
+    )?;
+    if all_messages.is_empty() {
+        return Ok(None);
+    }
+
+    let packet_id = format!("migration:{}", handle.key.agent_id);
+    let mut header = format!(
+        "Migrated from {} (thread {})",
+        clip_inline(&mig.source_flavor, 64),
+        clip_inline(&mig.source_thread_id, 96),
+    );
+    if let Some(native) = mig
+        .native_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        header.push_str(&format!(", native session {}", clip_inline(native, 96)));
+    }
+    header.push_str(&format!(
+        ". Prior transcript #{covered_from}..=#{covered_to} ({} messages).",
+        all_messages.len()
+    ));
+
+    let envelope = format!(
+        "<akort-handoff packet=\"{packet_id}\" covered=\"{covered_from}..={covered_to}\">\n\
+         This is a replacement session. The previous session's transcript was not resumed natively; it is replayed below.\n\
+         <summary>\n{header}\n</summary>\n\
+         </akort-handoff>"
+    );
+    let mut remaining = ReplayBudget {
+        bytes: MIGRATION_REPLAY_MAX_BYTES.saturating_sub(envelope.len()),
+        tokens: MIGRATION_REPLAY_MAX_TOKENS.saturating_sub(estimate_tokens(&envelope)),
+    };
+
+    let mut total_msg_bytes = 0usize;
+    let mut total_msg_tokens = 0usize;
+    for msg in &all_messages {
+        let (b, t) = rendered_message_cost(msg.ordinal, msg.role, &msg.text);
+        total_msg_bytes = total_msg_bytes.saturating_add(b);
+        total_msg_tokens = total_msg_tokens.saturating_add(t);
+    }
+    if remaining.can_spend(total_msg_bytes, total_msg_tokens) {
+        return Ok(Some(HandoffReplay {
+            packet_id,
+            covered_from,
+            covered_to,
+            summary: Some(header),
+            messages: all_messages,
+        }));
+    }
+
+    let mut tail_budget = ReplayBudget {
+        bytes: (remaining.bytes * 65) / 100,
+        tokens: (remaining.tokens * 65) / 100,
+    };
+    let mut tail_reversed = Vec::new();
+    let mut tail_start = all_messages.len();
+    for (idx, msg) in all_messages.iter().enumerate().rev() {
+        let (ov_bytes, ov_tokens) = rendered_message_overhead(msg.ordinal, msg.role);
+        let avail_bytes = tail_budget.bytes.saturating_sub(ov_bytes);
+        let avail_tokens = tail_budget.tokens.saturating_sub(ov_tokens);
+        if avail_bytes < MIGRATION_MIN_MSG_BYTES || avail_tokens < MIGRATION_MIN_MSG_TOKENS {
+            if !tail_reversed.is_empty() {
+                break;
+            }
+            if avail_bytes == 0 || avail_tokens == 0 {
+                break;
+            }
+        }
+        let max_bytes = avail_bytes.min(MIGRATION_TAIL_MSG_MAX_BYTES);
+        let fitted = fit_text_to_budget(&msg.text, max_bytes, avail_tokens);
+        if fitted.is_empty() {
+            break;
+        }
+        let (cost_bytes, cost_tokens) = rendered_message_cost(msg.ordinal, msg.role, &fitted);
+        if !tail_budget.spend(cost_bytes, cost_tokens) || !remaining.spend(cost_bytes, cost_tokens)
+        {
+            break;
+        }
+        tail_reversed.push(ReplayMessage {
+            ordinal: msg.ordinal,
+            role: msg.role,
+            text: fitted,
+        });
+        tail_start = idx;
+    }
+    tail_reversed.reverse();
+
+    let mut summary = header;
+    if tail_start > 0 {
+        let mut earlier: Vec<(u8, &ReplayMessage)> = all_messages[..tail_start]
+            .iter()
+            .map(|msg| {
+                let weight = match msg.role {
+                    ReplayRole::Owner | ReplayRole::Coordinator | ReplayRole::System => 0,
+                    ReplayRole::Agent if !msg.text.starts_with("[tool ") => 1,
+                    ReplayRole::Agent => 2,
+                };
+                (weight, msg)
+            })
+            .collect();
+        earlier.sort_by(|a, b| (a.0, b.1.ordinal).cmp(&(b.0, a.1.ordinal)));
+        let mut chosen: Vec<(i64, String)> = Vec::new();
+        for (_, msg) in earlier {
+            if remaining.bytes < MIGRATION_MIN_MSG_BYTES
+                || remaining.tokens < MIGRATION_MIN_MSG_TOKENS
+            {
+                break;
+            }
+            let line = format!(
+                "\n[#{} {}] {}",
+                msg.ordinal,
+                msg.role,
+                clip_inline(&msg.text, MIGRATION_SUMMARY_EXCERPT_BYTES)
+            );
+            let cost_bytes = line.len();
+            let cost_tokens = estimate_tokens(&line);
+            if remaining.spend(cost_bytes, cost_tokens) {
+                chosen.push((msg.ordinal, line));
+            }
+        }
+        chosen.sort_by_key(|(ord, _)| *ord);
+        for (_, line) in chosen {
+            summary.push_str(&line);
+        }
+    }
+
+    Ok(Some(HandoffReplay {
+        packet_id,
+        covered_from,
+        covered_to,
+        summary: Some(summary),
+        messages: tail_reversed,
+    }))
 }
 
 /// How a `handoff_packets` row relates to one session key, from its id past the key's prefix.
@@ -4347,5 +4663,269 @@ mod tests {
         .unwrap();
         assert_eq!(resumed.checkpoint().fresh, Some(7));
         assert!(resumed.checkpoint().handoff.is_some());
+    }
+
+    #[tokio::test]
+    async fn migrated_thread_meta_round_trips_and_deletes() {
+        let dir = TempDir::new("store-migrated-meta");
+        let daemon = open(&dir, clock());
+        assert_eq!(
+            migrated_thread_meta_key("agent-9"),
+            "migrated_thread:agent-9"
+        );
+        let meta = MigratedThreadMeta {
+            source_flavor: "t3code".into(),
+            source_thread_id: "thread-abc".into(),
+            source_provider: Some("claudeAgent".into()),
+            source_model: Some("claude-sonnet".into()),
+            native_session_id: Some("sess-42".into()),
+            imported_through_ordinal: 12,
+        };
+        let meta_write = meta.clone();
+        apply(&daemon, move |tx| {
+            assert_eq!(read_migrated_thread_meta(tx.sql(), "agent-9"), None);
+            write_migrated_thread_meta(tx.sql(), "agent-9", &meta_write)?;
+            assert_eq!(
+                read_migrated_thread_meta(tx.sql(), "agent-9"),
+                Some(meta_write.clone())
+            );
+            delete_migrated_thread_meta(tx.sql(), "agent-9")?;
+            assert_eq!(read_migrated_thread_meta(tx.sql(), "agent-9"), None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrated_continuation_replays_once_on_first_delivery_and_stays_bounded() {
+        let dir = TempDir::new("store-migrated-replay");
+        let daemon = open(&dir, clock());
+        let k = key("a1", "codex", "acct");
+        delivery_rig(&daemon, &k).await;
+
+        let put_text = |tx: &mut Tx,
+                        ordinal: u64,
+                        turn_id: &str,
+                        role: v1::TranscriptSpeakerRole,
+                        text: &str| {
+            let id = format!("tx-{ordinal}");
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", &id, 1)),
+                thread_id: "th".into(),
+                turn_id: turn_id.into(),
+                ordinal,
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    author_id: "u".into(),
+                    text: text.into(),
+                    author_role: Some(role as i32),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+        };
+
+        apply(&daemon, move |tx| {
+            put_text(
+                tx,
+                1,
+                "mig-1",
+                v1::TranscriptSpeakerRole::TranscriptSpeakerOwner,
+                "Please refactor the parser",
+            );
+            put_text(
+                tx,
+                2,
+                "mig-1",
+                v1::TranscriptSpeakerRole::TranscriptSpeakerAgent,
+                "Refactored tokenizer and AST nodes.",
+            );
+            put_text(
+                tx,
+                3,
+                "turn-new-1",
+                v1::TranscriptSpeakerRole::TranscriptSpeakerOwner,
+                "Now add unit tests",
+            );
+            write_migrated_thread_meta(
+                tx.sql(),
+                "a1",
+                &MigratedThreadMeta {
+                    source_flavor: "t3code".into(),
+                    source_thread_id: "src-thread-1".into(),
+                    source_provider: Some("codex".into()),
+                    source_model: Some("gpt-5".into()),
+                    native_session_id: Some("native-99".into()),
+                    imported_through_ordinal: 2,
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let attempt1 = TurnAttempt {
+            intent_key: "send-1".into(),
+            turn_id: "turn-new-1".into(),
+            turn_generation: 1,
+        };
+        let first = apply(&daemon, {
+            let k = k.clone();
+            let attempt1 = attempt1.clone();
+            move |tx| prepare_delivery(tx, &k, &attempt1)
+        })
+        .await
+        .unwrap();
+        assert!(first.is_migration_continuation);
+        assert_eq!(first.delivered_through, 3);
+        let replay = first.replay.expect("migrated continuation replay");
+        assert_eq!(replay.covered_from, 1);
+        assert_eq!(replay.covered_to, 2);
+        let summary = replay.summary.as_deref().expect("provenance header");
+        assert!(summary.contains("Migrated from t3code (thread src-thread-1)"));
+        assert!(summary.contains("native-99"));
+        assert_eq!(replay.messages.len(), 2);
+        assert_eq!(replay.messages[0].text, "Please refactor the parser");
+        assert_eq!(
+            replay.messages[1].text,
+            "Refactored tokenizer and AST nodes."
+        );
+
+        apply(&daemon, {
+            let k = k.clone();
+            move |tx| {
+                let handle = require(tx.sql, &k)?;
+                commit_turn_accepted(tx, &k, handle.session_gen, first.delivered_through)?;
+                put_text(
+                    tx,
+                    4,
+                    "turn-new-2",
+                    v1::TranscriptSpeakerRole::TranscriptSpeakerOwner,
+                    "Follow-up turn",
+                );
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let attempt2 = TurnAttempt {
+            intent_key: "send-2".into(),
+            turn_id: "turn-new-2".into(),
+            turn_generation: 2,
+        };
+        let second = apply(&daemon, {
+            let k = k.clone();
+            move |tx| prepare_delivery(tx, &k, &attempt2)
+        })
+        .await
+        .unwrap();
+        assert!(!second.is_migration_continuation);
+        assert_eq!(second.replay, None);
+    }
+
+    #[tokio::test]
+    async fn migrated_continuation_caps_large_transcripts_to_token_and_byte_budgets() {
+        let dir = TempDir::new("store-migrated-budget");
+        let daemon = open(&dir, clock());
+        let k = key("a1", "codex", "acct");
+        delivery_rig(&daemon, &k).await;
+
+        apply(&daemon, |tx| {
+            for idx in 1..=80u64 {
+                let role = if idx % 2 == 1 {
+                    v1::TranscriptSpeakerRole::TranscriptSpeakerOwner
+                } else {
+                    v1::TranscriptSpeakerRole::TranscriptSpeakerAgent
+                };
+                let body = format!(
+                    "Message {idx}: {} with symbols !@#$%^&*() and utf8 café 日本語",
+                    "word ".repeat(80)
+                );
+                let id = format!("big-{idx}");
+                tx.put(v1::TranscriptItem {
+                    r#ref: Some(tx.make_ref("transcript", &id, 1)),
+                    thread_id: "th".into(),
+                    turn_id: format!("mig-{idx}"),
+                    ordinal: idx,
+                    body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                        author_id: "u".into(),
+                        text: body,
+                        author_role: Some(role as i32),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                });
+            }
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", "big-81", 1)),
+                thread_id: "th".into(),
+                turn_id: "turn-resume".into(),
+                ordinal: 81,
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    author_id: "u".into(),
+                    text: "Resume here".into(),
+                    author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            write_migrated_thread_meta(
+                tx.sql(),
+                "a1",
+                &MigratedThreadMeta {
+                    source_flavor: "claude-code".into(),
+                    source_thread_id: "big-thread".into(),
+                    source_provider: Some("claude".into()),
+                    source_model: Some("claude-opus".into()),
+                    native_session_id: None,
+                    imported_through_ordinal: 80,
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let prepared = apply(&daemon, {
+            let k = k.clone();
+            move |tx| {
+                prepare_delivery(
+                    tx,
+                    &k,
+                    &TurnAttempt {
+                        intent_key: "send-resume".into(),
+                        turn_id: "turn-resume".into(),
+                        turn_generation: 1,
+                    },
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert!(prepared.is_migration_continuation);
+        let replay = prepared.replay.expect("bounded continuation replay");
+        assert_eq!(replay.covered_from, 1);
+        assert_eq!(replay.covered_to, 80);
+        assert!(!replay.messages.is_empty());
+        assert_eq!(replay.messages.last().unwrap().ordinal, 80);
+        assert!(
+            replay
+                .messages
+                .windows(2)
+                .all(|w| w[0].ordinal < w[1].ordinal)
+        );
+
+        let rendered = crate::harness::adapters::replay::render_replay(&replay);
+        assert!(
+            rendered.len() <= MIGRATION_REPLAY_MAX_BYTES,
+            "rendered bytes {} > {MIGRATION_REPLAY_MAX_BYTES}",
+            rendered.len()
+        );
+        let tokens = crate::mcp::preamble::estimate_tokens(&rendered);
+        assert!(
+            tokens <= MIGRATION_REPLAY_MAX_TOKENS,
+            "rendered tokens {tokens} > {MIGRATION_REPLAY_MAX_TOKENS}"
+        );
     }
 }

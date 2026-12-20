@@ -834,7 +834,8 @@ impl PoolRunner {
         let (warm, prepared) = self
             .warm(&key, expected_gen, move |tx, handle| {
                 let prepared = store::prepare_delivery(tx, &handle.key, &prepare_for)?;
-                let first = (handle.last_delivered_ordinal == 0 && prepared.replay.is_none())
+                let first = (handle.last_delivered_ordinal == 0
+                    && (prepared.replay.is_none() || prepared.is_migration_continuation))
                     .then(|| first_turn_context(tx, &handle.key))
                     .flatten();
                 Ok((prepared, first))
@@ -3335,5 +3336,99 @@ mod tests {
             (Some(v1::AgentState::Waiting), "turn-a1-1".into(), true)
         );
         assert!(rig.runner.dispatched_policy(&attempt.intent_key).is_none());
+    }
+
+    #[tokio::test]
+    async fn migrated_continuation_turn_one_includes_both_role_instructions_and_replay() {
+        let rig = rig("runner-migrated-turn-one", no_spec()).await;
+        rig.warm().await;
+        store::write(&rig.daemon, |tx| {
+            let mut agent = tx.get::<v1::Agent>("a1").cloned().unwrap();
+            agent.role_key = "coordinator".into();
+            tx.put(agent);
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", "mig-1", 1)),
+                thread_id: "thread-a1".into(),
+                turn_id: "mig-turn-1".into(),
+                ordinal: 1,
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    author_id: "owner".into(),
+                    text: "Original task from t3code".into(),
+                    author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", "mig-2", 1)),
+                thread_id: "thread-a1".into(),
+                turn_id: "mig-turn-1".into(),
+                ordinal: 2,
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    author_id: "agent".into(),
+                    text: "Already investigated module A.".into(),
+                    author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            store::write_migrated_thread_meta(
+                tx.sql(),
+                "a1",
+                &store::MigratedThreadMeta {
+                    source_flavor: "t3code".into(),
+                    source_thread_id: "src-1".into(),
+                    source_provider: Some("claude".into()),
+                    source_model: Some("claude-sonnet".into()),
+                    native_session_id: None,
+                    imported_through_ordinal: 2,
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        rig.enqueue_command("cmd-1", "Continue with module B").await;
+        assert_eq!(rig.drain().await.settled, 1);
+
+        let turns = rig.adapter.turns();
+        assert_eq!(turns.len(), 1);
+        let first_turn = &turns[0].1;
+        assert!(
+            first_turn
+                .text
+                .contains("## Message\nContinue with module B"),
+            "expected turn-1 role instructions wrapper, got: {}",
+            first_turn.text
+        );
+        let replay = first_turn
+            .replay
+            .as_ref()
+            .expect("expected migrated continuation replay on turn 1");
+        assert_eq!(replay.covered_from, 1);
+        assert_eq!(replay.covered_to, 2);
+        assert!(
+            replay
+                .summary
+                .as_deref()
+                .is_some_and(|s| s.contains("Migrated from t3code (thread src-1)"))
+        );
+
+        let attempt = first_turn.attempt.clone();
+        SettlementBridge::new(rig.ledger.clone())
+            .on_turn_settled("a1", &attempt, TurnOutcome::Completed)
+            .await;
+        if let Some(ticket) = rig.ledger.ticket(&attempt.intent_key) {
+            ticket.wait().await;
+        }
+
+        rig.enqueue_command("cmd-2", "Now run checks").await;
+        assert_eq!(rig.drain().await.settled, 1);
+        let turns = rig.adapter.turns();
+        assert_eq!(turns.len(), 2);
+        let second_turn = &turns[1].1;
+        assert_eq!(second_turn.text, "Now run checks");
+        assert_eq!(second_turn.replay, None);
     }
 }

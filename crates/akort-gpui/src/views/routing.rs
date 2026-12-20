@@ -465,8 +465,12 @@ pub fn build_mcp_server_rows(servers: &[v1::McpServer]) -> Vec<McpServerRow> {
     rows
 }
 
-pub fn reset_mcp_cache_for_test(session_id: EntityId) {
+pub fn invalidate_mcp_cache(session_id: EntityId) {
     ui_state().lock().mcp_servers_cache.remove(&session_id);
+}
+
+pub fn reset_mcp_cache_for_test(session_id: EntityId) {
+    invalidate_mcp_cache(session_id);
 }
 
 pub fn cached_mcp_servers_for_session(session_id: EntityId) -> Option<Vec<McpServerRow>> {
