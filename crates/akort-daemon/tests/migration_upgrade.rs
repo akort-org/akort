@@ -72,6 +72,7 @@ const MIGRATION_SQLS: &[(i64, &str)] = &[
         include_str!("../migrations/0014_rowid_sentinel_legacy.sql"),
     ),
     (15, include_str!("../migrations/0015_remediation_v1.sql")),
+    (16, include_str!("../migrations/0016_scheduled_tasks.sql")),
 ];
 
 fn queue_request(
@@ -654,7 +655,7 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
         .collect();
     assert_eq!(
         recorded_migrations, expected_migrations,
-        "strict FNV-64 checksums for migrations 1..=15"
+        "strict FNV-64 checksums for migrations 1..=16"
     );
 
     let objects: Vec<(String, String)> = daemon
@@ -1474,7 +1475,7 @@ async fn upgrade_0004_to_0008_preserves_old_checksums_and_adds_nullable_columns(
     assert_eq!(
         &recorded[4..],
         installed.as_slice(),
-        "versions 5..=15 must record digest_hex of the shipped sql"
+        "versions 5..=16 must record digest_hex of the shipped sql"
     );
 
     let legacy_nulls = count(
@@ -4786,7 +4787,7 @@ fn assert_wave4_upgrade(name: &str, last_version: i64) {
         shutdown(open_plain(&dir, ENV, clock()));
         let conn = db(&dir);
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 15, "{pass}: 1..=15 are applied");
+        assert_eq!(after.len(), 16, "{pass}: 1..=16 are applied");
         assert_eq!(
             &after[..12],
             released(12).as_slice(),
@@ -5057,7 +5058,7 @@ async fn wave4_0014_lifts_a_legacy_top_rowid_below_the_sentinel() {
         shutdown(open_plain(&dir, ENV, clock()));
         let conn = db(&dir);
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 15, "{pass}: 1..=15 are applied");
+        assert_eq!(after.len(), 16, "{pass}: 1..=16 are applied");
         assert_eq!(
             &after[..12],
             released(12).as_slice(),
@@ -5103,6 +5104,10 @@ async fn wave4_0014_lifts_a_legacy_top_rowid_below_the_sentinel() {
         "an explicit -1 stays refused: {replaced:?}"
     );
 }
+
+const ROLLBACK_0016: &str = "
+    DROP TABLE scheduled_tasks;
+    DELETE FROM schema_migrations WHERE version = 16;";
 
 /// Everything 0015 adds; its indexes go with their tables.
 const ROLLBACK_0015: &str = "
@@ -5163,6 +5168,7 @@ async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {
     install_probe_policy(&daemon).await;
     shutdown(daemon);
     let conn = db(&dir);
+    conn.execute_batch(ROLLBACK_0016).expect("0015 shape");
     conn.execute_batch(ROLLBACK_0015).expect("0014 shape");
     conn.execute_batch(&rollback_0014()).expect("0013 shape");
     conn.execute_batch(ROLLBACK_0013).expect("0012 shape");
@@ -5187,7 +5193,7 @@ async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {
             released(12).as_slice(),
             "{pass}: released checksums"
         );
-        assert_eq!(after.len(), 15, "{pass}: 0013 to 0015 applied once");
+        assert_eq!(after.len(), 16, "{pass}: 0013 to 0016 applied once");
         assert_eq!(
             after[12],
             vec![13.into(), shipped_0013.clone().into()],
@@ -7014,9 +7020,9 @@ async fn upgrade_0014_to_0015_adds_remediation_tables_and_account_label() {
             })
             .expect("newest version");
         assert_eq!(newest, LATEST_SCHEMA_VERSION, "{pass}: newest version");
-        assert_eq!(newest, 15, "{pass}: schema is at 15");
+        assert_eq!(newest, 16, "{pass}: schema is at 16");
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 15, "{pass}: 1..=15 are applied once");
+        assert_eq!(after.len(), 16, "{pass}: 1..=16 are applied once");
         assert_eq!(
             after[14],
             vec![15.into(), shipped_0015.clone().into()],
@@ -7189,7 +7195,100 @@ async fn upgrade_0014_to_0015_adds_remediation_tables_and_account_label() {
     );
     assert_eq!(
         all_rows(&conn, "SELECT COUNT(*) FROM schema_migrations"),
-        vec![vec![15.into()]],
-        "reopening does not reapply 0015"
+        vec![vec![16.into()]],
+        "reopening does not reapply 0015 or 0016"
+    );
+}
+
+#[tokio::test]
+async fn upgrade_0015_to_0016_adds_scheduled_tasks_table() {
+    let dir = TestDir::new("migration-0016-scheduled-tasks");
+    {
+        let mut conn = db(&dir);
+        migrate_through(&mut conn, 15).expect("migrate through 15");
+        assert!(!has_object(&conn, "table", "scheduled_tasks"));
+    }
+
+    let shipped_0016 = digest_hex(&[MIGRATION_SQLS[15].1.as_bytes()]);
+    for pass in ["upgrade", "reopen"] {
+        shutdown(open_plain(&dir, ENV, clock()));
+        let conn = db(&dir);
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign_keys");
+        let newest: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("newest version");
+        assert_eq!(newest, LATEST_SCHEMA_VERSION, "{pass}: newest version");
+        assert_eq!(newest, 16, "{pass}: schema is at 16");
+        let after = all_rows(&conn, CHECKSUMS);
+        assert_eq!(after.len(), 16, "{pass}: 1..=16 are applied once");
+        assert_eq!(
+            after[15],
+            vec![16.into(), shipped_0016.clone().into()],
+            "{pass}: 0016 records the shipped sql"
+        );
+        assert!(
+            has_object(&conn, "table", "scheduled_tasks"),
+            "{pass}: scheduled_tasks table exists"
+        );
+        for index in ["idx_scheduled_tasks_due", "idx_scheduled_tasks_project"] {
+            assert!(has_object(&conn, "index", index), "{pass}: {index} exists");
+        }
+    }
+
+    let conn = db(&dir);
+    conn.execute_batch(
+        "INSERT INTO scheduled_tasks (
+            id, project_id, bound_mission_id, title, enabled, next_run_at_ms,
+            run_count, last_run_at_ms, last_run_status, updated_at_ms,
+            created_at_ms, client_request_id, body
+         ) VALUES (
+            'sched-000001', 'proj-1', NULL, 'Daily standup', 1, 1780000000000,
+            0, NULL, 0, 1779999000000, 1779999000000, 'req-1', X'0A01'
+         );",
+    )
+    .expect("valid scheduled task row");
+
+    for (case, sql) in [
+        (
+            "empty id",
+            "INSERT INTO scheduled_tasks (id, project_id, title, enabled, run_count, updated_at_ms, created_at_ms, client_request_id, body) VALUES ('', 'proj-1', 'T', 1, 0, 1, 1, 'r', X'01')",
+        ),
+        (
+            "empty title",
+            "INSERT INTO scheduled_tasks (id, project_id, title, enabled, run_count, updated_at_ms, created_at_ms, client_request_id, body) VALUES ('s-2', 'proj-1', '', 1, 0, 1, 1, 'r', X'01')",
+        ),
+        (
+            "invalid enabled",
+            "INSERT INTO scheduled_tasks (id, project_id, title, enabled, run_count, updated_at_ms, created_at_ms, client_request_id, body) VALUES ('s-3', 'proj-1', 'T', 2, 0, 1, 1, 'r', X'01')",
+        ),
+        (
+            "negative run_count",
+            "INSERT INTO scheduled_tasks (id, project_id, title, enabled, run_count, updated_at_ms, created_at_ms, client_request_id, body) VALUES ('s-4', 'proj-1', 'T', 1, -1, 1, 1, 'r', X'01')",
+        ),
+        (
+            "invalid last_run_status",
+            "INSERT INTO scheduled_tasks (id, project_id, title, enabled, run_count, last_run_status, updated_at_ms, created_at_ms, client_request_id, body) VALUES ('s-5', 'proj-1', 'T', 1, 0, 9, 1, 1, 'r', X'01')",
+        ),
+        (
+            "empty body blob",
+            "INSERT INTO scheduled_tasks (id, project_id, title, enabled, run_count, updated_at_ms, created_at_ms, client_request_id, body) VALUES ('s-6', 'proj-1', 'T', 1, 0, 1, 1, 'r', X'')",
+        ),
+    ] {
+        assert_constraint_violation(&conn, case, sql);
+    }
+    drop(conn);
+
+    shutdown(open_plain(&dir, ENV, clock()));
+    let conn = db(&dir);
+    assert_eq!(
+        all_rows(&conn, "SELECT id, title FROM scheduled_tasks"),
+        vec![vec![
+            "sched-000001".to_owned().into(),
+            "Daily standup".to_owned().into(),
+        ]],
+        "reopening preserves scheduled_tasks rows"
     );
 }

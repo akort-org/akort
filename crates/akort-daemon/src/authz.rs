@@ -356,6 +356,10 @@ pub enum ReadScope {
         mission_id: Option<String>,
         project_id: Option<String>,
     },
+    ScheduledTasks {
+        project_id: Option<String>,
+        scheduled_task_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -367,6 +371,18 @@ pub enum CommandAction {
         criteria: Vec<v1::ScopeCriterion>,
     },
     DocsWrite,
+    UpsertScheduledTask {
+        scheduled_task_id: Option<String>,
+        project_id: Option<String>,
+        bound_mission_id: Option<String>,
+        clear_bound_mission: bool,
+    },
+    DeleteScheduledTask {
+        scheduled_task_id: String,
+    },
+    RunScheduledTaskNow {
+        scheduled_task_id: String,
+    },
     UpdateStage {
         check_id: String,
         waive: bool,
@@ -723,6 +739,78 @@ fn check_review_binding(
 
 fn non_empty(value: Option<&String>) -> Option<&str> {
     value.map(String::as_str).filter(|s| !s.is_empty())
+}
+
+fn trimmed_non_empty(value: Option<&String>) -> Option<&str> {
+    value.map(|s| s.trim()).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn mission_project<'a>(state: &'a DaemonState, mission_id: &str) -> Option<&'a str> {
+    state
+        .get::<v1::Mission>(mission_id)
+        .map(|mission| mission.project_id.as_str())
+        .filter(|project| !project.is_empty())
+}
+
+fn require_schedule_manager(role: CanonicalRole) -> Result<(), Status> {
+    if matches!(
+        role,
+        CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead
+    ) {
+        Ok(())
+    } else {
+        Err(Status::permission_denied(
+            "scheduled tasks restricted to root, sub_coordinator, or lead",
+        ))
+    }
+}
+
+fn require_schedule_own_project<'a>(
+    state: &'a DaemonState,
+    mission_id: &str,
+) -> Result<&'a str, Status> {
+    mission_project(state, mission_id)
+        .ok_or_else(|| Status::permission_denied("agent mission project not found"))
+}
+
+fn ensure_agent_schedule_binding(
+    existing: &v1::ScheduledTask,
+    mission_id: &str,
+) -> Result<(), Status> {
+    if trimmed_non_empty(existing.bound_mission_id.as_ref()).is_some_and(|m| m != mission_id) {
+        return Err(Status::permission_denied(
+            "cannot mutate or run a schedule bound to another mission",
+        ));
+    }
+    Ok(())
+}
+
+fn authorize_agent_schedule_target(
+    state: &DaemonState,
+    role: CanonicalRole,
+    mission_id: &str,
+    scheduled_task_id: &str,
+    target: &v1::Target,
+) -> Result<(), Status> {
+    require_schedule_manager(role)?;
+    let own = require_schedule_own_project(state, mission_id)?;
+    if trimmed_non_empty(target.project_id.as_ref()).is_some_and(|p| p != own) {
+        return Err(Status::permission_denied(
+            "cross-project scheduled task access denied",
+        ));
+    }
+    let id = scheduled_task_id.trim();
+    if !id.is_empty()
+        && let Some(task) = state.get::<v1::ScheduledTask>(id)
+    {
+        if task.project_id != own {
+            return Err(Status::permission_denied(
+                "cross-project scheduled task access denied",
+            ));
+        }
+        ensure_agent_schedule_binding(task, mission_id)?;
+    }
+    Ok(())
 }
 
 fn holder_authorized_for_agent(
@@ -1334,6 +1422,27 @@ fn authorize_agent_read(
             }
             require_own_docs_project(state, mission_id, non_empty(project_id.as_ref()))
         }
+        ReadScope::ScheduledTasks {
+            project_id,
+            scheduled_task_id,
+        } => {
+            require_schedule_manager(role)?;
+            let own = require_schedule_own_project(state, mission_id)?;
+            if trimmed_non_empty(project_id.as_ref()).is_some_and(|p| p != own) {
+                return Err(Status::permission_denied(
+                    "cross-project scheduled task read denied",
+                ));
+            }
+            if let Some(id) = trimmed_non_empty(scheduled_task_id.as_ref())
+                && let Some(task) = state.get::<v1::ScheduledTask>(id)
+                && task.project_id != own
+            {
+                return Err(Status::permission_denied(
+                    "cross-project scheduled task read denied",
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1343,10 +1452,7 @@ fn require_own_docs_project(
     mission_id: &str,
     requested: Option<&str>,
 ) -> Result<(), Status> {
-    let own = state
-        .get::<v1::Mission>(mission_id)
-        .map(|mission| mission.project_id.as_str())
-        .filter(|project| !project.is_empty());
+    let own = mission_project(state, mission_id);
     match (requested, own) {
         (Some(requested), Some(own)) if requested == own => Ok(()),
         (None, _) => Err(Status::permission_denied("docs project is required")),
@@ -3200,6 +3306,64 @@ fn authorize_agent_command(
             }
             let requested = crate::docs::project_for_target(state, Some(target));
             require_own_docs_project(state, mission_id, requested.as_deref())
+        }
+        CommandAction::UpsertScheduledTask {
+            scheduled_task_id,
+            project_id,
+            bound_mission_id,
+            clear_bound_mission,
+        } => {
+            require_schedule_manager(role)?;
+            let own = require_schedule_own_project(state, mission_id)?;
+            if trimmed_non_empty(target.project_id.as_ref()).is_some_and(|p| p != own)
+                || trimmed_non_empty(project_id.as_ref()).is_some_and(|p| p != own)
+            {
+                return Err(Status::permission_denied(
+                    "cross-project scheduled task access denied",
+                ));
+            }
+            if trimmed_non_empty(bound_mission_id.as_ref()).is_some_and(|m| m != mission_id) {
+                return Err(Status::permission_denied(
+                    "agent may only bind scheduled tasks to its own mission",
+                ));
+            }
+            if let Some(id) = trimmed_non_empty(scheduled_task_id.as_ref()) {
+                if let Some(existing) = state.get::<v1::ScheduledTask>(id) {
+                    if existing.project_id != own {
+                        return Err(Status::permission_denied(
+                            "cross-project scheduled task access denied",
+                        ));
+                    }
+                    ensure_agent_schedule_binding(existing, mission_id)?;
+                    let effective_bound = if *clear_bound_mission {
+                        None
+                    } else {
+                        trimmed_non_empty(bound_mission_id.as_ref())
+                            .or_else(|| trimmed_non_empty(existing.bound_mission_id.as_ref()))
+                    };
+                    if effective_bound.is_some_and(|m| m != mission_id) {
+                        return Err(Status::permission_denied(
+                            "cannot mutate or run a schedule bound to another mission",
+                        ));
+                    }
+                }
+            } else {
+                let effective = project_id
+                    .as_deref()
+                    .or(target.project_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if effective != Some(own) {
+                    return Err(Status::permission_denied(
+                        "scheduled task project_id must match agent mission project",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        CommandAction::DeleteScheduledTask { scheduled_task_id }
+        | CommandAction::RunScheduledTaskNow { scheduled_task_id } => {
+            authorize_agent_schedule_target(state, role, mission_id, scheduled_task_id, target)
         }
         CommandAction::SetPermissions | CommandAction::DeclareResource => {
             Err(Status::permission_denied(format!(
@@ -5594,6 +5758,319 @@ mod tests {
         );
         assert_eq!(
             authorize_command_with_sql(Some(&conn), &state, &actor, &action, &target)
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn scheduled_tasks_authz_enforces_role_and_project_boundaries() {
+        let mut state = spawn_tree(&[
+            ("researcher", "researcher", "lead"),
+            ("reviewer", "reviewer", "lead"),
+            ("watcher", "watcher", "root"),
+            ("tester", "tester", "implementer"),
+        ]);
+        let agent_ids: Vec<String> = state.tables.agents.keys().cloned().collect();
+        for id in agent_ids {
+            state.tables.pins.insert(
+                id.clone(),
+                v1::Pin {
+                    agent_id: id,
+                    ..Default::default()
+                },
+            );
+        }
+        state.internal.missions.insert(
+            "m1".into(),
+            crate::state::MissionMeta {
+                owner_epoch: 0,
+                ..Default::default()
+            },
+        );
+        state.tables.missions.insert(
+            "m1".into(),
+            v1::Mission {
+                project_id: "proj-1".into(),
+                ..Default::default()
+            },
+        );
+        state.tables.scheduled_tasks.insert(
+            "sched-own".into(),
+            v1::ScheduledTask {
+                id: "sched-own".into(),
+                project_id: "proj-1".into(),
+                ..Default::default()
+            },
+        );
+        state.tables.scheduled_tasks.insert(
+            "sched-other".into(),
+            v1::ScheduledTask {
+                id: "sched-other".into(),
+                project_id: "proj-2".into(),
+                ..Default::default()
+            },
+        );
+        state.tables.scheduled_tasks.insert(
+            "sched-same-proj-m2".into(),
+            v1::ScheduledTask {
+                id: "sched-same-proj-m2".into(),
+                project_id: "proj-1".into(),
+                bound_mission_id: Some("m2".into()),
+                ..Default::default()
+            },
+        );
+        state.tables.scheduled_tasks.insert(
+            "sched-own-bound".into(),
+            v1::ScheduledTask {
+                id: "sched-own-bound".into(),
+                project_id: "proj-1".into(),
+                bound_mission_id: Some("m1".into()),
+                ..Default::default()
+            },
+        );
+        let target = v1::Target {
+            environment_id: "env-1".into(),
+            ..Default::default()
+        };
+        let create_own = CommandAction::UpsertScheduledTask {
+            scheduled_task_id: None,
+            project_id: Some("proj-1".into()),
+            bound_mission_id: Some("m1".into()),
+            clear_bound_mission: false,
+        };
+        let read_any = ReadScope::ScheduledTasks {
+            project_id: None,
+            scheduled_task_id: None,
+        };
+
+        for actor in [Actor::owner(), Actor::device("owner", "dev-1")] {
+            let viewer = Viewer::new(&actor, None, None);
+            assert!(authorize_read(&state, &viewer, &read_any).is_ok());
+            assert!(authorize_command_with_sql(None, &state, &actor, &create_own, &target).is_ok());
+        }
+        let bridge = Actor::bridge("btok", "prof");
+        let bridge_viewer = Viewer::new(&bridge, None, None);
+        assert_eq!(
+            authorize_read(&state, &bridge_viewer, &read_any)
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            authorize_command_with_sql(None, &state, &bridge, &create_own, &target)
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        for (id, role_key, role) in [
+            ("root", "root", CanonicalRole::Root),
+            ("sub", "sub_coordinator", CanonicalRole::SubCoordinator),
+            ("lead", "lead", CanonicalRole::Lead),
+        ] {
+            let actor = agent_actor(id, role_key);
+            let viewer = Viewer::new(&actor, Some(role), None);
+            assert!(authorize_read(&state, &viewer, &read_any).is_ok());
+            assert!(
+                authorize_read(
+                    &state,
+                    &viewer,
+                    &ReadScope::ScheduledTasks {
+                        project_id: Some("proj-1".into()),
+                        scheduled_task_id: Some("sched-own".into()),
+                    }
+                )
+                .is_ok()
+            );
+            assert!(authorize_command_with_sql(None, &state, &actor, &create_own, &target).is_ok());
+            assert!(
+                authorize_command_with_sql(
+                    None,
+                    &state,
+                    &actor,
+                    &CommandAction::DeleteScheduledTask {
+                        scheduled_task_id: "sched-own".into(),
+                    },
+                    &target,
+                )
+                .is_ok()
+            );
+            assert!(
+                authorize_command_with_sql(
+                    None,
+                    &state,
+                    &actor,
+                    &CommandAction::RunScheduledTaskNow {
+                        scheduled_task_id: "sched-missing".into(),
+                    },
+                    &target,
+                )
+                .is_ok()
+            );
+        }
+
+        for (id, role_key, role) in [
+            ("implementer", "implementer", CanonicalRole::Implementer),
+            (
+                "hri",
+                "high_reasoning_implementer",
+                CanonicalRole::HighReasoningImplementer,
+            ),
+            ("fanout", "fanout", CanonicalRole::Fanout),
+            ("researcher", "researcher", CanonicalRole::Researcher),
+            ("reviewer", "reviewer", CanonicalRole::Reviewer),
+            ("watcher", "watcher", CanonicalRole::Watcher),
+            ("tester", "tester", CanonicalRole::Tester),
+        ] {
+            let actor = agent_actor(id, role_key);
+            let viewer = Viewer::new(&actor, Some(role), None);
+            assert_eq!(
+                authorize_read(&state, &viewer, &read_any)
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied,
+                "{role_key} read"
+            );
+            assert_eq!(
+                authorize_command_with_sql(None, &state, &actor, &create_own, &target)
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied,
+                "{role_key} upsert"
+            );
+        }
+
+        let lead = agent_actor("lead", "lead");
+        let lead_viewer = Viewer::new(&lead, Some(CanonicalRole::Lead), None);
+        for scope in [
+            ReadScope::ScheduledTasks {
+                project_id: Some("proj-2".into()),
+                scheduled_task_id: None,
+            },
+            ReadScope::ScheduledTasks {
+                project_id: None,
+                scheduled_task_id: Some(" sched-other ".into()),
+            },
+        ] {
+            assert_eq!(
+                authorize_read(&state, &lead_viewer, &scope)
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+        for denied in [
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: None,
+                project_id: None,
+                bound_mission_id: None,
+                clear_bound_mission: false,
+            },
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: None,
+                project_id: Some("proj-2".into()),
+                bound_mission_id: None,
+                clear_bound_mission: false,
+            },
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: None,
+                project_id: Some("proj-1".into()),
+                bound_mission_id: Some(" m2 ".into()),
+                clear_bound_mission: false,
+            },
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: Some(" sched-other ".into()),
+                project_id: None,
+                bound_mission_id: None,
+                clear_bound_mission: false,
+            },
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: Some("sched-own".into()),
+                project_id: Some("proj-2".into()),
+                bound_mission_id: None,
+                clear_bound_mission: false,
+            },
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: Some("sched-same-proj-m2".into()),
+                project_id: None,
+                bound_mission_id: None,
+                clear_bound_mission: false,
+            },
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: Some("sched-same-proj-m2".into()),
+                project_id: None,
+                bound_mission_id: None,
+                clear_bound_mission: true,
+            },
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: Some("sched-same-proj-m2".into()),
+                project_id: None,
+                bound_mission_id: Some("m1".into()),
+                clear_bound_mission: false,
+            },
+            CommandAction::DeleteScheduledTask {
+                scheduled_task_id: " sched-other ".into(),
+            },
+            CommandAction::DeleteScheduledTask {
+                scheduled_task_id: "sched-same-proj-m2".into(),
+            },
+            CommandAction::RunScheduledTaskNow {
+                scheduled_task_id: " sched-other ".into(),
+            },
+            CommandAction::RunScheduledTaskNow {
+                scheduled_task_id: "sched-same-proj-m2".into(),
+            },
+        ] {
+            assert_eq!(
+                authorize_command_with_sql(None, &state, &lead, &denied, &target)
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied,
+                "{denied:?}"
+            );
+        }
+        // Same-mission bound schedule stays mutable and runnable by its own coordinator.
+        for allowed in [
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: Some("sched-own-bound".into()),
+                project_id: None,
+                bound_mission_id: None,
+                clear_bound_mission: false,
+            },
+            CommandAction::DeleteScheduledTask {
+                scheduled_task_id: "sched-own-bound".into(),
+            },
+            CommandAction::RunScheduledTaskNow {
+                scheduled_task_id: "sched-own-bound".into(),
+            },
+        ] {
+            assert!(
+                authorize_command_with_sql(None, &state, &lead, &allowed, &target).is_ok(),
+                "{allowed:?}"
+            );
+        }
+        // Update of missing task with own/unspecified project lets decide_upsert return NotFound.
+        assert!(
+            authorize_command_with_sql(
+                None,
+                &state,
+                &lead,
+                &CommandAction::UpsertScheduledTask {
+                    scheduled_task_id: Some("sched-missing".into()),
+                    project_id: None,
+                    bound_mission_id: None,
+                    clear_bound_mission: false,
+                },
+                &target,
+            )
+            .is_ok()
+        );
+        // Missing mission fails closed.
+        state.tables.missions.remove("m1");
+        assert_eq!(
+            authorize_read(&state, &lead_viewer, &read_any)
                 .unwrap_err()
                 .code(),
             tonic::Code::PermissionDenied

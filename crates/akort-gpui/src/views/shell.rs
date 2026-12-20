@@ -33,7 +33,7 @@ use crate::views::shortcuts::{
 };
 use crate::views::{
     agent_chat, details, docs, environments, grid, local, needs_you, onboarding, overlays, placed,
-    plan, prs, routing, settings, tree,
+    plan, prs, routing, schedules, settings, tree,
 };
 
 const PORTRAIT_DRAWER_W: f32 = 260.0;
@@ -738,6 +738,16 @@ impl RootView {
                     });
                     cx.stop_propagation();
                 }
+                "s" => {
+                    self.session.update(cx, |s, cx| {
+                        if s.active_management == Some(ManagementView::Schedules) {
+                            s.open_management(None, cx);
+                        } else {
+                            s.open_schedules(cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                }
                 "i" => {
                     self.session.update(cx, |s, cx| s.toggle_import_modal(cx));
                     cx.stop_propagation();
@@ -1059,6 +1069,7 @@ fn compose_with_state(
                 }
                 ManagementView::Onboarding(_) => onboarding::render_onboarding(session, layout, cx),
                 ManagementView::Docs => docs::render_docs(session, layout, cx),
+                ManagementView::Schedules => schedules::render_schedules(session, layout, cx),
             };
             let area = management_area(layout);
             root = root.child(placed(area).child(body));
@@ -1620,6 +1631,7 @@ fn management_header_title(view: ManagementView) -> &'static str {
         ManagementView::Environments(_) => "Environments",
         ManagementView::Onboarding(_) => "Onboarding",
         ManagementView::Docs => "Docs",
+        ManagementView::Schedules => "Schedules",
     }
 }
 
@@ -2067,6 +2079,80 @@ fn render_expanded_rail_content(
             }
         }));
 
+    let schedules_active = matches!(active_mgmt, Some(ManagementView::Schedules));
+    let active_schedules = schedules::count_active_schedules(&session.snapshot.scheduled_tasks);
+    let mut schedules_row = div()
+        .id("rail-schedules")
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .h(px(30.0))
+        .mx(px(8.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .bg(if schedules_active {
+            theme::PANEL
+        } else {
+            theme::NAV
+        })
+        .hover(|s| s.bg(theme::PANEL).text_color(theme::INK))
+        .text_size(theme::type_px(theme::size::CHROME, bump))
+        .text_color(if schedules_active {
+            theme::INK
+        } else {
+            theme::MUTED
+        })
+        .cursor_pointer()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(components::icon(
+                    "clock",
+                    14.0,
+                    if schedules_active {
+                        theme::INK
+                    } else {
+                        theme::MUTED
+                    },
+                ))
+                .child("Schedules"),
+        )
+        .tooltip(components::tooltip_with_shortcut(
+            "Schedules",
+            shift_chord("S"),
+        ))
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            if in_drawer {
+                s.set_drawer_open(false, cx);
+            }
+            if s.active_management == Some(ManagementView::Schedules) {
+                s.open_management(None, cx);
+            } else {
+                s.open_schedules(cx);
+            }
+        }));
+    if active_schedules > 0 {
+        schedules_row = schedules_row.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(18.0))
+                .min_w(px(20.0))
+                .px(px(6.0))
+                .rounded_full()
+                .bg(theme::STATUS_POSITIVE)
+                .font_family(theme::FONT_MONO)
+                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                .text_color(AgentState::Running.color())
+                .child(format!("{active_schedules}")),
+        );
+    }
+
     let import_active = session.import_modal_open;
     let import_row = div()
         .id("rail-import")
@@ -2498,6 +2584,7 @@ fn render_expanded_rail_content(
         .child(search_row)
         .child(needs_row)
         .child(docs_row)
+        .child(schedules_row)
         .child(import_row)
         .child(projects_list)
         .child(bottom_bar)
@@ -2858,6 +2945,7 @@ fn render_folded_rail(
     }
 
     let docs_active = matches!(active_mgmt, Some(ManagementView::Docs));
+    let schedules_active = matches!(active_mgmt, Some(ManagementView::Schedules));
     let import_active = session.import_modal_open;
     let settings_active = session.settings_open && active_mgmt.is_none();
 
@@ -2875,6 +2963,20 @@ fn render_folded_rail(
                             s.open_management(None, cx);
                         } else {
                             s.open_management(Some(ManagementView::Docs), cx);
+                        }
+                    })),
+            )
+            .child(
+                rail_icon_button("folded-schedules", "clock", schedules_active)
+                    .tooltip(components::tooltip_with_shortcut(
+                        "Schedules",
+                        shift_chord("S"),
+                    ))
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                        if s.active_management == Some(ManagementView::Schedules) {
+                            s.open_management(None, cx);
+                        } else {
+                            s.open_schedules(cx);
                         }
                     })),
             )

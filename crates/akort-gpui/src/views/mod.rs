@@ -15,6 +15,7 @@ pub mod plan;
 pub mod popout;
 pub mod prs;
 pub mod routing;
+pub mod schedules;
 pub mod settings;
 pub mod shell;
 pub mod shortcuts;

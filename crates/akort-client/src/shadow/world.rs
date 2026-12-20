@@ -19,6 +19,7 @@ pub(crate) type FrameTx = mpsc::Sender<Result<v1::ServerFrame, ClientError>>;
 #[derive(Debug, Clone)]
 pub(crate) struct EventScope {
     pub collection: Collection,
+    pub project_id: Option<String>,
     pub mission_id: Option<String>,
     pub thread_id: Option<String>,
 }
@@ -34,6 +35,7 @@ pub(crate) struct Logged {
 pub(crate) struct SessionInterest {
     pub generation: u64,
     pub collection: Collection,
+    pub project_id: Option<String>,
     pub mission_id: Option<String>,
     pub thread_id: Option<String>,
     pub overflow_from: Option<u64>,
@@ -46,6 +48,11 @@ impl SessionInterest {
             Collection::All => true,
             other => other == scope.collection,
         };
+        let project = match (&self.project_id, &scope.project_id) {
+            (Some(want), Some(have)) => want == have,
+            (Some(_), None) if scope.collection == Collection::ScheduledTasks => false,
+            _ => true,
+        };
         let mission = match (&self.mission_id, &scope.mission_id) {
             (Some(want), Some(have)) => want == have,
             _ => true,
@@ -54,7 +61,7 @@ impl SessionInterest {
             (Some(want), Some(have)) => want == have,
             _ => true,
         };
-        collection && mission && thread
+        collection && project && mission && thread
     }
 }
 
@@ -304,6 +311,7 @@ pub(crate) struct World {
     pub blocker_sets: BTreeMap<String, Vec<v1::Blocker>>,
     pub governance: super::wave4_governance::GovernanceState,
     pub plan_w4: super::wave4_plan::PlanWave4State,
+    pub scheduled_tasks: BTreeMap<String, v1::ScheduledTask>,
 }
 
 /// One row of a keyset-ordered collection: `key` sorts, `id` is the immutable tie-break and anchor.
@@ -596,7 +604,8 @@ impl World {
             .map(|a| a.mission_id.clone())
     }
 
-    fn scope_of(&self, change: &Change) -> EventScope {
+    pub(crate) fn scope_of(&self, change: &Change) -> EventScope {
+        let mut project_id = None;
         let (collection, mission_id, thread_id) = match change {
             Change::Agent(agent) => (
                 Collection::Agents,
@@ -639,12 +648,27 @@ impl World {
             Change::RecoveryBatch(_) | Change::RecoveryLead(_) => {
                 (Collection::Recovery, None, None)
             }
+            Change::ScheduledTask(task) => {
+                if !task.project_id.is_empty() {
+                    project_id = Some(task.project_id.clone());
+                }
+                (Collection::ScheduledTasks, None, None)
+            }
             Change::Deleted(r) | Change::Invalidated(r) => {
-                (collection_of_kind(&r.kind), None, None)
+                let collection = collection_of_kind(&r.kind);
+                if collection == Collection::ScheduledTasks {
+                    project_id = self
+                        .scheduled_tasks
+                        .get(&r.id)
+                        .filter(|task| !task.project_id.is_empty())
+                        .map(|task| task.project_id.clone());
+                }
+                (collection, None, None)
             }
         };
         EventScope {
             collection,
+            project_id,
             mission_id,
             thread_id,
         }
@@ -652,9 +676,13 @@ impl World {
 
     /// Appends one event at the next cursor and delivers it to every matching live interest in order.
     pub fn emit(&mut self, change: Change) -> u64 {
+        let scope = self.scope_of(&change);
+        self.emit_with_scope(change, scope)
+    }
+
+    pub(crate) fn emit_with_scope(&mut self, change: Change, scope: EventScope) -> u64 {
         self.head += 1;
         let cursor = self.head;
-        let scope = self.scope_of(&change);
         let event_request_id = match &change {
             Change::Receipt(r) if !r.client_request_id.is_empty() => {
                 Some(r.client_request_id.clone())
@@ -771,6 +799,7 @@ impl World {
         let interest = SessionInterest {
             generation: request.generation,
             collection,
+            project_id: target.project_id.clone().filter(|p| !p.is_empty()),
             mission_id: target.mission_id.clone(),
             thread_id: target.thread_id.clone(),
             overflow_from: None,
@@ -1042,6 +1071,7 @@ pub(crate) fn collection_of_kind(kind: &str) -> Collection {
         "environment" | "lease" => Collection::Environments,
         "recovery_batch" | "recovery_lead" => Collection::Recovery,
         "pull_request" => Collection::Prs,
+        "scheduled_task" | "scheduled_tasks" => Collection::ScheduledTasks,
         _ => Collection::All,
     }
 }

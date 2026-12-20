@@ -28,6 +28,7 @@ tower = { version = "0.5.3", features = ["util"] }
 parking_lot.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+jiff.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 rand.workspace = true

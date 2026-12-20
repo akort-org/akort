@@ -795,6 +795,9 @@ enum PaletteAction {
     OpenNewThread,
     OpenCreateProject,
     OpenDocs,
+    OpenSchedules,
+    NewSchedule,
+    SelectSchedule(String),
     OpenImportModal,
     OpenDesignInspector,
     OpenSettings,
@@ -1364,6 +1367,43 @@ fn build_palette_sections(
         if !proj_entries.is_empty() {
             sections.push(("PROJECTS".to_owned(), proj_entries, false));
         }
+
+        let mut sched_tasks: Vec<&v1::ScheduledTask> =
+            session.snapshot.scheduled_tasks.values().collect();
+        sched_tasks.sort_by_key(|t| (!t.enabled, t.title.to_lowercase(), t.id.clone()));
+        let mut sched_entries = Vec::new();
+        for task in sched_tasks {
+            let summary = crate::views::schedules::format_trigger_summary(task.trigger.as_ref());
+            if !matches_query(&task.title)
+                && !matches_query(&task.prompt)
+                && !matches_query(&summary)
+            {
+                continue;
+            }
+            let action = PaletteAction::SelectSchedule(task.id.clone());
+            if seen_actions.contains(&action) {
+                continue;
+            }
+            seen_actions.push(action.clone());
+            let status_label = crate::views::schedules::schedule_status(task).spec().0;
+            sched_entries.push(PaletteEntry {
+                id: format!("palette-schedule-{}", task.id),
+                icon: "clock",
+                icon_color: theme::ACCENT,
+                title: task.title.clone(),
+                status: None,
+                shortcut: None,
+                metric: status_label.to_owned(),
+                breadcrumb: summary,
+                action,
+            });
+            if sched_entries.len() >= 4 {
+                break;
+            }
+        }
+        if !sched_entries.is_empty() {
+            sections.push(("SCHEDULES".to_owned(), sched_entries, false));
+        }
     }
 
     if scope.is_none() || scope == Some("d:") {
@@ -1469,6 +1509,39 @@ fn build_palette_sections(
                 metric: "Docs".to_owned(),
                 breadcrumb: "Subsystem map and review guides".to_owned(),
                 action: PaletteAction::OpenDocs,
+            });
+        }
+        if matches_query("Open Schedules")
+            || matches_query("schedules")
+            || matches_query("cron")
+            || matches_query("timer")
+        {
+            cmd_entries.push(PaletteEntry {
+                id: "palette-cmd-open-schedules".to_owned(),
+                icon: "clock",
+                icon_color: theme::ACCENT,
+                title: "Open Schedules".to_owned(),
+                status: None,
+                shortcut: Some(shift_chord("S")),
+                metric: "Schedules".to_owned(),
+                breadcrumb: "View and manage recurring and one-shot tasks".to_owned(),
+                action: PaletteAction::OpenSchedules,
+            });
+        }
+        if matches_query("New Schedule")
+            || matches_query("create schedule")
+            || matches_query("schedule task")
+        {
+            cmd_entries.push(PaletteEntry {
+                id: "palette-cmd-new-schedule".to_owned(),
+                icon: "clock",
+                icon_color: theme::ACCENT,
+                title: "New Schedule".to_owned(),
+                status: None,
+                shortcut: None,
+                metric: "Schedules".to_owned(),
+                breadcrumb: "Create a recurring or one-shot scheduled task".to_owned(),
+                action: PaletteAction::NewSchedule,
             });
         }
         if matches_query("Import existing work") || matches_query("import wizard") {
@@ -1693,6 +1766,15 @@ fn activate_palette_action(
         }
         PaletteAction::OpenDocs => {
             session.open_management(Some(ManagementView::Docs), cx);
+        }
+        PaletteAction::OpenSchedules => {
+            session.open_schedules(cx);
+        }
+        PaletteAction::NewSchedule => {
+            session.open_new_schedule_form(cx);
+        }
+        PaletteAction::SelectSchedule(task_id) => {
+            session.select_schedule(task_id, cx);
         }
         PaletteAction::OpenImportModal => {
             session.open_import_modal(cx);

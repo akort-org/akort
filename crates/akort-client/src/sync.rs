@@ -351,10 +351,11 @@ pub enum Collection {
     PrChanges,
     PrHunks,
     Markers,
+    ScheduledTasks,
 }
 
 impl Collection {
-    pub const ALL: [Collection; 18] = [
+    pub const ALL: [Collection; 19] = [
         Self::All,
         Self::Missions,
         Self::Agents,
@@ -373,6 +374,7 @@ impl Collection {
         Self::PrChanges,
         Self::PrHunks,
         Self::Markers,
+        Self::ScheduledTasks,
     ];
 
     pub fn wire(self) -> &'static str {
@@ -395,6 +397,7 @@ impl Collection {
             Self::PrChanges => "pr_changes",
             Self::PrHunks => "pr_hunks",
             Self::Markers => "markers",
+            Self::ScheduledTasks => "scheduled_tasks",
         }
     }
 
@@ -859,10 +862,15 @@ mod tests {
 
     #[test]
     fn collection_wire_round_trips_for_all_variants() {
-        assert_eq!(Collection::ALL.len(), 18);
+        assert_eq!(Collection::ALL.len(), 19);
         for collection in Collection::ALL {
             assert_eq!(Collection::from_wire(collection.wire()), Some(collection));
         }
+        assert_eq!(Collection::ScheduledTasks.wire(), "scheduled_tasks");
+        assert_eq!(
+            Collection::from_wire("scheduled_tasks"),
+            Some(Collection::ScheduledTasks)
+        );
         assert_eq!(Collection::PrThreads.wire(), "review_threads");
         assert_eq!(Collection::from_wire("pr_hunks"), Some(Collection::PrHunks));
         assert_eq!(Collection::from_wire("nope"), None);

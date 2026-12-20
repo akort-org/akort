@@ -315,6 +315,15 @@ fn apply_update_settled(
     }))
 }
 
+fn schedule_command_settled<T>(_request: &T, daemon: &AkortDaemon) -> Option<SettledHook> {
+    let notify = daemon.schedule_notify();
+    Some(Box::new(move |receipt| {
+        if receipt_accepted(receipt) {
+            notify.notify_one();
+        }
+    }))
+}
+
 fn receipt_accepted(receipt: &v1::Receipt) -> bool {
     matches!(
         receipt.phase.map(v1::ReceiptPhase::try_from),
@@ -333,6 +342,7 @@ const DRAIN_REFUSED_LAUNCHES: &[&str] = &[
     "DispatchBranchRequest",
     "RunRemoteCommandRequest",
     "HandoffMissionRequest",
+    "RunScheduledTaskNowRequest",
 ];
 
 /// While draining: agents finish their in-flight turns but launch nothing; other actors may only cancel the update.
@@ -1141,6 +1151,19 @@ commands! {
     };
     ForceReleaseRequest => process::force_release, auth |r, _id| if r.confirm_quiesced { CommandAction::OwnerOnly("ForceReleaseRequest") } else { CommandAction::OwnerOrDeviceOnly("ForceReleaseRequest") };
     DeclareResourceRequest => process::declare_resource, auth |_r, _id| CommandAction::DeclareResource;
+
+    UpsertScheduledTaskRequest => crate::scheduled_tasks::decide_upsert, auth |r, _id| CommandAction::UpsertScheduledTask {
+        scheduled_task_id: r.scheduled_task_id.clone(),
+        project_id: r.project_id.clone(),
+        bound_mission_id: r.bound_mission_id.clone(),
+        clear_bound_mission: r.clear_bound_mission,
+    }, settled schedule_command_settled;
+    DeleteScheduledTaskRequest => crate::scheduled_tasks::decide_delete, auth |r, _id| CommandAction::DeleteScheduledTask {
+        scheduled_task_id: r.scheduled_task_id.clone(),
+    }, settled schedule_command_settled;
+    RunScheduledTaskNowRequest => crate::scheduled_tasks::decide_run_now, auth |r, _id| CommandAction::RunScheduledTaskNow {
+        scheduled_task_id: r.scheduled_task_id.clone(),
+    }, settled schedule_command_settled;
 }
 
 impl Command for v1::RegisterPushTokenRequest {
@@ -1268,6 +1291,8 @@ pub struct AkortDaemon {
     bridge_mint: Arc<tokio::sync::Mutex<()>>,
     /// Signalled after an `ApplyUpdate(Daemon)` intent commits; the activation dispatcher waits on it.
     activation_notify: Arc<Notify>,
+    /// Signalled after a schedule mutation commits or on shutdown; the scheduled tasks loop waits on it.
+    schedule_notify: Arc<Notify>,
     /// Set once an activation closes admission; external work is refused until the process restarts or rolls back.
     draining_for_update: Arc<AtomicBool>,
     /// Keeps the verified state directory pinned for the daemon's lifetime.
@@ -1655,6 +1680,7 @@ impl AkortDaemon {
             verify: config.verify,
             bridge_mint: Arc::new(tokio::sync::Mutex::new(())),
             activation_notify: Arc::new(Notify::new()),
+            schedule_notify: Arc::new(Notify::new()),
             draining_for_update: Arc::new(AtomicBool::new(false)),
             _state_dir_pin: state_dir_pin,
             #[cfg(test)]
@@ -2926,12 +2952,29 @@ impl AkortDaemon {
         self.activation_notify.clone()
     }
 
+    pub fn schedule_notify(&self) -> Arc<Notify> {
+        self.schedule_notify.clone()
+    }
+
     pub fn is_draining_for_update(&self) -> bool {
         self.draining_for_update.load(Ordering::Acquire)
     }
 
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+
+    pub(crate) fn draining_flag(&self) -> Arc<AtomicBool> {
+        self.draining_for_update.clone()
+    }
+
+    pub(crate) fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
     pub fn set_draining_for_update(&self, draining: bool) {
         self.draining_for_update.store(draining, Ordering::Release);
+        self.schedule_notify.notify_waiters();
     }
 
     /// `Unavailable` while this daemon drains for an update or any activation owns its state directory.
@@ -3210,6 +3253,7 @@ impl AkortDaemon {
     pub fn shutdown(&self) {
         self.shutdown_tx.send_replace(true);
         self.outbox_notify.notify_waiters();
+        self.schedule_notify.notify_waiters();
         if let Some(credentials) = self.mesh.credentials() {
             credentials.drain();
         }
@@ -3342,9 +3386,103 @@ mod tests {
         assert!(!admitted_while_draining("ApplyUpdateRequest", &owner));
         assert!(admitted_while_draining("MarkDoneRequest", &agent));
         assert_eq!(<v1::SpawnRequest as Command>::METHOD, "SpawnRequest");
+        assert!(
+            DRAIN_REFUSED_LAUNCHES.contains(&<v1::RunScheduledTaskNowRequest as Command>::METHOD)
+        );
         for launch in DRAIN_REFUSED_LAUNCHES {
             assert!(!admitted_while_draining(launch, &agent), "{launch}");
         }
+    }
+
+    #[tokio::test]
+    async fn schedule_commands_wake_schedule_notify_and_shutdown_wakes_waiters() {
+        let dir = TempDir::new("sched-notify");
+        let daemon = open_seeded(&dir);
+        let notify = daemon.schedule_notify();
+        let env = daemon.environment_id().to_owned();
+        let meta = || {
+            Some(v1::CommandMeta {
+                client_request_id: uuid::Uuid::now_v7().to_string(),
+                device_id: "desktop-local".to_owned(),
+                target: Some(v1::Target {
+                    environment_id: env.clone(),
+                    ..Default::default()
+                }),
+                expected_revision: 0,
+            })
+        };
+
+        let wake = notify.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        let created = daemon
+            .submit(
+                &Actor::owner(),
+                v1::UpsertScheduledTaskRequest {
+                    meta: meta(),
+                    project_id: Some(fixture::ids::PROJECT_ATLAS.to_owned()),
+                    title: Some("Hourly check".to_owned()),
+                    prompt: Some("Check status".to_owned()),
+                    trigger: Some(v1::ScheduledTaskTrigger {
+                        kind: Some(v1::scheduled_task_trigger::Kind::Interval(
+                            v1::IntervalTrigger { every_ms: 60_000 },
+                        )),
+                    }),
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("upsert");
+        assert!(receipt_accepted(&created));
+        tokio::time::timeout(std::time::Duration::from_secs(2), wake)
+            .await
+            .expect("upsert wakes schedule_notify");
+        let task_id = created.result.expect("ref").id;
+
+        let wake = notify.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        let ran = daemon
+            .submit(
+                &Actor::owner(),
+                v1::RunScheduledTaskNowRequest {
+                    meta: meta(),
+                    scheduled_task_id: task_id.clone(),
+                },
+            )
+            .await
+            .expect("run now");
+        assert!(receipt_accepted(&ran));
+        tokio::time::timeout(std::time::Duration::from_secs(2), wake)
+            .await
+            .expect("run_now wakes schedule_notify");
+
+        let wake = notify.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        let deleted = daemon
+            .submit(
+                &Actor::owner(),
+                v1::DeleteScheduledTaskRequest {
+                    meta: meta(),
+                    scheduled_task_id: task_id,
+                },
+            )
+            .await
+            .expect("delete");
+        assert!(receipt_accepted(&deleted));
+        tokio::time::timeout(std::time::Duration::from_secs(2), wake)
+            .await
+            .expect("delete wakes schedule_notify");
+
+        let wake = notify.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        daemon.shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(2), wake)
+            .await
+            .expect("shutdown wakes schedule_notify");
     }
 
     #[tokio::test]

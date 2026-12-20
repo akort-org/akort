@@ -187,10 +187,30 @@ define_commands! {
         SendWithAttachments(SendWithAttachmentsRequest) => send_with_attachments,
         RegisterPushToken(RegisterPushTokenRequest) => register_push_token,
         LaunchLocalAccountLogin(LaunchLocalAccountLoginRequest) => launch_local_account_login,
+        UpsertScheduledTask(UpsertScheduledTaskRequest) => upsert_scheduled_task,
+        DeleteScheduledTask(DeleteScheduledTaskRequest) => delete_scheduled_task,
+        RunScheduledTaskNow(RunScheduledTaskNowRequest) => run_scheduled_task_now,
     }
     keyed {
         SetAccountStatus(SetAccountStatusRequest) => set_account_status,
     }
+}
+
+pub(crate) const MIN_SCHEDULED_TASK_INTERVAL_MS: u64 = 60_000;
+
+pub(crate) fn validate_scheduled_task_trigger(
+    trigger: Option<&v1::ScheduledTaskTrigger>,
+) -> Result<(), ClientError> {
+    if let Some(v1::ScheduledTaskTrigger {
+        kind: Some(v1::scheduled_task_trigger::Kind::Interval(interval)),
+    }) = trigger
+        && interval.every_ms < MIN_SCHEDULED_TASK_INTERVAL_MS
+    {
+        return Err(ClientError::InvalidArgument(format!(
+            "interval trigger every_ms must be at least {MIN_SCHEDULED_TASK_INTERVAL_MS}"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn require_nonempty(
@@ -989,6 +1009,58 @@ impl Command {
         ))
     }
 
+    pub fn upsert_scheduled_task(
+        mut request: v1::UpsertScheduledTaskRequest,
+        meta: Option<v1::CommandMeta>,
+    ) -> Result<Self, ClientError> {
+        if request.meta.is_none() {
+            request.meta = meta;
+        }
+        if let Some(id) = request.scheduled_task_id.as_deref()
+            && id.trim().is_empty()
+        {
+            return Err(ClientError::InvalidArgument(
+                "scheduled_task_id must not be empty".into(),
+            ));
+        }
+        if let Some(title) = request.title.as_deref()
+            && title.trim().is_empty()
+        {
+            return Err(ClientError::InvalidArgument(
+                "title must not be empty".into(),
+            ));
+        }
+        if let Some(prompt) = request.prompt.as_deref()
+            && prompt.trim().is_empty()
+        {
+            return Err(ClientError::InvalidArgument(
+                "prompt must not be empty".into(),
+            ));
+        }
+        validate_scheduled_task_trigger(request.trigger.as_ref())?;
+        Ok(Self::UpsertScheduledTask(request))
+    }
+
+    pub fn delete_scheduled_task(
+        meta: Option<v1::CommandMeta>,
+        scheduled_task_id: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::DeleteScheduledTask(v1::DeleteScheduledTaskRequest {
+            meta,
+            scheduled_task_id: require_nonempty("scheduled_task_id", scheduled_task_id)?,
+        }))
+    }
+
+    pub fn run_scheduled_task_now(
+        meta: Option<v1::CommandMeta>,
+        scheduled_task_id: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::RunScheduledTaskNow(v1::RunScheduledTaskNowRequest {
+            meta,
+            scheduled_task_id: require_nonempty("scheduled_task_id", scheduled_task_id)?,
+        }))
+    }
+
     /// The request identity: `meta.client_request_id`, or `idempotency_key` for keyed envelopes.
     pub fn client_request_id(&self) -> &str {
         match self {
@@ -1529,7 +1601,7 @@ mod tests {
             };
         }
         crate::client::for_each_extended_unary_rpc!(check);
-        assert_eq!(receipts, 7);
+        assert_eq!(receipts, 10);
     }
 
     #[test]
