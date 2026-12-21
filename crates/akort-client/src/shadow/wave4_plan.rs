@@ -1519,6 +1519,23 @@ impl World {
             .collect()
     }
 
+    fn copied_item_paths_for_source(
+        &self,
+        kind: SourceKind,
+        source_root: &str,
+    ) -> BTreeSet<String> {
+        self.plan_w4
+            .imports
+            .values()
+            .filter(|row| {
+                row.state == ImportState::Committed && row.kind == kind && row.path == source_root
+            })
+            .flat_map(|row| row.items.iter())
+            .filter(|item| item.copy_ref.is_some())
+            .map(|item| item.source_path.clone())
+            .collect()
+    }
+
     fn save_import(&mut self, id: &str, row: ImportRow) -> Committed {
         let result = row.manifest.r#ref.clone().unwrap_or_default();
         self.plan_w4.imports.insert(id.to_owned(), row);
@@ -2278,6 +2295,7 @@ impl Shared {
             let keep_both = row.duplicate_policy == Some(v1::DuplicatePolicy::KeepBoth);
             if row.kind.is_snapshot() {
                 let copied = w.copied_item_paths(row.kind);
+                let same_source_copied = w.copied_item_paths_for_source(row.kind, &row.path);
                 let scanned = snapshot_items(&row.path, &source)?;
                 let scanned = paired(&row, &scanned)?;
                 let mut created = Vec::new();
@@ -2291,7 +2309,9 @@ impl Shared {
                     item.verified_existing_copy = None;
                     if is_selected && !scanned.skipped {
                         if !keep_both && copied.contains(&item.source_path) {
-                            item.verified_existing_copy = Some(true);
+                            if same_source_copied.contains(&item.source_path) {
+                                item.verified_existing_copy = Some(true);
+                            }
                         } else {
                             eligible[index] = true;
                         }

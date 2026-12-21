@@ -290,6 +290,26 @@ pub(super) fn copied_item_paths(
     .collect())
 }
 
+/// Item source paths previously copied from the exact same canonical `source_root` and `kind`.
+pub(super) fn copied_item_paths_for_source(
+    sql: &Connection,
+    kind: SourceKind,
+    source_root: &str,
+) -> Result<std::collections::HashSet<String>, Rejection> {
+    Ok(query(
+        sql,
+        "WHERE state = 'committed' AND source_kind = ?1",
+        [kind.sql_kind()],
+    )
+    .map_err(storage_failed)?
+    .into_iter()
+    .filter(|row| row.kind == kind && row.path == source_root)
+    .flat_map(|row| row.record.items)
+    .filter(|item| item.copy_ref.is_some())
+    .map(|item| item.source_path)
+    .collect())
+}
+
 /// Reads the SQLite `ReadCut` (`environment_id`, `stream_epoch`, `MAX(cursor)`) inside the active snapshot.
 fn read_cut_in_snapshot(sql: &Connection) -> Result<ReadCut, DaemonError> {
     let (env, epoch): (String, String) = sql.query_row(

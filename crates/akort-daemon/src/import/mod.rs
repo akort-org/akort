@@ -462,6 +462,110 @@ fn find_existing_project_for_root(
     Ok(None)
 }
 
+fn committed_thread_identities(
+    tx: &Tx,
+    source_flavor: &str,
+) -> Result<(HashSet<String>, HashSet<String>), Rejection> {
+    let prefix = crate::harness::session_store::MIGRATED_THREAD_META_PREFIX;
+    let pattern = format!("{prefix}%");
+    let mut stmt = tx
+        .sql()
+        .prepare("SELECT key, value FROM meta WHERE key LIKE ?1")
+        .map_err(|_| unsupported())?;
+    let rows = stmt
+        .query_map(rusqlite::params![pattern], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|_| unsupported())?;
+    let mut thread_ids = HashSet::new();
+    let mut native_ids = HashSet::new();
+    for row in rows {
+        let (key, raw) = row.map_err(|_| unsupported())?;
+        let Some(agent_id) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        if tx.get::<v1::Agent>(agent_id).is_none() {
+            continue;
+        }
+        let Ok(meta) = serde_json::from_str::<MigratedThreadMeta>(&raw) else {
+            continue;
+        };
+        if meta.source_flavor != source_flavor {
+            continue;
+        }
+        if !meta.source_thread_id.is_empty() {
+            thread_ids.insert(meta.source_thread_id);
+        }
+        if let Some(native) = meta.native_session_id.filter(|s| !s.is_empty()) {
+            native_ids.insert(native);
+        }
+    }
+    Ok((thread_ids, native_ids))
+}
+
+fn verify_snapshot_existing_copy(
+    tx: &Tx,
+    item: &v1::ImportItem,
+    plan: &MigrationPlan,
+    same_source_copied: &HashSet<String>,
+    committed_threads: &(HashSet<String>, HashSet<String>),
+) -> Result<bool, Rejection> {
+    let kind = plan
+        .item_meta
+        .get(&item.source_path)
+        .map(|m| m.item_kind.as_str())
+        .or(item.item_kind.as_deref());
+    match kind {
+        Some("thread") => {
+            let Some(thread) = plan
+                .threads
+                .iter()
+                .find(|t| t.source_path == item.source_path)
+            else {
+                return Ok(false);
+            };
+            let native_match = thread
+                .native_session_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .is_some_and(|id| committed_threads.1.contains(id));
+            if native_match {
+                return Ok(true);
+            }
+            let thread_match =
+                !thread.thread_id.is_empty() && committed_threads.0.contains(&thread.thread_id);
+            Ok(same_source_copied.contains(&item.source_path) && thread_match)
+        }
+        Some("project") => {
+            if let Some(project) = plan
+                .projects
+                .iter()
+                .find(|p| p.source_path == item.source_path)
+                && let Some(root) = project.workspace_root.as_deref()
+                && find_existing_project_for_root(tx, root)?.is_some()
+            {
+                return Ok(true);
+            }
+            Ok(same_source_copied.contains(&item.source_path))
+        }
+        Some("mcp_server") => {
+            let exists = plan
+                .mcp_servers
+                .iter()
+                .find(|s| s.source_path == item.source_path)
+                .is_some_and(|server| {
+                    let key = normalize_mcp_server_key(&server.server_key);
+                    tx.get::<v1::McpServer>(&key).is_some()
+                });
+            Ok(exists)
+        }
+        Some("preferences") => Ok(read_meta(tx.sql(), IMPORT_PREFERENCES_META_KEY)
+            .map_err(|_| unsupported())?
+            .is_some()),
+        _ => Ok(same_source_copied.contains(&item.source_path)),
+    }
+}
+
 fn snapshot_item_disposition(
     tx: &Tx,
     item: &ScannedItem,
@@ -773,6 +877,8 @@ fn commit_snapshot(
 ) -> Decision {
     let plan = scan.migration.as_ref().ok_or_else(invalid)?;
     let copied = store::copied_item_paths(tx.sql(), row.kind)?;
+    let same_source_copied = store::copied_item_paths_for_source(tx.sql(), row.kind, &row.path)?;
+    let committed_threads = committed_thread_identities(tx, row.kind.as_str())?;
     let item_index_by_path: HashMap<String, usize> = row
         .record
         .items
@@ -793,9 +899,10 @@ fn commit_snapshot(
             let Some(scanned) = scanned_by_path.get(item.source_path.as_str()) else {
                 return Ok(false);
             };
-            Ok((!keep_both && copied.contains(&item.source_path))
-                || snapshot_item_disposition(tx, scanned, plan, &copied)?
-                    == v1::ImportItemDisposition::Duplicate)
+            if scanned.skipped {
+                return Ok(false);
+            }
+            verify_snapshot_existing_copy(tx, item, plan, &same_source_copied, &committed_threads)
         })
         .collect::<Result<Vec<_>, Rejection>>()?;
     let eligible_flags: Vec<bool> = row
