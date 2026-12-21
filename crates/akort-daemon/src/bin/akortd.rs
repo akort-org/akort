@@ -2194,6 +2194,13 @@ async fn run(
         let recovered_moves = akort_daemon::routing::accounts::recover_moves_async(&daemon)
             .await
             .map_err(|error| format!("account move recovery failed: {error}"))?;
+        let design_mcp =
+            akort_daemon::mcp::presets::register_builtin_akort_design_mcp(&daemon).await;
+        tracing::info!(
+            server_key = akort_daemon::mcp::presets::AKORT_DESIGN_SERVER_KEY,
+            outcome = ?design_mcp,
+            "built-in akort-design MCP preset registration"
+        );
         let adopted = mcp_gateway
             .pool()
             .reconcile_from_store(&daemon)

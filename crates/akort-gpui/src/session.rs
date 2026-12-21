@@ -670,6 +670,102 @@ impl DesktopSession {
         self.snapshot.missions.get(&self.active_mission_id)
     }
 
+    pub fn active_project_id(&self) -> Option<String> {
+        if let Some(id) = self
+            .active_mission()
+            .map(|m| m.project_id.trim())
+            .filter(|id| !id.is_empty())
+        {
+            return Some(id.to_owned());
+        }
+        if let Some(id) = self
+            .snapshot
+            .missions
+            .values()
+            .map(|m| m.project_id.trim())
+            .find(|id| !id.is_empty())
+        {
+            return Some(id.to_owned());
+        }
+        self.all_projects()
+            .into_iter()
+            .filter_map(|p| p.r#ref.map(|r| r.id))
+            .find(|id| !id.trim().is_empty())
+    }
+
+    pub fn build_preview_target_for_agent(
+        &self,
+        target: Option<&AgentTarget>,
+    ) -> (v1::Target, String) {
+        let environment_id = if !self.snapshot.environment_id.trim().is_empty() {
+            self.snapshot.environment_id.clone()
+        } else {
+            self.store.scope().environment_id.clone()
+        };
+        if let Some(agent_target) = target {
+            let mission_id = (!agent_target.mission_id.trim().is_empty())
+                .then(|| agent_target.mission_id.trim().to_owned())
+                .or_else(|| {
+                    let agent_id = agent_target.agent_id.trim();
+                    if agent_id.is_empty() {
+                        return None;
+                    }
+                    self.snapshot
+                        .agent_mission(agent_id)
+                        .or_else(|| self.store.snapshot().agent_mission(agent_id))
+                });
+            let project_id = mission_id.as_deref().and_then(|mid| {
+                self.snapshot
+                    .missions
+                    .get(mid)
+                    .map(|m| m.project_id.trim().to_owned())
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| {
+                        self.store
+                            .snapshot()
+                            .missions
+                            .get(mid)
+                            .map(|m| m.project_id.trim().to_owned())
+                            .filter(|id| !id.is_empty())
+                    })
+            });
+            let resolved_project_id = project_id.clone().unwrap_or_default();
+            let proto_target = v1::Target {
+                environment_id,
+                project_id,
+                mission_id,
+                entity_id: (!agent_target.agent_id.trim().is_empty())
+                    .then(|| agent_target.agent_id.trim().to_owned()),
+                thread_id: (!agent_target.thread_id.trim().is_empty())
+                    .then(|| agent_target.thread_id.trim().to_owned()),
+                ..Default::default()
+            };
+            return (proto_target, resolved_project_id);
+        }
+        let mission_id =
+            (!self.active_mission_id.trim().is_empty()).then(|| self.active_mission_id.clone());
+        let project_id = self.active_project_id();
+        let resolved_project_id = project_id.clone().unwrap_or_default();
+        let proto_target = v1::Target {
+            environment_id,
+            project_id,
+            mission_id,
+            ..Default::default()
+        };
+        (proto_target, resolved_project_id)
+    }
+
+    pub fn build_preview_target(&self) -> v1::Target {
+        self.build_preview_target_for_agent(None).0
+    }
+
+    pub fn render_design_preview(
+        &self,
+        req: v1::RenderDesignPreviewRequest,
+    ) -> Rpc<v1::RenderDesignPreviewResponse> {
+        self.store.client().render_design_preview(req)
+    }
+
     pub fn agent(&self, agent_id: &str) -> Option<&v1::Agent> {
         self.snapshot.agents.get(agent_id)
     }

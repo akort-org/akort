@@ -1223,6 +1223,17 @@ pub fn render_item_attachments_for_window(
                     cx,
                 )),
             }
+        } else if super::design_card::is_akdesign_attachment(attachment) {
+            cards.push(super::design_card::render_attachment_design_card(
+                session,
+                &session_entity,
+                target,
+                item,
+                attachment,
+                format!("att-{item_key}-{}", attachment.id),
+                bump,
+                cx,
+            ));
         } else {
             cards.push(render_attachment_chip(item_key, attachment, bump));
         }

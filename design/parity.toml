@@ -1,6 +1,7 @@
-# Akort Desktop design-parity manifest for comparing OpenPencil exports against live captures.
+# Akort Desktop design-parity manifest for comparing akort-design (or OpenPencil fallback) exports against live captures.
 
 [defaults]
+engine = "akort-design"
 scale = 1.0
 backend = "shadow"
 seed_atlas = false

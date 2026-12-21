@@ -1671,6 +1671,110 @@ fn host_path_or_symlink(path: &str) -> Option<Mount> {
 }
 
 #[cfg(target_os = "linux")]
+const OS_RO_EXEC_ROOTS: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/nix/store",
+    "/run/current-system/sw",
+];
+
+pub fn is_os_ro_mounted(canonical_path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        OS_RO_EXEC_ROOTS.iter().any(|root| {
+            canonical_path.starts_with(root)
+                || std::fs::canonicalize(root)
+                    .ok()
+                    .is_some_and(|canon_root| canonical_path.starts_with(canon_root))
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = canonical_path;
+        false
+    }
+}
+
+pub fn resolve_contained_executable(
+    command: &str,
+    workspace_path: &Path,
+    env_path: Option<&str>,
+) -> Result<PathBuf, ContainmentError> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(ContainmentError::InvalidSpec(
+            "contained executable command must be non-empty".into(),
+        ));
+    }
+    let raw = Path::new(trimmed);
+    let is_bare = !raw.is_absolute()
+        && !trimmed.contains(std::path::MAIN_SEPARATOR)
+        && !trimmed.contains('/')
+        && matches!(
+            (raw.components().next(), raw.components().nth(1)),
+            (Some(std::path::Component::Normal(_)), None)
+        );
+    if !raw.is_absolute() && !is_bare {
+        let workspace_canon = std::fs::canonicalize(workspace_path).map_err(|err| {
+            ContainmentError::InvalidSpec(format!(
+                "contained workspace path {} invalid: {err}",
+                workspace_path.display()
+            ))
+        })?;
+        let candidate = workspace_canon.join(raw);
+        let canon =
+            crate::design::binary::canonical_executable_file(&candidate).map_err(|reason| {
+                ContainmentError::InvalidSpec(format!("contained executable invalid: {reason}"))
+            })?;
+        if !canon.starts_with(&workspace_canon) {
+            return Err(ContainmentError::InvalidSpec(format!(
+                "workspace-relative contained executable {trimmed:?} escapes workspace {}",
+                workspace_canon.display()
+            )));
+        }
+        return Ok(canon);
+    }
+    if raw.is_absolute() {
+        return crate::design::binary::canonical_executable_file(raw).map_err(|reason| {
+            ContainmentError::InvalidSpec(format!("contained executable invalid: {reason}"))
+        });
+    }
+    let workspace_canon = std::fs::canonicalize(workspace_path).ok();
+    let env_dirs: Vec<PathBuf> = env_path
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+        .map(|paths| {
+            std::env::split_paths(&paths)
+                .filter(|d| !d.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let fallback_dirs = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        .into_iter()
+        .map(PathBuf::from);
+    for dir in env_dirs.into_iter().chain(fallback_dirs) {
+        if dir.is_absolute() {
+            if let Ok(canon) = crate::design::binary::canonical_executable_file(&dir.join(raw)) {
+                return Ok(canon);
+            }
+        } else if let Some(ws_canon) = &workspace_canon {
+            let candidate = ws_canon.join(&dir).join(raw);
+            if let Ok(canon) = crate::design::binary::canonical_executable_file(&candidate)
+                && canon.starts_with(ws_canon)
+            {
+                return Ok(canon);
+            }
+        }
+    }
+    Err(ContainmentError::InvalidSpec(format!(
+        "contained executable {trimmed:?} not found on PATH or standard OS directories"
+    )))
+}
+
+#[cfg(target_os = "linux")]
 fn os_ro_mounts() -> Vec<Mount> {
     let mut mounts = vec![Mount::RoBind("/usr".into())];
     mounts.extend(

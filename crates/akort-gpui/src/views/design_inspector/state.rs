@@ -6,6 +6,7 @@ use std::sync::Arc;
 use akort_client::StoreSnapshot;
 use gpui::{App, Context, Global, ListState, Subscription};
 
+use super::akdesign::{AkDesignPreviewState, AkDesignSource};
 use super::model::{
     self, Bounds, DesignDocument, FlatLayerList, FlatLayerRow, LayerKind,
     MAX_INSPECTOR_ARTIFACT_BYTES, MAX_INSPECTOR_LAYERS, flatten_layer_tree, parse_design_document,
@@ -98,6 +99,9 @@ pub struct DesignInspectorUiState {
     pub last_status: Option<String>,
     pub pin_input_sub: Option<Subscription>,
     pub gate_input_sub: Option<Subscription>,
+    pub akdesign_state: AkDesignPreviewState,
+    pub akdesign_target: Option<v1::Target>,
+    pub akdesign_generation: u64,
 }
 
 impl Default for DesignInspectorUiState {
@@ -123,7 +127,22 @@ impl Default for DesignInspectorUiState {
             last_status: None,
             pin_input_sub: None,
             gate_input_sub: None,
+            akdesign_state: AkDesignPreviewState::Idle,
+            akdesign_target: None,
+            akdesign_generation: 0,
         }
+    }
+}
+
+impl DesignInspectorUiState {
+    pub fn akdesign_source(&self) -> Option<&AkDesignSource> {
+        self.akdesign_state.source()
+    }
+
+    pub fn clear_akdesign(&mut self) {
+        self.akdesign_generation = self.akdesign_generation.wrapping_add(1);
+        self.akdesign_state = AkDesignPreviewState::Idle;
+        self.akdesign_target = None;
     }
 }
 
@@ -500,6 +519,9 @@ pub fn select_node(node_id: Option<String>, cx: &mut Context<DesktopSession>) {
     let ui = cx.default_global::<DesignInspectorUiState>();
     ui.selected_node_id = node_id;
     reset_node_fields(ui);
+    if ui.selected_node_id.is_some() {
+        ui.clear_akdesign();
+    }
     cx.notify();
 }
 
@@ -545,8 +567,10 @@ pub fn reset_ui_state(cx: &mut Context<DesktopSession>) {
     text_input::prune_text_inputs(DESIGN_INPUT_PREFIX, None, cx);
     let ui = cx.default_global::<DesignInspectorUiState>();
     let generation = ui.fetch_generation.wrapping_add(1);
+    let akdesign_generation = ui.akdesign_generation.wrapping_add(1);
     *ui = DesignInspectorUiState {
         fetch_generation: generation,
+        akdesign_generation,
         ..DesignInspectorUiState::default()
     };
 }

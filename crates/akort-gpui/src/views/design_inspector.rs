@@ -15,12 +15,18 @@ use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme::{self, AgentState};
 use crate::v1;
 
+pub mod akdesign;
 pub mod canvas;
 pub mod model;
 pub mod redline;
 pub mod state;
 pub mod steer;
 pub mod tokens;
+
+pub use akdesign::{
+    AkDesignPreviewState, AkDesignSource, close_akdesign_source, open_akdesign_source,
+    refresh_akdesign_source,
+};
 
 pub use model::{
     Bounds, DesignDocument, ExternalFigMeta, FigRef, FlatLayerList, FlatLayerRow, LaidOutLayer,
@@ -1105,6 +1111,7 @@ fn format_number(v: f64) -> String {
 fn render_inspector_pane(
     doc: Option<&Arc<DesignDocument>>,
     flat: Option<&FlatLayerList>,
+    extra: Option<AnyElement>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -1500,6 +1507,10 @@ fn render_inspector_pane(
         );
     }
 
+    if let Some(extra) = extra {
+        pane = pane.child(extra);
+    }
+
     pane.into_any_element()
 }
 
@@ -1509,6 +1520,14 @@ pub fn render_design_inspector_body(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    if cx
+        .try_global::<DesignInspectorUiState>()
+        .and_then(DesignInspectorUiState::akdesign_source)
+        .is_some()
+    {
+        return akdesign::render_akdesign_inspector(session, bump, cx);
+    }
+
     if session.snapshot.design_gates.is_empty() && session.snapshot.design_artifacts.is_empty() {
         return div()
             .flex_1()
@@ -1631,6 +1650,7 @@ pub fn render_design_inspector_body(
         flat_and_artboard
             .as_ref()
             .map(|(_, canvas_flat, _)| canvas_flat.as_ref()),
+        None,
         bump,
         cx,
     );
@@ -1682,6 +1702,11 @@ mod tests {
             "triangle",
             "clipboard-check",
             "external-link",
+            "circle-check",
+            "circle-x",
+            "info",
+            "layers",
+            "x",
         ] {
             let path = components::icon_path(name);
             assert!(
@@ -1720,6 +1745,7 @@ mod tests {
         let running = format!("{}_icon(", "running");
         for source in [
             include_str!("design_inspector.rs"),
+            include_str!("design_inspector/akdesign.rs"),
             include_str!("design_inspector/canvas.rs"),
             include_str!("design_inspector/state.rs"),
         ] {

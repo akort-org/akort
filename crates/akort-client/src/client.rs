@@ -342,6 +342,7 @@ macro_rules! for_each_extended_unary_rpc {
             }
             artifact_service_client::ArtifactServiceClient {
                 upload_artifact => upload_artifact(UploadArtifactRequest) -> UploadArtifactResponse;
+                render_design_preview => render_design_preview(RenderDesignPreviewRequest) -> RenderDesignPreviewResponse;
             }
             mission_service_client::MissionServiceClient {
                 send_with_attachments => send_with_attachments(SendWithAttachmentsRequest) -> Receipt;
@@ -1068,6 +1069,10 @@ mod tests {
             (
                 "upload_artifact",
                 "/akort.v1.ArtifactService/UploadArtifact",
+            ),
+            (
+                "render_design_preview",
+                "/akort.v1.ArtifactService/RenderDesignPreview",
             ),
             (
                 "send_with_attachments",

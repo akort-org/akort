@@ -2409,6 +2409,14 @@ mod tests {
             ) -> Result<tonic::Response<v1::UploadArtifactResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("fake"))
             }
+
+            async fn render_design_preview(
+                &self,
+                _request: tonic::Request<v1::RenderDesignPreviewRequest>,
+            ) -> Result<tonic::Response<v1::RenderDesignPreviewResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("fake"))
+            }
         }
 
         struct ArtifactTestServer {
@@ -4370,10 +4378,10 @@ mod tests {
             let auth = GrpcAuth::owner("desktop-local", "secret-token");
             let transport = harness.transport(Some(auth)).await;
             let sent = call_all(&transport).await;
-            assert_eq!(sent.len(), 25);
+            assert_eq!(sent.len(), 26);
 
             let calls = harness.calls();
-            assert_eq!(calls.len(), 25);
+            assert_eq!(calls.len(), 26);
             for (call, (path, body)) in calls.iter().zip(&sent) {
                 assert_eq!(&call.path, path);
                 assert_eq!(&call.body, body, "{path}");
@@ -4402,13 +4410,20 @@ mod tests {
                     .count(),
                 5
             );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call.path.starts_with("/akort.v1.ArtifactService/"))
+                    .count(),
+                2
+            );
         }
 
         #[tokio::test]
         async fn pairing_only_transport_refuses_every_extended_rpc() {
             let mut transport = GrpcTransport::lazy("grpc://127.0.0.1:1").unwrap();
             transport.pairing_only = true;
-            assert_eq!(refuse_all(&transport).await, 25);
+            assert_eq!(refuse_all(&transport).await, 26);
         }
 
         #[tokio::test]

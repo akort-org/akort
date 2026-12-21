@@ -10,7 +10,9 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from .compare import CompareOptions, CompareResult, _validate_output_paths, compare_images
+from .engines import scrub_ephemeral_paths
 from .manifest import (
+    VALID_ENGINES,
     Dimensions,
     ManifestError,
     ParityManifest,
@@ -64,6 +66,16 @@ def _write_json(path: Path, payload: Mapping[str, object]) -> None:
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
+def _diagnostic_error(exc: Exception) -> str:
+    if isinstance(exc, RunnerError):
+        return exc.diagnostic
+    return str(exc)
+
+
+def _report_error(exc: Exception) -> str:
+    return scrub_ephemeral_paths(str(exc))
+
+
 def _validate_timeout(value: float) -> None:
     if not math.isfinite(value) or value <= 0.0:
         raise ValueError(f"--timeout must be a finite number > 0, got {value!r}")
@@ -96,13 +108,16 @@ def _no_enabled_message(manifest_path: Path) -> str:
 
 
 def _screen_json_entry(screen: ScreenConfig, repo_root: Path) -> dict[str, object]:
+    source_exists = screen.source_path(repo_root).is_file()
     return {
         "id": screen.id,
         "enabled": screen.enabled,
+        "engine": screen.engine,
         "view": screen.view,
         "size": str(screen.size) if screen.size is not None else None,
         "fig": screen.fig,
-        "fig_exists": screen.fig_path(repo_root).is_file(),
+        "fig_exists": source_exists,
+        "source": screen.source,
         "node": screen.node,
         "page": screen.page,
         "page_id": screen.page_id,
@@ -110,6 +125,8 @@ def _screen_json_entry(screen: ScreenConfig, repo_root: Path) -> dict[str, objec
         "backend": screen.backend,
         "seed_atlas": screen.seed_atlas,
         "mode": screen.mode,
+        "design_mode": screen.design_mode,
+        "theme": screen.theme,
         "max_diff_pct": screen.max_diff_pct,
         "color_threshold": screen.color_threshold,
         "min_ssim": screen.min_ssim,
@@ -127,19 +144,20 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
     rows: list[list[str]] = []
     for screen in manifest.screens:
-        fig_exists = screen.fig_path(manifest.repo_root).is_file()
+        source_exists = screen.source_path(manifest.repo_root).is_file()
         rows.append(
             [
                 screen.id,
                 "yes" if screen.enabled else "no",
+                screen.engine,
                 screen.view,
                 str(screen.size) if screen.size is not None else "auto",
-                screen.fig,
-                "yes" if fig_exists else "no",
+                screen.source or screen.fig,
+                "yes" if source_exists else "no",
             ]
         )
 
-    headers = ["ID", "ENABLED", "VIEW", "SIZE", "FIG", "FIG EXISTS"]
+    headers = ["ID", "ENABLED", "ENGINE", "VIEW", "SIZE", "SOURCE", "EXISTS"]
     if rows:
         print(_format_table(headers, rows))
     else:
@@ -174,6 +192,8 @@ def _cmd_export(args: argparse.Namespace) -> int:
         return 0
 
     out_dir = Path(args.out_dir)
+    engine_override: str | None = args.engine
+    akort_design_bin: str | None = args.akort_design_bin
     openpencil_bin: str | None = args.openpencil_bin
     failed = False
 
@@ -185,11 +205,13 @@ def _cmd_export(args: argparse.Namespace) -> int:
                     screen,
                     manifest.repo_root,
                     ref_png,
+                    engine=engine_override,
+                    akort_design_bin=akort_design_bin,
                     openpencil_bin=openpencil_bin,
                     timeout_secs=args.timeout,
                 )
         except (RunnerError, ManifestError, OSError) as exc:
-            print(f"{screen.id}: ERROR: {exc}", file=sys.stderr)
+            print(f"{screen.id}: ERROR: {_diagnostic_error(exc)}", file=sys.stderr)
             failed = True
             continue
         print(f"{screen.id}: exported {ref_png} ({dims})")
@@ -248,7 +270,7 @@ def _cmd_capture(args: argparse.Namespace) -> int:
                     timeout_secs=args.timeout,
                 )
         except (RunnerError, ManifestError, OSError) as exc:
-            print(f"{screen.id}: ERROR: {exc}", file=sys.stderr)
+            print(f"{screen.id}: ERROR: {_diagnostic_error(exc)}", file=sys.stderr)
             failed = True
             continue
         print(f"{screen.id}: captured {app_png} ({dims})")
@@ -350,6 +372,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
         return 0
 
     out_dir = Path(args.out_dir)
+    engine_override: str | None = args.engine
+    akort_design_bin: str | None = args.akort_design_bin
     openpencil_bin: str | None = args.openpencil_bin
     desktop_bin: str | None = args.desktop_bin
     export_timeout = args.timeout if args.timeout is not None else _DEFAULT_EXPORT_TIMEOUT
@@ -391,6 +415,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
                         screen,
                         manifest.repo_root,
                         ref_png,
+                        engine=engine_override,
+                        akort_design_bin=akort_design_bin,
                         openpencil_bin=openpencil_bin,
                         timeout_secs=export_timeout,
                     )
@@ -440,13 +466,13 @@ def _cmd_check(args: argparse.Namespace) -> int:
                     "ERROR",
                 ]
             )
-            details.append(f"{screen.id}: ERROR: {exc}")
+            details.append(f"{screen.id}: ERROR: {_diagnostic_error(exc)}")
             screen_entries.append(
                 {
                     "id": screen.id,
                     "status": "error",
                     "passed": False,
-                    "error": str(exc),
+                    "error": _report_error(exc),
                     "ref_path": str(ref_png),
                     "app_path": str(app_png),
                     "diff_path": None,
@@ -532,7 +558,9 @@ def build_parser(repo_root: Path | None = None) -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="design-parity",
-        description="Compare OpenPencil .fig exports against headless akort-desktop captures.",
+        description=(
+            "Compare akort-design (or OpenPencil fallback) exports against headless akort-desktop captures."
+        ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -541,7 +569,9 @@ def build_parser(repo_root: Path | None = None) -> argparse.ArgumentParser:
     list_parser.add_argument("--json", help="Write structured screen listing JSON to path.")
     list_parser.set_defaults(handler=_cmd_list)
 
-    export_parser = subparsers.add_parser("export", help="Export OpenPencil .fig reference PNGs.")
+    export_parser = subparsers.add_parser(
+        "export", help="Export reference PNGs via akort-design or OpenPencil."
+    )
     export_parser.add_argument("--manifest", default=default_manifest, help="Path to parity.toml.")
     export_parser.add_argument(
         "--screen",
@@ -549,6 +579,14 @@ def build_parser(repo_root: Path | None = None) -> argparse.ArgumentParser:
         help="Screen id to export (repeatable; defaults to all enabled screens).",
     )
     export_parser.add_argument("--out-dir", default=default_out, help="Output directory.")
+    export_parser.add_argument(
+        "--engine",
+        choices=sorted(VALID_ENGINES),
+        help="Reference export engine override (defaults to manifest engine).",
+    )
+    export_parser.add_argument(
+        "--akort-design-bin", help="Explicit path to akort-design CLI."
+    )
     export_parser.add_argument("--openpencil-bin", help="Explicit path to openpencil CLI.")
     export_parser.add_argument(
         "--timeout",
@@ -630,6 +668,14 @@ def build_parser(repo_root: Path | None = None) -> argparse.ArgumentParser:
     )
     check_parser.add_argument("--out-dir", default=default_out, help="Output directory.")
     check_parser.add_argument("--desktop-bin", help="Explicit path to akort-desktop binary.")
+    check_parser.add_argument(
+        "--engine",
+        choices=sorted(VALID_ENGINES),
+        help="Reference export engine override (defaults to manifest engine).",
+    )
+    check_parser.add_argument(
+        "--akort-design-bin", help="Explicit path to akort-design CLI."
+    )
     check_parser.add_argument("--openpencil-bin", help="Explicit path to openpencil CLI.")
     check_parser.add_argument("--vk-icd", help="Explicit Vulkan ICD JSON file path.")
     check_parser.add_argument(

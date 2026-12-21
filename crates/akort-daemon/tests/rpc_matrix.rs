@@ -731,6 +731,15 @@ async fn drive_streams(live: &Live, m: &mut Matrix) {
     )
     .await;
     m.record("ArtifactService", "upload_artifact", uploaded);
+    let rendered = observe(
+        "ArtifactService/RenderDesignPreview",
+        artifacts.render_design_preview(v1::RenderDesignPreviewRequest {
+            target: Some(local()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    m.record("ArtifactService", "render_design_preview", rendered);
 
     let (frames, outbound) = tokio::sync::mpsc::channel::<v1::ClientFrame>(1);
     let mut events = EventStreamServiceClient::with_interceptor(ch.clone(), owner.clone());
@@ -800,7 +809,7 @@ async fn every_public_rpc_is_served_and_pending_rpcs_stay_truthful() {
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
     assert_eq!(services.len(), 14, "public services: {services:?}");
-    assert_eq!(declared.len(), 209, "public RPC count drifted");
+    assert_eq!(declared.len(), 210, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised

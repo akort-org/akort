@@ -3,6 +3,7 @@
 pub mod citations;
 pub mod decode;
 pub mod delivery;
+pub mod design_card;
 mod input;
 pub mod links;
 pub mod media;
@@ -1376,8 +1377,9 @@ fn render_text_item(
 
     let message_key = format!("{}:{}:{}", target.thread_id, seg.author_id, item_key);
     let body_element = if is_assistant {
-        rich_text::render_selectable_assistant_body_for_window(
+        rich_text::render_selectable_assistant_body_for_target(
             session,
+            Some(target),
             &message_key,
             &target.thread_id,
             item_key,
@@ -1388,8 +1390,9 @@ fn render_text_item(
             cx,
         )
     } else {
-        rich_text::render_rich_message_body_for_window(
+        rich_text::render_rich_message_body_for_target(
             session,
+            Some(target),
             &message_key,
             &seg.text,
             body_color,

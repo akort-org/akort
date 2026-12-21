@@ -9,7 +9,6 @@ import shlex
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -19,6 +18,16 @@ from pathlib import Path
 from types import TracebackType
 from typing import IO, Any
 
+from .engines import (
+    RunnerError,
+    _format_output,
+    _is_executable_file,
+    _resolve_explicit_bin,
+    build_openpencil_export_command,
+    export_with_engine,
+    resolve_akort_design_bin,
+    resolve_openpencil_bin,
+)
 from .manifest import (
     MAX_DIM,
     MIN_DIM,
@@ -39,10 +48,6 @@ _DEFAULT_X11_DIR = Path("/tmp/.X11-unix")
 _DEFAULT_LOCK_DIR = Path("/tmp")
 
 
-class RunnerError(RuntimeError):
-    """Raised when an export, Xvfb session, or desktop capture step fails."""
-
-
 @contextmanager
 def screen_artifact_lock(out_dir: Path, screen_id: str) -> Iterator[None]:
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -56,56 +61,6 @@ def screen_artifact_lock(out_dir: Path, screen_id: str) -> Iterator[None]:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
-
-
-def _is_executable_file(path: Path) -> bool:
-    return path.is_file() and os.access(path, os.X_OK)
-
-
-def _decode_stream(data: str | bytes | None) -> str:
-    if data is None:
-        return ""
-    if isinstance(data, bytes):
-        return data.decode("utf-8", errors="replace")
-    return data
-
-
-def _format_output(stdout: str | bytes | None, stderr: str | bytes | None) -> str:
-    err_text = _decode_stream(stderr).strip()
-    out_text = _decode_stream(stdout).strip()
-    parts: list[str] = []
-    if err_text:
-        parts.append(f"stderr: {err_text}")
-    if out_text:
-        parts.append(f"stdout: {out_text}")
-    if not parts:
-        return ""
-    combined = " | ".join(parts)
-    if len(combined) > _MAX_OUTPUT_CHARS:
-        combined = combined[: _MAX_OUTPUT_CHARS - 3] + "..."
-    return f" ({combined})"
-
-
-def _resolve_explicit_bin(
-    value: Path | str,
-    label: str,
-    *,
-    which: Callable[[str], str | None],
-) -> Path:
-    raw = os.fspath(value).strip()
-    if not raw:
-        raise RunnerError(f"{label} is empty")
-    has_sep = os.sep in raw or (bool(os.altsep) and os.altsep in raw)
-    if has_sep or raw.startswith("."):
-        path = Path(raw).expanduser().resolve()
-    else:
-        found = which(raw)
-        if found is None:
-            raise RunnerError(f"{label} not found or not executable: {raw}")
-        path = Path(found)
-    if not _is_executable_file(path):
-        raise RunnerError(f"{label} not found or not executable: {path}")
-    return path
 
 
 def _allocate_staging_png(target_png: Path) -> Path:
@@ -147,37 +102,6 @@ def _validate_bounds(size: Dimensions, label: str) -> None:
         raise RunnerError(
             f"{label}: size {size} is outside akort-desktop bounds {MIN_DIM}..={MAX_DIM}"
         )
-
-
-def resolve_openpencil_bin(
-    explicit: Path | str | None = None,
-    *,
-    env: Mapping[str, str] | None = None,
-    which: Callable[[str], str | None] = shutil.which,
-    home: Path | None = None,
-) -> Path:
-    if explicit is not None:
-        return _resolve_explicit_bin(explicit, "openpencil binary", which=which)
-
-    env_map = os.environ if env is None else env
-    env_bin = env_map.get("OPENPENCIL_BIN")
-    if env_bin:
-        return _resolve_explicit_bin(env_bin, "OPENPENCIL_BIN", which=which)
-
-    found = which("openpencil")
-    if found is not None:
-        candidate = Path(found)
-        if _is_executable_file(candidate):
-            return candidate
-
-    local_bin = (Path.home() if home is None else home) / ".local" / "bin" / "openpencil"
-    if _is_executable_file(local_bin):
-        return local_bin
-
-    raise RunnerError(
-        "openpencil binary not found; pass --openpencil-bin, set OPENPENCIL_BIN, "
-        "or install openpencil in PATH or ~/.local/bin/openpencil"
-    )
 
 
 def resolve_desktop_bin(
@@ -235,33 +159,7 @@ def build_export_command(
     out_png: Path,
     screen: ScreenConfig,
 ) -> list[str]:
-    targets = [
-        ("--node", screen.node),
-        ("--page", screen.page),
-        ("--page-id", screen.page_id),
-    ]
-    selected_targets = [(flag, value) for flag, value in targets if value is not None]
-    if len(selected_targets) > 1:
-        flags = ", ".join(flag for flag, _ in selected_targets)
-        raise RunnerError(f"screen '{screen.id}': mutually exclusive export targets set: {flags}")
-
-    cmd = [
-        str(openpencil_bin),
-        "export",
-        str(fig_path),
-        "-f",
-        "png",
-        "-s",
-        screen.scale_arg(),
-        "--font-policy",
-        screen.font_policy,
-        "-o",
-        str(out_png),
-    ]
-    if selected_targets:
-        flag, value = selected_targets[0]
-        cmd.extend([flag, value])
-    return cmd
+    return build_openpencil_export_command(openpencil_bin, fig_path, out_png, screen)
 
 
 def export_screen(
@@ -269,6 +167,8 @@ def export_screen(
     repo_root: Path,
     out_png: Path,
     *,
+    engine: str | None = None,
+    akort_design_bin: Path | str | None = None,
     openpencil_bin: Path | str | None = None,
     timeout_secs: float = 60.0,
 ) -> Dimensions:
@@ -277,46 +177,27 @@ def export_screen(
     target_png.unlink(missing_ok=True)
 
     try:
-        fig_path = screen.fig_path(repo_root)
+        source_path = screen.source_path(repo_root)
     except ManifestError as exc:
         raise RunnerError(str(exc)) from exc
-    if not fig_path.is_file():
-        raise RunnerError(f"screen '{screen.id}': fig file not found: {fig_path}")
+    if not source_path.is_file():
+        label = "source file" if source_path.suffix.lower() == ".akdesign" else "fig file"
+        raise RunnerError(f"screen '{screen.id}': {label} not found: {source_path}")
 
-    resolved_bin = resolve_openpencil_bin(openpencil_bin)
     target_png.parent.mkdir(parents=True, exist_ok=True)
     staging_png = _allocate_staging_png(target_png)
 
     try:
-        cmd = build_export_command(resolved_bin, fig_path, staging_png, screen)
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                stdin=subprocess.DEVNULL,
-                timeout=timeout_secs,
-            )
-        except subprocess.TimeoutExpired as exc:
-            detail = _format_output(exc.stdout, exc.stderr)
-            raise RunnerError(
-                f"screen '{screen.id}': openpencil export timed out after {timeout_secs:g}s: "
-                f"{shlex.join(cmd)}{detail}"
-            ) from exc
-        except OSError as exc:
-            raise RunnerError(
-                f"screen '{screen.id}': failed to execute {shlex.join(cmd)}: {exc}"
-            ) from exc
-
-        if proc.returncode != 0:
-            detail = _format_output(proc.stdout, proc.stderr)
-            raise RunnerError(
-                f"screen '{screen.id}': openpencil export failed (exit {proc.returncode}): "
-                f"{shlex.join(cmd)}{detail}"
-            )
-
-        if screen.font_policy == "warn" and proc.stderr and proc.stderr.strip():
-            print(proc.stderr.rstrip("\n"), file=sys.stderr)
+        export_with_engine(
+            screen,
+            repo_root,
+            source_path,
+            staging_png,
+            engine=engine,
+            akort_design_bin=akort_design_bin,
+            openpencil_bin=openpencil_bin,
+            timeout_secs=timeout_secs,
+        )
 
         try:
             actual = validate_png_file(staging_png)

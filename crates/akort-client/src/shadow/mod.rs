@@ -577,6 +577,16 @@ impl Shared {
         }
     }
 
+    pub(crate) fn render_design_preview(
+        &self,
+        _request: v1::RenderDesignPreviewRequest,
+    ) -> Result<v1::RenderDesignPreviewResponse, ClientError> {
+        Ok(v1::RenderDesignPreviewResponse {
+            unavailable_reason: "akort-design preview is unavailable in shadow mode".into(),
+            ..Default::default()
+        })
+    }
+
     fn open_session(self: &Arc<Self>, outbound: ReceiverStream<v1::ClientFrame>) -> Inbound {
         let (tx, rx) = mpsc::channel(SESSION_CAPACITY);
         let session_id = {

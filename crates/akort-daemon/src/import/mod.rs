@@ -1038,6 +1038,11 @@ fn commit_snapshot(
             transport,
             allowed_roles: None,
             require_tool_approval: true,
+            allowed_tools: None,
+            workspace_root_flag: None,
+            max_tools: None,
+            raw_tool_budget_tokens: None,
+            tool_budget_tokens: None,
         };
         if validate_transport(&cfg.transport).is_err() {
             continue;
