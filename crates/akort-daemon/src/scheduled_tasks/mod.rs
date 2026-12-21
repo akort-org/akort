@@ -135,6 +135,7 @@ fn create_mission_in_tx(
             owner_environment_id: env,
             checkpoint: None,
             runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
+            ..Default::default()
         },
     );
     let counts = tx.state().agent_counts(&mission_id);

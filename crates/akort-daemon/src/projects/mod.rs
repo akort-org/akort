@@ -559,7 +559,7 @@ mod tests {
     fn open_mem_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(include_str!(
-            "../../migrations/0016_project_settings_and_multirepo.sql"
+            "../../migrations/0017_project_settings_and_multirepo.sql"
         ))
         .unwrap();
         conn

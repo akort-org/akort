@@ -595,6 +595,7 @@ async fn seed_bound_project_agent(
                 name: pid.clone(),
                 workspace_ref: Some(tx.make_ref(&kind, &canonical_str, 0)),
                 created_at: None,
+                settings: None,
             });
             tx.sql
                 .execute(

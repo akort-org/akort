@@ -109,6 +109,7 @@ async fn mk_mission(d: &AkortDaemon, title: Option<&str>, goal: &str) -> (String
         worktree_policy: Some(v1::WorktreePolicy::SharedCheckout as i32),
         title: title.map(str::to_owned),
         initial_route: None,
+        target_folders: Vec::new(),
     };
     let r = d.submit(&owner(), req).await.expect("create mission");
     assert_accepted(&r);

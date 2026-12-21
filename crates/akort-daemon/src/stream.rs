@@ -481,7 +481,7 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|s| !s.is_empty())
 }
 
-fn target_matches(kind: &str, scope: &EventScope, target: &v1::Target) -> bool {
+fn target_matches(scope: &EventScope, target: &v1::Target) -> bool {
     let wants = |want: &Option<String>, have: &Option<String>| {
         non_empty(want).is_none_or(|want| have.as_deref() == Some(want))
     };
@@ -510,7 +510,7 @@ pub fn matches(
     if !filter.is_empty() && !id.contains(filter) {
         return false;
     }
-    target.is_none_or(|t| target_matches(&kind, scope, t))
+    target.is_none_or(|t| target_matches(scope, t))
 }
 
 struct Interest {
