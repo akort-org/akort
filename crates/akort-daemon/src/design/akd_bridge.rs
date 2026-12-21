@@ -182,7 +182,7 @@ impl AkortDesignBridge {
         let prepared = prepare_source(
             daemon,
             actor,
-            scope.project_id.as_deref(),
+            &scope,
             &req,
             self.config.max_snapshot_files,
             self.config.max_snapshot_bytes,

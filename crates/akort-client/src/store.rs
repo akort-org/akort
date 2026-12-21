@@ -7823,6 +7823,7 @@ impl Inner {
                 Collection::Plan,
                 Collection::Prs,
                 Collection::Routing,
+                Collection::ScheduledTasks,
             ],
             Collection::All => vec![
                 Collection::Projects,

@@ -14,7 +14,8 @@ use sha2::{Digest, Sha256};
 use tonic::Status;
 
 use super::exec::PrivateTempDir;
-use crate::authz::ActorKind;
+use super::scope::PreviewScope;
+use crate::authz::{ActorKind, ReadScope};
 use crate::daemon::{Actor, AkortDaemon};
 
 const MAX_INLINE_BYTES: usize = 512 * 1024;
@@ -152,7 +153,7 @@ fn write_snapshot_file(snapshot_dir: &Path, rel: &str, bytes: &[u8]) -> Result<(
 pub(super) async fn prepare_source(
     daemon: &AkortDaemon,
     actor: &Actor,
-    authorized_project_id: Option<&str>,
+    scope: &PreviewScope,
     req: &v1::RenderDesignPreviewRequest,
     max_snapshot_files: usize,
     max_snapshot_bytes: usize,
@@ -176,7 +177,9 @@ pub(super) async fn prepare_source(
         }
         Source::WorkspacePath(rel) => {
             let (segs, is_fig) = validate_rel_path(rel)?;
-            let pid = match authorized_project_id
+            let pid = match scope
+                .project_id
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
@@ -186,26 +189,30 @@ pub(super) async fn prepare_source(
                 }
                 None => return Err(inv("project_id is required")),
             };
-            let ws_id = daemon.read(|s| {
-                s.get::<v1::Project>(pid)
-                    .and_then(|p| p.workspace_ref.as_ref())
-                    .map(|w| w.id.clone())
-                    .filter(|s| !s.trim().is_empty())
-            });
-            let pid_sql = pid.to_owned();
+            let pid_owned = pid.to_owned();
+            let mid_owned = scope.mission_id.clone();
+            let workspaces = daemon.workspaces().cloned();
+            let state_dir = daemon.state_dir().to_path_buf();
+            let read_scope = ReadScope::Artifacts {
+                artifact_id: None,
+                mission_id: mid_owned.clone(),
+            };
             let root = daemon
-                .query_ledger(move |sql| Ok(crate::docs::bound_root(sql, &pid_sql)?))
-                .await
-                .ok()
-                .flatten()
-                .or_else(|| {
-                    ws_id
-                        .as_deref()
-                        .and_then(|id| daemon.workspaces().and_then(|w| w.resolve(id).ok()))
+                .read_state_and_sql_authorized(actor, read_scope, move |state, sql| {
+                    Ok(
+                        crate::harness::workspace::resolve_mission_or_project_workspace(
+                            state,
+                            Some(sql),
+                            workspaces.as_deref(),
+                            Some(state_dir.as_path()),
+                            &pid_owned,
+                            mid_owned.as_deref(),
+                        ),
+                    )
                 })
-                .ok_or_else(|| {
-                    Status::failed_precondition(format!("no workspace root for {pid}"))
-                })?;
+                .await?
+                .map_err(|err| Status::failed_precondition(err.to_string()))?
+                .cwd;
             let segs: Vec<String> = segs.into_iter().map(str::to_owned).collect();
             let rel_owned = rel.clone();
             let title = non_empty(

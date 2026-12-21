@@ -5182,6 +5182,104 @@ mod wave4 {
     }
 
     #[tokio::test]
+    async fn project_scoped_all_snapshot_populates_scheduled_tasks_and_advances_watermark() {
+        let (client, state) = mock_with_state();
+        let task_p1 = valid_scheduled_task("task-p1", "proj-1", 1);
+        let task_p2 = valid_scheduled_task("task-p2", "proj-2", 1);
+        let task_p2_extra = valid_scheduled_task("task-p2-extra", "proj-2", 1);
+        let task_stale = valid_scheduled_task("task-stale", "proj-1", 1);
+        let task_fresh = valid_scheduled_task("task-fresh", "proj-1", 1);
+        let cursor = |c: u64| {
+            Some(v1::Cursor {
+                environment_id: ENV_LOCAL.into(),
+                stream_epoch: "epoch-1".into(),
+                cursor: c,
+            })
+        };
+
+        let store = AkortStore::new(client, scope());
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![task_p2.clone()],
+            page: None,
+            at: cursor(1),
+        }));
+        store.refresh_scheduled_tasks(Some("proj-2")).await.unwrap();
+
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![task_p1.clone(), task_p2_extra.clone()],
+            page: None,
+            at: cursor(5),
+        }));
+        let calls_before = state.call_count("list_scheduled_tasks");
+        store.open_interest(InterestSpec {
+            interest_id: "all-proj-1".into(),
+            collection: Collection::All,
+            target: v1::Target {
+                project_id: Some("proj-1".into()),
+                ..Default::default()
+            },
+            filter: String::new(),
+            page_size: 0,
+        });
+        store.start();
+        until(&store, |s| {
+            live(s, "all-proj-1") && s.scheduled_tasks.contains_key("task-p1")
+        })
+        .await;
+
+        assert_eq!(state.call_count("list_scheduled_tasks"), calls_before + 1);
+        let req: v1::ListScheduledTasksRequest = last_decoded(&state, "list_scheduled_tasks");
+        assert_eq!(req.project_id.as_deref(), Some("proj-1"));
+        assert_eq!(req.scheduled_task_id, None);
+        assert_eq!(req.enabled_only, None);
+        assert_eq!(
+            req.window.unwrap().target.unwrap().project_id.as_deref(),
+            Some("proj-1")
+        );
+
+        let snap = store.snapshot();
+        assert!(
+            snap.scheduled_tasks.contains_key("task-p1"),
+            "project-scoped All initial snapshot must populate existing proj-1 tasks"
+        );
+        assert!(
+            snap.scheduled_tasks.contains_key("task-p2"),
+            "project-scoped All initial snapshot must not prune proj-2 tasks"
+        );
+        assert!(
+            !snap.scheduled_tasks.contains_key("task-p2-extra"),
+            "project-scoped All initial snapshot must exclude other projects' tasks"
+        );
+
+        store.close_interest("all-proj-1");
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![task_stale.clone()],
+            page: None,
+            at: cursor(4),
+        }));
+        store.refresh_scheduled_tasks(Some("proj-1")).await.unwrap();
+        let snap = store.snapshot();
+        assert!(snap.scheduled_tasks.contains_key("task-p1"));
+        assert!(
+            !snap.scheduled_tasks.contains_key("task-stale"),
+            "stale proj-1 refresh at cursor 4 must be rejected by watermark advanced at cursor 5"
+        );
+
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![task_p1.clone(), task_fresh.clone()],
+            page: None,
+            at: cursor(6),
+        }));
+        store.refresh_scheduled_tasks(Some("proj-1")).await.unwrap();
+        let snap = store.snapshot();
+        assert!(snap.scheduled_tasks.contains_key("task-p1"));
+        assert!(snap.scheduled_tasks.contains_key("task-fresh"));
+        assert!(snap.scheduled_tasks.contains_key("task-p2"));
+        assert!(!snap.scheduled_tasks.contains_key("task-stale"));
+        store.close();
+    }
+
+    #[tokio::test]
     async fn scheduled_tasks_row_budget_wire_validation_and_live_upsert_cap() {
         // P1 #7: a valid maximum-size task passes admission; an oversized task is rejected.
         let mut snap = StoreSnapshot::default();

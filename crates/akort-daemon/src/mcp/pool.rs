@@ -27,7 +27,9 @@ use crate::containment::{
 };
 use crate::daemon::{Actor, AkortDaemon};
 use crate::harness::session_store::{self, Admission};
-use crate::harness::workspace::{WorkspaceError, WorkspaceResolver};
+use crate::harness::workspace::{
+    WorkspaceError, WorkspaceOrigin, WorkspaceResolver, resolve_mission_or_project_workspace,
+};
 use crate::mcp::McpError;
 use crate::mcp::tools::{
     MCP_TOOL_PREFIX, PreparedSpill, ToolCallResult, ToolDefinition, estimate_schema_tokens,
@@ -1226,84 +1228,60 @@ fn resolve_workspace_root(
     }
 }
 
+fn scoped_workspace_key(project_id: &str, root: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    format!("project:{project_id}:{}", hex::encode(&digest[..12]))
+}
+
 fn resolve_agent_store_workspace(
     sql: &rusqlite::Connection,
     state: &crate::state::DaemonState,
     agent_id: &str,
     workspaces: &WorkspaceResolver,
     state_dir: &Path,
-) -> Result<Option<(String, Option<PathBuf>)>, crate::error::Rejection> {
-    let Some(mission_id) = state
+) -> Option<(String, Option<PathBuf>)> {
+    let mission_id = state
         .internal
         .agents
         .get(agent_id)
         .map(|a| a.mission_id.as_str())
-    else {
-        return Ok(None);
-    };
-    let Some(project_id) = state
+        .filter(|id| !id.is_empty())?;
+    let project_id = state
         .get::<v1::Mission>(mission_id)
         .map(|m| m.project_id.as_str())
-        .filter(|id| !id.is_empty())
-    else {
-        return Ok(None);
-    };
-    let workspace_ref = state
-        .get::<v1::Project>(project_id)
-        .and_then(|p| p.workspace_ref.as_ref())
-        .filter(|w| !w.id.trim().is_empty());
-    let bound = crate::docs::bound_root(sql, project_id)
-        .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
-    let Some(scope) = workspace_ref
-        .map(|w| w.id.clone())
-        .or_else(|| bound.as_ref().map(|_| format!("project:{project_id}")))
-    else {
-        return Ok(None);
-    };
-    if workspaces.resolve(&scope).is_ok() {
-        return Ok(Some((scope, None)));
+        .filter(|id| !id.is_empty())?;
+    let effective_state_dir = (!state_dir.as_os_str().is_empty()).then_some(state_dir);
+    match resolve_mission_or_project_workspace(
+        state,
+        Some(sql),
+        Some(workspaces),
+        effective_state_dir,
+        project_id,
+        Some(mission_id),
+    ) {
+        Ok(resolved) => match resolved.origin {
+            WorkspaceOrigin::Configured(workspace_id) => Some((workspace_id, None)),
+            WorkspaceOrigin::MissionTarget
+            | WorkspaceOrigin::LegacyBinding
+            | WorkspaceOrigin::TrackedDefault => {
+                let scope = scoped_workspace_key(project_id, &resolved.cwd);
+                Some((scope, Some(resolved.cwd)))
+            }
+        },
+        Err(WorkspaceError::Unknown(workspace_id)) => Some((workspace_id, None)),
+        Err(WorkspaceError::NoWorkspace(_)) => None,
+        Err(WorkspaceError::Invalid { reason, .. }) => {
+            tracing::warn!(
+                agent_id,
+                mission_id,
+                project_id,
+                %reason,
+                "agent workspace failed validation; withholding external MCP scope"
+            );
+            None
+        }
     }
-    let Some(bound_path) = bound else {
-        return Ok(Some((scope, None)));
-    };
-    let validated = match workspace_ref.map(|w| w.kind.as_str()) {
-        Some(crate::docs::REPO_BINDING_KIND) => {
-            if workspace_ref.is_some_and(|w| Path::new(&w.id) != bound_path.as_path()) {
-                None
-            } else if !state_dir.as_os_str().is_empty() {
-                crate::import::contained_repo(&bound_path, state_dir).ok()
-            } else {
-                std::fs::canonicalize(&bound_path)
-                    .ok()
-                    .filter(|p| p.is_dir())
-            }
-        }
-        Some(crate::harness::workspace::DIR_BINDING_KIND) => {
-            if workspace_ref.is_some_and(|w| Path::new(&w.id) != bound_path.as_path()) {
-                None
-            } else if !state_dir.as_os_str().is_empty() {
-                crate::import::contained_path(&bound_path, state_dir)
-                    .ok()
-                    .filter(|p| p.is_dir())
-            } else {
-                std::fs::canonicalize(&bound_path)
-                    .ok()
-                    .filter(|p| p.is_dir())
-            }
-        }
-        _ => {
-            if !state_dir.as_os_str().is_empty() {
-                crate::import::contained_path(&bound_path, state_dir)
-                    .ok()
-                    .filter(|p| p.is_dir())
-            } else {
-                std::fs::canonicalize(&bound_path)
-                    .ok()
-                    .filter(|p| p.is_dir())
-            }
-        }
-    };
-    Ok(Some((scope, validated)))
 }
 
 impl StdioWorker {
@@ -2223,7 +2201,7 @@ impl ExternalMcpPool {
                 for agent_id in state.rows::<v1::Agent>().keys() {
                     if let Some((scope, resolved_bound)) = resolve_agent_store_workspace(
                         tx.sql, state, agent_id, &resolver, &state_dir,
-                    )? {
+                    ) {
                         if let Some(path) = resolved_bound {
                             bound_roots.insert(scope.clone(), path);
                         }
@@ -2333,6 +2311,7 @@ impl ExternalMcpPool {
                 v1::Role::KIND,
                 v1::Pin::KIND,
                 v1::Project::KIND,
+                v1::Mission::KIND,
             ]
             .contains(&k),
         }
