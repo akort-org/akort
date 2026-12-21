@@ -350,6 +350,13 @@ macro_rules! for_each_extended_unary_rpc {
                 register_push_token => register_push_token(RegisterPushTokenRequest) -> Receipt;
                 launch_local_account_login => launch_local_account_login(LaunchLocalAccountLoginRequest) -> Receipt;
             }
+            project_service_client::ProjectServiceClient {
+                get_project => get_project(GetProjectRequest) -> GetProjectResponse;
+                list_project_records => list_projects(ListProjectRecordsRequest) -> ListProjectRecordsResponse;
+                upsert_project => upsert_project(UpsertProjectRequest) -> Receipt;
+                update_project => update_project(UpdateProjectRequest) -> Receipt;
+                get_project_favicon => get_project_favicon(GetProjectFaviconRequest) -> GetProjectFaviconResponse;
+            }
         }
     };
 }
@@ -693,6 +700,42 @@ pub fn list_tab_bindings_request(window: v1::Window) -> v1::ListTabBindingsReque
     }
 }
 
+pub fn get_project_request(target: v1::Target) -> Result<v1::GetProjectRequest, ClientError> {
+    let project_id = target
+        .project_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| invalid_argument("target.project_id is required"))?;
+    bounded_text("target.project_id", project_id, MAX_UPLOAD_SCOPE_ID_BYTES)?;
+    Ok(v1::GetProjectRequest {
+        target: Some(target),
+    })
+}
+
+pub fn list_project_records_request(
+    window: v1::Window,
+    archive_filter: Option<v1::ProjectArchiveFilter>,
+) -> v1::ListProjectRecordsRequest {
+    v1::ListProjectRecordsRequest {
+        window: Some(window),
+        archive_filter: archive_filter.map(|value| value as i32),
+    }
+}
+
+pub fn get_project_favicon_request(
+    target: v1::Target,
+) -> Result<v1::GetProjectFaviconRequest, ClientError> {
+    let project_id = target
+        .project_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| invalid_argument("target.project_id is required"))?;
+    bounded_text("target.project_id", project_id, MAX_UPLOAD_SCOPE_ID_BYTES)?;
+    Ok(v1::GetProjectFaviconRequest {
+        target: Some(target),
+    })
+}
+
 fn pascal_case(snake: &str) -> String {
     snake
         .split('_')
@@ -932,6 +975,7 @@ mod tests {
             v1::search_service_server::SERVICE_NAME,
             v1::browser_service_server::SERVICE_NAME,
             v1::update_service_server::SERVICE_NAME,
+            v1::project_service_server::SERVICE_NAME,
         ] {
             let rpcs_in_service = {
                 let mut n = 0;
@@ -940,7 +984,13 @@ mod tests {
                         $($( if grpc_path(stringify!($method)).unwrap().starts_with(&format!("/{service}/")) { n += 1; } )*)*
                     };
                 }
+                macro_rules! count_extended {
+                    ($( $module:ident :: $client:ident { $( $method:ident => $rpc:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+                        $($( if grpc_path(stringify!($method)).unwrap().starts_with(&format!("/{service}/")) { n += 1; } )*)*
+                    };
+                }
                 for_each_unary_rpc!(count);
+                for_each_extended_unary_rpc!(count_extended);
                 n
             };
             assert!(rpcs_in_service > 0, "no RPC maps onto {service}");
@@ -1009,6 +1059,17 @@ mod tests {
                 "launch_local_account_login",
                 "/akort.v1.EnvironmentService/LaunchLocalAccountLogin",
             ),
+            ("get_project", "/akort.v1.ProjectService/GetProject"),
+            (
+                "list_project_records",
+                "/akort.v1.ProjectService/ListProjects",
+            ),
+            ("upsert_project", "/akort.v1.ProjectService/UpsertProject"),
+            ("update_project", "/akort.v1.ProjectService/UpdateProject"),
+            (
+                "get_project_favicon",
+                "/akort.v1.ProjectService/GetProjectFavicon",
+            ),
         ] {
             assert_eq!(grpc_path(rpc).as_deref(), Some(path), "{rpc}");
         }
@@ -1070,6 +1131,23 @@ mod tests {
 
         assert!(mint_bridge_token_request(None, "a:b", None).is_err());
         assert!(mint_bridge_token_request(None, "a\0b", None).is_err());
+
+        let project_target = v1::Target {
+            project_id: Some("proj-1".into()),
+            ..target()
+        };
+        assert!(get_project_request(project_target.clone()).is_ok());
+        assert!(get_project_request(target()).is_err());
+        assert!(get_project_favicon_request(project_target).is_ok());
+        assert!(get_project_favicon_request(target()).is_err());
+        assert_eq!(
+            list_project_records_request(
+                v1::Window::default(),
+                Some(v1::ProjectArchiveFilter::ActiveOnly),
+            )
+            .archive_filter,
+            Some(v1::ProjectArchiveFilter::ActiveOnly as i32)
+        );
     }
 
     #[test]

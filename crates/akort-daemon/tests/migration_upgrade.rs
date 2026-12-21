@@ -72,6 +72,10 @@ const MIGRATION_SQLS: &[(i64, &str)] = &[
         include_str!("../migrations/0014_rowid_sentinel_legacy.sql"),
     ),
     (15, include_str!("../migrations/0015_remediation_v1.sql")),
+    (
+        16,
+        include_str!("../migrations/0016_project_settings_and_multirepo.sql"),
+    ),
 ];
 
 fn queue_request(
@@ -531,6 +535,7 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
                 owner_environment_id: STUDIO.into(),
                 checkpoint: None,
                 runtime_mode: None,
+                target_folders: Vec::new(),
             },
         );
         internal.agents.insert(
@@ -2902,6 +2907,7 @@ async fn upgrade_0004_to_0007_settles_legacy_deferred_outbox_and_route_switch() 
                 owner_environment_id: ENV.into(),
                 checkpoint: None,
                 runtime_mode: None,
+                target_folders: Vec::new(),
             },
         );
         for acct in ["acct-1", "acct-2"] {
@@ -4786,7 +4792,7 @@ fn assert_wave4_upgrade(name: &str, last_version: i64) {
         shutdown(open_plain(&dir, ENV, clock()));
         let conn = db(&dir);
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 15, "{pass}: 1..=15 are applied");
+        assert_eq!(after.len(), 16, "{pass}: 1..=16 are applied");
         assert_eq!(
             &after[..12],
             released(12).as_slice(),
@@ -5057,7 +5063,7 @@ async fn wave4_0014_lifts_a_legacy_top_rowid_below_the_sentinel() {
         shutdown(open_plain(&dir, ENV, clock()));
         let conn = db(&dir);
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 15, "{pass}: 1..=15 are applied");
+        assert_eq!(after.len(), 16, "{pass}: 1..=16 are applied");
         assert_eq!(
             &after[..12],
             released(12).as_slice(),
@@ -5103,6 +5109,12 @@ async fn wave4_0014_lifts_a_legacy_top_rowid_below_the_sentinel() {
         "an explicit -1 stays refused: {replaced:?}"
     );
 }
+
+/// Everything 0016 adds; its indexes go with their tables.
+const ROLLBACK_0016: &str = "
+    DROP TABLE project_tracked_folders;
+    DROP TABLE project_settings;
+    DELETE FROM schema_migrations WHERE version = 16;";
 
 /// Everything 0015 adds; its indexes go with their tables.
 const ROLLBACK_0015: &str = "
@@ -5163,6 +5175,7 @@ async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {
     install_probe_policy(&daemon).await;
     shutdown(daemon);
     let conn = db(&dir);
+    conn.execute_batch(ROLLBACK_0016).expect("0015 shape");
     conn.execute_batch(ROLLBACK_0015).expect("0014 shape");
     conn.execute_batch(&rollback_0014()).expect("0013 shape");
     conn.execute_batch(ROLLBACK_0013).expect("0012 shape");
@@ -5187,7 +5200,7 @@ async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {
             released(12).as_slice(),
             "{pass}: released checksums"
         );
-        assert_eq!(after.len(), 15, "{pass}: 0013 to 0015 applied once");
+        assert_eq!(after.len(), 16, "{pass}: 0013 to 0016 applied once");
         assert_eq!(
             after[12],
             vec![13.into(), shipped_0013.clone().into()],
@@ -7014,9 +7027,9 @@ async fn upgrade_0014_to_0015_adds_remediation_tables_and_account_label() {
             })
             .expect("newest version");
         assert_eq!(newest, LATEST_SCHEMA_VERSION, "{pass}: newest version");
-        assert_eq!(newest, 15, "{pass}: schema is at 15");
+        assert_eq!(newest, 16, "{pass}: schema is at 16");
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 15, "{pass}: 1..=15 are applied once");
+        assert_eq!(after.len(), 16, "{pass}: 1..=16 are applied once");
         assert_eq!(
             after[14],
             vec![15.into(), shipped_0015.clone().into()],
@@ -7189,7 +7202,264 @@ async fn upgrade_0014_to_0015_adds_remediation_tables_and_account_label() {
     );
     assert_eq!(
         all_rows(&conn, "SELECT COUNT(*) FROM schema_migrations"),
-        vec![vec![15.into()]],
-        "reopening does not reapply 0015"
+        vec![vec![16.into()]],
+        "reopening does not reapply 0015 or 0016"
     );
+}
+
+#[tokio::test]
+async fn upgrade_0015_to_0016_adds_project_settings_and_multirepo_tables() {
+    let dir = TestDir::new("migration-0016-project-settings");
+    {
+        let mut conn = db(&dir);
+        migrate_through(&mut conn, 15).expect("migrate through 15");
+        assert!(!has_object(&conn, "table", "project_settings"));
+        assert!(!has_object(&conn, "table", "project_tracked_folders"));
+    }
+
+    let shipped_0016 = digest_hex(&[MIGRATION_SQLS[15].1.as_bytes()]);
+    for pass in ["upgrade", "reopen"] {
+        shutdown(open_plain(&dir, ENV, clock()));
+        let conn = db(&dir);
+        let newest: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("newest version");
+        assert_eq!(newest, LATEST_SCHEMA_VERSION, "{pass}: newest version");
+        assert_eq!(newest, 16, "{pass}: schema is at 16");
+        let after = all_rows(&conn, CHECKSUMS);
+        assert_eq!(after.len(), 16, "{pass}: 1..=16 are applied once");
+        assert_eq!(
+            after[15],
+            vec![16.into(), shipped_0016.clone().into()],
+            "{pass}: 0016 records the shipped sql"
+        );
+        for table in ["project_settings", "project_tracked_folders"] {
+            assert!(has_object(&conn, "table", table), "{pass}: {table} exists");
+        }
+        assert!(
+            has_object(
+                &conn,
+                "index",
+                "project_tracked_folders_project_ordinal_idx"
+            ),
+            "{pass}: index exists"
+        );
+    }
+
+    let conn = db(&dir);
+    conn.execute_batch(
+        "INSERT INTO project_settings (project_id, icon_kind, icon_value, icon_color, favicon_path, archived, updated_at)
+         VALUES ('proj-1', 'lucide', 'rocket', 'indigo', 'favicon.svg', 0, '2026-01-01T00:00:00Z');
+         INSERT INTO project_tracked_folders (project_id, ordinal, folder_path, folder_name)
+         VALUES ('proj-1', 0, '/repos/frontend', 'frontend'),
+                ('proj-1', 127, '/repos/backend', 'Backend');",
+    )
+    .expect("valid 0016 rows");
+
+    for (case, sql) in [
+        (
+            "invalid icon_color",
+            "INSERT INTO project_settings (project_id, icon_kind, icon_value, icon_color, updated_at) VALUES ('p-color', 'lucide', 'rocket', 'neon', 'now')",
+        ),
+        (
+            "invalid icon_kind",
+            "INSERT INTO project_settings (project_id, icon_kind, icon_value, icon_color, updated_at) VALUES ('p-kind', 'svg', 'rocket', 'blue', 'now')",
+        ),
+        (
+            "partial icon columns",
+            "INSERT INTO project_settings (project_id, icon_kind, icon_value, icon_color, updated_at) VALUES ('p-partial', 'lucide', 'rocket', NULL, 'now')",
+        ),
+        (
+            "archived not in (0, 1)",
+            "INSERT INTO project_settings (project_id, archived, updated_at) VALUES ('p-arch', 2, 'now')",
+        ),
+        (
+            "favicon_path with NUL",
+            "INSERT INTO project_settings (project_id, favicon_path, updated_at) VALUES ('p-nul', 'a' || char(0) || 'b.svg', 'now')",
+        ),
+        (
+            "ordinal >= 128",
+            "INSERT INTO project_tracked_folders (project_id, ordinal, folder_path, folder_name) VALUES ('proj-2', 128, '/repos/too-many', 'too-many')",
+        ),
+        (
+            "negative ordinal",
+            "INSERT INTO project_tracked_folders (project_id, ordinal, folder_path, folder_name) VALUES ('proj-2', -1, '/repos/neg', 'neg')",
+        ),
+        (
+            "duplicate (project_id, folder_path)",
+            "INSERT INTO project_tracked_folders (project_id, ordinal, folder_path, folder_name) VALUES ('proj-1', 1, '/repos/frontend', 'dup')",
+        ),
+        (
+            "folder_path with NUL",
+            "INSERT INTO project_tracked_folders (project_id, ordinal, folder_path, folder_name) VALUES ('proj-2', 0, '/repos/' || char(0) || 'x', 'x')",
+        ),
+    ] {
+        assert_constraint_violation(&conn, case, sql);
+    }
+    drop(conn);
+
+    shutdown(open_plain(&dir, ENV, clock()));
+    let conn = db(&dir);
+    assert_eq!(
+        all_rows(
+            &conn,
+            "SELECT project_id, icon_kind, icon_color FROM project_settings"
+        ),
+        vec![vec![
+            "proj-1".to_owned().into(),
+            "lucide".to_owned().into(),
+            "indigo".to_owned().into(),
+        ]],
+        "reopening preserves project_settings"
+    );
+    assert_eq!(
+        all_rows(&conn, "SELECT COUNT(*) FROM schema_migrations"),
+        vec![vec![16.into()]],
+        "reopening does not reapply 0016"
+    );
+}
+
+#[tokio::test]
+async fn project_settings_sqlite_failure_rolls_back_entities_and_tables() {
+    let dir = TestDir::new("migration-0016-tx-rollback");
+    let work = TestDir::new("migration-0016-tx-work");
+    let base =
+        akort_daemon::import::strip_windows_verbatim(&std::fs::canonicalize(work.path()).unwrap());
+    let (repo_a, repo_b) = (base.join("repo-a"), base.join("repo-b"));
+    std::fs::create_dir(&repo_a).unwrap();
+    std::fs::create_dir(&repo_b).unwrap();
+    let repo_a_str = repo_a.to_string_lossy().into_owned();
+    let repo_b_str = repo_b.to_string_lossy().into_owned();
+
+    let daemon = open_plain(&dir, ENV, clock());
+    let target = |pid: &str| v1::Target {
+        environment_id: ENV.into(),
+        project_id: Some(pid.into()),
+        ..Default::default()
+    };
+    let created = daemon
+        .submit(
+            &Actor::owner(),
+            v1::UpsertProjectRequest {
+                meta: meta(target("proj-rb-1"), 0),
+                name: "Before".into(),
+                workspace_ref: None,
+                settings: Some(v1::ProjectSettings {
+                    tracked_folders: vec![v1::TrackedFolder {
+                        path: repo_a_str.clone(),
+                        name: "A".into(),
+                    }],
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("initial upsert");
+    assert_accepted(&created);
+
+    daemon
+        .host(|tx| {
+            tx.sql()
+                .execute_batch(
+                    "CREATE TRIGGER fail_project_tracked_folders BEFORE INSERT ON project_tracked_folders
+                     BEGIN SELECT RAISE(ABORT, 'injected tracked folder failure'); END;",
+                )
+                .unwrap();
+            Ok(())
+        })
+        .await
+        .expect("host trigger")
+        .expect("ok");
+
+    let failed_insert = daemon
+        .submit(
+            &Actor::owner(),
+            v1::UpsertProjectRequest {
+                meta: meta(target("proj-rb-new"), 0),
+                name: "Should Roll Back".into(),
+                workspace_ref: None,
+                settings: Some(v1::ProjectSettings {
+                    tracked_folders: vec![v1::TrackedFolder {
+                        path: repo_b_str.clone(),
+                        name: "B".into(),
+                    }],
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("rejected insert");
+    assert_rejected(&failed_insert, v1::IssueCode::Unsupported);
+    assert!(daemon.read(|s| s.get::<v1::Project>("proj-rb-new").is_none()));
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM entities WHERE kind = 'projects' AND id = 'proj-rb-new'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM project_settings WHERE project_id = 'proj-rb-new'"
+        ),
+        0
+    );
+
+    let failed_update = daemon
+        .submit(
+            &Actor::owner(),
+            v1::UpdateProjectRequest {
+                meta: meta(target("proj-rb-1"), created.revision),
+                name: Some("Mutated".into()),
+                archived: Some(true),
+                set_tracked_folders: true,
+                tracked_folders: vec![v1::TrackedFolder {
+                    path: repo_b_str,
+                    name: "B".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("rejected update");
+    assert_rejected(&failed_update, v1::IssueCode::Unsupported);
+
+    daemon.read(|s| {
+        let p = s.get::<v1::Project>("proj-rb-1").unwrap();
+        assert_eq!(p.name, "Before");
+        assert_eq!(p.r#ref.as_ref().unwrap().revision, 1);
+        let settings = p.settings.as_ref().unwrap();
+        assert!(!settings.archived);
+        assert_eq!(settings.tracked_folders.len(), 1);
+        assert_eq!(settings.tracked_folders[0].path, repo_a_str);
+    });
+    let sql_settings = daemon
+        .query_ledger(|conn| {
+            Ok(akort_daemon::projects::read_project_settings(
+                conn,
+                "proj-rb-1",
+            )?)
+        })
+        .await
+        .expect("query settings")
+        .expect("settings exist");
+    assert!(!sql_settings.archived);
+    assert_eq!(sql_settings.tracked_folders.len(), 1);
+    assert_eq!(sql_settings.tracked_folders[0].path, repo_a_str);
+    shutdown(daemon);
+
+    let reopened = open_plain(&dir, ENV, clock());
+    reopened.read(|s| {
+        assert!(s.get::<v1::Project>("proj-rb-new").is_none());
+        let p = s.get::<v1::Project>("proj-rb-1").unwrap();
+        assert_eq!(p.name, "Before");
+        assert_eq!(
+            p.settings.as_ref().unwrap().tracked_folders[0].path,
+            repo_a_str
+        );
+    });
+    shutdown(reopened);
 }

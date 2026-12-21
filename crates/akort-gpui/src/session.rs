@@ -15,6 +15,7 @@ use gpui::{
 };
 
 mod agent;
+mod projects;
 pub use agent::{
     AgentAction, AgentPresentation, AgentRouteView, AgentTarget, GRID_PIN_LIMIT_ERROR,
     HandoffContextMode, HandoffTiming, MAX_GRID_PINS, MenuAnchor, OperationalStopKind,
@@ -409,6 +410,9 @@ pub struct DesktopSession {
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
     pub new_thread_popover_open: bool,
+    pub new_thread_initial_project_id: Option<String>,
+    pub project_settings_project_id: Option<String>,
+    pub project_settings_session_seq: u64,
     pub new_thread_submitting: bool,
     pub new_thread_submit_seq: u64,
     new_thread_open_seq: u64,
@@ -446,6 +450,7 @@ pub struct DesktopSession {
     palette_search_last_query: Option<String>,
     pub projects: Vec<v1::Project>,
     pub projects_loaded: bool,
+    pub projects_hydrated: bool,
     projects_fetch_in_flight: bool,
     pub fresh_onboarding_dismissed: bool,
     pub import_modal_open: bool,
@@ -534,6 +539,12 @@ impl DesktopSession {
         } else {
             snapshot.prs.keys().next().cloned().unwrap_or_default()
         };
+        let projects_hydrated = snapshot.projects_hydrated;
+        let projects = if projects_hydrated {
+            snapshot.projects.values().cloned().collect()
+        } else {
+            Vec::new()
+        };
         let mut session = Self {
             rt,
             store,
@@ -558,6 +569,9 @@ impl DesktopSession {
             settings_open: false,
             settings_tab: SettingsTab::General,
             new_thread_popover_open: false,
+            new_thread_initial_project_id: None,
+            project_settings_project_id: None,
+            project_settings_session_seq: 0,
             new_thread_submitting: false,
             new_thread_submit_seq: 0,
             new_thread_open_seq: 0,
@@ -593,8 +607,9 @@ impl DesktopSession {
             palette_search_in_flight: false,
             palette_search_pending: None,
             palette_search_last_query: None,
-            projects: Vec::new(),
+            projects,
             projects_loaded: false,
+            projects_hydrated,
             projects_fetch_in_flight: false,
             fresh_onboarding_dismissed: false,
             import_modal_open: false,
@@ -901,6 +916,13 @@ impl DesktopSession {
 
     fn apply_store_snapshot(&mut self, next: Arc<StoreSnapshot>, cx: &mut Context<Self>) -> bool {
         if next.revision == self.snapshot.revision {
+            if next.projects_hydrated != self.projects_hydrated {
+                self.projects_hydrated = next.projects_hydrated;
+                if self.projects_hydrated {
+                    self.projects = next.projects.values().cloned().collect();
+                }
+                return true;
+            }
             return false;
         }
         let advanced_local: Vec<String> = self
@@ -923,6 +945,10 @@ impl DesktopSession {
             self.staged_handoffs.remove(&agent_id);
         }
         self.snapshot = next;
+        self.projects_hydrated = self.snapshot.projects_hydrated;
+        if self.projects_hydrated {
+            self.projects = self.snapshot.projects.values().cloned().collect();
+        }
         self.reconcile_backend_queued_handoffs(cx);
         true
     }
@@ -1003,18 +1029,13 @@ impl DesktopSession {
     }
 
     pub fn open_new_thread_popover(&mut self, cx: &mut Context<Self>) {
-        self.clear_main_window_context_menu();
-        self.account_popover_open = false;
-        self.route_picker_open = false;
-        self.command_palette_open = false;
-        self.command_palette_query.clear();
-        self.set_new_thread_popover_open(true);
-        cx.notify();
+        self.open_new_thread_popover_for(None, cx);
     }
 
     pub fn close_new_thread_popover(&mut self, cx: &mut Context<Self>) {
-        if self.new_thread_popover_open {
+        if self.new_thread_popover_open || self.new_thread_initial_project_id.is_some() {
             self.set_new_thread_popover_open(false);
+            self.new_thread_initial_project_id = None;
             cx.notify();
         }
     }
@@ -1042,6 +1063,8 @@ impl DesktopSession {
     pub fn open_route_picker_for(&mut self, agent_id: Option<String>, cx: &mut Context<Self>) {
         self.clear_main_window_context_menu();
         self.set_new_thread_popover_open(false);
+        self.new_thread_initial_project_id = None;
+        self.clear_project_settings_state(cx);
         self.account_popover_open = false;
         self.command_palette_open = false;
         self.command_palette_query.clear();
@@ -1270,6 +1293,8 @@ impl DesktopSession {
         self.settings_open = false;
         self.drawer_open = false;
         self.set_new_thread_popover_open(false);
+        self.new_thread_initial_project_id = None;
+        self.clear_project_settings_state(cx);
         self.account_popover_open = false;
         self.import_modal_open = false;
         self.route_picker_target_agent = None;
@@ -1373,13 +1398,22 @@ impl DesktopSession {
         cx.notify();
     }
 
-    /// Merges live `list_projects` rows with any cached onboarding projects for the active environment.
+    /// Returns authoritative `StoreSnapshot.projects` once hydrated; falls back to legacy/onboarding cache before hydration.
     pub fn all_projects(&self) -> Vec<v1::Project> {
+        if self.projects_hydrated {
+            return self.snapshot.projects.values().cloned().collect();
+        }
         let mut seen = HashSet::new();
         let mut merged = Vec::new();
-        for project in self.projects.iter().chain(
-            crate::views::onboarding::cached_projects_for_env(&self.snapshot.environment_id).iter(),
-        ) {
+        let cached =
+            crate::views::onboarding::cached_projects_for_env(&self.snapshot.environment_id);
+        for project in self
+            .snapshot
+            .projects
+            .values()
+            .chain(self.projects.iter())
+            .chain(cached.iter())
+        {
             let key = project
                 .r#ref
                 .as_ref()
@@ -1404,22 +1438,43 @@ impl DesktopSession {
             return;
         }
         self.projects_fetch_in_flight = true;
-        let rpc = self
-            .store
-            .client()
-            .list_projects(v1::ListProjectsRequest { window: None });
-        let handle = self.rt.spawn(rpc);
+        let records_rpc = self.store.refresh_projects();
+        let client = self.store.client();
+        let handle = self.rt.spawn(async move {
+            match records_rpc.await {
+                Ok(paged) => Ok((true, paged.rows)),
+                Err(_) => client
+                    .list_projects(v1::ListProjectsRequest { window: None })
+                    .await
+                    .map(|resp| (false, resp.rows)),
+            }
+        });
         cx.spawn(async move |this, cx| {
             let outcome = handle.await;
             this.update(cx, |session, cx| {
                 session.projects_fetch_in_flight = false;
-                if let Ok(Ok(response)) = outcome {
-                    let changed = session.projects != response.rows || !session.projects_loaded;
-                    session.projects = response.rows;
+                let was_hydrated = session.projects_hydrated;
+                let snapshot_changed = session.apply_store_snapshot(session.store.snapshot(), cx);
+                if let Ok(Ok((hydrated_from_store, rows))) = outcome {
+                    if !hydrated_from_store {
+                        session.projects_hydrated = session.snapshot.projects_hydrated;
+                    }
+                    let next_projects = if session.projects_hydrated {
+                        session.snapshot.projects.values().cloned().collect()
+                    } else {
+                        rows
+                    };
+                    let changed = session.projects != next_projects
+                        || !session.projects_loaded
+                        || session.projects_hydrated != was_hydrated
+                        || snapshot_changed;
+                    session.projects = next_projects;
                     session.projects_loaded = true;
                     if changed {
                         cx.notify();
                     }
+                } else if snapshot_changed {
+                    cx.notify();
                 }
             })
             .ok();
@@ -1775,6 +1830,7 @@ impl DesktopSession {
             || self.command_palette_open
             || self.route_picker_open
             || self.new_thread_popover_open
+            || self.project_settings_project_id.is_some()
             || self.account_popover_open
             || self.context_menu_owned_by_main_window()
     }
@@ -1792,6 +1848,7 @@ impl DesktopSession {
             context_menu_open: self.context_menu_owned_by_main_window(),
             account_popover_open: self.account_popover_open,
             new_thread_popover_open: self.new_thread_popover_open,
+            project_settings_open: self.project_settings_project_id.is_some(),
             route_picker_open: self.route_picker_open,
             command_palette_open: self.command_palette_open,
             shell_dropdown_open: false,
@@ -1809,6 +1866,10 @@ impl DesktopSession {
             Some(DismissTarget::AccountPopover) => self.account_popover_open = false,
             Some(DismissTarget::NewThreadPopover) => {
                 self.set_new_thread_popover_open(false);
+                self.new_thread_initial_project_id = None;
+            }
+            Some(DismissTarget::ProjectSettings) => {
+                self.clear_project_settings_state(cx);
             }
             Some(DismissTarget::RoutePicker) => {
                 self.route_picker_open = false;
@@ -1882,6 +1943,53 @@ impl DesktopSession {
         .detach();
     }
 
+    /// Runs a receipt-returning mutation, invoking `on_done` with `Ok(receipt)` on acceptance or `Err(message)` on rejection/failure.
+    fn run_receipt_with_result(
+        &mut self,
+        label: &'static str,
+        rpc: Rpc<v1::Receipt>,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Result<v1::Receipt, String>, &mut Context<Self>) + 'static,
+    ) {
+        let handle = self.rt.spawn(rpc);
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            this.update(cx, |session, cx| {
+                let result = match outcome {
+                    Ok(Ok(receipt)) => match classify_receipt(label, &receipt) {
+                        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                            session.last_error = None;
+                            Ok(receipt)
+                        }
+                        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                            tracing::warn!(reason = %message, action = label, "receipt rejected");
+                            session.status_notice = None;
+                            session.last_error = Some(message.clone());
+                            Err(message)
+                        }
+                    },
+                    Ok(Err(error)) => {
+                        let message = format!("{label}: {error}");
+                        tracing::warn!(%error, action = label, "mutation failed");
+                        session.status_notice = None;
+                        session.last_error = Some(message.clone());
+                        Err(message)
+                    }
+                    Err(join) => {
+                        let message = format!("{label}: {join}");
+                        session.status_notice = None;
+                        session.last_error = Some(message.clone());
+                        Err(message)
+                    }
+                };
+                on_done(session, result, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Runs a receipt-returning mutation, invoking `on_ok` only on Accepted or Completed receipts.
     fn run_receipt(
         &mut self,
@@ -1890,37 +1998,11 @@ impl DesktopSession {
         cx: &mut Context<Self>,
         on_ok: impl FnOnce(&mut Self, v1::Receipt, &mut Context<Self>) + 'static,
     ) {
-        let handle = self.rt.spawn(rpc);
-        cx.spawn(async move |this, cx| {
-            let outcome = handle.await;
-            this.update(cx, |session, cx| {
-                match outcome {
-                    Ok(Ok(receipt)) => match classify_receipt(label, &receipt) {
-                        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                            session.last_error = None;
-                            on_ok(session, receipt, cx);
-                        }
-                        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                            tracing::warn!(reason = %message, action = label, "receipt rejected");
-                            session.status_notice = None;
-                            session.last_error = Some(message);
-                        }
-                    },
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, action = label, "mutation failed");
-                        session.status_notice = None;
-                        session.last_error = Some(format!("{label}: {error}"));
-                    }
-                    Err(join) => {
-                        session.status_notice = None;
-                        session.last_error = Some(format!("{label}: {join}"));
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        self.run_receipt_with_result(label, rpc, cx, move |session, result, cx| {
+            if let Ok(receipt) = result {
+                on_ok(session, receipt, cx);
+            }
+        });
     }
 
     fn fail(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -2006,7 +2088,31 @@ impl DesktopSession {
         worktree_policy: v1::WorktreePolicy,
         env_id: String,
         prompt: String,
+        starting_route: Option<v1::RouteTarget>,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(bool, &mut Context<Self>) -> bool + 'static,
+    ) {
+        self.create_thread_with_folders_and_callback(
+            project_id,
+            worktree_policy,
+            env_id,
+            prompt,
+            starting_route,
+            Vec::new(),
+            cx,
+            on_done,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread_with_folders_and_callback(
+        &mut self,
+        project_id: String,
+        worktree_policy: v1::WorktreePolicy,
+        env_id: String,
+        prompt: String,
         mut starting_route: Option<v1::RouteTarget>,
+        target_folders: Vec<String>,
         cx: &mut Context<Self>,
         on_done: impl FnOnce(bool, &mut Context<Self>) -> bool + 'static,
     ) {
@@ -2035,7 +2141,7 @@ impl DesktopSession {
         } else {
             (trimmed, Some(trimmed.chars().take(60).collect::<String>()))
         };
-        let rpc = self.store.create_mission(
+        let rpc = self.store.create_mission_with_folders(
             &project_id,
             goal,
             title,
@@ -2043,6 +2149,7 @@ impl DesktopSession {
             v1::InteractionMode::Default,
             worktree_policy,
             starting_route,
+            target_folders,
         );
         self.new_thread_submit_seq = self.new_thread_submit_seq.wrapping_add(1);
         let submit_seq = self.new_thread_submit_seq;
@@ -3978,8 +4085,14 @@ impl DesktopSession {
     }
 
     pub fn set_project_repo(&mut self, project_id: &str, repo_root: &str, cx: &mut Context<Self>) {
+        let pid = project_id.to_owned();
         let rpc = self.store.set_project_repo(project_id, repo_root);
-        self.run_receipt("set project repo", rpc, cx, |_, _, _| {});
+        self.run_receipt("set project repo", rpc, cx, move |session, _, cx| {
+            cx.default_global::<crate::favicon_cache::FaviconCache>()
+                .invalidate(&pid);
+            session.apply_store_snapshot(session.store.snapshot(), cx);
+            session.refresh_projects(cx);
+        });
     }
 
     // ---- Remediation artifact upload & rich send -------------------------

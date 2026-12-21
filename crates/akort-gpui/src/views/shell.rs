@@ -1,6 +1,6 @@
 //! Main window: unified 40px chrome, collapsible rail, Coordinator, Control Panel, portrait drawer/splitter, and 34px status strip.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, CursorStyle, Entity, FocusHandle,
@@ -33,8 +33,10 @@ use crate::views::shortcuts::{
 };
 use crate::views::{
     agent_chat, details, docs, environments, grid, local, needs_you, onboarding, overlays, placed,
-    plan, prs, routing, settings, tree,
+    plan, prs, routing, settings, sidebar, tree,
 };
+
+pub use crate::views::sidebar::{GroupedProjects, ProjectGroup};
 
 const PORTRAIT_DRAWER_W: f32 = 260.0;
 const DOCS_SEARCH_INPUT_KEY: &str = "docs-search-query";
@@ -170,11 +172,12 @@ pub fn should_auto_enter_create_project(session: &DesktopSession) -> bool {
 }
 
 #[derive(Debug, Default)]
-struct ShellUiState {
-    pause_menu_open: bool,
-    stop_all_armed: bool,
-    collapsed_projects: HashSet<String>,
-    filter_active_missions: bool,
+pub(crate) struct ShellUiState {
+    pub(crate) pause_menu_open: bool,
+    pub(crate) stop_all_armed: bool,
+    pub(crate) collapsed_projects: HashSet<String>,
+    pub(crate) filter_active_missions: bool,
+    pub(crate) archived_projects_expanded: bool,
 }
 
 impl ShellUiState {
@@ -189,10 +192,14 @@ impl ShellUiState {
         was_open
     }
 
-    fn toggle_project(&mut self, name: &str) {
-        if !self.collapsed_projects.remove(name) {
-            self.collapsed_projects.insert(name.to_owned());
+    pub(crate) fn toggle_project(&mut self, project_id: &str) {
+        if !self.collapsed_projects.remove(project_id) {
+            self.collapsed_projects.insert(project_id.to_owned());
         }
+    }
+
+    pub(crate) fn toggle_archived_projects(&mut self) {
+        self.archived_projects_expanded = !self.archived_projects_expanded;
     }
 }
 
@@ -431,6 +438,7 @@ impl RootView {
                     .is_some_and(|m| m.matches_window(window_id, true)),
                 account_popover_open: s.account_popover_open,
                 new_thread_popover_open: s.new_thread_popover_open,
+                project_settings_open: s.project_settings_project_id.is_some(),
                 route_picker_open: s.route_picker_open,
                 command_palette_open: s.command_palette_open,
                 shell_dropdown_open: dropdown_open,
@@ -462,6 +470,10 @@ impl RootView {
             Some(DismissTarget::NewThreadPopover) => {
                 self.session
                     .update(cx, |s, cx| s.close_new_thread_popover(cx));
+            }
+            Some(DismissTarget::ProjectSettings) => {
+                self.session
+                    .update(cx, |s, cx| s.close_project_settings(cx));
             }
             Some(DismissTarget::RoutePicker) => {
                 self.session.update(cx, |s, cx| {
@@ -1834,12 +1846,6 @@ fn render_expanded_rail_content(
     let bump = layout.type_bump;
     let requests = session.snapshot.open_requests().len();
     let active_mgmt = session.active_management;
-    let (collapsed_projects, filter_active) = shell_ui
-        .map(|ui| {
-            let s = ui.read(cx);
-            (s.collapsed_projects.clone(), s.filter_active_missions)
-        })
-        .unwrap_or_default();
 
     let collapse_btn = div()
         .id(if in_drawer {
@@ -2119,309 +2125,7 @@ fn render_expanded_rail_content(
             s.toggle_import_modal(cx);
         }));
 
-    let filter_ui = shell_ui.cloned();
-    let projects_header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .px(px(14.0))
-        .child(components::section_label("PROJECTS"))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .id("rail-new-project")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(22.0))
-                        .rounded(px(5.0))
-                        .hover(|s| s.bg(theme::PANEL))
-                        .cursor_pointer()
-                        .child(components::icon("plus", 13.0, theme::TERTIARY))
-                        .tooltip(components::text_tooltip("New project"))
-                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                            if in_drawer {
-                                s.set_drawer_open(false, cx);
-                            }
-                            onboarding::open_create_project_flow(s, cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .id("rail-projects-filter")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(22.0))
-                        .rounded(px(5.0))
-                        .bg(if filter_active {
-                            theme::PANEL
-                        } else {
-                            theme::NAV
-                        })
-                        .hover(|s| s.bg(theme::PANEL))
-                        .cursor_pointer()
-                        .child(components::icon(
-                            "list-filter",
-                            13.0,
-                            if filter_active {
-                                theme::ACCENT
-                            } else {
-                                theme::TERTIARY
-                            },
-                        ))
-                        .tooltip(components::text_tooltip(if filter_active {
-                            "Show all threads"
-                        } else {
-                            "Active threads"
-                        }))
-                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            if let Some(ui) = &filter_ui {
-                                ui.update(cx, |s, cx| {
-                                    s.filter_active_missions = !s.filter_active_missions;
-                                    cx.notify();
-                                });
-                            }
-                        })),
-                ),
-        );
-
-    let project_groups = grouped_projects(session, filter_active);
-    let mut projects_list = div()
-        .id("rail-projects-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .pt(px(10.0))
-        .gap(px(8.0))
-        .child(projects_header);
-
-    if project_groups.is_empty() && !filter_active {
-        projects_list = projects_list.child(
-            div()
-                .id("rail-empty-new-project")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .mx(px(10.0))
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(8.0))
-                .bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::CARD_EDGE)
-                .hover(|s| s.border_color(theme::HOVER_EDGE))
-                .cursor_pointer()
-                .child(components::icon("plus", 13.0, theme::ACCENT))
-                .child(
-                    components::text(theme::size::CHROME_SMALL + bump, theme::INK, "New project")
-                        .font_weight(FontWeight::MEDIUM),
-                )
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    if in_drawer {
-                        s.set_drawer_open(false, cx);
-                    }
-                    onboarding::open_create_project_flow(s, cx);
-                })),
-        );
-    }
-
-    for group in project_groups {
-        let collapsed = collapsed_projects.contains(&group.name);
-        let project_key = group.name.clone();
-        let toggle_ui = shell_ui.cloned();
-        let mut section = div().flex().flex_col().gap(px(2.0)).child(
-            div()
-                .id(SharedString::from(format!("rail-project-{}", group.name)))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(12.0))
-                .py(px(3.0))
-                .rounded(px(6.0))
-                .hover(|s| s.bg(theme::PANEL))
-                .cursor_pointer()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .min_w_0()
-                        .child(components::icon(
-                            if collapsed {
-                                "chevron-right"
-                            } else {
-                                "chevron-down"
-                            },
-                            13.0,
-                            theme::TERTIARY,
-                        ))
-                        .child(
-                            components::text(
-                                theme::size::CHROME_SMALL + bump,
-                                theme::BODY,
-                                group.name,
-                            )
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate(),
-                        ),
-                )
-                .child(
-                    div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(theme::PANEL)
-                        .border_1()
-                        .border_color(theme::HAIRLINE)
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            theme::TERTIARY,
-                            group.host.clone(),
-                        )),
-                )
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    if let Some(ui) = &toggle_ui {
-                        ui.update(cx, |s, cx| {
-                            s.toggle_project(&project_key);
-                            cx.notify();
-                        });
-                    }
-                })),
-        );
-
-        if !collapsed {
-            if group.missions.is_empty() {
-                section = section.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "rail-project-empty-{}",
-                            group.id
-                        )))
-                        .mx(px(10.0))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(theme::PANEL))
-                        .cursor_pointer()
-                        .child(components::text(
-                            theme::size::CHROME_SMALL + bump,
-                            theme::MUTED,
-                            "No threads · New thread",
-                        ))
-                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                            if in_drawer {
-                                s.set_drawer_open(false, cx);
-                            }
-                            s.open_new_thread_popover(cx);
-                        })),
-                );
-            }
-            for (id, title) in group.missions {
-                let active = id == session.active_mission_id
-                    && active_mgmt.is_none()
-                    && !session.settings_open;
-                let summary = mission_status_summary(session, &id, &group.env_id);
-                let status_indicator = if mission_is_running_only(session, &id) {
-                    div()
-                        .mt(px(3.0))
-                        .flex_none()
-                        .child(components::running_icon(
-                            SharedString::from(format!("rail-thread-running-{id}")),
-                            12.0,
-                            theme::RUNNING_DOT,
-                        ))
-                        .into_any_element()
-                } else {
-                    let dot_color = mission_status_dot(session, &id);
-                    div()
-                        .mt(px(5.0))
-                        .size(px(8.0))
-                        .rounded_full()
-                        .flex_none()
-                        .bg(dot_color)
-                        .into_any_element()
-                };
-                let mut row = div()
-                    .id(SharedString::from(format!("rail-mission-{id}")))
-                    .relative()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .min_w_0()
-                    .gap(px(8.0))
-                    .py(px(6.0))
-                    .mx(px(8.0))
-                    .px(px(10.0))
-                    .rounded(px(8.0))
-                    .cursor_pointer();
-                if active {
-                    row = row.bg(theme::PANEL).child(
-                        div()
-                            .absolute()
-                            .left(px(0.0))
-                            .top(px(6.0))
-                            .bottom(px(6.0))
-                            .w(px(2.0))
-                            .rounded(px(1.0))
-                            .bg(theme::ACCENT),
-                    );
-                } else {
-                    row = row.hover(|s| s.bg(theme::PANEL));
-                }
-                section = section.child(
-                    row.child(status_indicator)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(theme::type_px(theme::size::CHROME, bump))
-                                        .font_weight(if active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if active { theme::INK } else { theme::BODY })
-                                        .child(title),
-                                )
-                                .child(
-                                    components::text(
-                                        theme::size::CHROME_SMALL + bump,
-                                        theme::MUTED,
-                                        summary,
-                                    )
-                                    .w_full()
-                                    .min_w_0()
-                                    .truncate(),
-                                ),
-                        )
-                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                            s.select_mission(id.clone(), cx);
-                        })),
-                );
-            }
-        }
-        projects_list = projects_list.child(section);
-    }
+    let projects_list = sidebar::render_projects_section(session, layout, shell_ui, in_drawer, cx);
 
     let routing_active = matches!(active_mgmt, Some(ManagementView::Routing(_)));
     let envs_active = matches!(active_mgmt, Some(ManagementView::Environments(_)));
@@ -2588,100 +2292,6 @@ fn render_account_avatar_button(
     avatar.into_any_element()
 }
 
-fn mission_is_running_only(session: &DesktopSession, mission_id: &str) -> bool {
-    session
-        .snapshot
-        .missions
-        .get(mission_id)
-        .and_then(|m| m.counts.as_ref())
-        .is_some_and(|counts| counts.needs_you == 0 && counts.running > 0)
-}
-
-fn mission_status_dot(session: &DesktopSession, mission_id: &str) -> theme::Token {
-    match session
-        .snapshot
-        .missions
-        .get(mission_id)
-        .and_then(|m| m.counts.as_ref())
-    {
-        Some(counts) if counts.needs_you > 0 => theme::NEEDS_YOU_DOT,
-        Some(counts) if counts.running > 0 => theme::RUNNING_DOT,
-        _ => theme::WAITING_DOT,
-    }
-}
-
-fn mission_is_active(session: &DesktopSession, mission_id: &str) -> bool {
-    session
-        .snapshot
-        .missions
-        .get(mission_id)
-        .and_then(|m| m.counts.as_ref())
-        .is_some_and(|c| c.running > 0 || c.needs_you > 0)
-}
-
-fn is_local_env(session: &DesktopSession, env_id: &str) -> bool {
-    env_id.is_empty() || env_id == session.snapshot.environment_id
-}
-
-fn route_kind_label(session: &DesktopSession, env_id: &str) -> &'static str {
-    match session
-        .snapshot
-        .preferred_route(env_id)
-        .and_then(|r| r.kind)
-        .and_then(|k| v1::ConnectionRouteKind::try_from(k).ok())
-    {
-        Some(v1::ConnectionRouteKind::Local) => "Local",
-        Some(v1::ConnectionRouteKind::Lan) => "LAN",
-        Some(v1::ConnectionRouteKind::Tailscale) => "Tailscale",
-        Some(v1::ConnectionRouteKind::Ssh) => "SSH",
-        Some(v1::ConnectionRouteKind::SelfHostedRelay) => "Sync",
-        Some(v1::ConnectionRouteKind::DirectPublic) => "Direct",
-        None if is_local_env(session, env_id) => "Local",
-        None => "Sync",
-    }
-}
-
-fn mission_status_summary(session: &DesktopSession, mission_id: &str, env_id: &str) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(counts) = session
-        .snapshot
-        .missions
-        .get(mission_id)
-        .and_then(|m| m.counts.as_ref())
-    {
-        if counts.running > 0 {
-            parts.push(format!("{} Running", counts.running));
-        }
-        if counts.waiting > 0 {
-            parts.push(format!("{} Waiting", counts.waiting));
-        }
-        if parts.len() < 2 && counts.needs_you > 0 {
-            parts.push(format!("{} Needs you", counts.needs_you));
-        }
-        if parts.is_empty() && counts.done > 0 {
-            parts.push(format!("{} Done", counts.done));
-        }
-    }
-    if !is_local_env(session, env_id) {
-        let route_label = route_kind_label(session, env_id);
-        if route_label != "Local" {
-            parts.push(route_label.to_owned());
-        }
-    }
-    if parts.is_empty() {
-        "Idle".to_owned()
-    } else {
-        parts.join(" · ")
-    }
-}
-
-fn project_monogram(name: &str) -> String {
-    name.chars()
-        .find(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase().to_string())
-        .unwrap_or_else(|| "P".to_owned())
-}
-
 fn render_folded_rail(
     session: &DesktopSession,
     layout: &LayoutRects,
@@ -2690,11 +2300,6 @@ fn render_folded_rail(
     let bump = layout.type_bump;
     let requests = session.snapshot.open_requests().len();
     let active_mgmt = session.active_management;
-    let active_project = session
-        .active_mission()
-        .map(|m| m.project_id.as_str())
-        .filter(|id| !id.is_empty());
-    let project_groups = grouped_projects(session, false);
 
     let mut rail = div()
         .flex()
@@ -2790,72 +2395,8 @@ fn render_folded_rail(
                     cx.listener(|s, _: &ClickEvent, _, cx| s.set_tab(PanelTab::NeedsYou, cx)),
                 ),
         )
-        .child(components::hairline_h().w(px(32.0)));
-
-    if project_groups.is_empty() {
-        rail = rail.child(
-            div()
-                .id("folded-new-project")
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(36.0))
-                .rounded(px(8.0))
-                .bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::CARD_EDGE)
-                .hover(|s| s.border_color(theme::HOVER_EDGE))
-                .cursor_pointer()
-                .child(components::icon("folder", 15.0, theme::ACCENT))
-                .tooltip(components::text_tooltip("New project"))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    onboarding::open_create_project_flow(s, cx);
-                })),
-        );
-    } else {
-        for group in project_groups {
-            let letter = project_monogram(&group.name);
-            let active = active_project == Some(group.id.as_str())
-                && active_mgmt.is_none()
-                && !session.settings_open;
-            let first_mission = group.missions.first().map(|(id, _)| id.clone());
-            let mut tile = div()
-                .id(SharedString::from(format!("folded-proj-{}", group.id)))
-                .relative()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(36.0))
-                .rounded(px(8.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(theme::type_px(theme::size::CHROME, bump))
-                .text_color(if active { theme::INK } else { theme::MUTED })
-                .cursor_pointer()
-                .tooltip(components::text_tooltip(group.name))
-                .child(letter);
-            if active {
-                tile = tile.bg(theme::PANEL).child(
-                    div()
-                        .absolute()
-                        .left(px(-12.0))
-                        .top(px(8.0))
-                        .w(px(2.0))
-                        .h(px(20.0))
-                        .rounded(px(1.0))
-                        .bg(theme::ACCENT),
-                );
-            } else {
-                tile = tile.hover(|s| s.bg(theme::PANEL).text_color(theme::BODY));
-            }
-            rail = rail.child(tile.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                if let Some(mission_id) = &first_mission {
-                    s.select_mission(mission_id.clone(), cx);
-                } else {
-                    s.open_new_thread_popover(cx);
-                }
-            })));
-        }
-    }
+        .child(components::hairline_h().w(px(32.0)))
+        .children(sidebar::render_folded_project_tiles(session, cx));
 
     let docs_active = matches!(active_mgmt, Some(ManagementView::Docs));
     let import_active = session.import_modal_open;
@@ -2928,143 +2469,8 @@ fn render_folded_rail(
     rail.into_any_element()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectGroup {
-    pub id: String,
-    pub name: String,
-    pub host: String,
-    pub env_id: String,
-    pub missions: Vec<(String, String)>,
-}
-
-fn project_label_from_id(project_id: &str) -> String {
-    let trimmed = project_id
-        .trim()
-        .strip_prefix("proj-")
-        .or_else(|| project_id.trim().strip_prefix("project-"))
-        .unwrap_or(project_id.trim());
-    if trimmed.is_empty() {
-        return "Workspace".to_owned();
-    }
-    trimmed
-        .split(['-', '_'])
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut chars = part.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn group_env_id(
-    session: &DesktopSession,
-    missions: &[(String, String)],
-    fallback_env: &str,
-) -> String {
-    missions
-        .first()
-        .and_then(|(id, _)| session.snapshot.missions.get(id))
-        .and_then(|m| m.r#ref.as_ref())
-        .map(|r| r.environment_id.as_str())
-        .filter(|id| !id.is_empty())
-        .or_else(|| (!fallback_env.is_empty()).then_some(fallback_env))
-        .unwrap_or(session.snapshot.environment_id.as_str())
-        .to_owned()
-}
-
-/// Groups real projects from live project records and non-archived missions without fixture literals.
 pub fn grouped_projects(session: &DesktopSession, active_only: bool) -> Vec<ProjectGroup> {
-    let mut project_names: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for project in session.all_projects() {
-        let Some(id) = project
-            .r#ref
-            .as_ref()
-            .map(|r| r.id.trim())
-            .filter(|id| !id.is_empty())
-        else {
-            continue;
-        };
-        let env = project
-            .r#ref
-            .as_ref()
-            .map(|r| r.environment_id.clone())
-            .unwrap_or_default();
-        let name = if project.name.trim().is_empty() {
-            project_label_from_id(id)
-        } else {
-            project.name.trim().to_owned()
-        };
-        project_names.insert(id.to_owned(), (name, env));
-    }
-
-    let mut missions_by_project: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for pid in project_names.keys() {
-        missions_by_project.entry(pid.clone()).or_default();
-    }
-
-    for (id, m) in session.snapshot.missions.iter() {
-        if m.archived {
-            continue;
-        }
-        if active_only && !mission_is_active(session, id) && id != &session.active_mission_id {
-            continue;
-        }
-        let pid = if m.project_id.trim().is_empty() {
-            "workspace".to_owned()
-        } else {
-            m.project_id.clone()
-        };
-        project_names
-            .entry(pid.clone())
-            .or_insert_with(|| (project_label_from_id(&pid), String::new()));
-        missions_by_project
-            .entry(pid)
-            .or_default()
-            .push((id.clone(), m.title.clone()));
-    }
-
-    let mut groups: Vec<ProjectGroup> = missions_by_project
-        .into_iter()
-        .filter(|(_, missions)| !active_only || !missions.is_empty())
-        .map(|(pid, mut missions)| {
-            missions.sort_by(|(a_id, a_title), (b_id, b_title)| {
-                (b_id == &session.active_mission_id)
-                    .cmp(&(a_id == &session.active_mission_id))
-                    .then_with(|| a_title.cmp(b_title))
-                    .then_with(|| a_id.cmp(b_id))
-            });
-            let (name, project_env) = project_names
-                .get(&pid)
-                .cloned()
-                .unwrap_or_else(|| (project_label_from_id(&pid), String::new()));
-            let env_id = group_env_id(session, &missions, &project_env);
-            let host = if is_local_env(session, &env_id) {
-                route_kind_label(session, &env_id).to_owned()
-            } else {
-                session
-                    .snapshot
-                    .environments
-                    .get(&env_id)
-                    .map(|e| e.name.clone())
-                    .filter(|n| !n.trim().is_empty())
-                    .unwrap_or_else(|| route_kind_label(session, &env_id).to_owned())
-            };
-            ProjectGroup {
-                id: pid,
-                name,
-                host,
-                env_id,
-                missions,
-            }
-        })
-        .collect();
-
-    groups.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-    groups
+    sidebar::grouped_projects(session, active_only).active
 }
 
 fn format_compact_tokens(tokens: u64) -> String {

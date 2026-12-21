@@ -2249,6 +2249,7 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
                 effort_key: None,
                 execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
             }),
+            target_folders: Vec::new(),
         })
         .await
         .expect("create mission")

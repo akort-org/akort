@@ -66,6 +66,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/0014_rowid_sentinel_legacy.sql"),
     ),
     (15, include_str!("../migrations/0015_remediation_v1.sql")),
+    (
+        16,
+        include_str!("../migrations/0016_project_settings_and_multirepo.sql"),
+    ),
 ];
 
 /// The newest schema version this binary ships; a database recording anything newer fails closed.
@@ -657,6 +661,7 @@ pub fn change_identity(change: &Change) -> (String, String) {
         Change::QuotaWindow(v) => (v1::QuotaWindow::KIND, ref_id(&v.r#ref)),
         Change::ConnectionRoute(v) => (v1::ConnectionRoute::KIND, ref_id(&v.r#ref)),
         Change::PullRequest(v) => (v1::PullRequest::KIND, ref_id(&v.r#ref)),
+        Change::Project(v) => (v1::Project::KIND, ref_id(&v.r#ref)),
         Change::Deleted(r) | Change::Invalidated(r) => return (r.kind.clone(), r.id.clone()),
     };
     (kind.to_owned(), id)

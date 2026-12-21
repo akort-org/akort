@@ -3121,6 +3121,7 @@ async fn live_ui_commands_execute_without_stubs() {
             worktree_policy: Some(v1::WorktreePolicy::IsolatedPerLane as i32),
             title: Some("Telemetry alerts".into()),
             initial_route: None,
+            target_folders: Vec::new(),
         })
         .await
         .unwrap();

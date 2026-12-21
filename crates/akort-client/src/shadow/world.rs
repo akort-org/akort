@@ -19,6 +19,7 @@ pub(crate) type FrameTx = mpsc::Sender<Result<v1::ServerFrame, ClientError>>;
 #[derive(Debug, Clone)]
 pub(crate) struct EventScope {
     pub collection: Collection,
+    pub project_id: Option<String>,
     pub mission_id: Option<String>,
     pub thread_id: Option<String>,
 }
@@ -34,6 +35,7 @@ pub(crate) struct Logged {
 pub(crate) struct SessionInterest {
     pub generation: u64,
     pub collection: Collection,
+    pub project_id: Option<String>,
     pub mission_id: Option<String>,
     pub thread_id: Option<String>,
     pub overflow_from: Option<u64>,
@@ -46,6 +48,11 @@ impl SessionInterest {
             Collection::All => true,
             other => other == scope.collection,
         };
+        let project = self
+            .project_id
+            .as_deref()
+            .filter(|want| !want.is_empty())
+            .is_none_or(|want| scope.project_id.as_deref() == Some(want));
         let mission = match (&self.mission_id, &scope.mission_id) {
             (Some(want), Some(have)) => want == have,
             _ => true,
@@ -54,7 +61,7 @@ impl SessionInterest {
             (Some(want), Some(have)) => want == have,
             _ => true,
         };
-        collection && mission && thread
+        collection && project && mission && thread
     }
 }
 
@@ -362,6 +369,19 @@ impl World {
         format!("{prefix}-{:06}", self.seq)
     }
 
+    pub fn next_project_id(&mut self) -> String {
+        let limit = self.projects.len().saturating_add(1);
+        for _ in 0..limit {
+            let id = self.next_id("project");
+            if !self.projects.contains_key(&id) {
+                return id;
+            }
+        }
+        unreachable!(
+            "strictly increasing sequence must find a free project id within projects.len() + 1"
+        )
+    }
+
     pub fn cursor(&self, cursor: u64) -> v1::Cursor {
         v1::Cursor {
             environment_id: self.env_id.clone(),
@@ -596,55 +616,201 @@ impl World {
             .map(|a| a.mission_id.clone())
     }
 
+    pub(crate) fn mission_project(&self, mission_id: &str) -> Option<String> {
+        self.missions
+            .get(mission_id)
+            .map(|m| m.mission.project_id.clone())
+            .filter(|id| !id.is_empty())
+    }
+
+    pub(crate) fn node_mission(&self, node_id: &str) -> Option<String> {
+        self.nodes.get(node_id).map(|n| n.mission_id.clone())
+    }
+
     fn scope_of(&self, change: &Change) -> EventScope {
-        let (collection, mission_id, thread_id) = match change {
+        let non_empty = |value: &str| (!value.is_empty()).then(|| value.to_owned());
+        let (collection, project_id, mission_id, thread_id) = match change {
+            Change::Project(project) => (
+                Collection::Projects,
+                non_empty(ref_id(&project.r#ref)),
+                None,
+                None,
+            ),
             Change::Agent(agent) => (
                 Collection::Agents,
+                None,
                 self.agent_mission(ref_id(&agent.r#ref)),
                 Some(agent.thread_id.clone()),
             ),
             Change::Mission(mission) => (
                 Collection::Missions,
+                non_empty(&mission.project_id),
                 Some(ref_id(&mission.r#ref).to_owned()),
                 None,
             ),
-            Change::Wave(wave) => (Collection::Waves, self.agent_mission(&wave.parent_id), None),
+            Change::Wave(wave) => (
+                Collection::Waves,
+                None,
+                self.agent_mission(&wave.parent_id),
+                None,
+            ),
             Change::QueueItem(item) => (
                 Collection::Queue,
+                None,
                 self.thread_mission(&item.thread_id),
                 Some(item.thread_id.clone()),
             ),
             Change::TranscriptItem(item) => (
                 Collection::Transcript,
+                None,
                 self.thread_mission(&item.thread_id),
                 Some(item.thread_id.clone()),
             ),
             Change::OwnerRequest(request) => (
                 Collection::Requests,
+                None,
                 self.agent_mission(&request.source_id),
                 None,
             ),
-            Change::PlanNode(_) | Change::Finding(_) | Change::Edge(_) => {
-                (Collection::Plan, None, None)
-            }
-            Change::Pin(_)
-            | Change::Account(_)
-            | Change::RouteEvent(_)
-            | Change::QuotaWindow(_) => (Collection::Routing, None, None),
+            Change::PlanNode(node) => (Collection::Plan, None, self.node_mission(&node.id), None),
+            Change::Finding(finding) => (
+                Collection::Plan,
+                None,
+                self.node_mission(&finding.lane_id),
+                None,
+            ),
+            Change::Edge(edge) => (
+                Collection::Plan,
+                None,
+                self.node_mission(&edge.dependent_id)
+                    .or_else(|| self.node_mission(&edge.prerequisite_id)),
+                None,
+            ),
+            Change::Pin(pin) => (
+                Collection::Routing,
+                None,
+                self.agent_mission(&pin.agent_id),
+                None,
+            ),
+            Change::RouteEvent(route) => (
+                Collection::Routing,
+                None,
+                self.agent_mission(&route.agent_id),
+                None,
+            ),
+            Change::Account(_) | Change::QuotaWindow(_) => (Collection::Routing, None, None, None),
             Change::Environment(_) | Change::ConnectionRoute(_) => {
-                (Collection::Environments, None, None)
+                (Collection::Environments, None, None, None)
             }
-            Change::PullRequest(_) => (Collection::Prs, None, None),
-            Change::Receipt(_) => (Collection::Receipts, None, None),
-            Change::RecoveryBatch(_) | Change::RecoveryLead(_) => {
-                (Collection::Recovery, None, None)
+            Change::PullRequest(pr) => (
+                Collection::Prs,
+                None,
+                (!pr.lane_id.is_empty())
+                    .then(|| self.node_mission(&pr.lane_id))
+                    .flatten(),
+                None,
+            ),
+            Change::Receipt(receipt) => {
+                let target = receipt.target.as_ref();
+                let pick = |f: fn(&v1::Target) -> &Option<String>| {
+                    target.and_then(|t| f(t).as_deref()).and_then(non_empty)
+                };
+                (
+                    Collection::Receipts,
+                    pick(|t| &t.project_id),
+                    pick(|t| &t.mission_id),
+                    pick(|t| &t.thread_id),
+                )
             }
+            Change::RecoveryBatch(_) => (Collection::Recovery, None, None, None),
+            Change::RecoveryLead(lead) => (
+                Collection::Recovery,
+                None,
+                self.agent_mission(&lead.lead_id),
+                None,
+            ),
             Change::Deleted(r) | Change::Invalidated(r) => {
-                (collection_of_kind(&r.kind), None, None)
+                let (proj, miss, thread) = match r.kind.as_str() {
+                    "project" | "projects" => (non_empty(&r.id), None, None),
+                    "mission" | "missions" => (self.mission_project(&r.id), non_empty(&r.id), None),
+                    "agent" | "agents" => (
+                        None,
+                        self.agent_mission(&r.id),
+                        self.agents.get(&r.id).map(|a| a.agent.thread_id.clone()),
+                    ),
+                    "plan_node" | "plan_nodes" => (None, self.node_mission(&r.id), None),
+                    "todo" | "todos" => (
+                        None,
+                        self.todos
+                            .get(&r.id)
+                            .and_then(|t| self.agent_mission(&t.agent_id)),
+                        None,
+                    ),
+                    "review_thread" | "review_threads" => (
+                        None,
+                        self.threads
+                            .get(&r.id)
+                            .and_then(|t| self.prs.get(&t.pr_id))
+                            .filter(|pr| !pr.lane_id.is_empty())
+                            .and_then(|pr| self.node_mission(&pr.lane_id)),
+                        None,
+                    ),
+                    "wave" | "waves" => (
+                        None,
+                        self.waves
+                            .get(&r.id)
+                            .and_then(|w| self.agent_mission(&w.parent_id)),
+                        None,
+                    ),
+                    "queue_item" | "queue" => (
+                        None,
+                        self.queue
+                            .get(&r.id)
+                            .and_then(|q| self.thread_mission(&q.thread_id)),
+                        self.queue.get(&r.id).map(|q| q.thread_id.clone()),
+                    ),
+                    "transcript_item" | "transcript" => (
+                        None,
+                        self.transcript
+                            .get(&r.id)
+                            .and_then(|t| self.thread_mission(&t.thread_id)),
+                        self.transcript.get(&r.id).map(|t| t.thread_id.clone()),
+                    ),
+                    "owner_request" | "requests" => (
+                        None,
+                        self.requests
+                            .get(&r.id)
+                            .and_then(|req| self.agent_mission(&req.source_id)),
+                        None,
+                    ),
+                    "finding" | "findings" => (
+                        None,
+                        self.findings
+                            .get(&r.id)
+                            .and_then(|f| self.node_mission(&f.lane_id)),
+                        None,
+                    ),
+                    "pull_request" | "prs" => (
+                        None,
+                        self.prs
+                            .get(&r.id)
+                            .filter(|pr| !pr.lane_id.is_empty())
+                            .and_then(|pr| self.node_mission(&pr.lane_id)),
+                        None,
+                    ),
+                    _ => (None, None, None),
+                };
+                (collection_of_kind(&r.kind), proj, miss, thread)
             }
         };
+        let project_id = project_id.or_else(|| {
+            mission_id
+                .as_deref()
+                .and_then(|mission_id| self.mission_project(mission_id))
+        });
         EventScope {
             collection,
+            project_id,
             mission_id,
             thread_id,
         }
@@ -771,6 +937,7 @@ impl World {
         let interest = SessionInterest {
             generation: request.generation,
             collection,
+            project_id: target.project_id.clone(),
             mission_id: target.mission_id.clone(),
             thread_id: target.thread_id.clone(),
             overflow_from: None,
@@ -1031,6 +1198,7 @@ pub(crate) fn frame_gap(
 
 pub(crate) fn collection_of_kind(kind: &str) -> Collection {
     match kind {
+        "project" | "projects" => Collection::Projects,
         "agent" => Collection::Agents,
         "mission" => Collection::Missions,
         "wave" => Collection::Waves,

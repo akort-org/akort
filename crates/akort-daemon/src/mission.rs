@@ -527,19 +527,44 @@ pub(crate) fn create_project(tx: &mut Tx, request: &v1::CreateProjectRequest) ->
     if workspace.id.is_empty() || workspace.kind == crate::docs::REPO_BINDING_KIND {
         return Err(invalid());
     }
-    let id = tx.next_id("project");
+    let id = crate::projects::next_project_id(tx);
     let project = v1::Project {
         r#ref: Some(tx.make_ref("projects", &id, 1)),
         name: workspace.id.clone(),
         workspace_ref: Some(workspace),
         created_at: Some(ts(tx.now)),
+        settings: None,
     };
     let result = project.r#ref.clone();
     tx.put(project);
     Ok(Accepted::completed(1, result))
 }
 
+pub(crate) async fn admit_create_mission(
+    daemon: &crate::daemon::AkortDaemon,
+    _actor: &crate::daemon::Actor,
+    _request: &v1::CreateMissionRequest,
+) -> Option<std::sync::Arc<crate::harness::workspace::WorkspaceResolver>> {
+    daemon.workspaces().cloned()
+}
+
+pub(crate) fn create_mission_admitted(
+    tx: &mut Tx,
+    request: &v1::CreateMissionRequest,
+    workspaces: Option<std::sync::Arc<crate::harness::workspace::WorkspaceResolver>>,
+) -> Decision {
+    create_mission_with_workspaces(tx, request, workspaces.as_deref())
+}
+
 pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) -> Decision {
+    create_mission_with_workspaces(tx, request, None)
+}
+
+fn create_mission_with_workspaces(
+    tx: &mut Tx,
+    request: &v1::CreateMissionRequest,
+    workspaces: Option<&crate::harness::workspace::WorkspaceResolver>,
+) -> Decision {
     let target = target(&request.meta)?;
     let project_id = required(target.project_id.as_ref())?;
     let goal = request.goal.trim();
@@ -555,8 +580,27 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
     let runtime_mode: v1::RuntimeMode = enum_field("runtime_mode", request.runtime_mode)?;
     let _: v1::InteractionMode = enum_field("interaction_mode", request.interaction_mode)?;
     let _: v1::WorktreePolicy = enum_field("worktree_policy", request.worktree_policy)?;
-    if tx.get::<v1::Project>(&project_id).is_none() {
-        return Err(not_found());
+    let project = tx
+        .get::<v1::Project>(&project_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    akort_proto::validate_target_folders(&request.target_folders).map_err(|_| invalid())?;
+    let target_folders: Vec<String> = request
+        .target_folders
+        .iter()
+        .map(|folder| akort_proto::normalize_folder_path(folder))
+        .collect();
+    if !target_folders.is_empty() {
+        let allowed: std::collections::HashSet<String> =
+            crate::projects::eligible_project_folders(tx.sql(), workspaces, &project)
+                .into_iter()
+                .collect();
+        if target_folders
+            .iter()
+            .any(|folder| !allowed.contains(folder))
+        {
+            return Err(invalid());
+        }
     }
     let stages = request
         .stages_ref
@@ -573,6 +617,38 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
     } else {
         AgentState::Running
     };
+    let env = tx.env.to_owned();
+    let mut counts = v1::AgentCounts::default();
+    match initial_state {
+        AgentState::Running => counts.running = 1,
+        AgentState::Waiting => counts.waiting = 1,
+        _ => {}
+    }
+    tx.internal().missions.insert(
+        mission_id.clone(),
+        MissionMeta {
+            owner_epoch: 1,
+            owner_environment_id: env,
+            checkpoint: None,
+            runtime_mode: Some(runtime_mode as i32),
+            target_folders: target_folders.clone(),
+        },
+    );
+    let mission = v1::Mission {
+        r#ref: Some(tx.make_ref("missions", &mission_id, 1)),
+        project_id,
+        root_id: root_id.clone(),
+        title,
+        stage_ref: Some(stages.clone()),
+        pause_phase: Some(v1::PausePhase::Live as i32),
+        counts: Some(counts),
+        request_count: 0,
+        target_folders,
+        ..Default::default()
+    };
+    let result = mission.r#ref.clone();
+    // Insert the mission before its child agent and transcript so event_scope resolves project_id on them.
+    tx.put(mission);
     let root = v1::Agent {
         r#ref: Some(tx.make_ref("agents", &root_id, 1)),
         parent_id: None,
@@ -580,15 +656,14 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
         title: "Coordinator".to_owned(),
         role_key: "coordinator".to_owned(),
         state: Some(initial_state as i32),
-        stage_ref: Some(stages.clone()),
+        stage_ref: Some(stages),
         execution_environment_id: tx.env.to_owned(),
         ..Default::default()
     };
-    let env = tx.env.to_owned();
     tx.internal().agents.insert(
         root_id.clone(),
         AgentMeta {
-            mission_id: mission_id.clone(),
+            mission_id,
             turn_id: root_turn_id.clone(),
             turn_settled: true,
             ..Default::default()
@@ -617,29 +692,6 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
     if let Some(route) = &request.initial_route {
         scheduler::pin_initial_route(tx, &root_id, route)?;
     }
-    tx.internal().missions.insert(
-        mission_id.clone(),
-        MissionMeta {
-            owner_epoch: 1,
-            owner_environment_id: env,
-            checkpoint: None,
-            runtime_mode: Some(runtime_mode as i32),
-        },
-    );
-    let counts = tx.state().agent_counts(&mission_id);
-    let mission = v1::Mission {
-        r#ref: Some(tx.make_ref("missions", &mission_id, 1)),
-        project_id,
-        root_id,
-        title,
-        stage_ref: Some(stages),
-        pause_phase: Some(v1::PausePhase::Live as i32),
-        counts: Some(counts),
-        request_count: 0,
-        ..Default::default()
-    };
-    let result = mission.r#ref.clone();
-    tx.put(mission);
     Ok(Accepted::completed(1, result))
 }
 

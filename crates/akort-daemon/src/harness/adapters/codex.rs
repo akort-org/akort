@@ -40,6 +40,7 @@ use crate::harness::pool::{
     TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
     codex_disabled_features, in_process_launch, terminate_verified,
 };
+use crate::harness::workspace::{ENV_FOLDERS_MANIFEST, launch_folder_env};
 use crate::harness::{ProviderSignal, QuotaWindowKind};
 use crate::mcp::advisories::{CallUsage, CommandSample, SampleSession, UsageSample};
 use crate::process::{Liveness, ProcessHost, ProcfsHost};
@@ -218,6 +219,7 @@ struct HostContext {
     worktree: PathBuf,
     mcp_sock: Option<PathBuf>,
     bearer: Option<Zeroizing<String>>,
+    folder_env: BTreeMap<String, String>,
 }
 
 /// The daemon state dir owning `$STATE_DIR/accounts`: production roots `codex` state at `state_dir/codex`.
@@ -1416,6 +1418,7 @@ impl CodexLauncher {
                 .map(|bearer| bearer.trim())
                 .filter(|bearer| !bearer.is_empty())
                 .map(|bearer| Zeroizing::new(bearer.to_owned())),
+            folder_env: launch_folder_env(&spec.env),
         })
     }
 
@@ -1506,8 +1509,11 @@ impl CodexLauncher {
                 sandbox = sandbox.with_allowed_ro_path(program);
             }
         }
-        for (name, value) in &config.env {
+        for (name, value) in config.env.iter().chain(&context.folder_env) {
             if name != ENV_AGENT_TOKEN && name != ENV_CODEX_HOME {
+                if name == ENV_FOLDERS_MANIFEST {
+                    sandbox = sandbox.with_ro_state_file(value.clone());
+                }
                 sandbox = sandbox.with_extra_env(name.clone(), value.clone());
             }
         }
@@ -5584,5 +5590,44 @@ mod tests {
             assert_eq!(ro["features.apply_patch_freeform"], false, "{role:?}");
             assert_eq!(ro["mcp_servers.akort.command"], "/opt/akort-mcp-bridge");
         }
+    }
+
+    #[test]
+    fn sandbox_grants_ro_state_file_for_folders_manifest() {
+        let dir = crate::harness::session_store::test_support::TempDir::new("codex-manifest");
+        let state_dir = dir.0.join("state");
+        let worktree = dir.0.join("wt");
+        let socket_dir = dir.0.join("sock");
+        let codex_home = dir.0.join("codex-home");
+        for p in [&state_dir, &worktree, &socket_dir, &codex_home] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let manifest = state_dir.join("launch_context/folders-a1.json");
+        let launcher = CodexLauncher::new(
+            CodexConfig {
+                state_dir: state_dir.join("codex"),
+                ..CodexConfig::default()
+            },
+            Arc::new(ProcfsHost),
+        );
+        let key = crate::harness::session_store::test_support::key("a1", "codex", "acct");
+        let env = BTreeMap::from([(
+            ENV_FOLDERS_MANIFEST.to_owned(),
+            manifest.to_string_lossy().into_owned(),
+        )]);
+        let ctx = launcher
+            .host_context(&key, &worktree_spec(&worktree, env))
+            .unwrap();
+        let sandbox = launcher
+            .sandbox(&ctx, &state_dir, &socket_dir, &codex_home)
+            .unwrap();
+        assert_eq!(sandbox.ro_state_files, vec![manifest.clone()]);
+        assert_eq!(
+            sandbox
+                .extra_env
+                .get(ENV_FOLDERS_MANIFEST)
+                .map(String::as_str),
+            Some(manifest.to_string_lossy().as_ref())
+        );
     }
 }

@@ -440,6 +440,7 @@ fn fresh_empty_shell_auto_enters_create_project_onboarding_and_surfaces_real_pro
             name: "Acme Core".to_owned(),
             workspace_ref: None,
             created_at: None,
+            settings: None,
         });
         cx.notify();
     });
@@ -816,6 +817,7 @@ fn f972_async_projects_load_with_existing_project_never_traps_dense_user_in_onbo
         name: "Acme".to_owned(),
         workspace_ref: None,
         created_at: None,
+        settings: None,
     };
     let (rt, session, _root, vcx) = open_unloaded_root_with_projects(cx, vec![real_project]);
 

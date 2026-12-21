@@ -185,6 +185,7 @@ dependencies = [
  "prost-types",
  "rand 0.9.5",
  "rcgen",
+ "rustix",
  "rustls",
  "serde_json",
  "sha2 0.11.3",

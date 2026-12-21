@@ -5,6 +5,7 @@ mod commands;
 mod faults;
 mod lists;
 mod mesh;
+mod projects;
 mod recovery;
 mod routing;
 mod search;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use prost::Message;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -67,9 +68,12 @@ fn current_caller_device_id() -> String {
     })
 }
 
+type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
 pub(crate) struct Shared {
     pub(crate) world: Mutex<World>,
     pub(crate) mesh: mesh::MeshHost,
+    pub(crate) project_list_gate: Mutex<Option<Gate>>,
 }
 
 /// Validated command context handed to a handler under the single simulated writer.
@@ -163,6 +167,7 @@ impl ShadowBackend {
         let shared = Arc::new(Shared {
             world: Mutex::new(world),
             mesh: mesh::MeshHost::new(),
+            project_list_gate: Mutex::new(None),
         });
         (
             Self {
@@ -233,6 +238,61 @@ impl ShadowControls {
     /// The mission's recorded pause checkpoint, if the tree is currently paused.
     pub fn mission_checkpoint(&self, mission_id: &str) -> Option<v1::Ref> {
         self.shared.world.lock().mission_checkpoint(mission_id)
+    }
+
+    /// Removes a project without emitting a delta to simulate server-side deletion across a replay gap.
+    pub fn remove_project_silently(&self, project_id: &str) -> bool {
+        self.shared
+            .world
+            .lock()
+            .projects
+            .remove(project_id)
+            .is_some()
+    }
+
+    /// Deletes a project and emits a live `Change::Deleted` delta, simulating a server-side deletion.
+    pub fn delete_project(&self, project_id: &str) -> bool {
+        let mut w = self.shared.world.lock();
+        let Some(removed) = w.projects.remove(project_id) else {
+            return false;
+        };
+        let rev = world::ref_rev(&removed.r#ref) + 1;
+        let r = w.r("projects", project_id, rev);
+        w.emit(Change::Deleted(r));
+        true
+    }
+
+    /// Emits a `Change::Project` delta without mutating the snapshot table, for testing `keep_newer` and buffered deltas.
+    pub fn emit_project_delta(&self, project: v1::Project) {
+        self.shared.world.lock().emit(Change::Project(project));
+    }
+
+    /// Sends a `GapFrame` to every live session holding `interest_id` and advances `log_floor` past `head`.
+    pub fn emit_gap(&self, interest_id: &str, reason: &str) {
+        let mut w = self.shared.world.lock();
+        let from = w.head;
+        w.head += 1;
+        w.log_floor = w.head;
+        let to = w.head;
+        for session in &w.sessions {
+            if let Some(interest) = session.interests.get(interest_id) {
+                let _ = session.tx.try_send(Ok(world::frame_gap(
+                    interest_id,
+                    interest.generation,
+                    from,
+                    to,
+                    reason,
+                )));
+            }
+        }
+    }
+
+    /// Pauses the next `list_project_records` call until the returned sender fires, notifying on entry.
+    pub fn pause_next_project_list(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.shared.project_list_gate.lock() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
     }
 
     /// Records destination acceptance of a prepared transfer so `HandoffMission` can retire the source.
@@ -491,6 +551,30 @@ impl Shared {
         })
     }
 
+    pub(crate) fn require_owner(&self, method: &'static str) -> Result<(), ClientError> {
+        let caller = current_caller_device_id();
+        let is_owner = !self.mesh.is_paired(&caller)
+            && matches!(
+                caller.as_str(),
+                crate::grpc::DEFAULT_DESKTOP_DEVICE_ID | "device-desktop"
+            );
+        if is_owner {
+            Ok(())
+        } else {
+            Err(ClientError::Unauthorized(format!(
+                "paired device is not authorized for owner-only command {method}"
+            )))
+        }
+    }
+
+    async fn wait_project_list_gate(&self) {
+        let gate = self.project_list_gate.lock().take();
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
+    }
+
     fn open_session(self: &Arc<Self>, outbound: ReceiverStream<v1::ClientFrame>) -> Inbound {
         let (tx, rx) = mpsc::channel(SESSION_CAPACITY);
         let session_id = {
@@ -536,7 +620,11 @@ macro_rules! impl_shadow_extended_methods {
                 let shared = self.shared.clone();
                 let caller_device_id = self.caller_device_id.clone();
                 Box::pin(async move {
-                    with_caller_device(&caller_device_id, || shared.$method(request))
+                    let response = with_caller_device(&caller_device_id, || shared.$method(request));
+                    if stringify!($method) == "list_project_records" {
+                        shared.wait_project_list_gate().await;
+                    }
+                    response
                 })
             }
         )*)*

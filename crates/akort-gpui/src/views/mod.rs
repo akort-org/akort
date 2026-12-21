@@ -13,11 +13,13 @@ pub mod onboarding;
 pub mod overlays;
 pub mod plan;
 pub mod popout;
+pub mod project_settings;
 pub mod prs;
 pub mod routing;
 pub mod settings;
 pub mod shell;
 pub mod shortcuts;
+pub mod sidebar;
 pub mod tree;
 
 use gpui::{

@@ -68,6 +68,7 @@ pub enum DismissTarget {
     ContextMenu,
     AccountPopover,
     NewThreadPopover,
+    ProjectSettings,
     RoutePicker,
     CommandPalette,
     ShellDropdown,
@@ -86,6 +87,7 @@ pub struct DismissState {
     pub context_menu_open: bool,
     pub account_popover_open: bool,
     pub new_thread_popover_open: bool,
+    pub project_settings_open: bool,
     pub route_picker_open: bool,
     pub command_palette_open: bool,
     pub shell_dropdown_open: bool,
@@ -106,6 +108,8 @@ pub fn resolve_dismiss_state(state: &DismissState) -> Option<DismissTarget> {
         Some(DismissTarget::AccountPopover)
     } else if state.new_thread_popover_open {
         Some(DismissTarget::NewThreadPopover)
+    } else if state.project_settings_open {
+        Some(DismissTarget::ProjectSettings)
     } else if state.route_picker_open {
         Some(DismissTarget::RoutePicker)
     } else if state.command_palette_open {
@@ -245,11 +249,12 @@ mod tests {
     }
 
     #[test]
-    fn escape_precedence_unwinds_all_fourteen_layers_in_order() {
+    fn escape_precedence_unwinds_all_fifteen_layers_in_order() {
         let mut state = DismissState {
             context_menu_open: true,
             account_popover_open: true,
             new_thread_popover_open: true,
+            project_settings_open: true,
             route_picker_open: true,
             command_palette_open: true,
             shell_dropdown_open: true,
@@ -270,6 +275,7 @@ mod tests {
                 DismissTarget::ContextMenu => state.context_menu_open = false,
                 DismissTarget::AccountPopover => state.account_popover_open = false,
                 DismissTarget::NewThreadPopover => state.new_thread_popover_open = false,
+                DismissTarget::ProjectSettings => state.project_settings_open = false,
                 DismissTarget::RoutePicker => state.route_picker_open = false,
                 DismissTarget::CommandPalette => state.command_palette_open = false,
                 DismissTarget::ShellDropdown => state.shell_dropdown_open = false,
@@ -290,6 +296,7 @@ mod tests {
                 DismissTarget::ContextMenu,
                 DismissTarget::AccountPopover,
                 DismissTarget::NewThreadPopover,
+                DismissTarget::ProjectSettings,
                 DismissTarget::RoutePicker,
                 DismissTarget::CommandPalette,
                 DismissTarget::ShellDropdown,

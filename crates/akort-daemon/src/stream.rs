@@ -241,6 +241,8 @@ pub struct EventScope {
     /// Every entity an entity-targeted interest may name to receive this event (owners, ancestors).
     #[prost(string, repeated, tag = "4")]
     pub entities: Vec<String>,
+    #[prost(string, optional, tag = "5")]
+    pub project_id: Option<String>,
 }
 
 fn agent_mission(state: &DaemonState, agent_id: &str) -> Option<String> {
@@ -249,6 +251,15 @@ fn agent_mission(state: &DaemonState, agent_id: &str) -> Option<String> {
         .agents
         .get(agent_id)
         .map(|meta| meta.mission_id.clone())
+}
+
+fn mission_project(state: &DaemonState, mission_id: &str) -> Option<String> {
+    state
+        .tables
+        .missions
+        .get(mission_id)
+        .map(|mission| mission.project_id.clone())
+        .filter(|project_id| !project_id.is_empty())
 }
 
 fn node_mission(state: &DaemonState, node_id: &str) -> Option<String> {
@@ -298,6 +309,7 @@ pub fn receipt_scope(receipt: &v1::Receipt) -> EventScope {
         thread_id: field(|t| &t.thread_id),
         node_id: field(|t| &t.node_id),
         entities,
+        project_id: field(|t| &t.project_id),
     }
 }
 
@@ -317,7 +329,13 @@ pub(crate) fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
         }
         Change::Mission(mission) => {
             scope.mission_id = Some(id);
+            if !mission.project_id.is_empty() {
+                scope.project_id = Some(mission.project_id.clone());
+            }
             scope.entities.push(mission.root_id.clone());
+        }
+        Change::Project(_) => {
+            scope.project_id = Some(id);
         }
         Change::Wave(wave) => {
             scope.mission_id = agent_mission(state, &wave.parent_id);
@@ -372,14 +390,26 @@ pub(crate) fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
             }
         }
         Change::Account(_) | Change::Environment(_) | Change::RecoveryBatch(_) => {}
-        Change::Receipt(receipt) => return receipt_scope(receipt),
+        Change::Receipt(receipt) => {
+            let mut scope = receipt_scope(receipt);
+            if scope.project_id.is_none()
+                && let Some(mission_id) = scope.mission_id.as_deref()
+            {
+                scope.project_id = mission_project(state, mission_id);
+            }
+            return scope;
+        }
         Change::RecoveryLead(lead) => {
             scope.mission_id = agent_mission(state, &lead.lead_id);
             scope.entities.push(lead.lead_id.clone());
             scope.entities.push(lead.recovery_id.clone());
         }
         Change::Deleted(r) | Change::Invalidated(r) => match kind.as_str() {
-            "missions" => scope.mission_id = Some(r.id.clone()),
+            "project" | "projects" => scope.project_id = Some(r.id.clone()),
+            "missions" => {
+                scope.mission_id = Some(r.id.clone());
+                scope.project_id = mission_project(state, &r.id);
+            }
             "agents" => {
                 scope.mission_id = agent_mission(state, &r.id);
                 scope.thread_id = state
@@ -399,10 +429,21 @@ pub(crate) fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
             "review_threads" => {
                 if let Some(thread) = state.get::<v1::ReviewThread>(&r.id) {
                     scope.entities.push(thread.pr_id.clone());
+                    if let Some(pr) = state.get::<v1::PullRequest>(&thread.pr_id)
+                        && !pr.lane_id.is_empty()
+                    {
+                        scope.mission_id = node_mission(state, &pr.lane_id);
+                        scope.node_id = Some(pr.lane_id.clone());
+                    }
                 }
             }
             _ => {}
         },
+    }
+    if scope.project_id.is_none()
+        && let Some(mission_id) = scope.mission_id.as_deref()
+    {
+        scope.project_id = mission_project(state, mission_id);
     }
     scope.entities.retain(|entity| !entity.is_empty());
     scope.entities.dedup();
@@ -417,7 +458,8 @@ fn target_matches(scope: &EventScope, target: &v1::Target) -> bool {
     let wants = |want: &Option<String>, have: &Option<String>| {
         non_empty(want).is_none_or(|want| have.as_deref() == Some(want))
     };
-    wants(&target.mission_id, &scope.mission_id)
+    wants(&target.project_id, &scope.project_id)
+        && wants(&target.mission_id, &scope.mission_id)
         && wants(&target.thread_id, &scope.thread_id)
         && wants(&target.node_id, &scope.node_id)
         && non_empty(&target.entity_id)
@@ -438,7 +480,7 @@ pub fn matches(
     if !collection_matches(collection, &kind) {
         return false;
     }
-    if !filter.is_empty() && !id.starts_with(filter) {
+    if !filter.is_empty() && !id.contains(filter) {
         return false;
     }
     target.is_none_or(|t| target_matches(scope, t))

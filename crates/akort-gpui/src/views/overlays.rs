@@ -10,7 +10,9 @@ use gpui::{
 };
 
 use crate::components;
+use crate::favicon_cache::{FaviconCache, favicon_cache_key};
 use crate::layout::{LayoutRects, Rect};
+use crate::project_icon::{project_wants_favicon, render_project_icon};
 use crate::session::{
     AgentAction, DesktopSession, DetailsSubView, ManagementView, OperationalStopKind, PanelTab,
     RoutingTab, operational_stop_kind,
@@ -22,9 +24,15 @@ use crate::views::placed;
 use crate::views::shortcuts::{chord, shift_chord};
 
 mod account_popover;
+mod folder_picker;
 mod new_thread;
 mod route_picker;
 mod toasts;
+
+pub use new_thread::{
+    ProjectChoice, available_projects, new_thread_error, selected_new_thread_folders,
+    selected_new_thread_project_id, submit_new_thread, toggle_new_thread_folder,
+};
 
 pub const PALETTE_W: f32 = 640.0;
 pub const PALETTE_MAX_H: f32 = 480.0;
@@ -104,7 +112,7 @@ pub(super) fn auto_focus_hook(
     .size(px(0.0))
 }
 
-pub(super) fn project_display_name(project_id: &str) -> String {
+pub(crate) fn project_display_name(project_id: &str) -> String {
     let trimmed = project_id
         .trim()
         .strip_prefix("proj-")
@@ -279,6 +287,7 @@ pub fn render_overlays_for_window(
         sync_palette_lifecycle(session, cx);
         new_thread::sync_new_thread_lifecycle(session, cx);
         route_picker::sync_route_picker_lifecycle(session, cx);
+        crate::views::project_settings::sync_project_settings_lifecycle(session, cx);
         let account_open_gen = sync_account_popover_lifecycle(session, cx);
 
         if let Some(banner) = session
@@ -340,6 +349,13 @@ pub fn render_overlays_for_window(
                 account_open_gen,
                 cx,
             ));
+        }
+
+        if session.project_settings_project_id.is_some() {
+            any = true;
+            layers = layers.child(
+                crate::views::project_settings::render_project_settings_modal(session, layout, cx),
+            );
         }
 
         if !session.toasts.is_empty() {
@@ -793,6 +809,8 @@ enum PaletteAction {
     OpenNeedsYou,
     OpenRoutingRegistry,
     OpenNewThread,
+    OpenNewThreadForProject(String),
+    OpenProjectSettings(String),
     OpenCreateProject,
     OpenDocs,
     OpenImportModal,
@@ -803,10 +821,18 @@ enum PaletteAction {
     TogglePauseTree,
 }
 
+struct PaletteProjectIcon {
+    id: String,
+    name: String,
+    settings: Option<v1::ProjectSettings>,
+    revision: u64,
+}
+
 struct PaletteEntry {
     id: String,
     icon: &'static str,
     icon_color: theme::Token,
+    project_icon: Option<PaletteProjectIcon>,
     title: String,
     status: Option<AgentState>,
     shortcut: Option<SharedString>,
@@ -1156,6 +1182,7 @@ fn build_palette_sections(
                 id: format!("palette-thread-{id}"),
                 icon: "layers",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: thread.title.clone(),
                 status: None,
                 shortcut: None,
@@ -1192,6 +1219,7 @@ fn build_palette_sections(
                 id: format!("palette-needs-{req_id}"),
                 icon: "inbox",
                 icon_color: AgentState::NeedsYou.color(),
+                project_icon: None,
                 title,
                 status: Some(AgentState::NeedsYou),
                 shortcut: None,
@@ -1238,6 +1266,7 @@ fn build_palette_sections(
                 id: format!("palette-agent-{id}"),
                 icon: theme::role_icon_name(&agent.role_key),
                 icon_color: theme::BODY,
+                project_icon: None,
                 title: agent.title.clone(),
                 status: Some(state),
                 shortcut: None,
@@ -1275,6 +1304,7 @@ fn build_palette_sections(
                 id: format!("palette-pr-{id}"),
                 icon: "git-pull-request",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: label,
                 status: None,
                 shortcut: None,
@@ -1303,6 +1333,7 @@ fn build_palette_sections(
                 id: format!("palette-harness-{id}"),
                 icon: "cpu",
                 icon_color: theme::MUTED,
+                project_icon: None,
                 title: label,
                 status: None,
                 shortcut: None,
@@ -1315,33 +1346,47 @@ fn build_palette_sections(
     }
 
     if scope.is_none() && !needle_lower.is_empty() {
+        let mut matched_projects: Vec<(bool, String, String, u64, v1::Project)> = session
+            .all_projects()
+            .into_iter()
+            .filter_map(|project| {
+                let r = project.r#ref.as_ref()?;
+                let pid = r.id.trim().to_owned();
+                if pid.is_empty() {
+                    return None;
+                }
+                let title = if project.name.trim().is_empty() {
+                    project_display_name(&pid)
+                } else {
+                    project.name.trim().to_owned()
+                };
+                if !matches_query(&title) && !matches_query(&pid) {
+                    return None;
+                }
+                let archived = project.settings.as_ref().is_some_and(|s| s.archived);
+                Some((archived, title, pid, r.revision, project))
+            })
+            .collect();
+        matched_projects.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
         let mut proj_entries = Vec::new();
-        for project in session.all_projects() {
-            let pid = project
-                .r#ref
-                .as_ref()
-                .map(|r| r.id.clone())
-                .unwrap_or_default();
-            if pid.is_empty() {
-                continue;
-            }
-            let title = if project.name.trim().is_empty() {
-                project_display_name(&pid)
-            } else {
-                project.name.trim().to_owned()
-            };
-            if !matches_query(&title) && !matches_query(&pid) {
-                continue;
-            }
+        for (archived, title, pid, revision, project) in matched_projects {
             let first_thread = session
                 .snapshot
                 .missions
                 .iter()
                 .find(|(_, m)| !m.archived && m.project_id == pid)
                 .map(|(id, _)| id.clone());
-            let action = first_thread
-                .map(PaletteAction::SelectThread)
-                .unwrap_or(PaletteAction::OpenNewThread);
+            let action = if archived {
+                PaletteAction::OpenProjectSettings(pid.clone())
+            } else {
+                first_thread
+                    .map(PaletteAction::SelectThread)
+                    .unwrap_or_else(|| PaletteAction::OpenNewThreadForProject(pid.clone()))
+            };
             if seen_actions.contains(&action) {
                 continue;
             }
@@ -1350,11 +1395,25 @@ fn build_palette_sections(
                 id: format!("palette-project-{pid}"),
                 icon: "folder",
                 icon_color: theme::ACCENT,
+                project_icon: Some(PaletteProjectIcon {
+                    id: pid.clone(),
+                    name: title.clone(),
+                    settings: project.settings.clone(),
+                    revision,
+                }),
                 title,
                 status: None,
                 shortcut: None,
-                metric: "Project".to_owned(),
-                breadcrumb: pid,
+                metric: if archived {
+                    "Archived".to_owned()
+                } else {
+                    "Project".to_owned()
+                },
+                breadcrumb: if archived {
+                    format!("{pid} · Archived")
+                } else {
+                    pid
+                },
                 action,
             });
             if proj_entries.len() >= 4 {
@@ -1383,6 +1442,7 @@ fn build_palette_sections(
                 id: format!("palette-doc-{idx}-{}-{}", hit.doc_id, hit.heading),
                 icon: "file-text",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title,
                 status: None,
                 shortcut: None,
@@ -1396,6 +1456,7 @@ fn build_palette_sections(
                 id: "palette-doc-open".to_owned(),
                 icon: "file-text",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: "Open Docs".to_owned(),
                 status: None,
                 shortcut: Some(shift_chord("D")),
@@ -1437,6 +1498,7 @@ fn build_palette_sections(
                 id: "palette-cmd-new-thread".to_owned(),
                 icon: "plus",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: "New thread".to_owned(),
                 status: None,
                 shortcut: Some(chord("N")),
@@ -1450,6 +1512,7 @@ fn build_palette_sections(
                 id: "palette-cmd-new-project".to_owned(),
                 icon: "folder",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: "New project".to_owned(),
                 status: None,
                 shortcut: None,
@@ -1463,6 +1526,7 @@ fn build_palette_sections(
                 id: "palette-cmd-docs".to_owned(),
                 icon: "file-text",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: "Docs".to_owned(),
                 status: None,
                 shortcut: Some(shift_chord("D")),
@@ -1476,6 +1540,7 @@ fn build_palette_sections(
                 id: "palette-cmd-import".to_owned(),
                 icon: "archive",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: "Import existing work".to_owned(),
                 status: None,
                 shortcut: Some(shift_chord("I")),
@@ -1489,6 +1554,7 @@ fn build_palette_sections(
                 id: "palette-cmd-design-inspector".to_owned(),
                 icon: "drafting-compass",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: "Design Inspector".to_owned(),
                 status: None,
                 shortcut: Some(shift_chord("E")),
@@ -1502,6 +1568,7 @@ fn build_palette_sections(
                 id: "palette-cmd-switch-model".to_owned(),
                 icon: "arrow-left-right",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: "Switch model / hand off".to_owned(),
                 status: None,
                 shortcut: Some(chord("M")),
@@ -1516,6 +1583,7 @@ fn build_palette_sections(
                 id: "palette-cmd-pause-tree".to_owned(),
                 icon: if session.is_paused() { "play" } else { "pause" },
                 icon_color: theme::MUTED,
+                project_icon: None,
                 title: pause_label.to_owned(),
                 status: None,
                 shortcut: Some(shift_chord("P")),
@@ -1614,6 +1682,7 @@ fn palette_entry_from_search_hit(
         id: format!("palette-search-{}-{ref_id}", kind as i32),
         icon,
         icon_color,
+        project_icon: None,
         title,
         status: state,
         shortcut: hit.shortcut_key.clone().map(SharedString::from),
@@ -1687,6 +1756,12 @@ fn activate_palette_action(
         }
         PaletteAction::OpenNewThread => {
             session.open_new_thread_popover(cx);
+        }
+        PaletteAction::OpenNewThreadForProject(project_id) => {
+            session.open_new_thread_popover_for(Some(project_id), cx);
+        }
+        PaletteAction::OpenProjectSettings(project_id) => {
+            session.open_project_settings(project_id, cx);
         }
         PaletteAction::OpenCreateProject => {
             crate::views::onboarding::open_create_project_flow(session, cx);
@@ -1850,11 +1925,37 @@ fn render_command_palette(
             let is_active = flat_idx == selected_idx;
             flat_idx += 1;
             let action = entry.action;
+            let leading_icon = if let Some(picon) = entry.project_icon {
+                let cached = if project_wants_favicon(picon.settings.as_ref()) {
+                    let path = picon
+                        .settings
+                        .as_ref()
+                        .map_or("", |s| s.favicon_path.as_str());
+                    let key = favicon_cache_key(picon.revision, path);
+                    FaviconCache::ensure_loaded(&picon.id, &key, session, cx)
+                } else {
+                    None
+                };
+                render_project_icon(&picon.name, picon.settings.as_ref(), cached, 24.0)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.0))
+                    .rounded(px(6.0))
+                    .bg(theme::TILE)
+                    .border_1()
+                    .border_color(theme::CARD_EDGE)
+                    .child(components::icon(entry.icon, 14.0, entry.icon_color))
+                    .into_any_element()
+            };
             list = list.child(
                 palette_row(
                     entry.id,
-                    entry.icon,
-                    entry.icon_color,
+                    leading_icon,
                     entry.title,
                     entry.status,
                     entry.shortcut,
@@ -2044,8 +2145,7 @@ fn capitalize_role(role: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn palette_row(
     id: impl Into<gpui::ElementId>,
-    icon_name: &'static str,
-    icon_color: theme::Token,
+    leading_icon: AnyElement,
     title: impl Into<SharedString>,
     status: Option<AgentState>,
     shortcut: Option<SharedString>,
@@ -2054,12 +2154,28 @@ fn palette_row(
     active: bool,
     bump: f32,
 ) -> gpui::Stateful<Div> {
+    let metric_str: SharedString = metric.into();
     let right = if let Some(key) = shortcut {
         overlay_keycap(key).into_any_element()
     } else if let Some(state) = status {
         components::status_badge(state).into_any_element()
+    } else if metric_str.as_ref() == "Archived" {
+        div()
+            .flex_none()
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(5.0))
+            .bg(theme::RAISED)
+            .border_1()
+            .border_color(theme::CARD_EDGE)
+            .child(components::mono(
+                theme::size::MONO_COUNTER + bump,
+                theme::MUTED,
+                metric_str,
+            ))
+            .into_any_element()
     } else {
-        components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, metric)
+        components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, metric_str)
             .flex_none()
             .into_any_element()
     };
@@ -2084,19 +2200,7 @@ fn palette_row(
                 .gap(px(10.0))
                 .flex_1()
                 .min_w_0()
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .size(px(24.0))
-                        .rounded(px(6.0))
-                        .bg(theme::TILE)
-                        .border_1()
-                        .border_color(theme::CARD_EDGE)
-                        .child(components::icon(icon_name, 14.0, icon_color)),
-                )
+                .child(leading_icon)
                 .child(
                     div()
                         .flex()

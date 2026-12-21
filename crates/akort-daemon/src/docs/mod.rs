@@ -1137,7 +1137,7 @@ pub(crate) use disk::open_root;
 /// `workspace_ref.kind` of a project whose workspace is its repo binding; only import creates it.
 pub const REPO_BINDING_KIND: &str = "repo_binding";
 
-/// The one writer of `project_repo_bindings`; a `repo_binding` workspace mirror moves with it in the same tx.
+/// The one writer of `project_repo_bindings`; bumps `Project` revision (and moves a `repo_binding` mirror) in the same tx.
 pub(crate) fn bind_repo(tx: &mut Tx, project_id: &str, root: &str) -> Result<(), Rejection> {
     tx.sql
         .execute(
@@ -1155,11 +1155,11 @@ pub(crate) fn bind_repo(tx: &mut Tx, project_id: &str, root: &str) -> Result<(),
         .filter(|w| w.kind == REPO_BINDING_KIND && w.id != root)
     {
         workspace.id = root.to_owned();
-        if let Some(r) = project.r#ref.as_mut() {
-            r.revision += 1;
-        }
-        tx.put(project);
     }
+    if let Some(r) = project.r#ref.as_mut() {
+        r.revision += 1;
+    }
+    tx.put(project);
     Ok(())
 }
 
