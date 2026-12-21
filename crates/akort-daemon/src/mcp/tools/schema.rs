@@ -237,9 +237,44 @@ fn plan_manage(access: Access) -> Value {
                 "expected_revision": integer(),
                 "patch_ref": {},
                 "selection_ref": {},
-                "nodes": {},
-                "edges": {},
-                "contracts": {},
+                "nodes": {
+                    "type": "array",
+                    "items": object(
+                        &["id", "title", "kind"],
+                        json!({
+                            "id": string(),
+                            "title": string(),
+                            "kind": choice(&["seam", "lane", "build", "review"]),
+                            "owned_files": strings(),
+                            "summary": string()
+                        })
+                    )
+                },
+                "edges": {
+                    "type": "array",
+                    "items": object(
+                        &["prerequisite_id", "dependent_id"],
+                        json!({
+                            "prerequisite_id": string(),
+                            "dependent_id": string(),
+                            "required_output": {
+                                "type": "string",
+                                "description": "contract:<slug>@>=1 for lane/seam edges"
+                            }
+                        })
+                    )
+                },
+                "contracts": {
+                    "type": "array",
+                    "items": object(
+                        &["name", "publisher_node_id"],
+                        json!({
+                            "name": { "type": "string", "description": "slug, no whitespace" },
+                            "publisher_node_id": string(),
+                            "version": integer()
+                        })
+                    )
+                },
                 "dry_run": { "type": "boolean" }
             }),
         );

@@ -451,6 +451,138 @@ async fn hub_files_warn_only_outside_seams() {
 }
 
 #[tokio::test]
+async fn hub_files_allowed_only_on_thin_serialized_fanin_wireup_lane() {
+    let dir = TestDir::new("plan-shape-hub-wireup");
+    let daemon = open_plain(&dir, ids::ENV_LOCAL, clock());
+    seed_graph(
+        &daemon,
+        "wireup-ok",
+        vec![
+            ("seam", PlanNodeKind::Seam),
+            ("l1", PlanNodeKind::Lane),
+            ("l2", PlanNodeKind::Lane),
+            ("wire", PlanNodeKind::Lane),
+            ("build", PlanNodeKind::Build),
+            ("review", PlanNodeKind::Review),
+        ],
+        vec![
+            ("seam", "l1", "contract:seam_api@>=1"),
+            ("seam", "l2", "contract:seam_api@>=1"),
+            ("l1", "wire", "contract:l1_out@>=1"),
+            ("l2", "wire", "contract:l2_out@>=1"),
+            ("wire", "build", ""),
+            ("build", "review", ""),
+        ],
+        vec![
+            ("seam", "crates/a/src/lib.rs"),
+            ("l1", "crates/a/src/a.rs"),
+            ("l2", "crates/b/src/b.rs"),
+            ("wire", "crates/a/src/daemon.rs"),
+            ("wire", "crates/a/src/w1.rs"),
+            ("wire", "crates/a/src/w2.rs"),
+            ("wire", "crates/a/src/w3.rs"),
+        ],
+        vec![
+            ("seam_api", "seam", 1),
+            ("l1_out", "l1", 1),
+            ("l2_out", "l2", 1),
+        ],
+    )
+    .await;
+    let ok = validate_both(&daemon, "wireup-ok").await;
+    assert!(codes(&ok).is_empty(), "{ok}");
+
+    // >4 files on an otherwise serialized fan-in wire-up lane still flags hub_file_outside_seam.
+    seed_graph(
+        &daemon,
+        "wireup-fat",
+        vec![
+            ("seam", PlanNodeKind::Seam),
+            ("l1", PlanNodeKind::Lane),
+            ("l2", PlanNodeKind::Lane),
+            ("wire", PlanNodeKind::Lane),
+        ],
+        vec![
+            ("seam", "l1", "contract:seam_api@>=1"),
+            ("seam", "l2", "contract:seam_api@>=1"),
+            ("l1", "wire", "contract:l1_out@>=1"),
+            ("l2", "wire", "contract:l2_out@>=1"),
+        ],
+        vec![
+            ("wire", "crates/a/src/daemon.rs"),
+            ("wire", "crates/a/src/w1.rs"),
+            ("wire", "crates/a/src/w2.rs"),
+            ("wire", "crates/a/src/w3.rs"),
+            ("wire", "crates/a/src/w4.rs"),
+        ],
+        vec![
+            ("seam_api", "seam", 1),
+            ("l1_out", "l1", 1),
+            ("l2_out", "l2", 1),
+        ],
+    )
+    .await;
+    let fat = validate_both(&daemon, "wireup-fat").await;
+    assert!(codes(&fat).contains(&"hub_file_outside_seam"), "{fat}");
+
+    // Concurrent peer lane alongside fan-in wire-up still flags hub_file_outside_seam.
+    seed_graph(
+        &daemon,
+        "wireup-concurrent",
+        vec![
+            ("seam", PlanNodeKind::Seam),
+            ("l1", PlanNodeKind::Lane),
+            ("l2", PlanNodeKind::Lane),
+            ("peer", PlanNodeKind::Lane),
+            ("wire", PlanNodeKind::Lane),
+        ],
+        vec![
+            ("seam", "l1", "contract:seam_api@>=1"),
+            ("seam", "l2", "contract:seam_api@>=1"),
+            ("seam", "peer", "contract:seam_api@>=1"),
+            ("l1", "wire", "contract:l1_out@>=1"),
+            ("l2", "wire", "contract:l2_out@>=1"),
+        ],
+        vec![("wire", "crates/a/src/daemon.rs")],
+        vec![
+            ("seam_api", "seam", 1),
+            ("l1_out", "l1", 1),
+            ("l2_out", "l2", 1),
+        ],
+    )
+    .await;
+    let concurrent = validate_both(&daemon, "wireup-concurrent").await;
+    assert!(
+        codes(&concurrent).contains(&"hub_file_outside_seam"),
+        "{concurrent}"
+    );
+
+    // Only one incoming lane edge (< 2 feeders) still flags hub_file_outside_seam.
+    seed_graph(
+        &daemon,
+        "wireup-single-feeder",
+        vec![
+            ("seam", PlanNodeKind::Seam),
+            ("l1", PlanNodeKind::Lane),
+            ("wire", PlanNodeKind::Lane),
+        ],
+        vec![
+            ("seam", "l1", "contract:seam_api@>=1"),
+            ("l1", "wire", "contract:l1_out@>=1"),
+        ],
+        vec![("wire", "crates/a/src/daemon.rs")],
+        vec![("seam_api", "seam", 1), ("l1_out", "l1", 1)],
+    )
+    .await;
+    let single = validate_both(&daemon, "wireup-single-feeder").await;
+    assert!(
+        codes(&single).contains(&"hub_file_outside_seam"),
+        "{single}"
+    );
+    daemon.shutdown();
+}
+
+#[tokio::test]
 async fn contract_edges_warn_on_missing_publisher_and_exempt_review_build() {
     let dir = TestDir::new("plan-shape-contracts");
     let daemon = open_plain(&dir, ids::ENV_LOCAL, clock());

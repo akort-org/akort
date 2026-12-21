@@ -747,5 +747,201 @@ fn all_eleven_roles_respect_schema_token_budget_and_commit_dag_projection() {
             "{:?} commit_dag enum projection mismatch (expected {is_coordinator})",
             role
         );
+        if is_coordinator {
+            let props = &tools
+                .iter()
+                .find(|t| t.name == "akort.plan_manage")
+                .expect("plan_manage")
+                .input_schema["properties"];
+            let nodes = &props["nodes"];
+            assert_eq!(nodes["type"], "array");
+            assert_eq!(nodes["items"]["required"], json!(["id", "title", "kind"]));
+            assert_eq!(
+                nodes["items"]["properties"]["kind"]["enum"],
+                json!(["seam", "lane", "build", "review"])
+            );
+            assert_eq!(
+                nodes["items"]["properties"]["owned_files"],
+                json!({ "type": "array", "items": { "type": "string" } })
+            );
+            assert_eq!(nodes["items"]["properties"]["summary"]["type"], "string");
+            let edges = &props["edges"];
+            assert_eq!(edges["type"], "array");
+            assert_eq!(
+                edges["items"]["required"],
+                json!(["prerequisite_id", "dependent_id"])
+            );
+            assert_eq!(
+                edges["items"]["properties"]["required_output"]["type"],
+                "string"
+            );
+            let contracts = &props["contracts"];
+            assert_eq!(contracts["type"], "array");
+            assert_eq!(
+                contracts["items"]["required"],
+                json!(["name", "publisher_node_id"])
+            );
+            assert_eq!(contracts["items"]["properties"]["name"]["type"], "string");
+            assert_eq!(
+                contracts["items"]["properties"]["version"]["type"],
+                "integer"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn accepts_hub_file_on_thin_serialized_fanin_wireup_lane_only() {
+    let (_dir, _clk, daemon) = setup_mission("dag-wireup-hub-ok").await;
+    let out = dispatch_builtin_tool(
+        &daemon,
+        &Actor::owner(),
+        "akort.plan_manage",
+        dag_args(
+            0,
+            &rid(),
+            false,
+            json!([
+                { "id": "seam", "title": "Seam", "kind": "seam", "owned_files": ["crates/alpha/src/lib.rs"] },
+                { "id": "lane_a", "title": "Lane A", "kind": "lane", "owned_files": ["crates/alpha/src/a.rs"] },
+                { "id": "lane_b", "title": "Lane B", "kind": "lane", "owned_files": ["crates/beta/src/b.rs"] },
+                { "id": "wire_up", "title": "Wire up", "kind": "lane", "owned_files": ["crates/alpha/src/daemon.rs"] },
+                { "id": "build", "title": "Build", "kind": "build" },
+                { "id": "review", "title": "Review", "kind": "review" }
+            ]),
+            json!([
+                { "prerequisite_id": "seam", "dependent_id": "lane_a", "required_output": "contract:alpha_seam@>=1" },
+                { "prerequisite_id": "seam", "dependent_id": "lane_b", "required_output": "contract:alpha_seam@>=1" },
+                { "prerequisite_id": "lane_a", "dependent_id": "wire_up", "required_output": "contract:lane_a_out@>=1" },
+                { "prerequisite_id": "lane_b", "dependent_id": "wire_up", "required_output": "contract:lane_b_out@>=1" },
+                { "prerequisite_id": "wire_up", "dependent_id": "build", "required_output": "" },
+                { "prerequisite_id": "build", "dependent_id": "review", "required_output": "" }
+            ]),
+            json!([
+                { "name": "alpha_seam", "publisher_node_id": "seam", "version": 1 },
+                { "name": "lane_a_out", "publisher_node_id": "lane_a", "version": 1 },
+                { "name": "lane_b_out", "publisher_node_id": "lane_b", "version": 1 }
+            ]),
+        ),
+    )
+    .await
+    .expect("wireup commit");
+    assert!(!out.is_error, "{:?}", out.payload);
+    assert_eq!(out.payload["phase"], "accepted");
+    let validated = validate_via_mcp(&daemon).await;
+    assert_eq!(validated["diagnostics"], json!([]));
+    assert_eq!(validated["diagnostics_total"], 0);
+    shutdown(daemon);
+
+    let cases = [
+        (
+            "dag-wireup-hub-parallel-lane",
+            json!([
+                { "id": "seam", "title": "Seam", "kind": "seam", "owned_files": ["crates/alpha/src/lib.rs"] },
+                { "id": "lane_a", "title": "Lane A", "kind": "lane", "owned_files": ["crates/alpha/src/daemon.rs"] },
+                { "id": "lane_b", "title": "Lane B", "kind": "lane", "owned_files": ["crates/beta/src/b.rs"] },
+                { "id": "wire_up", "title": "Wire up", "kind": "lane", "owned_files": ["crates/alpha/src/wire.rs"] }
+            ]),
+            json!([
+                { "prerequisite_id": "seam", "dependent_id": "lane_a", "required_output": "contract:alpha_seam@>=1" },
+                { "prerequisite_id": "seam", "dependent_id": "lane_b", "required_output": "contract:alpha_seam@>=1" },
+                { "prerequisite_id": "lane_a", "dependent_id": "wire_up", "required_output": "contract:lane_a_out@>=1" },
+                { "prerequisite_id": "lane_b", "dependent_id": "wire_up", "required_output": "contract:lane_b_out@>=1" }
+            ]),
+            json!([
+                { "name": "alpha_seam", "publisher_node_id": "seam", "version": 1 },
+                { "name": "lane_a_out", "publisher_node_id": "lane_a", "version": 1 },
+                { "name": "lane_b_out", "publisher_node_id": "lane_b", "version": 1 }
+            ]),
+        ),
+        (
+            "dag-wireup-hub-fat",
+            json!([
+                { "id": "seam", "title": "Seam", "kind": "seam", "owned_files": ["crates/alpha/src/lib.rs"] },
+                { "id": "lane_a", "title": "Lane A", "kind": "lane", "owned_files": ["crates/alpha/src/a.rs"] },
+                { "id": "lane_b", "title": "Lane B", "kind": "lane", "owned_files": ["crates/beta/src/b.rs"] },
+                {
+                    "id": "wire_up",
+                    "title": "Wire up",
+                    "kind": "lane",
+                    "owned_files": [
+                        "crates/alpha/src/daemon.rs",
+                        "crates/alpha/src/w1.rs",
+                        "crates/alpha/src/w2.rs",
+                        "crates/alpha/src/w3.rs",
+                        "crates/alpha/src/w4.rs"
+                    ]
+                }
+            ]),
+            json!([
+                { "prerequisite_id": "seam", "dependent_id": "lane_a", "required_output": "contract:alpha_seam@>=1" },
+                { "prerequisite_id": "seam", "dependent_id": "lane_b", "required_output": "contract:alpha_seam@>=1" },
+                { "prerequisite_id": "lane_a", "dependent_id": "wire_up", "required_output": "contract:lane_a_out@>=1" },
+                { "prerequisite_id": "lane_b", "dependent_id": "wire_up", "required_output": "contract:lane_b_out@>=1" }
+            ]),
+            json!([
+                { "name": "alpha_seam", "publisher_node_id": "seam", "version": 1 },
+                { "name": "lane_a_out", "publisher_node_id": "lane_a", "version": 1 },
+                { "name": "lane_b_out", "publisher_node_id": "lane_b", "version": 1 }
+            ]),
+        ),
+        (
+            "dag-wireup-hub-single-feeder",
+            json!([
+                { "id": "seam", "title": "Seam", "kind": "seam", "owned_files": ["crates/alpha/src/lib.rs"] },
+                { "id": "lane_a", "title": "Lane A", "kind": "lane", "owned_files": ["crates/alpha/src/a.rs"] },
+                { "id": "wire_up", "title": "Wire up", "kind": "lane", "owned_files": ["crates/alpha/src/daemon.rs"] }
+            ]),
+            json!([
+                { "prerequisite_id": "seam", "dependent_id": "lane_a", "required_output": "contract:alpha_seam@>=1" },
+                { "prerequisite_id": "lane_a", "dependent_id": "wire_up", "required_output": "contract:lane_a_out@>=1" }
+            ]),
+            json!([
+                { "name": "alpha_seam", "publisher_node_id": "seam", "version": 1 },
+                { "name": "lane_a_out", "publisher_node_id": "lane_a", "version": 1 }
+            ]),
+        ),
+        (
+            "dag-wireup-hub-concurrent-peer",
+            json!([
+                { "id": "seam", "title": "Seam", "kind": "seam", "owned_files": ["crates/alpha/src/lib.rs"] },
+                { "id": "lane_a", "title": "Lane A", "kind": "lane", "owned_files": ["crates/alpha/src/a.rs"] },
+                { "id": "lane_b", "title": "Lane B", "kind": "lane", "owned_files": ["crates/beta/src/b.rs"] },
+                { "id": "lane_c", "title": "Lane C", "kind": "lane", "owned_files": ["crates/gamma/src/c.rs"] },
+                { "id": "wire_up", "title": "Wire up", "kind": "lane", "owned_files": ["crates/alpha/src/daemon.rs"] }
+            ]),
+            json!([
+                { "prerequisite_id": "seam", "dependent_id": "lane_a", "required_output": "contract:alpha_seam@>=1" },
+                { "prerequisite_id": "seam", "dependent_id": "lane_b", "required_output": "contract:alpha_seam@>=1" },
+                { "prerequisite_id": "seam", "dependent_id": "lane_c", "required_output": "contract:alpha_seam@>=1" },
+                { "prerequisite_id": "lane_a", "dependent_id": "wire_up", "required_output": "contract:lane_a_out@>=1" },
+                { "prerequisite_id": "lane_b", "dependent_id": "wire_up", "required_output": "contract:lane_b_out@>=1" }
+            ]),
+            json!([
+                { "name": "alpha_seam", "publisher_node_id": "seam", "version": 1 },
+                { "name": "lane_a_out", "publisher_node_id": "lane_a", "version": 1 },
+                { "name": "lane_b_out", "publisher_node_id": "lane_b", "version": 1 }
+            ]),
+        ),
+    ];
+
+    for (name, nodes, edges, contracts) in cases {
+        let (dir, clk, daemon) = setup_mission(name).await;
+        let out = dispatch_builtin_tool(
+            &daemon,
+            &Actor::owner(),
+            "akort.plan_manage",
+            dag_args(0, &rid(), false, nodes, edges, contracts),
+        )
+        .await
+        .expect(name);
+        assert!(
+            out.is_error,
+            "{name}: expected rejection, got {:?}",
+            out.payload
+        );
+        assert_diag_rejection(&out.payload, "hub_file_outside_seam", true);
+        let reopened = assert_mission_clean(&dir, clk, daemon, MISSION, 0);
+        shutdown(reopened);
     }
 }

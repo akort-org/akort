@@ -12,6 +12,8 @@ use crate::state::DaemonState;
 
 pub const MAX_LANE_FILES: usize = 8;
 pub const MAX_LANE_TOP_LEVEL_MODULES: usize = 2;
+pub const MAX_WIREUP_LANE_FILES: usize = 4;
+pub const MIN_WIREUP_FANIN_LANES: usize = 2;
 pub const HUB_FILE_NAMES: &[&str] = &["lib.rs", "daemon.rs", "server.rs", "Cargo.toml", "shell.rs"];
 pub const MAX_VALIDATE_NODES: usize = 250;
 pub const MAX_VALIDATE_DEPS_PER_NODE: usize = 64;
@@ -175,6 +177,32 @@ fn set_bit(bits: &mut [u64; BITSET_WORDS], index: usize) {
 
 pub(crate) fn has_bit(bits: &[u64; BITSET_WORDS], index: usize) -> bool {
     (bits[index / 64] & (1u64 << (index % 64))) != 0
+}
+
+fn is_serialized_fanin_wireup_lane(
+    position: usize,
+    kinds: &[Option<PlanNodeKind>],
+    file_count: usize,
+    edges: &[(usize, usize, &str)],
+    reachability: &[[u64; BITSET_WORDS]],
+) -> bool {
+    if kinds[position] != Some(PlanNodeKind::Lane) || file_count > MAX_WIREUP_LANE_FILES {
+        return false;
+    }
+    let lane_feeders: BTreeSet<usize> = edges
+        .iter()
+        .filter(|&&(from, to, _)| to == position && kinds[from] == Some(PlanNodeKind::Lane))
+        .map(|&(from, _, _)| from)
+        .collect();
+    if lane_feeders.len() < MIN_WIREUP_FANIN_LANES {
+        return false;
+    }
+    (0..kinds.len()).all(|other| {
+        other == position
+            || !matches!(kinds[other], Some(PlanNodeKind::Seam | PlanNodeKind::Lane))
+            || has_bit(&reachability[other], position)
+            || has_bit(&reachability[position], other)
+    })
 }
 
 fn for_each_bit(bits: &[u64; BITSET_WORDS], mut f: impl FnMut(usize) -> bool) {
@@ -492,6 +520,7 @@ pub(crate) fn evaluate_dag_shape<'a>(
                 });
             }
         }
+        let mut hub_allowed = (kind == Some(PlanNodeKind::Seam)).then_some(true);
         for &path in paths {
             if path.len() > MAX_VALIDATE_PATH_BYTES {
                 diagnostics.record(|| {
@@ -519,14 +548,25 @@ pub(crate) fn evaluate_dag_shape<'a>(
             if kind != Some(PlanNodeKind::Seam) {
                 let basename = bounded_basename(path);
                 if HUB_FILE_NAMES.contains(&basename) {
-                    diagnostics.record(|| {
-                        let bounded = truncate_utf8(path, MAX_VALIDATE_PATH_BYTES);
-                        warning(
-                            "hub_file_outside_seam",
-                            format!("hub file {basename} is owned outside a seam"),
-                            json!({ "node_id": id, "path": bounded }),
+                    let allowed = *hub_allowed.get_or_insert_with(|| {
+                        is_serialized_fanin_wireup_lane(
+                            position,
+                            input.kinds,
+                            paths.len(),
+                            input.edges,
+                            &reachability,
                         )
                     });
+                    if !allowed {
+                        diagnostics.record(|| {
+                            let bounded = truncate_utf8(path, MAX_VALIDATE_PATH_BYTES);
+                            warning(
+                                "hub_file_outside_seam",
+                                format!("hub file {basename} is owned outside a seam"),
+                                json!({ "node_id": id, "path": bounded }),
+                            )
+                        });
+                    }
                 }
             }
         }
