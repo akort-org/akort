@@ -15,6 +15,7 @@ use gpui::{
 use crate::components;
 use crate::session::DesktopSession;
 use crate::theme::{self, AgentState};
+use crate::views::design_inspector::akdesign::AkDesignSource;
 
 use super::design_card;
 use super::links;
@@ -67,7 +68,7 @@ enum PreparedRichBlock {
     Html(InertHtmlResult),
     SvgSanitized(Arc<sanitize::SanitizedSvg>),
     SvgBlocked(String),
-    AkDesign { title: String, source: String },
+    AkDesign(AkDesignSource),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,10 +171,9 @@ fn prepare_rich_block(block: RichBlock) -> PreparedRichBlock {
             Ok(sanitized) => PreparedRichBlock::SvgSanitized(Arc::new(sanitized)),
             Err(violation) => PreparedRichBlock::SvgBlocked(violation.to_string()),
         },
-        RichBlock::AkDesignBlock { source, .. } => PreparedRichBlock::AkDesign {
-            title: design_card::infer_inline_design_title(&source),
-            source,
-        },
+        RichBlock::AkDesignBlock { language, source } => {
+            PreparedRichBlock::AkDesign(design_card::fence_design_source(&language, source))
+        }
         other => PreparedRichBlock::Plain(other),
     }
 }
@@ -979,7 +979,7 @@ fn activate_paragraph_link(
                 session.build_preview_target_for_agent(target_for_click.as_ref());
             crate::views::details::open_design_inspector_akdesign_with_target(
                 session,
-                crate::views::design_inspector::akdesign::AkDesignSource::WorkspaceFile {
+                AkDesignSource::WorkspaceFile {
                     project_id,
                     rel_path,
                 },
@@ -1211,7 +1211,7 @@ fn render_paragraph(
         .child(paragraph_el);
     for (link_idx, rel_path) in design_paths.into_iter().take(4).enumerate() {
         let card_key = format!("link-{message_key}-{block_idx}-{link_idx}");
-        let source = crate::views::design_inspector::akdesign::AkDesignSource::WorkspaceFile {
+        let source = AkDesignSource::WorkspaceFile {
             project_id: project_id.clone(),
             rel_path,
         };
@@ -1220,8 +1220,7 @@ fn render_paragraph(
             session_entity,
             target,
             card_key,
-            source,
-            None,
+            &source,
             bump,
             cx,
         ));
@@ -2044,16 +2043,12 @@ fn render_prepared_block(
         PreparedRichBlock::SvgBlocked(reason) => {
             security_banner("circle-x", "SVG blocked", reason.clone(), bump)
         }
-        PreparedRichBlock::AkDesign { title, source } => design_card::render_inline_design_card(
+        PreparedRichBlock::AkDesign(src) => design_card::render_inline_design_card(
             session,
             session_entity,
             target,
             format!("fence-{message_key}-{block_idx}"),
-            crate::views::design_inspector::akdesign::AkDesignSource::Inline {
-                title: title.clone(),
-                source: source.clone(),
-            },
-            Some(source.as_str()),
+            src,
             bump,
             cx,
         ),
@@ -2089,7 +2084,7 @@ fn has_markdown_or_rich_syntax(text: &str) -> bool {
     {
         return true;
     }
-    contains_ascii_case_insensitive(text, b".akdesign")
+    contains_ascii_case_insensitive(text, b".akd")
         || !links::extract_file_line_tokens(text).is_empty()
         || !links::extract_design_file_tokens(text).is_empty()
 }

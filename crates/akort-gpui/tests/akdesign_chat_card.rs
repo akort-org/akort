@@ -21,6 +21,8 @@ use akort_gpui::views::design_inspector::akdesign::{AkDesignScopeKey, AkDesignSo
 use akort_gpui::views::details::open_design_inspector_akdesign;
 use gpui::TestAppContext;
 
+#[path = "akdesign_chat_card/akd_ext.rs"]
+mod akd_ext;
 #[path = "akdesign_chat_card/harness.rs"]
 mod harness;
 #[path = "akdesign_chat_card/workspace_roots.rs"]
@@ -127,6 +129,7 @@ fn fenced_akdesign_card_renders_preview_toggles_source_and_opens_inspector(
     let expected_src = AkDesignSource::Inline {
         title: "Hero Card".into(),
         source: dsl.into(),
+        pill: ".akdesign",
     };
     let cache_key = session.read_with(cx, |s, _| source_card_cache_key(s, None, &expected_src));
 
@@ -327,6 +330,7 @@ fn akdesign_attachment_fetches_artifact_renders_inline_and_opens_inspector(
     let expected_inspector_src = AkDesignSource::Inline {
         title: "uploaded-hero.akdesign".into(),
         source: uploaded_dsl.into(),
+        pill: ".akdesign",
     };
     vcx.read(|app| {
         match cached_card_status(&cache_key, app) {
@@ -537,6 +541,7 @@ fn chat_preview_scopes_to_transcript_agent_target_mission_and_project(cx: &mut T
     let inline_src = AkDesignSource::Inline {
         title: "Beta Card".into(),
         source: "frame \"Beta Card\" {}".into(),
+        pill: ".akdesign",
     };
     let link_key = session.read_with(cx, |s, _| {
         source_card_cache_key(s, Some(&other_target), &link_src)
@@ -573,6 +578,7 @@ fn design_card_cache_enforces_concurrency_cap_byte_lru_and_scope_keys(cx: &mut T
     let src = AkDesignSource::Inline {
         title: "Card".into(),
         source: "rect {}".into(),
+        pill: ".akdesign",
     };
     assert_ne!(
         src.cache_key("env-a", "m-1", "p-1"),

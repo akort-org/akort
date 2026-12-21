@@ -25,8 +25,7 @@ const MAX_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CACHE_FILES: usize = 256;
 #[cfg(unix)]
 const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
-#[cfg(unix)]
-const MAX_DEP_DEPTH: usize = 16;
+pub(super) const MAX_DEP_DEPTH: usize = 16;
 
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(super) enum SourceKind {
@@ -36,6 +35,8 @@ pub(super) enum SourceKind {
         rel_path: String,
         dep_digest: Option<String>,
         snapshot: PrivateTempDir,
+        snapshot_files: usize,
+        snapshot_bytes: usize,
     },
     WorkspaceFig {
         canon_root: PathBuf,
@@ -68,6 +69,7 @@ fn is_relevant_dep_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == "akdesign.toml"
         || [
+            ".akd",
             ".akdesign",
             ".json",
             ".png",
@@ -264,12 +266,14 @@ fn validate_rel_path(rel: &str) -> Result<(Vec<&str>, bool), Status> {
         .copied()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if leaf.ends_with(".akdesign") && leaf.len() > ".akdesign".len() {
+    if (leaf.ends_with(".akd") && leaf.len() > ".akd".len())
+        || (leaf.ends_with(".akdesign") && leaf.len() > ".akdesign".len())
+    {
         Ok((segs, false))
     } else if leaf.ends_with(".fig") && leaf.len() > ".fig".len() {
         Ok((segs, true))
     } else {
-        Err(inv("workspace_path must end with .akdesign or .fig"))
+        Err(inv("workspace_path must end with .akd, .akdesign, or .fig"))
     }
 }
 
@@ -312,7 +316,11 @@ fn verify_root_fd(root_fd: &std::os::fd::OwnedFd, canon_root: &Path) -> Result<(
 
 #[cfg(unix)]
 enum SnapshotOutcome {
-    Complete { dep_digest: Option<String> },
+    Complete {
+        dep_digest: Option<String>,
+        snapshot_files: usize,
+        snapshot_bytes: usize,
+    },
     Incomplete(String),
 }
 
@@ -429,7 +437,11 @@ fn read_jailed_workspace_source(
         max_snapshot_files,
         max_snapshot_bytes,
     )? {
-        SnapshotOutcome::Complete { dep_digest } => {
+        SnapshotOutcome::Complete {
+            dep_digest,
+            snapshot_files,
+            snapshot_bytes,
+        } => {
             let cacheable = dep_digest.is_some();
             Ok(PreparedSource {
                 kind: SourceKind::WorkspaceAkDesign {
@@ -437,6 +449,8 @@ fn read_jailed_workspace_source(
                     rel_path,
                     dep_digest,
                     snapshot,
+                    snapshot_files,
+                    snapshot_bytes,
                 },
                 bytes,
                 title,
@@ -450,6 +464,8 @@ fn read_jailed_workspace_source(
                 rel_path,
                 dep_digest: None,
                 snapshot,
+                snapshot_files: 0,
+                snapshot_bytes: 0,
             },
             bytes,
             title,
@@ -628,10 +644,16 @@ fn stage_workspace_snapshot_and_digest_unix(
         }
     }
     if !dep_complete {
-        return Ok(SnapshotOutcome::Complete { dep_digest: None });
+        return Ok(SnapshotOutcome::Complete {
+            dep_digest: None,
+            snapshot_files: file_count,
+            snapshot_bytes: total_bytes,
+        });
     }
     Ok(SnapshotOutcome::Complete {
         dep_digest: Some(finalize_dep_digest(hashes)),
+        snapshot_files: file_count,
+        snapshot_bytes: total_bytes,
     })
 }
 
@@ -651,7 +673,7 @@ fn read_jailed_workspace_source(
         title,
         cacheable: false,
         unavailable_reason: Some(
-            "workspace .akdesign/.fig preview requires descriptor-jailed snapshot containment (Unix only); use inline previews on this platform".into(),
+            "workspace .akd/.akdesign/.fig preview requires descriptor-jailed snapshot containment (Unix only); use inline previews on this platform".into(),
         ),
     })
 }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+mod compat;
 mod exec;
 mod metadata;
 mod project;
@@ -22,6 +23,7 @@ use crate::design::binary::{
     resolve_akort_design_binary,
 };
 
+use self::compat::{should_retry_legacy_compat, stage_akdesign_compat_aliases};
 use self::exec::{
     PrivateTempDir, blob_exists, read_png_bounded, register_preview_artifact_row, run_cli,
 };
@@ -282,18 +284,27 @@ impl AkortDesignBridge {
         max_edge: u32,
     ) -> Result<Result<(Vec<u8>, v1::RenderDesignPreviewResponse), String>, Status> {
         let mut _work_dir = None;
-        let (jailed_root, rel_file) = match kind {
+        let (jailed_root, rel_file, snapshot_files, snapshot_bytes) = match kind {
             SourceKind::Inline => {
                 let dir = PrivateTempDir::new("inline")?;
                 std::fs::write(dir.path().join("inline.akdesign"), bytes)
                     .map_err(|e| Status::internal(format!("write inline source: {e}")))?;
                 let root = dir.path().to_path_buf();
                 _work_dir = Some(dir);
-                (root, "inline.akdesign".to_owned())
+                (root, "inline.akdesign".to_owned(), 1, bytes.len())
             }
             SourceKind::WorkspaceAkDesign {
-                rel_path, snapshot, ..
-            } => (snapshot.path().to_path_buf(), rel_path.clone()),
+                rel_path,
+                snapshot,
+                snapshot_files,
+                snapshot_bytes,
+                ..
+            } => (
+                snapshot.path().to_path_buf(),
+                rel_path.clone(),
+                *snapshot_files,
+                *snapshot_bytes,
+            ),
             SourceKind::WorkspaceFig { .. } => {
                 let dir = PrivateTempDir::new("fig")?;
                 let input_fig = dir.path().join("input.fig");
@@ -314,26 +325,61 @@ impl AkortDesignBridge {
                 }
                 let root = dir.path().to_path_buf();
                 _work_dir = Some(dir);
-                (root, "imported.akdesign".to_owned())
+                (root, "imported.akdesign".to_owned(), 1, bytes.len())
             }
         };
 
         let out_dir = PrivateTempDir::new("out")?;
         let out_png = out_dir.path().join("preview.png");
         let (scale_s, edge_s) = (format!("{scale}"), max_edge.to_string());
-        let mut r_args = jailed_args(
+        let mut effective_rel_file = rel_file.clone();
+        let r_args = build_render_args(
             &jailed_root,
-            "render",
             &rel_file,
-            &["-f", "png", "-s", &scale_s, "--max-edge", &edge_s],
+            &scale_s,
+            &edge_s,
+            &out_png,
+            node_id,
         );
-        r_args.extend([OsString::from("-o"), out_png.as_os_str().to_os_string()]);
-        if !node_id.is_empty() {
-            r_args.extend([OsString::from("--node"), OsString::from(node_id)]);
-        }
-        let r_out = run_cli(bin, &r_args, "render", &self.config).await?;
+        let mut r_out = run_cli(bin, &r_args, "render", &self.config).await?;
         if r_out.stdout_truncated {
             return Ok(Err("akort-design render stdout exceeded output cap".into()));
+        }
+        if should_retry_legacy_compat(&jailed_root, &rel_file, &r_out) {
+            let (root_clone, entry_clone) = (jailed_root.clone(), rel_file.clone());
+            let (max_files, max_bytes) = (
+                self.config.max_snapshot_files,
+                self.config.max_snapshot_bytes,
+            );
+            effective_rel_file = match tokio::task::spawn_blocking(move || {
+                stage_akdesign_compat_aliases(
+                    &root_clone,
+                    &entry_clone,
+                    snapshot_files,
+                    snapshot_bytes,
+                    max_files,
+                    max_bytes,
+                )
+            })
+            .await
+            .map_err(|_| Status::internal("compat alias worker aborted"))??
+            {
+                Ok(rel) => rel,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let _ = std::fs::remove_file(&out_png);
+            let retry_args = build_render_args(
+                &jailed_root,
+                &effective_rel_file,
+                &scale_s,
+                &edge_s,
+                &out_png,
+                node_id,
+            );
+            r_out = run_cli(bin, &retry_args, "render", &self.config).await?;
+            if r_out.stdout_truncated {
+                return Ok(Err("akort-design render stdout exceeded output cap".into()));
+            }
         }
         if !r_out.status.success() {
             return Ok(Err(summarize_failure("render", &r_out)));
@@ -350,7 +396,7 @@ impl AkortDesignBridge {
 
         let (check_passed, error_count, warning_count, info_count, c_diags) = match run_cli(
             bin,
-            &jailed_args(&jailed_root, "check", &rel_file, &[]),
+            &jailed_args(&jailed_root, "check", &effective_rel_file, &[]),
             "check",
             &self.config,
         )
@@ -365,15 +411,21 @@ impl AkortDesignBridge {
         let rem = MAX_DIAGNOSTICS.saturating_sub(diagnostics.len());
         diagnostics.extend(c_diags.into_iter().take(rem));
 
-        let t_args = jailed_args(&jailed_root, "tokens", &rel_file, &["-f", "json"]);
+        let t_args = jailed_args(&jailed_root, "tokens", &effective_rel_file, &["-f", "json"]);
         let tokens = match run_cli(bin, &t_args, "tokens", &self.config).await {
             Ok(out) if out.status.success() && !out.stdout_truncated => {
                 serde_json::from_slice::<Value>(&out.stdout).ok()
             }
             _ => None,
         };
-        let meta_xml =
-            fetch_metadata_xml(bin, &jailed_root, &rel_file, node_id, &self.config).await;
+        let meta_xml = fetch_metadata_xml(
+            bin,
+            &jailed_root,
+            &effective_rel_file,
+            node_id,
+            &self.config,
+        )
+        .await;
         let inspector_json =
             build_inspector_json_from_metadata(title, meta_xml.as_deref(), tokens.as_ref());
         Ok(Ok((
@@ -420,5 +472,26 @@ fn jailed_args(root: &Path, subcmd: &str, rel_file: &str, extra: &[&str]) -> Vec
         OsStr::new(rel_file),
     ]);
     args.extend(extra.iter().map(OsString::from));
+    args
+}
+
+fn build_render_args(
+    jailed_root: &Path,
+    rel_file: &str,
+    scale_s: &str,
+    edge_s: &str,
+    out_png: &Path,
+    node_id: &str,
+) -> Vec<OsString> {
+    let mut args = jailed_args(
+        jailed_root,
+        "render",
+        rel_file,
+        &["-f", "png", "-s", scale_s, "--max-edge", edge_s],
+    );
+    args.extend([OsString::from("-o"), out_png.as_os_str().to_os_string()]);
+    if !node_id.is_empty() {
+        args.extend([OsString::from("--node"), OsString::from(node_id)]);
+    }
     args
 }

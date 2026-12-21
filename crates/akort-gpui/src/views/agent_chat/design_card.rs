@@ -222,27 +222,40 @@ pub fn toggle_card_view_mode(card_key: &str, cx: &mut App) {
     c.view_modes.insert(card_key.to_owned(), next);
 }
 
-pub fn is_akdesign_attachment(attachment: &Attachment) -> bool {
+pub(super) fn attachment_design_ext(attachment: &Attachment) -> Option<&'static str> {
+    let name = attachment.name.trim().to_ascii_lowercase();
     let mt = attachment.media_type.trim();
-    attachment
-        .name
-        .trim()
-        .to_ascii_lowercase()
-        .ends_with(".akdesign")
+    if name.ends_with(".akd")
+        || mt.eq_ignore_ascii_case("application/vnd.akort.akd")
+        || mt.eq_ignore_ascii_case("text/x-akd")
+    {
+        Some(".akd")
+    } else if name.ends_with(".akdesign")
         || mt.eq_ignore_ascii_case("application/vnd.akort.akdesign")
         || mt.eq_ignore_ascii_case("text/x-akdesign")
+    {
+        Some(".akdesign")
+    } else {
+        None
+    }
+}
+
+pub fn is_akdesign_attachment(attachment: &Attachment) -> bool {
+    attachment_design_ext(attachment).is_some()
 }
 
 pub(super) fn attachment_display_title(attachment: &Attachment) -> String {
     let (n, i) = (attachment.name.trim(), attachment.id.trim());
     if !n.is_empty() {
-        n
+        n.to_owned()
     } else if !i.is_empty() {
-        i
+        i.to_owned()
     } else {
-        "Attachment.akdesign"
+        format!(
+            "Attachment{}",
+            attachment_design_ext(attachment).unwrap_or(".akdesign")
+        )
     }
-    .to_owned()
 }
 
 pub fn source_card_cache_key(
@@ -277,6 +290,19 @@ pub fn attachment_card_cache_key(
     format!("att:{env_id}:{mission_id}:{att_id}:{sha}")
 }
 
+pub(super) fn fence_design_source(language: &str, source: String) -> AkDesignSource {
+    let pill = if language.eq_ignore_ascii_case("akd") {
+        ".akd"
+    } else {
+        ".akdesign"
+    };
+    AkDesignSource::Inline {
+        title: infer_inline_design_title(&source),
+        source,
+        pill,
+    }
+}
+
 pub fn attachment_inspector_source(
     cache_key: &str,
     attachment: &Attachment,
@@ -285,6 +311,7 @@ pub fn attachment_inspector_source(
     Some(AkDesignSource::Inline {
         title: attachment_display_title(attachment),
         source: cached_card_resolved_source(cache_key, cx)?,
+        pill: attachment_design_ext(attachment).unwrap_or(".akdesign"),
     })
 }
 
@@ -434,7 +461,9 @@ fn start_card_load_with_target(
                 source.display_title(),
             )
         }
-        AkDesignSource::Inline { title, source: s } => (
+        AkDesignSource::Inline {
+            title, source: s, ..
+        } => (
             default_pid,
             ProtoSource::InlineSource(s.clone()),
             title.clone(),

@@ -17,8 +17,8 @@ use crate::views::details;
 
 use super::{
     AkDesignCardCache, AkDesignCardStatus, AkDesignCardViewMode, attachment_card_cache_key,
-    attachment_display_title, card_view_mode, refresh_design_card, scoped_target_for_source,
-    start_attachment_card_load, start_card_load, toggle_card_view_mode,
+    attachment_design_ext, attachment_display_title, card_view_mode, refresh_design_card,
+    scoped_target_for_source, start_attachment_card_load, start_card_load, toggle_card_view_mode,
 };
 
 const MAX_INLINE_SOURCE_PREVIEW_CHARS: usize = 4_000;
@@ -133,13 +133,16 @@ pub fn render_inline_design_card(
     session_entity: &Entity<DesktopSession>,
     target: Option<&AgentTarget>,
     card_key: String,
-    source: AkDesignSource,
-    raw_source: Option<&str>,
+    source: &AkDesignSource,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let (scoped_target, scope) = scoped_target_for_source(session, target, &source);
+    let (scoped_target, scope) = scoped_target_for_source(session, target, source);
     let cache_key = source.cache_key(&scope.environment_id, &scope.mission_id, &scope.project_id);
+    let raw_source = match source {
+        AkDesignSource::Inline { source, .. } => Some(source.as_str()),
+        AkDesignSource::WorkspaceFile { .. } => None,
+    };
     render_card_shell(
         session_entity,
         CardShell {
@@ -152,7 +155,7 @@ pub fn render_inline_design_card(
             status: start_card_load(session, target, source.clone(), cx),
             raw_source,
             open_target: Some(source.clone()),
-            retry: RetryAction::Source(scope, Box::new(scoped_target), source),
+            retry: RetryAction::Source(scope, Box::new(scoped_target), source.clone()),
             bump,
         },
         cx,
@@ -175,9 +178,11 @@ pub fn render_attachment_design_card(
     let cache_key = attachment_card_cache_key(session, target, attachment);
     let (status, resolved) = start_attachment_card_load(session, target, item, attachment, cx);
     let title_fallback = attachment_display_title(attachment);
+    let pill_label = attachment_design_ext(attachment).unwrap_or(".akdesign");
     let open_target = resolved.as_ref().map(|src| AkDesignSource::Inline {
         title: title_fallback.clone(),
         source: src.clone(),
+        pill: pill_label,
     });
     render_card_shell(
         session_entity,
@@ -187,7 +192,7 @@ pub fn render_attachment_design_card(
             scope,
             scoped_target,
             title_fallback,
-            pill_label: ".akdesign",
+            pill_label,
             status,
             raw_source: resolved.as_deref(),
             open_target,
@@ -289,6 +294,7 @@ fn render_card_shell(
         );
     }
 
+    let pill_id = format!("akd-pill-{}-{}", shell.card_key, shell.pill_label);
     let header = hrow(8.0)
         .w_full()
         .justify_between()
@@ -307,7 +313,11 @@ fn render_card_shell(
                         .font_weight(FontWeight::SEMIBOLD)
                         .truncate(),
                 )
-                .child(components::pill_chip(shell.pill_label, true).h(px(20.0)))
+                .child(
+                    components::pill_chip(shell.pill_label, true)
+                        .h(px(20.0))
+                        .debug_selector(move || pill_id.clone()),
+                )
                 .child(status_badge(&shell.status, bump)),
         )
         .child(controls);
@@ -361,7 +371,7 @@ fn render_preview_body(
             .py(px(18.0))
             .bg(theme::NAV)
             .child(components::icon("scan-eye", 13.0, theme::MUTED))
-            .child(meta("Rendering .akdesign preview…".into()))
+            .child(meta(format!("Rendering {} preview…", shell.pill_label)))
             .into_any_element(),
         AkDesignCardStatus::Ready {
             response,

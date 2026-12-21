@@ -13,7 +13,20 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from .manifest import DEFAULT_ENGINE, VALID_ENGINES, ManifestError, ScreenConfig
+from .akd_compat import (
+    AkdStageError,
+    needs_akd_compat,
+    stage_legacy_akd_workspace,
+    stage_single_file_bounded,
+)
+from .manifest import (
+    AKD_SUFFIXES,
+    DEFAULT_ENGINE,
+    SOURCE_SUFFIXES,
+    VALID_ENGINES,
+    ManifestError,
+    ScreenConfig,
+)
 
 DEFAULT_AKORT_DESIGN_DEV_ROOT = Path("/projects/akort-design")
 _MAX_OUTPUT_CHARS = 800
@@ -290,6 +303,86 @@ def _resolve_theme_rel(screen: ScreenConfig, resolved_root: Path) -> tuple[Path 
     return theme_path, theme_path.relative_to(resolved_root).as_posix()
 
 
+def _is_legacy_akdesign_ext_error(exc: RunnerError) -> bool:
+    text = f"{exc}\n{exc.diagnostic}".lower()
+    return "must end with" in text and ".akdesign" in text
+
+
+def _wrap_stage_error(
+    exc: AkdStageError,
+    *,
+    staging_paths: Sequence[Path] = (),
+    temp_dirs: Sequence[Path] = (),
+) -> RunnerError:
+    clean = scrub_ephemeral_paths(str(exc), staging_paths=staging_paths, temp_dirs=temp_dirs)
+    return RunnerError(clean, diagnostic=str(exc))
+
+
+def _run_akd_with_legacy_fallback(
+    *,
+    build_cmd: Callable[[Path, str, str | None], list[str]],
+    resolved_root: Path,
+    rel_source: str,
+    theme_rel: str | None,
+    screen_id: str,
+    label: str,
+    deadline: float,
+    total_timeout: float,
+    staging_png: Path,
+    extra_temp_dirs: Sequence[Path] = (),
+) -> None:
+    try:
+        _run_step(
+            build_cmd(resolved_root, rel_source, theme_rel),
+            screen_id=screen_id,
+            label=label,
+            source_rel=rel_source,
+            deadline=deadline,
+            total_timeout=total_timeout,
+            staging_paths=(staging_png,),
+            temp_dirs=extra_temp_dirs,
+        )
+    except RunnerError as exc:
+        if not _is_legacy_akdesign_ext_error(exc) or deadline <= time.monotonic():
+            raise
+        try:
+            should_retry = needs_akd_compat(
+                resolved_root,
+                rel_source,
+                theme_rel,
+                f"{exc}\n{exc.diagnostic}",
+                deadline=deadline,
+            )
+        except AkdStageError as stage_exc:
+            raise _wrap_stage_error(
+                stage_exc, staging_paths=(staging_png,), temp_dirs=extra_temp_dirs
+            ) from stage_exc
+        if not should_retry:
+            raise
+        with tempfile.TemporaryDirectory(prefix="akort-parity-akd-") as stage_str:
+            stage_dir = Path(stage_str)
+            try:
+                aliased_source, aliased_theme = stage_legacy_akd_workspace(
+                    resolved_root, stage_dir, rel_source, theme_rel, deadline=deadline
+                )
+            except AkdStageError as stage_exc:
+                raise _wrap_stage_error(
+                    stage_exc,
+                    staging_paths=(staging_png,),
+                    temp_dirs=(*extra_temp_dirs, stage_dir),
+                ) from stage_exc
+            _run_step(
+                build_cmd(stage_dir, aliased_source, aliased_theme),
+                screen_id=screen_id,
+                label=label,
+                source_rel=rel_source,
+                deadline=deadline,
+                total_timeout=total_timeout,
+                staging_paths=(staging_png,),
+                temp_dirs=(*extra_temp_dirs, stage_dir),
+            )
+
+
 def export_with_engine(
     screen: ScreenConfig,
     repo_root: Path,
@@ -312,7 +405,7 @@ def export_with_engine(
     resolved_root = repo_root.resolve()
     rel_source = source_path.relative_to(resolved_root).as_posix()
     suffix = source_path.suffix.lower()
-    if suffix not in (".akdesign", ".fig"):
+    if suffix not in SOURCE_SUFFIXES:
         raise RunnerError(f"screen '{screen.id}': unsupported source extension {suffix!r}: {source_path}")
     deadline = time.monotonic() + timeout_secs
 
@@ -324,18 +417,19 @@ def export_with_engine(
             )
         theme_path, theme_rel = _resolve_theme_rel(screen, resolved_root)
         akd_bin = resolve_akort_design_bin(akort_design_bin)
-        if suffix == ".akdesign":
-            cmd = build_akort_design_render_command(
-                akd_bin, resolved_root, rel_source, staging_png, screen, theme_rel=theme_rel
-            )
-            _run_step(
-                cmd,
+        if suffix in AKD_SUFFIXES:
+            _run_akd_with_legacy_fallback(
+                build_cmd=lambda root, src, thm: build_akort_design_render_command(
+                    akd_bin, root, src, staging_png, screen, theme_rel=thm
+                ),
+                resolved_root=resolved_root,
+                rel_source=rel_source,
+                theme_rel=theme_rel,
                 screen_id=screen.id,
                 label="akort-design render",
-                source_rel=rel_source,
                 deadline=deadline,
                 total_timeout=timeout_secs,
-                staging_paths=(staging_png,),
+                staging_png=staging_png,
             )
             return
         with tempfile.TemporaryDirectory(prefix="akort-parity-akd-") as tmp_str:
@@ -353,22 +447,63 @@ def export_with_engine(
             )
             # akort-design jails --theme inside --root, so stage theme inside tmp_dir for imported .fig.
             if theme_path is not None and theme_rel is not None:
-                staged_theme = tmp_dir / theme_rel
-                staged_theme.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(theme_path, staged_theme)
+                try:
+                    stage_single_file_bounded(
+                        resolved_root, theme_rel, tmp_dir, deadline=deadline
+                    )
+                except AkdStageError as stage_exc:
+                    raise _wrap_stage_error(
+                        stage_exc, staging_paths=(staging_png,), temp_dirs=(tmp_dir,)
+                    ) from stage_exc
             render_cmd = build_akort_design_render_command(
                 akd_bin, tmp_dir, "source.akdesign", staging_png, screen, theme_rel=theme_rel
             )
-            _run_step(
-                render_cmd,
-                screen_id=screen.id,
-                label="akort-design render",
-                source_rel=rel_source,
-                deadline=deadline,
-                total_timeout=timeout_secs,
-                staging_paths=(staging_png,),
-                temp_dirs=(tmp_dir,),
-            )
+            try:
+                _run_step(
+                    render_cmd,
+                    screen_id=screen.id,
+                    label="akort-design render",
+                    source_rel=rel_source,
+                    deadline=deadline,
+                    total_timeout=timeout_secs,
+                    staging_paths=(staging_png,),
+                    temp_dirs=(tmp_dir,),
+                )
+            except RunnerError as exc:
+                if (
+                    theme_path is None
+                    or theme_rel is None
+                    or not theme_rel.lower().endswith(".akd")
+                    or not _is_legacy_akdesign_ext_error(exc)
+                    or deadline <= time.monotonic()
+                ):
+                    raise
+                try:
+                    aliased_theme = stage_single_file_bounded(
+                        resolved_root,
+                        theme_rel,
+                        tmp_dir,
+                        deadline=deadline,
+                        allocate_alias=True,
+                    )
+                except AkdStageError as stage_exc:
+                    raise _wrap_stage_error(
+                        stage_exc, staging_paths=(staging_png,), temp_dirs=(tmp_dir,)
+                    ) from stage_exc
+                (tmp_dir / theme_rel).unlink(missing_ok=True)
+                retry_cmd = build_akort_design_render_command(
+                    akd_bin, tmp_dir, "source.akdesign", staging_png, screen, theme_rel=aliased_theme
+                )
+                _run_step(
+                    retry_cmd,
+                    screen_id=screen.id,
+                    label="akort-design render",
+                    source_rel=rel_source,
+                    deadline=deadline,
+                    total_timeout=timeout_secs,
+                    staging_paths=(staging_png,),
+                    temp_dirs=(tmp_dir,),
+                )
         return
 
     if suffix == ".fig":
@@ -390,18 +525,19 @@ def export_with_engine(
         with tempfile.TemporaryDirectory(prefix="akort-parity-op-") as tmp_str:
             tmp_dir = Path(tmp_str)
             compiled_fig = tmp_dir / "source.fig"
-            build_cmd = build_akort_design_build_command(
-                akd_bin, resolved_root, rel_source, compiled_fig, screen, theme_rel=theme_rel
-            )
-            _run_step(
-                build_cmd,
+            _run_akd_with_legacy_fallback(
+                build_cmd=lambda root, src, thm: build_akort_design_build_command(
+                    akd_bin, root, src, compiled_fig, screen, theme_rel=thm
+                ),
+                resolved_root=resolved_root,
+                rel_source=rel_source,
+                theme_rel=theme_rel,
                 screen_id=screen.id,
                 label="akort-design build",
-                source_rel=rel_source,
                 deadline=deadline,
                 total_timeout=timeout_secs,
-                staging_paths=(staging_png,),
-                temp_dirs=(tmp_dir,),
+                staging_png=staging_png,
+                extra_temp_dirs=(tmp_dir,),
             )
             export_cmd = build_openpencil_export_command(op_bin, compiled_fig, staging_png, screen)
             proc = _run_step(

@@ -331,6 +331,7 @@ fn inline_akdesign_without_inspector_json_renders_png_and_diagnostics(cx: &mut T
     let src = AkDesignSource::Inline {
         title: "Inline Card".into(),
         source: "artboard Card 400x300 {}".into(),
+        pill: ".akdesign",
     };
     session.update(cx, |s, cx| {
         reset_ui_state(cx);
@@ -446,6 +447,7 @@ fn select_node_clears_akdesign_mode_and_restores_gate_view(cx: &mut TestAppConte
             AkDesignSource::Inline {
                 title: "Scratch".into(),
                 source: "rect {}".into(),
+                pill: ".akdesign",
             },
             cx,
         );
@@ -528,6 +530,7 @@ fn workspace_file_refreshes_on_reopen_and_inline_reloads_across_scope_change(
     let inline_src = AkDesignSource::Inline {
         title: "Card".into(),
         source: "artboard Card {}".into(),
+        pill: ".akdesign",
     };
     session.update(cx, |s, cx| {
         open_design_inspector_akdesign(s, inline_src.clone(), cx);
@@ -668,5 +671,148 @@ fn inspector_preserves_explicit_non_foreground_target_across_open_and_refresh(
                 .is_none()
         );
     });
+    store.close();
+}
+
+#[test]
+fn akd_source_pill_labels_match_extension() {
+    for (rel_path, expected) in [
+        ("designs/hero.akd", ".akd"),
+        ("designs/HERO.AKD", ".akd"),
+        ("designs/hero.akdesign", ".akdesign"),
+        ("designs/HERO.AKDESIGN", ".akdesign"),
+        ("designs/hero.fig", ".fig"),
+    ] {
+        let src = AkDesignSource::WorkspaceFile {
+            project_id: PROJECT_ATLAS.into(),
+            rel_path: rel_path.into(),
+        };
+        assert_eq!(src.pill_label(), expected, "rel_path={rel_path}");
+    }
+    let inline = AkDesignSource::Inline {
+        title: "Inline".into(),
+        source: "rect {}".into(),
+        pill: ".akdesign",
+    };
+    assert_eq!(inline.pill_label(), ".akdesign");
+    let inline_akd = AkDesignSource::Inline {
+        title: "Compact Modal".into(),
+        source: "rect {}".into(),
+        pill: ".akd",
+    };
+    assert_eq!(inline_akd.pill_label(), ".akd");
+}
+
+#[gpui::test]
+fn workspace_akd_opens_in_inspector_with_akd_pill_and_renders_ready(cx: &mut TestAppContext) {
+    let (rt, session, store, intercept) = boot(cx);
+    intercept.push_preview(v1::RenderDesignPreviewResponse {
+        title: "Hero AKD screen".into(),
+        png_artifact_id: "akd-preview-ext-001".into(),
+        png_sha256: sha('a'),
+        png_byte_len: PNG_4X3.len() as u32,
+        width: 4,
+        height: 3,
+        inspector_json: sample_inspector_json(),
+        check_passed: true,
+        ..Default::default()
+    });
+    intercept.push_png(PNG_4X3);
+    let src = AkDesignSource::WorkspaceFile {
+        project_id: PROJECT_ATLAS.into(),
+        rel_path: "designs/hero.akd".into(),
+    };
+    assert_eq!(src.pill_label(), ".akd");
+    session.update(cx, |s, cx| {
+        reset_ui_state(cx);
+        open_design_inspector_akdesign(s, src.clone(), cx);
+    });
+    drive(&rt, cx, &session);
+    {
+        let reqs = intercept.state.preview_reqs.lock();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].source,
+            Some(v1::render_design_preview_request::Source::WorkspacePath(
+                "designs/hero.akd".into()
+            ))
+        );
+    }
+    session.read_with(cx, |_, app| {
+        match &app
+            .try_global::<DesignInspectorUiState>()
+            .unwrap()
+            .akdesign_state
+        {
+            AkDesignPreviewState::Ready {
+                source,
+                image,
+                image_error,
+                ..
+            } => {
+                assert_eq!(source, &src);
+                assert_eq!(source.pill_label(), ".akd");
+                assert!(image_error.is_none() && image.is_some());
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+    });
+    let (_h, vcx) = cx.add_window_view(|_, _| InspectorHost {
+        session: session.clone(),
+        standalone: false,
+    });
+    draw(vcx);
+    assert!(vcx.debug_bounds("akdesign-header").is_some());
+    assert!(vcx.debug_bounds("akdesign-pill-.akd").is_some());
+    assert!(vcx.debug_bounds("akdesign-pill-.akdesign").is_none());
+    assert!(vcx.debug_bounds("akdesign-artboard-img").is_some());
+    assert!(vcx.debug_bounds("akdesign-diagnostics-card").is_some());
+    store.close();
+}
+
+#[gpui::test]
+fn inline_akd_opens_in_inspector_with_akd_pill(cx: &mut TestAppContext) {
+    let (rt, session, store, intercept) = boot(cx);
+    intercept.push_preview(v1::RenderDesignPreviewResponse {
+        title: "Compact Modal".into(),
+        png_artifact_id: "akd-inline-ext-001".into(),
+        png_sha256: sha('c'),
+        png_byte_len: PNG_4X3.len() as u32,
+        width: 4,
+        height: 3,
+        check_passed: true,
+        ..Default::default()
+    });
+    intercept.push_png(PNG_4X3);
+    let src = AkDesignSource::Inline {
+        title: "Compact Modal".into(),
+        source: "frame \"Compact Modal\" { width: 320 }".into(),
+        pill: ".akd",
+    };
+    session.update(cx, |s, cx| {
+        reset_ui_state(cx);
+        open_design_inspector_akdesign(s, src.clone(), cx);
+    });
+    drive(&rt, cx, &session);
+    session.read_with(cx, |_, app| {
+        match &app
+            .try_global::<DesignInspectorUiState>()
+            .unwrap()
+            .akdesign_state
+        {
+            AkDesignPreviewState::Ready { source, .. } => {
+                assert_eq!(source, &src);
+                assert_eq!(source.pill_label(), ".akd");
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+    });
+    let (_h, vcx) = cx.add_window_view(|_, _| InspectorHost {
+        session: session.clone(),
+        standalone: true,
+    });
+    draw(vcx);
+    assert!(vcx.debug_bounds("akdesign-pill-.akd").is_some());
+    assert!(vcx.debug_bounds("akdesign-pill-.akdesign").is_none());
     store.close();
 }

@@ -12,6 +12,16 @@ export interface CopyChipLabels {
   failedAnnounce: string;
 }
 
+export function selectFallbackTarget(target: HTMLElement | null | undefined): boolean {
+  if (!target || target.closest("[hidden]")) return false;
+  const range = document.createRange();
+  range.selectNodeContents(target);
+  const selection = window.getSelection();
+  selection?.removeAllRanges();
+  selection?.addRange(range);
+  return true;
+}
+
 export function CopyChip({
   text,
   labels,
@@ -42,15 +52,10 @@ export function CopyChip({
       await navigator.clipboard.writeText(text);
       settle("copied");
     } catch {
-      settle("failed");
       const target = selectRef?.current;
-      if (target) {
-        const range = document.createRange();
-        range.selectNodeContents(target);
-        const selection = window.getSelection();
-        selection?.removeAllRanges();
-        selection?.addRange(range);
-      }
+      if (target?.closest("[hidden]")) return;
+      settle("failed");
+      selectFallbackTarget(target);
     }
   }
 

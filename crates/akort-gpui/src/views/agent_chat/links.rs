@@ -575,7 +575,7 @@ pub fn resolve_workspace_file_link(
     Ok(link)
 }
 
-const KNOWN_EXTENSIONS: [&str; 24] = [
+const KNOWN_EXTENSIONS: [&str; 25] = [
     ".rs",
     ".ts",
     ".tsx",
@@ -598,6 +598,7 @@ const KNOWN_EXTENSIONS: [&str; 24] = [
     ".sql",
     ".txt",
     ".c",
+    ".akd",
     ".akdesign",
     ".fig",
 ];
@@ -608,26 +609,20 @@ fn token_has_known_extension(path_part: &str) -> bool {
 }
 
 fn try_extract_candidate(token: &str) -> Option<()> {
-    if token.contains("://") {
-        return None;
-    }
-    if token.starts_with("http:") || token.starts_with("https:") {
+    if token.contains("://") || token.starts_with("http:") || token.starts_with("https:") {
         return None;
     }
     let (path_part, suffix) = split_suffix(token);
     suffix.line?;
     let base = path_part.trim_matches(|c| matches!(c, '(' | '[' | '{' | '"' | '\''));
-    if base.is_empty() || base.contains(char::is_whitespace) {
-        return None;
-    }
-    if base.contains('\\') || base.starts_with("//") {
-        return None;
-    }
-    let has_slash = base.contains('/');
-    if !has_slash && !token_has_known_extension(base) {
-        return None;
-    }
-    if base.chars().any(|c| c.is_control() || c == '\0') {
+    if base.is_empty()
+        || base.contains(char::is_whitespace)
+        || base.contains('\\')
+        || base.starts_with("//")
+        || base.chars().any(|c| c.is_control() || c == '\0')
+        || is_bare_design_ext(base)
+        || (!base.contains('/') && !token_has_known_extension(base))
+    {
         return None;
     }
     Some(())
@@ -731,11 +726,17 @@ pub fn extract_design_file_tokens_for_root(
     results
 }
 
+fn is_bare_design_ext(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.eq_ignore_ascii_case(".akd") || name.eq_ignore_ascii_case(".akdesign")
+}
+
 fn is_valid_normalized_design_rel(relative_path: &str) -> bool {
+    if is_bare_design_ext(relative_path) {
+        return false;
+    }
     let lower = relative_path.to_ascii_lowercase();
-    lower.ends_with(".akdesign")
-        && relative_path.len() > ".akdesign".len()
-        && !relative_path.ends_with("/.akdesign")
+    lower.ends_with(".akd") || lower.ends_with(".akdesign")
 }
 
 pub fn normalize_design_rel_path(token: &str) -> Option<String> {

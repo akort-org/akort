@@ -60,6 +60,7 @@ pub enum AkDesignSource {
     Inline {
         title: String,
         source: String,
+        pill: &'static str,
     },
 }
 
@@ -88,7 +89,7 @@ impl AkDesignSource {
                 };
                 format!("scope:{env}:{mid}:{eff_pid}:file:{rel_path}")
             }
-            Self::Inline { title, source } => {
+            Self::Inline { title, source, .. } => {
                 let h = source
                     .as_bytes()
                     .iter()
@@ -102,12 +103,14 @@ impl AkDesignSource {
 
     pub fn pill_label(&self) -> &'static str {
         match self {
-            Self::WorkspaceFile { rel_path, .. }
-                if rel_path.trim().to_ascii_lowercase().ends_with(".fig") =>
-            {
-                ".fig"
+            Self::WorkspaceFile { rel_path, .. } => {
+                let lower = rel_path.trim().to_ascii_lowercase();
+                [".fig", ".akd", ".akdesign"]
+                    .into_iter()
+                    .find(|ext| lower.ends_with(ext))
+                    .unwrap_or(".akdesign")
             }
-            _ => ".akdesign",
+            Self::Inline { pill, .. } => pill,
         }
     }
 }
@@ -358,7 +361,9 @@ fn build_req(
                 source.display_title(),
             )
         }
-        AkDesignSource::Inline { title, source: src } => (
+        AkDesignSource::Inline {
+            title, source: src, ..
+        } => (
             default_pid,
             ProtoSrc::InlineSource(src.clone()),
             title.clone(),
@@ -622,7 +627,11 @@ fn render_header(
         .min_w_0()
         .child(icon("drafting-compass", 13.0, theme::ACCENT))
         .child(mono(size::CHROME_SMALL + bump, theme::INK, title))
-        .child(pill_chip(pill, true).h(px(20.0)))
+        .child(
+            pill_chip(pill, true)
+                .h(px(20.0))
+                .debug_selector(move || format!("akdesign-pill-{pill}")),
+        )
         .child(status_badge(state, bump));
     hrow(8.0)
         .debug_selector(|| "akdesign-header".into())

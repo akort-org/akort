@@ -1,4 +1,4 @@
-/* Install: bold closing statement, one build-from-source block, honest status */
+/* Install: bold closing statement, OS-aware install block, always-visible release and signing notice */
 
 .install {
   position: relative;
@@ -51,9 +51,66 @@
   background: var(--amber);
 }
 
+.install-switcher {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: var(--space-10);
+  padding: 5px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--surface-card) 82%, transparent);
+}
+
+.install-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: var(--hit-target);
+  padding: 0 var(--space-4);
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-small);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-base) var(--ease-out),
+    border-color var(--dur-base) var(--ease-out),
+    color var(--dur-base) var(--ease-out);
+}
+
+.install-tab:hover {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--surface-elevated) 60%, transparent);
+}
+
+.install-tab--active {
+  border-color: var(--amber-edge);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+}
+
+.install-tab-badge {
+  padding: 2px 6px;
+  border: 1px solid var(--amber-edge);
+  border-radius: var(--radius-pill);
+  background: var(--amber-soft);
+  color: var(--amber-text);
+  font-size: var(--text-caption);
+  line-height: 1.2;
+  letter-spacing: 0.04em;
+  text-transform: lowercase;
+}
+
 .install-block {
   width: 100%;
-  margin-top: var(--space-12);
+  margin-top: var(--space-5);
   text-align: left;
   overflow: hidden;
   background: var(--surface-card);
@@ -184,6 +241,7 @@
 .install-note {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: var(--space-2);
   margin-top: var(--space-8);
   font-size: var(--text-body);
@@ -197,6 +255,47 @@
   height: 6px;
   border-radius: var(--radius-pill);
   background: var(--amber);
+}
+
+.install-inline-link {
+  color: var(--text-secondary);
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 0.2em;
+  border-radius: var(--radius-xs);
+  transition:
+    color var(--dur-base) var(--ease-out),
+    text-decoration-color var(--dur-base) var(--ease-out);
+}
+
+.install-inline-link:hover {
+  color: var(--amber-text);
+  text-decoration-color: currentColor;
+}
+
+.install-signing {
+  max-width: 56ch;
+  margin-top: var(--space-4);
+  font-size: var(--text-caption);
+  line-height: 1.6;
+  color: var(--text-faint);
+  text-wrap: balance;
+}
+
+.install-signing-link {
+  color: var(--text-muted);
+  text-decoration: underline;
+  text-decoration-color: var(--border-default);
+  text-underline-offset: 0.2em;
+  border-radius: var(--radius-xs);
+  transition:
+    color var(--dur-base) var(--ease-out),
+    text-decoration-color var(--dur-base) var(--ease-out);
+}
+
+.install-signing-link:hover {
+  color: var(--amber-text);
+  text-decoration-color: currentColor;
 }
 
 .install-link {

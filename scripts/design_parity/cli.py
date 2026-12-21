@@ -211,7 +211,8 @@ def _cmd_export(args: argparse.Namespace) -> int:
                     timeout_secs=args.timeout,
                 )
         except (RunnerError, ManifestError, OSError) as exc:
-            print(f"{screen.id}: ERROR: {_diagnostic_error(exc)}", file=sys.stderr)
+            err_msg = _diagnostic_error(exc) if args.verbose else _report_error(exc)
+            print(f"{screen.id}: ERROR: {err_msg}", file=sys.stderr)
             failed = True
             continue
         print(f"{screen.id}: exported {ref_png} ({dims})")
@@ -600,6 +601,12 @@ def build_parser(repo_root: Path | None = None) -> argparse.ArgumentParser:
         type=float,
         default=_DEFAULT_EXPORT_TIMEOUT,
         help="Per-screen export timeout in seconds.",
+    )
+    export_parser.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Print full unscrubbed command diagnostics on export errors.",
     )
     export_parser.set_defaults(handler=_cmd_export)
 

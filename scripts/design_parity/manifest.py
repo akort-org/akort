@@ -48,8 +48,9 @@ _SCREEN_KEYS = _SHARED_OPTION_KEYS | frozenset(
 _MODES = frozenset({"dense", "guided"})
 _FONT_POLICIES = frozenset({"warn", "strict", "allow"})
 _TARGET_KEYS = ("node", "page", "page_id")
+AKD_SUFFIXES = frozenset({".akd", ".akdesign"})
 _FIG_SUFFIXES = frozenset({".fig"})
-_SOURCE_SUFFIXES = frozenset({".akdesign", ".fig"})
+SOURCE_SUFFIXES = AKD_SUFFIXES | _FIG_SUFFIXES
 
 
 class ManifestError(ValueError):
@@ -411,7 +412,7 @@ def _parse_screen(
         raise ManifestError(f"{context}: missing required key 'source' (or legacy 'fig')")
     if has_source:
         source = _parse_relative_path(
-            table["source"], "source", context, allowed_suffixes=_SOURCE_SUFFIXES
+            table["source"], "source", context, allowed_suffixes=SOURCE_SUFFIXES
         )
     else:
         source = _parse_relative_path(

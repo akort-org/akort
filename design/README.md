@@ -1,11 +1,11 @@
 # Design Parity Harness
 
-Compares `akort-design` (primary) or OpenPencil (fallback) `.akdesign` / `.fig` exports against headless `akort-desktop` captures.
+Compares `akort-design` (primary) or OpenPencil (fallback) `.akd` (legacy `.akdesign`) / `.fig` exports against headless `akort-desktop` captures.
 
 ## Directory Layout
 
 - `design/parity.toml` — manifest defining defaults and screens to verify.
-- `design/screens/<id>.akdesign` or `<id>.fig` — checked-in design source files (currently empty with `.gitkeep`; screens stay `enabled = false` until their source file is added).
+- `design/screens/<id>.akd`, `<id>.akdesign` (legacy alias), or `<id>.fig` — checked-in design source files (currently empty with `.gitkeep`; screens stay `enabled = false` until their source file is added).
 - `design/.parity-out/` — default output directory for generated PNGs and JSON reports (gitignored).
 
 ## Manifest Schema (`design/parity.toml`)
@@ -15,7 +15,7 @@ Compares `akort-design` (primary) or OpenPencil (fallback) `.akdesign` / `.fig` 
 | Field | Scope | Default | Description |
 | --- | --- | --- | --- |
 | `id` | `[[screen]]` | required | Unique screen identifier used for `--screen` and output filenames. |
-| `source` | `[[screen]]` | required* | Relative path to a `.akdesign` or `.fig` source file, symlink-jailed to repo root (mutually exclusive with `fig`). |
+| `source` | `[[screen]]` | required* | Relative path to a `.akd`, legacy `.akdesign`, or `.fig` source file, symlink-jailed to repo root (mutually exclusive with `fig`). |
 | `fig` | `[[screen]]` | required* | Legacy alias for `.fig` source files (mutually exclusive with `source`). Exactly one of `source` or `fig` must be set. |
 | `view` | `[[screen]]` | required | Target `akort-desktop` view identifier to capture. |
 | `node` | `[[screen]]` | optional | Node ID to export (mutually exclusive with `page` and `page_id`). |
@@ -39,13 +39,14 @@ Compares `akort-design` (primary) or OpenPencil (fallback) `.akdesign` / `.fig` 
 ### Reference Export Engines & Binary Resolution
 
 - **`akort-design` (default)**:
-  - `.akdesign` sources run `akort-design --root <repo> render <source> -f png -s <scale> -o <out>` (plus `--node`, `--viewport`, `--mode`, `--theme` when configured).
+  - `.akd` (primary) and `.akdesign` (legacy alias) sources run `akort-design --root <repo> render <source> -f png -s <scale> -o <out>` (plus `--node`, `--viewport`, `--mode`, `--theme` when configured).
+  - When paired with an older `.akdesign`-only `akort-design` binary that rejects `.akd` paths (or `.akd` `theme` paths), the harness transparently stages a bounded, symlink-jailed copy in a private temp directory with non-colliding `.akdesign` aliases and retries without modifying the repository.
   - `.fig` sources run a 2-step headless flow in a private temp dir: `akort-design import <fig> -o <tmp>/source.akdesign` followed by `akort-design --root <tmp> render source.akdesign ...`.
   - Page-by-name (`page`) is not supported by `akort-design render`; use `node` / `page_id` or pass `--engine openpencil`.
   - Binary precedence: `--akort-design-bin` → `AKORT_DESIGN_BIN` → `akort-design` on `PATH` → `/projects/akort-design/target/release/akort-design` → `/projects/akort-design/target/debug/akort-design`.
 - **`openpencil` (fallback via `--engine openpencil` or `engine = "openpencil"`)**:
   - `.fig` sources run `openpencil export <fig> -f png -s <scale> --font-policy <policy> -o <out>`.
-  - `.akdesign` sources compile in a private temp dir via `akort-design --root <repo> build <source> -o <tmp>/source.fig` (forwarding `--viewport`, `--mode`, `--theme`), then invoke `openpencil export`.
+  - `.akd` and legacy `.akdesign` sources compile in a private temp dir via `akort-design --root <repo> build <source> -o <tmp>/source.fig` (forwarding `--viewport`, `--mode`, `--theme`, with the same transparent `.akdesign` staging fallback for legacy binaries), then invoke `openpencil export`.
   - Binary precedence: `--openpencil-bin` → `OPENPENCIL_BIN` → `openpencil` on `PATH` → `~/.local/bin/openpencil`.
 
 ### Backend & Seeding
@@ -103,7 +104,7 @@ Passing `--json <path>` writes a UTF-8 JSON report:
 
 Each checked screen writes these artifacts to `--out-dir` (default `design/.parity-out/`):
 
-- `<id>.ref.png` — reference PNG exported from the `.fig` file.
+- `<id>.ref.png` — reference PNG exported from the `.akd`, `.akdesign`, or `.fig` file.
 - `<id>.app.png` — screenshot captured from `akort-desktop`.
 - `<id>.diff.png` — highlighted pixel-diff overlay.
 - `<id>.compare.png` — side-by-side comparison image.
@@ -122,8 +123,8 @@ Failed `export`, `capture`, or `check` runs clear stale outputs and publish atom
 
 ## Quick Workflow
 
-1. Drop `<screen>.akdesign` (or `<screen>.fig`) into `design/screens/`.
-2. Point `source = "design/screens/<screen>.akdesign"` (or legacy `fig`) and set `enabled = true` in `design/parity.toml`.
+1. Drop `<screen>.akd` (or legacy `<screen>.akdesign` / `<screen>.fig`) into `design/screens/`.
+2. Point `source = "design/screens/<screen>.akd"` (or legacy `.akdesign` / `fig`) and set `enabled = true` in `design/parity.toml`.
 3. Run:
 
 ```bash

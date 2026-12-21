@@ -94,6 +94,61 @@ sys.exit(2)
     return _make_exec(stub_path, script)
 
 
+def _make_stub_legacy_akort_design(stub_path: Path, log_path: Path, w: int = 320, h: int = 320) -> Path:
+    script = f"""#!{sys.executable}
+import json, pathlib, sys
+log_path = pathlib.Path({str(log_path)!r})
+argv = sys.argv[1:]
+rec = {{"tool": "akort-design", "argv": argv}}
+root = pathlib.Path(argv[argv.index("--root") + 1]) if "--root" in argv else None
+if "import" in argv:
+    out_path = pathlib.Path(argv[argv.index("-o") + 1])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(b"stub-akdesign")
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\\n")
+    sys.exit(0)
+mode = "render" if "render" in argv else "build"
+entry = argv[argv.index(mode) + 1]
+theme = argv[argv.index("--theme") + 1] if "--theme" in argv else None
+if root is not None:
+    rec["entry_exists"] = (root / entry).is_file()
+    rec["staged_files"] = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+    if (root / entry).is_file():
+        rec["entry_text"] = (root / entry).read_text(encoding="utf-8")
+    sib = root / "design/screens/main.akdesign"
+    if sib.is_file():
+        rec["sibling_text"] = sib.read_text(encoding="utf-8")
+    if theme is not None:
+        rec["theme_exists"] = (root / theme).is_file()
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(rec) + "\\n")
+for rel in (entry, theme):
+    if rel is not None and rel.lower().endswith(".akd"):
+        sys.stderr.write(f"error[LinkError]: link error: module path '{{rel}}' must end with '.akdesign'\\n")
+        sys.exit(1)
+if root is not None and (root / entry).is_file():
+    import re
+    for line in (root / entry).read_text(encoding="utf-8").splitlines():
+        m = re.match(r'^use\\s+"([^"]+\\.akd)"', line.strip())
+        if m:
+            sys.stderr.write(f"error[LinkError]: module path '{{m.group(1)}}' must end with '.akdesign'\\n")
+            sys.exit(1)
+out_path = pathlib.Path(argv[argv.index("-o") + 1])
+out_path.parent.mkdir(parents=True, exist_ok=True)
+if mode == "build":
+    out_path.write_bytes(b"stub-fig")
+    sys.exit(0)
+import numpy as np
+from PIL import Image
+arr = np.empty(({h}, {w}, 4), dtype=np.uint8)
+arr[...] = (24, 32, 48, 255)
+Image.fromarray(arr, mode="RGBA").save(out_path, format="PNG")
+sys.exit(0)
+"""
+    return _make_exec(stub_path, script)
+
+
 def _read_log(log_path: Path) -> list[dict[str, object]]:
     if not log_path.exists():
         return []
@@ -245,6 +300,29 @@ theme = false
             with self.subTest(case=name):
                 with self.assertRaises(manifest.ManifestError):
                     manifest.load_manifest(self._write_manifest(content))
+
+    def test_akd_primary_source_manifest_parsing_and_rejections(self) -> None:
+        mpath = self._write_manifest(
+            """
+[[screen]]
+id = "akd-primary"
+source = "design/screens/main.akd"
+theme = "design/tokens/oled.akd"
+view = "home"
+"""
+        )
+        loaded = manifest.load_manifest(mpath)
+        scr = loaded.by_id()["akd-primary"]
+        self.assertEqual(scr.source, "design/screens/main.akd")
+        self.assertEqual(scr.fig, "design/screens/main.akd")
+        self.assertEqual(scr.theme, "design/tokens/oled.akd")
+        for name, bad in {
+            "fig_with_akd_ext": '[[screen]]\nid = "a"\nfig = "a.akd"\nview = "v"\n',
+            "source_akd_parent": '[[screen]]\nid = "a"\nsource = "../a.akd"\nview = "v"\n',
+        }.items():
+            with self.subTest(case=name):
+                with self.assertRaises(manifest.ManifestError):
+                    manifest.load_manifest(self._write_manifest(bad))
 
 
 class AkortDesignExportAndCheckTests(unittest.TestCase):
@@ -601,6 +679,280 @@ enabled = true
         enabled_payload = json.loads(enabled_report.read_text(encoding="utf-8"))
         self.assertTrue(enabled_payload["passed"])
         self.assertEqual(enabled_payload["summary"], {"total": 1, "passed": 1, "failed": 0, "errored": 0})
+
+    def test_export_akd_native_with_akort_design(self) -> None:
+        self._touch("design/screens/main.akd", "screen Main {}")
+        self._touch("design/tokens/oled.akd", "tokens OLED {}")
+        mpath = self._write_manifest(
+            """
+[[screen]]
+id = "main"
+source = "design/screens/main.akd"
+view = "home"
+size = "320x320"
+theme = "design/tokens/oled.akd"
+enabled = true
+"""
+        )
+        rc, _, stderr = _run_cli([
+            "export", "--manifest", str(mpath), "--out-dir", str(self.out_dir),
+            "--akort-design-bin", str(self.akd_bin),
+        ])
+        self.assertEqual(rc, 0, stderr)
+        self.assertTrue((self.out_dir / "main.ref.png").is_file())
+        calls = _read_log(self.log)
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]["argv"]
+        self.assertEqual(argv[:5], ["--root", str(self.tmp.resolve()), "render", "design/screens/main.akd", "-f"])
+        self.assertEqual(argv[argv.index("--theme") + 1], "design/tokens/oled.akd")
+        self.assertTrue(calls[0]["theme_exists"])
+
+    def test_export_akd_legacy_fallback_aliases_without_clobber_or_repo_mutation(self) -> None:
+        self._touch("design/akdesign.toml", 'name = "Test"\n')
+        self._touch("design/screens/main.akd", 'use "../tokens/akort-oled.akd"\nscreen Main {}\n')
+        self._touch("design/screens/main.akdesign", "REAL_SIBLING\n")
+        self._touch("design/tokens/akort-oled.akd", "tokens OLED {}\n")
+        outside = self.tmp.parent / f"outside-akd-{os.getpid()}.akd"
+        outside.write_text("SECRET\n", encoding="utf-8")
+        self.addCleanup(lambda: outside.unlink(missing_ok=True))
+        (self.tmp / "design/screens/escape.akd").symlink_to(outside)
+        legacy_bin = _make_stub_legacy_akort_design(self.tmp / "legacy-akd", self.log)
+        mpath = self._write_manifest(
+            '[[screen]]\nid = "main"\nsource = "design/screens/main.akd"\nview = "home"\n'
+            'size = "320x320"\ntheme = "design/tokens/akort-oled.akd"\nenabled = true\n'
+        )
+        repo_before = sorted(p.relative_to(self.tmp).as_posix() for p in (self.tmp / "design").rglob("*"))
+        rc, _, stderr = _run_cli([
+            "export", "--manifest", str(mpath), "--out-dir", str(self.out_dir),
+            "--akort-design-bin", str(legacy_bin),
+        ])
+        self.assertEqual(rc, 0, stderr)
+        self.assertTrue((self.out_dir / "main.ref.png").is_file())
+        calls = _read_log(self.log)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["argv"][:4], ["--root", str(self.tmp.resolve()), "render", "design/screens/main.akd"])
+        retry_argv = calls[1]["argv"]
+        self.assertNotEqual(retry_argv[1], str(self.tmp.resolve()))
+        self.assertEqual(retry_argv[3], "design/screens/main-akd-compat-1.akdesign")
+        self.assertEqual(retry_argv[retry_argv.index("--theme") + 1], "design/tokens/akort-oled.akdesign")
+        self.assertTrue(calls[1]["entry_exists"])
+        self.assertTrue(calls[1]["theme_exists"])
+        self.assertEqual(calls[1]["sibling_text"], "REAL_SIBLING\n")
+        self.assertIn('use "../tokens/akort-oled.akdesign"', calls[1]["entry_text"])
+        self.assertIn("design/akdesign.toml", calls[1]["staged_files"])
+        self.assertFalse(any("escape" in name for name in calls[1]["staged_files"]))
+        self.assertFalse(Path(retry_argv[1]).exists())
+        repo_after = sorted(p.relative_to(self.tmp).as_posix() for p in (self.tmp / "design").rglob("*"))
+        self.assertEqual(repo_before, repo_after)
+        self.assertEqual((self.tmp / "design/screens/main.akdesign").read_text(encoding="utf-8"), "REAL_SIBLING\n")
+
+    def test_export_akd_non_legacy_error_does_not_retry(self) -> None:
+        self._touch("design/screens/main.akd", "bad dsl")
+        fail_bin = _make_exec(
+            self.tmp / "parse-fail-akd",
+            f"#!{sys.executable}\nimport json, pathlib, sys\n"
+            f"with pathlib.Path({str(self.log)!r}).open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'argv': sys.argv[1:]}) + '\\n')\n"
+            "sys.stderr.write('parse error: unexpected token\\n')\nsys.exit(1)\n",
+        )
+        mpath = self._write_manifest(
+            '[[screen]]\nid = "main"\nsource = "design/screens/main.akd"\nview = "home"\nsize = "320x320"\nenabled = true\n'
+        )
+        rc, _, stderr = _run_cli([
+            "export", "--manifest", str(mpath), "--out-dir", str(self.out_dir),
+            "--akort-design-bin", str(fail_bin),
+        ])
+        self.assertEqual(rc, 1)
+        self.assertIn("unexpected token", stderr)
+        self.assertEqual(len(_read_log(self.log)), 1)
+
+    def test_openpencil_fallback_for_akd_native_and_legacy(self) -> None:
+        self._touch("design/screens/a.akd", 'use "../tokens/oled.akd"\nscreen A {}\n')
+        self._touch("design/tokens/oled.akd", "tokens OLED {}\n")
+        mpath = self._write_manifest(
+            """
+[[screen]]
+id = "from-akd"
+source = "design/screens/a.akd"
+view = "home"
+page = "Main"
+size = "320x320"
+theme = "design/tokens/oled.akd"
+enabled = true
+"""
+        )
+        rc, _, stderr = _run_cli([
+            "export", "--manifest", str(mpath), "--out-dir", str(self.out_dir),
+            "--engine", "openpencil", "--akort-design-bin", str(self.akd_bin), "--openpencil-bin", str(self.op_bin),
+        ])
+        self.assertEqual(rc, 0, stderr)
+        native_calls = _read_log(self.log)
+        self.assertEqual(len(native_calls), 2)
+        self.assertEqual(native_calls[0]["argv"][:5], ["--root", str(self.tmp.resolve()), "build", "design/screens/a.akd", "-o"])
+        self.assertEqual(native_calls[1]["tool"], "openpencil")
+
+        self.log.unlink()
+        legacy_bin = _make_stub_legacy_akort_design(self.tmp / "legacy-op-akd", self.log)
+        rc_leg, _, stderr_leg = _run_cli([
+            "export", "--manifest", str(mpath), "--out-dir", str(self.out_dir),
+            "--engine", "openpencil", "--akort-design-bin", str(legacy_bin), "--openpencil-bin", str(self.op_bin),
+        ])
+        self.assertEqual(rc_leg, 0, stderr_leg)
+        leg_calls = _read_log(self.log)
+        self.assertEqual(len(leg_calls), 3)
+        self.assertEqual(leg_calls[0]["argv"][:4], ["--root", str(self.tmp.resolve()), "build", "design/screens/a.akd"])
+        self.assertEqual(leg_calls[1]["argv"][3], "design/screens/a.akdesign")
+        self.assertEqual(leg_calls[1]["argv"][leg_calls[1]["argv"].index("--theme") + 1], "design/tokens/oled.akdesign")
+        self.assertFalse(Path(leg_calls[1]["argv"][1]).exists())
+        self.assertEqual(leg_calls[2]["tool"], "openpencil")
+        self.assertEqual(leg_calls[2]["argv"][:2], ["export", leg_calls[1]["argv"][5]])
+        self.assertEqual(list((self.tmp / "design").rglob("*.akdesign")), [])
+
+    def test_export_fig_with_legacy_akd_theme_and_missing_akd_label(self) -> None:
+        self._touch("design/screens/legacy.fig", "fig-bytes")
+        self._touch("design/tokens/dark.akd", "tokens Dark {}\n")
+        legacy_bin = _make_stub_legacy_akort_design(self.tmp / "legacy-fig-akd", self.log)
+        mpath = self._write_manifest(
+            """
+[[screen]]
+id = "fig-akd-theme"
+fig = "design/screens/legacy.fig"
+view = "imports"
+size = "320x320"
+theme = "design/tokens/dark.akd"
+enabled = true
+"""
+        )
+        rc, _, stderr = _run_cli([
+            "export", "--manifest", str(mpath), "--out-dir", str(self.out_dir),
+            "--akort-design-bin", str(legacy_bin),
+        ])
+        self.assertEqual(rc, 0, stderr)
+        calls = _read_log(self.log)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[2]["argv"][calls[2]["argv"].index("--theme") + 1], "design/tokens/dark.akdesign")
+        self.assertTrue(calls[2]["theme_exists"])
+
+        missing_screen = manifest.ScreenConfig(id="missing", source="design/screens/missing.akd", view="home")
+        with self.assertRaisesRegex(runner.RunnerError, "source file not found"):
+            runner.export_screen(missing_screen, self.tmp, self.out_dir / "missing.ref.png")
+
+    def test_legacy_sibling_graph_for_both_engines_and_akdesign_entry(self) -> None:
+        self._touch("akdesign.toml", 'name = "Root"\n')
+        self._touch("tokens/theme.akd", "tokens Theme {}\n")
+        self._touch("shared/colors.akd", "tokens Colors {}\n")
+        self._touch(
+            "screens/linked.akd",
+            'use "tokens/theme.akd"\nuse "shared/colors.akd"\n'
+            'artboard "tokens/theme.akd" { text "use \\"tokens/theme.akd\\"" }\n',
+        )
+        self._touch("screens/main.akdesign", 'use "tokens/theme.akd"\nartboard "tokens/theme.akd" {}\n')
+        legacy_bin = _make_stub_legacy_akort_design(self.tmp / "legacy-graph", self.log)
+        for sid, src, eng in (
+            ("linked-akd", "screens/linked.akd", "akort-design"),
+            ("linked-op", "screens/linked.akd", "openpencil"),
+            ("main-akdesign", "screens/main.akdesign", "akort-design"),
+        ):
+            with self.subTest(screen=sid):
+                self.log.unlink(missing_ok=True)
+                mpath = self._write_manifest(
+                    f'[[screen]]\nid = "{sid}"\nsource = "{src}"\nview = "home"\nsize = "320x320"\nenabled = true\n'
+                )
+                args = [
+                    "export", "--manifest", str(mpath), "--out-dir", str(self.out_dir),
+                    "--engine", eng, "--akort-design-bin", str(legacy_bin), "--openpencil-bin", str(self.op_bin),
+                ]
+                rc, _, stderr = _run_cli(args)
+                self.assertEqual(rc, 0, stderr)
+                calls = _read_log(self.log)
+                retry = calls[1]
+                self.assertIn("tokens/theme.akdesign", retry["staged_files"])
+                if sid.startswith("linked"):
+                    self.assertIn("shared/colors.akdesign", retry["staged_files"])
+                self.assertIn('use "tokens/theme.akdesign"', retry["entry_text"])
+                self.assertIn('artboard "tokens/theme.akd"', retry["entry_text"])
+
+    def test_legacy_use_scanner_preserves_strings_comments_and_collision_aliases(self) -> None:
+        from design_parity import akd_compat
+        import time
+
+        self._touch("tokens/theme.akd", "tokens New {}\n")
+        self._touch("tokens/theme.akdesign", "EXISTING_THEME\n")
+        self._touch("tokens/dircoll.akd", "tokens Dir {}\n")
+        self._touch(
+            "screens/home.akd",
+            '// use "tokens/theme.akd"\n'
+            '/* use "tokens/theme.akd" */\n'
+            'use "tokens/theme.akd"\n'
+            'use "tokens/theme.akd" as custom\n'
+            'use "tokens/dircoll.akd"\n'
+            'artboard "tokens/theme.akd" {\n'
+            '  use "tokens/theme.akd"\n'
+            '  text "use \\"tokens/theme.akd\\""\n'
+            '}\n',
+        )
+        with tempfile.TemporaryDirectory() as stage_str:
+            stage_dir = Path(stage_str)
+            (stage_dir / "tokens/dircoll.akdesign").mkdir(parents=True)
+            aliased_src, _ = akd_compat.stage_legacy_akd_workspace(
+                self.tmp.resolve(), stage_dir, "screens/home.akd", None, deadline=time.monotonic() + 10.0
+            )
+            self.assertEqual((stage_dir / "tokens/theme.akdesign").read_text(encoding="utf-8"), "EXISTING_THEME\n")
+            self.assertTrue((stage_dir / "tokens/theme-akd-compat-1.akdesign").is_file())
+            self.assertTrue((stage_dir / "tokens/dircoll-akd-compat-1.akdesign").is_file())
+            out = (stage_dir / aliased_src).read_text(encoding="utf-8")
+            self.assertIn('// use "tokens/theme.akd"\n', out)
+            self.assertIn('/* use "tokens/theme.akd" */\n', out)
+            self.assertIn('use "tokens/theme-akd-compat-1.akdesign" as "theme"\n', out)
+            self.assertIn('use "tokens/theme-akd-compat-1.akdesign" as custom\n', out)
+            self.assertIn('use "tokens/dircoll-akd-compat-1.akdesign" as "dircoll"\n', out)
+            self.assertIn('artboard "tokens/theme.akd" {\n  use "tokens/theme.akd"\n', out)
+
+    def test_export_error_scrubs_temp_paths_unless_verbose(self) -> None:
+        self._touch("screens/main.akd", 'use "tokens/theme.akd"\n')
+        self._touch("tokens/theme.akd", "tokens T {}\n")
+        fail_retry = _make_exec(
+            self.tmp / "fail-retry-akd",
+            f"#!{sys.executable}\nimport pathlib, sys\nargv = sys.argv[1:]\n"
+            "root = argv[argv.index('--root') + 1]\n"
+            "entry = argv[argv.index('render') + 1]\n"
+            "if entry.endswith('.akd'):\n"
+            "    sys.stderr.write(f\"module path '{entry}' must end with '.akdesign'\\n\")\n"
+            "else:\n"
+            "    sys.stderr.write(f'boom inside {root}/{entry}\\n')\n"
+            "sys.exit(1)\n",
+        )
+        mpath = self._write_manifest(
+            '[[screen]]\nid = "s"\nsource = "screens/main.akd"\nview = "home"\nsize = "320x320"\nenabled = true\n'
+        )
+        rc, _, err = _run_cli(["export", "--manifest", str(mpath), "--out-dir", str(self.out_dir), "--akort-design-bin", str(fail_retry)])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("akort-parity-akd-", err)
+        self.assertIn("<tmp-dir>", err)
+        rc_v, _, err_v = _run_cli([
+            "export", "--manifest", str(mpath), "--out-dir", str(self.out_dir),
+            "--akort-design-bin", str(fail_retry), "--verbose",
+        ])
+        self.assertEqual(rc_v, 1)
+        self.assertIn("akort-parity-akd-", err_v)
+
+    def test_staging_enforces_deadline_and_rewritten_byte_budget(self) -> None:
+        from design_parity import akd_compat
+        import time
+
+        self._touch("tokens/theme.akd", "tokens T {}\n")
+        self._touch("tokens/theme.akdesign", "EXISTING\n")
+        self._touch("screens/a.akd", 'use "tokens/theme.akd"\n')
+        with tempfile.TemporaryDirectory() as stage_str:
+            with self.assertRaisesRegex(akd_compat.AkdStageError, "timed out"):
+                akd_compat.stage_legacy_akd_workspace(
+                    self.tmp.resolve(), Path(stage_str), "screens/a.akd", None, deadline=time.monotonic() - 1.0
+                )
+            with self.assertRaisesRegex(akd_compat.AkdStageError, "written_bytes"):
+                akd_compat.stage_legacy_akd_workspace(
+                    self.tmp.resolve(), Path(stage_str), "screens/a.akd", None,
+                    deadline=time.monotonic() + 10.0, max_bytes=45,
+                )
 
 
 if __name__ == "__main__":

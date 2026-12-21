@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "akort-browser-host"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "akort-client",
  "serde_json",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "akort-client"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "akort-daemon",
  "akort-mesh",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "akort-daemon"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "akort-client",
  "akort-mesh",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "akort-desktop"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "akort-client",
  "akort-gpui",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "akort-evals"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "akort-daemon",
  "axum",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "akort-gpui"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "akort-client",
  "akort-proto",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "akort-mcp-bridge"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "rustix",
  "serde",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "akort-mesh"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "akort-mobile-ffi"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "akort-client",
  "akort-mesh",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "akort-proto"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "prost",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "akort-shim"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "hex",
  "nix 0.29.0",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "akort-test-alloc"
-version = "1.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "aligned"

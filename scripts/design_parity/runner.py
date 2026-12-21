@@ -29,6 +29,7 @@ from .engines import (
     resolve_openpencil_bin,
 )
 from .manifest import (
+    AKD_SUFFIXES,
     MAX_DIM,
     MIN_DIM,
     Dimensions,
@@ -181,7 +182,7 @@ def export_screen(
     except ManifestError as exc:
         raise RunnerError(str(exc)) from exc
     if not source_path.is_file():
-        label = "source file" if source_path.suffix.lower() == ".akdesign" else "fig file"
+        label = "source file" if source_path.suffix.lower() in AKD_SUFFIXES else "fig file"
         raise RunnerError(f"screen '{screen.id}': {label} not found: {source_path}")
 
     target_png.parent.mkdir(parents=True, exist_ok=True)
