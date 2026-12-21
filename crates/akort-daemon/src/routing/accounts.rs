@@ -1019,8 +1019,20 @@ impl AccountPool {
     }
 
     fn remove_created_home(&self, home: &Path) {
-        if std::fs::remove_dir(home).is_ok() {
-            self.pins().remove(home);
+        match std::fs::remove_dir(home) {
+            Ok(()) => {
+                self.pins().remove(home);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.pins().remove(home);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    home = %home.display(),
+                    %error,
+                    "failed to remove newly created isolated home during rollback"
+                );
+            }
         }
     }
 
@@ -2939,14 +2951,20 @@ pub(crate) fn add_account_source(
         Ok(row)
     });
     if row.is_err() {
-        for path in &written_files {
-            let _ = std::fs::remove_file(path);
-        }
+        super::local_import::cleanup_written_files(&written_files);
         if let Some(home) = &created_home {
             pool.remove_created_home(home);
         }
     }
     let row = row.map_err(rejection)?;
+    if !written_files.is_empty() || created_home.is_some() {
+        tx.on_rollback(move || {
+            super::local_import::cleanup_written_files(&written_files);
+            if let Some(home) = &created_home {
+                pool.remove_created_home(home);
+            }
+        });
+    }
     sync_routable_account_in_tx(tx, &row);
     record_admission_reads(tx, &state_dir, &reads);
     Ok(Accepted::completed(row.generation, Some(source_ref(&row))))

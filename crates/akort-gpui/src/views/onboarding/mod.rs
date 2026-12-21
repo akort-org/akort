@@ -2,6 +2,7 @@
 
 mod catalog;
 mod catalog_ops;
+mod catalog_probe;
 mod chrome;
 mod custom_v1_form;
 mod projects_cache;
@@ -21,15 +22,16 @@ use crate::layout::LayoutRects;
 use crate::session::{DesktopSession, ManagementView, OnboardingStep};
 
 pub use catalog::{
-    NamedSubscription, OnboardingProviderSummary, ProviderEntry, onboarding_provider_summary,
-    probe_local_providers_in,
+    NamedSubscription, OnboardingProviderSummary, ProviderEntry, is_supported_account_provider,
+    onboarding_provider_summary, supports_local_credential_import,
 };
 pub use catalog_ops::{
     add_custom_v1_provider, add_named_sub_for_provider, filtered_provider_ids,
-    import_selected_onboarding_accounts, set_named_sub_slug, set_provider_filter,
-    set_provider_search_query, toggle_provider_checked, validate_custom_v1_url,
-    validate_selected_onboarding_accounts,
+    import_selected_onboarding_accounts, import_selected_onboarding_accounts_with_advance,
+    set_named_sub_slug, set_provider_filter, set_provider_search_query, toggle_provider_checked,
+    validate_custom_v1_url, validate_selected_onboarding_accounts,
 };
+pub use catalog_probe::probe_local_providers_in;
 pub use projects_cache::{
     DetectedImportSource, DetectedLocalRepo, RESERVED_WORKSPACE_KIND, apply_create_project_receipt,
     build_create_project_command, cached_projects_for_env, cached_projects_snapshot,
@@ -41,9 +43,11 @@ pub use projects_cache::{
 #[cfg(any(test, debug_assertions))]
 pub use state::reset_onboarding_state_for_tests;
 pub use state::{
-    ProviderFilter, WorkflowMode, enabled_workflow_stages, reset_onboarding_ui_state,
-    set_workflow_mode, toggle_workflow_stage, workflow_mode,
+    ProviderFilter, WorkflowMode, enabled_workflow_stage_names, enabled_workflow_stages,
+    reset_onboarding_ui_state, set_workflow_mode, sync_workflow_to_session, toggle_workflow_stage,
+    workflow_mode,
 };
+pub use step_start::{PICK_WORKSPACE_NOTICE, launch_first_thread_from_onboarding};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OnboardingStageGeometry {
@@ -134,7 +138,7 @@ pub fn render_onboarding(
 
     let content = match step {
         OnboardingStep::Connect => {
-            step_providers::render_step_providers(&provider_summary, bump, cx)
+            step_providers::render_step_providers(session, &provider_summary, bump, cx)
         }
         OnboardingStep::Project => {
             step_workspaces::render_step_workspaces(session, layout, geo.compact, bump, cx)

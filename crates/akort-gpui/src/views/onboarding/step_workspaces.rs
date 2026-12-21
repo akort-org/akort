@@ -1,3 +1,4 @@
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     ClickEvent, Context, Div, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
     Styled, div, px,
@@ -5,14 +6,15 @@ use gpui::{
 
 use crate::components;
 use crate::layout::LayoutRects;
-use crate::session::{DesktopSession, ManagementView, OnboardingStep};
+use crate::session::{DesktopSession, ManagementView, OnboardingBatchPhase, OnboardingStep};
 use crate::theme;
 use crate::views::import_wizard::{
-    WorkspacePickerOptions, render_workspace_picker, trigger_workspace_import,
+    WorkspacePickerOptions, render_workspace_picker, trigger_workspace_import_with_advance,
 };
 
 use super::chrome::{
-    TEXT_INK, TEXT_MUTED, footer_bar, ghost_link_btn, primary_cta_btn, secondary_btn,
+    BG_SELECTED_TINT, BORDER_PRIMARY, STATUS_ERROR_BG, STATUS_ERROR_FG, TEXT_INK, TEXT_MUTED,
+    footer_bar, ghost_link_btn, primary_cta_btn, secondary_btn,
 };
 
 pub(super) fn render_step_workspaces(
@@ -33,6 +35,17 @@ pub(super) fn render_step_workspaces(
         cx,
     );
 
+    let batch = &session.onboarding_workspaces_batch;
+    let running = batch.phase == OnboardingBatchPhase::Running;
+    let batch_error = (batch.phase == OnboardingBatchPhase::Failed).then(|| {
+        if batch.errors.is_empty() {
+            "Workspace import failed. Review selection and retry.".to_owned()
+        } else {
+            batch.errors.join(" · ")
+        }
+    });
+    let notice = session.status_notice.clone();
+
     let header = div()
         .flex()
         .flex_col()
@@ -48,7 +61,12 @@ pub(super) fn render_step_workspaces(
         ));
 
     let count = summary.selected_count;
-    let cta_label = if count > 0 {
+    let cta_label = if running {
+        format!(
+            "Importing workspaces ({}/{})…",
+            batch.completed, batch.total
+        )
+    } else if count > 0 {
         format!(
             "Continue with {count} repo{} →",
             if count == 1 { "" } else { "s" }
@@ -74,19 +92,18 @@ pub(super) fn render_step_workspaces(
         .child(
             ghost_link_btn("onboard-workspaces-skip", "Skip for now", bump).on_click(cx.listener(
                 |s, _: &ClickEvent, _, cx| {
+                    s.status_notice = None;
                     s.open_management(Some(ManagementView::Onboarding(OnboardingStep::Stages)), cx);
                 },
             )),
         )
         .child(
-            primary_cta_btn("import-next", cta_label, true, bump).on_click(cx.listener(
-                move |s, _: &ClickEvent, _, cx| {
-                    if count > 0 {
-                        trigger_workspace_import(s, cx);
-                    }
-                    s.open_management(Some(ManagementView::Onboarding(OnboardingStep::Stages)), cx);
-                },
-            )),
+            primary_cta_btn("import-next", cta_label, !running, bump).when(!running, |el| {
+                el.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.status_notice = None;
+                    trigger_workspace_import_with_advance(s, Some(OnboardingStep::Stages), cx);
+                }))
+            }),
         )
         .into_any_element();
 
@@ -97,6 +114,48 @@ pub(super) fn render_step_workspaces(
         .min_w_0()
         .gap(px(14.0))
         .child(header)
+        .when_some(notice, |el, msg| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(BG_SELECTED_TINT)
+                    .border_1()
+                    .border_color(BORDER_PRIMARY)
+                    .child(components::icon("info", 13.0, TEXT_INK))
+                    .child(
+                        components::text(11.5 + bump, TEXT_INK, msg)
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+            )
+        })
+        .when_some(batch_error, |el, msg| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(STATUS_ERROR_BG)
+                    .border_1()
+                    .border_color(STATUS_ERROR_FG)
+                    .child(components::icon("circle-x", 13.0, STATUS_ERROR_FG))
+                    .child(
+                        components::text(11.5 + bump, STATUS_ERROR_FG, msg)
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+            )
+        })
         .child(picker)
         .child(div().flex_1())
         .child(footer_bar(footer_left, footer_right))

@@ -256,6 +256,72 @@ pub(crate) fn require_ref_kind(
     Ok(reference)
 }
 
+pub(crate) const IMPORT_SOURCE_PROVIDERS: [&str; 2] = ["claude", "codex"];
+
+pub(crate) fn validate_single_path_component(
+    field: &'static str,
+    value: &str,
+) -> Result<(), ClientError> {
+    if value.is_empty() || value.contains(['/', '\\', '\0']) {
+        return Err(ClientError::InvalidArgument(format!(
+            "{field} must be a single path component"
+        )));
+    }
+    let mut components = std::path::Path::new(value).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(part)), None) if part == value => Ok(()),
+        _ => Err(ClientError::InvalidArgument(format!(
+            "{field} must be a single path component"
+        ))),
+    }
+}
+
+pub(crate) fn validate_import_source_path(
+    is_local: bool,
+    harness_key: &str,
+    raw: &str,
+) -> Result<String, ClientError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ClientError::InvalidArgument(
+            "import_source_path must not be empty or whitespace".into(),
+        ));
+    }
+    if !is_local {
+        return Err(ClientError::InvalidArgument(
+            "import_source_path is only valid for Local account sources".into(),
+        ));
+    }
+    if !IMPORT_SOURCE_PROVIDERS.contains(&harness_key) {
+        return Err(ClientError::InvalidArgument(format!(
+            "import_source_path is not supported for provider {harness_key:?}"
+        )));
+    }
+    if trimmed.contains('\0') || trimmed.len() > akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES {
+        return Err(ClientError::InvalidArgument(
+            "import_source_path must not contain NUL bytes or exceed 4096 bytes".into(),
+        ));
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(ClientError::InvalidArgument(
+            "import_source_path must be an absolute path".into(),
+        ));
+    }
+    if path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) || trimmed.split(['/', '\\']).any(|s| matches!(s, "." | ".."))
+    {
+        return Err(ClientError::InvalidArgument(
+            "import_source_path must not contain `.` or `..` components".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 const MAX_DOCS_UPSERT_BODY_BYTES: usize = 64 * 1024;
 const MAX_DOC_REL_PATH_BYTES: usize = 512;
 
@@ -421,34 +487,29 @@ impl Command {
     ) -> Result<Self, ClientError> {
         let is_local = source.kind == Some(v1::AccountSourceKind::Local as i32);
         if is_local && source.home_path.as_deref().is_none_or(str::is_empty) {
+            validate_single_path_component("harness_key", &source.harness_key)?;
+            if let Some(id) = source
+                .r#ref
+                .as_ref()
+                .map(|r| r.id.as_str())
+                .filter(|id| !id.is_empty())
+            {
+                validate_single_path_component("account_id", id)?;
+            }
             source.home_path = None;
             let mut probe = source.clone();
-            probe.home_path = Some("/akort-server-derived".to_owned());
+            probe.home_path = Some(if cfg!(windows) {
+                r"C:\akort-server-derived".to_owned()
+            } else {
+                "/akort-server-derived".to_owned()
+            });
             akort_proto::validate_account_source(&probe)?;
         } else {
             akort_proto::validate_account_source(&source)?;
         }
-        let import_source_path = match import_source_path {
-            Some(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    None
-                } else if !is_local {
-                    return Err(ClientError::InvalidArgument(
-                        "import_source_path is only valid for Local account sources".into(),
-                    ));
-                } else if trimmed.contains('\0')
-                    || trimmed.len() > akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES
-                {
-                    return Err(ClientError::InvalidArgument(
-                        "import_source_path must not contain NUL bytes or exceed 4096 bytes".into(),
-                    ));
-                } else {
-                    Some(trimmed.to_owned())
-                }
-            }
-            None => None,
-        };
+        let import_source_path = import_source_path
+            .map(|raw| validate_import_source_path(is_local, &source.harness_key, &raw))
+            .transpose()?;
         Ok(Self::AddAccountSource(v1::AddAccountSourceRequest {
             meta,
             source: Some(source),
@@ -1668,14 +1729,60 @@ mod tests {
             )
             .is_err()
         );
+        for bad_path in [
+            "",
+            "   ",
+            "relative/.claude",
+            "/home/user/./.claude",
+            "/home/user/../.claude",
+            "/bad\0path",
+            &format!("/{}", "a".repeat(akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES)),
+        ] {
+            assert!(
+                Command::add_account_source_with_import(
+                    meta(),
+                    local_source.clone(),
+                    Some(bad_path.to_owned()),
+                )
+                .is_err(),
+                "expected reject for import_source_path {bad_path:?}"
+            );
+        }
+        for unsupported in ["opencode", "antigravity", "local_v1"] {
+            let mut other = local_source.clone();
+            other.harness_key = unsupported.into();
+            assert!(
+                Command::add_account_source_with_import(
+                    meta(),
+                    other,
+                    Some("/home/user/.cli".into()),
+                )
+                .is_err(),
+                "expected reject for unsupported provider {unsupported}"
+            );
+        }
+        let mut codex_local = local_source.clone();
+        codex_local.harness_key = "codex".into();
         assert!(
             Command::add_account_source_with_import(
                 meta(),
-                local_source,
-                Some("/bad\0path".into()),
+                codex_local,
+                Some("/home/user/.codex".into()),
             )
-            .is_err()
+            .is_ok()
         );
+        for bad_id in ["../escape", "a/b", "a\\b", "."] {
+            let mut bad_account = local_source.clone();
+            bad_account.r#ref = Some(v1::Ref {
+                kind: "account_sources".into(),
+                id: bad_id.into(),
+                ..Default::default()
+            });
+            assert!(
+                Command::add_account_source_with_import(meta(), bad_account, None).is_err(),
+                "expected reject for account_id {bad_id:?}"
+            );
+        }
         assert!(Command::remove_account_source(meta(), "  ").is_err());
         assert!(Command::reorder_account_sources(meta(), "", vec!["a".into()]).is_err());
         assert!(Command::reorder_account_sources(meta(), "claude", vec![]).is_err());

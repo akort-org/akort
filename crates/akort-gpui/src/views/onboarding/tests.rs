@@ -4,10 +4,12 @@ use akort_client::StoreSnapshot;
 
 use super::catalog::build_shadow_catalog;
 use super::catalog_ops::validate_selected_accounts;
+use super::catalog_probe::probe_local_providers_with_env;
 use super::chrome::ONBOARDING_STEPS;
 use super::projects_cache::workspace_kind_short_label;
 use super::*;
 use crate::layout::{LayoutMode, LayoutRects, Rect};
+use akort_client::v1;
 
 fn test_layout(w: f32, h: f32, rail_w: Option<f32>) -> LayoutRects {
     LayoutRects {
@@ -171,7 +173,7 @@ fn discover_local_git_repos_and_import_sources_are_bounded_and_read_only() {
 }
 
 #[test]
-fn probe_local_providers_is_read_only_and_never_fakes_detections() {
+fn probe_local_providers_requires_usable_auth_files_and_honors_ollama_and_existing() {
     struct TempDirGuard(PathBuf);
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
@@ -182,21 +184,93 @@ fn probe_local_providers_is_read_only_and_never_fakes_detections() {
     let root =
         std::env::temp_dir().join(format!("akort-onboarding-probe-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(root.join(".claude")).expect("create .claude");
+    std::fs::create_dir_all(root.join(".codex")).expect("create .codex");
     std::fs::create_dir_all(root.join(".cursor")).expect("create .cursor");
     let _guard = TempDirGuard(root.clone());
 
     let snapshot = StoreSnapshot::default();
     let mut uid = 1;
-    let probed = probe_local_providers_in(Some(&root), &snapshot, &mut uid);
-    assert_eq!(probed.len(), 14);
-    let claude = probed.iter().find(|p| p.id == "claude").expect("claude");
-    assert!(claude.detected && claude.checked);
-    assert_eq!(claude.subs.len(), 1);
-    assert_eq!(claude.subs[0].slug, "personal");
-    let codex = probed.iter().find(|p| p.id == "codex").expect("codex");
+    let empty_dirs = probe_local_providers_with_env(Some(&root), None, &snapshot, &mut uid);
+    assert_eq!(empty_dirs.len(), 14);
+    let claude = empty_dirs.iter().find(|p| p.id == "claude").unwrap();
+    assert!(!claude.detected && !claude.checked);
+    assert!(claude.import_source_path.is_none());
+    let codex = empty_dirs.iter().find(|p| p.id == "codex").unwrap();
     assert!(!codex.detected && !codex.checked);
-    let cursor = probed.iter().find(|p| p.id == "cursor").expect("cursor");
-    assert!(cursor.detected && !cursor.checked);
+    let cursor = empty_dirs.iter().find(|p| p.id == "cursor").unwrap();
+    assert!(cursor.detected && !cursor.checked && !cursor.is_supported());
+
+    // Empty JSON object must still be rejected as unusable credentials.
+    std::fs::write(root.join(".claude/.credentials.json"), b"{}").unwrap();
+    let empty_obj = probe_local_providers_with_env(Some(&root), None, &snapshot, &mut uid);
+    assert!(
+        !empty_obj
+            .iter()
+            .find(|p| p.id == "claude")
+            .unwrap()
+            .detected
+    );
+
+    // Non-empty valid JSON auth files are detected; opencode never carries import_source_path.
+    std::fs::write(root.join(".claude/.credentials.json"), br#"{"token":"ok"}"#).unwrap();
+    std::fs::write(root.join(".codex/auth.json"), br#"{"api_key":"ok"}"#).unwrap();
+    std::fs::create_dir_all(root.join(".config/opencode")).unwrap();
+    std::fs::write(root.join(".config/opencode/auth.json"), br#"{"key":"ok"}"#).unwrap();
+
+    let mut snap_with_existing = StoreSnapshot::default();
+    std::sync::Arc::make_mut(&mut snap_with_existing.account_sources).insert(
+        "claude-existing_work".to_owned(),
+        v1::AccountSource {
+            r#ref: Some(v1::Ref {
+                kind: "account_sources".to_owned(),
+                id: "claude-existing_work".to_owned(),
+                revision: 1,
+                environment_id: "env-local".to_owned(),
+            }),
+            harness_key: "claude".to_owned(),
+            label: "existing_work".to_owned(),
+            home_path: Some("/tmp/accounts/claude/existing_work".to_owned()),
+            ..Default::default()
+        },
+    );
+
+    let probed = probe_local_providers_with_env(
+        Some(&root),
+        Some("10.0.0.5:11434"),
+        &snap_with_existing,
+        &mut uid,
+    );
+    let claude = probed.iter().find(|p| p.id == "claude").unwrap();
+    assert!(claude.detected && claude.checked);
+    assert!(claude.import_source_path.is_some());
+    assert_eq!(claude.subs.len(), 2);
+    let existing = claude
+        .subs
+        .iter()
+        .find(|s| s.slug == "existing_work")
+        .unwrap();
+    assert_eq!(
+        existing.existing_account_id.as_deref(),
+        Some("claude-existing_work")
+    );
+    assert_eq!(
+        existing.home_path.as_deref(),
+        Some("/tmp/accounts/claude/existing_work")
+    );
+
+    let opencode = probed.iter().find(|p| p.id == "opencode").unwrap();
+    assert!(opencode.detected && opencode.checked);
+    assert!(opencode.import_source_path.is_none());
+    assert!(!opencode.subs[0].import_from_detected);
+    assert_eq!(
+        opencode.subs[0].origin_tag,
+        "Isolated home · CLI login required"
+    );
+
+    let ollama = probed.iter().find(|p| p.id == "local_v1").unwrap();
+    assert!(ollama.detected && ollama.checked);
+    assert_eq!(ollama.base_url.as_deref(), Some("http://10.0.0.5:11434/v1"));
+    assert_eq!(ollama.endpoint_label.as_deref(), Some("10.0.0.5:11434"));
 }
 
 #[test]

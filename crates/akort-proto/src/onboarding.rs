@@ -193,7 +193,7 @@ pub fn normalize_workspace_key(path: &str) -> Option<String> {
 struct WorkspaceAccumulator {
     display_name: Option<(WorkspaceSourceKind, String)>,
     sources: BTreeSet<WorkspaceSourceKind>,
-    thread_count: u32,
+    threads_by_manifest: BTreeMap<(WorkspaceSourceKind, Option<String>), u32>,
     latest_activity_ms: Option<i64>,
     has_active_or_local: bool,
     bindings: BTreeMap<(WorkspaceSourceKind, String), BTreeSet<String>>,
@@ -210,7 +210,12 @@ pub fn merge_and_deduplicate_workspaces(
         };
         let acc = grouped.entry(key).or_default();
         acc.sources.insert(c.source);
-        acc.thread_count = acc.thread_count.saturating_add(c.thread_count);
+        let manifest_key = non_empty_trimmed(c.manifest_id.as_deref()).map(str::to_owned);
+        let count = acc
+            .threads_by_manifest
+            .entry((c.source, manifest_key.clone()))
+            .or_default();
+        *count = count.saturating_add(c.thread_count);
         acc.latest_activity_ms = acc.latest_activity_ms.max(c.latest_activity_ms);
         acc.has_active_or_local |= !c.archived || c.source == WorkspaceSourceKind::LocalRepo;
         if let Some(name) = non_empty_trimmed(c.display_name.as_deref()) {
@@ -219,9 +224,9 @@ pub fn merge_and_deduplicate_workspaces(
                 acc.display_name = Some(next);
             }
         }
-        if let Some(mid) = non_empty_trimmed(c.manifest_id.as_deref()) {
+        if let Some(mid) = manifest_key {
             acc.bindings
-                .entry((c.source, mid.to_owned()))
+                .entry((c.source, mid))
                 .or_default()
                 .extend(c.item_ids.into_iter().filter(|id| !id.is_empty()));
         }
@@ -229,29 +234,37 @@ pub fn merge_and_deduplicate_workspaces(
 
     let mut workspaces: Vec<DiscoveredWorkspace> = grouped
         .into_iter()
-        .map(|(canonical_path, acc)| DiscoveredWorkspace {
-            display_name: acc
-                .display_name
-                .map(|(_, n)| n)
-                .unwrap_or_else(|| crate::normalize_tracked_folder_name(&canonical_path, "")),
-            sources: acc.sources.into_iter().collect(),
-            thread_count: acc.thread_count,
-            latest_activity_ms: acc.latest_activity_ms,
-            bucket: classify_recency_bucket(
-                acc.latest_activity_ms,
-                now_ms,
-                !acc.has_active_or_local,
-            ),
-            manifest_bindings: acc
-                .bindings
-                .into_iter()
-                .map(|((source, manifest_id), ids)| WorkspaceManifestBinding {
-                    manifest_id,
-                    source,
-                    item_ids: ids.into_iter().collect(),
-                })
-                .collect(),
-            canonical_path,
+        .map(|(canonical_path, acc)| {
+            let mut per_source: BTreeMap<WorkspaceSourceKind, u32> = BTreeMap::new();
+            for ((source, _), count) in acc.threads_by_manifest {
+                let slot = per_source.entry(source).or_default();
+                *slot = (*slot).max(count);
+            }
+            let thread_count = per_source.into_values().fold(0u32, u32::saturating_add);
+            DiscoveredWorkspace {
+                display_name: acc
+                    .display_name
+                    .map(|(_, n)| n)
+                    .unwrap_or_else(|| crate::normalize_tracked_folder_name(&canonical_path, "")),
+                sources: acc.sources.into_iter().collect(),
+                thread_count,
+                latest_activity_ms: acc.latest_activity_ms,
+                bucket: classify_recency_bucket(
+                    acc.latest_activity_ms,
+                    now_ms,
+                    !acc.has_active_or_local,
+                ),
+                manifest_bindings: acc
+                    .bindings
+                    .into_iter()
+                    .map(|((source, manifest_id), ids)| WorkspaceManifestBinding {
+                        manifest_id,
+                        source,
+                        item_ids: ids.into_iter().collect(),
+                    })
+                    .collect(),
+                canonical_path,
+            }
         })
         .collect();
 
@@ -443,5 +456,31 @@ mod tests {
         let badges = [T3Code, ClaudeCode, Codex, LocalRepo].map(Src::badge_label);
         assert_eq!(badges, ["T3", "Cl", "Cx", "Git"]);
         assert_eq!(LocalRepo.display_name(), "Local Repo");
+    }
+
+    #[test]
+    fn repeated_manifests_same_source_do_not_double_count_threads() {
+        let (h, h2, h3) = (
+            Some(MS_PER_HOUR),
+            Some(2 * MS_PER_HOUR),
+            Some(3 * MS_PER_HOUR),
+        );
+        let rows = vec![
+            bind(mk("/w/ak", T3Code, 12, h, false), "t3-m1", &["a1"]),
+            bind(mk("/w/ak", T3Code, 8, h, false), "t3-m1", &["a2"]),
+            bind(mk("/w/ak", T3Code, 20, h2, false), "t3-m2", &["b1"]),
+            bind(mk("/w/ak", ClaudeCode, 12, h, false), "cl-m1", &["c1"]),
+            bind(mk("/w/ak", ClaudeCode, 7, h3, false), "cl-m2", &["c2"]),
+            bind(mk("/w/ak", Codex, 10, h, false), "cx-m1", &["x1"]),
+            bind(mk("/w/solo", T3Code, 20, h, false), "s1", &["s1"]),
+            bind(mk("/w/solo", T3Code, 20, h, false), "s2", &["s2"]),
+        ];
+        let out = merge_and_deduplicate_workspaces(rows, NOW);
+        let ak = out.iter().find(|w| w.canonical_path == "/w/ak").unwrap();
+        let solo = out.iter().find(|w| w.canonical_path == "/w/solo").unwrap();
+        assert_eq!(ak.thread_count, 42);
+        assert_eq!(solo.thread_count, 20);
+        assert_eq!(ak.sources, [T3Code, ClaudeCode, Codex]);
+        assert_eq!(ak.manifest_bindings.len(), 5);
     }
 }

@@ -7,6 +7,7 @@ mod state;
 mod workspace_card;
 mod workspace_data;
 mod workspace_grid;
+mod workspace_ops;
 
 #[cfg(test)]
 mod tests;
@@ -19,7 +20,7 @@ use gpui::{
 
 use crate::components;
 use crate::layout::LayoutRects;
-use crate::session::DesktopSession;
+use crate::session::{DesktopSession, OnboardingBatchPhase};
 use crate::theme::{self, AgentState, Token};
 use crate::v1;
 
@@ -39,12 +40,17 @@ pub use model::{
     import_status_presentation, openable_mission_id, resolve_selected_manifest_id,
     step_pill_active,
 };
-pub use state::reset_import_wizard_ui_state;
+pub use state::{
+    reset_import_wizard_ui_state, set_keep_older_history_background, set_selected_workspace_paths,
+};
 pub use workspace_data::{
-    WorkspacePickerOptions, WorkspacePickerSummary, discover_workspaces_from_session,
-    trigger_workspace_import, workspace_picker_summary,
+    WorkspacePickerOptions, WorkspacePickerSummary, add_manual_folder_path,
+    discover_workspaces_from_session, workspace_picker_summary,
 };
 pub use workspace_grid::render_workspace_picker;
+pub use workspace_ops::{
+    build_workspace_import_ops, trigger_workspace_import, trigger_workspace_import_with_advance,
+};
 
 pub(super) const BG_SIDEBAR: Token = Token(0x0D0E12);
 pub(super) const BG_CARD: Token = Token(0x13151B);
@@ -166,7 +172,7 @@ pub fn render_import_wizard(
         layout,
         WorkspacePickerOptions {
             show_primary_action: true,
-            max_grid_height_px: 340.0,
+            max_grid_height_px: 300.0,
             compact: false,
         },
         cx,
@@ -235,10 +241,46 @@ pub fn render_import_wizard(
                 })),
         );
 
-    let error_banner: Option<AnyElement> = session
-        .last_error
-        .as_ref()
-        .map(|msg| action_banner(msg.clone(), false, bump).into_any_element());
+    let batch = &session.onboarding_workspaces_batch;
+    let error_banner: Option<AnyElement> = if batch.phase == OnboardingBatchPhase::Failed {
+        let msg = if batch.errors.is_empty() {
+            "Workspace import failed.".to_owned()
+        } else {
+            batch.errors.join(" · ")
+        };
+        Some(action_banner(msg, false, bump).into_any_element())
+    } else {
+        session
+            .last_error
+            .as_ref()
+            .map(|msg| action_banner(msg.clone(), false, bump).into_any_element())
+    };
+    let status_banner: Option<AnyElement> = match batch.phase {
+        OnboardingBatchPhase::Running => Some(
+            notice_banner(
+                format!(
+                    "Importing workspaces ({}/{})…",
+                    batch.completed, batch.total
+                ),
+                false,
+                bump,
+            )
+            .into_any_element(),
+        ),
+        OnboardingBatchPhase::Succeeded if batch.succeeded > 0 => Some(
+            action_banner(
+                format!(
+                    "Imported {} workspace operation{} cleanly.",
+                    batch.succeeded,
+                    if batch.succeeded == 1 { "" } else { "s" }
+                ),
+                true,
+                bump,
+            )
+            .into_any_element(),
+        ),
+        _ => None,
+    };
 
     div()
         .flex()
@@ -260,6 +302,7 @@ pub fn render_import_wizard(
                 .overflow_y_scroll()
                 .child(header)
                 .children(error_banner)
+                .children(status_banner)
                 .child(picker)
                 .child(drawer),
         )

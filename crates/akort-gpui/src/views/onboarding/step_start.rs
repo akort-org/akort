@@ -1,21 +1,26 @@
 use akort_client::v1;
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::components;
-use crate::session::{DesktopSession, ManagementView, OnboardingStep};
+use crate::session::{DesktopSession, ManagementView, OnboardingBatchPhase, OnboardingStep};
 use crate::theme;
-use crate::views::import_wizard::{discover_workspaces_from_session, workspace_picker_summary};
+use crate::views::import_wizard::workspace_picker_summary;
 
 use super::catalog::OnboardingProviderSummary;
 use super::chrome::{
-    BG_ELEVATED, BG_SIDEBAR, BG_TONAL, BORDER_CARD, BORDER_HAIRLINE, STATE_RUNNING, TEXT_BODY,
-    TEXT_INK, TEXT_MUTED, TEXT_TERTIARY, footer_bar, primary_cta_btn, secondary_btn,
+    BG_ELEVATED, BG_SIDEBAR, BG_TONAL, BORDER_CARD, BORDER_HAIRLINE, STATE_RUNNING,
+    STATUS_ERROR_BG, STATUS_ERROR_FG, TEXT_BODY, TEXT_INK, TEXT_MUTED, TEXT_TERTIARY, footer_bar,
+    primary_cta_btn, secondary_btn,
 };
 use super::projects_cache::last_created_project_id_for_env;
-use super::state::{WORKFLOW_STAGES, ui_state};
+use super::state::{WORKFLOW_STAGES, sync_workflow_to_session, ui_state};
+
+pub const PICK_WORKSPACE_NOTICE: &str =
+    "Pick or add a workspace before starting your first thread.";
 
 fn summary_row(
     icon_name: &'static str,
@@ -81,6 +86,136 @@ fn summary_row(
         )
 }
 
+pub fn launch_first_thread_from_onboarding(
+    session: &mut DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> bool {
+    sync_workflow_to_session(session, cx);
+    let has_active_thread = !session.active_mission_id.is_empty()
+        && session
+            .snapshot
+            .missions
+            .contains_key(&session.active_mission_id);
+    if has_active_thread {
+        session.open_management(None, cx);
+        return true;
+    }
+    let env_id = session.snapshot.environment_id.clone();
+    let target_project_id = last_created_project_id_for_env(&env_id).or_else(|| {
+        session
+            .all_projects()
+            .first()
+            .and_then(|p| p.r#ref.as_ref())
+            .map(|r| r.id.clone())
+            .filter(|id| !id.is_empty())
+    });
+    if let Some(project_id) = target_project_id {
+        session.status_notice = None;
+        session.create_thread(
+            project_id,
+            v1::WorktreePolicy::SharedCheckout,
+            env_id,
+            String::new(),
+            None,
+            cx,
+        );
+        session.open_management(None, cx);
+        true
+    } else {
+        session.status_notice = Some(PICK_WORKSPACE_NOTICE.to_owned());
+        session.open_management(
+            Some(ManagementView::Onboarding(OnboardingStep::Project)),
+            cx,
+        );
+        false
+    }
+}
+
+fn providers_summary_value(
+    session: &DesktopSession,
+    providers: &OnboardingProviderSummary,
+) -> String {
+    let saved_count = session.snapshot.account_sources.len();
+    let batch = &session.onboarding_accounts_batch;
+    if batch.phase == OnboardingBatchPhase::Failed {
+        return format!(
+            "Import incomplete ({}/{} succeeded, {} failed) · {} saved",
+            batch.succeeded, batch.total, batch.failed, saved_count
+        );
+    }
+    if batch.phase == OnboardingBatchPhase::Running {
+        return format!("Importing accounts ({}/{})…", batch.completed, batch.total);
+    }
+    if saved_count > 0 {
+        let mut labels: Vec<String> = session
+            .snapshot
+            .account_sources
+            .values()
+            .map(|s| format!("{}/{}", s.harness_key, s.label))
+            .collect();
+        labels.sort();
+        let preview = if labels.len() > 3 {
+            format!("{} +{} more", labels[..3].join(", "), labels.len() - 3)
+        } else {
+            labels.join(", ")
+        };
+        return format!(
+            "{saved_count} saved account{} · {preview}",
+            if saved_count == 1 { "" } else { "s" }
+        );
+    }
+    if providers.named_accounts > 0 {
+        format!(
+            "{} selected on Step 01 (not imported yet)",
+            providers.named_accounts
+        )
+    } else {
+        "None connected yet — configure anytime in Routing & Accounts".to_owned()
+    }
+}
+
+fn workspaces_summary_value(session: &DesktopSession, selected_count: usize) -> String {
+    let all_projects = session.all_projects();
+    let batch = &session.onboarding_workspaces_batch;
+    if batch.phase == OnboardingBatchPhase::Failed {
+        return format!(
+            "Import incomplete ({}/{} succeeded, {} failed) · {} workspace{} ready",
+            batch.succeeded,
+            batch.total,
+            batch.failed,
+            all_projects.len(),
+            if all_projects.len() == 1 { "" } else { "s" }
+        );
+    }
+    if batch.phase == OnboardingBatchPhase::Running {
+        return format!(
+            "Importing workspaces ({}/{})…",
+            batch.completed, batch.total
+        );
+    }
+    if !all_projects.is_empty() {
+        let names: Vec<String> = all_projects
+            .iter()
+            .take(3)
+            .map(|p| p.name.clone())
+            .collect();
+        return format!(
+            "{} workspace{} ready · {}",
+            all_projects.len(),
+            if all_projects.len() == 1 { "" } else { "s" },
+            names.join(", ")
+        );
+    }
+    if selected_count > 0 {
+        format!(
+            "{selected_count} repo{} selected on Step 02 (not imported yet)",
+            if selected_count == 1 { "" } else { "s" }
+        )
+    } else {
+        "No workspace ready yet — pick one in Workspaces".to_owned()
+    }
+}
+
 pub(super) fn render_step_start(
     session: &DesktopSession,
     providers: &OnboardingProviderSummary,
@@ -92,69 +227,8 @@ pub(super) fn render_step_start(
         (st.workflow_mode, st.enabled_stages)
     };
     let ws_summary = workspace_picker_summary(session);
-    let all_projects = session.all_projects();
-    let env_id = session.snapshot.environment_id.clone();
-
-    let providers_value = if providers.named_accounts > 0 {
-        let preview = if providers.summary_labels.len() > 3 {
-            format!(
-                "{} +{} more",
-                providers.summary_labels[..3].join(", "),
-                providers.summary_labels.len() - 3
-            )
-        } else {
-            providers.summary_labels.join(", ")
-        };
-        format!(
-            "{} named across {} provider{} · {preview}",
-            providers.named_accounts,
-            providers.checked_providers,
-            if providers.checked_providers == 1 {
-                ""
-            } else {
-                "s"
-            }
-        )
-    } else {
-        "None selected yet — configure anytime in Routing & Accounts".to_owned()
-    };
-
-    let workspaces_value = if ws_summary.selected_count > 0 {
-        let discovered = discover_workspaces_from_session(session);
-        let names: Vec<String> = discovered
-            .iter()
-            .take(3)
-            .map(|w| w.display_name.clone())
-            .collect();
-        let preview = if names.is_empty() {
-            String::new()
-        } else {
-            format!(" · {}", names.join(", "))
-        };
-        format!(
-            "{} repo{} selected{preview}",
-            ws_summary.selected_count,
-            if ws_summary.selected_count == 1 {
-                ""
-            } else {
-                "s"
-            }
-        )
-    } else if !all_projects.is_empty() {
-        let names: Vec<String> = all_projects
-            .iter()
-            .take(3)
-            .map(|p| p.name.clone())
-            .collect();
-        format!(
-            "{} workspace{} · {}",
-            all_projects.len(),
-            if all_projects.len() == 1 { "" } else { "s" },
-            names.join(", ")
-        )
-    } else {
-        "No workspace chosen yet — pick one in New thread".to_owned()
-    };
+    let providers_value = providers_summary_value(session, providers);
+    let workspaces_value = workspaces_summary_value(session, ws_summary.selected_count);
 
     let enabled_names: Vec<&'static str> = WORKFLOW_STAGES
         .iter()
@@ -168,12 +242,27 @@ pub(super) fn render_step_start(
         enabled_names.join(" → ")
     );
 
-    let launch_project_id = last_created_project_id_for_env(&env_id).or_else(|| {
-        all_projects
-            .first()
-            .and_then(|p| p.r#ref.as_ref())
-            .map(|r| r.id.clone())
-            .filter(|id| !id.is_empty())
+    let any_failed = session.onboarding_accounts_batch.phase == OnboardingBatchPhase::Failed
+        || session.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Failed;
+    let subtitle = if any_failed {
+        "Some imports did not finish cleanly — review the rows below or retry before starting."
+    } else {
+        "Your isolated accounts, workspaces, and workflow defaults are configured."
+    };
+
+    let mut failed_msgs = Vec::new();
+    if session.onboarding_accounts_batch.phase == OnboardingBatchPhase::Failed {
+        failed_msgs.extend(session.onboarding_accounts_batch.errors.iter().cloned());
+    }
+    if session.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Failed {
+        failed_msgs.extend(session.onboarding_workspaces_batch.errors.iter().cloned());
+    }
+    let failure_banner = any_failed.then(|| {
+        if failed_msgs.is_empty() {
+            "One or more onboarding imports failed.".to_owned()
+        } else {
+            failed_msgs.join(" · ")
+        }
     });
 
     let header = div()
@@ -187,7 +276,7 @@ pub(super) fn render_step_start(
         .child(components::text(
             theme::size::CHROME + bump,
             TEXT_MUTED,
-            "Your isolated accounts, workspaces, and workflow defaults are configured.",
+            subtitle,
         ));
 
     let summary_card = div()
@@ -261,6 +350,7 @@ pub(super) fn render_step_start(
         .child(
             secondary_btn("onboard-new-thread-popover", "New thread…", bump).on_click(cx.listener(
                 |s, _: &ClickEvent, _, cx| {
+                    sync_workflow_to_session(s, cx);
                     s.open_management(None, cx);
                     s.open_new_thread_popover(cx);
                 },
@@ -269,24 +359,7 @@ pub(super) fn render_step_start(
         .child(
             primary_cta_btn("onboard-launch-thread", "Start first thread →", true, bump).on_click(
                 cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    let has_active_thread = !s.active_mission_id.is_empty()
-                        && s.snapshot.missions.contains_key(&s.active_mission_id);
-                    if has_active_thread {
-                        s.open_management(None, cx);
-                        return;
-                    }
-                    if let Some(project_id) = launch_project_id.clone() {
-                        let env_id = s.snapshot.environment_id.clone();
-                        s.create_thread(
-                            project_id,
-                            v1::WorktreePolicy::SharedCheckout,
-                            env_id,
-                            String::new(),
-                            None,
-                            cx,
-                        );
-                    }
-                    s.open_management(None, cx);
+                    launch_first_thread_from_onboarding(s, cx);
                 }),
             ),
         )
@@ -299,6 +372,27 @@ pub(super) fn render_step_start(
         .min_w_0()
         .gap(px(16.0))
         .child(header)
+        .when_some(failure_banner, |el, msg| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(STATUS_ERROR_BG)
+                    .border_1()
+                    .border_color(STATUS_ERROR_FG)
+                    .child(components::icon("circle-x", 13.0, STATUS_ERROR_FG))
+                    .child(
+                        components::text(11.5 + bump, STATUS_ERROR_FG, msg)
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+            )
+        })
         .child(summary_card)
         .child(reassurance)
         .child(div().flex_1())

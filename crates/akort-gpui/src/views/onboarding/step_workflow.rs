@@ -14,7 +14,9 @@ use super::chrome::{
     TEXT_MUTED, TEXT_TERTIARY, checkbox_box, footer_bar, ghost_link_btn, primary_cta_btn,
     secondary_btn,
 };
-use super::state::{WORKFLOW_STAGES, WorkflowMode, toggle_workflow_stage, ui_state};
+use super::state::{
+    WORKFLOW_STAGES, WorkflowMode, sync_workflow_to_session, toggle_workflow_stage, ui_state,
+};
 
 struct WorkflowCardSpec {
     id: &'static str,
@@ -103,9 +105,9 @@ fn render_workflow_card(
                 TEXT_MUTED,
                 description,
             ))
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
                 ui_state().lock().workflow_mode = mode;
-                cx.notify();
+                sync_workflow_to_session(session, cx);
             })),
     )
 }
@@ -209,9 +211,9 @@ pub(super) fn render_step_workflow(
                         FontWeight::NORMAL
                     }),
                 )
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
                     toggle_workflow_stage(idx);
-                    cx.notify();
+                    sync_workflow_to_session(session, cx);
                 })),
         );
     }
@@ -249,9 +251,9 @@ pub(super) fn render_step_workflow(
                             TEXT_MUTED,
                             "Restore defaults",
                         ))
-                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        .on_click(cx.listener(|session, _: &ClickEvent, _, cx| {
                             ui_state().lock().enabled_stages = [true; 6];
-                            cx.notify();
+                            sync_workflow_to_session(session, cx);
                         })),
                 ),
         )
@@ -302,6 +304,7 @@ pub(super) fn render_step_workflow(
         .child(
             primary_cta_btn("stages-next", "Continue to start →", true, bump).on_click(
                 cx.listener(|s, _: &ClickEvent, _, cx| {
+                    sync_workflow_to_session(s, cx);
                     s.open_management(Some(ManagementView::Onboarding(OnboardingStep::Launch)), cx);
                 }),
             ),

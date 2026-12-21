@@ -4,9 +4,12 @@ use akort_client::v1;
 use akort_proto::onboarding::{provider_account_id, validate_account_slug};
 use gpui::Context;
 
-use crate::session::DesktopSession;
+use crate::session::{DesktopSession, OnboardingStep};
 
-use super::catalog::{NamedSubscription, ProviderEntry, alloc_uid, ensure_catalog_initialized};
+use super::catalog::{
+    ISOLATED_CLI_LOGIN_HINT, NamedSubscription, ProviderEntry, alloc_uid,
+    ensure_catalog_initialized, supports_local_credential_import,
+};
 use super::state::{ProviderFilter, ui_state};
 
 pub(super) fn next_unique_slug_for(subs: &[NamedSubscription], default_first: &str) -> String {
@@ -47,7 +50,7 @@ pub fn validate_custom_v1_url(raw: &str) -> Result<String, &'static str> {
 pub(super) fn validate_selected_accounts(providers: &[ProviderEntry]) -> Result<usize, String> {
     let mut total = 0usize;
     let mut seen_provider_ids: HashSet<String> = HashSet::new();
-    for provider in providers.iter().filter(|p| p.checked) {
+    for provider in providers.iter().filter(|p| p.checked && p.is_supported()) {
         if provider.subs.is_empty() {
             return Err(format!(
                 "{}: add at least one named account",
@@ -70,8 +73,11 @@ pub(super) fn validate_selected_accounts(providers: &[ProviderEntry]) -> Result<
                 ));
             }
             if let Some(key) = provider.account_provider_key {
-                let id = provider_account_id(key, &sub.slug)
-                    .map_err(|err| format!("{}: {err}", provider.display_name))?;
+                let id = match &sub.existing_account_id {
+                    Some(existing) if !existing.is_empty() => existing.clone(),
+                    _ => provider_account_id(key, &sub.slug)
+                        .map_err(|err| format!("{}: {err}", provider.display_name))?,
+                };
                 if !seen_provider_ids.insert(id.clone()) {
                     return Err(format!("Duplicate account id `{id}` across endpoints"));
                 }
@@ -133,19 +139,36 @@ pub fn toggle_provider_checked(session: &DesktopSession, provider_id: &str) -> b
     let Some(p) = st.providers.iter_mut().find(|p| p.id == provider_id) else {
         return false;
     };
+    if !p.is_supported() {
+        p.checked = false;
+        return false;
+    }
     p.checked = !p.checked;
     if p.checked && p.subs.is_empty() {
         let slug = next_unique_slug_for(&p.subs, p.default_slug);
-        let origin = p
-            .detected_hint
-            .clone()
-            .unwrap_or_else(|| "OAuth ready".to_owned());
-        let from_detected = p.detected && p.base_url.is_none();
+        let can_copy = supports_local_credential_import(p.account_provider_key);
+        let origin = if p.base_url.is_some() {
+            p.detected_hint
+                .clone()
+                .or_else(|| p.endpoint_label.clone())
+                .unwrap_or_else(|| "local endpoint".to_owned())
+        } else if can_copy {
+            p.detected_hint
+                .clone()
+                .unwrap_or_else(|| "OAuth ready".to_owned())
+        } else {
+            ISOLATED_CLI_LOGIN_HINT.to_owned()
+        };
+        let from_detected = can_copy && p.import_source_path.is_some();
+        let base_url = p.base_url.clone();
         p.subs.push(NamedSubscription {
             uid: alloc_uid(&mut uid),
             slug,
             origin_tag: origin,
             import_from_detected: from_detected,
+            existing_account_id: None,
+            home_path: None,
+            base_url,
         });
     }
     let checked = p.checked;
@@ -164,6 +187,12 @@ pub fn add_named_sub_for_provider(
     let Some(p) = st.providers.iter_mut().find(|p| p.id == provider_id) else {
         return Err(format!("Unknown provider `{provider_id}`"));
     };
+    if !p.is_supported() {
+        return Err(format!(
+            "{} is not yet supported directly — use + Custom /v1 if it exposes an OpenAI-compatible endpoint",
+            p.display_name
+        ));
+    }
     let slug = match explicit_slug {
         Some(raw) => validate_account_slug(raw).map_err(str::to_owned)?,
         None => next_unique_slug_for(&p.subs, p.default_slug),
@@ -173,15 +202,22 @@ pub fn add_named_sub_for_provider(
     }
     p.checked = true;
     let sub_uid = alloc_uid(&mut uid);
+    let can_copy = supports_local_credential_import(p.account_provider_key);
+    let base_url = p.base_url.clone();
     p.subs.push(NamedSubscription {
         uid: sub_uid,
         slug: slug.clone(),
         origin_tag: if p.base_url.is_some() {
             "local endpoint".to_owned()
-        } else {
+        } else if can_copy {
             "OAuth ready".to_owned()
+        } else {
+            ISOLATED_CLI_LOGIN_HINT.to_owned()
         },
         import_from_detected: false,
+        existing_account_id: None,
+        home_path: None,
+        base_url,
     });
     st.next_sub_uid = uid;
     Ok((sub_uid, slug))
@@ -213,6 +249,10 @@ pub fn set_named_sub_slug(
     let Some(sub) = p.subs.get_mut(sub_index) else {
         return Err("Subscription index out of bounds".to_owned());
     };
+    if sub.slug != raw_slug {
+        sub.existing_account_id = None;
+        sub.home_path = None;
+    }
     sub.slug = raw_slug.to_owned();
     validate_account_slug(raw_slug)
         .map(|_| ())
@@ -256,7 +296,7 @@ pub fn add_custom_v1_provider(
         detected: false,
         detected_hint: Some(host_label.clone()),
         import_source_path: None,
-        base_url: Some(url),
+        base_url: Some(url.clone()),
         endpoint_label: Some(host_label),
         checked: true,
         is_custom_v1: true,
@@ -265,6 +305,9 @@ pub fn add_custom_v1_provider(
             slug,
             origin_tag: "custom /v1".to_owned(),
             import_from_detected: false,
+            existing_account_id: None,
+            home_path: None,
+            base_url: Some(url),
         }],
     });
     st.next_sub_uid = uid;
@@ -279,10 +322,9 @@ pub fn validate_selected_onboarding_accounts(session: &DesktopSession) -> Result
     validate_selected_accounts(&st.providers)
 }
 
-pub fn import_selected_onboarding_accounts(
-    session: &mut DesktopSession,
-    cx: &mut Context<DesktopSession>,
-) -> Result<usize, String> {
+pub(super) fn build_onboarding_account_batch(
+    session: &DesktopSession,
+) -> Result<Vec<(String, v1::AccountSource, Option<String>)>, String> {
     ensure_catalog_initialized(session);
     let providers = ui_state().lock().providers.clone();
     validate_selected_accounts(&providers)?;
@@ -296,13 +338,19 @@ pub fn import_selected_onboarding_accounts(
         .max()
         .unwrap_or(0)
         .saturating_add(1);
-    let mut dispatched = 0usize;
+    let mut batch = Vec::new();
 
-    for provider in providers.iter().filter(|p| p.checked) {
+    for provider in providers.iter().filter(|p| p.checked && p.is_supported()) {
         let Some(provider_key) = provider.account_provider_key else {
             continue;
         };
+        let can_copy = supports_local_credential_import(Some(provider_key));
         for sub in &provider.subs {
+            if let Some(existing_id) = sub.existing_account_id.as_deref()
+                && session.snapshot.account_sources.contains_key(existing_id)
+            {
+                continue;
+            }
             let account_id = provider_account_id(provider_key, &sub.slug).map_err(str::to_owned)?;
             let upstream_identity = format!("local:{provider_key}:{}", sub.slug);
             let already_exists = session.snapshot.account_sources.contains_key(&account_id)
@@ -313,24 +361,25 @@ pub fn import_selected_onboarding_accounts(
             if already_exists {
                 continue;
             }
-            let (kind, refresh_owner, base_url, import_path) =
-                if let Some(url) = provider.base_url.clone() {
-                    (
-                        v1::AccountSourceKind::Custom,
-                        v1::AccountRefreshOwner::None,
-                        Some(url),
-                        None,
-                    )
-                } else {
-                    (
-                        v1::AccountSourceKind::Local,
-                        v1::AccountRefreshOwner::LocalHarness,
-                        None,
-                        sub.import_from_detected
-                            .then(|| provider.import_source_path.clone())
-                            .flatten(),
-                    )
-                };
+            let effective_url = sub.base_url.clone().or_else(|| provider.base_url.clone());
+            let (kind, refresh_owner, base_url, import_path) = if let Some(url) = effective_url {
+                (
+                    v1::AccountSourceKind::Custom,
+                    v1::AccountRefreshOwner::None,
+                    Some(url),
+                    None,
+                )
+            } else {
+                (
+                    v1::AccountSourceKind::Local,
+                    v1::AccountRefreshOwner::LocalHarness,
+                    None,
+                    (can_copy && sub.import_from_detected)
+                        .then(|| provider.import_source_path.clone())
+                        .flatten(),
+                )
+            };
+            let label = format!("{}/{}", provider.display_name, sub.slug);
             let source = v1::AccountSource {
                 r#ref: Some(v1::Ref {
                     kind: "account_sources".to_owned(),
@@ -347,13 +396,30 @@ pub fn import_selected_onboarding_accounts(
                 secret_ref: None,
                 upstream_identity,
                 refresh_owner: Some(refresh_owner as i32),
-                home_path: None,
+                home_path: sub.home_path.clone(),
                 generation: 1,
             };
             next_priority = next_priority.saturating_add(1);
-            session.add_named_account_source(source, import_path, cx);
-            dispatched += 1;
+            batch.push((label, source, import_path));
         }
     }
-    Ok(dispatched)
+    Ok(batch)
+}
+
+pub fn import_selected_onboarding_accounts_with_advance(
+    session: &mut DesktopSession,
+    advance_on_success: Option<OnboardingStep>,
+    cx: &mut Context<DesktopSession>,
+) -> Result<usize, String> {
+    let batch = build_onboarding_account_batch(session)?;
+    let count = batch.len();
+    session.add_named_account_sources_batch(batch, advance_on_success, cx);
+    Ok(count)
+}
+
+pub fn import_selected_onboarding_accounts(
+    session: &mut DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> Result<usize, String> {
+    import_selected_onboarding_accounts_with_advance(session, None, cx)
 }

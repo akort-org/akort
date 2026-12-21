@@ -12,16 +12,17 @@ use crate::theme::{self, Token};
 
 use super::model::build_import_source_ref;
 use super::state::{
-    bind_session_scope, ensure_initial_hydration, ensure_selection_initialized,
-    reconcile_import_progress, ui_state, workspace_filter_input,
+    bind_session_scope, ensure_initial_hydration, ensure_selection_initialized, ui_state,
+    workspace_filter_input,
 };
 use super::workspace_card::{
     bucket_pill, bulk_btn, render_opt_in_row, render_primary_footer, render_repo_card,
 };
 use super::workspace_data::{
     WorkspacePickerOptions, WorkspacePickerSummary, discover_workspaces_from_session,
-    reference_now_ms, summarize_workspaces, try_add_folder_path, unpreviewed_local_sources,
+    reference_now_ms, summarize_workspaces, try_add_folder_path,
 };
+use super::workspace_ops::unpreviewed_local_sources;
 use super::{
     BG_ELEVATED, BG_SELECTED_TINT, BG_SIDEBAR, BG_TONAL, BORDER_CARD, BORDER_HAIRLINE,
     BORDER_PRIMARY, STATUS_BLUE, TEXT_BODY, TEXT_INK, TEXT_MUTED, TEXT_TERTIARY,
@@ -148,11 +149,10 @@ pub fn render_workspace_picker(
     let bump = layout.type_bump;
     bind_session_scope(cx.entity_id());
     ensure_initial_hydration(session, cx);
-    reconcile_import_progress(session);
 
     let workspaces = discover_workspaces_from_session(session);
     ensure_selection_initialized(&workspaces);
-    let summary = summarize_workspaces(&workspaces);
+    let summary = summarize_workspaces(session, &workspaces);
     let now_ms = reference_now_ms(session);
 
     let (top_bar, query) = render_top_bar(session, summary.total_discovered, bump, cx);
@@ -395,7 +395,12 @@ pub fn render_workspace_picker(
         .child(container)
         .child(render_opt_in_row(keep_older, bump, cx))
         .when(options.show_primary_action, |el| {
-            el.child(render_primary_footer(&summary, bump, cx))
+            el.child(render_primary_footer(
+                &summary,
+                &session.onboarding_workspaces_batch,
+                bump,
+                cx,
+            ))
         });
 
     (root.into_any_element(), summary)

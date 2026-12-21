@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+use akort_client::v1;
 use gpui::{Context, Entity, EntityId};
 use parking_lot::Mutex;
 
@@ -32,6 +33,13 @@ impl WorkflowMode {
         match self {
             Self::Direct => "Direct",
             Self::OrchestrationFirst => "Orchestration-first",
+        }
+    }
+
+    pub fn to_interaction_mode(self) -> v1::InteractionMode {
+        match self {
+            Self::Direct => v1::InteractionMode::Default,
+            Self::OrchestrationFirst => v1::InteractionMode::Plan,
         }
     }
 }
@@ -156,6 +164,27 @@ pub fn enabled_workflow_stages() -> [bool; 6] {
     ui_state().lock().enabled_stages
 }
 
+fn stage_names_for(enabled: &[bool; 6]) -> Vec<String> {
+    WORKFLOW_STAGES
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| enabled[idx])
+        .map(|(_, spec)| spec.name.to_owned())
+        .collect()
+}
+
+pub fn enabled_workflow_stage_names() -> Vec<String> {
+    stage_names_for(&ui_state().lock().enabled_stages)
+}
+
+pub fn sync_workflow_to_session(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
+    let (mode, stages) = {
+        let st = ui_state().lock();
+        (st.workflow_mode, stage_names_for(&st.enabled_stages))
+    };
+    session.set_default_workflow(mode.to_interaction_mode(), stages, cx);
+}
+
 pub fn toggle_workflow_stage(index: usize) {
     if index >= WORKFLOW_STAGES.len() {
         return;
@@ -219,6 +248,10 @@ pub(super) fn slug_edit_input(
                 if let Some(p) = st.providers.iter_mut().find(|p| p.id == pid)
                     && let Some(sub) = p.subs.iter_mut().find(|s| s.uid == sub_uid)
                 {
+                    if sub.slug != text {
+                        sub.existing_account_id = None;
+                        sub.home_path = None;
+                    }
                     sub.slug = text;
                 }
                 cx.notify();

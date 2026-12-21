@@ -24,9 +24,6 @@ pub(super) struct ImportWizardUiState {
     pub selection_initialized: bool,
     pub keep_older_history_background: bool,
     pub manual_folders: Vec<String>,
-    pub import_in_progress: bool,
-    pub pending_manifest_ids: HashSet<String>,
-    pub pending_project_paths: HashSet<String>,
     pub history_drawer_open: bool,
     pub source_kind: ImportSourceKind,
     pub duplicate_policy: v1::DuplicatePolicy,
@@ -45,9 +42,6 @@ impl Default for ImportWizardUiState {
             selection_initialized: false,
             keep_older_history_background: true,
             manual_folders: Vec::new(),
-            import_in_progress: false,
-            pending_manifest_ids: HashSet::new(),
-            pending_project_paths: HashSet::new(),
             history_drawer_open: false,
             source_kind: ImportSourceKind::Repo,
             duplicate_policy: v1::DuplicatePolicy::Skip,
@@ -94,10 +88,17 @@ pub(super) fn bind_session_scope(session_id: EntityId) {
         st.selected_paths.clear();
         st.selection_initialized = false;
         st.manual_folders.clear();
-        st.import_in_progress = false;
-        st.pending_manifest_ids.clear();
-        st.pending_project_paths.clear();
     }
+}
+
+pub fn set_keep_older_history_background(keep: bool) {
+    ui_state().lock().keep_older_history_background = keep;
+}
+
+pub fn set_selected_workspace_paths(paths: impl IntoIterator<Item = String>) {
+    let mut st = ui_state().lock();
+    st.selected_paths = paths.into_iter().collect();
+    st.selection_initialized = true;
 }
 
 pub(super) fn ensure_selection_initialized(workspaces: &[DiscoveredWorkspace]) {
@@ -114,41 +115,6 @@ pub(super) fn ensure_selection_initialized(workspaces: &[DiscoveredWorkspace]) {
         }
     }
     st.selection_initialized = true;
-}
-
-pub(super) fn reconcile_import_progress(session: &DesktopSession) {
-    let mut st = ui_state().lock();
-    if !st.import_in_progress {
-        return;
-    }
-    if session.last_error.is_some() {
-        st.import_in_progress = false;
-        st.pending_manifest_ids.clear();
-        st.pending_project_paths.clear();
-        return;
-    }
-    st.pending_manifest_ids.retain(|id| {
-        session
-            .import_manifest(id)
-            .and_then(|m| m.status)
-            .and_then(|raw| v1::ImportStatus::try_from(raw).ok())
-            .is_some_and(|status| {
-                matches!(
-                    status,
-                    v1::ImportStatus::Previewed | v1::ImportStatus::Staged
-                )
-            })
-    });
-    let existing_project_paths: HashSet<String> = session
-        .all_projects()
-        .into_iter()
-        .filter_map(|p| p.workspace_ref.as_ref().map(|r| r.id.clone()))
-        .collect();
-    st.pending_project_paths
-        .retain(|path| !existing_project_paths.contains(path));
-    if st.pending_manifest_ids.is_empty() && st.pending_project_paths.is_empty() {
-        st.import_in_progress = false;
-    }
 }
 
 pub(super) fn ensure_initial_hydration(session: &DesktopSession, cx: &mut Context<DesktopSession>) {

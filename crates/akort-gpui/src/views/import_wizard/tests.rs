@@ -10,6 +10,7 @@ use super::detect::{
 use super::model::removable_copy;
 use super::state::{ensure_selection_initialized, ui_state};
 use super::workspace_data::discover_workspaces_from_parts;
+use super::workspace_ops::unpreviewed_local_sources_from_parts;
 use super::*;
 use crate::v1;
 
@@ -215,4 +216,107 @@ fn workspace_dedup_and_active_default_selection_work() {
     assert!(!selected.contains("/projects/legacy"));
     assert_eq!(shorten_home_path("/non-home/akort"), "/non-home/akort");
     reset_import_wizard_ui_state();
+}
+
+#[test]
+fn legacy_thread_items_without_workspace_root_join_via_project_key() {
+    let now_ms: i64 = 1_800_000_000_000;
+    let mk_ts = |ms: i64| {
+        akort_proto::utc_to_timestamp(chrono::DateTime::from_timestamp_millis(ms).unwrap())
+    };
+    let manifest = v1::ImportManifest {
+        r#ref: Some(v1::Ref {
+            kind: "imports".to_owned(),
+            id: "imp-legacy".to_owned(),
+            revision: 1,
+            environment_id: "env-local".to_owned(),
+        }),
+        source_ref: Some(v1::Ref {
+            kind: "claude_code".to_owned(),
+            id: "/home/dev/.claude".to_owned(),
+            revision: 0,
+            environment_id: "env-local".to_owned(),
+        }),
+        status: Some(v1::ImportStatus::Previewed as i32),
+        item_count: 2,
+        ..Default::default()
+    };
+    let mut project = make_item("proj-1", Some("project"), v1::ImportItemDisposition::New);
+    project.manifest_id = "imp-legacy".to_owned();
+    project.project_key = Some("key-legacy".to_owned());
+    project.title = Some("legacy-app".to_owned());
+    project.workspace_root = Some("/projects/legacy-app".to_owned());
+    project.updated_at = Some(mk_ts(now_ms - 60_000));
+
+    let mut thread = make_item("thr-1", Some("thread"), v1::ImportItemDisposition::New);
+    thread.manifest_id = "imp-legacy".to_owned();
+    thread.project_key = Some("key-legacy".to_owned());
+    thread.workspace_root = None;
+    thread.updated_at = Some(mk_ts(now_ms - 30_000));
+
+    let workspaces =
+        discover_workspaces_from_parts(&[&manifest], |_| vec![&project, &thread], &[], &[], now_ms);
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].canonical_path, "/projects/legacy-app");
+    assert_eq!(workspaces[0].thread_count, 1);
+    assert_eq!(
+        workspaces[0].manifest_bindings[0].item_ids,
+        vec!["proj-1".to_owned(), "thr-1".to_owned()]
+    );
+}
+
+#[test]
+fn unpreviewed_local_sources_checks_active_status_kind_and_canonical_path() {
+    let mk_manifest =
+        |id: &str, kind: &str, path: &str, status: v1::ImportStatus| v1::ImportManifest {
+            r#ref: Some(v1::Ref {
+                kind: "imports".to_owned(),
+                id: id.to_owned(),
+                revision: 1,
+                environment_id: "env-local".to_owned(),
+            }),
+            source_ref: Some(v1::Ref {
+                kind: kind.to_owned(),
+                id: path.to_owned(),
+                revision: 0,
+                environment_id: "env-local".to_owned(),
+            }),
+            status: Some(status as i32),
+            ..Default::default()
+        };
+    let cancelled = mk_manifest(
+        "m-cancel",
+        "claude_code",
+        "/home/dev/.claude",
+        v1::ImportStatus::Cancelled,
+    );
+    let other_path = mk_manifest(
+        "m-other",
+        "claude_code",
+        "/tmp/other/.claude",
+        v1::ImportStatus::Previewed,
+    );
+    let active_codex = mk_manifest(
+        "m-codex",
+        "codex",
+        "/home/dev/.codex/",
+        v1::ImportStatus::Committed,
+    );
+
+    let detected = vec![
+        DetectedImportSource {
+            kind: ImportSourceKind::ClaudeCode,
+            full_path: "/home/dev/.claude".to_owned(),
+            display_path: "~/.claude".to_owned(),
+        },
+        DetectedImportSource {
+            kind: ImportSourceKind::Codex,
+            full_path: "/home/dev/.codex".to_owned(),
+            display_path: "~/.codex".to_owned(),
+        },
+    ];
+    let unpreviewed =
+        unpreviewed_local_sources_from_parts(&[&cancelled, &other_path, &active_codex], detected);
+    assert_eq!(unpreviewed.len(), 1);
+    assert_eq!(unpreviewed[0].kind, ImportSourceKind::ClaudeCode);
 }

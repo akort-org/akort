@@ -1,12 +1,13 @@
-use std::path::Path;
-
-use akort_client::{StoreSnapshot, v1};
-use akort_proto::onboarding::{isolated_account_display_path, normalize_account_slug_hint};
+use akort_proto::ACCOUNT_PROVIDERS;
+use akort_proto::onboarding::isolated_account_display_path;
 
 use crate::session::DesktopSession;
 
+use super::catalog_probe::probe_local_providers_in;
 use super::projects_cache::user_home_dir;
 use super::state::ui_state;
+
+pub(super) const ISOLATED_CLI_LOGIN_HINT: &str = "Isolated home · CLI login required";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedSubscription {
@@ -14,6 +15,9 @@ pub struct NamedSubscription {
     pub slug: String,
     pub origin_tag: String,
     pub import_from_detected: bool,
+    pub existing_account_id: Option<String>,
+    pub home_path: Option<String>,
+    pub base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +39,20 @@ pub struct ProviderEntry {
     pub subs: Vec<NamedSubscription>,
 }
 
+impl ProviderEntry {
+    pub fn is_supported(&self) -> bool {
+        is_supported_account_provider(self.account_provider_key)
+    }
+}
+
+pub fn is_supported_account_provider(provider_key: Option<&str>) -> bool {
+    provider_key.is_some_and(|key| ACCOUNT_PROVIDERS.contains(&key))
+}
+
+pub fn supports_local_credential_import(provider_key: Option<&str>) -> bool {
+    matches!(provider_key, Some("claude" | "codex"))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OnboardingProviderSummary {
     pub total_providers: usize,
@@ -45,173 +63,173 @@ pub struct OnboardingProviderSummary {
     pub summary_labels: Vec<String>,
 }
 
-struct BuiltinSpec {
+pub(super) struct BuiltinSpec {
+    pub id: &'static str,
+    pub account_key: Option<&'static str>,
+    pub name: &'static str,
+    pub glyph: &'static str,
+    pub palette: (u32, u32, u32),
+    pub path_segment: &'static str,
+    pub default_slug: &'static str,
+    pub base_url: Option<&'static str>,
+    pub endpoint_label: Option<&'static str>,
+}
+
+const fn builtin(
     id: &'static str,
     account_key: Option<&'static str>,
     name: &'static str,
     glyph: &'static str,
     palette: (u32, u32, u32),
-    path_segment: &'static str,
-    default_slug: &'static str,
-    base_url: Option<&'static str>,
-    endpoint_label: Option<&'static str>,
+    paths: (&'static str, &'static str),
+    endpoint: Option<(&'static str, &'static str)>,
+) -> BuiltinSpec {
+    BuiltinSpec {
+        id,
+        account_key,
+        name,
+        glyph,
+        palette,
+        path_segment: paths.0,
+        default_slug: paths.1,
+        base_url: match endpoint {
+            Some((url, _)) => Some(url),
+            None => None,
+        },
+        endpoint_label: match endpoint {
+            Some((_, label)) => Some(label),
+            None => None,
+        },
+    }
 }
 
-const BUILTIN_PROVIDERS: [BuiltinSpec; 14] = [
-    BuiltinSpec {
-        id: "claude",
-        account_key: Some("claude"),
-        name: "Claude Code",
-        glyph: "Cl",
-        palette: (0x2E2311, 0x5A421B, 0xFCD34D),
-        path_segment: "claude",
-        default_slug: "personal",
-        base_url: None,
-        endpoint_label: None,
-    },
-    BuiltinSpec {
-        id: "antigravity",
-        account_key: Some("antigravity"),
-        name: "Antigravity",
-        glyph: "Ag",
-        palette: (0x231B3D, 0x3F2E6E, 0xA78BFA),
-        path_segment: "antigravity",
-        default_slug: "primary",
-        base_url: None,
-        endpoint_label: None,
-    },
-    BuiltinSpec {
-        id: "codex",
-        account_key: Some("codex"),
-        name: "Codex",
-        glyph: "Cx",
-        palette: (0x11342C, 0x1D5245, 0x6EE7B7),
-        path_segment: "codex",
-        default_slug: "personal",
-        base_url: None,
-        endpoint_label: None,
-    },
-    BuiltinSpec {
-        id: "opencode",
-        account_key: Some("opencode"),
-        name: "OpenCode",
-        glyph: "Oc",
-        palette: (0x162B4D, 0x27467A, 0x93C5FD),
-        path_segment: "opencode",
-        default_slug: "default-cli",
-        base_url: None,
-        endpoint_label: None,
-    },
-    BuiltinSpec {
-        id: "local_v1",
-        account_key: Some("local_v1"),
-        name: "Ollama · Local",
-        glyph: "Ol",
-        palette: (0x1D1E42, 0x343778, 0xA5B4FC),
-        path_segment: "ollama",
-        default_slug: "local-gpu",
-        base_url: Some("http://127.0.0.1:11434/v1"),
-        endpoint_label: Some("localhost:11434"),
-    },
-    BuiltinSpec {
-        id: "cursor",
-        account_key: None,
-        name: "Cursor",
-        glyph: "Cu",
-        palette: (0x3B1D26, 0x662E3F, 0xFB7185),
-        path_segment: "cursor",
-        default_slug: "personal",
-        base_url: None,
-        endpoint_label: None,
-    },
-    BuiltinSpec {
-        id: "kiro",
-        account_key: None,
-        name: "Kiro",
-        glyph: "Ki",
-        palette: (0x231B3D, 0x3D2F60, 0xC4B5FD),
-        path_segment: "kiro",
-        default_slug: "primary",
-        base_url: None,
-        endpoint_label: None,
-    },
-    BuiltinSpec {
-        id: "openrouter",
-        account_key: None,
-        name: "OpenRouter",
-        glyph: "Or",
-        palette: (0x162B4D, 0x27467A, 0x7DD3FC),
-        path_segment: "openrouter",
-        default_slug: "primary",
-        base_url: Some("https://openrouter.ai/api/v1"),
-        endpoint_label: Some("openrouter.ai"),
-    },
-    BuiltinSpec {
-        id: "lmstudio",
-        account_key: None,
-        name: "LM Studio",
-        glyph: "Lm",
-        palette: (0x1D1E42, 0x343778, 0xA5B4FC),
-        path_segment: "lmstudio",
-        default_slug: "local",
-        base_url: Some("http://127.0.0.1:1234/v1"),
-        endpoint_label: Some("localhost:1234"),
-    },
-    BuiltinSpec {
-        id: "bedrock",
-        account_key: None,
-        name: "Amazon Bedrock",
-        glyph: "Br",
-        palette: (0x2E2311, 0x5A421B, 0xFBBF24),
-        path_segment: "bedrock",
-        default_slug: "aws-prod",
-        base_url: None,
-        endpoint_label: None,
-    },
-    BuiltinSpec {
-        id: "vertex",
-        account_key: None,
-        name: "Google Vertex",
-        glyph: "Vx",
-        palette: (0x162B4D, 0x27467A, 0x60A5FA),
-        path_segment: "vertex",
-        default_slug: "gcp-main",
-        base_url: None,
-        endpoint_label: None,
-    },
-    BuiltinSpec {
-        id: "azure",
-        account_key: None,
-        name: "Azure OpenAI",
-        glyph: "Az",
-        palette: (0x132B3B, 0x24506B, 0x38BDF8),
-        path_segment: "azure",
-        default_slug: "enterprise",
-        base_url: None,
-        endpoint_label: None,
-    },
-    BuiltinSpec {
-        id: "groq",
-        account_key: None,
-        name: "Groq",
-        glyph: "Gq",
-        palette: (0x331F16, 0x5E3724, 0xFB923C),
-        path_segment: "groq",
-        default_slug: "fast",
-        base_url: Some("https://api.groq.com/openai/v1"),
-        endpoint_label: Some("api.groq.com"),
-    },
-    BuiltinSpec {
-        id: "together",
-        account_key: None,
-        name: "Together AI",
-        glyph: "Tg",
-        palette: (0x11342C, 0x1D5245, 0x34D399),
-        path_segment: "together",
-        default_slug: "primary",
-        base_url: Some("https://api.together.xyz/v1"),
-        endpoint_label: Some("api.together.xyz"),
-    },
+pub(super) const BUILTIN_PROVIDERS: [BuiltinSpec; 14] = [
+    builtin(
+        "claude",
+        Some("claude"),
+        "Claude Code",
+        "Cl",
+        (0x2E2311, 0x5A421B, 0xFCD34D),
+        ("claude", "personal"),
+        None,
+    ),
+    builtin(
+        "antigravity",
+        Some("antigravity"),
+        "Antigravity",
+        "Ag",
+        (0x231B3D, 0x3F2E6E, 0xA78BFA),
+        ("antigravity", "primary"),
+        None,
+    ),
+    builtin(
+        "codex",
+        Some("codex"),
+        "Codex",
+        "Cx",
+        (0x11342C, 0x1D5245, 0x6EE7B7),
+        ("codex", "personal"),
+        None,
+    ),
+    builtin(
+        "opencode",
+        Some("opencode"),
+        "OpenCode",
+        "Oc",
+        (0x162B4D, 0x27467A, 0x93C5FD),
+        ("opencode", "default-cli"),
+        None,
+    ),
+    builtin(
+        "local_v1",
+        Some("local_v1"),
+        "Ollama · Local",
+        "Ol",
+        (0x1D1E42, 0x343778, 0xA5B4FC),
+        ("ollama", "local-gpu"),
+        Some(("http://127.0.0.1:11434/v1", "localhost:11434")),
+    ),
+    builtin(
+        "cursor",
+        None,
+        "Cursor",
+        "Cu",
+        (0x3B1D26, 0x662E3F, 0xFB7185),
+        ("cursor", "personal"),
+        None,
+    ),
+    builtin(
+        "kiro",
+        None,
+        "Kiro",
+        "Ki",
+        (0x231B3D, 0x3D2F60, 0xC4B5FD),
+        ("kiro", "primary"),
+        None,
+    ),
+    builtin(
+        "openrouter",
+        None,
+        "OpenRouter",
+        "Or",
+        (0x162B4D, 0x27467A, 0x7DD3FC),
+        ("openrouter", "primary"),
+        Some(("https://openrouter.ai/api/v1", "openrouter.ai")),
+    ),
+    builtin(
+        "lmstudio",
+        None,
+        "LM Studio",
+        "Lm",
+        (0x1D1E42, 0x343778, 0xA5B4FC),
+        ("lmstudio", "local"),
+        Some(("http://127.0.0.1:1234/v1", "localhost:1234")),
+    ),
+    builtin(
+        "bedrock",
+        None,
+        "Amazon Bedrock",
+        "Br",
+        (0x2E2311, 0x5A421B, 0xFBBF24),
+        ("bedrock", "aws-prod"),
+        None,
+    ),
+    builtin(
+        "vertex",
+        None,
+        "Google Vertex",
+        "Vx",
+        (0x162B4D, 0x27467A, 0x60A5FA),
+        ("vertex", "gcp-main"),
+        None,
+    ),
+    builtin(
+        "azure",
+        None,
+        "Azure OpenAI",
+        "Az",
+        (0x132B3B, 0x24506B, 0x38BDF8),
+        ("azure", "enterprise"),
+        None,
+    ),
+    builtin(
+        "groq",
+        None,
+        "Groq",
+        "Gq",
+        (0x331F16, 0x5E3724, 0xFB923C),
+        ("groq", "fast"),
+        Some(("https://api.groq.com/openai/v1", "api.groq.com")),
+    ),
+    builtin(
+        "together",
+        None,
+        "Together AI",
+        "Tg",
+        (0x11342C, 0x1D5245, 0x34D399),
+        ("together", "primary"),
+        Some(("https://api.together.xyz/v1", "api.together.xyz")),
+    ),
 ];
 
 pub(super) fn alloc_uid(next_uid: &mut u64) -> u64 {
@@ -220,7 +238,7 @@ pub(super) fn alloc_uid(next_uid: &mut u64) -> u64 {
     uid
 }
 
-fn base_entry(spec: &BuiltinSpec) -> ProviderEntry {
+pub(super) fn base_entry(spec: &BuiltinSpec) -> ProviderEntry {
     ProviderEntry {
         id: spec.id.to_owned(),
         account_provider_key: spec.account_key,
@@ -240,12 +258,15 @@ fn base_entry(spec: &BuiltinSpec) -> ProviderEntry {
     }
 }
 
-fn mk_sub(uid: &mut u64, slug: &str, origin: &str, imported: bool) -> NamedSubscription {
+pub(super) fn mk_sub(uid: &mut u64, slug: &str, origin: &str, imported: bool) -> NamedSubscription {
     NamedSubscription {
         uid: alloc_uid(uid),
         slug: slug.to_owned(),
         origin_tag: origin.to_owned(),
         import_from_detected: imported,
+        existing_account_id: None,
+        home_path: None,
+        base_url: None,
     }
 }
 
@@ -265,8 +286,8 @@ pub(super) fn build_shadow_catalog(next_uid: &mut u64) -> Vec<ProviderEntry> {
             "antigravity" => {
                 entry.detected = true;
                 entry.checked = true;
-                entry.detected_hint = Some("from ~/.antigravity".to_owned());
-                entry.subs = vec![mk_sub(next_uid, "primary", "from ~/.antigravity", true)];
+                entry.detected_hint = Some(ISOLATED_CLI_LOGIN_HINT.to_owned());
+                entry.subs = vec![mk_sub(next_uid, "primary", ISOLATED_CLI_LOGIN_HINT, false)];
             }
             "codex" => {
                 entry.detected = true;
@@ -277,12 +298,12 @@ pub(super) fn build_shadow_catalog(next_uid: &mut u64) -> Vec<ProviderEntry> {
             "opencode" => {
                 entry.detected = true;
                 entry.checked = true;
-                entry.detected_hint = Some("from ~/.config/opencode".to_owned());
+                entry.detected_hint = Some(ISOLATED_CLI_LOGIN_HINT.to_owned());
                 entry.subs = vec![mk_sub(
                     next_uid,
                     "default-cli",
-                    "from ~/.config/opencode",
-                    true,
+                    ISOLATED_CLI_LOGIN_HINT,
+                    false,
                 )];
             }
             "local_v1" => {
@@ -297,90 +318,6 @@ pub(super) fn build_shadow_catalog(next_uid: &mut u64) -> Vec<ProviderEntry> {
                 entry.detected_hint = Some("Found session in ~/.cursor".to_owned());
             }
             _ => {}
-        }
-    }
-    entries
-}
-
-fn harness_is_connected(snapshot: &StoreSnapshot, key: &str) -> bool {
-    snapshot.harnesses.values().any(|h| {
-        (h.harness_key == key || h.adapter_key == key)
-            && h.connection == Some(v1::HarnessConnection::Connected as i32)
-    })
-}
-
-fn probe_dir(home: Option<&Path>, rel: &str, hint: &str) -> Option<(String, Option<String>)> {
-    let path = home?.join(rel);
-    path.is_dir()
-        .then(|| (hint.to_owned(), Some(path.to_string_lossy().into_owned())))
-}
-
-pub fn probe_local_providers_in(
-    home: Option<&Path>,
-    snapshot: &StoreSnapshot,
-    next_uid: &mut u64,
-) -> Vec<ProviderEntry> {
-    let mut entries: Vec<ProviderEntry> = BUILTIN_PROVIDERS.iter().map(base_entry).collect();
-    for entry in &mut entries {
-        let probe = match entry.id.as_str() {
-            "claude" => probe_dir(home, ".claude", "from ~/.claude"),
-            "antigravity" => probe_dir(home, ".antigravity", "from ~/.antigravity")
-                .or_else(|| probe_dir(home, ".config/antigravity", "from ~/.config/antigravity")),
-            "codex" => probe_dir(home, ".codex", "from ~/.codex"),
-            "opencode" => probe_dir(home, ".config/opencode", "from ~/.config/opencode"),
-            "local_v1" => std::env::var("OLLAMA_HOST")
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-                .map(|h| (h, None))
-                .or_else(|| {
-                    home.is_some_and(|h| h.join(".ollama").is_dir())
-                        .then(|| ("localhost:11434".to_owned(), None))
-                }),
-            "cursor" => probe_dir(home, ".cursor", "Found session in ~/.cursor"),
-            _ => None,
-        };
-
-        let existing: Vec<&v1::AccountSource> = snapshot
-            .account_sources
-            .values()
-            .filter(|src| Some(src.harness_key.as_str()) == entry.account_provider_key)
-            .collect();
-        let live_connected = entry
-            .account_provider_key
-            .is_some_and(|k| harness_is_connected(snapshot, k));
-
-        if let Some((hint, import_path)) = probe {
-            entry.detected = true;
-            entry.detected_hint = Some(hint.clone());
-            entry.import_source_path = import_path;
-            if entry.account_provider_key.is_some() {
-                entry.checked = true;
-                entry.subs.push(mk_sub(
-                    next_uid,
-                    entry.default_slug,
-                    &hint,
-                    entry.base_url.is_none(),
-                ));
-            }
-        } else if live_connected || !existing.is_empty() {
-            entry.detected = true;
-            entry.checked = true;
-            entry.detected_hint = Some("Connected in daemon".to_owned());
-        }
-
-        for src in existing {
-            let slug = normalize_account_slug_hint(&src.label);
-            if !entry.subs.iter().any(|s| s.slug == slug) {
-                entry
-                    .subs
-                    .push(mk_sub(next_uid, &slug, "Existing account", false));
-            }
-        }
-        if entry.checked && entry.subs.is_empty() {
-            entry
-                .subs
-                .push(mk_sub(next_uid, entry.default_slug, "OAuth ready", false));
         }
     }
     entries
@@ -403,6 +340,15 @@ pub(super) fn ensure_catalog_initialized(session: &DesktopSession) {
 }
 
 pub(super) fn provider_path_summary(provider: &ProviderEntry) -> String {
+    if !provider.is_supported() {
+        if let Some(endpoint) = &provider.endpoint_label {
+            return format!("{endpoint} · connect via + Custom /v1");
+        }
+        if let Some(hint) = &provider.detected_hint {
+            return format!("{hint} · coming soon");
+        }
+        return "Coming soon · connect via + Custom /v1".to_owned();
+    }
     if !provider.checked || provider.subs.is_empty() {
         if let Some(hint) = &provider.detected_hint {
             return hint.clone();
@@ -413,7 +359,13 @@ pub(super) fn provider_path_summary(provider: &ProviderEntry) -> String {
         return format!("~/.akort/accounts/{}/<name>", provider.path_segment);
     }
     let path = if provider.subs.len() == 1 {
-        isolated_account_display_path(&provider.path_segment, &provider.subs[0].slug)
+        provider.subs[0]
+            .home_path
+            .clone()
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| {
+                isolated_account_display_path(&provider.path_segment, &provider.subs[0].slug)
+            })
     } else {
         let joined = provider
             .subs
@@ -442,7 +394,7 @@ pub fn onboarding_provider_summary(session: &DesktopSession) -> OnboardingProvid
         } else {
             summary.other_providers += 1;
         }
-        if p.checked {
+        if p.is_supported() && p.checked {
             summary.checked_providers += 1;
             summary.named_accounts += p.subs.len();
             if p.subs.len() == 1 {

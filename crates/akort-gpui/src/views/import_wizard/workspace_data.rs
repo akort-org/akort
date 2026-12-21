@@ -1,5 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::Path;
+use std::collections::HashMap;
 
 use akort_proto::onboarding::{
     DiscoveredWorkspace, RecencyBucket, WorkspaceCandidate, WorkspaceSourceKind,
@@ -7,17 +6,15 @@ use akort_proto::onboarding::{
 };
 use gpui::Context;
 
-use crate::session::DesktopSession;
+use crate::session::{DesktopSession, OnboardingBatchPhase};
 use crate::v1;
 
-use super::detect::{DetectedImportSource, DetectedLocalRepo, looks_like_folder_path};
+use super::detect::{DetectedLocalRepo, looks_like_folder_path};
 use super::items::{
     ImportItemGroup, classify_import_item_group, item_id, parse_skipped_cap_summary,
 };
 use super::model::{ImportSourceKind, expand_leading_tilde};
-use super::state::{
-    cached_detected_sources, cached_local_git_repos, ensure_selection_initialized, ui_state,
-};
+use super::state::{cached_local_git_repos, ensure_selection_initialized, ui_state};
 
 #[derive(Debug, Clone)]
 pub struct WorkspacePickerOptions {
@@ -66,6 +63,22 @@ fn item_updated_at_ms(item: &v1::ImportItem) -> Option<i64> {
     )
 }
 
+pub(super) fn canonical_source_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = expand_leading_tilde(trimmed).ok()?;
+    normalize_workspace_key(&expanded)
+}
+
+pub(super) fn is_active_import_status(status: Option<i32>) -> bool {
+    matches!(
+        status.and_then(|raw| v1::ImportStatus::try_from(raw).ok()),
+        Some(v1::ImportStatus::Previewed | v1::ImportStatus::Staged | v1::ImportStatus::Committed)
+    )
+}
+
 fn extract_item_workspace_path(
     manifest: &v1::ImportManifest,
     item: &v1::ImportItem,
@@ -88,8 +101,7 @@ fn extract_item_workspace_path(
                 .flatten()
                 .filter(|s| !s.is_empty())
         })?;
-    let expanded = expand_leading_tilde(raw).ok()?;
-    normalize_workspace_key(&expanded)
+    canonical_source_path(raw)
 }
 
 pub(super) fn reference_now_ms(session: &DesktopSession) -> i64 {
@@ -116,13 +128,7 @@ pub(super) fn discover_workspaces_from_parts<'a>(
 ) -> Vec<DiscoveredWorkspace> {
     let mut candidates = Vec::new();
     for manifest in manifests {
-        let status = manifest
-            .status
-            .and_then(|raw| v1::ImportStatus::try_from(raw).ok());
-        if matches!(
-            status,
-            Some(v1::ImportStatus::Cancelled | v1::ImportStatus::Removed)
-        ) {
+        if !is_active_import_status(manifest.status) {
             continue;
         }
         let Some(manifest_id) = manifest.r#ref.as_ref().map(|r| r.id.as_str()) else {
@@ -134,17 +140,50 @@ pub(super) fn discover_workspaces_from_parts<'a>(
             .and_then(|r| ImportSourceKind::from_ref_kind(&r.kind))
             .unwrap_or(ImportSourceKind::Repo);
         let ws_source = source_kind_to_workspace_source(source_kind);
-        for item in items_for(manifest_id) {
+        let items = items_for(manifest_id);
+
+        // Join legacy thread rows lacking `workspace_root` onto their manifest project's root.
+        let mut project_roots: HashMap<&str, String> = HashMap::new();
+        for item in &items {
+            if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+                || parse_skipped_cap_summary(&item.source_path).is_some()
+                || classify_import_item_group(item) != ImportItemGroup::Projects
+            {
+                continue;
+            }
+            if let Some(project_key) = item
+                .project_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(root) = extract_item_workspace_path(manifest, item, source_kind)
+            {
+                project_roots.entry(project_key).or_insert(root);
+            }
+        }
+
+        for item in items {
             if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
                 || parse_skipped_cap_summary(&item.source_path).is_some()
             {
                 continue;
             }
-            let Some(canonical_path) = extract_item_workspace_path(manifest, item, source_kind)
-            else {
+            let group = classify_import_item_group(item);
+            let canonical_path =
+                extract_item_workspace_path(manifest, item, source_kind).or_else(|| {
+                    (group == ImportItemGroup::Threads)
+                        .then(|| {
+                            item.project_key
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .and_then(|pk| project_roots.get(pk).cloned())
+                        })
+                        .flatten()
+                });
+            let Some(canonical_path) = canonical_path else {
                 continue;
             };
-            let group = classify_import_item_group(item);
             let display_name = if group == ImportItemGroup::Projects {
                 item.title.clone().or_else(|| item.project_key.clone())
             } else {
@@ -211,12 +250,16 @@ pub fn discover_workspaces_from_session(session: &DesktopSession) -> Vec<Discove
     )
 }
 
-pub(super) fn summarize_workspaces(workspaces: &[DiscoveredWorkspace]) -> WorkspacePickerSummary {
+pub(super) fn summarize_workspaces(
+    session: &DesktopSession,
+    workspaces: &[DiscoveredWorkspace],
+) -> WorkspacePickerSummary {
     let st = ui_state().lock();
     let mut summary = WorkspacePickerSummary {
         total_discovered: workspaces.len(),
         keep_older_history_background: st.keep_older_history_background,
-        import_in_progress: st.import_in_progress,
+        import_in_progress: session.onboarding_workspaces_batch.phase
+            == OnboardingBatchPhase::Running,
         ..WorkspacePickerSummary::default()
     };
     for ws in workspaces {
@@ -236,25 +279,15 @@ pub(super) fn summarize_workspaces(workspaces: &[DiscoveredWorkspace]) -> Worksp
 pub fn workspace_picker_summary(session: &DesktopSession) -> WorkspacePickerSummary {
     let workspaces = discover_workspaces_from_session(session);
     ensure_selection_initialized(&workspaces);
-    summarize_workspaces(&workspaces)
+    summarize_workspaces(session, &workspaces)
 }
 
-pub(super) fn unpreviewed_local_sources(session: &DesktopSession) -> Vec<DetectedImportSource> {
-    if session.is_shadow() {
-        return Vec::new();
-    }
-    let manifests = session.import_manifests();
-    cached_detected_sources()
-        .into_iter()
-        .filter(|src| {
-            !manifests.iter().any(|m| {
-                m.source_ref
-                    .as_ref()
-                    .and_then(|r| ImportSourceKind::from_ref_kind(&r.kind))
-                    == Some(src.kind)
-            })
-        })
-        .collect()
+pub fn add_manual_folder_path(
+    session: &mut DesktopSession,
+    raw: &str,
+    cx: &mut Context<DesktopSession>,
+) -> bool {
+    try_add_folder_path(session, raw, cx)
 }
 
 pub(super) fn try_add_folder_path(
@@ -289,108 +322,4 @@ pub(super) fn try_add_folder_path(
     st.active_bucket = RecencyBucket::Active14d;
     session.last_error = None;
     true
-}
-
-pub fn trigger_workspace_import(
-    session: &mut DesktopSession,
-    cx: &mut Context<DesktopSession>,
-) -> usize {
-    let workspaces = discover_workspaces_from_session(session);
-    ensure_selection_initialized(&workspaces);
-    let selected_paths = ui_state().lock().selected_paths.clone();
-    let selected: Vec<&DiscoveredWorkspace> = workspaces
-        .iter()
-        .filter(|ws| selected_paths.contains(&ws.canonical_path))
-        .collect();
-    if selected.is_empty() {
-        return 0;
-    }
-
-    let mut previewed_items: BTreeMap<String, (v1::Ref, BTreeSet<String>)> = BTreeMap::new();
-    let mut staged_refs: BTreeMap<String, v1::Ref> = BTreeMap::new();
-    let mut local_paths: Vec<String> = Vec::new();
-    let existing_projects: HashSet<String> = session
-        .all_projects()
-        .into_iter()
-        .filter_map(|p| p.workspace_ref.as_ref().map(|r| r.id.clone()))
-        .collect();
-
-    for ws in &selected {
-        let mut had_manifest = false;
-        for binding in &ws.manifest_bindings {
-            let Some(manifest) = session.import_manifest(&binding.manifest_id) else {
-                continue;
-            };
-            let Some(m_ref) = manifest.r#ref.clone() else {
-                continue;
-            };
-            match manifest
-                .status
-                .and_then(|raw| v1::ImportStatus::try_from(raw).ok())
-            {
-                Some(v1::ImportStatus::Previewed) => {
-                    had_manifest = true;
-                    previewed_items
-                        .entry(m_ref.id.clone())
-                        .or_insert_with(|| (m_ref, BTreeSet::new()))
-                        .1
-                        .extend(binding.item_ids.iter().cloned());
-                }
-                Some(v1::ImportStatus::Staged) => {
-                    had_manifest = true;
-                    staged_refs.entry(m_ref.id.clone()).or_insert(m_ref);
-                }
-                Some(v1::ImportStatus::Committed) => {
-                    had_manifest = true;
-                }
-                _ => {}
-            }
-        }
-        if !had_manifest && !existing_projects.contains(&ws.canonical_path) {
-            local_paths.push(ws.canonical_path.clone());
-        }
-    }
-
-    let plans: Vec<(v1::Ref, Vec<String>, v1::DuplicatePolicy)> = previewed_items
-        .into_values()
-        .map(|(m_ref, ids)| (m_ref, ids.into_iter().collect(), v1::DuplicatePolicy::Skip))
-        .collect();
-    let commit_refs: Vec<v1::Ref> = staged_refs.into_values().collect();
-    {
-        let mut st = ui_state().lock();
-        st.pending_manifest_ids = plans
-            .iter()
-            .map(|(r, _, _)| r.id.clone())
-            .chain(commit_refs.iter().map(|r| r.id.clone()))
-            .collect();
-        st.pending_project_paths = local_paths.iter().cloned().collect();
-        st.import_in_progress =
-            !st.pending_manifest_ids.is_empty() || !st.pending_project_paths.is_empty();
-    }
-    session.last_error = None;
-    if !plans.is_empty() {
-        session.orchestrate_workspace_imports(plans, cx);
-    }
-    for m_ref in commit_refs {
-        session.commit_import(m_ref, cx);
-    }
-    let env_id = session.snapshot.environment_id.clone();
-    for path in local_paths {
-        let kind = if Path::new(&path).join(".git").exists() {
-            "local_repo"
-        } else {
-            "workspace"
-        };
-        session.create_project(
-            v1::Ref {
-                kind: kind.to_owned(),
-                id: path,
-                revision: 0,
-                environment_id: env_id.clone(),
-            },
-            cx,
-        );
-    }
-    cx.notify();
-    selected.len()
 }

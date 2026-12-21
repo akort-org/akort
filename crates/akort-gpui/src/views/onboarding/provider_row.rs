@@ -221,11 +221,11 @@ pub(super) fn render_provider_row(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let expanded = provider.checked && provider.subs.len() > 1;
+    let supported = provider.is_supported();
+    let expanded = supported && provider.checked && provider.subs.len() > 1;
     let toggle_id = provider.id.clone();
     let path_line = provider_path_summary(provider);
-    let row_err = provider
-        .checked
+    let row_err = (supported && provider.checked)
         .then(|| {
             provider
                 .subs
@@ -245,8 +245,9 @@ pub(super) fn render_provider_row(
         .flex_1()
         .min_w_0()
         .gap(px(10.0))
-        .cursor_pointer()
-        .child(checkbox_box(provider.checked))
+        .when(supported, |el| el.cursor_pointer())
+        .when(!supported, |el| el.opacity(0.65))
+        .child(checkbox_box(supported && provider.checked))
         .child(provider_glyph_box(provider, bump))
         .child(
             div()
@@ -262,12 +263,34 @@ pub(super) fn render_provider_row(
                 )
                 .child(components::mono(11.0 + bump, TEXT_TERTIARY, path_line).overflow_hidden()),
         )
-        .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
-            toggle_provider_checked(session, &toggle_id);
-            cx.notify();
-        }));
+        .when(supported, |el| {
+            el.on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
+                toggle_provider_checked(session, &toggle_id);
+                cx.notify();
+            }))
+        });
 
-    let right_controls: AnyElement = if expanded {
+    let right_controls: AnyElement = if !supported {
+        let hint = if provider.base_url.is_some() {
+            "Use + Custom /v1"
+        } else {
+            "Coming soon"
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .gap(px(5.0))
+            .h(px(26.0))
+            .px(px(10.0))
+            .rounded_full()
+            .bg(BG_SIDEBAR)
+            .border_1()
+            .border_color(BORDER_CARD)
+            .child(components::mono(10.5 + bump, TEXT_TERTIARY, hint))
+            .into_any_element()
+    } else if expanded {
         div()
             .flex()
             .flex_row()

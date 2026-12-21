@@ -287,13 +287,46 @@ pub fn load_snapshot_threads_turns(
     }
 }
 
+/// Valid `google.protobuf.Timestamp` millisecond bounds: `0001-01-01T00:00:00Z`..=`9999-12-31T23:59:59.999Z`.
+const MIN_TIMESTAMP_MS: i64 = -62_135_596_800_000;
+const MAX_TIMESTAMP_MS: i64 = 253_402_300_799_999;
+
+fn checked_timestamp_ms(ms: i64) -> Option<i64> {
+    if !(MIN_TIMESTAMP_MS..=MAX_TIMESTAMP_MS).contains(&ms) {
+        return None;
+    }
+    let secs = ms.checked_div_euclid(1_000)?;
+    let sub_ms = u32::try_from(ms.checked_rem_euclid(1_000)?).ok()?;
+    let nanos = sub_ms.checked_mul(1_000_000)?;
+    chrono::DateTime::from_timestamp(secs, nanos)?;
+    Some(ms)
+}
+
+fn timestamp_ms_to_rfc3339(ms: i64) -> Option<String> {
+    let ms = checked_timestamp_ms(ms)?;
+    let secs = ms.checked_div_euclid(1_000)?;
+    let nanos = u32::try_from(ms.checked_rem_euclid(1_000)?)
+        .ok()?
+        .checked_mul(1_000_000)?;
+    chrono::DateTime::from_timestamp(secs, nanos).map(|dt| dt.to_rfc3339())
+}
+
+fn checked_mtime_ns_to_ms(mtime_ns: i64) -> Option<i64> {
+    if mtime_ns <= 0 {
+        return None;
+    }
+    mtime_ns
+        .checked_div_euclid(1_000_000)
+        .and_then(checked_timestamp_ms)
+}
+
 fn parse_timestamp_ms(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.timestamp_millis());
+        return checked_timestamp_ms(dt.timestamp_millis());
     }
     for fmt in [
         "%Y-%m-%d %H:%M:%S%.f",
@@ -302,30 +335,42 @@ fn parse_timestamp_ms(raw: &str) -> Option<i64> {
         "%Y-%m-%dT%H:%M:%S",
     ] {
         if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
-            return Some(dt.and_utc().timestamp_millis());
+            return checked_timestamp_ms(dt.and_utc().timestamp_millis());
         }
     }
     if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
         return date
             .and_hms_opt(0, 0, 0)
-            .map(|dt| dt.and_utc().timestamp_millis());
+            .and_then(|dt| checked_timestamp_ms(dt.and_utc().timestamp_millis()));
     }
     if let Ok(epoch) = trimmed.parse::<i64>() {
-        if epoch.abs() >= 100_000_000_000 {
-            return Some(epoch);
+        if epoch.unsigned_abs() >= 100_000_000_000 {
+            return checked_timestamp_ms(epoch);
         }
         if epoch > 0 {
-            return Some(epoch.saturating_mul(1_000));
+            return epoch.checked_mul(1_000).and_then(checked_timestamp_ms);
         }
     }
     None
 }
 
-fn file_mtime_rfc3339(file: &fs::File) -> Option<String> {
+fn file_mtime_ms(file: &fs::File) -> Option<i64> {
     let modified = file.metadata().ok()?.modified().ok()?;
     let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
-    let dt = chrono::DateTime::from_timestamp(dur.as_secs() as i64, dur.subsec_nanos())?;
-    Some(dt.to_rfc3339())
+    let secs = i64::try_from(dur.as_secs()).ok()?;
+    let ms = secs
+        .checked_mul(1_000)?
+        .checked_add(i64::from(dur.subsec_millis()))?;
+    checked_timestamp_ms(ms)
+}
+
+fn latest_timestamp_rfc3339(candidates: impl IntoIterator<Item = Option<i64>>) -> Option<String> {
+    candidates
+        .into_iter()
+        .flatten()
+        .filter_map(checked_timestamp_ms)
+        .max()
+        .and_then(timestamp_ms_to_rfc3339)
 }
 
 fn thread_updated_at_ms(thread: &MigrationThread) -> Option<i64> {
@@ -381,8 +426,11 @@ fn finalize_plan(
     };
 
     plan.projects.retain(|project| {
-        let detail = project
+        let workspace_root = project
             .workspace_root
+            .as_deref()
+            .and_then(validate_workspace_root);
+        let detail = workspace_root
             .clone()
             .or_else(|| project.default_model.clone())
             .unwrap_or_default();
@@ -393,7 +441,8 @@ fn finalize_plan(
         ) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
-        };
+        }
+        .and_then(checked_timestamp_ms);
         push_item(
             project.source_path.clone(),
             MigrationItemMeta {
@@ -402,7 +451,7 @@ fn finalize_plan(
                 detail: clip_clean(&detail, MAX_DETAIL_BYTES),
                 project_key: Some(project.project_key.clone()),
                 message_count: None,
-                workspace_root: project.workspace_root.clone(),
+                workspace_root,
                 updated_at_ms,
             },
         )
@@ -417,7 +466,10 @@ fn finalize_plan(
                 detail: clip_clean(&thread.detail, MAX_DETAIL_BYTES),
                 project_key: thread.project_key.clone(),
                 message_count: Some(thread.message_count),
-                workspace_root: thread.workspace_root.clone(),
+                workspace_root: thread
+                    .workspace_root
+                    .as_deref()
+                    .and_then(validate_workspace_root),
                 updated_at_ms: thread_updated_at_ms(thread),
             },
         )
@@ -566,15 +618,26 @@ fn clip_clean(raw: &str, max_bytes: usize) -> String {
     clip(collapsed, max_bytes)
 }
 
-fn canonical_or_trimmed_cwd(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+fn validate_workspace_root(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.len() > akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES
+        || raw.chars().any(char::is_control)
+    {
         return None;
     }
+    Some(raw.to_owned())
+}
+
+fn canonical_or_trimmed_cwd(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim().trim_end_matches('/');
+    validate_workspace_root(trimmed)?;
     if let Ok(canon) = fs::canonicalize(trimmed)
         && let Some(s) = canon.to_str()
     {
-        return Some(s.to_owned());
+        return validate_workspace_root(s);
     }
     Some(trimmed.to_owned())
 }
@@ -1395,7 +1458,9 @@ mod claude {
             let (parent, name) = split(root)?;
             let dir = Dir::open(parent)?;
             let size = dir.stat(name).map_or(0, |(_, s)| s);
-            if let Some(thread) = preview_session_file(&dir, name, size, &mut projects_by_cwd)? {
+            if let Some(thread) =
+                preview_session_file(&dir, name, size, None, &mut projects_by_cwd)?
+            {
                 plan.threads.push(thread);
             }
             plan.projects = projects_by_cwd.into_values().collect();
@@ -1457,6 +1522,7 @@ mod claude {
                 &dir,
                 &candidate.rel_path,
                 candidate.size,
+                Some(candidate.mtime_ns),
                 &mut projects_by_cwd,
             )? {
                 plan.threads.push(thread);
@@ -1555,12 +1621,14 @@ mod claude {
         dir: &Dir,
         rel_path: &str,
         file_size: u64,
+        mtime_ns: Option<i64>,
         projects_by_cwd: &mut BTreeMap<String, MigrationProject>,
     ) -> Result<Option<MigrationThread>, Rejection> {
         let Ok(file) = dir.open_relative_file(rel_path) else {
             return Ok(None);
         };
-        let file_mtime = super::file_mtime_rfc3339(&file);
+        let file_mtime = super::file_mtime_ms(&file)
+            .or_else(|| mtime_ns.and_then(super::checked_mtime_ns_to_ms));
         let mut reader = BufReader::new(file.take(MAX_HEADER_BYTES as u64));
         let mut line_buf = Vec::new();
         let mut session_id: Option<String> = None;
@@ -1657,7 +1725,11 @@ mod claude {
             });
             entry.project_key.clone()
         });
-        let updated_at = updated_at.or_else(|| created_at.clone()).or(file_mtime);
+        let header_ms = updated_at
+            .as_deref()
+            .and_then(super::parse_timestamp_ms)
+            .or_else(|| created_at.as_deref().and_then(super::parse_timestamp_ms));
+        let updated_at = super::latest_timestamp_rfc3339([header_ms, file_mtime]);
         let title = first_user.unwrap_or(stem);
         let detail = match (&model, &cwd) {
             (Some(m), Some(c)) => format!("claude · {m} · {c}"),
@@ -1818,7 +1890,7 @@ mod codex {
             let size = dir.stat(name).map_or(0, |(_, s)| s);
             let empty_index = HashMap::new();
             if let Some(thread) =
-                preview_rollout_file(&dir, name, size, &empty_index, &mut projects_by_cwd)?
+                preview_rollout_file(&dir, name, size, None, &empty_index, &mut projects_by_cwd)?
             {
                 plan.threads.push(thread);
             }
@@ -1883,6 +1955,7 @@ mod codex {
                 &dir,
                 &candidate.rel_path,
                 candidate.size,
+                Some(candidate.mtime_ns),
                 &index,
                 &mut projects_by_cwd,
             )? {
@@ -2000,13 +2073,15 @@ mod codex {
         dir: &Dir,
         rel_path: &str,
         file_size: u64,
+        mtime_ns: Option<i64>,
         index: &HashMap<String, (String, Option<String>)>,
         projects_by_cwd: &mut BTreeMap<String, MigrationProject>,
     ) -> Result<Option<MigrationThread>, Rejection> {
         let Ok(file) = dir.open_relative_file(rel_path) else {
             return Ok(None);
         };
-        let file_mtime = super::file_mtime_rfc3339(&file);
+        let file_mtime = super::file_mtime_ms(&file)
+            .or_else(|| mtime_ns.and_then(super::checked_mtime_ns_to_ms));
         let mut reader = BufReader::new(file.take(MAX_HEADER_BYTES as u64));
         let mut line_buf = Vec::new();
         let mut session_id: Option<String> = None;
@@ -2143,10 +2218,14 @@ mod codex {
             .as_deref()
             .and_then(|id| index.get(id))
             .or_else(|| index.get(&stem));
-        if let Some((_, Some(idx_updated))) = indexed {
-            updated_at = Some(idx_updated.clone());
-        }
-        let updated_at = updated_at.or_else(|| created_at.clone()).or(file_mtime);
+        let header_ms = updated_at
+            .as_deref()
+            .and_then(super::parse_timestamp_ms)
+            .or_else(|| created_at.as_deref().and_then(super::parse_timestamp_ms));
+        let indexed_ms = indexed
+            .and_then(|(_, ts)| ts.as_deref())
+            .and_then(super::parse_timestamp_ms);
+        let updated_at = super::latest_timestamp_rfc3339([header_ms, indexed_ms, file_mtime]);
         let title = indexed
             .map(|(t, _)| t.clone())
             .or(first_user)

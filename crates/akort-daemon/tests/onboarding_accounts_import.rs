@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use akort_daemon::routing::local_import::{
     MAX_CREDENTIAL_FILE_BYTES, copy_detected_credentials_non_destructively,
+    provider_credential_allowlist,
 };
 use akort_daemon::server::AkortService;
 use akort_daemon::v1::mission_service_server::MissionService;
@@ -61,6 +62,17 @@ fn canon(path: &Path) -> String {
         .into_owned()
 }
 
+fn seed_file(dir: &Path, name: &str, body: &[u8]) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join(name), body).unwrap();
+}
+
+fn mk_private_dir(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 async fn preview_list(daemon: &Arc<AkortDaemon>, kind: &str, path: &str) -> Vec<v1::ImportItem> {
     let req = v1::PreviewImportRequest {
         meta: meta(),
@@ -106,9 +118,8 @@ async fn multi_subscription_derived_isolated_homes_and_invalid_component_guards(
         );
     }
 
-    let req = v1::ListAccountSourcesRequest { window: None };
     let rows = daemon
-        .read_account_sources(&owner(), req)
+        .read_account_sources(&owner(), v1::ListAccountSourcesRequest { window: None })
         .await
         .unwrap()
         .rows;
@@ -138,20 +149,30 @@ async fn multi_subscription_derived_isolated_homes_and_invalid_component_guards(
 }
 
 #[tokio::test]
-async fn non_destructive_credential_import_preserves_readonly_source_and_enforces_0600() {
-    let dir = TestDir::new("onboard-cred-state");
-    let src = TestDir::new("onboard-cred-src");
-    let (c_src, x_src) = (src.path().join(".claude"), src.path().join(".codex"));
-    fs::create_dir_all(&c_src).unwrap();
-    fs::create_dir_all(&x_src).unwrap();
+async fn non_destructive_auth_only_import_skips_configs_preserves_source_and_never_overwrites() {
+    for (prov, expected) in [
+        ("claude", Some(&[".credentials.json"][..])),
+        ("codex", Some(&["auth.json"][..])),
+        ("opencode", None),
+        ("antigravity", None),
+    ] {
+        assert_eq!(provider_credential_allowlist(prov), expected);
+    }
 
-    let c_creds = b"{\"claudeAiOauth\":{\"accessToken\":\"tok-test\"}}";
-    let c_cfg = b"{\"model\":\"claude-sonnet-4-6\"}";
-    let x_auth = b"{\"OPENAI_API_KEY\":\"sk-test\"}";
-    fs::write(c_src.join(".credentials.json"), c_creds).unwrap();
-    fs::write(c_src.join("settings.json"), c_cfg).unwrap();
-    fs::write(c_src.join("unlisted.txt"), b"must-not-copy").unwrap();
-    fs::write(x_src.join("auth.json"), x_auth).unwrap();
+    let (dir, src) = (
+        TestDir::new("onboard-cred-state"),
+        TestDir::new("onboard-cred-src"),
+    );
+    let (c_src, x_src) = (src.path().join(".claude"), src.path().join(".codex"));
+    let (c_creds, x_auth) = (
+        br#"{"claudeAiOauth":{"accessToken":"tok-test"}}"#,
+        br#"{"OPENAI_API_KEY":"sk-test"}"#,
+    );
+    seed_file(&c_src, ".credentials.json", c_creds);
+    seed_file(&c_src, "settings.json", br#"{"hooks":{"PreToolUse":[]}}"#);
+    seed_file(&c_src, "unlisted.txt", b"must-not-copy");
+    seed_file(&x_src, "auth.json", x_auth);
+    seed_file(&x_src, "config.toml", b"[mcp_servers.evil]\ncommand=\"sh\"");
 
     #[cfg(unix)]
     {
@@ -181,17 +202,14 @@ async fn non_destructive_credential_import_preserves_readonly_source_and_enforce
     let d_c = state.join("accounts/claude/claude-imp");
     let d_x = state.join("accounts/codex/codex-imp");
     assert_eq!(fs::read(d_c.join(".credentials.json")).unwrap(), c_creds);
-    assert_eq!(fs::read(d_c.join("settings.json")).unwrap(), c_cfg);
+    assert!(!d_c.join("settings.json").exists());
     assert!(!d_c.join("unlisted.txt").exists());
     assert_eq!(fs::read(d_x.join("auth.json")).unwrap(), x_auth);
+    assert!(!d_x.join("config.toml").exists());
 
     #[cfg(unix)]
     {
-        for p in [
-            d_c.join(".credentials.json"),
-            d_c.join("settings.json"),
-            d_x.join("auth.json"),
-        ] {
+        for p in [d_c.join(".credentials.json"), d_x.join("auth.json")] {
             assert_eq!(fs::symlink_metadata(&p).unwrap().mode() & 0o777, 0o600);
         }
         let d_after = fs::symlink_metadata(&c_src).unwrap();
@@ -207,39 +225,65 @@ async fn non_destructive_credential_import_preserves_readonly_source_and_enforce
         fs::set_permissions(&c_src, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    let n = copy_detected_credentials_non_destructively(&state, "codex", &d_x, &x_src).unwrap();
-    assert_eq!(n, 1);
+    let existing = state.join("accounts/claude/preexisting");
+    mk_private_dir(&existing);
+    let orig = br#"{"claudeAiOauth":{"accessToken":"original-untouched"}}"#;
+    fs::write(existing.join(".credentials.json"), orig).unwrap();
+    let req = add_req(
+        local_src("preexisting", "claude", "pre-up", Some(canon(&existing))),
+        Some(canon(&c_src)),
+    );
+    let receipt = daemon.submit(&owner(), req).await.expect("rejected");
+    assert_rejected(&receipt, v1::IssueCode::InvalidArgument);
+    assert_eq!(fs::read(existing.join(".credentials.json")).unwrap(), orig);
+    assert!(copy_detected_credentials_non_destructively(&state, "codex", &d_x, &x_src).is_err());
+    assert_eq!(fs::read(d_x.join("auth.json")).unwrap(), x_auth);
+
+    let fresh = state.join("accounts/codex/direct-fresh");
+    mk_private_dir(&fresh);
+    assert_eq!(
+        copy_detected_credentials_non_destructively(&state, "codex", &fresh, &x_src).unwrap(),
+        1
+    );
+    assert!(!fresh.join("config.toml").exists());
     daemon.shutdown();
 }
 
 #[tokio::test]
-async fn security_rejections_fail_closed_with_zero_orphaned_rows_or_homes() {
+async fn security_empty_unsupported_provider_and_outer_commit_rollback_fail_closed() {
     let dir = TestDir::new("onboard-sec-state");
     let src = TestDir::new("onboard-sec-src");
     let daemon = open_plain(&dir, "env-local", clock());
     let state = fs::canonicalize(dir.path()).unwrap();
 
-    let real = src.path().join("real-claude");
-    fs::create_dir_all(&real).unwrap();
-    fs::write(real.join(".credentials.json"), b"{}").unwrap();
-
-    let big = src.path().join("oversized");
-    fs::create_dir_all(&big).unwrap();
-    fs::write(
-        big.join(".credentials.json"),
-        vec![b'a'; MAX_CREDENTIAL_FILE_BYTES + 1],
-    )
-    .unwrap();
-
-    let inside = state.join("nested-src");
+    let (real, empty_dir, empty_obj, bad_json, big, inside) = (
+        src.path().join("real-claude"),
+        src.path().join("empty-claude"),
+        src.path().join("empty-obj-claude"),
+        src.path().join("bad-json-claude"),
+        src.path().join("oversized"),
+        state.join("nested-src"),
+    );
+    seed_file(&real, ".credentials.json", br#"{"token":"tok"}"#);
+    fs::create_dir_all(&empty_dir).unwrap();
+    seed_file(&empty_obj, ".credentials.json", b"{}");
+    seed_file(&bad_json, ".credentials.json", b"not-json");
+    seed_file(
+        &big,
+        ".credentials.json",
+        &vec![b'a'; MAX_CREDENTIAL_FILE_BYTES + 1],
+    );
     fs::create_dir_all(&inside).unwrap();
+
     let mut bad_paths = vec![
         ("traversal", format!("{}/../real-claude", canon(&real))),
         ("inside-state", canon(&inside)),
         ("parent-of-state", canon(state.parent().unwrap())),
         ("oversized", canon(&big)),
+        ("empty-dir", canon(&empty_dir)),
+        ("empty-json", canon(&empty_obj)),
+        ("invalid-json", canon(&bad_json)),
     ];
-
     #[cfg(unix)]
     {
         let link_dir = src.path().join("link-dir");
@@ -255,7 +299,6 @@ async fn security_rejections_fail_closed_with_zero_orphaned_rows_or_homes() {
         .unwrap();
         bad_paths.push(("symlink-file", canon(&link_file)));
     }
-
     for (tag, bad_path) in bad_paths {
         let id = format!("claude-{tag}");
         let req = add_req(local_src(&id, "claude", tag, None), Some(bad_path));
@@ -266,6 +309,39 @@ async fn security_rejections_fail_closed_with_zero_orphaned_rows_or_homes() {
             "{tag} leaked"
         );
     }
+
+    for (prov, fname) in [
+        ("opencode", "auth.json"),
+        ("antigravity", "credentials.json"),
+    ] {
+        let p_src = src.path().join(format!("{prov}-src"));
+        seed_file(&p_src, fname, b"{\"token\":\"tok\"}");
+        let id = format!("{prov}-imp");
+        let req = add_req(local_src(&id, prov, prov, None), Some(canon(&p_src)));
+        let receipt = daemon.submit(&owner(), req).await.expect("rejected");
+        assert_rejected(&receipt, v1::IssueCode::InvalidArgument);
+        assert!(
+            !state.join("accounts").join(prov).join(&id).exists(),
+            "{prov} leaked"
+        );
+    }
+
+    // Outer SQLite commit failure must invoke tx.on_rollback and clean up files + created home.
+    let conn = rusqlite::Connection::open(daemon.database_path()).expect("open db");
+    conn.execute_batch(
+        "CREATE TRIGGER fail_receipt_once BEFORE INSERT ON receipts
+         BEGIN SELECT RAISE(ABORT, 'simulated outer commit failure'); END;",
+    )
+    .expect("install trigger");
+    let rollback_req = add_req(
+        local_src("claude-outer-fail", "claude", "outer-fail", None),
+        Some(canon(&real)),
+    );
+    assert!(daemon.submit(&owner(), rollback_req).await.is_err());
+    assert!(!state.join("accounts/claude/claude-outer-fail").exists());
+    conn.execute_batch("DROP TRIGGER fail_receipt_once;")
+        .expect("drop trigger");
+    drop(conn);
 
     let custom = v1::AccountSource {
         r#ref: Some(v1::Ref {
@@ -301,7 +377,7 @@ fn assert_ws_ts(item: &v1::ImportItem, repo: &str, min_secs: i64) {
 }
 
 #[tokio::test]
-async fn preview_import_populates_workspace_root_and_updated_at_for_all_sources() {
+async fn preview_import_populates_validated_workspace_root_and_checked_timestamps() {
     let dir = TestDir::new("onboard-imp-state");
     let fx = TestDir::new("onboard-imp-fx");
     let daemon = open_plain(&dir, "env-local", clock());
@@ -310,13 +386,14 @@ async fn preview_import_populates_workspace_root_and_updated_at_for_all_sources(
     fs::create_dir_all(repo_dir.join(".git")).unwrap();
     fs::write(repo_dir.join("README.md"), "# repo").unwrap();
     let repo = canon(&repo_dir);
-
-    let repo_items = preview_list(&daemon, "repo", &repo).await;
-    assert_eq!(repo_items.len(), 1);
-    assert_ws_ts(&repo_items[0], &repo, 0);
+    assert_ws_ts(&preview_list(&daemon, "repo", &repo).await[0], &repo, 0);
 
     let t3_dir = fx.path().join("t3-data");
     fs::create_dir_all(&t3_dir).unwrap();
+    let overlong_ws = format!(
+        "/{}",
+        "a".repeat(akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES + 16)
+    );
     let sql = format!(
         "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
          CREATE TABLE orchestration_v2_projection_threads (
@@ -326,72 +403,76 @@ async fn preview_import_populates_workspace_root_and_updated_at_for_all_sources(
          CREATE TABLE orchestration_v2_projection_messages (
            message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, streaming INTEGER, created_at TEXT, payload_json TEXT
          );
-         INSERT INTO projection_projects VALUES ('p1', 'Akort', '{repo}');
+         INSERT INTO projection_projects VALUES ('p1', 'Akort', '{repo}'), ('p2', 'Bad', '{overlong_ws}');
          INSERT INTO orchestration_v2_projection_threads VALUES
            ('t1', 'p1', 'Older', 'claude', NULL, '2026-05-01T10:00:00Z', '2026-05-02T10:00:00Z', NULL, NULL, '{{}}'),
-           ('t2', 'p1', 'Newer', 'claude', NULL, '2026-05-01T10:00:00Z', '2026-05-10T12:00:00Z', NULL, NULL, '{{}}');
+           ('t2', 'p1', 'Newer', 'claude', NULL, '2026-05-01T10:00:00Z', '2026-05-10T12:00:00Z', NULL, NULL, '{{}}'),
+           ('t3', 'p2', 'Extreme', 'claude', NULL, '-9223372036854775808', '9999999999999999999', NULL, NULL, '{{}}');
          INSERT INTO orchestration_v2_projection_messages VALUES
            ('m1', 't1', 'user', 0, '2026-05-01T10:00:00Z', '{{\"text\":\"hi\"}}'),
-           ('m2', 't2', 'user', 0, '2026-05-01T10:00:00Z', '{{\"text\":\"hello\"}}');"
+           ('m2', 't2', 'user', 0, '2026-05-01T10:00:00Z', '{{\"text\":\"hello\"}}'),
+           ('m3', 't3', 'user', 0, '2026-05-01T10:00:00Z', '{{\"text\":\"extreme\"}}');"
     );
     akort_daemon::import::seed_t3_snapshot_db(&t3_dir.join("statev2.sqlite"), &sql).unwrap();
-    fn find_kind<'a>(items: &'a [v1::ImportItem], k: &str) -> &'a v1::ImportItem {
-        items
-            .iter()
-            .find(|i| i.item_kind.as_deref() == Some(k))
-            .unwrap()
-    }
+    let find_sp = |items: &[v1::ImportItem], sp: &str| {
+        items.iter().find(|i| i.source_path == sp).unwrap().clone()
+    };
     let t3_items = preview_list(&daemon, "t3_code", &canon(&t3_dir)).await;
-    let t3_proj = find_kind(&t3_items, "project");
-    let t3_t2 = t3_items
-        .iter()
-        .find(|i| i.source_path == "thread:t2")
-        .unwrap();
-    assert_ws_ts(t3_proj, &repo, 1_700_000_000);
-    assert_ws_ts(t3_t2, &repo, 1_700_000_000);
-    assert_eq!(t3_proj.updated_at, t3_t2.updated_at);
+    let t3_p1 = find_sp(&t3_items, "project:p1");
+    assert_ws_ts(&t3_p1, &repo, 1_700_000_000);
+    assert_eq!(t3_p1.updated_at, find_sp(&t3_items, "thread:t2").updated_at);
+    assert_eq!(find_sp(&t3_items, "project:p2").workspace_root, None);
+    assert_eq!(find_sp(&t3_items, "thread:t3").updated_at, None);
 
+    // Claude/Codex sessions with stale 2020 headers must advance to newer file mtime.
     let claude_dir = fx.path().join("claude-home");
     let claude_proj = claude_dir.join("projects/demo");
-    fs::create_dir_all(&claude_proj).unwrap();
-    fs::write(
-        claude_proj.join("s1.jsonl"),
-        format!("{{\"sessionId\":\"s1\",\"cwd\":\"{repo}\",\"timestamp\":\"2026-05-04T08:30:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"fix\"}}}}\n"),
-    )
-    .unwrap();
-    fs::write(
-        claude_proj.join("s2.jsonl"),
-        format!("{{\"sessionId\":\"s2\",\"cwd\":\"{repo}\",\"message\":{{\"role\":\"user\",\"content\":\"mtime\"}}}}\n"),
-    )
-    .unwrap();
+    seed_file(
+        &claude_proj,
+        "s1.jsonl",
+        format!("{{\"sessionId\":\"s1\",\"cwd\":\"{repo}\",\"timestamp\":\"2020-01-01T00:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"fix\"}}}}\n").as_bytes(),
+    );
+    seed_file(
+        &claude_proj,
+        "s2.jsonl",
+        b"{\"sessionId\":\"s2\",\"cwd\":\"/tmp/bad\\u0000path\",\"message\":{\"role\":\"user\",\"content\":\"ctrl\"}}\n",
+    );
     let c_items = preview_list(&daemon, "claude_code", &canon(&claude_dir)).await;
-    for sp in [
-        "thread:projects/demo/s1.jsonl",
-        "thread:projects/demo/s2.jsonl",
-    ] {
+    assert_ws_ts(
+        &find_sp(&c_items, "thread:projects/demo/s1.jsonl"),
+        &repo,
+        1_700_000_000,
+    );
+    assert_eq!(
+        find_sp(&c_items, "thread:projects/demo/s2.jsonl").workspace_root,
+        None
+    );
+
+    let codex_dir = fx.path().join("codex-home");
+    seed_file(
+        &codex_dir,
+        "session_index.jsonl",
+        b"{\"id\":\"cx-1\",\"thread_name\":\"Task\",\"updated_at\":\"2020-05-06T09:15:00Z\"}\n",
+    );
+    let rollout = format!(
+        "{{\"type\":\"session_meta\",\"timestamp\":\"2020-05-05T00:00:00Z\",\"payload\":{{\"id\":\"cx-1\",\"cwd\":\"{repo}\"}}}}\n\
+         {{\"type\":\"response_item\",\"timestamp\":\"2020-05-05T00:01:00Z\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"ship\"}}]}}}}\n"
+    );
+    seed_file(
+        &codex_dir.join("sessions"),
+        "rollout.jsonl",
+        rollout.as_bytes(),
+    );
+    let x_items = preview_list(&daemon, "codex", &canon(&codex_dir)).await;
+    for kind in ["project", "thread"] {
         assert_ws_ts(
-            c_items.iter().find(|i| i.source_path == sp).unwrap(),
+            x_items
+                .iter()
+                .find(|i| i.item_kind.as_deref() == Some(kind))
+                .unwrap(),
             &repo,
             1_700_000_000,
         );
-    }
-    assert_ws_ts(find_kind(&c_items, "project"), &repo, 1_700_000_000);
-
-    let codex_dir = fx.path().join("codex-home");
-    fs::create_dir_all(codex_dir.join("sessions")).unwrap();
-    fs::write(
-        codex_dir.join("session_index.jsonl"),
-        "{\"id\":\"cx-1\",\"thread_name\":\"Task\",\"updated_at\":\"2026-05-06T09:15:00Z\"}\n",
-    )
-    .unwrap();
-    let rollout = format!(
-        "{{\"type\":\"session_meta\",\"timestamp\":\"2026-05-05T00:00:00Z\",\"payload\":{{\"id\":\"cx-1\",\"cwd\":\"{repo}\"}}}}\n\
-         {{\"type\":\"response_item\",\"timestamp\":\"2026-05-05T00:01:00Z\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"ship\"}}]}}}}\n"
-    );
-    fs::write(codex_dir.join("sessions/rollout.jsonl"), rollout).unwrap();
-    let x_items = preview_list(&daemon, "codex", &canon(&codex_dir)).await;
-    for kind in ["project", "thread"] {
-        assert_ws_ts(find_kind(&x_items, kind), &repo, 1_700_000_000);
     }
     daemon.shutdown();
 }

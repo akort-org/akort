@@ -5,17 +5,19 @@ use gpui::{
 };
 
 use crate::components;
-use crate::session::{DesktopSession, ManagementView, OnboardingStep};
+use crate::session::{DesktopSession, ManagementView, OnboardingBatchPhase, OnboardingStep};
 use crate::theme;
 
 use super::catalog::OnboardingProviderSummary;
 use super::catalog_ops::{
-    filtered_provider_indices, import_selected_onboarding_accounts, validate_selected_accounts,
+    filtered_provider_indices, import_selected_onboarding_accounts_with_advance,
+    validate_selected_accounts,
 };
 use super::chrome::{
     BG_ELEVATED, BG_SELECTED_TINT, BG_SIDEBAR, BG_TONAL, BORDER_CARD, BORDER_HAIRLINE,
-    BORDER_PRIMARY, STATE_RUNNING, STATUS_ERROR_FG, STATUS_POSITIVE, STATUS_POSITIVE_BORDER,
-    TEXT_INK, TEXT_MUTED, TEXT_TERTIARY, footer_bar, ghost_link_btn, primary_cta_btn,
+    BORDER_PRIMARY, STATE_RUNNING, STATUS_ERROR_BG, STATUS_ERROR_FG, STATUS_POSITIVE,
+    STATUS_POSITIVE_BORDER, TEXT_INK, TEXT_MUTED, TEXT_TERTIARY, footer_bar, ghost_link_btn,
+    primary_cta_btn,
 };
 use super::custom_v1_form::render_custom_v1_form;
 use super::provider_row::render_provider_row;
@@ -66,10 +68,20 @@ fn filter_pill(
 }
 
 pub(super) fn render_step_providers(
+    session: &DesktopSession,
     summary: &OnboardingProviderSummary,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
+    let batch = &session.onboarding_accounts_batch;
+    let running = batch.phase == OnboardingBatchPhase::Running;
+    let batch_error = (batch.phase == OnboardingBatchPhase::Failed).then(|| {
+        if batch.errors.is_empty() {
+            "Account import failed. Fix the selection and retry.".to_owned()
+        } else {
+            batch.errors.join(" · ")
+        }
+    });
     let (providers, filter, query, editing_sub, custom_open, custom_err) = {
         let st = ui_state().lock();
         (
@@ -338,29 +350,38 @@ pub(super) fn render_step_providers(
                 ),
         );
 
-    let (footer_left, can_submit, cta_label) = match &validation {
-        Ok(valid_count) => {
-            let status = components::mono(
-                11.5 + bump,
-                TEXT_TERTIARY,
-                format!("{valid_count} named accounts ready for ~/.akort/accounts/"),
-            )
-            .into_any_element();
-            let label = if *valid_count > 0 {
-                format!(
-                    "Import & Continue ({valid_count} named account{}) →",
-                    if *valid_count == 1 { "" } else { "s" }
-                )
-            } else {
-                "Continue →".to_owned()
-            };
-            (status, true, label)
-        }
-        Err(err) => (
-            components::text(11.5 + bump, STATUS_ERROR_FG, err.clone()).into_any_element(),
+    let (footer_left, can_submit, cta_label) = if running {
+        let progress = format!("Importing accounts ({}/{})…", batch.completed, batch.total);
+        (
+            components::mono(11.5 + bump, TEXT_MUTED, progress.clone()).into_any_element(),
             false,
-            "Fix invalid account name".to_owned(),
-        ),
+            progress,
+        )
+    } else {
+        match &validation {
+            Ok(valid_count) => {
+                let status = components::mono(
+                    11.5 + bump,
+                    TEXT_TERTIARY,
+                    format!("{valid_count} named accounts ready for ~/.akort/accounts/"),
+                )
+                .into_any_element();
+                let label = if *valid_count > 0 {
+                    format!(
+                        "Import & Continue ({valid_count} named account{}) →",
+                        if *valid_count == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "Continue →".to_owned()
+                };
+                (status, true, label)
+            }
+            Err(err) => (
+                components::text(11.5 + bump, STATUS_ERROR_FG, err.clone()).into_any_element(),
+                false,
+                "Fix invalid account name".to_owned(),
+            ),
+        }
     };
 
     let footer_right = div()
@@ -383,18 +404,14 @@ pub(super) fn render_step_providers(
                 can_submit,
                 |el| {
                     el.on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                        match import_selected_onboarding_accounts(s, cx) {
-                            Ok(_) => {
-                                s.open_management(
-                                    Some(ManagementView::Onboarding(OnboardingStep::Project)),
-                                    cx,
-                                );
-                            }
-                            Err(err) => {
-                                s.last_error = Some(err.clone());
-                                s.push_error_toast(err, None, cx);
-                                cx.notify();
-                            }
+                        if let Err(err) = import_selected_onboarding_accounts_with_advance(
+                            s,
+                            Some(OnboardingStep::Project),
+                            cx,
+                        ) {
+                            s.last_error = Some(err.clone());
+                            s.push_error_toast(err, None, cx);
+                            cx.notify();
                         }
                     }))
                 },
@@ -409,6 +426,27 @@ pub(super) fn render_step_providers(
         .min_w_0()
         .gap(px(14.0))
         .child(header)
+        .when_some(batch_error, |el, msg| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(STATUS_ERROR_BG)
+                    .border_1()
+                    .border_color(STATUS_ERROR_FG)
+                    .child(components::icon("circle-x", 13.0, STATUS_ERROR_FG))
+                    .child(
+                        components::text(11.5 + bump, STATUS_ERROR_FG, msg)
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+            )
+        })
         .child(panel)
         .child(div().flex_1())
         .child(footer_bar(footer_left, footer_right))

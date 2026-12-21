@@ -4893,6 +4893,32 @@ impl AkortStore {
         initial_route: Option<v1::RouteTarget>,
         target_folders: Vec<String>,
     ) -> Rpc<v1::Receipt> {
+        self.create_mission_with_stages_and_folders(
+            project_id,
+            goal,
+            None,
+            title,
+            runtime_mode,
+            interaction_mode,
+            worktree_policy,
+            initial_route,
+            target_folders,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_mission_with_stages_and_folders(
+        &self,
+        project_id: &str,
+        goal: &str,
+        stages_ref: Option<v1::Ref>,
+        title: Option<String>,
+        runtime_mode: v1::RuntimeMode,
+        interaction_mode: v1::InteractionMode,
+        worktree_policy: v1::WorktreePolicy,
+        initial_route: Option<v1::RouteTarget>,
+        target_folders: Vec<String>,
+    ) -> Rpc<v1::Receipt> {
         let target = v1::Target {
             project_id: Some(project_id.to_owned()),
             ..self.target()
@@ -4901,7 +4927,7 @@ impl AkortStore {
         self.submit_built(Command::create_mission_with_folders(
             meta,
             goal,
-            None,
+            stages_ref,
             runtime_mode,
             interaction_mode,
             worktree_policy,
@@ -5571,6 +5597,42 @@ impl AkortStore {
 
     pub fn refresh_account_sources(&self) -> Rpc<PagedList<v1::AccountSource>> {
         self.list_account_sources_page(None)
+    }
+
+    pub fn refresh_harnesses(&self) -> Rpc<PagedList<v1::Harness>> {
+        let inner = self.inner.clone();
+        let window = self.list_window();
+        Box::pin(async move {
+            let generation = inner.state.lock().begin_refresh();
+            let client = inner.client.clone();
+            let listed = collect_pages(MAX_LIST_PAGES, usize::MAX, None, |token, size| {
+                let call = client.list_harnesses(v1::ListHarnessesRequest {
+                    window: Some(window(token, size)),
+                });
+                async move { call.await.map(|r| (r.rows, r.page)) }
+            })
+            .await?;
+            let mut state = inner.state.lock();
+            if state.accept_generation("harnesses", generation) {
+                let replace = listed.complete && !state.has_newer_scoped("harnesses", generation);
+                if replace {
+                    Arc::make_mut(&mut state.view.harnesses).clear();
+                }
+                for harness in &listed.rows {
+                    let id = if rid(&harness.r#ref).is_empty() {
+                        harness.harness_key.clone()
+                    } else {
+                        rid(&harness.r#ref).to_owned()
+                    };
+                    let rev = rrev(&harness.r#ref);
+                    upsert(&mut state.view.harnesses, &id, rev, harness.clone(), |x| {
+                        rrev(&x.r#ref)
+                    });
+                }
+                inner.publish(&mut state);
+            }
+            Ok(listed)
+        })
     }
 
     pub fn refresh_account_sources_from(

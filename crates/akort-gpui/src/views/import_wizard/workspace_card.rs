@@ -8,12 +8,13 @@ use gpui::{
 };
 
 use crate::components;
-use crate::session::DesktopSession;
+use crate::session::{DesktopSession, OnboardingBatchPhase, OnboardingBatchState};
 use crate::theme::{self, Token};
 
 use super::detect::shorten_home_path;
 use super::state::ui_state;
-use super::workspace_data::{WorkspacePickerSummary, trigger_workspace_import};
+use super::workspace_data::WorkspacePickerSummary;
+use super::workspace_ops::trigger_workspace_import;
 use super::{
     BG_ELEVATED, BG_SELECTED_TINT, BG_SIDEBAR, BG_TONAL, BORDER_CARD, BORDER_PRIMARY, BRAND_INDIGO,
     BRAND_PRIMARY, STATE_RUNNING, STATUS_BLUE, STATUS_POSITIVE, STATUS_WARN, TEXT_BODY, TEXT_INK,
@@ -341,13 +342,18 @@ pub(super) fn render_opt_in_row(
 
 pub(super) fn render_primary_footer(
     summary: &WorkspacePickerSummary,
+    batch: &OnboardingBatchState,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let count = summary.selected_count;
-    let enabled = count > 0 && !summary.import_in_progress;
-    let cta_label = if summary.import_in_progress {
-        "Importing workspaces...".to_owned()
+    let running = batch.phase == OnboardingBatchPhase::Running;
+    let enabled = count > 0 && !running;
+    let cta_label = if running {
+        format!(
+            "Importing workspaces ({}/{})…",
+            batch.completed, batch.total
+        )
     } else if count > 0 {
         format!("Import {count} repo{} →", if count == 1 { "" } else { "s" })
     } else {

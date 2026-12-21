@@ -152,6 +152,40 @@ struct OutboxIntent {
 #[cfg(test)]
 static INTERLOCK_CONSULTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Rollback callbacks owned by a transaction or savepoint; `Drop` guarantees cleanup on early exit.
+#[derive(Default)]
+struct RollbackHooks(Vec<Box<dyn FnOnce() + Send>>);
+
+impl RollbackHooks {
+    fn push(&mut self, hook: impl FnOnce() + Send + 'static) {
+        self.0.push(Box::new(hook));
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn split_off(&mut self, at: usize) -> Self {
+        Self(self.0.split_off(at))
+    }
+
+    fn run(&mut self) {
+        for hook in self.0.drain(..).rev() {
+            hook();
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for RollbackHooks {
+    fn drop(&mut self) {
+        self.run();
+    }
+}
+
 /// Decision-scoped view of the writer: mutations are recorded for the commit and undoable on rejection.
 pub struct Tx<'a> {
     state: &'a mut DaemonState,
@@ -177,6 +211,7 @@ pub struct Tx<'a> {
     /// First-touch encoded value of every `file_locks` key this transaction wrote (S8 before-image).
     file_lock_before: std::collections::BTreeMap<String, Option<Vec<u8>>>,
     mesh_effects: Vec<crate::mesh::MeshEffect>,
+    rollback_hooks: RollbackHooks,
 }
 
 impl<'a> Tx<'a> {
@@ -311,6 +346,11 @@ impl<'a> Tx<'a> {
         self.mesh_effects.push(effect);
     }
 
+    /// Runs in LIFO order on savepoint rollback, rejection, or outer SQLite commit failure; disarmed after commit.
+    pub(crate) fn on_rollback(&mut self, hook: impl FnOnce() + Send + 'static) {
+        self.rollback_hooks.push(hook);
+    }
+
     pub fn emit(&mut self, change: Change) {
         if self.fatal.is_some() {
             return;
@@ -436,6 +476,7 @@ impl<'a> Tx<'a> {
         let flushed = self.flushed.mark();
         let undo = self.undo.len();
         let mesh_effects = self.mesh_effects.len();
+        let rollback_hooks = self.rollback_hooks.len();
         let outer_backup = self.internal_backup.take();
         let result = body(self).and_then(|value| {
             self.flush_staged()?;
@@ -455,6 +496,7 @@ impl<'a> Tx<'a> {
                 Staged {
                     undo: self.undo.split_off(undo),
                     internal_backup: segment_backup,
+                    rollback_hooks: self.rollback_hooks.split_off(rollback_hooks),
                     ..Staged::default()
                 }
                 .rollback(self.state);
@@ -560,6 +602,7 @@ impl<'a> Tx<'a> {
             internal_backup: self.internal_backup,
             flushed: self.flushed,
             mesh_effects: self.mesh_effects,
+            rollback_hooks: self.rollback_hooks,
         }
     }
 }
@@ -615,6 +658,7 @@ struct Staged {
     internal_backup: Option<InternalState>,
     flushed: Flushed,
     mesh_effects: Vec<crate::mesh::MeshEffect>,
+    rollback_hooks: RollbackHooks,
 }
 
 impl Staged {
@@ -641,6 +685,11 @@ impl Staged {
         if let Some(internal) = self.internal_backup.take() {
             state.internal = internal;
         }
+        self.rollback_hooks.run();
+    }
+
+    fn disarm_rollback(&mut self) {
+        self.rollback_hooks.disarm();
     }
 }
 
@@ -884,6 +933,7 @@ impl Writer {
             fatal: None,
             file_lock_before: Default::default(),
             mesh_effects: Vec::new(),
+            rollback_hooks: RollbackHooks::default(),
         };
         let decision = decide(&mut tx);
         let (mut staged, decision) = tx.close(decision);
@@ -896,7 +946,10 @@ impl Writer {
         };
         let decision = match decision {
             Ok(accepted) => {
-                sql.execute_batch("RELEASE decide")?;
+                if let Err(error) = sql.execute_batch("RELEASE decide") {
+                    staged.rollback(&mut state_guard);
+                    return Err(error.into());
+                }
                 Ok(accepted)
             }
             Err(rejection) => {
@@ -974,6 +1027,7 @@ impl Writer {
         });
         match flushed {
             Ok(batch) => {
+                staged.disarm_rollback();
                 self.mesh.apply_all(staged.mesh_effects.drain(..));
                 drop(state_guard);
                 self.publish(batch);
@@ -1023,6 +1077,7 @@ impl Writer {
             fatal: None,
             file_lock_before: Default::default(),
             mesh_effects: Vec::new(),
+            rollback_hooks: RollbackHooks::default(),
         };
         let decision = decide(&mut tx);
         let (mut staged, decision) = tx.close(decision);
@@ -1058,6 +1113,7 @@ impl Writer {
         });
         match flushed {
             Ok(batch) => {
+                staged.disarm_rollback();
                 self.mesh.apply_all(staged.mesh_effects.drain(..));
                 drop(guard);
                 self.publish(batch);
@@ -3239,6 +3295,7 @@ pub(crate) fn run_detached<R>(
         fatal: None,
         file_lock_before: Default::default(),
         mesh_effects: Vec::new(),
+        rollback_hooks: RollbackHooks::default(),
     };
     let result = decide(&mut tx);
     let fatal = tx.fatal.take();
@@ -3249,6 +3306,8 @@ pub(crate) fn run_detached<R>(
     }
     if result.is_err() {
         staged.rollback(state);
+    } else {
+        staged.disarm_rollback();
     }
     Ok(result)
 }
