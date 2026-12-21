@@ -1039,6 +1039,7 @@ impl HeldRig {
                 v1::SendRequest {
                     meta: meta(Self::target(), 0),
                     message_ref: Some(staged),
+                    ..Default::default()
                 },
             )
             .await

@@ -27,8 +27,8 @@ use crate::views::coordinator::{
 };
 use crate::views::shortcuts::{
     DismissState, DismissTarget, DismissTopLayer, NewThread, OpenRoutePicker, OpenSettings,
-    PopOutActive, ROOT_KEY_CONTEXT, SwitchTab1, SwitchTab2, SwitchTab3, SwitchTab4, SwitchTab5,
-    SwitchTab6, TogglePalette, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset, chord,
+    PopOutActive, QuoteSelection, ROOT_KEY_CONTEXT, SwitchTab1, SwitchTab2, SwitchTab3, SwitchTab4,
+    SwitchTab5, SwitchTab6, TogglePalette, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset, chord,
     resolve_dismiss_state, shift_chord,
 };
 use crate::views::{
@@ -590,6 +590,17 @@ impl RootView {
         });
     }
 
+    fn handle_quote_selection(
+        &mut self,
+        _: &QuoteSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if agent_chat::quote_active_assistant_selection(window, cx) {
+            cx.notify();
+        }
+    }
+
     fn handle_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
         self.session.update(cx, |s, cx| {
             s.tree_camera_custom = false;
@@ -749,6 +760,13 @@ impl RootView {
                 }
                 _ => {}
             }
+        } else if ks.key.eq_ignore_ascii_case("c")
+            && (!crate::text_input::is_any_text_input_focused(window, cx)
+                || (agent_chat::is_any_composer_focused(window, cx)
+                    && !agent_chat::is_any_composer_selecting(window, cx)))
+            && agent_chat::selectable_text::copy_active_selection(cx)
+        {
+            cx.stop_propagation();
         } else if ks.key == "f" {
             let in_docs = self.session.read(cx).active_management == Some(ManagementView::Docs);
             if in_docs {
@@ -966,6 +984,7 @@ impl Render for RootView {
             .on_action(cx.listener(Self::handle_open_route_picker))
             .on_action(cx.listener(Self::handle_open_settings))
             .on_action(cx.listener(Self::handle_pop_out_active))
+            .on_action(cx.listener(Self::handle_quote_selection))
             .on_action(cx.listener(Self::handle_zoom_reset))
             .on_action(cx.listener(Self::handle_zoom_in))
             .on_action(cx.listener(Self::handle_zoom_out))
@@ -1435,6 +1454,25 @@ fn render_chrome(
         mission_el = mission_el.max_w(px(156.0));
     }
 
+    let regen_btn = (!session.active_mission_id.is_empty()).then(|| {
+        let mission_id = session.active_mission_id.clone();
+        div()
+            .id("chrome-regenerate-title")
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(22.0))
+            .rounded(px(5.0))
+            .hover(|s| s.bg(theme::RAISED))
+            .cursor_pointer()
+            .tooltip(components::text_tooltip("Regenerate title"))
+            .child(components::icon("rotate-cw", 12.0, theme::TERTIARY))
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.regenerate_mission_title(mission_id.clone(), cx);
+            }))
+    });
+
     let stage_pill = div()
         .id("chrome-stage-pill")
         .flex()
@@ -1460,7 +1498,11 @@ fn render_chrome(
             s.set_tab(PanelTab::Details, cx);
         }));
 
-    left = left.child(mission_el).child(stage_pill).child(split_pause);
+    left = left
+        .child(mission_el)
+        .children(regen_btn)
+        .child(stage_pill)
+        .child(split_pause);
 
     if paused {
         left = left.child(
@@ -1662,14 +1704,26 @@ fn render_shell_dropdowns(
     let paused = session.is_paused();
     let dismiss_ui = shell_ui.clone();
 
+    let active_mission_id =
+        (!session.active_mission_id.is_empty()).then(|| session.active_mission_id.clone());
+    let active_thread_id = session
+        .inline_agent
+        .as_ref()
+        .map(|t| t.thread_id.clone())
+        .filter(|id| !id.is_empty())
+        .or_else(|| session.coordinator_thread_id());
+    let extra_rows =
+        usize::from(active_mission_id.is_some()) + usize::from(active_thread_id.is_some());
     let menu_x = if layout.mode == LayoutMode::Portrait {
         180.0
     } else {
         240.0
     };
-    let menu_h = if stop_armed { 166.0 } else { 126.0 };
+    let menu_h = (if stop_armed { 166.0 } else { 126.0 }) + (extra_rows as f32 * 34.0);
     let ui_pause = shell_ui.clone();
     let ui_resume = shell_ui.clone();
+    let ui_regen = shell_ui.clone();
+    let ui_clear = shell_ui.clone();
     let ui_stop = shell_ui.clone();
     let ui_confirm = shell_ui.clone();
 
@@ -1729,38 +1783,96 @@ fn render_shell_dropdowns(
                         cx.notify();
                     });
                 })),
-        )
-        .child(components::hairline_h().my(px(4.0)))
-        .child(
+        );
+
+    if let Some(mission_id) = active_mission_id {
+        menu = menu.child(
             div()
-                .id("menu-stop-all")
+                .id("menu-regenerate-title")
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
+                .gap(px(8.0))
                 .h(px(32.0))
                 .px(px(10.0))
                 .rounded(px(6.0))
-                .text_color(if stop_armed {
-                    theme::DANGER
-                } else {
-                    theme::BODY
-                })
-                .hover(|s| s.bg(theme::STATUS_RED).text_color(theme::DANGER))
+                .hover(|s| s.bg(theme::RAISED))
                 .cursor_pointer()
-                .child(
-                    div()
-                        .text_size(theme::type_px(theme::size::CHROME, bump))
-                        .child("Stop all agents"),
-                )
-                .child(components::keycap(shift_chord(".")))
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    ui_stop.update(cx, |u, cx| {
-                        u.stop_all_armed = true;
+                .child(components::icon("rotate-cw", 12.0, theme::ACCENT))
+                .child(components::text(
+                    theme::size::CHROME + bump,
+                    theme::BODY,
+                    "Regenerate title",
+                ))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.regenerate_mission_title(mission_id.clone(), cx);
+                    ui_regen.update(cx, |u, cx| {
+                        u.close_menus();
                         cx.notify();
                     });
                 })),
         );
+    }
+
+    if let Some(thread_id) = active_thread_id {
+        menu = menu.child(
+            div()
+                .id("menu-clear-context")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .h(px(32.0))
+                .px(px(10.0))
+                .rounded(px(6.0))
+                .hover(|s| s.bg(theme::RAISED))
+                .cursor_pointer()
+                .child(components::icon("rotate-ccw", 12.0, theme::MUTED))
+                .child(components::text(
+                    theme::size::CHROME + bump,
+                    theme::BODY,
+                    "Clear context",
+                ))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.clear_context_for_thread(thread_id.clone(), cx);
+                    ui_clear.update(cx, |u, cx| {
+                        u.close_menus();
+                        cx.notify();
+                    });
+                })),
+        );
+    }
+
+    menu = menu.child(components::hairline_h().my(px(4.0))).child(
+        div()
+            .id("menu-stop-all")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .h(px(32.0))
+            .px(px(10.0))
+            .rounded(px(6.0))
+            .text_color(if stop_armed {
+                theme::DANGER
+            } else {
+                theme::BODY
+            })
+            .hover(|s| s.bg(theme::STATUS_RED).text_color(theme::DANGER))
+            .cursor_pointer()
+            .child(
+                div()
+                    .text_size(theme::type_px(theme::size::CHROME, bump))
+                    .child("Stop all agents"),
+            )
+            .child(components::keycap(shift_chord(".")))
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                ui_stop.update(cx, |u, cx| {
+                    u.stop_all_armed = true;
+                    cx.notify();
+                });
+            })),
+    );
 
     if stop_armed {
         menu = menu.child(

@@ -2094,6 +2094,9 @@ impl Hibernator {
             return Err(StoreError::Corrupt(format!("{key:?}: spawning without a binding")).into());
         };
         let attempt = binding.resume_attempt_id.clone();
+        if reserved.external_session_id.is_some() && spawning.external_session_id.is_none() {
+            tracing::info!(?key, "discarding pre-clear native session before spawn");
+        }
         let launched = match spawning.external_session_id.as_deref() {
             Some(external) => match adapter.resume(key, &spec, external, &binding).await {
                 Err(PoolError::ResumeUnsupported(reason)) => {

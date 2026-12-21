@@ -2724,6 +2724,7 @@ async fn send_with_attachment(
             send: Some(v1::SendRequest {
                 meta: None,
                 message_ref: Some(staged),
+                ..Default::default()
             }),
             attachment_refs: vec![uploaded.artifact_ref.clone().expect("artifact ref")],
         })

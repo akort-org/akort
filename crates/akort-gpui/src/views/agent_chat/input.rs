@@ -26,7 +26,7 @@ use crate::views::shortcuts::{self, is_primary_mod};
 use super::decode::{
     self, DecodeError, MAX_IMAGE_BYTES, SupportedImageFormat, max_bytes_for_format,
 };
-use super::{StopButtonSpec, links, stop_spec_for_session};
+use super::{StopButtonSpec, citations, delivery, links, stop_spec_for_session};
 
 pub const MAX_STAGED_ATTACHMENTS: usize = 8;
 const MAX_UPLOAD_FILENAME_BYTES: usize = 512;
@@ -218,18 +218,86 @@ impl StagedComposerAttachment {
         presentation: AgentPresentation,
         cx: &mut Context<DesktopSession>,
     ) {
+        Self::submit_for_target_with_mode(session, target, text, presentation, None, cx);
+    }
+
+    fn submit_for_target_with_mode(
+        session: &mut DesktopSession,
+        target: &AgentTarget,
+        text: &str,
+        presentation: AgentPresentation,
+        forced_mode: Option<v1::SendDeliveryMode>,
+        cx: &mut Context<DesktopSession>,
+    ) {
         let trimmed = text.trim().to_owned();
         let thread_id = target.thread_id.clone();
-        let staged = staged_attachments(&thread_id, cx);
-
-        if staged.is_empty() {
-            if trimmed.is_empty() {
+        let current_draft = session.thread_draft(&thread_id);
+        let expected_draft = if current_draft == text || current_draft.trim() == trimmed {
+            current_draft
+        } else {
+            text.to_owned()
+        };
+        let is_running = session.is_thread_running(&thread_id);
+        let mode = forced_mode
+            .unwrap_or_else(|| delivery::effective_delivery_mode(&thread_id, is_running, cx));
+        let (send_body, fresh_context) = match delivery::parse_slash_command(&trimmed) {
+            Some(delivery::ComposerSlashCommand::ClearOnly) => {
+                if mode == v1::SendDeliveryMode::Steer {
+                    session.push_error_toast(
+                        "Cannot combine /clear with Steer — switch to Queue or Restart",
+                        None,
+                        cx,
+                    );
+                    return;
+                }
+                delivery::set_slash_popup_dismissed(&thread_id, false, cx);
+                session.clear_context_for_thread_with_draft(thread_id, Some(expected_draft), cx);
                 return;
             }
-            if presentation == AgentPresentation::Inline && session.inline_steer_armed {
-                session.inline_steer_armed = false;
+            Some(delivery::ComposerSlashCommand::SendFresh { body }) => {
+                if mode == v1::SendDeliveryMode::Steer {
+                    session.push_error_toast(
+                        "Cannot combine /clear with Steer — switch to Queue or Restart",
+                        None,
+                        cx,
+                    );
+                    return;
+                }
+                (body, true)
             }
-            session.send_or_queue_for_target(target, trimmed, cx);
+            None => (trimmed.clone(), false),
+        };
+        let staged = staged_attachments(&thread_id, cx);
+        if forced_mode == Some(v1::SendDeliveryMode::Steer) && !staged.is_empty() {
+            session.push_info_toast(
+                "Steer doesn't support attachments — use Send or remove staged attachments",
+                None,
+                cx,
+            );
+            return;
+        }
+
+        if staged.is_empty() {
+            if send_body.is_empty() {
+                return;
+            }
+            delivery::set_slash_popup_dismissed(&thread_id, false, cx);
+            let submitted_citations =
+                citations::snapshot_proto_citations_for_thread(&thread_id, cx);
+            let options = akort_client::SendOptions {
+                citations: submitted_citations.clone(),
+                delivery_mode: Some(mode),
+                fresh_context,
+                attachment_refs: Vec::new(),
+            };
+            session.send_message_with_ux_accepted(
+                thread_id,
+                send_body,
+                options,
+                Some(expected_draft),
+                submitted_citations,
+                cx,
+            );
             return;
         }
 
@@ -258,14 +326,9 @@ impl StagedComposerAttachment {
             return;
         }
 
-        let current_draft = session.thread_draft(&thread_id);
-        let expected_draft = if current_draft.trim() == trimmed {
-            current_draft
-        } else {
-            text.to_owned()
-        };
         let mission_id = resolve_upload_mission_id(session, target);
         let staged_ids: Vec<String> = staged.iter().map(|entry| entry.id.clone()).collect();
+        let submitted_citations = citations::snapshot_proto_citations_for_thread(&thread_id, cx);
 
         enum SubmitPlanItem {
             Uploaded(v1::Ref),
@@ -405,6 +468,7 @@ impl StagedComposerAttachment {
                         state.submitting_threads.remove(&tid);
                         return false;
                     }
+                    delivery::set_slash_popup_dismissed(&tid, false, cx);
                     true
                 })
                 .unwrap_or(false);
@@ -412,7 +476,13 @@ impl StagedComposerAttachment {
                 return;
             }
 
-            let send_rpc = store.send_message_with_attachments(&tid, &trimmed, attachment_refs);
+            let send_options = akort_client::SendOptions {
+                citations: submitted_citations.clone(),
+                delivery_mode: Some(mode),
+                fresh_context,
+                attachment_refs,
+            };
+            let send_rpc = store.send_message_with_options(&tid, &send_body, send_options);
             let send_outcome = rt.spawn(send_rpc).await;
             let _ = this.update(cx, |session, cx| {
                 cx.default_global::<ComposerAttachmentsState>()
@@ -434,7 +504,14 @@ impl StagedComposerAttachment {
                                     state.by_thread.remove(&tid);
                                 }
                             }
+                            citations::remove_matching_citations(&tid, &submitted_citations, cx);
                             session.clear_thread_draft_if_unchanged(&tid, &expected_draft, cx);
+                            clear_composer_inputs_if_unchanged(&tid, &expected_draft, cx);
+                            crate::views::coordinator::clear_coordinator_inputs_if_unchanged(
+                                &tid,
+                                &expected_draft,
+                                cx,
+                            );
                         }
                         ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
                             tracing::warn!(
@@ -485,19 +562,15 @@ impl StagedComposerAttachment {
         text: &str,
         cx: &mut Context<DesktopSession>,
     ) {
-        if !staged_attachments(&target.thread_id, cx).is_empty() {
-            session.push_info_toast(
-                "Steer doesn't support attachments — use Send or remove staged attachments",
-                None,
-                cx,
-            );
-            return;
-        }
-        let trimmed = text.trim().to_owned();
-        if trimmed.is_empty() {
-            return;
-        }
-        session.steer_thread(target, trimmed, cx);
+        let mode = session.steer_delivery_mode();
+        Self::submit_for_target_with_mode(
+            session,
+            target,
+            text,
+            AgentPresentation::Inline,
+            Some(mode),
+            cx,
+        );
     }
 }
 
@@ -1055,6 +1128,52 @@ pub fn is_any_composer_focused(window: &Window, cx: &App) -> bool {
     })
 }
 
+pub fn is_any_composer_selecting(window: &Window, cx: &App) -> bool {
+    cx.try_global::<AgentChatInputState>().is_some_and(|state| {
+        state.inputs.values().any(|entity| {
+            let ti = entity.read(cx);
+            ti.is_focused(window) && !ti.selected_range().is_empty()
+        })
+    })
+}
+
+pub fn focus_composer_for_thread(thread_id: &str, window: &mut Window, cx: &mut App) -> bool {
+    let input = cx.try_global::<AgentChatInputState>().and_then(|state| {
+        state
+            .inputs
+            .iter()
+            .find(|(k, _)| k.thread_id == thread_id)
+            .map(|(_, entity)| entity.clone())
+    });
+    if let Some(input) = input {
+        input.update(cx, |ti, cx| ti.focus(window, cx));
+        return true;
+    }
+    false
+}
+
+pub(crate) fn clear_composer_inputs_if_unchanged(thread_id: &str, expected: &str, cx: &mut App) {
+    let targets: Vec<(String, Entity<TextInput>)> = cx
+        .try_global::<AgentChatInputState>()
+        .map(|state| {
+            state
+                .inputs
+                .iter()
+                .filter(|(k, _)| k.thread_id == thread_id)
+                .map(|(k, e)| (k.draft_key.clone(), e.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (draft_key, entity) in targets {
+        if entity.read(cx).text() == expected {
+            entity.update(cx, |ti, cx| ti.clear(cx));
+            cx.default_global::<AgentChatInputState>()
+                .last_synced_drafts
+                .insert(draft_key, String::new());
+        }
+    }
+}
+
 pub fn prune_unmounted_composers(
     presentation: AgentPresentation,
     active_thread_id: Option<&str>,
@@ -1292,6 +1411,7 @@ fn ensure_agent_composer_input(
             &input,
             move |session, entity, event: &TextInputEvent, cx| match event {
                 TextInputEvent::Change(text) => {
+                    delivery::set_slash_popup_dismissed(&sub_target.thread_id, false, cx);
                     cx.default_global::<AgentChatInputState>()
                         .last_synced_drafts
                         .insert(sub_key.clone(), text.clone());
@@ -1311,10 +1431,22 @@ fn ensure_agent_composer_input(
                     let current = entity.read(cx).text().to_owned();
                     StagedComposerAttachment::steer_for_target(session, &sub_target, &current, cx);
                 }
+                TextInputEvent::Tab(false) => {
+                    let current = entity.read(cx).text().to_owned();
+                    let dismissed = delivery::is_slash_popup_dismissed(&sub_target.thread_id, cx);
+                    if delivery::should_show_slash_popup(&current, dismissed) {
+                        let completed = "/clear ".to_owned();
+                        entity.update(cx, |ti, cx| ti.set_text(completed.clone(), cx));
+                        cx.default_global::<AgentChatInputState>()
+                            .last_synced_drafts
+                            .insert(sub_key.clone(), completed.clone());
+                        session.set_thread_draft(&sub_target.thread_id, completed, cx);
+                    }
+                }
                 TextInputEvent::TertiarySubmit
                 | TextInputEvent::Up
                 | TextInputEvent::Down
-                | TextInputEvent::Tab(_) => {}
+                | TextInputEvent::Tab(true) => {}
             },
         );
         let state = cx.default_global::<AgentChatInputState>();
@@ -1536,8 +1668,10 @@ pub(crate) fn render_composer(
             .tooltip(components::tooltip_with_shortcut(
                 if has_staged {
                     "Steer doesn't support attachments"
-                } else {
+                } else if session.composer_steer_native {
                     "Steer current turn now"
+                } else {
+                    "Restart turn with this message"
                 },
                 steer_shortcut.clone(),
             ))
@@ -1645,6 +1779,40 @@ pub(crate) fn render_composer(
             s.open_route_picker_for(Some(route_agent_id.clone()), cx);
         }));
 
+    let is_running = session.is_thread_running(&target.thread_id);
+    let delivery_pills = delivery::render_delivery_mode_pills(&target.thread_id, is_running, cx);
+    let citation_strip = citations::render_composer_citation_strip_for_app(&target.thread_id, cx);
+    let slash_dismissed = delivery::is_slash_popup_dismissed(&target.thread_id, cx);
+    let slash_popup = {
+        let tid = target.thread_id.clone();
+        let slash_input = input_entity.clone();
+        let slash_draft_key = draft_key.clone();
+        let slash_session = cx.entity();
+        delivery::render_slash_command_popup(
+            &draft_text,
+            slash_dismissed,
+            move |_, window, cx| {
+                if is_running {
+                    let completed = "/clear ".to_owned();
+                    slash_input.update(cx, |ti, cx| ti.set_text(completed.clone(), cx));
+                    cx.default_global::<AgentChatInputState>()
+                        .last_synced_drafts
+                        .insert(slash_draft_key.clone(), completed.clone());
+                    slash_session.update(cx, |s, cx| s.set_thread_draft(&tid, completed, cx));
+                    slash_input.update(cx, |ti, cx| ti.focus(window, cx));
+                } else {
+                    let current = slash_input.read(cx).text().to_owned();
+                    delivery::set_slash_popup_dismissed(&tid, false, cx);
+                    slash_session.update(cx, |s, cx| {
+                        s.clear_context_for_thread_with_draft(tid.clone(), Some(current), cx);
+                    });
+                }
+                window.refresh();
+            },
+            cx,
+        )
+    };
+
     let mut controls_left = div()
         .flex_1()
         .min_w_0()
@@ -1654,6 +1822,7 @@ pub(crate) fn render_composer(
         .overflow_hidden()
         .gap(px(6.0))
         .child(route_pill)
+        .children(delivery_pills)
         .child(
             div()
                 .id("agent-chat-steer-method")
@@ -1721,6 +1890,8 @@ pub(crate) fn render_composer(
         .child(steer_btn)
         .child(queue_btn);
 
+    let esc_input = input_entity.clone();
+    let esc_thread_id = target.thread_id.clone();
     let box_el = div()
         .id(SharedString::from(format!(
             "agent-chat-composer-{draft_key}"
@@ -1742,6 +1913,21 @@ pub(crate) fn render_composer(
         })
         .capture_key_down(cx.listener(move |s, event: &KeyDownEvent, _window, cx| {
             let ks = &event.keystroke;
+            if ks.key == "escape"
+                && !ks.modifiers.control
+                && !ks.modifiers.platform
+                && !ks.modifiers.alt
+                && !ks.modifiers.shift
+            {
+                let current = esc_input.read(cx).text().to_owned();
+                let dismissed = delivery::is_slash_popup_dismissed(&esc_thread_id, cx);
+                if delivery::should_show_slash_popup(&current, dismissed) {
+                    delivery::set_slash_popup_dismissed(&esc_thread_id, true, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+            }
             if ks.key != "v" || !is_primary_mod(&ks.modifiers) || ks.modifiers.alt {
                 return;
             }
@@ -1805,6 +1991,7 @@ pub(crate) fn render_composer(
                 }
             }
         })
+        .children(citation_strip)
         .children(has_staged.then(|| render_staged_strip(target, &staged, bump, cx)))
         .child(
             div()
@@ -1827,20 +2014,24 @@ pub(crate) fn render_composer(
                 .child(controls_right),
         );
 
-    if let Some(staged) = session.staged_handoffs.get(&target.agent_id) {
+    let staged_handoff = session.staged_handoffs.get(&target.agent_id);
+    if slash_popup.is_some() || staged_handoff.is_some() {
         return div()
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
             .gap(px(6.0))
-            .child(render_staged_handoff_pill(
-                &target.agent_id,
-                staged,
-                session.is_handoff_backend_queued(&target.agent_id),
-                bump,
-                cx,
-            ))
+            .children(slash_popup)
+            .children(staged_handoff.map(|staged| {
+                render_staged_handoff_pill(
+                    &target.agent_id,
+                    staged,
+                    session.is_handoff_backend_queued(&target.agent_id),
+                    bump,
+                    cx,
+                )
+            }))
             .child(box_el)
             .into_any_element();
     }

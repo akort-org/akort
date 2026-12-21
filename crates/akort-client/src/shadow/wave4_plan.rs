@@ -1692,6 +1692,7 @@ impl World {
                 explicit_stop: false,
                 turn_generation: 1,
                 turn_settled: true,
+                context_generation: 0,
             },
         );
         let mission = v1::Mission {
@@ -1708,6 +1709,8 @@ impl World {
             request_count: 0,
             stale_since: None,
             archived: false,
+            title_locked_by_user: false,
+            last_title_regeneration_at_ms: 0,
         };
         self.missions.insert(
             mission_id.clone(),

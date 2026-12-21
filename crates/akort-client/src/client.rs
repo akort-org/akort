@@ -345,6 +345,9 @@ macro_rules! for_each_extended_unary_rpc {
             }
             mission_service_client::MissionServiceClient {
                 send_with_attachments => send_with_attachments(SendWithAttachmentsRequest) -> Receipt;
+                rename_mission => rename_mission(RenameMissionRequest) -> Receipt;
+                regenerate_mission_title => regenerate_mission_title(RegenerateMissionTitleRequest) -> Receipt;
+                clear_context => clear_context(ClearContextRequest) -> Receipt;
             }
             environment_service_client::EnvironmentServiceClient {
                 register_push_token => register_push_token(RegisterPushTokenRequest) -> Receipt;
@@ -1001,6 +1004,12 @@ mod tests {
                 "send_with_attachments",
                 "/akort.v1.MissionService/SendWithAttachments",
             ),
+            ("rename_mission", "/akort.v1.MissionService/RenameMission"),
+            (
+                "regenerate_mission_title",
+                "/akort.v1.MissionService/RegenerateMissionTitle",
+            ),
+            ("clear_context", "/akort.v1.MissionService/ClearContext"),
             (
                 "register_push_token",
                 "/akort.v1.EnvironmentService/RegisterPushToken",

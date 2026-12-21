@@ -477,6 +477,7 @@ pub(crate) fn emit_handoff_transcript(
             artifact_ref: committed.artifact_ref,
         })),
         attachments: Vec::new(),
+        citations: Vec::new(),
     };
     tx.put(item);
     Ok(())
@@ -1268,11 +1269,14 @@ fn store_pending_route(
     Ok(())
 }
 
-/// Enqueues one Send for the agent's parked queue item(s) and clears them; `false` when nothing was parked.
+/// Promotes one unheld parked queue item through the shared single-item promotion helper; `false` when nothing was parked.
 fn flush_parked_task(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return Ok(false);
     };
+    if crate::mission::unsettled_send_or_restart(tx, agent_id)? {
+        return Ok(false);
+    }
     let mut items: Vec<v1::QueueItem> = tx
         .rows::<v1::QueueItem>()
         .values()
@@ -1283,78 +1287,26 @@ fn flush_parked_task(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::
         return Ok(false);
     }
     items.sort_by(|a, b| a.order_key.cmp(&b.order_key));
-    let mut texts = Vec::new();
-    let mut ids = Vec::new();
     for item in &items {
-        if let Some(message) = item.message_ref.as_ref() {
-            let text = if message.kind == STAGED_BATCH_KIND {
-                tx.sql
-                    .query_row(
-                        "SELECT body FROM staged_batches WHERE batch_id = ?1",
-                        params![message.id],
-                        |row| row.get::<_, Vec<u8>>(0),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-                    .map(|body| String::from_utf8_lossy(&body).into_owned())
-                    .unwrap_or_else(|| item.text_preview.clone())
-            } else {
-                item.text_preview.clone()
-            };
-            if !text.is_empty() {
-                texts.push(text);
-            }
+        tx.internal()
+            .queued_send_meta
+            .entry(ref_id(&item.r#ref))
+            .or_insert_with(|| crate::state::QueuedSendMeta {
+                legacy_parked: true,
+                ..Default::default()
+            });
+    }
+    for item in items {
+        let strict = tx
+            .internal_ref()
+            .queued_send_meta
+            .get(&ref_id(&item.r#ref))
+            .is_none_or(|meta| !meta.legacy_parked);
+        if crate::mission::delivery::promote_one_queued_item(tx, &agent, item, strict)? {
+            return Ok(true);
         }
-        ids.push(ref_id(&item.r#ref));
     }
-    if texts.is_empty() {
-        return Ok(false);
-    }
-    let payload_text = texts.join("\n\n");
-    let (turn_id, turn_generation) = tx.internal_ref().agents.get(agent_id).map_or_else(
-        || (format!("turn-{agent_id}-1"), 1),
-        |meta| {
-            let generation = meta.turn_generation + 1;
-            (format!("turn-{agent_id}-{generation}"), generation)
-        },
-    );
-    let command_id = tx.next_id("send");
-    let actor = tx.actor.to_owned();
-    let device_id = if tx.device.is_empty() {
-        String::new()
-    } else {
-        tx.device.to_owned()
-    };
-    let payload = crate::mission::AgentOutboxPayload::Send {
-        agent_id: agent_id.to_owned(),
-        thread_id: agent.thread_id.clone(),
-        turn_id,
-        turn_generation,
-        payload_text,
-        command_id: command_id.clone(),
-        actor: actor.clone(),
-        device_id: device_id.clone(),
-        target_bytes: Vec::new(),
-        result_ref_bytes: Vec::new(),
-        revision: turn_generation,
-    };
-    let bytes = serde_json::to_vec(&payload).map_err(|_| issue(IssueCode::Unsupported))?;
-    let bytes = crate::mission::with_envelope(
-        &bytes,
-        "origin",
-        &crate::harness::session_store::turn_fence(tx, agent_id),
-    )?;
-    tx.enqueue(
-        crate::mission::send_intent_key(agent_id, &actor, &device_id, &command_id),
-        crate::mission::OUTBOX_KIND_SEND,
-        ("agents", agent_id),
-        bytes,
-    );
-    for id in ids {
-        tx.remove::<v1::QueueItem>(&id);
-    }
-    Ok(true)
+    Ok(false)
 }
 
 fn deny_fallback_state(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
@@ -6848,6 +6800,7 @@ pub(crate) mod tests {
                             id: batch_id.clone(),
                             ..Default::default()
                         }),
+                        ..Default::default()
                     },
                 )
                 .await

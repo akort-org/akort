@@ -82,6 +82,14 @@ pub(crate) struct UnackedSend {
     pub receipt_key: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct QueuedSendRec {
+    pub body: String,
+    pub citations: Vec<v1::MessageCitation>,
+    pub attachments: Vec<v1::Attachment>,
+    pub fresh_context: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct StagedBatch {
     pub purpose: Option<i32>,
@@ -140,6 +148,7 @@ pub(crate) struct AgentRec {
     pub explicit_stop: bool,
     pub turn_generation: u64,
     pub turn_settled: bool,
+    pub context_generation: u64,
 }
 
 pub(crate) const CHECKPOINT_KIND: &str = "checkpoints";
@@ -235,6 +244,7 @@ pub(crate) struct World {
     pub transcript: BTreeMap<String, v1::TranscriptItem>,
     pub markers: BTreeMap<String, v1::Marker>,
     pub queue: BTreeMap<String, v1::QueueItem>,
+    pub queued_send_meta: BTreeMap<String, QueuedSendRec>,
     pub stages: BTreeMap<String, v1::Stage>,
     pub checks: BTreeMap<String, v1::StageCheck>,
     pub todos: BTreeMap<String, v1::Todo>,
@@ -569,6 +579,7 @@ impl World {
                 artifact_ref: None,
             })),
             attachments: Vec::new(),
+            citations: Vec::new(),
         };
         self.transcript.insert(id, item.clone());
         self.emit(Change::TranscriptItem(item));

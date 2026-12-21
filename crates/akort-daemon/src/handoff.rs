@@ -347,21 +347,29 @@ pub fn commit(
         .map(|item| ordinal(item.ordinal))
         .max()
         .unwrap_or(0);
+    let internal_wm = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.fresh_context_watermark);
+    let floor = i64::try_from(store::effective_replay_floor(tx.sql, agent_id, internal_wm))
+        .unwrap_or(i64::MAX);
     // A delta is valid only while the target keeps its native baseline; a restart retires it, so seed the whole thread.
     let last_delivered = target
         .as_ref()
         .filter(|row| !restart && holds_native_session(row))
         .map_or(0, |row| row.last_delivered_ordinal);
-    let covered_from = last_delivered + 1;
+    let covered_from = last_delivered.max(floor).saturating_add(1);
+    let keep_from = floor.saturating_add(1).max(1);
     let artifact_ref = match policy {
         ContextPolicy::Keep => {
-            if committed >= 1 {
+            if committed >= keep_from {
                 write_packet(
                     tx,
                     &key,
                     &thread_id,
                     (from.generation, to.generation),
-                    (1, committed),
+                    (keep_from, committed),
                     &format!("{TRANSCRIPT_ARTIFACT_PREFIX}{thread_id}"),
                 )?;
             }
@@ -372,7 +380,12 @@ pub fn commit(
             &key,
             to,
             &thread_id,
-            (from.generation, covered_from, committed, last_delivered > 0),
+            (
+                from.generation,
+                covered_from,
+                committed,
+                last_delivered > floor,
+            ),
         )?,
         ContextPolicy::Fresh => {
             write_fresh_watermark(tx, &key, target.as_ref(), committed)?;
@@ -514,6 +527,14 @@ pub fn restart_compact_seed(
         .get::<v1::Pin>(agent_id)
         .cloned()
         .ok_or_else(|| format!("agent {agent_id} has no pin"))?;
+    let internal_wm = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.fresh_context_watermark);
+    let floor = i64::try_from(store::effective_replay_floor(tx.sql, agent_id, internal_wm))
+        .unwrap_or(i64::MAX);
+    let expected_from = floor.saturating_add(1).max(1);
     let seed = seed.ok_or_else(|| format!("compact restart of {agent_id} carries no seed"))?;
     match seed {
         RestartSeed::RouteSwitch {
@@ -528,7 +549,7 @@ pub fn restart_compact_seed(
                 ));
             }
             let Some(record_id) = recorded else {
-                return match covered_to < 1 {
+                return match covered_to < expected_from {
                     true => Ok(None),
                     false => Err(format!("route switch left no seed through #{covered_to}")),
                 };
@@ -536,8 +557,8 @@ pub fn restart_compact_seed(
             let linked: bool = tx
                 .sql
                 .query_row(
-                    "SELECT covered_from = 1 AND covered_to = ?2 AND artifact_ref = ?3 FROM handoff_packets WHERE packet_id = ?1",
-                    params![packet_id(key, pin.generation), covered_to, record_id],
+                    "SELECT covered_from = ?4 AND covered_to = ?2 AND artifact_ref = ?3 FROM handoff_packets WHERE packet_id = ?1",
+                    params![packet_id(key, pin.generation), covered_to, record_id, expected_from],
                     |row| row.get(0),
                 )
                 .unwrap_or(false);
@@ -557,7 +578,10 @@ pub fn restart_compact_seed(
                     pin.generation
                 ));
             }
-            let text = ensure_owner_artifact(tx, &pin, record_id, covered_to)?;
+            if floor > 0 && covered_to < expected_from {
+                return Ok(None);
+            }
+            let text = ensure_owner_artifact(tx, &pin, record_id, expected_from, covered_to)?;
             Ok(Some((record_id.clone(), text)))
         }
     }
@@ -568,6 +592,7 @@ fn ensure_owner_artifact(
     tx: &mut Tx,
     pin: &v1::Pin,
     record_id: &str,
+    covered_from: i64,
     covered_to: i64,
 ) -> Result<String, String> {
     let agent_id = pin.agent_id.as_str();
@@ -581,7 +606,7 @@ fn ensure_owner_artifact(
         (false, false) => {}
         _ => return Err(format!("owner seed {record_id} is incomplete")),
     }
-    if covered_to < 1 {
+    if covered_to < covered_from {
         return Err(format!(
             "owner compact restart of {agent_id} has no history to seed"
         ));
@@ -591,7 +616,7 @@ fn ensure_owner_artifact(
         .map(|agent| agent.thread_id.clone())
         .filter(|thread_id| !thread_id.is_empty())
         .ok_or_else(|| format!("agent {agent_id} has no thread"))?;
-    let text = render_packet(tx, pin, &thread_id, 1, covered_to, None);
+    let text = render_packet(tx, pin, &thread_id, covered_from, covered_to, None);
     put_artifact(
         tx,
         agent_id,
@@ -642,6 +667,60 @@ fn write_fresh_watermark(
         1 => Ok(()),
         _ => Err(unsupported()),
     }
+}
+
+pub(crate) fn write_fresh_watermark_for_agent(
+    tx: &Tx,
+    agent_id: &str,
+    committed: i64,
+) -> Result<(), Rejection> {
+    let handles = store::list_for_agent(tx.sql, agent_id).map_err(|_| unsupported())?;
+    let marker = format!("{FRESH_CHECKPOINT_PREFIX}{committed}");
+    let mut covered_pin = false;
+    let pin_key = tx
+        .get::<v1::Pin>(agent_id)
+        .map(|pin| Route::of_pin(pin).session_key(agent_id));
+    for handle in &handles {
+        if handle
+            .checkpoint_ref
+            .as_deref()
+            .is_some_and(is_retire_marker)
+        {
+            return Err(issue(IssueCode::GateBlocked));
+        }
+        if pin_key.as_ref() == Some(&handle.key) {
+            covered_pin = true;
+        }
+        if handle.state == HandleState::Hibernated {
+            tx.sql
+                .execute(
+                    "UPDATE session_handles
+                     SET checkpoint_ref = ?5,
+                         external_session_id = NULL,
+                         resume_attempt_id = NULL,
+                         control_channel_uri = NULL,
+                         process_group_token = NULL,
+                         session_bind_token = NULL
+                     WHERE agent_id = ?1 AND harness_key = ?2 AND provider_key = ?3 AND account_key = ?4",
+                    params![
+                        handle.key.agent_id,
+                        handle.key.harness_key,
+                        handle.key.provider_key,
+                        handle.key.account_key,
+                        marker
+                    ],
+                )
+                .map_err(sql_failed)?;
+        } else {
+            write_fresh_watermark(tx, &handle.key, Some(handle), committed)?;
+        }
+    }
+    if let Some(key) = pin_key
+        && !covered_pin
+    {
+        write_fresh_watermark(tx, &key, None, committed)?;
+    }
+    Ok(())
 }
 
 fn is_retire_marker(checkpoint_ref: &str) -> bool {

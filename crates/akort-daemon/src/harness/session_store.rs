@@ -867,6 +867,7 @@ pub struct RestartRow {
     pub envelopes: RestartEnvelopes,
     /// The exact handle `commit_retired` left behind; only it may be relaunched.
     pub retired_source: Option<RetiredSource>,
+    pub safe_restart_gen: Option<u64>,
 }
 
 const ENVELOPE_RETIRED_SOURCE: &str = "retired_source";
@@ -908,6 +909,14 @@ impl RestartRow {
     fn progress(&self) -> RestartProgress {
         self.envelopes.progress.clone().unwrap_or_default()
     }
+
+    fn matches_origin(&self, expected: TurnFence) -> bool {
+        self.envelopes.origin.is_some_and(|recorded| {
+            recorded == expected
+                || (recorded.pin_gen == expected.pin_gen
+                    && self.safe_restart_gen == Some(expected.turn_gen))
+        })
+    }
 }
 
 pub fn restart_row(tx: &Tx, intent_key: &str) -> Result<Option<RestartRow>, StoreError> {
@@ -935,6 +944,7 @@ pub fn restart_row(tx: &Tx, intent_key: &str) -> Result<Option<RestartRow>, Stor
         claim_generation: claim_generation.max(0) as u64,
         envelopes,
         retired_source: crate::mission::envelope(&payload, ENVELOPE_RETIRED_SOURCE),
+        safe_restart_gen: crate::mission::envelope(&payload, crate::mission::ENVELOPE_SAFE_RESTART),
     }))
 }
 
@@ -1003,11 +1013,13 @@ pub fn reserved_retired_source(
     };
     let keys: Vec<String> = {
         let mut stmt = tx.sql.prepare(
-            "SELECT intent_key FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2",
+            "SELECT intent_key FROM outbox WHERE kind IN (?1, ?2, ?3) AND target_kind = 'agents' AND target_id = ?4",
         )?;
         stmt.query_map(
             params![
                 crate::mission::OUTBOX_KIND_RESTART_AGENT,
+                crate::mission::OUTBOX_KIND_SEND,
+                crate::mission::OUTBOX_KIND_STEER,
                 reserved.key.agent_id
             ],
             |row| row.get(0),
@@ -1671,7 +1683,7 @@ pub fn restart_still_current(
     let Some(row) = restart_row(tx, intent_key)? else {
         return Ok(false);
     };
-    if !row.is_open() || row.envelopes.origin != Some(turn_fence(tx, agent_id)) {
+    if !row.is_open() || !row.matches_origin(turn_fence(tx, agent_id)) {
         return Ok(false);
     }
     if matches!(
@@ -2554,10 +2566,7 @@ fn migrated_continuation_replay(
     if mig.imported_through_ordinal == 0 {
         return Ok(None);
     }
-    let covered_from = handle
-        .checkpoint()
-        .fresh
-        .map_or(1, |watermark| watermark + 1);
+    let covered_from = effective_fresh_watermark(tx, handle).map_or(1, |watermark| watermark + 1);
     let input_ceiling = current_input.map_or(newest, |input| input.saturating_sub(1));
     let covered_to = ordinal(mig.imported_through_ordinal).min(input_ceiling);
     if covered_to < covered_from || covered_to <= 0 {
@@ -2784,6 +2793,78 @@ fn clip_compact_text(text: &str, covered_from: i64, covered_to: i64) -> String {
     clipped
 }
 
+pub fn effective_replay_floor(
+    sql: &Connection,
+    agent_id: &str,
+    internal_watermark: Option<u64>,
+) -> u64 {
+    let checkpoint_floor = list_for_agent(sql, agent_id)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|handle| handle.checkpoint().fresh)
+        .filter(|&watermark| watermark > 0)
+        .map(|watermark| watermark as u64)
+        .max()
+        .unwrap_or(0);
+    checkpoint_floor.max(internal_watermark.unwrap_or(0))
+}
+
+fn effective_fresh_watermark(tx: &Tx, handle: &SessionHandle) -> Option<i64> {
+    let internal_wm = tx
+        .internal_ref()
+        .agents
+        .get(&handle.key.agent_id)
+        .and_then(|meta| meta.fresh_context_watermark);
+    let floor = effective_replay_floor(tx.sql, &handle.key.agent_id, internal_wm);
+    let floor = (floor > 0).then(|| ordinal(floor));
+    match (handle.checkpoint().fresh, floor) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// True when `handle` still holds native or warm state from before the agent's effective fresh-context floor.
+pub fn handle_has_stale_pre_clear_context(tx: &Tx, handle: &SessionHandle) -> bool {
+    if handle.state == HandleState::Closed {
+        return false;
+    }
+    let has_native_or_warm =
+        handle.external_session_id.is_some() || handle.state == HandleState::Warm;
+    if !has_native_or_warm {
+        return false;
+    }
+    if handle.checkpoint().fresh.is_some() {
+        return true;
+    }
+    let Some(floor) = effective_fresh_watermark(tx, handle) else {
+        return false;
+    };
+    floor > 0 && handle.last_delivered_ordinal < floor
+}
+
+pub fn clear_pending_fresh_for_attempt(
+    tx: &mut Tx,
+    agent_id: &str,
+    intent_key: &str,
+    turn_generation: u64,
+    delivered_through: i64,
+) {
+    let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
+        return;
+    };
+    if !meta.pending_fresh_context {
+        return;
+    }
+    let owns_attempt = meta.active_attempt.as_ref().is_some_and(|active| {
+        active.intent_key == intent_key && active.turn_generation == turn_generation
+    });
+    let floor = meta.fresh_context_watermark.map(ordinal).unwrap_or(0);
+    if owns_attempt && delivered_through >= floor {
+        meta.pending_fresh_context = false;
+    }
+}
+
 fn replay_before(
     tx: &Tx,
     handle: &SessionHandle,
@@ -2795,7 +2876,7 @@ fn replay_before(
     let key = &handle.key;
     let floor = handle
         .last_delivered_ordinal
-        .max(handle.checkpoint().fresh.unwrap_or(0));
+        .max(effective_fresh_watermark(tx, handle).unwrap_or(0));
     let prefix = handoff::packet_prefix(key);
     let pin_generation = tx
         .get::<v1::Pin>(&key.agent_id)
@@ -2951,6 +3032,16 @@ fn replay_message(
                     full_text(tx, agent_id, thread_id, full, item.ordinal)?
                 }
                 _ => segment.text.clone(),
+            };
+            let text = if role == ReplayRole::Owner && !item.citations.is_empty() {
+                let block = akort_proto::format_citations_block(&item.citations);
+                if text.trim().is_empty() {
+                    block
+                } else {
+                    format!("{block}\n\n{text}")
+                }
+            } else {
+                text
             };
             (role, text)
         }
@@ -3108,10 +3199,7 @@ pub fn reserve_relaunch(
     let Some(row) = restart_row(tx, &claim.intent_key)?.filter(|row| {
         row.state == "claimed"
             && row.claim_generation == claim.claim_generation
-            && row
-                .envelopes
-                .origin
-                .is_none_or(|recorded| recorded == origin)
+            && (row.envelopes.origin.is_none() || row.matches_origin(origin))
             && row.progress().phase == RestartPhase::Retired
     }) else {
         return Err(StoreError::Blocked(DispatchBlock::FenceMoved));
@@ -3194,17 +3282,25 @@ pub fn mark_spawning(
             block,
         ));
     }
-    cas(
-        tx,
-        key,
-        expected,
-        Some(LaunchMarker::PreSpawn),
-        &[
-            ("launch_marker_state", marker(LaunchMarker::Spawning)),
-            ("control_channel_uri", text(control_channel_uri)),
-        ],
-    )
-    .map(Spawn::Authorized)
+    let current = require_fence(tx, key, expected)?;
+    let mut set = vec![
+        ("launch_marker_state", marker(LaunchMarker::Spawning)),
+        ("control_channel_uri", text(control_channel_uri)),
+    ];
+    if handle_has_stale_pre_clear_context(tx, &current) {
+        if let Some(native) = &current.external_session_id
+            && let Some(account) = tx.internal().accounts.get_mut(&key.account_key)
+        {
+            account.codex_thread_totals.remove(native);
+        }
+        let fresh_floor = CheckpointRef {
+            fresh: effective_fresh_watermark(tx, &current),
+            ..Default::default()
+        };
+        set.push(("external_session_id", Value::Null));
+        set.push(("checkpoint_ref", fresh_floor.value()));
+    }
+    cas(tx, key, expected, Some(LaunchMarker::PreSpawn), &set).map(Spawn::Authorized)
 }
 
 /// `resuming`/`pre_spawn → hibernated`/`idle` (`closed` for a first launch); a relaunch of a retired source restores that exact row.
@@ -3303,7 +3399,7 @@ pub fn record_held_launch(
         key,
         held.fence(),
         None,
-        &launch_columns_for(&held, launch),
+        &launch_columns_for(tx, &held, launch),
     )?;
     record_process(tx, key, launch, session_gen);
     Ok(true)
@@ -3323,7 +3419,7 @@ pub fn record_launch(
         key,
         expected,
         Some(LaunchMarker::Spawning),
-        &launch_columns_for(&current, launch),
+        &launch_columns_for(tx, &current, launch),
     )?;
     record_process(tx, key, launch, expected.session_gen);
     Ok(handle)
@@ -3331,6 +3427,7 @@ pub fn record_launch(
 
 /// `launch_columns`, plus the replay baseline when `current` had no native session: the `fresh:` watermark it discarded history through, else 0.
 fn launch_columns_for(
+    tx: &Tx,
     current: &SessionHandle,
     launch: &SessionLaunch,
 ) -> Vec<(&'static str, Value)> {
@@ -3338,7 +3435,7 @@ fn launch_columns_for(
     if current.external_session_id.is_none() {
         set.push((
             "last_delivered_ordinal",
-            Value::Integer(current.checkpoint().fresh.unwrap_or(0)),
+            Value::Integer(effective_fresh_watermark(tx, current).unwrap_or(0)),
         ));
     }
     set
@@ -3377,7 +3474,8 @@ pub fn commit_resumed(
     if crate::process::admission_fenced(tx.state(), &key.agent_id) {
         return Err(StoreError::Blocked(ResumeFence::Revoking.into()));
     }
-    let mut set = launch_columns_for(&require(tx.sql, key)?, launch);
+    let current = require(tx.sql, key)?;
+    let mut set = launch_columns_for(tx, &current, launch);
     set.extend([
         ("state", state(HandleState::Warm)),
         ("launch_marker_state", marker(LaunchMarker::Running)),

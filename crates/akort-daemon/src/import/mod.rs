@@ -954,6 +954,7 @@ fn commit_snapshot(
                 owner_environment_id: owner_env,
                 checkpoint: None,
                 runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
+                ..Default::default()
             },
         );
         write_migrated_thread_meta(

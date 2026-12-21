@@ -691,6 +691,7 @@ async fn akortd_sigkill_mid_turn_child_survives_and_streams_final_output() {
             .send(v1::SendRequest {
                 meta: command_meta(agent_target.clone()),
                 message_ref: staged.result,
+                ..Default::default()
             })
             .await
             .expect("send");

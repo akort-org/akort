@@ -24,7 +24,7 @@ fn is_full_sha_pair(baseline: &str, head: &str) -> bool {
     full(baseline) && full(head) && baseline.len() == head.len()
 }
 
-fn truncate_preview(bytes: &[u8]) -> String {
+pub(super) fn truncate_preview(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut end = text.len().min(MAX_INLINE_EXCERPT);
     while !text.is_char_boundary(end) {
@@ -39,18 +39,18 @@ fn enum_of<E: TryFrom<i32>>(value: Option<i32>) -> Result<E, Rejection> {
         .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))
 }
 
-fn state_of(agent: &v1::Agent) -> Option<v1::AgentState> {
+pub(super) fn state_of(agent: &v1::Agent) -> Option<v1::AgentState> {
     agent.state.and_then(|s| v1::AgentState::try_from(s).ok())
 }
 
-fn is_terminal(state: Option<v1::AgentState>) -> bool {
+pub(super) fn is_terminal(state: Option<v1::AgentState>) -> bool {
     matches!(
         state,
         Some(v1::AgentState::Done | v1::AgentState::Failed | v1::AgentState::Stopped)
     )
 }
 
-fn blocked(world: &World, kind: &str, id: &str, count: u64) -> Rejection {
+pub(super) fn blocked(world: &World, kind: &str, id: &str, count: u64) -> Rejection {
     Box::new(v1::Issue {
         code: Some(v1::IssueCode::GateBlocked as i32),
         blockers: Some(world.r(kind, id, 0)),
@@ -204,7 +204,7 @@ fn valid_contract_name(name: &str) -> bool {
         && !name.chars().any(char::is_whitespace)
 }
 
-fn non_empty(value: &Option<String>) -> Option<&str> {
+pub(super) fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|v| !v.is_empty())
 }
 
@@ -216,7 +216,7 @@ impl World {
             .map(|a| ref_id(&a.agent.r#ref).to_owned())
     }
 
-    fn ctx_agent(&self, ctx: &Ctx) -> Result<String, Rejection> {
+    pub(super) fn ctx_agent(&self, ctx: &Ctx) -> Result<String, Rejection> {
         let entity_id = non_empty(&ctx.target.entity_id);
         let thread_id = non_empty(&ctx.target.thread_id);
         let agent_id = match entity_id {
@@ -239,7 +239,7 @@ impl World {
         Ok(agent_id)
     }
 
-    fn agent_stored_target(&self, agent_id: &str) -> v1::Target {
+    pub(super) fn agent_stored_target(&self, agent_id: &str) -> v1::Target {
         let rec = &self.agents[agent_id];
         v1::Target {
             environment_id: self.env_id.clone(),
@@ -305,7 +305,7 @@ impl World {
             .ok_or_else(|| issue(v1::IssueCode::NotFound))
     }
 
-    fn thread_queue(&self, thread_id: &str) -> Vec<v1::QueueItem> {
+    pub(super) fn thread_queue(&self, thread_id: &str) -> Vec<v1::QueueItem> {
         let mut items: Vec<v1::QueueItem> = self
             .queue
             .values()
@@ -322,6 +322,18 @@ impl World {
         turn_id: &str,
         author: &str,
         text: String,
+    ) -> v1::Ref {
+        self.append_transcript_full(thread_id, turn_id, author, text, Vec::new(), Vec::new())
+    }
+
+    pub(super) fn append_transcript_full(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        author: &str,
+        text: String,
+        attachments: Vec<v1::Attachment>,
+        citations: Vec<v1::MessageCitation>,
     ) -> v1::Ref {
         let ordinal = self
             .transcript
@@ -369,7 +381,8 @@ impl World {
                 author_role: Some(author_role as i32),
                 author_label: Some(author_label),
             })),
-            attachments: Vec::new(),
+            attachments,
+            citations,
         };
         let r = item.r#ref.clone().unwrap_or_default();
         self.transcript.insert(id, item.clone());
@@ -385,7 +398,8 @@ impl World {
         }
     }
 
-    fn delete_queue(&mut self, id: &str) {
+    pub(super) fn delete_queue(&mut self, id: &str) {
+        self.queued_send_meta.remove(id);
         if let Some(item) = self.queue.remove(id) {
             let r = self.r("queue_item", id, ref_rev(&item.r#ref) + 1);
             self.emit(Change::Deleted(r));
@@ -548,7 +562,7 @@ impl World {
     }
 
     /// Mirrors the daemon's outbox with an always-acking runtime: an unfenced Send's turn starts at once.
-    fn ack_authorized_send(&mut self, agent_id: &str) {
+    pub(super) fn ack_authorized_send(&mut self, agent_id: &str) {
         let Some(rec) = self.agents.get(agent_id) else {
             return;
         };
@@ -596,7 +610,7 @@ impl World {
     }
 
     /// Mirrors the daemon voiding an unacked Send on Stop/Restart: a `send_cancelled:<cause>` marker.
-    fn cancel_unacked_send(&mut self, agent_id: &str, cause: &str) {
+    pub(super) fn cancel_unacked_send(&mut self, agent_id: &str, cause: &str) {
         let Some(send) = self.unacked_sends.remove(agent_id) else {
             return;
         };
@@ -637,6 +651,7 @@ impl World {
                 label: format!("send_cancelled:{cause}"),
             })),
             attachments: Vec::new(),
+            citations: Vec::new(),
         };
         self.transcript.insert(item_id, item.clone());
         self.emit(Change::TranscriptItem(item));
@@ -866,7 +881,12 @@ impl Shared {
             let root_id = w.next_id("agent");
             let thread_id = format!("thread-{root_id}");
             let turn_id = format!("turn-{root_id}-01");
-            let title = title.unwrap_or_else(|| goal.chars().take(80).collect());
+            let (title, title_locked_by_user, last_title_regeneration_at_ms) =
+                super::chat_ux::resolve_create_mission_title(
+                    req.title.as_deref(),
+                    goal,
+                    super::chat_ux::now_ms(w),
+                )?;
             let stages_ref = req
                 .stages_ref
                 .clone()
@@ -914,7 +934,8 @@ impl Shared {
                     recovery_paused: false,
                     explicit_stop: false,
                     turn_generation: 1,
-                    turn_settled: true,
+                    turn_settled: goal.is_empty(),
+                    context_generation: 0,
                 },
             );
             let mission = v1::Mission {
@@ -928,6 +949,8 @@ impl Shared {
                 request_count: 0,
                 stale_since: None,
                 archived: false,
+                title_locked_by_user,
+                last_title_regeneration_at_ms,
             };
             let mission_ref = mission.r#ref.clone().unwrap_or_default();
             w.missions.insert(
@@ -976,49 +999,10 @@ impl Shared {
         })
     }
 
-    /// Enter sends only to an idle agent without backlog; busy Enter must queue.
+    /// Enter sends only to an idle agent without backlog; busy Enter must queue unless delivery_mode directs otherwise.
     pub(crate) fn send(&self, req: v1::SendRequest) -> R<v1::Receipt> {
         self.command("send", &req, req.meta.as_ref(), |w, ctx| {
-            let agent_id = w.ctx_agent(ctx)?;
-            let stored_target = w.agent_stored_target(&agent_id);
-            let rec = &w.agents[&agent_id];
-            let thread = rec.agent.thread_id.clone();
-            let armed_barrier = w
-                .waves
-                .values()
-                .any(|wave| wave.parent_id == agent_id && wave.wake_receipt.is_none());
-            let idle = is_terminal(state_of(&rec.agent))
-                || (state_of(&rec.agent) == Some(v1::AgentState::Waiting) && !armed_barrier);
-            if !idle
-                || !w.thread_queue(&thread).is_empty()
-                || w.unacked_sends.contains_key(&agent_id)
-            {
-                return Err(blocked(w, "busy", &agent_id, 1));
-            }
-            let body = w.body_of_scoped(
-                &req.message_ref,
-                v1::StagePurpose::MessageBody,
-                &stored_target,
-            )?;
-            let turn = w.next_id("turn");
-            let r = w.append_transcript(
-                &thread,
-                &turn,
-                "owner",
-                String::from_utf8_lossy(&body).into_owned(),
-            );
-            let next_turn_gen = w.agents[&agent_id].turn_generation + 1;
-            let receipt_key = super::receipt_key(&ctx.device_id, &ctx.request_id);
-            w.unacked_sends.insert(
-                agent_id.clone(),
-                super::world::UnackedSend { turn, receipt_key },
-            );
-            w.ack_authorized_send(&agent_id);
-            Ok(Committed {
-                phase: v1::ReceiptPhase::Accepted,
-                revision: next_turn_gen,
-                result: Some(w.r("transcript", &r.id, 1)),
-            })
+            super::chat_ux::execute_send(w, ctx, &req, Vec::new())
         })
     }
 
@@ -1104,6 +1088,9 @@ impl Shared {
                     let text = String::from_utf8(body)
                         .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
                     let text_preview = truncate_preview(text.as_bytes());
+                    if let Some(meta) = w.queued_send_meta.get_mut(&req.item_id) {
+                        meta.body = text.clone();
+                    }
                     let stored_ref = if r.kind == "staged_batch" {
                         r
                     } else {
@@ -1123,6 +1110,22 @@ impl Shared {
                         item.held = held;
                     }
                     w.emit_queue(&req.item_id);
+                    if !held {
+                        let r = w
+                            .queue
+                            .get(&req.item_id)
+                            .and_then(|q| q.r#ref.clone())
+                            .unwrap_or_default();
+                        if let Some(agent_id) = w
+                            .agents
+                            .iter()
+                            .find(|(_, a)| a.agent.thread_id == item.thread_id)
+                            .map(|(id, _)| id.clone())
+                        {
+                            super::chat_ux::promote_next_queued_send(w, &agent_id, false);
+                        }
+                        return Ok(Committed::completed(r));
+                    }
                 }
                 Edit::Remove(_) => {
                     w.delete_queue(&req.item_id);
@@ -1186,72 +1189,95 @@ impl Shared {
             let stored_target = w.agent_stored_target(&agent_id);
             let thread = rec.agent.thread_id.clone();
             let promote_id = non_empty(&req.promote_item_id).map(str::to_owned);
-            let text = match (req.message_ref.clone(), promote_id) {
-                (Some(_), Some(_)) | (None, None) => {
-                    return Err(issue(v1::IssueCode::InvalidArgument));
-                }
-                (None, Some(item_id)) => {
-                    let item = w
-                        .queue
-                        .get(&item_id)
-                        .filter(|q| q.thread_id == thread)
-                        .cloned()
-                        .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
-                    if item.claim_id.is_some() {
-                        return Err(issue(v1::IssueCode::StaleTurn));
+            let (text, citations, attachments, fresh_context) =
+                match (req.message_ref.clone(), promote_id) {
+                    (Some(_), Some(_)) | (None, None) => {
+                        return Err(issue(v1::IssueCode::InvalidArgument));
                     }
-                    let text = match item.message_ref.as_ref() {
-                        Some(msg_ref) if msg_ref.kind == "staged_batch" => {
-                            let item_target = v1::Target {
-                                entity_id: Some(item_id.clone()),
-                                ..stored_target.clone()
-                            };
-                            let bytes = match w.body_of_scoped(
-                                &item.message_ref,
-                                v1::StagePurpose::MessageBody,
-                                &item_target,
-                            ) {
-                                Ok(bytes) => bytes,
-                                Err(rej)
-                                    if rej.code == Some(v1::IssueCode::PermissionDenied as i32) =>
-                                {
-                                    w.body_of_scoped(
-                                        &item.message_ref,
-                                        v1::StagePurpose::MessageBody,
-                                        &stored_target,
-                                    )?
-                                }
-                                Err(rej) => return Err(rej),
-                            };
-                            String::from_utf8(bytes)
-                                .map_err(|_| issue(v1::IssueCode::InvalidArgument))?
+                    (None, Some(item_id)) => {
+                        let item = w
+                            .queue
+                            .get(&item_id)
+                            .filter(|q| q.thread_id == thread)
+                            .cloned()
+                            .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+                        if item.claim_id.is_some() {
+                            return Err(issue(v1::IssueCode::StaleTurn));
                         }
-                        Some(_) => {
-                            let bytes = w.body_of_scoped(
-                                &item.message_ref,
-                                v1::StagePurpose::MessageBody,
-                                &stored_target,
-                            )?;
-                            String::from_utf8(bytes)
-                                .map_err(|_| issue(v1::IssueCode::InvalidArgument))?
+                        let queued_meta = w.queued_send_meta.get(&item_id).cloned();
+                        if method == v1::SteerMethod::SendNow
+                            && queued_meta.as_ref().is_some_and(|m| m.fresh_context)
+                        {
+                            return Err(issue(v1::IssueCode::InvalidArgument));
                         }
-                        None if !item.text_preview.is_empty() => item.text_preview.clone(),
-                        None => return Err(issue(v1::IssueCode::InvalidArgument)),
-                    };
-                    w.delete_queue(&item_id);
-                    text
-                }
-                (Some(msg_ref), None) => {
-                    let bytes = w.body_of_scoped(
-                        &Some(msg_ref),
-                        v1::StagePurpose::MessageBody,
-                        &stored_target,
-                    )?;
-                    String::from_utf8(bytes).map_err(|_| issue(v1::IssueCode::InvalidArgument))?
-                }
-            };
+                        let text = match item.message_ref.as_ref() {
+                            Some(msg_ref) if msg_ref.kind == "staged_batch" => {
+                                let item_target = v1::Target {
+                                    entity_id: Some(item_id.clone()),
+                                    ..stored_target.clone()
+                                };
+                                let bytes = match w.body_of_scoped(
+                                    &item.message_ref,
+                                    v1::StagePurpose::MessageBody,
+                                    &item_target,
+                                ) {
+                                    Ok(bytes) => bytes,
+                                    Err(rej)
+                                        if rej.code
+                                            == Some(v1::IssueCode::PermissionDenied as i32) =>
+                                    {
+                                        w.body_of_scoped(
+                                            &item.message_ref,
+                                            v1::StagePurpose::MessageBody,
+                                            &stored_target,
+                                        )?
+                                    }
+                                    Err(rej) => return Err(rej),
+                                };
+                                String::from_utf8(bytes)
+                                    .map_err(|_| issue(v1::IssueCode::InvalidArgument))?
+                            }
+                            Some(_) => {
+                                let bytes = w.body_of_scoped(
+                                    &item.message_ref,
+                                    v1::StagePurpose::MessageBody,
+                                    &stored_target,
+                                )?;
+                                String::from_utf8(bytes)
+                                    .map_err(|_| issue(v1::IssueCode::InvalidArgument))?
+                            }
+                            None => queued_meta
+                                .as_ref()
+                                .map(|m| m.body.clone())
+                                .filter(|b| !b.is_empty())
+                                .or_else(|| {
+                                    (!item.text_preview.is_empty())
+                                        .then(|| item.text_preview.clone())
+                                })
+                                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?,
+                        };
+                        w.delete_queue(&item_id);
+                        let (citations, attachments, fresh_context) = queued_meta
+                            .map(|m| (m.citations, m.attachments, m.fresh_context))
+                            .unwrap_or_default();
+                        (text, citations, attachments, fresh_context)
+                    }
+                    (Some(msg_ref), None) => {
+                        let bytes = w.body_of_scoped(
+                            &Some(msg_ref),
+                            v1::StagePurpose::MessageBody,
+                            &stored_target,
+                        )?;
+                        let text = String::from_utf8(bytes)
+                            .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
+                        (text, Vec::new(), Vec::new(), false)
+                    }
+                };
+            if fresh_context {
+                super::chat_ux::emit_context_cleared_marker(w, &agent_id, &ctx.request_id);
+            }
             let turn = req.turn_id.clone();
-            let r = w.append_transcript(&thread, &turn, "owner", text);
+            let r = w.append_transcript_full(&thread, &turn, "owner", text, attachments, citations);
             if method == v1::SteerMethod::SafeRestart {
                 w.update_agent(&agent_id, |rec| {
                     rec.turn_generation += 1;
@@ -1491,6 +1517,7 @@ impl Shared {
                     label: format!("restarted:{policy_label}"),
                 })),
                 attachments: Vec::new(),
+                citations: Vec::new(),
             };
             w.transcript.insert(item_id, item.clone());
             w.emit(Change::TranscriptItem(item));
@@ -3103,53 +3130,7 @@ impl Shared {
                 akort_proto::validate_attachments(&attachments)
                     .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
 
-                let agent_id = w.ctx_agent(ctx)?;
-                let stored_target = w.agent_stored_target(&agent_id);
-                let rec = &w.agents[&agent_id];
-                let thread = rec.agent.thread_id.clone();
-                let armed_barrier = w
-                    .waves
-                    .values()
-                    .any(|wave| wave.parent_id == agent_id && wave.wake_receipt.is_none());
-                let idle = is_terminal(state_of(&rec.agent))
-                    || (state_of(&rec.agent) == Some(v1::AgentState::Waiting) && !armed_barrier);
-                if !idle
-                    || !w.thread_queue(&thread).is_empty()
-                    || w.unacked_sends.contains_key(&agent_id)
-                {
-                    return Err(blocked(w, "busy", &agent_id, 1));
-                }
-                let body = w.body_of_scoped(
-                    &send.message_ref,
-                    v1::StagePurpose::MessageBody,
-                    &stored_target,
-                )?;
-                let turn = w.next_id("turn");
-                let r = w.append_transcript(
-                    &thread,
-                    &turn,
-                    "owner",
-                    String::from_utf8_lossy(&body).into_owned(),
-                );
-                if !attachments.is_empty()
-                    && let Some(item) = w.transcript.get_mut(&r.id)
-                {
-                    item.attachments = attachments;
-                    let updated = item.clone();
-                    w.emit(Change::TranscriptItem(updated));
-                }
-                let next_turn_gen = w.agents[&agent_id].turn_generation + 1;
-                let receipt_key = super::receipt_key(&ctx.device_id, &ctx.request_id);
-                w.unacked_sends.insert(
-                    agent_id.clone(),
-                    super::world::UnackedSend { turn, receipt_key },
-                );
-                w.ack_authorized_send(&agent_id);
-                Ok(Committed {
-                    phase: v1::ReceiptPhase::Accepted,
-                    revision: next_turn_gen,
-                    result: Some(w.r("transcript", &r.id, 1)),
-                })
+                super::chat_ux::execute_send(w, ctx, send, attachments)
             },
         )
     }

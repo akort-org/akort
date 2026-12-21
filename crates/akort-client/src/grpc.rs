@@ -4362,10 +4362,10 @@ mod tests {
             let auth = GrpcAuth::owner("desktop-local", "secret-token");
             let transport = harness.transport(Some(auth)).await;
             let sent = call_all(&transport).await;
-            assert_eq!(sent.len(), 13);
+            assert_eq!(sent.len(), 16);
 
             let calls = harness.calls();
-            assert_eq!(calls.len(), 13);
+            assert_eq!(calls.len(), 16);
             for (call, (path, body)) in calls.iter().zip(&sent) {
                 assert_eq!(&call.path, path);
                 assert_eq!(&call.body, body, "{path}");
@@ -4386,7 +4386,7 @@ mod tests {
         async fn pairing_only_transport_refuses_every_extended_rpc() {
             let mut transport = GrpcTransport::lazy("grpc://127.0.0.1:1").unwrap();
             transport.pairing_only = true;
-            assert_eq!(refuse_all(&transport).await, 13);
+            assert_eq!(refuse_all(&transport).await, 16);
         }
 
         #[tokio::test]

@@ -7,7 +7,9 @@ use akort_proto::v1;
 use parking_lot::Mutex;
 use rusqlite::{OptionalExtension, params};
 
-use super::hibernation::{Exit, HeldPass, HibernationError, Hibernator, WakeOutcome};
+use super::hibernation::{
+    Exit, HeldPass, HibernationError, Hibernator, RetireOutcome, RetirePlan, WakeOutcome,
+};
 use super::pool::{
     AdapterRegistry, CancelOutcome, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass,
     SessionKey, SessionLaunch, TurnAttempt, TurnReconcile, TurnRequest,
@@ -15,7 +17,8 @@ use super::pool::{
 use super::restart::{Restarter, release_attempt_in_tx};
 use super::session_store::OutboxClaim;
 use super::session_store::{
-    self as store, DispatchBlock, HandleState, SessionHandle, StoreError, TurnFence,
+    self as store, DispatchAuthorization, DispatchBlock, Fence, HandleState, SessionHandle,
+    StoreError, TurnFence,
 };
 use super::settle::{DispatchedGovernance, TurnLedger, accept_attempt_in_tx};
 use crate::Io;
@@ -26,8 +29,8 @@ use crate::mcp::preamble::{
 };
 use crate::mission::{
     AgentDispatch, AgentDispatchAction, AgentRunner, CancelPhase, CancelResolution, DispatchAck,
-    DispatchError, HeldRecovery, OutboxRetry, ReconcileOutcome, SafeRestartBegin, SteerFence,
-    begin_safe_restart_in_tx, cancel_phase, resolve_cancel_in_tx, stamp_cancel_in_tx,
+    DispatchError, HeldRecovery, OutboxRetry, ReconcileOutcome, RestartPhase, SafeRestartBegin,
+    SteerFence, begin_safe_restart_in_tx, cancel_phase, resolve_cancel_in_tx, stamp_cancel_in_tx,
     steer_fence_in_tx,
 };
 use crate::routing::governance::{
@@ -791,6 +794,125 @@ impl PoolRunner {
         Ok((warm, prepared))
     }
 
+    async fn prepare_session_for_delivery(
+        &self,
+        key: &SessionKey,
+        authorized: bool,
+        auth: &DispatchAuthorization,
+        claim: &OutboxClaim,
+        origin: TurnFence,
+    ) -> Result<(i64, bool), DispatchError> {
+        enum SessionPrep {
+            ReuseWarm(i64),
+            AlreadyFreshWarm(i64),
+            LaunchFresh,
+            WakeCold,
+            RelaunchRetired,
+            RetireAndRelaunch(Fence),
+        }
+
+        let target = key.clone();
+        let claim_key = claim.intent_key.clone();
+        let auth_gen = auth.session_gen;
+        let prep = store::write(&self.daemon, move |tx| {
+            let pending = tx
+                .internal_ref()
+                .agents
+                .get(&target.agent_id)
+                .is_some_and(|meta| meta.pending_fresh_context);
+            let handle = store::load(tx.sql, &target)?;
+            let stale_handle = handle
+                .as_ref()
+                .is_some_and(|h| store::handle_has_stale_pre_clear_context(tx, h));
+            if !pending && !stale_handle {
+                return Ok(match authorized {
+                    true => SessionPrep::ReuseWarm(auth_gen),
+                    false => SessionPrep::LaunchFresh,
+                });
+            }
+            let Some(handle) = handle else {
+                return Ok(SessionPrep::LaunchFresh);
+            };
+            match handle.state {
+                HandleState::Closed => Ok(SessionPrep::LaunchFresh),
+                HandleState::Hibernated => {
+                    let retired_for_claim =
+                        store::restart_row(tx, &claim_key)?.is_some_and(|row| {
+                            row.envelopes
+                                .progress
+                                .as_ref()
+                                .is_some_and(|progress| progress.phase == RestartPhase::Retired)
+                                && row.retired_source.is_some_and(|source| source.is(&handle))
+                        });
+                    if retired_for_claim {
+                        Ok(SessionPrep::RelaunchRetired)
+                    } else if handle.external_session_id.is_some() {
+                        Ok(SessionPrep::RetireAndRelaunch(handle.fence()))
+                    } else {
+                        Ok(SessionPrep::WakeCold)
+                    }
+                }
+                HandleState::Warm => {
+                    let needs_retire = store::handle_has_stale_pre_clear_context(tx, &handle);
+                    if !needs_retire {
+                        Ok(SessionPrep::AlreadyFreshWarm(handle.session_gen))
+                    } else if authorized && handle.session_gen != auth_gen {
+                        Err(StoreError::Blocked(DispatchBlock::FenceMoved))
+                    } else {
+                        Ok(SessionPrep::RetireAndRelaunch(handle.fence()))
+                    }
+                }
+                _ => Err(StoreError::Blocked(DispatchBlock::FenceMoved)),
+            }
+        })
+        .await
+        .map_err(|error| match error {
+            StoreError::Blocked(block) => block_error(block),
+            other => DispatchError::Transient(format!("fresh session preparation failed: {other}")),
+        })?;
+
+        match prep {
+            SessionPrep::ReuseWarm(session_gen) => Ok((session_gen, true)),
+            SessionPrep::AlreadyFreshWarm(session_gen) => Ok((session_gen, false)),
+            SessionPrep::LaunchFresh => Ok((self.launch(key, origin).await?, false)),
+            SessionPrep::WakeCold => Ok((launched(self.launcher.wake(key).await)?, false)),
+            SessionPrep::RelaunchRetired => Ok((
+                launched(self.launcher.relaunch_retired(key, claim, origin).await)?,
+                false,
+            )),
+            SessionPrep::RetireAndRelaunch(source) => {
+                match self
+                    .launcher
+                    .retire(
+                        key,
+                        RetirePlan {
+                            claim: claim.clone(),
+                            origin,
+                            source,
+                        },
+                    )
+                    .await
+                {
+                    Ok(RetireOutcome::Retired(_)) => {}
+                    Ok(RetireOutcome::Fenced(block)) => return Err(block_error(block)),
+                    Ok(RetireOutcome::RecoveryHold) => {
+                        return Err(DispatchError::Transient(
+                            "fresh retirement held for recovery: old session exit unproven".into(),
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(DispatchError::Transient(format!(
+                            "fresh retirement failed: {error}"
+                        )));
+                    }
+                }
+                let session_gen =
+                    launched(self.launcher.relaunch_retired(key, claim, origin).await)?;
+                Ok((session_gen, false))
+            }
+        }
+    }
+
     /// Delivers `text` as a new turn of kind `kind` on the authorized session.
     async fn deliver(
         &self,
@@ -815,16 +937,17 @@ impl PoolRunner {
             )
             .into());
         };
-        let expected_gen = match authorized {
-            true => auth.session_gen,
-            false => {
-                let turn = TurnFence {
-                    turn_gen: auth.turn_gen,
-                    pin_gen: auth.pin_gen,
-                };
-                self.launch(&key, turn).await?
-            }
+        let claim = OutboxClaim {
+            intent_key: intent.intent_key.clone(),
+            claim_generation: intent.claim_generation,
         };
+        let origin = TurnFence {
+            turn_gen: auth.turn_gen,
+            pin_gen: auth.pin_gen,
+        };
+        let (expected_gen, warm_reuse) = self
+            .prepare_session_for_delivery(&key, authorized, auth, &claim, origin)
+            .await?;
         let attempt = TurnAttempt {
             intent_key: intent.intent_key.clone(),
             turn_id: intent.turn_id.clone(),
@@ -861,10 +984,6 @@ impl PoolRunner {
             pin_generation: auth.pin_gen,
             phase: AttemptPhase::Reserved,
         };
-        let claim = OutboxClaim {
-            intent_key: intent.intent_key.clone(),
-            claim_generation: intent.claim_generation,
-        };
         self.launcher
             .reserve_delivery(
                 auth,
@@ -878,7 +997,7 @@ impl PoolRunner {
             .await
             .map_err(block_error)?;
         let governance = match self
-            .governance_pre_dispatch_gate(intent, auth, &warm, authorized)
+            .governance_pre_dispatch_gate(intent, auth, &warm, warm_reuse)
             .await
         {
             Ok(governance) => governance,
@@ -992,12 +1111,20 @@ impl PoolRunner {
     async fn commit_accepted(&self, delivery: &Delivery) -> Result<(), DispatchError> {
         let delivered = delivery.clone();
         store::write(&self.daemon, move |tx| {
-            store::commit_turn_accepted(
+            let handle = store::commit_turn_accepted(
                 tx,
                 &delivered.key,
                 delivered.session_gen,
                 delivered.delivered_through,
-            )
+            )?;
+            store::clear_pending_fresh_for_attempt(
+                tx,
+                &delivered.key.agent_id,
+                &delivered.attempt.intent_key,
+                delivered.attempt.turn_generation,
+                delivered.delivered_through,
+            );
+            Ok(handle)
         })
         .await
         .map(drop)

@@ -3058,6 +3058,7 @@ async fn stage_and_send_message(
                     ..Default::default()
                 }),
                 message_ref: stage.result,
+                ..Default::default()
             },
         )
         .await

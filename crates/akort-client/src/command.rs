@@ -185,6 +185,9 @@ define_commands! {
         DocsRebuildIndex(DocsRebuildIndexRequest) => docs_rebuild_index,
         SetProjectRepo(SetProjectRepoRequest) => set_project_repo,
         SendWithAttachments(SendWithAttachmentsRequest) => send_with_attachments,
+        RenameMission(RenameMissionRequest) => rename_mission,
+        RegenerateMissionTitle(RegenerateMissionTitleRequest) => regenerate_mission_title,
+        ClearContext(ClearContextRequest) => clear_context,
         RegisterPushToken(RegisterPushTokenRequest) => register_push_token,
         LaunchLocalAccountLogin(LaunchLocalAccountLoginRequest) => launch_local_account_login,
     }
@@ -890,12 +893,53 @@ impl Command {
         }))
     }
 
+    pub fn send(meta: Option<v1::CommandMeta>, message_ref: v1::Ref) -> Result<Self, ClientError> {
+        Self::send_with_options(meta, message_ref, Vec::new(), None, false)
+    }
+
+    pub fn send_with_options(
+        meta: Option<v1::CommandMeta>,
+        message_ref: v1::Ref,
+        citations: Vec<v1::MessageCitation>,
+        delivery_mode: Option<v1::SendDeliveryMode>,
+        fresh_context: bool,
+    ) -> Result<Self, ClientError> {
+        let message_ref = require_ref_id("message_ref", message_ref)?;
+        let request = v1::SendRequest {
+            meta,
+            message_ref: Some(message_ref),
+            citations,
+            delivery_mode: delivery_mode.map(|mode| mode as i32),
+            fresh_context,
+        };
+        akort_proto::validate_send_request(&request)?;
+        Ok(Self::Send(request))
+    }
+
     /// The inner `SendRequest` carries no meta: the daemon sends with the outer meta, and an inner target
     /// that `bind` has not also filled in would make the daemon refuse the request.
     pub fn send_with_attachments(
         meta: Option<v1::CommandMeta>,
         message_ref: v1::Ref,
         attachment_refs: Vec<v1::Ref>,
+    ) -> Result<Self, ClientError> {
+        Self::send_with_attachments_and_options(
+            meta,
+            message_ref,
+            attachment_refs,
+            Vec::new(),
+            None,
+            false,
+        )
+    }
+
+    pub fn send_with_attachments_and_options(
+        meta: Option<v1::CommandMeta>,
+        message_ref: v1::Ref,
+        attachment_refs: Vec<v1::Ref>,
+        citations: Vec<v1::MessageCitation>,
+        delivery_mode: Option<v1::SendDeliveryMode>,
+        fresh_context: bool,
     ) -> Result<Self, ClientError> {
         let message_ref = require_ref_id("message_ref", message_ref)?;
         if attachment_refs.len() > akort_proto::MAX_ATTACHMENTS_PER_ITEM {
@@ -915,14 +959,43 @@ impl Command {
                 )));
             }
         }
+        let send = v1::SendRequest {
+            meta: None,
+            message_ref: Some(message_ref),
+            citations,
+            delivery_mode: delivery_mode.map(|mode| mode as i32),
+            fresh_context,
+        };
+        akort_proto::validate_send_request(&send)?;
         Ok(Self::SendWithAttachments(v1::SendWithAttachmentsRequest {
             meta,
-            send: Some(v1::SendRequest {
-                meta: None,
-                message_ref: Some(message_ref),
-            }),
+            send: Some(send),
             attachment_refs,
         }))
+    }
+
+    pub fn rename_mission(
+        meta: Option<v1::CommandMeta>,
+        title: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        let request = v1::RenameMissionRequest {
+            meta,
+            title: title.into(),
+        };
+        akort_proto::validate_rename_mission_request(&request)?;
+        Ok(Self::RenameMission(request))
+    }
+
+    pub fn regenerate_mission_title(meta: Option<v1::CommandMeta>) -> Result<Self, ClientError> {
+        let request = v1::RegenerateMissionTitleRequest { meta };
+        akort_proto::validate_regenerate_mission_title_request(&request)?;
+        Ok(Self::RegenerateMissionTitle(request))
+    }
+
+    pub fn clear_context(meta: Option<v1::CommandMeta>) -> Result<Self, ClientError> {
+        let request = v1::ClearContextRequest { meta };
+        akort_proto::validate_clear_context_request(&request)?;
+        Ok(Self::ClearContext(request))
     }
 
     pub fn register_push_token(
@@ -1529,7 +1602,7 @@ mod tests {
             };
         }
         crate::client::for_each_extended_unary_rpc!(check);
-        assert_eq!(receipts, 7);
+        assert_eq!(receipts, 10);
     }
 
     #[test]
@@ -1675,8 +1748,61 @@ mod tests {
             Command::deny_model(meta(), "req-1").unwrap(),
             Command::revoke_thread_read_grant(meta(), "grant-1").unwrap(),
             Command::remove_account_source(meta(), "source-1").unwrap(),
+            Command::rename_mission(meta(), "Ship Chat UX Trio").unwrap(),
+            Command::regenerate_mission_title(meta()).unwrap(),
+            Command::clear_context(meta()).unwrap(),
         ] {
             assert!(!command.resend_eligible(), "{}", command.method());
         }
+    }
+
+    #[test]
+    fn chat_ux_trio_command_builders_round_trip_and_validate() {
+        let cite = v1::MessageCitation {
+            id: "c1".into(),
+            source_item_id: "ti-1".into(),
+            quoted_text: "hello".into(),
+            ..Default::default()
+        };
+        assert_round_trip(Command::send(meta(), import_ref()).unwrap());
+        assert_round_trip(
+            Command::send_with_options(
+                meta(),
+                import_ref(),
+                vec![cite.clone()],
+                Some(v1::SendDeliveryMode::Auto),
+                true,
+            )
+            .unwrap(),
+        );
+        assert_round_trip(
+            Command::send_with_attachments_and_options(
+                meta(),
+                import_ref(),
+                vec![artifact_ref("a-1")],
+                vec![cite.clone()],
+                Some(v1::SendDeliveryMode::Restart),
+                true,
+            )
+            .unwrap(),
+        );
+        assert_round_trip(Command::rename_mission(meta(), "Renamed Mission").unwrap());
+        assert_round_trip(Command::regenerate_mission_title(meta()).unwrap());
+        assert_round_trip(Command::clear_context(meta()).unwrap());
+
+        assert!(
+            Command::send_with_options(
+                meta(),
+                import_ref(),
+                vec![cite],
+                Some(v1::SendDeliveryMode::Steer),
+                true,
+            )
+            .is_err()
+        );
+        assert!(Command::rename_mission(meta(), "   ").is_err());
+        assert!(Command::rename_mission(meta(), "A\nB").is_err());
+        assert!(Command::regenerate_mission_title(None).is_err());
+        assert!(Command::clear_context(None).is_err());
     }
 }

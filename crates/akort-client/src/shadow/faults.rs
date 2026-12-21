@@ -540,6 +540,7 @@ impl Shared {
                 {
                     w.fail_back(&agent_id);
                 }
+                super::chat_ux::promote_next_queued_send(w, &agent_id, true);
             }
             ScenarioInput::ToolProposal { agent_id, call_id } => {
                 w.require_agent(&agent_id)?;

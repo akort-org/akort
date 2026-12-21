@@ -475,7 +475,7 @@ tables! {
 }
 
 fn admit_transcript_item(item: &v1::TranscriptItem) -> Result<(), String> {
-    akort_proto::validate_attachments(&item.attachments).map_err(|error| error.to_string())
+    akort_proto::validate_transcript_item(item).map_err(|error| error.to_string())
 }
 
 fn default_turn_generation() -> u64 {
@@ -574,6 +574,10 @@ pub struct AgentMeta {
     /// The Owner resumed this agent after Stop, and its re-pin was not admitted; its Sends wait for a pin.
     #[serde(default)]
     pub awaiting_repin: bool,
+    #[serde(default)]
+    pub pending_fresh_context: bool,
+    #[serde(default)]
+    pub fresh_context_watermark: Option<u64>,
 }
 
 /// The daemon instance that reserved one attempt.
@@ -781,6 +785,8 @@ impl Default for AgentMeta {
             attempt_daemon: None,
             boot_absence: None,
             awaiting_repin: false,
+            pending_fresh_context: false,
+            fresh_context_watermark: None,
         }
     }
 }
@@ -976,6 +982,15 @@ pub struct LeaseScope {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAutoTitle {
+    pub trigger_ref_id: String,
+    pub observed_rev: u64,
+    pub observed_title: String,
+    pub observed_title_rev: u64,
+    pub prompt: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MissionMeta {
     pub owner_epoch: u64,
     pub owner_environment_id: String,
@@ -985,6 +1000,12 @@ pub struct MissionMeta {
     /// Mission-scope `v1::RuntimeMode`, validated at create and updated by `SetPermissions`.
     #[serde(default)]
     pub runtime_mode: Option<i32>,
+    #[serde(default)]
+    pub auto_title_reserved: bool,
+    #[serde(default)]
+    pub auto_title_pending: Option<PendingAutoTitle>,
+    #[serde(default)]
+    pub title_revision: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1048,6 +1069,37 @@ pub struct InternalState {
     /// `--route-endpoint` routes as of this boot, keyed by account; an account connected later starts with its route.
     #[serde(default)]
     pub route_endpoints: BTreeMap<String, AccountEndpoint>,
+    #[serde(default)]
+    pub queued_send_meta: BTreeMap<String, QueuedSendMeta>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedCitation {
+    pub id: String,
+    pub source_item_id: String,
+    pub quoted_text: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub start_offset: u32,
+    #[serde(default)]
+    pub end_offset: u32,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub suffix: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedSendMeta {
+    #[serde(default)]
+    pub citations: Vec<QueuedCitation>,
+    #[serde(default)]
+    pub fresh_context: bool,
+    #[serde(default)]
+    pub attachments: Vec<Vec<u8>>,
+    #[serde(default)]
+    pub legacy_parked: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
