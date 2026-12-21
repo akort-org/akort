@@ -55,6 +55,65 @@ jobs:
       - name: Workspace tests
         run: cargo test --workspace --no-fail-fast
 
+  design-parity:
+    name: Design parity (Python harness, manifest, token parity)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler \
+            libprotobuf-dev \
+            bubblewrap \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            pkg-config \
+            python3-numpy \
+            python3-pil
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ci-ubuntu-design-parity
+      - name: Python design-parity tests
+        run: python3 -m unittest discover -s scripts/design_parity -p 'test_*.py'
+      - name: Validate design/parity.toml manifest
+        run: |
+          ./scripts/design-parity list --json "$RUNNER_TEMP/parity-list.json"
+          python3 -c 'import json, os; p = os.path.join(os.environ["RUNNER_TEMP"], "parity-list.json"); data = json.load(open(p, encoding="utf-8")); assert data.get("version") == 1 and isinstance(data.get("screens"), list) and len(data["screens"]) > 0, f"invalid parity list JSON: {data!r}"'
+      - name: Verify --require-enabled rejects disabled manifest
+        run: |
+          manifest="$RUNNER_TEMP/disabled-parity.toml"
+          report="$RUNNER_TEMP/disabled-parity-report.json"
+          cat <<'EOF' > "$manifest"
+          [[screen]]
+          id = "disabled-check"
+          fig = "design/screens/disabled.fig"
+          view = "imports"
+          enabled = false
+          EOF
+          set +e
+          ./scripts/design-parity check --manifest "$manifest" --require-enabled --json "$report"
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+          python3 -c 'import json, os; p = os.path.join(os.environ["RUNNER_TEMP"], "disabled-parity-report.json"); data = json.load(open(p, encoding="utf-8")); assert data.get("passed") is False and data.get("error"), f"unexpected report: {data!r}"'
+      - name: akort-gpui token parity test
+        run: cargo test -p akort-gpui --test design_token_parity
+
   rust-macos:
     name: Rust macOS (daemon, shim, bridge, client, desktop)
     runs-on: macos-14

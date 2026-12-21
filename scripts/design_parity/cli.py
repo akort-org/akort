@@ -356,20 +356,27 @@ def _cmd_check(args: argparse.Namespace) -> int:
         return 2
 
     if not screens:
-        print(_no_enabled_message(manifest.path))
+        message = _no_enabled_message(manifest.path)
+        require_enabled = bool(args.require_enabled)
+        if require_enabled:
+            print(f"ERROR: {message}", file=sys.stderr)
+        else:
+            print(message)
         if args.json:
             payload: dict[str, object] = {
                 "version": 1,
-                "passed": True,
+                "passed": not require_enabled,
                 "summary": {"total": 0, "passed": 0, "failed": 0, "errored": 0},
                 "screens": [],
             }
+            if require_enabled:
+                payload["error"] = message
             try:
                 _write_json(Path(args.json), payload)
             except OSError as exc:
                 print(f"ERROR: failed to write JSON report {args.json}: {exc}", file=sys.stderr)
                 return 1
-        return 0
+        return 2 if require_enabled else 0
 
     out_dir = Path(args.out_dir)
     engine_override: str | None = args.engine
@@ -693,6 +700,11 @@ def build_parser(repo_root: Path | None = None) -> argparse.ArgumentParser:
         "--skip-capture",
         action="store_true",
         help="Reuse existing <out-dir>/<id>.app.png files instead of capturing.",
+    )
+    check_parser.add_argument(
+        "--require-enabled",
+        action="store_true",
+        help="Exit with status 2 when no enabled or requested screens are selected.",
     )
     check_parser.add_argument(
         "--timeout",

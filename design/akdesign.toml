@@ -1,0 +1,8 @@
+name = "Akort Desktop OLED"
+default_mode = "oled"
+color_profile = "Srgb"
+
+[rules]
+strict_ids = true
+forbid_placeholder_names = true
+require_tokens = true

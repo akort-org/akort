@@ -1,0 +1,53 @@
+tokens "OLED" modes=[oled] {
+  color elevation.bg = #000000
+  color elevation.nav = #0A0A0B
+  color elevation.panel = #121214
+  color elevation.raised = #18181B
+  color elevation.tray = #1C1D21
+  color elevation.menu = #1F2024
+  color elevation.palette = #232428
+  color surface.active = #28292F
+  color surface.tile = #161619
+  color surface.dots = #0D0D0F
+
+  color border.hairline = #19191A
+  color border.line = #262629
+  color border.card-edge = #2A2A2C
+  color border.hover-edge = #3D3D3F
+  color border.track = #2A2A2C
+  color border.edge = #45454F
+  color border.input-edge = #666770
+  color border.edge-idle = #747682
+  color border.path = #7A7B8A
+  color border.lip = #36373B
+  color border.highlight = #303136
+
+  color text.ink = #F4F4F5
+  color text.body = #D4D4DC
+  color text.muted = #A1A1AA
+  color text.tertiary = #8E8E98
+  color text.disabled = #71717A
+
+  color semantic.primary = #3064E8
+  color semantic.on-primary = #FFFFFF
+  color semantic.accent = #AD8DFD
+  color semantic.focus = #A689F1
+  color semantic.tint = #222F4A
+  color semantic.danger = #F89CA8
+  color semantic.brand = #E5A93B
+  color semantic.reconnect = #F0A85B
+
+  color status.positive = #153932
+  color status.blue = #1C2E4A
+  color status.warn = #271F13
+  color status.purple = #2D2542
+  color status.red = #3E2228
+
+  color state.running = #72E0B0
+  color state.waiting = #93BBFF
+  color state.needs-you = #FFCA6A
+  color state.queued = #C3ACFF
+  color state.done = #A9BBCF
+  color state.failed = #FF9292
+  color state.stopped = #BCC3CC
+}

@@ -498,6 +498,110 @@ enabled = true
             else:
                 os.environ["TMPDIR"] = prev_tmpdir
 
+    def test_check_require_enabled_fails_on_zero_enabled_and_preserves_default(self) -> None:
+        mpath = self._write_manifest(
+            """
+[[screen]]
+id = "disabled-one"
+source = "design/screens/disabled.akdesign"
+view = "home"
+size = "320x320"
+enabled = false
+"""
+        )
+        default_report = self.tmp / "default-report.json"
+        rc_default, out_default, err_default = _run_cli([
+            "check", "--manifest", str(mpath), "--skip-export", "--skip-capture",
+            "--json", str(default_report),
+        ])
+        self.assertEqual(rc_default, 0, err_default)
+        self.assertIn("No enabled screens", out_default)
+        self.assertEqual(err_default, "")
+        default_payload = json.loads(default_report.read_text(encoding="utf-8"))
+        self.assertEqual(default_payload["version"], 1)
+        self.assertTrue(default_payload["passed"])
+        self.assertEqual(default_payload["summary"], {"total": 0, "passed": 0, "failed": 0, "errored": 0})
+        self.assertEqual(default_payload["screens"], [])
+        self.assertNotIn("error", default_payload)
+
+        req_report_1 = self.tmp / "req-report-1.json"
+        req_report_2 = self.tmp / "req-report-2.json"
+        rc_req_1, out_req_1, err_req_1 = _run_cli([
+            "check", "--manifest", str(mpath), "--require-enabled",
+            "--skip-export", "--skip-capture", "--json", str(req_report_1),
+        ])
+        rc_req_2, _, err_req_2 = _run_cli([
+            "check", "--manifest", str(mpath), "--require-enabled",
+            "--skip-export", "--skip-capture", "--json", str(req_report_2),
+        ])
+        self.assertEqual((rc_req_1, rc_req_2), (2, 2))
+        self.assertEqual(out_req_1, "")
+        self.assertIn("ERROR:", err_req_1)
+        self.assertIn("No enabled screens", err_req_1)
+        self.assertEqual(err_req_1, err_req_2)
+        self.assertEqual(req_report_1.read_bytes(), req_report_2.read_bytes())
+        req_payload = json.loads(req_report_1.read_text(encoding="utf-8"))
+        self.assertEqual(req_payload["version"], 1)
+        self.assertFalse(req_payload["passed"])
+        self.assertEqual(req_payload["summary"], {"total": 0, "passed": 0, "failed": 0, "errored": 0})
+        self.assertEqual(req_payload["screens"], [])
+        self.assertIn("No enabled screens", req_payload["error"])
+
+        rc_no_json, out_no_json, err_no_json = _run_cli([
+            "check", "--manifest", str(mpath), "--require-enabled",
+            "--skip-export", "--skip-capture",
+        ])
+        self.assertEqual(rc_no_json, 2)
+        self.assertEqual(out_no_json, "")
+        self.assertIn("ERROR:", err_no_json)
+        self.assertIn("No enabled screens", err_no_json)
+
+    def test_check_require_enabled_passes_with_screen_override_or_enabled_screen(self) -> None:
+        self._touch("design/screens/main.akdesign")
+        _write_png(self.out_dir / "main.app.png", 320, 320)
+
+        disabled_manifest = self._write_manifest(
+            """
+[[screen]]
+id = "main"
+source = "design/screens/main.akdesign"
+view = "home"
+size = "320x320"
+enabled = false
+"""
+        )
+        override_report = self.tmp / "override-report.json"
+        rc_override, _, err_override = _run_cli([
+            "check", "--manifest", str(disabled_manifest), "--screen", "main", "--require-enabled",
+            "--out-dir", str(self.out_dir), "--akort-design-bin", str(self.akd_bin),
+            "--skip-capture", "--json", str(override_report),
+        ])
+        self.assertEqual(rc_override, 0, err_override)
+        override_payload = json.loads(override_report.read_text(encoding="utf-8"))
+        self.assertTrue(override_payload["passed"])
+        self.assertEqual(override_payload["summary"], {"total": 1, "passed": 1, "failed": 0, "errored": 0})
+
+        enabled_manifest = self._write_manifest(
+            """
+[[screen]]
+id = "main"
+source = "design/screens/main.akdesign"
+view = "home"
+size = "320x320"
+enabled = true
+"""
+        )
+        enabled_report = self.tmp / "enabled-report.json"
+        rc_enabled, _, err_enabled = _run_cli([
+            "check", "--manifest", str(enabled_manifest), "--require-enabled",
+            "--out-dir", str(self.out_dir), "--akort-design-bin", str(self.akd_bin),
+            "--skip-capture", "--json", str(enabled_report),
+        ])
+        self.assertEqual(rc_enabled, 0, err_enabled)
+        enabled_payload = json.loads(enabled_report.read_text(encoding="utf-8"))
+        self.assertTrue(enabled_payload["passed"])
+        self.assertEqual(enabled_payload["summary"], {"total": 1, "passed": 1, "failed": 0, "errored": 0})
+
 
 if __name__ == "__main__":
     unittest.main()
